@@ -34,7 +34,7 @@
             [bitecho.state-machine :as state-machine]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
-            #?(:cljs [bitecho.test-env2-helpers :as env2-h])
+            #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.java.shell :as sh])
@@ -3362,38 +3362,36 @@
     (is (false? (:ok? (ab/parse-app-origin "bitecho-app://bad..auth/../secret.html"))))
     (is (false? (:ok? (ab/parse-app-origin "bitecho-app://onlyauth"))))))
 
-(deftest prop-app-grant-lifecycle-cid-rotation-scope-isolation-and-ttl
-  (testing "Generative: grant is pinned to [app-origin cid scope], expires at TTL, and never escalates across scopes or CIDs"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [auth gen-authority
-                              path gen-safe-path
-                              cid1 gen-hex-64
-                              cid2 gen-hex-64
-                              t0 (gen/choose 1000000 9000000)]
-                             (let [origin (str "bitecho-app://" auth "/" path)
-                                   st0 (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
-                                   [st1 eff1] (ab/transition-app-grants
-                                               st0
-                                               {:type :grant :app-origin origin :cid cid1 :scope :sensitive-read :now-ms t0})
-                                   chk-same (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 1000))
-                                   chk-mut (ab/check-app-grant st1 origin cid1 :mutation (+ t0 1000))
-                                   chk-expired (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 60001))
-                                   chk-rot (if (= cid1 cid2)
-                                             {:granted? false}
-                                             (ab/check-app-grant st1 origin cid2 :sensitive-read (+ t0 1000)))
-                                   [st2 eff2] (ab/transition-app-grants st1 {:type :revoke :app-origin origin :cid cid1})
-                                   chk-revoked (ab/check-app-grant st2 origin cid1 :sensitive-read (+ t0 1000))]
-                               (and (true? (:granted? chk-same))
-                                    (false? (:granted? chk-mut))
-                                    (false? (:granted? chk-expired))
-                                    (false? (:granted? chk-rot))
-                                    (false? (:granted? chk-revoked))
-                                    (= :fx/diagnose (:fx/type (first eff1)))
-                                    (= :app-grant-approved (:reason (first eff1)))
-                                    (= :fx/diagnose (:fx/type (first eff2)))
-                                    (= :app-grant-revoked (:reason (first eff2)))))))]
-      (is (true? (:result res)) (pr-str res)))))
+(defspec ^{:doc "Generative: grant is pinned to [app-origin cid scope], expires at TTL, and never escalates across scopes or CIDs"}
+  prop-app-grant-lifecycle-cid-rotation-scope-isolation-and-ttl
+  50
+  (prop/for-all [auth gen-authority
+                 path gen-safe-path
+                 cid1 gen-hex-64
+                 cid2 gen-hex-64
+                 t0 (gen/choose 1000000 9000000)]
+                (let [origin (str "bitecho-app://" auth "/" path)
+                      st0 (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
+                      [st1 eff1] (ab/transition-app-grants
+                                  st0
+                                  {:type :grant :app-origin origin :cid cid1 :scope :sensitive-read :now-ms t0})
+                      chk-same (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 1000))
+                      chk-mut (ab/check-app-grant st1 origin cid1 :mutation (+ t0 1000))
+                      chk-expired (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 60001))
+                      chk-rot (if (= cid1 cid2)
+                                {:granted? false}
+                                (ab/check-app-grant st1 origin cid2 :sensitive-read (+ t0 1000)))
+                      [st2 eff2] (ab/transition-app-grants st1 {:type :revoke :app-origin origin :cid cid1})
+                      chk-revoked (ab/check-app-grant st2 origin cid1 :sensitive-read (+ t0 1000))]
+                  (and (true? (:granted? chk-same))
+                       (false? (:granted? chk-mut))
+                       (false? (:granted? chk-expired))
+                       (false? (:granted? chk-rot))
+                       (false? (:granted? chk-revoked))
+                       (= :fx/diagnose (:fx/type (first eff1)))
+                       (= :app-grant-approved (:reason (first eff1)))
+                       (= :fx/diagnose (:fx/type (first eff2)))
+                       (= :app-grant-revoked (:reason (first eff2)))))))
 
 (deftest test-axiom-m1-sensitive-reads-require-grant-and-never-ambient
   (testing "Axiom M1: stranger-signed pointer app calling inbox_list / chat history / artifact_get / rpc-responses requires :sensitive-read"

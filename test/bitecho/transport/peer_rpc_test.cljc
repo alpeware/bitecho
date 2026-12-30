@@ -16,7 +16,7 @@
             [bitecho.rpc.registry :as rpc-reg]
             #?(:clj [bitecho.shell.light-node :as light-node])
             [bitecho.shell.server-shared :as server-shared]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl :as sci-repl]
             [clojure.string :as str]

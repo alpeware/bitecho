@@ -11,7 +11,7 @@
             #?(:clj [bitecho.shell.http :as jvm-http])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
@@ -720,154 +720,148 @@
 
 ;; Graduated from test/bitecho/wave46b_relay_poll_backoff_test.cljc (Wave 9B)
 
-(deftest build-relay-poll-request-wait-ms-alias-test
-  (testing "build-relay-poll-request emits timeout_ms and X-Bitecho-Wait-Ms for both :timeout-ms and legacy :wait-ms"
-    (let [kp (crypto/generate-keypair)
-          pk-hex (fressian/bytes->hex (:public kp))
-          priv (:private kp)
-          res (tc/quick-check
-               50
-               (prop/for-all [ms (gen/choose 250 10000)]
-                             (let [r-timeout (relay/build-relay-poll-request
-                                              "https://bitecho.org/relay/v1" pk-hex priv
-                                              {:since-seq 0 :timeout-ms ms :timestamp-ms 1700000000000 :nonce "n1"})
-                                   r-wait (relay/build-relay-poll-request
-                                           "https://bitecho.org/relay/v1" pk-hex priv
-                                           {:since-seq 0 :wait-ms ms :timestamp-ms 1700000000000 :nonce "n2"})
-                                   r-both (relay/build-relay-poll-request
-                                           "https://bitecho.org/relay/v1" pk-hex priv
-                                           {:since-seq 0 :timeout-ms ms :wait-ms 99999 :timestamp-ms 1700000000000 :nonce "n3"})]
-                               (and (str/includes? (:url r-timeout) (str "timeout_ms=" ms))
-                                    (str/includes? (:url r-wait) (str "timeout_ms=" ms))
-                                    (= (str ms) (get-in r-wait [:headers "X-Bitecho-Wait-Ms"]))
-                                    (str/includes? (:url r-both) (str "timeout_ms=" ms))
-                                    (not (str/includes? (:url r-both) "timeout_ms=99999"))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "build-relay-poll-request emits timeout_ms and X-Bitecho-Wait-Ms for both :timeout-ms and legacy :wait-ms"}
+  build-relay-poll-request-wait-ms-alias-test
+  50
+  (let [kp (crypto/generate-keypair)
+        pk-hex (fressian/bytes->hex (:public kp))
+        priv (:private kp)]
+    (prop/for-all [ms (gen/choose 250 10000)]
+                  (let [r-timeout (relay/build-relay-poll-request
+                                   "https://bitecho.org/relay/v1" pk-hex priv
+                                   {:since-seq 0 :timeout-ms ms :timestamp-ms 1700000000000 :nonce "n1"})
+                        r-wait (relay/build-relay-poll-request
+                                "https://bitecho.org/relay/v1" pk-hex priv
+                                {:since-seq 0 :wait-ms ms :timestamp-ms 1700000000000 :nonce "n2"})
+                        r-both (relay/build-relay-poll-request
+                                "https://bitecho.org/relay/v1" pk-hex priv
+                                {:since-seq 0 :timeout-ms ms :wait-ms 99999 :timestamp-ms 1700000000000 :nonce "n3"})]
+                    (and (str/includes? (:url r-timeout) (str "timeout_ms=" ms))
+                         (str/includes? (:url r-wait) (str "timeout_ms=" ms))
+                         (= (str ms) (get-in r-wait [:headers "X-Bitecho-Wait-Ms"]))
+                         (str/includes? (:url r-both) (str "timeout_ms=" ms))
+                         (not (str/includes? (:url r-both) "timeout_ms=99999")))))))
 
-(deftest compute-relay-poll-delay-ms-generative-test
-  (testing "compute-relay-poll-delay-ms backs off exponentially on errors/429, honors retry-after variants, caps at max-delay-ms, and resets on ok"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [base-ms (gen/choose 200 2000)
-                              max-ms (gen/choose 5000 60000)
-                              consec (gen/choose 0 10)
-                              retry-sec (gen/choose 1 45)]
-                             (let [ok-out (relay/compute-relay-poll-delay-ms
-                                           {:poll-res {:ok true :messages [] :broadcasts []}
-                                            :consecutive-errors consec
-                                            :base-delay-ms base-ms
-                                            :max-delay-ms max-ms})
-                                   err-out (relay/compute-relay-poll-delay-ms
-                                            {:poll-res {:ok false :status 429 :error "rate-limited"}
-                                             :consecutive-errors consec
-                                             :base-delay-ms base-ms
-                                             :max-delay-ms max-ms})
-                                   err-next (relay/compute-relay-poll-delay-ms
-                                             {:poll-res nil
-                                              :consecutive-errors (:consecutive-errors err-out)
-                                              :base-delay-ms base-ms
-                                              :max-delay-ms max-ms})
-                                   ra-out (relay/compute-relay-poll-delay-ms
-                                           {:poll-res {"ok" false "status" 429 "retry_after" retry-sec}
-                                            :consecutive-errors 0
-                                            :base-delay-ms base-ms
-                                            :max-delay-ms max-ms})
-                                   ra-sec-out (relay/compute-relay-poll-delay-ms
-                                               {:poll-res {:ok false :status 429 :retry_after_sec retry-sec}
-                                                :consecutive-errors 0
-                                                :base-delay-ms base-ms
-                                                :max-delay-ms max-ms})
+(defspec ^{:doc "compute-relay-poll-delay-ms backs off exponentially on errors/429, honors retry-after variants, caps at max-delay-ms, and resets on ok"}
+  compute-relay-poll-delay-ms-generative-test
+  100
+  (prop/for-all [base-ms (gen/choose 200 2000)
+                 max-ms (gen/choose 5000 60000)
+                 consec (gen/choose 0 10)
+                 retry-sec (gen/choose 1 45)]
+                (let [ok-out (relay/compute-relay-poll-delay-ms
+                              {:poll-res {:ok true :messages [] :broadcasts []}
+                               :consecutive-errors consec
+                               :base-delay-ms base-ms
+                               :max-delay-ms max-ms})
+                      err-out (relay/compute-relay-poll-delay-ms
+                               {:poll-res {:ok false :status 429 :error "rate-limited"}
+                                :consecutive-errors consec
+                                :base-delay-ms base-ms
+                                :max-delay-ms max-ms})
+                      err-next (relay/compute-relay-poll-delay-ms
+                                {:poll-res nil
+                                 :consecutive-errors (:consecutive-errors err-out)
+                                 :base-delay-ms base-ms
+                                 :max-delay-ms max-ms})
+                      ra-out (relay/compute-relay-poll-delay-ms
+                              {:poll-res {"ok" false "status" 429 "retry_after" retry-sec}
+                               :consecutive-errors 0
+                               :base-delay-ms base-ms
+                               :max-delay-ms max-ms})
+                      ra-sec-out (relay/compute-relay-poll-delay-ms
+                                  {:poll-res {:ok false :status 429 :retry_after_sec retry-sec}
+                                   :consecutive-errors 0
+                                   :base-delay-ms base-ms
+                                   :max-delay-ms max-ms})
                                    ;; Lumen 765 M1: Node http-get-json! failure maps omit :ok
-                                   timeout-408 (relay/compute-relay-poll-delay-ms
-                                                {:poll-res {:status 408 :error "timeout"}
-                                                 :consecutive-errors consec
-                                                 :base-delay-ms base-ms
-                                                 :max-delay-ms max-ms})
-                                   raw-502 (relay/compute-relay-poll-delay-ms
-                                            {:poll-res {:status 502 :raw-body "<html>502</html>"}
-                                             :consecutive-errors consec
-                                             :base-delay-ms base-ms
-                                             :max-delay-ms max-ms})
-                                   expected-min-ra (min max-ms (max 1000 (* 1000 retry-sec)))]
-                               (and (zero? (:consecutive-errors ok-out))
-                                    (= base-ms (:delay-ms ok-out))
-                                    (false? (:rate-limited? ok-out))
-                                    (= (inc consec) (:consecutive-errors err-out))
-                                    (<= 1000 (:delay-ms err-out) max-ms)
-                                    (true? (:rate-limited? err-out))
-                                    (>= (:delay-ms err-next) (:delay-ms err-out))
-                                    (<= (:delay-ms err-next) max-ms)
-                                    (>= (:delay-ms ra-out) expected-min-ra)
-                                    (<= (:delay-ms ra-out) max-ms)
-                                    (>= (:delay-ms ra-sec-out) expected-min-ra)
-                                    (<= (:delay-ms ra-sec-out) max-ms)
-                                    (= (inc consec) (:consecutive-errors timeout-408))
-                                    (<= 1000 (:delay-ms timeout-408) max-ms)
-                                    (= (inc consec) (:consecutive-errors raw-502))
-                                    (<= 1000 (:delay-ms raw-502) max-ms)))))]
-      (is (:pass? res) (pr-str res)))))
+                      timeout-408 (relay/compute-relay-poll-delay-ms
+                                   {:poll-res {:status 408 :error "timeout"}
+                                    :consecutive-errors consec
+                                    :base-delay-ms base-ms
+                                    :max-delay-ms max-ms})
+                      raw-502 (relay/compute-relay-poll-delay-ms
+                               {:poll-res {:status 502 :raw-body "<html>502</html>"}
+                                :consecutive-errors consec
+                                :base-delay-ms base-ms
+                                :max-delay-ms max-ms})
+                      expected-min-ra (min max-ms (max 1000 (* 1000 retry-sec)))]
+                  (and (zero? (:consecutive-errors ok-out))
+                       (= base-ms (:delay-ms ok-out))
+                       (false? (:rate-limited? ok-out))
+                       (= (inc consec) (:consecutive-errors err-out))
+                       (<= 1000 (:delay-ms err-out) max-ms)
+                       (true? (:rate-limited? err-out))
+                       (>= (:delay-ms err-next) (:delay-ms err-out))
+                       (<= (:delay-ms err-next) max-ms)
+                       (>= (:delay-ms ra-out) expected-min-ra)
+                       (<= (:delay-ms ra-out) max-ms)
+                       (>= (:delay-ms ra-sec-out) expected-min-ra)
+                       (<= (:delay-ms ra-sec-out) max-ms)
+                       (= (inc consec) (:consecutive-errors timeout-408))
+                       (<= 1000 (:delay-ms timeout-408) max-ms)
+                       (= (inc consec) (:consecutive-errors raw-502))
+                       (<= 1000 (:delay-ms raw-502) max-ms)))))
 
-(deftest extract-authenticated-relay-poll-source-epoch-skew-isolation-test
-  (testing "validly signed v2 polls with transient unsynced/bounded-skew epochs stay in principal bucket while forged/replayed/stale/ancient fail closed"
-    (let [kp (crypto/generate-keypair)
-          pk-hex (fressian/bytes->hex (:public kp))
-          priv (:private kp)
-          now-ms 1798251000000
-          remote-ip "198.51.100.77"
-          res (tc/quick-check
-               40
-               (prop/for-all [srv-ep (gen/choose 2000 400000)
-                              skew (gen/choose (inc relay/default-max-poll-skew-epochs) 400)
-                              nonce-num (gen/choose 1 1000000)]
-                             (let [poll-ep (- srv-ep skew)
-                                   nonce (str "nonce-" nonce-num)
-                                   sig (relay/sign-poll-request
-                                        priv {:pubkey pk-hex :since-seq 0 :poll-epoch poll-ep :nonce nonce})
-                                   skew-req {:type :relay-poll :pubkey pk-hex :since-seq 0
-                                             :poll-epoch poll-ep :current-epoch srv-ep
-                                             :timestamp-ms now-ms :now-ms now-ms
-                                             :nonce nonce :signature sig}
-                                   unsynced-req (assoc skew-req :current-epoch 0)
-                                   forged-req (assoc skew-req :signature (apply str (repeat 128 "0")))
-                                   stale-ts-req (assoc skew-req :timestamp-ms (- now-ms 600000))
-                                   zero-ts-req (assoc skew-req :timestamp-ms 0)
-                                   ancient-ep 1
-                                   ancient-sig (relay/sign-poll-request
-                                                priv {:pubkey pk-hex :since-seq 0 :poll-epoch ancient-ep :nonce (str "anc-" nonce-num)})
-                                   ancient-req (assoc skew-req :poll-epoch ancient-ep :nonce (str "anc-" nonce-num) :signature ancient-sig)
-                                   used-state {:relay-id "relay-default"
-                                               :used-poll-nonces-v2 {[pk-hex :poll-v2 "relay-default" nonce] srv-ep}}
-                                   r-skew (relay/extract-authenticated-relay-poll-source {} skew-req remote-ip)
-                                   r-unsynced (relay/extract-authenticated-relay-poll-source {} unsynced-req remote-ip)
-                                   r-forged (relay/extract-authenticated-relay-poll-source {} forged-req remote-ip)
-                                   r-stale (relay/extract-authenticated-relay-poll-source {} stale-ts-req remote-ip)
-                                   r-zero-ts (relay/extract-authenticated-relay-poll-source {} zero-ts-req remote-ip)
-                                   r-ancient (relay/extract-authenticated-relay-poll-source {} ancient-req remote-ip)
-                                   r-replay (relay/extract-authenticated-relay-poll-source used-state skew-req remote-ip)
+(defspec ^{:doc "validly signed v2 polls with transient unsynced/bounded-skew epochs stay in principal bucket while forged/replayed/stale/ancient fail closed"}
+  extract-authenticated-relay-poll-source-epoch-skew-isolation-test
+  40
+  (let [kp (crypto/generate-keypair)
+        pk-hex (fressian/bytes->hex (:public kp))
+        priv (:private kp)
+        now-ms 1798251000000
+        remote-ip "198.51.100.77"]
+    (prop/for-all [srv-ep (gen/choose 2000 400000)
+                   skew (gen/choose (inc relay/default-max-poll-skew-epochs) 400)
+                   nonce-num (gen/choose 1 1000000)]
+                  (let [poll-ep (- srv-ep skew)
+                        nonce (str "nonce-" nonce-num)
+                        sig (relay/sign-poll-request
+                             priv {:pubkey pk-hex :since-seq 0 :poll-epoch poll-ep :nonce nonce})
+                        skew-req {:type :relay-poll :pubkey pk-hex :since-seq 0
+                                  :poll-epoch poll-ep :current-epoch srv-ep
+                                  :timestamp-ms now-ms :now-ms now-ms
+                                  :nonce nonce :signature sig}
+                        unsynced-req (assoc skew-req :current-epoch 0)
+                        forged-req (assoc skew-req :signature (apply str (repeat 128 "0")))
+                        stale-ts-req (assoc skew-req :timestamp-ms (- now-ms 600000))
+                        zero-ts-req (assoc skew-req :timestamp-ms 0)
+                        ancient-ep 1
+                        ancient-sig (relay/sign-poll-request
+                                     priv {:pubkey pk-hex :since-seq 0 :poll-epoch ancient-ep :nonce (str "anc-" nonce-num)})
+                        ancient-req (assoc skew-req :poll-epoch ancient-ep :nonce (str "anc-" nonce-num) :signature ancient-sig)
+                        used-state {:relay-id "relay-default"
+                                    :used-poll-nonces-v2 {[pk-hex :poll-v2 "relay-default" nonce] srv-ep}}
+                        r-skew (relay/extract-authenticated-relay-poll-source {} skew-req remote-ip)
+                        r-unsynced (relay/extract-authenticated-relay-poll-source {} unsynced-req remote-ip)
+                        r-forged (relay/extract-authenticated-relay-poll-source {} forged-req remote-ip)
+                        r-stale (relay/extract-authenticated-relay-poll-source {} stale-ts-req remote-ip)
+                        r-zero-ts (relay/extract-authenticated-relay-poll-source {} zero-ts-req remote-ip)
+                        r-ancient (relay/extract-authenticated-relay-poll-source {} ancient-req remote-ip)
+                        r-replay (relay/extract-authenticated-relay-poll-source used-state skew-req remote-ip)
                                    ;; Verify downstream reduce-relay STILL rejects skewed/unsynced (zero auth bypass!)
-                                   d-skew (relay/reduce-relay (relay/init-relay-state) skew-req)
-                                   d-unsync (relay/reduce-relay (relay/init-relay-state) unsynced-req)]
-                               (and (true? (:authenticated? r-skew))
-                                    (= :zero-burn-relay-authenticated (:traffic-class r-skew))
-                                    (= (str "principal:" pk-hex) (:source-id r-skew))
-                                    (true? (:authenticated? r-unsynced))
-                                    (= :zero-burn-relay-authenticated (:traffic-class r-unsynced))
-                                    (= (str "principal:" pk-hex) (:source-id r-unsynced))
-                                    (false? (:authenticated? r-forged))
-                                    (= remote-ip (:source-id r-forged))
-                                    (false? (:authenticated? r-stale))
-                                    (= remote-ip (:source-id r-stale))
-                                    (false? (:authenticated? r-zero-ts))
-                                    (= remote-ip (:source-id r-zero-ts))
-                                    (false? (:authenticated? r-ancient))
-                                    (= remote-ip (:source-id r-ancient))
-                                    (false? (:authenticated? r-replay))
-                                    (= remote-ip (:source-id r-replay))
-                                    (false? (:ok? d-skew))
-                                    (= :poll-skew-exceeded (:error d-skew))
-                                    (false? (:ok? d-unsync))
-                                    (= :poll-epoch-unsynced (:error d-unsync))))))]
-      (is (:pass? res) (pr-str res)))))
+                        d-skew (relay/reduce-relay (relay/init-relay-state) skew-req)
+                        d-unsync (relay/reduce-relay (relay/init-relay-state) unsynced-req)]
+                    (and (true? (:authenticated? r-skew))
+                         (= :zero-burn-relay-authenticated (:traffic-class r-skew))
+                         (= (str "principal:" pk-hex) (:source-id r-skew))
+                         (true? (:authenticated? r-unsynced))
+                         (= :zero-burn-relay-authenticated (:traffic-class r-unsynced))
+                         (= (str "principal:" pk-hex) (:source-id r-unsynced))
+                         (false? (:authenticated? r-forged))
+                         (= remote-ip (:source-id r-forged))
+                         (false? (:authenticated? r-stale))
+                         (= remote-ip (:source-id r-stale))
+                         (false? (:authenticated? r-zero-ts))
+                         (= remote-ip (:source-id r-zero-ts))
+                         (false? (:authenticated? r-ancient))
+                         (= remote-ip (:source-id r-ancient))
+                         (false? (:authenticated? r-replay))
+                         (= remote-ip (:source-id r-replay))
+                         (false? (:ok? d-skew))
+                         (= :poll-skew-exceeded (:error d-skew))
+                         (false? (:ok? d-unsync))
+                         (= :poll-epoch-unsynced (:error d-unsync)))))))
 
 (deftest should-fallback-and-retry-after-invariants-test
   (testing "compute-defense-retry-after returns bounded positive retry-after-ms and retry-after-sec"
@@ -882,25 +876,23 @@
       (is (= 300000 (:retry-after-ms cap-r)))
       (is (= 300 (:retry-after-sec cap-r))))))
 
-(deftest resolve-passthrough-client-ip-test
-  (testing "loopback passthrough resolves real client IP by local port; non-loopback ignores map and strips ::ffff:"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [port (gen/choose 1024 65535)
-                              o1 (gen/choose 1 223)
-                              o2 (gen/choose 0 255)
-                              o3 (gen/choose 0 255)
-                              o4 (gen/choose 1 254)]
-                             (let [real-ip (str o1 "." o2 "." o3 "." o4)
-                                   fwd {port (str "::ffff:" real-ip)}]
-                               (and (= real-ip (server-shared/resolve-passthrough-client-ip "127.0.0.1" port fwd))
-                                    (= real-ip (server-shared/resolve-passthrough-client-ip "::ffff:127.0.0.1" port fwd))
-                                    (= real-ip (server-shared/resolve-passthrough-client-ip "::1" port fwd))
-                                    (= "127.0.0.1" (server-shared/resolve-passthrough-client-ip "127.0.0.1" (inc port) fwd))
-                                    (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "198.51.100.9" port fwd))
-                                    (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "::ffff:198.51.100.9" port fwd))
-                                    (= "unknown" (server-shared/resolve-passthrough-client-ip nil port fwd))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "loopback passthrough resolves real client IP by local port; non-loopback ignores map and strips ::ffff:"}
+  resolve-passthrough-client-ip-test
+  50
+  (prop/for-all [port (gen/choose 1024 65535)
+                 o1 (gen/choose 1 223)
+                 o2 (gen/choose 0 255)
+                 o3 (gen/choose 0 255)
+                 o4 (gen/choose 1 254)]
+                (let [real-ip (str o1 "." o2 "." o3 "." o4)
+                      fwd {port (str "::ffff:" real-ip)}]
+                  (and (= real-ip (server-shared/resolve-passthrough-client-ip "127.0.0.1" port fwd))
+                       (= real-ip (server-shared/resolve-passthrough-client-ip "::ffff:127.0.0.1" port fwd))
+                       (= real-ip (server-shared/resolve-passthrough-client-ip "::1" port fwd))
+                       (= "127.0.0.1" (server-shared/resolve-passthrough-client-ip "127.0.0.1" (inc port) fwd))
+                       (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "198.51.100.9" port fwd))
+                       (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "::ffff:198.51.100.9" port fwd))
+                       (= "unknown" (server-shared/resolve-passthrough-client-ip nil port fwd))))))
 
 ;; Graduated from d82_bip039_wave_e_rpc_over_relay_test.cljc (Wave 9B)
 ;; =============================================================================

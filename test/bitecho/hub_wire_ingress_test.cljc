@@ -16,7 +16,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]

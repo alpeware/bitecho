@@ -6,7 +6,8 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.index.datalog :as didx]
             [clojure.string :as str]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datalog.btree :as btree]
@@ -17,53 +18,50 @@
   #{:ephemeral-priv :ratchet :pq-secret-key :handshake-state
     :tx-key :rx-key :offer-nonce :privkey :group-key-bytes})
 
-(deftest prop-bounties-and-governance-projections-equivalence-test
-  (testing "BIP-034 PR 3 (Rule 1): derived bounty & BIP projections match native maps across upsert/retract and dual key normalization"
-    (let [gen-bounty-op
-          (gen/one-of
-           [(gen/tuple (gen/return :upsert)
-                       (gen/elements ["bitecho.org/dev" "bitecho.org/lab-01"])
-                       (gen/elements ["b1" "b2" "b3"])
-                       (gen/elements [:open :claimed :settled :refunded])
-                       (gen/choose 10 5000)
-                       (gen/elements ["aabb" "ccdd"])
-                       gen/boolean)
-            (gen/tuple (gen/return :retract)
-                       (gen/elements ["bitecho.org/dev" "bitecho.org/lab-01"])
-                       (gen/elements ["b1" "b2" "b3"]))])
-          res (tc/quick-check
-               40
-               (prop/for-all [ops (gen/vector gen-bounty-op 1 18)]
-                             (let [{:keys [ri ref]}
-                                   (reduce
-                                    (fn [{:keys [ri ref]} op]
-                                      (if (= :upsert (first op))
-                                        (let [[_ sub bid status amt creator esc?] op]
-                                          {:ri (didx/upsert-bounty ri sub bid
-                                                                   {:status status
-                                                                    :amount amt
-                                                                    :creator creator
-                                                                    :escrowed? esc?})
-                                           :ref (assoc ref [sub bid]
-                                                       {:bounty/key [sub bid]
-                                                        :bounty/id bid
-                                                        :bounty/subnet sub
-                                                        :bounty/status status
-                                                        :bounty/amount (long amt)
-                                                        :bounty/creator (str/lower-case creator)
-                                                        :bounty/escrowed? (boolean esc?)
-                                                        :bounty/scope :subnet-only})})
-                                        (let [[_ sub bid] op]
-                                          {:ri (didx/retract-bounty ri sub bid)
-                                           :ref (dissoc ref [sub bid])})))
-                                    {:ri (didx/init-read-index) :ref {}}
-                                    ops)
-                                   all-got (didx/query-bounties ri {})
-                                   open-got (didx/query-bounties ri {:status :open})
-                                   open-exp (set (filter #(= :open (:bounty/status %)) (vals ref)))]
-                               (and (= (set (vals ref)) (set all-got))
-                                    (= open-exp (set open-got))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "BIP-034 PR 3 (Rule 1): derived bounty & BIP projections match native maps across upsert/retract and dual key normalization"}
+  prop-bounties-and-governance-projections-equivalence-test
+  40
+  (let [gen-bounty-op (gen/one-of
+                       [(gen/tuple (gen/return :upsert)
+                                   (gen/elements ["bitecho.org/dev" "bitecho.org/lab-01"])
+                                   (gen/elements ["b1" "b2" "b3"])
+                                   (gen/elements [:open :claimed :settled :refunded])
+                                   (gen/choose 10 5000)
+                                   (gen/elements ["aabb" "ccdd"])
+                                   gen/boolean)
+                        (gen/tuple (gen/return :retract)
+                                   (gen/elements ["bitecho.org/dev" "bitecho.org/lab-01"])
+                                   (gen/elements ["b1" "b2" "b3"]))])]
+    (prop/for-all [ops (gen/vector gen-bounty-op 1 18)]
+                  (let [{:keys [ri ref]}
+                        (reduce
+                         (fn [{:keys [ri ref]} op]
+                           (if (= :upsert (first op))
+                             (let [[_ sub bid status amt creator esc?] op]
+                               {:ri (didx/upsert-bounty ri sub bid
+                                                        {:status status
+                                                         :amount amt
+                                                         :creator creator
+                                                         :escrowed? esc?})
+                                :ref (assoc ref [sub bid]
+                                            {:bounty/key [sub bid]
+                                             :bounty/id bid
+                                             :bounty/subnet sub
+                                             :bounty/status status
+                                             :bounty/amount (long amt)
+                                             :bounty/creator (str/lower-case creator)
+                                             :bounty/escrowed? (boolean esc?)
+                                             :bounty/scope :subnet-only})})
+                             (let [[_ sub bid] op]
+                               {:ri (didx/retract-bounty ri sub bid)
+                                :ref (dissoc ref [sub bid])})))
+                         {:ri (didx/init-read-index) :ref {}}
+                         ops)
+                        all-got (didx/query-bounties ri {})
+                        open-got (didx/query-bounties ri {:status :open})
+                        open-exp (set (filter #(= :open (:bounty/status %)) (vals ref)))]
+                    (and (= (set (vals ref)) (set all-got))
+                         (= open-exp (set open-got)))))))
 
 (deftest directory-and-governance-and-sessions-secrets-guard-test
   (testing "BIP-034 PR 3: directory prefix/domain/reverse-pubkey lookup, governance BIP queries, and metadata-only sessions secrets boundary"

@@ -15,7 +15,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.data.json :as json]
             [clojure.string :as str]

@@ -10,7 +10,7 @@
             [bitecho.hub.persistence :as hub-pers]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.state-machine :as sm]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])

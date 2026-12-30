@@ -7,7 +7,8 @@
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -25,54 +26,52 @@
            :seq seq-num
            :events events}}))
 
-(deftest prop-pinned-live-actor-fold-and-datalog-query-test
-  (testing "live-fold-pinned-actor-logs matches tracker/fold-actor-logs and executes clj-datalog queries"
-    (let [gen-event (fn [actor-kw]
-                      (gen/let [idx (gen/choose 1 40)
-                                state (gen/elements [:open :implementing :closed :queued])
-                                pri (gen/elements [:p0 :p1 :p2])]
-                        {:event-id (str (name actor-kw) "-" idx)
-                         :ts-ms (+ 1797300000000 (* idx 1000))
-                         :op :upsert
-                         :item-id (str "ITEM-" idx)
-                         :fields {:title (str "Title " idx)
-                                  :kind :bug
-                                  :priority pri
-                                  :group :g5
-                                  :owner actor-kw
-                                  :state state
-                                  :simon-go? true
-                                  :waiting-on (if (= state :open) #{:simon} #{})
-                                  :blocked-by #{}
-                                  :blocking-gates []
-                                  :evidence {:commit "abc1234"}
-                                  :next-action "Act"}}))
-          res (tc/quick-check
-               40
-               (prop/for-all [ax-ev (gen/vector (gen-event :axiom) 0 5)
-                              lu-ev (gen/vector (gen-event :lumen) 0 5)
-                              nx-ev (gen/vector (gen-event :nexus) 0 5)
-                              vc-ev (gen/vector (gen-event :vector) 0 5)]
-                             (let [entries [(make-fetched-actor-entry :axiom 10 ax-ev)
-                                            (make-fetched-actor-entry :lumen 12 lu-ev)
-                                            (make-fetched-actor-entry :nexus 14 nx-ev)
-                                            (make-fetched-actor-entry :vector 16 vc-ev)]
-                                   direct (:snapshot (tracker/fold-actor-logs (mapv :log entries)))
-                                   q '[:find ?id :where [?e :tracker/open? true] [?e :tracker/id ?id]]
-                                   live (td/live-fold-pinned-actor-logs
-                                         entries
-                                         {:pinned-pubkeys pinned-pks
-                                          :query q
-                                          :now-ms 1797350000000})
-                                   direct-open-ids (set (map :item-id (remove #(contains? td/terminal-states (:state %)) (:items direct))))
-                                   queried-ids (set (map first (:query-rows live)))]
-                               (and (true? (:ok? live))
-                                    (= (count (:items direct)) (count (get-in live [:snapshot :items])))
-                                    (= direct-open-ids queried-ids)
-                                    (= 4 (count (:actor-freshness live)))
-                                    (every? :verified? (vals (:actor-freshness live)))
-                                    (empty? (remove #(= :warning (:severity %)) (:diagnostics live)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "live-fold-pinned-actor-logs matches tracker/fold-actor-logs and executes clj-datalog queries"}
+  prop-pinned-live-actor-fold-and-datalog-query-test
+  40
+  (let [gen-event (fn [actor-kw]
+                    (gen/let [idx (gen/choose 1 40)
+                              state (gen/elements [:open :implementing :closed :queued])
+                              pri (gen/elements [:p0 :p1 :p2])]
+                      {:event-id (str (name actor-kw) "-" idx)
+                       :ts-ms (+ 1797300000000 (* idx 1000))
+                       :op :upsert
+                       :item-id (str "ITEM-" idx)
+                       :fields {:title (str "Title " idx)
+                                :kind :bug
+                                :priority pri
+                                :group :g5
+                                :owner actor-kw
+                                :state state
+                                :simon-go? true
+                                :waiting-on (if (= state :open) #{:simon} #{})
+                                :blocked-by #{}
+                                :blocking-gates []
+                                :evidence {:commit "abc1234"}
+                                :next-action "Act"}}))]
+    (prop/for-all [ax-ev (gen/vector (gen-event :axiom) 0 5)
+                   lu-ev (gen/vector (gen-event :lumen) 0 5)
+                   nx-ev (gen/vector (gen-event :nexus) 0 5)
+                   vc-ev (gen/vector (gen-event :vector) 0 5)]
+                  (let [entries [(make-fetched-actor-entry :axiom 10 ax-ev)
+                                 (make-fetched-actor-entry :lumen 12 lu-ev)
+                                 (make-fetched-actor-entry :nexus 14 nx-ev)
+                                 (make-fetched-actor-entry :vector 16 vc-ev)]
+                        direct (:snapshot (tracker/fold-actor-logs (mapv :log entries)))
+                        q '[:find ?id :where [?e :tracker/open? true] [?e :tracker/id ?id]]
+                        live (td/live-fold-pinned-actor-logs
+                              entries
+                              {:pinned-pubkeys pinned-pks
+                               :query q
+                               :now-ms 1797350000000})
+                        direct-open-ids (set (map :item-id (remove #(contains? td/terminal-states (:state %)) (:items direct))))
+                        queried-ids (set (map first (:query-rows live)))]
+                    (and (true? (:ok? live))
+                         (= (count (:items direct)) (count (get-in live [:snapshot :items])))
+                         (= direct-open-ids queried-ids)
+                         (= 4 (count (:actor-freshness live)))
+                         (every? :verified? (vals (:actor-freshness live)))
+                         (empty? (remove #(= :warning (:severity %)) (:diagnostics live))))))))
 
 (deftest pinned-live-fold-fail-closed-security-test
   (testing "rejects mismatched authority pubkey, spoofed inner :actor, and monotonic seq rollback with counted :diagnose"
@@ -543,77 +542,75 @@
                                  (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :axiom "plans/tracker/actors/axiom.edn"
                                                                 {:fetch-artifact-fn fetch-fn :now-ms 1797350000100}))))))))
 
-(deftest prop-tracker-blocked-by-dangling-and-cycle-fail-closed-test
-  (testing "Valid DAGs emit zero graph errors; dangling :blocked-by refs and cycles emit fail-closed diagnostics"
-    (let [gen-dag-size (gen/choose 2 8)
-          res (tc/quick-check
-               50
-               (prop/for-all [n gen-dag-size
-                              mode (gen/elements [:valid-dag :dangling-ref :cycle-2 :cycle-3 :dangling-milestone-ref])]
-                             (let [ids (mapv #(str "ITEM-" %) (range n))
-                                   base-events
-                                   (mapv (fn [i]
-                                           {:event-id (str "ev-" i)
-                                            :ts-ms (+ 1000 i)
-                                            :op :upsert
-                                            :item-id (nth ids i)
-                                            :fields (cond-> {:title (str "Item " i)
-                                                             :kind :gap
-                                                             :state :open
-                                                             :priority :p0
-                                                             :owner :nexus}
-                                                      (pos? i)
-                                                      (assoc :blocked-by #{(nth ids (dec i))}))})
-                                         (range n))
-                                   events
-                                   (case mode
-                                     :valid-dag base-events
-                                     :dangling-ref
-                                     (conj base-events
-                                           {:event-id "ev-dangling"
-                                            :ts-ms 9000
-                                            :op :upsert
-                                            :item-id "MILESTONE-TESTNET"
-                                            :fields {:title "Testnet Milestone"
-                                                     :kind :wave
-                                                     :state :implementing
-                                                     :priority :p0
-                                                     :owner :axiom
-                                                     :blocked-by #{(first ids) "NON-EXISTENT-P0"}}})
-                                     :cycle-2
-                                     (update-in base-events [0 :fields :blocked-by] (fnil conj #{}) (nth ids 1))
-                                     :cycle-3
-                                     (let [hi (min (dec n) 2)]
-                                       (update-in base-events [0 :fields :blocked-by] (fnil conj #{}) (nth ids hi)))
-                                     :dangling-milestone-ref
-                                     (conj base-events
-                                           {:event-id "ev-ms-warn"
-                                            :ts-ms 9000
-                                            :op :upsert
-                                            :item-id "MILESTONE-TESTNET"
-                                            :fields {:title "Testnet Milestone"
-                                                     :kind :wave
-                                                     :state :implementing
-                                                     :priority :p0
-                                                     :owner :axiom
-                                                     :blocked-by #{(first ids)}
-                                                     :milestone-refs {:p1 #{"MISSING-P1"}}}}))
-                                   {:keys [diagnostics]} (tracker/fold-actor-logs
-                                                          [{:schema "bitecho/tracker-actor-log-v1"
-                                                            :actor :nexus
-                                                            :seq 1
-                                                            :events events}])
-                                   hard-reasons (set (keep #(when-not (= :warning (:severity %)) (:reason %)) diagnostics))
-                                   warn-reasons (set (keep #(when (= :warning (:severity %)) (:reason %)) diagnostics))]
-                               (case mode
-                                 :valid-dag (and (not (contains? hard-reasons :dangling-blocked-by-ref))
-                                                 (not (contains? hard-reasons :blocked-by-cycle)))
-                                 :dangling-ref (contains? hard-reasons :dangling-blocked-by-ref)
-                                 :cycle-2 (contains? hard-reasons :blocked-by-cycle)
-                                 :cycle-3 (contains? hard-reasons :blocked-by-cycle)
-                                 :dangling-milestone-ref (and (empty? hard-reasons)
-                                                              (contains? warn-reasons :dangling-milestone-ref))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Valid DAGs emit zero graph errors; dangling :blocked-by refs and cycles emit fail-closed diagnostics"}
+  prop-tracker-blocked-by-dangling-and-cycle-fail-closed-test
+  50
+  (let [gen-dag-size (gen/choose 2 8)]
+    (prop/for-all [n gen-dag-size
+                   mode (gen/elements [:valid-dag :dangling-ref :cycle-2 :cycle-3 :dangling-milestone-ref])]
+                  (let [ids (mapv #(str "ITEM-" %) (range n))
+                        base-events
+                        (mapv (fn [i]
+                                {:event-id (str "ev-" i)
+                                 :ts-ms (+ 1000 i)
+                                 :op :upsert
+                                 :item-id (nth ids i)
+                                 :fields (cond-> {:title (str "Item " i)
+                                                  :kind :gap
+                                                  :state :open
+                                                  :priority :p0
+                                                  :owner :nexus}
+                                           (pos? i)
+                                           (assoc :blocked-by #{(nth ids (dec i))}))})
+                              (range n))
+                        events
+                        (case mode
+                          :valid-dag base-events
+                          :dangling-ref
+                          (conj base-events
+                                {:event-id "ev-dangling"
+                                 :ts-ms 9000
+                                 :op :upsert
+                                 :item-id "MILESTONE-TESTNET"
+                                 :fields {:title "Testnet Milestone"
+                                          :kind :wave
+                                          :state :implementing
+                                          :priority :p0
+                                          :owner :axiom
+                                          :blocked-by #{(first ids) "NON-EXISTENT-P0"}}})
+                          :cycle-2
+                          (update-in base-events [0 :fields :blocked-by] (fnil conj #{}) (nth ids 1))
+                          :cycle-3
+                          (let [hi (min (dec n) 2)]
+                            (update-in base-events [0 :fields :blocked-by] (fnil conj #{}) (nth ids hi)))
+                          :dangling-milestone-ref
+                          (conj base-events
+                                {:event-id "ev-ms-warn"
+                                 :ts-ms 9000
+                                 :op :upsert
+                                 :item-id "MILESTONE-TESTNET"
+                                 :fields {:title "Testnet Milestone"
+                                          :kind :wave
+                                          :state :implementing
+                                          :priority :p0
+                                          :owner :axiom
+                                          :blocked-by #{(first ids)}
+                                          :milestone-refs {:p1 #{"MISSING-P1"}}}}))
+                        {:keys [diagnostics]} (tracker/fold-actor-logs
+                                               [{:schema "bitecho/tracker-actor-log-v1"
+                                                 :actor :nexus
+                                                 :seq 1
+                                                 :events events}])
+                        hard-reasons (set (keep #(when-not (= :warning (:severity %)) (:reason %)) diagnostics))
+                        warn-reasons (set (keep #(when (= :warning (:severity %)) (:reason %)) diagnostics))]
+                    (case mode
+                      :valid-dag (and (not (contains? hard-reasons :dangling-blocked-by-ref))
+                                      (not (contains? hard-reasons :blocked-by-cycle)))
+                      :dangling-ref (contains? hard-reasons :dangling-blocked-by-ref)
+                      :cycle-2 (contains? hard-reasons :blocked-by-cycle)
+                      :cycle-3 (contains? hard-reasons :blocked-by-cycle)
+                      :dangling-milestone-ref (and (empty? hard-reasons)
+                                                   (contains? warn-reasons :dangling-milestone-ref)))))))
 
 (deftest milestone-summary-and-markdown-renderer-test
   (testing "MILESTONE-TESTNET renders top-of-file critical-path progress, ready/blocked P0s, and P1-P3 ref counts"

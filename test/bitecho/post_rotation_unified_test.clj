@@ -21,9 +21,9 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -35,43 +35,41 @@
 ;; Part 1: Pure Idempotent Ledger Migration (`INV-C1` Δ=0)
 ;; =============================================================================
 
-(deftest migrate-rotated-ledger-accounts-generative-invariants
-  (testing "test.check: idempotent, INV-C1 supply-conserving, removes prev-ids, preserves max seq & winning deps"
-    (let [res (tc/quick-check
-               25
-               (prop/for-all
-                [prev-bal (gen/choose 0 500000)
-                 new-bal (gen/choose 0 500000)
-                 other-bal (gen/choose 0 500000)
-                 prev-seq (gen/choose 0 50)
-                 new-seq (gen/choose 0 50)
-                 has-existing-new? gen/boolean]
-                (let [id (make-rotated-identity (str "rot-" prev-bal "-" prev-seq) 100)
-                      other-pk (basalt/bytes->hex (:public (crypto/generate-keypair)))
-                      prev-deps (if (pos? prev-seq) [(str "prev-tx-" prev-seq)] [])
-                      new-deps (if (pos? new-seq) [(str "new-tx-" new-seq)] [])
-                      base-ledger (cond-> {(:ed-pub-hex id) (account/map->AccountState {:balance prev-bal :seq prev-seq :deps prev-deps})
-                                           other-pk (account/map->AccountState {:balance other-bal :seq 1 :deps ["other-tx"]})}
-                                    has-existing-new?
-                                    (assoc (:principal-id id) (account/map->AccountState {:balance new-bal :seq new-seq :deps new-deps})))
-                      expected-total (+ prev-bal (if has-existing-new? new-bal 0) other-bal)
-                      reg (:registry (principal/apply-rotation-binding
-                                      (principal/init-rotation-registry)
-                                      (:rotation-record id)
-                                      stub-dsa))
-                      st0 {:ledger base-ledger :rotation-registry reg}
-                      st1 (sm/migrate-rotated-ledger-accounts st0)
-                      st2 (sm/migrate-rotated-ledger-accounts st1)
-                      total-after (reduce + 0 (map (comp :balance val) (:ledger st1)))
-                      migrated-acct (get-in st1 [:ledger (:principal-id id)])
-                      expected-seq (if has-existing-new? (max prev-seq new-seq) prev-seq)]
-                  (and (= st1 st2)
-                       (= expected-total total-after)
-                       (not (contains? (:ledger st1) (:ed-pub-hex id)))
-                       (= (+ prev-bal (if has-existing-new? new-bal 0)) (:balance migrated-acct))
-                       (= expected-seq (:seq migrated-acct))
-                       (= other-bal (get-in st1 [:ledger other-pk :balance]))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "test.check: idempotent, INV-C1 supply-conserving, removes prev-ids, preserves max seq & winning deps"}
+  migrate-rotated-ledger-accounts-generative-invariants
+  25
+  (prop/for-all
+   [prev-bal (gen/choose 0 500000)
+    new-bal (gen/choose 0 500000)
+    other-bal (gen/choose 0 500000)
+    prev-seq (gen/choose 0 50)
+    new-seq (gen/choose 0 50)
+    has-existing-new? gen/boolean]
+   (let [id (make-rotated-identity (str "rot-" prev-bal "-" prev-seq) 100)
+         other-pk (basalt/bytes->hex (:public (crypto/generate-keypair)))
+         prev-deps (if (pos? prev-seq) [(str "prev-tx-" prev-seq)] [])
+         new-deps (if (pos? new-seq) [(str "new-tx-" new-seq)] [])
+         base-ledger (cond-> {(:ed-pub-hex id) (account/map->AccountState {:balance prev-bal :seq prev-seq :deps prev-deps})
+                              other-pk (account/map->AccountState {:balance other-bal :seq 1 :deps ["other-tx"]})}
+                       has-existing-new?
+                       (assoc (:principal-id id) (account/map->AccountState {:balance new-bal :seq new-seq :deps new-deps})))
+         expected-total (+ prev-bal (if has-existing-new? new-bal 0) other-bal)
+         reg (:registry (principal/apply-rotation-binding
+                         (principal/init-rotation-registry)
+                         (:rotation-record id)
+                         stub-dsa))
+         st0 {:ledger base-ledger :rotation-registry reg}
+         st1 (sm/migrate-rotated-ledger-accounts st0)
+         st2 (sm/migrate-rotated-ledger-accounts st1)
+         total-after (reduce + 0 (map (comp :balance val) (:ledger st1)))
+         migrated-acct (get-in st1 [:ledger (:principal-id id)])
+         expected-seq (if has-existing-new? (max prev-seq new-seq) prev-seq)]
+     (and (= st1 st2)
+          (= expected-total total-after)
+          (not (contains? (:ledger st1) (:ed-pub-hex id)))
+          (= (+ prev-bal (if has-existing-new? new-bal 0)) (:balance migrated-acct))
+          (= expected-seq (:seq migrated-acct))
+          (= other-bal (get-in st1 [:ledger other-pk :balance]))))))
 
 (deftest apply-principal-rotation-and-rebind-migrate-ledger
   (let [id (make-rotated-identity "rot-rebind-1" 241251)

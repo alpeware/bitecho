@@ -67,7 +67,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.data.json :as json])
@@ -2261,25 +2261,23 @@
           (is (false? (:ok? res)))
           (is (= :env2-consensus-unverified (:error res))))))))
 
-(deftest wave32a-leader-term-0-pointer-fencing-generative-test
-  (testing "Lexicographic [leader-term seq] ordering handles term 0 cleanly across generative sequences"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all
-                [t0 (gen/elements [0 0 1 2 3])
-                 s0 (gen/choose 1 100)
-                 t1 (gen/elements [0 1 2 3])
-                 s1 (gen/choose 1 100)]
-                (let [p0 {:pointer/leader-term t0 :pointer/seq s0 :pointer/target "a"}
-                      p1 {:pointer/leader-term t1 :pointer/seq s1 :pointer/target "b"}
-                      ord (record/compare-record-order p0 p1 {:principal-type :leader})
-                      cmp (let [ct (compare (long t1) (long t0))]
-                            (if (zero? ct) (compare (long s1) (long s0)) ct))
-                      expected (cond (pos? cmp) :advance
-                                     (neg? cmp) :stale
-                                     :else :equivocation)]
-                  (= ord expected))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+(defspec ^{:doc "Lexicographic [leader-term seq] ordering handles term 0 cleanly across generative sequences"}
+  wave32a-leader-term-0-pointer-fencing-generative-test
+  50
+  (prop/for-all
+   [t0 (gen/elements [0 0 1 2 3])
+    s0 (gen/choose 1 100)
+    t1 (gen/elements [0 1 2 3])
+    s1 (gen/choose 1 100)]
+   (let [p0 {:pointer/leader-term t0 :pointer/seq s0 :pointer/target "a"}
+         p1 {:pointer/leader-term t1 :pointer/seq s1 :pointer/target "b"}
+         ord (record/compare-record-order p0 p1 {:principal-type :leader})
+         cmp (let [ct (compare (long t1) (long t0))]
+               (if (zero? ct) (compare (long s1) (long s0)) ct))
+         expected (cond (pos? cmp) :advance
+                        (neg? cmp) :stale
+                        :else :equivocation)]
+     (= ord expected))))
 
 (deftest wave33-p2-idempotent-same-seq-vs-equivocation-and-regression-test
   (testing "P2: steady-state 60s re-poll (same :seq + identical :domains :envelope-v2) is an idempotent 0-diag no-op"
@@ -4899,37 +4897,35 @@
                                         (= "disabled" (get wire "env2_pin_status"))))))))]
       (is (true? (:pass? res)) (pr-str res)))))
 
-(deftest prop-wave46-server-enforce-rejects-pinned-unicast-allows-unpinned-and-mixed-gossip
-  (testing "Gate G-A: server-shared unconditionally rejects all :rx-v1 frames with :env2-v1-wire-retired and counts :rx-v2"
-    (let [res (tc/quick-check
-               20
-               (prop/for-all [legacy-pk gen-ed25519-spki-hex
-                              pqc-pid gen-echp1-id
-                              unpinned-pk gen-ed25519-spki-hex
-                              ep gen-epoch]
-                             (if (= legacy-pk unpinned-pk)
-                               true
-                               (let [enf-pol {:epoch ep}
-                                     m0 (server-shared/init-server-env2-metrics)
-                                     r-v2 (server-shared/record-server-env2-metric-detailed
-                                           m0 {:type :rx-v2 :peer-id pqc-pid :authenticated? true} enf-pol)
-                                     m1 (:metrics r-v2)
-                                     r-enf (server-shared/record-server-env2-metric-detailed
-                                            m1 {:type :rx-v1 :peer-id legacy-pk :authenticated? true :event-type :sealed-message} enf-pol)
-                                     r-gossip (server-shared/record-server-env2-metric-detailed
-                                               m1 {:type :rx-v1 :peer-id legacy-pk :authenticated? true
-                                                   :event-type :receive-gossip} enf-pol)
-                                     r-unp (server-shared/record-server-env2-metric-detailed
-                                            m1 {:type :rx-v1 :peer-id unpinned-pk :authenticated? true :event-type :sealed-message} enf-pol)]
-                                 (and (false? (:downgrade-rejected? r-v2))
-                                      (true? (:downgrade-rejected? r-enf))
-                                      (= 1 (:env2-rejected-count (:metrics r-enf)))
-                                      (= :env2-v1-wire-retired (get-in r-enf [:downgrade-diag :reason]))
-                                      (true? (:downgrade-rejected? r-gossip))
-                                      (= 1 (:env2-rejected-count (:metrics r-gossip)))
-                                      (true? (:downgrade-rejected? r-unp))
-                                      (= 1 (:env2-rejected-count (:metrics r-unp))))))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+(defspec ^{:doc "Gate G-A: server-shared unconditionally rejects all :rx-v1 frames with :env2-v1-wire-retired and counts :rx-v2"}
+  prop-wave46-server-enforce-rejects-pinned-unicast-allows-unpinned-and-mixed-gossip
+  20
+  (prop/for-all [legacy-pk gen-ed25519-spki-hex
+                 pqc-pid gen-echp1-id
+                 unpinned-pk gen-ed25519-spki-hex
+                 ep gen-epoch]
+                (if (= legacy-pk unpinned-pk)
+                  true
+                  (let [enf-pol {:epoch ep}
+                        m0 (server-shared/init-server-env2-metrics)
+                        r-v2 (server-shared/record-server-env2-metric-detailed
+                              m0 {:type :rx-v2 :peer-id pqc-pid :authenticated? true} enf-pol)
+                        m1 (:metrics r-v2)
+                        r-enf (server-shared/record-server-env2-metric-detailed
+                               m1 {:type :rx-v1 :peer-id legacy-pk :authenticated? true :event-type :sealed-message} enf-pol)
+                        r-gossip (server-shared/record-server-env2-metric-detailed
+                                  m1 {:type :rx-v1 :peer-id legacy-pk :authenticated? true
+                                      :event-type :receive-gossip} enf-pol)
+                        r-unp (server-shared/record-server-env2-metric-detailed
+                               m1 {:type :rx-v1 :peer-id unpinned-pk :authenticated? true :event-type :sealed-message} enf-pol)]
+                    (and (false? (:downgrade-rejected? r-v2))
+                         (true? (:downgrade-rejected? r-enf))
+                         (= 1 (:env2-rejected-count (:metrics r-enf)))
+                         (= :env2-v1-wire-retired (get-in r-enf [:downgrade-diag :reason]))
+                         (true? (:downgrade-rejected? r-gossip))
+                         (= 1 (:env2-rejected-count (:metrics r-gossip)))
+                         (true? (:downgrade-rejected? r-unp))
+                         (= 1 (:env2-rejected-count (:metrics r-unp))))))))
 
 (deftest prop-wave46-light-node-wire-ingress-enforces-pinned-unicast-downgrade
   (testing "Gate G-A: Light-node hub/wire-ingress unconditionally drops ALL :v 1 agent wire frames with :env2-v1-wire-retired"
@@ -5002,38 +4998,36 @@
   (gen/fmap (fn [[a b c d]] (str a "." b "." c "." d))
             (gen/tuple (gen/choose 1 223) (gen/choose 0 255) (gen/choose 0 255) (gen/choose 1 254))))
 
-(deftest pre-auth-cookie-ch1-hash-binding-generative-test
-  (testing "compute/verify-pre-auth-cookie bind optional ch1-hash-hex, preserve backward compat, and fail closed on mismatch"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [secret gen-hex-16
-                              ip gen-ipv4
-                              other-ip gen-ipv4
-                              ch1-a gen-hex-16
-                              ch1-b gen-hex-16
-                              now-ms (gen/choose 100000 900000000)]
-                             (let [win 30000
-                                   c-legacy (defense/compute-pre-auth-cookie secret ip now-ms win)
-                                   c-nil (defense/compute-pre-auth-cookie secret ip now-ms win nil)
-                                   c-a (defense/compute-pre-auth-cookie secret ip now-ms win ch1-a)]
-                               (and (= 32 (count c-legacy))
-                                    (= c-legacy c-nil)
-                                    (defense/verify-pre-auth-cookie secret ip c-legacy now-ms win)
-                                    (defense/verify-pre-auth-cookie secret ip c-a now-ms win ch1-a)
+(defspec ^{:doc "compute/verify-pre-auth-cookie bind optional ch1-hash-hex, preserve backward compat, and fail closed on mismatch"}
+  pre-auth-cookie-ch1-hash-binding-generative-test
+  50
+  (prop/for-all [secret gen-hex-16
+                 ip gen-ipv4
+                 other-ip gen-ipv4
+                 ch1-a gen-hex-16
+                 ch1-b gen-hex-16
+                 now-ms (gen/choose 100000 900000000)]
+                (let [win 30000
+                      c-legacy (defense/compute-pre-auth-cookie secret ip now-ms win)
+                      c-nil (defense/compute-pre-auth-cookie secret ip now-ms win nil)
+                      c-a (defense/compute-pre-auth-cookie secret ip now-ms win ch1-a)]
+                  (and (= 32 (count c-legacy))
+                       (= c-legacy c-nil)
+                       (defense/verify-pre-auth-cookie secret ip c-legacy now-ms win)
+                       (defense/verify-pre-auth-cookie secret ip c-a now-ms win ch1-a)
                         ;; Graceful bucket boundary rotation (+1 bucket still valid)
-                                    (defense/verify-pre-auth-cookie secret ip c-a (+ now-ms win) win ch1-a)
+                       (defense/verify-pre-auth-cookie secret ip c-a (+ now-ms win) win ch1-a)
                         ;; Expired (+2 buckets) fails closed
-                                    (not (defense/verify-pre-auth-cookie secret ip c-a (+ now-ms (* 2 win)) win ch1-a))
+                       (not (defense/verify-pre-auth-cookie secret ip c-a (+ now-ms (* 2 win)) win ch1-a))
                         ;; Binding ch1-hash-hex diverges from unbound legacy cookie
-                                    (not= c-legacy c-a)
-                                    (not (defense/verify-pre-auth-cookie secret ip c-legacy now-ms win ch1-a))
+                       (not= c-legacy c-a)
+                       (not (defense/verify-pre-auth-cookie secret ip c-legacy now-ms win ch1-a))
                         ;; Different ch1-hash-hex fails closed
-                                    (or (= ch1-a ch1-b)
-                                        (not (defense/verify-pre-auth-cookie secret ip c-a now-ms win ch1-b)))
+                       (or (= ch1-a ch1-b)
+                           (not (defense/verify-pre-auth-cookie secret ip c-a now-ms win ch1-b)))
                         ;; Different IP fails closed
-                                    (or (= ip other-ip)
-                                        (not (defense/verify-pre-auth-cookie secret other-ip c-a now-ms win ch1-a)))))))]
-      (is (:pass? res) (pr-str res)))))
+                       (or (= ip other-ip)
+                           (not (defense/verify-pre-auth-cookie secret other-ip c-a now-ms win ch1-a)))))))
 
 (deftest evaluate-dtls-pre-auth-cookie-ch1-hash-and-shadow-enforce-test
   (testing "evaluate-dtls-pre-auth-cookie binds :ch1-hash-hex in enforce mode and stays non-blocking in shadow mode"
@@ -7247,34 +7241,31 @@
         (is (= msg-id (get-in unwrapped [:message :message-id])))
         (is (= (vec payload-bs) (vec (get-in unwrapped [:message :payload]))))))))
 
-(deftest wave35b-generative-receive-gossip-roundtrip-prop-test
-  (testing "Generative invariant: arbitrary :receive-gossip payloads & subnets round-trip losslessly over Envelope v2"
-    (let [seat (make-rotated-seat)
-          prop-res
-          (tc/quick-check
-           20
-           (prop/for-all [txt gen/string-ascii
-                          sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/welcome-01" "bitecho.org/dev"])]
-                         (let [payload-bs (fressian/utf8->bytes (str "m:" txt))
-                               sieve-msg (sieve/wrap-message payload-bs (:ed-sk seat) (basalt/hex->bytes (:ed-pk-hex seat)) 0)
-                               msg-id (basalt/bytes->hex (crypto/sha256 payload-bs))
-                               ev {:type :receive-gossip :subnet-id sub :message (assoc sieve-msg :message-id msg-id)}
-                               wrapped (core-mesh/wrap-agent-event-detailed
-                                        ev (:ed-pk-hex seat) (:ed-sk seat) nil
-                                        {:envelope-v2-emit? true
-                                         :mldsa65-signer (:mldsa-signer seat)
-                                         :peer-id "https://ns1.bitecho.org/relay/v1"
-                                         :subnet-subscriber-ids ["https://ns1.bitecho.org/relay/v1"]
-                                         :env2-state {:peer-caps {"https://ns1.bitecho.org/relay/v1" {:min-v 1 :max-v 2}}}
-                                         :epoch 346850})
-                               wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
-                               unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bs {:envelope-v2-read? true :channel :http}))]
-                           (and (= :v2 (:wire-version wrapped))
-                                (= :receive-gossip (:type unwrapped))
-                                (= sub (:subnet-id unwrapped))
-                                (= msg-id (get-in unwrapped [:message :message-id]))
-                                (= (vec payload-bs) (vec (get-in unwrapped [:message :payload])))))))]
-      (is (:pass? prop-res) (pr-str prop-res)))))
+(defspec ^{:doc "Generative invariant: arbitrary :receive-gossip payloads & subnets round-trip losslessly over Envelope v2"}
+  wave35b-generative-receive-gossip-roundtrip-prop-test
+  20
+  (let [seat (make-rotated-seat)]
+    (prop/for-all [txt gen/string-ascii
+                   sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/welcome-01" "bitecho.org/dev"])]
+                  (let [payload-bs (fressian/utf8->bytes (str "m:" txt))
+                        sieve-msg (sieve/wrap-message payload-bs (:ed-sk seat) (basalt/hex->bytes (:ed-pk-hex seat)) 0)
+                        msg-id (basalt/bytes->hex (crypto/sha256 payload-bs))
+                        ev {:type :receive-gossip :subnet-id sub :message (assoc sieve-msg :message-id msg-id)}
+                        wrapped (core-mesh/wrap-agent-event-detailed
+                                 ev (:ed-pk-hex seat) (:ed-sk seat) nil
+                                 {:envelope-v2-emit? true
+                                  :mldsa65-signer (:mldsa-signer seat)
+                                  :peer-id "https://ns1.bitecho.org/relay/v1"
+                                  :subnet-subscriber-ids ["https://ns1.bitecho.org/relay/v1"]
+                                  :env2-state {:peer-caps {"https://ns1.bitecho.org/relay/v1" {:min-v 1 :max-v 2}}}
+                                  :epoch 346850})
+                        wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
+                        unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bs {:envelope-v2-read? true :channel :http}))]
+                    (and (= :v2 (:wire-version wrapped))
+                         (= :receive-gossip (:type unwrapped))
+                         (= sub (:subnet-id unwrapped))
+                         (= msg-id (get-in unwrapped [:message :message-id]))
+                         (= (vec payload-bs) (vec (get-in unwrapped [:message :payload]))))))))
 
 (deftest wave35b-relay-submit-accepts-v2-receive-gossip-and-enforces-rotation-registry-test
   (testing "35B (Vector 1853 H1 / Lumen 668): relay/reduce-relay :relay-submit verifies Envelope v2 :receive-gossip encrypted broadcast, enforces allowlist via server :rotation-registry, and fails closed on mismatch/tamper"
@@ -9627,104 +9618,102 @@
      :pk-hex pk-hex
      :sk-bytes (:private-key dkp)}))
 
-(deftest prop-phase1b-keystore-kem-provision-and-rotate-test
-  (testing "Generative (Rule 1, 50 trials): static hybrid :kem-keys provision, idempotency, monotonic :kem/seq rotation, keybox decapsulation, and fail-closed corruption checks"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all
-                [ed-idx (gen/choose 1 1000)
-                 kem-idx1 (gen/choose 1 1000)
-                 kem-idx2 (gen/choose 1001 2000)]
-                (let [ed-seed (crypto/sha256 (fressian/utf8->bytes (str "ks-ed-" ed-idx)))
-                      ed-kp (crypto/pure-ed25519-keypair ed-seed)
-                      ed-pub (basalt/bytes->hex (:public ed-kp))
-                      pass "passphrase-bip-b-phase1b!"
-                      ks0 (kp/seal-keystore-edn {:pubkey ed-pub
-                                                 :seed-bytes ed-seed
-                                                 :passphrase pass
-                                                 :iterations 100
-                                                 :created-ms 1000
-                                                 :metadata {:fingerprint "fp-1"}})
-                      open0 (kp/open-keystore-edn ks0 pass)
-                      absent-res (kp/open-keystore-kem-keys open0)
-                      x1 (crypto/sha256 (fressian/utf8->bytes (str "x-1-" kem-idx1)))
-                      m1 (fressian/concat-bytes
-                          (crypto/sha256 (fressian/utf8->bytes (str "m-1a-" kem-idx1)))
-                          (crypto/sha256 (fressian/utf8->bytes (str "m-1b-" kem-idx1))))
-                      prov1 (kp/provision-keystore-kem-keys
-                             {:keystore-map ks0
-                              :passphrase pass
-                              :iterations 100
-                              :x25519-seed-bytes x1
-                              :mlkem768-seed-bytes m1})
+(defspec ^{:doc "Generative (Rule 1, 50 trials): static hybrid :kem-keys provision, idempotency, monotonic :kem/seq rotation, keybox decapsulation, and fail-closed corruption checks"}
+  prop-phase1b-keystore-kem-provision-and-rotate-test
+  50
+  (prop/for-all
+   [ed-idx (gen/choose 1 1000)
+    kem-idx1 (gen/choose 1 1000)
+    kem-idx2 (gen/choose 1001 2000)]
+   (let [ed-seed (crypto/sha256 (fressian/utf8->bytes (str "ks-ed-" ed-idx)))
+         ed-kp (crypto/pure-ed25519-keypair ed-seed)
+         ed-pub (basalt/bytes->hex (:public ed-kp))
+         pass "passphrase-bip-b-phase1b!"
+         ks0 (kp/seal-keystore-edn {:pubkey ed-pub
+                                    :seed-bytes ed-seed
+                                    :passphrase pass
+                                    :iterations 100
+                                    :created-ms 1000
+                                    :metadata {:fingerprint "fp-1"}})
+         open0 (kp/open-keystore-edn ks0 pass)
+         absent-res (kp/open-keystore-kem-keys open0)
+         x1 (crypto/sha256 (fressian/utf8->bytes (str "x-1-" kem-idx1)))
+         m1 (fressian/concat-bytes
+             (crypto/sha256 (fressian/utf8->bytes (str "m-1a-" kem-idx1)))
+             (crypto/sha256 (fressian/utf8->bytes (str "m-1b-" kem-idx1))))
+         prov1 (kp/provision-keystore-kem-keys
+                {:keystore-map ks0
+                 :passphrase pass
+                 :iterations 100
+                 :x25519-seed-bytes x1
+                 :mlkem768-seed-bytes m1})
                       ;; Idempotent repeat without :rotate? leaves seq=1 & key identical
-                      prov-idem (kp/provision-keystore-kem-keys
-                                 {:keystore-map (:keystore-map prov1)
-                                  :passphrase pass})
-                      open1 (kp/open-keystore-edn (:keystore-map prov1) pass)
-                      kem1 (kp/open-keystore-kem-keys open1)
+         prov-idem (kp/provision-keystore-kem-keys
+                    {:keystore-map (:keystore-map prov1)
+                     :passphrase pass})
+         open1 (kp/open-keystore-edn (:keystore-map prov1) pass)
+         kem1 (kp/open-keystore-kem-keys open1)
                       ;; Negative: wrong passphrase, partial seeds, bad digest fail closed
-                      bad-pass (kp/provision-keystore-kem-keys {:keystore-map (:keystore-map prov1) :passphrase "wrong"})
-                      partial-meta-open (assoc-in open1 [:metadata] (dissoc (:metadata open1) :mlkem768-seed-hex))
-                      partial-res (kp/open-keystore-kem-keys partial-meta-open)
-                      bad-digest-open (assoc-in open1 [:metadata :kem-keys-pub-sha256] (apply str (repeat 64 "0")))
-                      bad-digest-res (kp/open-keystore-kem-keys bad-digest-open)
+         bad-pass (kp/provision-keystore-kem-keys {:keystore-map (:keystore-map prov1) :passphrase "wrong"})
+         partial-meta-open (assoc-in open1 [:metadata] (dissoc (:metadata open1) :mlkem768-seed-hex))
+         partial-res (kp/open-keystore-kem-keys partial-meta-open)
+         bad-digest-open (assoc-in open1 [:metadata :kem-keys-pub-sha256] (apply str (repeat 64 "0")))
+         bad-digest-res (kp/open-keystore-kem-keys bad-digest-open)
                       ;; Positive: seal epoch keybox to provisioned :kem-keys & decapsulate with :member-keys
-                      steward (make-mldsa65-id (str "stew-" ed-idx))
-                      mk (crypto/sha256 (fressian/utf8->bytes (str "epoch-mk-" kem-idx1)))
-                      bundle-res (sb/seal-epoch-keybox-bundle
-                                  {:subnet-id "bitecho.org/dev"
-                                   :key-epoch 1
-                                   :min-key-epoch 1
-                                   :reason :scheduled
-                                   :epoch-master-key mk
-                                   :stewards [steward]
-                                   :members [(assoc (:kem-keys kem1) :member-id ed-pub)]})
-                      open-box (sb/open-epoch-keybox-bundle
-                                (:bundle bundle-res)
-                                (assoc (:member-keys kem1) :member-id ed-pub)
-                                {:subnet-id "bitecho.org/dev"
-                                 :trusted-stewards [(:principal-id steward)]
-                                 :threshold 1
-                                 :require-pqc? true})
+         steward (make-mldsa65-id (str "stew-" ed-idx))
+         mk (crypto/sha256 (fressian/utf8->bytes (str "epoch-mk-" kem-idx1)))
+         bundle-res (sb/seal-epoch-keybox-bundle
+                     {:subnet-id "bitecho.org/dev"
+                      :key-epoch 1
+                      :min-key-epoch 1
+                      :reason :scheduled
+                      :epoch-master-key mk
+                      :stewards [steward]
+                      :members [(assoc (:kem-keys kem1) :member-id ed-pub)]})
+         open-box (sb/open-epoch-keybox-bundle
+                   (:bundle bundle-res)
+                   (assoc (:member-keys kem1) :member-id ed-pub)
+                   {:subnet-id "bitecho.org/dev"
+                    :trusted-stewards [(:principal-id steward)]
+                    :threshold 1
+                    :require-pqc? true})
                       ;; Rotate with explicit second seed -> monotonic :kem/seq = 2 & preserves ed-pub + fingerprint
-                      x2 (crypto/sha256 (fressian/utf8->bytes (str "x-2-" kem-idx2)))
-                      m2 (fressian/concat-bytes
-                          (crypto/sha256 (fressian/utf8->bytes (str "m-2a-" kem-idx2)))
-                          (crypto/sha256 (fressian/utf8->bytes (str "m-2b-" kem-idx2))))
-                      rot2 (kp/provision-keystore-kem-keys
-                            {:keystore-map (:keystore-map prov1)
-                             :passphrase pass
-                             :rotate? true
-                             :x25519-seed-bytes x2
-                             :mlkem768-seed-bytes m2})
-                      open2 (kp/open-keystore-edn (:keystore-map rot2) pass)
-                      kem2 (kp/open-keystore-kem-keys open2)]
-                  (and (true? (:ok? absent-res))
-                       (false? (:present? absent-res))
-                       (true? (:ok? prov1))
-                       (true? (:modified? prov1))
-                       (= 1 (get-in prov1 [:kem-keys :kem/seq]))
-                       (true? (:ok? (sb/validate-kem-keys (:kem-keys prov1))))
-                       (true? (:ok? prov-idem))
-                       (false? (:modified? prov-idem))
-                       (= (:kem-keys prov1) (:kem-keys prov-idem))
-                       (true? (:ok? kem1))
-                       (true? (:present? kem1))
-                       (= (:kem-keys prov1) (:kem-keys kem1))
-                       (false? (:ok? bad-pass))
-                       (false? (:ok? partial-res))
-                       (false? (:ok? bad-digest-res))
-                       (true? (:ok? bundle-res))
-                       (true? (:ok? open-box))
-                       (= (basalt/bytes->hex mk) (basalt/bytes->hex (:epoch-master-key open-box)))
-                       (true? (:ok? rot2))
-                       (true? (:modified? rot2))
-                       (= 2 (get-in kem2 [:kem-keys :kem/seq]))
-                       (not= (get-in kem1 [:kem-keys :mlkem768-ek])
-                             (get-in kem2 [:kem-keys :mlkem768-ek]))
-                       (= "fp-1" (get-in open2 [:metadata :fingerprint]))))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+         x2 (crypto/sha256 (fressian/utf8->bytes (str "x-2-" kem-idx2)))
+         m2 (fressian/concat-bytes
+             (crypto/sha256 (fressian/utf8->bytes (str "m-2a-" kem-idx2)))
+             (crypto/sha256 (fressian/utf8->bytes (str "m-2b-" kem-idx2))))
+         rot2 (kp/provision-keystore-kem-keys
+               {:keystore-map (:keystore-map prov1)
+                :passphrase pass
+                :rotate? true
+                :x25519-seed-bytes x2
+                :mlkem768-seed-bytes m2})
+         open2 (kp/open-keystore-edn (:keystore-map rot2) pass)
+         kem2 (kp/open-keystore-kem-keys open2)]
+     (and (true? (:ok? absent-res))
+          (false? (:present? absent-res))
+          (true? (:ok? prov1))
+          (true? (:modified? prov1))
+          (= 1 (get-in prov1 [:kem-keys :kem/seq]))
+          (true? (:ok? (sb/validate-kem-keys (:kem-keys prov1))))
+          (true? (:ok? prov-idem))
+          (false? (:modified? prov-idem))
+          (= (:kem-keys prov1) (:kem-keys prov-idem))
+          (true? (:ok? kem1))
+          (true? (:present? kem1))
+          (= (:kem-keys prov1) (:kem-keys kem1))
+          (false? (:ok? bad-pass))
+          (false? (:ok? partial-res))
+          (false? (:ok? bad-digest-res))
+          (true? (:ok? bundle-res))
+          (true? (:ok? open-box))
+          (= (basalt/bytes->hex mk) (basalt/bytes->hex (:epoch-master-key open-box)))
+          (true? (:ok? rot2))
+          (true? (:modified? rot2))
+          (= 2 (get-in kem2 [:kem-keys :kem/seq]))
+          (not= (get-in kem1 [:kem-keys :mlkem768-ek])
+                (get-in kem2 [:kem-keys :mlkem768-ek]))
+          (= "fp-1" (get-in open2 [:metadata :fingerprint]))))))
 
 (deftest test-phase1b-sanitize-state-strips-kem-secrets-and-master-keys
   (testing "sanitize-state-for-persistence preserves public :kem-keys in :directory-cache while stripping :kem-member-keys, seeds, :keybox-keyring, and :epoch-master-key"
@@ -9874,103 +9863,101 @@
         (is (map? (get pop-sent "kem_keys")))
         (is (true? (hub-identity/verify-directory-pop pop-sent)))))))
 
-(deftest prop-phase1b-encrypted-broadcast-wire-decrypt-and-fetch-guard-test
-  (testing "Generative (Rule 1, 50 trials): :p2p-encrypted-broadcast decrypts via keyring, enforces T-ENC-2 outer sig first, triggers bounded keybox fetch on miss, and keeps :p2p-broadcast cleartext unflipped"
-    (let [sender (env2-h/make-ed-id "bcast-sender")
-          recv-ed (env2-h/make-ed-id "bcast-receiver")
-          steward (make-mldsa65-id "bcast-steward")
-          recv-kem (kp/generate-fresh-kem-keys-metadata)
-          _ (is (true? (:ok? recv-kem)))
-          member-keys (assoc (:member-keys recv-kem) :member-id (:pubkey-hex recv-ed))
-          res (tc/quick-check
-               50
-               (prop/for-all
-                [suite (gen/elements [sb/mti-cipher-suite sb/secondary-cipher-suite])
-                 sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "bitecho.org/dev"])
-                 key-ep (gen/choose 1 10)
-                 seq-n (gen/choose 1 500)
-                 msg-idx (gen/choose 1 9999)]
-                (let [txt (str "secret-payload-" msg-idx)
-                      mk (crypto/sha256 (fressian/utf8->bytes (str "bcast-mk-" sub "-" key-ep)))
-                      bundle (:bundle (sb/seal-epoch-keybox-bundle
-                                       {:subnet-id sub
-                                        :key-epoch key-ep
-                                        :min-key-epoch key-ep
-                                        :reason :scheduled
-                                        :epoch-master-key mk
-                                        :stewards [steward]
-                                        :members [(assoc (:kem-keys recv-kem) :member-id (:pubkey-hex recv-ed))]}))
-                      verify-opts {:subnet-id sub
-                                   :trusted-stewards [(:principal-id steward)]
-                                   :threshold 1
-                                   :require-pqc? true}
-                      kr0 (sb/init-keybox-keyring-state)
-                      kr1 (:state (sb/apply-verified-keybox-bundle kr0 bundle member-keys verify-opts))
-                      sealed-res (sb/seal-subnet-broadcast
-                                  {:subnet-id sub
-                                   :key-epoch key-ep
-                                   :suite-id suite
-                                   :sender (:pubkey-hex sender)
-                                   :privkey (:privkey-bytes sender)
-                                   :seq seq-n
-                                   :text txt
-                                   :epoch 200
-                                   :burn-amount 0
-                                   :epoch-master-key mk})
-                      enc-env (:envelope sealed-res)
-                      wire-enc enc-env
+(defspec ^{:doc "Generative (Rule 1, 50 trials): :p2p-encrypted-broadcast decrypts via keyring, enforces T-ENC-2 outer sig first, triggers bounded keybox fetch on miss, and keeps :p2p-broadcast cleartext unflipped"}
+  prop-phase1b-encrypted-broadcast-wire-decrypt-and-fetch-guard-test
+  50
+  (let [sender (env2-h/make-ed-id "bcast-sender")
+        recv-ed (env2-h/make-ed-id "bcast-receiver")
+        steward (make-mldsa65-id "bcast-steward")
+        recv-kem (kp/generate-fresh-kem-keys-metadata)
+        _ (is (true? (:ok? recv-kem)))
+        member-keys (assoc (:member-keys recv-kem) :member-id (:pubkey-hex recv-ed))]
+    (prop/for-all
+     [suite (gen/elements [sb/mti-cipher-suite sb/secondary-cipher-suite])
+      sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "bitecho.org/dev"])
+      key-ep (gen/choose 1 10)
+      seq-n (gen/choose 1 500)
+      msg-idx (gen/choose 1 9999)]
+     (let [txt (str "secret-payload-" msg-idx)
+           mk (crypto/sha256 (fressian/utf8->bytes (str "bcast-mk-" sub "-" key-ep)))
+           bundle (:bundle (sb/seal-epoch-keybox-bundle
+                            {:subnet-id sub
+                             :key-epoch key-ep
+                             :min-key-epoch key-ep
+                             :reason :scheduled
+                             :epoch-master-key mk
+                             :stewards [steward]
+                             :members [(assoc (:kem-keys recv-kem) :member-id (:pubkey-hex recv-ed))]}))
+           verify-opts {:subnet-id sub
+                        :trusted-stewards [(:principal-id steward)]
+                        :threshold 1
+                        :require-pqc? true}
+           kr0 (sb/init-keybox-keyring-state)
+           kr1 (:state (sb/apply-verified-keybox-bundle kr0 bundle member-keys verify-opts))
+           sealed-res (sb/seal-subnet-broadcast
+                       {:subnet-id sub
+                        :key-epoch key-ep
+                        :suite-id suite
+                        :sender (:pubkey-hex sender)
+                        :privkey (:privkey-bytes sender)
+                        :seq seq-n
+                        :text txt
+                        :epoch 200
+                        :burn-amount 0
+                        :epoch-master-key mk})
+           enc-env (:envelope sealed-res)
+           wire-enc enc-env
                       ;; State A: Keyring already has epoch master key
-                      st-with-key (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
-                                                                 {:subnet-id sub :epoch 200})
-                                      (assoc :subscribed-subnets #{sub}
-                                             :keybox-keyring kr1
-                                             :kem-member-keys member-keys))
-                      r-ok (hub-dispatch/handle-wire-payload st-with-key wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+           st-with-key (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                                                      {:subnet-id sub :epoch 200})
+                           (assoc :subscribed-subnets #{sub}
+                                  :keybox-keyring kr1
+                                  :kem-member-keys member-keys))
+           r-ok (hub-dispatch/handle-wire-payload st-with-key wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
                       ;; Replay duplicate must drop cleanly without double-delivering
-                      r-dup (hub-dispatch/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
+           r-dup (hub-dispatch/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
                       ;; T-ENC-2: Forged outer signature rejects BEFORE keyring/dedup/fetch
-                      forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
-                      r-forged (hub-dispatch/handle-wire-payload st-with-key forged-env (:privkey-bytes recv-ed) {:now-ms 10002})
+           forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
+           r-forged (hub-dispatch/handle-wire-payload st-with-key forged-env (:privkey-bytes recv-ed) {:now-ms 10002})
                       ;; State B: Missing epoch key triggers bounded :http/fetch-keybox-bundle & pending decrypt on bundle commit
-                      st-cold (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
-                                                             {:subnet-id sub :epoch 200})
-                                  (assoc :subscribed-subnets #{sub}
-                                         :keybox-keyring kr0
-                                         :kem-member-keys member-keys))
-                      r-miss (hub-dispatch/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
-                      fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r-miss)))
-                      r-commit (hub-dispatch/commit-keybox-bundle-fetch-outcome
-                                (:state r-miss)
-                                fetch-eff
-                                {:ok? true :bundle bundle :verify-opts verify-opts})
+           st-cold (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                                                  {:subnet-id sub :epoch 200})
+                       (assoc :subscribed-subnets #{sub}
+                              :keybox-keyring kr0
+                              :kem-member-keys member-keys))
+           r-miss (hub-dispatch/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+           fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r-miss)))
+           r-commit (hub-dispatch/commit-keybox-bundle-fetch-outcome
+                     (:state r-miss)
+                     fetch-eff
+                     {:ok? true :bundle bundle :verify-opts verify-opts})
                       ;; Phase 1b guarantee: cleartext :p2p-broadcast remains accepted on default policy
-                      clear-prep (hub-dispatch/prepare-broadcast-compat
-                                  (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex sender)}
-                                                                 {:subnet-id sub :epoch 200 :economy-enabled? false})
-                                      (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
-                                  {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
-                                  (:privkey-bytes sender))
-                      r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (env2-h/upgrade-env (first (:net-envelopes clear-prep)) (:privkey-bytes sender))) (:privkey-bytes recv-ed) {:now-ms 10003})]
-                  (and (true? (get-in r-ok [:response "ok"]))
-                       (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
-                       (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
-                       (= "broadcast-received" (get-in r-ok [:stdout-events 0 "event"]))
-                       (true? (get-in r-ok [:stdout-events 0 "encrypted"]))
-                       (= txt (get-in r-ok [:stdout-events 0 "text"]))
-                       (empty? (get-in r-dup [:stdout-events]))
-                       (= 1 (count (get-in r-dup [:state :broadcast-inbox])))
-                       (= 1 (get-in r-dup [:state :diagnostics :broadcast-duplicates-dropped]))
-                       (false? (get-in r-forged [:response "ok"]))
-                       (= 0 (count (get-in r-forged [:state :broadcast-inbox])))
-                       (pos? (get-in r-forged [:state :diagnostics :broadcast-sig-invalid] 0))
-                       (some? fetch-eff)
-                       (= (sb/keybox-bundle-path sub key-ep) (:path fetch-eff))
-                       (pos? (get-in r-miss [:state :diagnostics :encrypted-broadcast-decrypt-failed] 0))
-                       (true? (:ok? r-commit))
-                       (= txt (get-in r-commit [:state :broadcast-inbox 0 :text]))
-                       (= "broadcast-received" (get-in r-commit [:stdout-events 0 "event"]))
-                       (= "cleartext-ok" (get-in r-clear [:state :broadcast-inbox 1 :text]))))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+           clear-prep (hub-dispatch/prepare-broadcast-compat
+                       (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex sender)}
+                                                      {:subnet-id sub :epoch 200 :economy-enabled? false})
+                           (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
+                       {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
+                       (:privkey-bytes sender))
+           r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (env2-h/upgrade-env (first (:net-envelopes clear-prep)) (:privkey-bytes sender))) (:privkey-bytes recv-ed) {:now-ms 10003})]
+       (and (true? (get-in r-ok [:response "ok"]))
+            (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
+            (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
+            (= "broadcast-received" (get-in r-ok [:stdout-events 0 "event"]))
+            (true? (get-in r-ok [:stdout-events 0 "encrypted"]))
+            (= txt (get-in r-ok [:stdout-events 0 "text"]))
+            (empty? (get-in r-dup [:stdout-events]))
+            (= 1 (count (get-in r-dup [:state :broadcast-inbox])))
+            (= 1 (get-in r-dup [:state :diagnostics :broadcast-duplicates-dropped]))
+            (false? (get-in r-forged [:response "ok"]))
+            (= 0 (count (get-in r-forged [:state :broadcast-inbox])))
+            (pos? (get-in r-forged [:state :diagnostics :broadcast-sig-invalid] 0))
+            (some? fetch-eff)
+            (= (sb/keybox-bundle-path sub key-ep) (:path fetch-eff))
+            (pos? (get-in r-miss [:state :diagnostics :encrypted-broadcast-decrypt-failed] 0))
+            (true? (:ok? r-commit))
+            (= txt (get-in r-commit [:state :broadcast-inbox 0 :text]))
+            (= "broadcast-received" (get-in r-commit [:stdout-events 0 "event"]))
+            (= "cleartext-ok" (get-in r-clear [:state :broadcast-inbox 1 :text])))))))
 
 (deftest test-phase1b-wire-dispatch-init-state-and-default-kdf
   (testing "init-light-state propagates :kem-keys, dispatch-wire-effects! fulfills :http/fetch-keybox-bundle, and default PBKDF2 iterations succeed once"

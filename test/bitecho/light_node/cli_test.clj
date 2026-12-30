@@ -19,7 +19,7 @@
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.state-machine :as sm]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.string :as str]

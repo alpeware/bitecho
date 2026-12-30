@@ -1,4 +1,4 @@
-(ns bitecho.d52-bip022-stage-d1-mesh-updater-test
+(ns bitecho.shell.mesh-updater-audit-test
   "Strict TDD generative & integration tests for BIP-022 Stage D.1:
    Mesh-First Self-Update Fetch & Large-Body HTTP Fallback Hardening.
    - 5 `clojure.test.check` `defspec` properties (JVM + CLJS):

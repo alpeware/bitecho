@@ -9,7 +9,8 @@
   (:require [bitecho.index.statusz-dashboard :as sd]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [clojure.java.io :as io])
@@ -62,35 +63,33 @@
           :transport transport
           :error "timeout"})])))
 
-(deftest fleet-telemetry-summary-property-invariants-test
-  (testing "generative conservation, epoch spread, quorum, lag, and CLOSE_WAIT summary invariants"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [entries (gen/vector gen-node-telemetry 1 6)]
-                             (let [sum (sd/summarize-fleet-telemetry entries)
-                                   s (:summary sum)
-                                   nodes (:nodes sum)
-                                   online (filter :online? nodes)
-                                   online-epochs (keep :epoch online)
-                                   expected-spread (when (>= (count online-epochs) 2)
-                                                     (- (apply max online-epochs)
-                                                        (apply min online-epochs)))
-                                   expected-max-lag (reduce max 0 (map #(get-in % [:latency :event-loop-lag-p95-ms] 0) online))
-                                   expected-cw (reduce + 0 (map #(get-in % [:os :close-wait] 0) online))
-                                   expected-quorum? (and (>= (count online) 2)
-                                                         (some? expected-spread)
-                                                         (<= expected-spread (:epoch-spread-warn sd/default-alert-thresholds)))]
-                               (and (true? (:ok? sum))
-                                    (= sd/statusz-dashboard-schema (:schema sum))
-                                    (= (count entries) (:total-nodes s))
-                                    (= (+ (:online-count s) (:offline-count s)) (:total-nodes s))
-                                    (= (count online) (:online-count s))
-                                    (= expected-spread (:epoch-spread s))
-                                    (= expected-max-lag (:max-lag-p95-ms s))
-                                    (= expected-cw (:total-close-wait s))
-                                    (= expected-quorum? (:quorum-healthy? s))
-                                    (= (count (remove :online? nodes)) (count (:diagnostics sum)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "generative conservation, epoch spread, quorum, lag, and CLOSE_WAIT summary invariants"}
+  fleet-telemetry-summary-property-invariants-test
+  50
+  (prop/for-all [entries (gen/vector gen-node-telemetry 1 6)]
+                (let [sum (sd/summarize-fleet-telemetry entries)
+                      s (:summary sum)
+                      nodes (:nodes sum)
+                      online (filter :online? nodes)
+                      online-epochs (keep :epoch online)
+                      expected-spread (when (>= (count online-epochs) 2)
+                                        (- (apply max online-epochs)
+                                           (apply min online-epochs)))
+                      expected-max-lag (reduce max 0 (map #(get-in % [:latency :event-loop-lag-p95-ms] 0) online))
+                      expected-cw (reduce + 0 (map #(get-in % [:os :close-wait] 0) online))
+                      expected-quorum? (and (>= (count online) 2)
+                                            (some? expected-spread)
+                                            (<= expected-spread (:epoch-spread-warn sd/default-alert-thresholds)))]
+                  (and (true? (:ok? sum))
+                       (= sd/statusz-dashboard-schema (:schema sum))
+                       (= (count entries) (:total-nodes s))
+                       (= (+ (:online-count s) (:offline-count s)) (:total-nodes s))
+                       (= (count online) (:online-count s))
+                       (= expected-spread (:epoch-spread s))
+                       (= expected-max-lag (:max-lag-p95-ms s))
+                       (= expected-cw (:total-close-wait s))
+                       (= expected-quorum? (:quorum-healthy? s))
+                       (= (count (remove :online? nodes)) (count (:diagnostics sum)))))))
 
 (deftest statusz-fail-closed-malformed-inputs-test
   (testing "malformed fleet/node/light-status inputs fail closed with counted :diagnose effects"

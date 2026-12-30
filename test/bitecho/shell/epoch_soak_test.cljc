@@ -1,4 +1,4 @@
-(ns bitecho.d46-bip019-fepoch1-test
+(ns bitecho.shell.epoch-soak-test
   "BIP-019 Draft 2 (`F-EPOCH-1` Finalization Stall) Strict TDD Verification Suite:
    - S2: Immutable `:executed-root-depths`, pruned-root late-fork & `ingest-verified-ancestors` depth safety,
          counted Rule 5 `:corrupt-block-depth-repaired` diagnostics, stateful lifecycle generator & MUT-* gate.

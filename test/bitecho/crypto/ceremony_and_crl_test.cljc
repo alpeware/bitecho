@@ -36,7 +36,7 @@
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as cc]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]

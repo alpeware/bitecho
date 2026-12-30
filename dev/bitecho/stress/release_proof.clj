@@ -9,20 +9,13 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
-            [bitecho.d24-remediation-scenarios-test :as d24-test]
-            [bitecho.d25-remediation-scenarios-test :as d25-test]
-            [bitecho.d26-remediation-scenarios-test :as d26-test]
-            [bitecho.d27-publishing-and-remediation-test :as d27-test]
-            [bitecho.d28-autosync-and-p2p-ack-hotfix-test :as d28-test]
-            [bitecho.d30-artifact-publishing-scenarios-test :as d30-test]
-            [bitecho.d31-unification-iii-scenarios-test :as d31-test]
-            [bitecho.d32-bip006-onboarding-and-network-test :as d32-test]
-            [bitecho.d33-bip007-low-latency-and-infra-test :as d33-test]
-            [bitecho.e2e.d29-remediation-scenario-test :as d29-test]
+            [bitecho.e2e.remediation-and-tokenomics-test :as e2e-test]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
+            [bitecho.shell.network-and-mcp-integration-test :as net-test]
+            [bitecho.shell.remediation-scenarios-test :as rem-test]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.java.io :as io]
@@ -333,14 +326,14 @@
 (defn run-d24-scenarios
   "Executes Milestone D24 remediation and scenario verification suite (S1-S8)."
   []
-  (let [scenarios [{:id "S1" :name "p2p-answer-candidate-fallback-and-persistence" :test-fn d24-test/test-scenario-s1-p2p-answer-candidate-fallback-and-persistence}
-                   {:id "S2" :name "port-443-passthrough-and-signatures" :test-fn d24-test/test-scenario-s2-port-443-passthrough-and-signatures}
-                   {:id "S3" :name "cross-subnet-relay-and-early-sealed-buffering" :test-fn d24-test/test-scenario-s3-cross-subnet-relay-and-early-sealed-buffering}
-                   {:id "S4" :name "now-ms-injection-and-offline-shuttle" :test-fn d24-test/test-scenario-s4-now-ms-injection-and-offline-shuttle}
-                   {:id "S5" :name "replication-auth-and-ctl-concurrency" :test-fn d24-test/test-scenario-s5-replication-auth-and-ctl-concurrency}
-                   {:id "S6" :name "single-responder-and-newline-discipline" :test-fn d24-test/test-scenario-s6-single-responder-and-newline-discipline}
-                   {:id "S7" :name "jepsen-and-datachannel-campaigns" :test-fn d24-test/test-scenario-s7-jepsen-and-datachannel-campaigns}
-                   {:id "S8" :name "node-bundle-relay-send-and-failover" :test-fn d24-test/test-scenario-s8-node-bundle-relay-send-and-failover}]
+  (let [scenarios [{:id "S1" :name "p2p-answer-candidate-fallback-and-persistence" :test-fn rem-test/test-scenario-s1-p2p-answer-candidate-fallback-and-persistence}
+                   {:id "S2" :name "port-443-passthrough-and-signatures" :test-fn rem-test/test-scenario-s2-port-443-passthrough-and-signatures}
+                   {:id "S3" :name "cross-subnet-relay-and-early-sealed-buffering" :test-fn rem-test/test-scenario-s3-cross-subnet-relay-and-early-sealed-buffering}
+                   {:id "S4" :name "now-ms-injection-and-offline-shuttle" :test-fn rem-test/test-scenario-s4-now-ms-injection-and-offline-shuttle}
+                   {:id "S5" :name "replication-auth-and-ctl-concurrency" :test-fn rem-test/test-scenario-s5-replication-auth-and-ctl-concurrency}
+                   {:id "S6" :name "single-responder-and-newline-discipline" :test-fn rem-test/test-scenario-s6-single-responder-and-newline-discipline}
+                   {:id "S7" :name "jepsen-and-datachannel-campaigns" :test-fn rem-test/test-scenario-s7-jepsen-and-datachannel-campaigns}
+                   {:id "S8" :name "node-bundle-relay-send-and-failover" :test-fn rem-test/test-scenario-s8-node-bundle-relay-send-and-failover}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -359,13 +352,13 @@
 (defn run-d25-scenarios
   "Executes Milestone D25 remediation and scenario verification suite (S9-S15)."
   []
-  (let [scenarios [{:id "S9" :name "handle-serve-line-state-commit-and-sequential-p2p-dial" :test-fn d25-test/test-scenario-s9-handle-serve-line-state-commit-and-sequential-p2p-dial}
-                   {:id "S10" :name "relay-poll-ingest-ordering-and-no-poll-escape-hatch" :test-fn d25-test/test-scenario-s10-relay-poll-ingest-ordering-and-no-poll-escape-hatch}
-                   {:id "S11" :name "stateless-offer-handshake-continuity-and-nonce-recovery" :test-fn d25-test/test-scenario-s11-stateless-offer-handshake-continuity-and-nonce-recovery}
-                   {:id "S12" :name "inbox-peek-and-dual-key-broadcast-normalization" :test-fn d25-test/test-scenario-s12-inbox-peek-and-dual-key-broadcast-normalization}
-                   {:id "S13" :name "subnet-filtering-relay-poll-and-wire-payload" :test-fn d25-test/test-scenario-s13-subnet-filtering-relay-poll-and-wire-payload}
-                   {:id "S14" :name "flag-before-verb-parsing-and-help-isolation" :test-fn d25-test/test-scenario-s14-flag-before-verb-parsing-and-help-isolation}
-                   {:id "S15" :name "upnp-renewal-loop-lifecycle" :test-fn d25-test/test-scenario-s15-upnp-renewal-loop-lifecycle}]
+  (let [scenarios [{:id "S9" :name "handle-serve-line-state-commit-and-sequential-p2p-dial" :test-fn rem-test/test-scenario-s9-handle-serve-line-state-commit-and-sequential-p2p-dial}
+                   {:id "S10" :name "relay-poll-ingest-ordering-and-no-poll-escape-hatch" :test-fn rem-test/test-scenario-s10-relay-poll-ingest-ordering-and-no-poll-escape-hatch}
+                   {:id "S11" :name "stateless-offer-handshake-continuity-and-nonce-recovery" :test-fn rem-test/test-scenario-s11-stateless-offer-handshake-continuity-and-nonce-recovery}
+                   {:id "S12" :name "inbox-peek-and-dual-key-broadcast-normalization" :test-fn rem-test/test-scenario-s12-inbox-peek-and-dual-key-broadcast-normalization}
+                   {:id "S13" :name "subnet-filtering-relay-poll-and-wire-payload" :test-fn rem-test/test-scenario-s13-subnet-filtering-relay-poll-and-wire-payload}
+                   {:id "S14" :name "flag-before-verb-parsing-and-help-isolation" :test-fn rem-test/test-scenario-s14-flag-before-verb-parsing-and-help-isolation}
+                   {:id "S15" :name "upnp-renewal-loop-lifecycle" :test-fn rem-test/test-scenario-s15-upnp-renewal-loop-lifecycle}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -384,15 +377,15 @@
 (defn run-d26-scenarios
   "Executes Milestone D26 remediation and scenario verification suite (S16-S24)."
   []
-  (let [scenarios [{:id "S16" :name "accountz-fallback-removal-and-fail-closed" :test-fn d26-test/test-scenario-s16-accountz-fallback-removal-and-fail-closed}
-                   {:id "S17" :name "second-p2p-answer-preserves-open-state" :test-fn d26-test/test-scenario-s17-second-p2p-answer-preserves-open-state}
-                   {:id "S18" :name "offer-hash-network-binding-and-rolling-upgrade" :test-fn d26-test/test-scenario-s18-offer-hash-network-binding-and-rolling-upgrade}
-                   {:id "S19" :name "bip-000-charter-and-strict-admission" :test-fn d26-test/test-scenario-s19-bip-000-charter-and-strict-admission}
-                   {:id "S20" :name "release-proof-generator-and-deploy-gate" :test-fn d26-test/test-scenario-s20-release-proof-generator-and-deploy-gate}
-                   {:id "S21" :name "multi-cluster-network-profiles" :test-fn d26-test/test-scenario-s21-multi-cluster-network-profiles}
-                   {:id "S22" :name "wait-event-broadcast-and-min-balance-guard" :test-fn d26-test/test-scenario-s22-wait-event-broadcast-and-min-balance-guard}
-                   {:id "S23" :name "treasury-faucet-directory-and-blog" :test-fn d26-test/test-scenario-s23-treasury-faucet-directory-and-blog}
-                   {:id "S24" :name "sea-build-script-and-skill-regrounding" :test-fn d26-test/test-scenario-s24-sea-build-script-and-skill-regrounding}]
+  (let [scenarios [{:id "S16" :name "accountz-fallback-removal-and-fail-closed" :test-fn rem-test/test-scenario-s16-accountz-fallback-removal-and-fail-closed}
+                   {:id "S17" :name "second-p2p-answer-preserves-open-state" :test-fn rem-test/test-scenario-s17-second-p2p-answer-preserves-open-state}
+                   {:id "S18" :name "offer-hash-network-binding-and-rolling-upgrade" :test-fn rem-test/test-scenario-s18-offer-hash-network-binding-and-rolling-upgrade}
+                   {:id "S19" :name "bip-000-charter-and-strict-admission" :test-fn rem-test/test-scenario-s19-bip-000-charter-and-strict-admission}
+                   {:id "S20" :name "release-proof-generator-and-deploy-gate" :test-fn rem-test/test-scenario-s20-release-proof-generator-and-deploy-gate}
+                   {:id "S21" :name "multi-cluster-network-profiles" :test-fn rem-test/test-scenario-s21-multi-cluster-network-profiles}
+                   {:id "S22" :name "wait-event-broadcast-and-min-balance-guard" :test-fn rem-test/test-scenario-s22-wait-event-broadcast-and-min-balance-guard}
+                   {:id "S23" :name "treasury-faucet-directory-and-blog" :test-fn rem-test/test-scenario-s23-treasury-faucet-directory-and-blog}
+                   {:id "S24" :name "sea-build-script-and-skill-regrounding" :test-fn rem-test/test-scenario-s24-sea-build-script-and-skill-regrounding}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -411,15 +404,15 @@
 (defn run-d27-scenarios
   "Runs Milestone D27 (v0.23.5) remediation & scenario verification suite."
   []
-  (let [scenarios [{:id "D27-1" :name "quorum-5-of-6-supermajority" :test-fn d27-test/test-f-d27-7-quorum-5-of-6-supermajority}
-                   {:id "D27-2" :name "credited-tx-ids-hydration" :test-fn d27-test/test-f-d27-8-credited-tx-ids-hydration-prevents-double-credit}
-                   {:id "D27-3" :name "network-uri-and-replay-equivalence" :test-fn d27-test/test-f-d27-12-network-uri-and-replay-equivalence}
-                   {:id "D27-4" :name "recipient-first-unicast-filter" :test-fn d27-test/test-f-d27-12-recipient-first-unicast-filter-before-epoch-skew}
-                   {:id "D27-5" :name "contagion-summary-pull-known-burn-mids" :test-fn d27-test/test-f-d27-13-contagion-summary-pull-known-burn-mids}
-                   {:id "D27-6" :name "p2p-half-open-redial" :test-fn d27-test/test-p2p-half-open-redial-on-incoming-offer}
-                   {:id "D27-7" :name "exec-status-auto-sync-diagnostics" :test-fn d27-test/test-exec-status-auto-sync-diagnostics}
-                   {:id "D27-8" :name "http-subnet-publishing" :test-fn d27-test/test-http-subnet-publishing-bip-releases-and-blog}
-                   {:id "D27-9" :name "version-and-cold-root-pins" :test-fn d27-test/test-d27-version-and-cold-root-pins}]
+  (let [scenarios [{:id "D27-1" :name "quorum-5-of-6-supermajority" :test-fn rem-test/test-f-d27-7-quorum-5-of-6-supermajority}
+                   {:id "D27-2" :name "credited-tx-ids-hydration" :test-fn rem-test/test-f-d27-8-credited-tx-ids-hydration-prevents-double-credit}
+                   {:id "D27-3" :name "network-uri-and-replay-equivalence" :test-fn rem-test/test-f-d27-12-network-uri-and-replay-equivalence}
+                   {:id "D27-4" :name "recipient-first-unicast-filter" :test-fn rem-test/test-f-d27-12-recipient-first-unicast-filter-before-epoch-skew}
+                   {:id "D27-5" :name "contagion-summary-pull-known-burn-mids" :test-fn rem-test/test-f-d27-13-contagion-summary-pull-known-burn-mids}
+                   {:id "D27-6" :name "p2p-half-open-redial" :test-fn rem-test/test-p2p-half-open-redial-on-incoming-offer}
+                   {:id "D27-7" :name "exec-status-auto-sync-diagnostics" :test-fn rem-test/test-exec-status-auto-sync-diagnostics}
+                   {:id "D27-8" :name "http-subnet-publishing" :test-fn rem-test/test-http-subnet-publishing-bip-releases-and-blog}
+                   {:id "D27-9" :name "version-and-cold-root-pins" :test-fn rem-test/test-d27-version-and-cold-root-pins}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -438,11 +431,11 @@
 (defn run-d28-scenarios
   "Runs Milestone D28 (v0.23.6) auto-sync, zombie gossip, & direct-leg ack hotfix verification suite."
   []
-  (let [scenarios [{:id "D28-1" :name "preserve-dynamic-validators-across-restarts" :test-fn d28-test/test-f-d28-1-preserve-dynamic-validators-across-restarts}
-                   {:id "D28-2" :name "three-node-lagging-peer-zombie-gossip-e2e" :test-fn d28-test/test-f-d28-2-three-node-lagging-peer-zombie-gossip-e2e}
-                   {:id "D28-3" :name "lock-free-query-chain-state-and-no-empty-signing" :test-fn d28-test/test-f-d28-3-lock-free-query-chain-state-and-no-empty-signing}
-                   {:id "D28-4" :name "direct-leg-session-ack-and-outbox-fallback" :test-fn d28-test/test-f-d28-4-direct-leg-session-ack-and-outbox-fallback}
-                   {:id "D28-5" :name "relay-watermark-reset-on-restart" :test-fn d28-test/test-f-d28-4-relay-watermark-reset-on-restart}]
+  (let [scenarios [{:id "D28-1" :name "preserve-dynamic-validators-across-restarts" :test-fn rem-test/test-f-d28-1-preserve-dynamic-validators-across-restarts}
+                   {:id "D28-2" :name "three-node-lagging-peer-zombie-gossip-e2e" :test-fn rem-test/test-f-d28-2-three-node-lagging-peer-zombie-gossip-e2e}
+                   {:id "D28-3" :name "lock-free-query-chain-state-and-no-empty-signing" :test-fn rem-test/test-f-d28-3-lock-free-query-chain-state-and-no-empty-signing}
+                   {:id "D28-4" :name "direct-leg-session-ack-and-outbox-fallback" :test-fn rem-test/test-f-d28-4-direct-leg-session-ack-and-outbox-fallback}
+                   {:id "D28-5" :name "relay-watermark-reset-on-restart" :test-fn rem-test/test-f-d28-4-relay-watermark-reset-on-restart}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -461,16 +454,16 @@
 (defn run-d29-scenarios
   "Runs Milestone D29 (v0.23.7 / BIP-003) overnight campaign remediation scenario suite."
   []
-  (let [scenarios [{:id "D29-1" :name "receipt-epoch-horizon-and-gossiped-sig-auth" :test-fn d29-test/scenario-1-receipt-epoch-horizon-and-gossiped-sig-auth}
-                   {:id "D29-2" :name "on-chain-bounty-escrow-lifecycle-survives-autosync" :test-fn d29-test/scenario-2-on-chain-bounty-escrow-lifecycle-survives-autosync}
-                   {:id "D29-3" :name "validator-anon-query-reap-and-quorum-sync-under-flood" :test-fn d29-test/scenario-3-validator-anon-query-reap-and-quorum-sync-under-flood}
-                   {:id "D29-4" :name "bounded-p2p-reoffer-backoff-and-peer-silence-watch" :test-fn d29-test/scenario-4-bounded-p2p-reoffer-backoff-and-peer-silence-watch}
-                   {:id "D29-5" :name "strict-network-uri-accept-and-https-relay-p2p-candidate" :test-fn d29-test/scenario-5-strict-network-uri-accept-and-https-relay-p2p-candidate}
-                   {:id "D29-6" :name "http-dist-bundle-sea-and-sha256-bridge" :test-fn d29-test/scenario-6-http-dist-bundle-sea-and-sha256-bridge}
-                   {:id "D29-7" :name "relay-poll-subnet-filter-and-no-default-private-chat" :test-fn d29-test/scenario-7-relay-poll-subnet-filter-and-no-default-private-chat}
-                   {:id "D29-8" :name "ctl-wait-block-honors-timeout-and-cursor" :test-fn d29-test/scenario-8-ctl-wait-block-honors-timeout-and-cursor}
-                   {:id "D29-9" :name "cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid" :test-fn d29-test/scenario-9-cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid}
-                   {:id "D29-10" :name "ops-build-and-release-hygiene-invariants" :test-fn d29-test/scenario-10-ops-build-and-release-hygiene-invariants}]
+  (let [scenarios [{:id "D29-1" :name "receipt-epoch-horizon-and-gossiped-sig-auth" :test-fn e2e-test/scenario-1-receipt-epoch-horizon-and-gossiped-sig-auth}
+                   {:id "D29-2" :name "on-chain-bounty-escrow-lifecycle-survives-autosync" :test-fn e2e-test/scenario-2-on-chain-bounty-escrow-lifecycle-survives-autosync}
+                   {:id "D29-3" :name "validator-anon-query-reap-and-quorum-sync-under-flood" :test-fn e2e-test/scenario-3-validator-anon-query-reap-and-quorum-sync-under-flood}
+                   {:id "D29-4" :name "bounded-p2p-reoffer-backoff-and-peer-silence-watch" :test-fn e2e-test/scenario-4-bounded-p2p-reoffer-backoff-and-peer-silence-watch}
+                   {:id "D29-5" :name "strict-network-uri-accept-and-https-relay-p2p-candidate" :test-fn e2e-test/scenario-5-strict-network-uri-accept-and-https-relay-p2p-candidate}
+                   {:id "D29-6" :name "http-dist-bundle-sea-and-sha256-bridge" :test-fn e2e-test/scenario-6-http-dist-bundle-sea-and-sha256-bridge}
+                   {:id "D29-7" :name "relay-poll-subnet-filter-and-no-default-private-chat" :test-fn e2e-test/scenario-7-relay-poll-subnet-filter-and-no-default-private-chat}
+                   {:id "D29-8" :name "ctl-wait-block-honors-timeout-and-cursor" :test-fn e2e-test/scenario-8-ctl-wait-block-honors-timeout-and-cursor}
+                   {:id "D29-9" :name "cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid" :test-fn e2e-test/scenario-9-cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid}
+                   {:id "D29-10" :name "ops-build-and-release-hygiene-invariants" :test-fn e2e-test/scenario-10-ops-build-and-release-hygiene-invariants}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -489,11 +482,11 @@
 (defn run-d30-scenarios
   "Runs Milestone D30 (v0.23.8 / BIP-004) on-network artifact publishing & HTTPS P2P scenario suite."
   []
-  (let [scenarios [{:id "S-D30-1" :name "live-pointer-first-dist-cutover-and-artifact-verbs" :test-fn d30-test/scenario-s-d30-1-live-pointer-first-dist-cutover-and-artifact-verbs}
-                   {:id "S-D30-2" :name "first-match-path-acl-stream-isolation" :test-fn d30-test/scenario-s-d30-2-first-match-path-acl-stream-isolation}
-                   {:id "S-D30-3" :name "tombstone-and-denied-cids-hard-404" :test-fn d30-test/scenario-s-d30-3-tombstone-and-denied-cids-hard-404}
-                   {:id "S-D30-4" :name "mid-fetch-range-immutability-across-pointer-advance" :test-fn d30-test/scenario-s-d30-4-mid-fetch-range-immutability-across-pointer-advance}
-                   {:id "S-D30-5" :name "three-node-https-relay-p2p-broadcast-and-import-poll" :test-fn d30-test/scenario-s-d30-5-three-node-https-relay-p2p-broadcast-and-import-poll}]
+  (let [scenarios [{:id "S-D30-1" :name "live-pointer-first-dist-cutover-and-artifact-verbs" :test-fn rem-test/scenario-s-d30-1-live-pointer-first-dist-cutover-and-artifact-verbs}
+                   {:id "S-D30-2" :name "first-match-path-acl-stream-isolation" :test-fn rem-test/scenario-s-d30-2-first-match-path-acl-stream-isolation}
+                   {:id "S-D30-3" :name "tombstone-and-denied-cids-hard-404" :test-fn rem-test/scenario-s-d30-3-tombstone-and-denied-cids-hard-404}
+                   {:id "S-D30-4" :name "mid-fetch-range-immutability-across-pointer-advance" :test-fn rem-test/scenario-s-d30-4-mid-fetch-range-immutability-across-pointer-advance}
+                   {:id "S-D30-5" :name "three-node-https-relay-p2p-broadcast-and-import-poll" :test-fn rem-test/scenario-s-d30-5-three-node-https-relay-p2p-broadcast-and-import-poll}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -512,11 +505,11 @@
 (defn run-d31-scenarios
   "Runs Milestone D31 (v0.23.9 / BIP-005: Unification III) scenario suite."
   []
-  (let [scenarios [{:id "S-D31-1" :name "full-topology-five-leg-routing-and-mobility" :test-fn d31-test/scenario-s-d31-1-full-topology-five-leg-routing-and-mobility}
-                   {:id "S-D31-2" :name "sync-pointer-convergence-and-rolling-interop" :test-fn d31-test/scenario-s-d31-2-sync-pointer-convergence-and-rolling-interop}
-                   {:id "S-D31-3" :name "three-of-three-bounty-puzzle-vs-legacy-ledger" :test-fn d31-test/scenario-s-d31-3-three-of-three-bounty-puzzle-vs-legacy-ledger}
-                   {:id "S-D31-4" :name "pointer-backed-tri-circle-governance-and-policy-upgrade-merge" :test-fn d31-test/scenario-s-d31-4-pointer-backed-tri-circle-governance-and-policy-upgrade-merge}
-                   {:id "S-D31-5" :name "cli-desugaring-advanced-bundle-put-and-broadcast-drop" :test-fn d31-test/scenario-s-d31-5-cli-desugaring-advanced-bundle-put-and-broadcast-drop}]
+  (let [scenarios [{:id "S-D31-1" :name "full-topology-five-leg-routing-and-mobility" :test-fn net-test/scenario-s-d31-1-full-topology-five-leg-routing-and-mobility}
+                   {:id "S-D31-2" :name "sync-pointer-convergence-and-rolling-interop" :test-fn net-test/scenario-s-d31-2-sync-pointer-convergence-and-rolling-interop}
+                   {:id "S-D31-3" :name "three-of-three-bounty-puzzle-vs-legacy-ledger" :test-fn net-test/scenario-s-d31-3-three-of-three-bounty-puzzle-vs-legacy-ledger}
+                   {:id "S-D31-4" :name "pointer-backed-tri-circle-governance-and-policy-upgrade-merge" :test-fn net-test/scenario-s-d31-4-pointer-backed-tri-circle-governance-and-policy-upgrade-merge}
+                   {:id "S-D31-5" :name "cli-desugaring-advanced-bundle-put-and-broadcast-drop" :test-fn net-test/scenario-s-d31-5-cli-desugaring-advanced-bundle-put-and-broadcast-drop}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -535,11 +528,11 @@
 (defn- run-d32-scenarios
   "Executes the 5 Milestone D32 (BIP-006 / v0.23.10) onboarding and core network reliability scenarios (S-D32-1..S-D32-5)."
   []
-  (let [scenarios [{:id "S-D32-1" :name "p2p-relay-recovery-and-actionable-events" :test-fn d32-test/scenario-s-d32-1-p2p-relay-recovery-and-actionable-events-test}
-                   {:id "S-D32-2" :name "colocated-validator-sync-and-relay-mesh-bridge" :test-fn d32-test/scenario-s-d32-2-colocated-validator-sync-and-relay-mesh-bridge-test}
-                   {:id "S-D32-3" :name "bitecho-mcp-stdio-server-e2e" :test-fn d32-test/scenario-s-d32-3-bitecho-mcp-stdio-server-e2e-test}
-                   {:id "S-D32-4" :name "hardware-key-sponsored-faucet-http-e2e" :test-fn d32-test/scenario-s-d32-4-hardware-key-sponsored-faucet-http-e2e-test}
-                   {:id "S-D32-5" :name "browser-app-refresh-governance-broadcast-and-faucet" :test-fn d32-test/scenario-s-d32-5-browser-app-refresh-governance-broadcast-and-faucet-test}]
+  (let [scenarios [{:id "S-D32-1" :name "p2p-relay-recovery-and-actionable-events" :test-fn net-test/scenario-s-d32-1-p2p-relay-recovery-and-actionable-events-test}
+                   {:id "S-D32-2" :name "colocated-validator-sync-and-relay-mesh-bridge" :test-fn net-test/scenario-s-d32-2-colocated-validator-sync-and-relay-mesh-bridge-test}
+                   {:id "S-D32-3" :name "bitecho-mcp-stdio-server-e2e" :test-fn net-test/scenario-s-d32-3-bitecho-mcp-stdio-server-e2e-test}
+                   {:id "S-D32-4" :name "hardware-key-sponsored-faucet-http-e2e" :test-fn net-test/scenario-s-d32-4-hardware-key-sponsored-faucet-http-e2e-test}
+                   {:id "S-D32-5" :name "browser-app-refresh-governance-broadcast-and-faucet" :test-fn net-test/scenario-s-d32-5-browser-app-refresh-governance-broadcast-and-faucet-test}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -558,11 +551,11 @@
 (defn- run-d33-scenarios
   "Executes the 5 Milestone D33 (BIP-007 / v0.23.11) low-latency quorum sync, zero-burn HTTPS relay legs & infra scenarios (S-D33-1..S-D33-5)."
   []
-  (let [scenarios [{:id "S-D33-1" :name "fast-local-only-and-http-quorum-chain-state" :test-fn d33-test/scenario-s-d33-1-fast-local-only-and-http-quorum-chain-state-test}
-                   {:id "S-D33-2" :name "zero-burn-https-relay-p2p-leg-e2e" :test-fn d33-test/scenario-s-d33-2-zero-burn-https-relay-p2p-leg-e2e-test}
-                   {:id "S-D33-3" :name "canonical-put-relay-upload-and-idempotent-pointer" :test-fn d33-test/scenario-s-d33-3-canonical-put-relay-upload-and-idempotent-pointer-test}
-                   {:id "S-D33-4" :name "light-node-https-relay-first-quorum-sync" :test-fn d33-test/scenario-s-d33-4-light-node-https-relay-first-quorum-sync-test}
-                   {:id "S-D33-5" :name "ops-scripts-batchmode-rollback-and-sha256" :test-fn d33-test/scenario-s-d33-5-ops-scripts-batchmode-rollback-and-sha256-test}]
+  (let [scenarios [{:id "S-D33-1" :name "fast-local-only-and-http-quorum-chain-state" :test-fn net-test/scenario-s-d33-1-fast-local-only-and-http-quorum-chain-state-test}
+                   {:id "S-D33-2" :name "zero-burn-https-relay-p2p-leg-e2e" :test-fn net-test/scenario-s-d33-2-zero-burn-https-relay-p2p-leg-e2e-test}
+                   {:id "S-D33-3" :name "canonical-put-relay-upload-and-idempotent-pointer" :test-fn net-test/scenario-s-d33-3-canonical-put-relay-upload-and-idempotent-pointer-test}
+                   {:id "S-D33-4" :name "light-node-https-relay-first-quorum-sync" :test-fn net-test/scenario-s-d33-4-light-node-https-relay-first-quorum-sync-test}
+                   {:id "S-D33-5" :name "ops-scripts-batchmode-rollback-and-sha256" :test-fn net-test/scenario-s-d33-5-ops-scripts-batchmode-rollback-and-sha256-test}]
         results (mapv (fn [{:keys [id name test-fn]}]
                         (let [pass? (try
                                       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
@@ -630,16 +623,9 @@
      :tree-sha tree-sha
      :node-bundle-sha256 bundle-sha
      :browser-bundle-sha256 browser-sha
-     :test-namespaces ["bitecho.d24-remediation-scenarios-test"
-                       "bitecho.d25-remediation-scenarios-test"
-                       "bitecho.d26-remediation-scenarios-test"
-                       "bitecho.d27-publishing-and-remediation-test"
-                       "bitecho.d28-autosync-and-p2p-ack-hotfix-test"
-                       "bitecho.e2e.d29-remediation-scenario-test"
-                       "bitecho.d30-artifact-publishing-scenarios-test"
-                       "bitecho.d31-unification-iii-scenarios-test"
-                       "bitecho.d32-bip006-onboarding-and-network-test"
-                       "bitecho.d33-bip007-low-latency-and-infra-test"
+     :test-namespaces ["bitecho.shell.remediation-scenarios-test"
+                       "bitecho.shell.network-and-mcp-integration-test"
+                       "bitecho.e2e.remediation-and-tokenomics-test"
                        "bitecho.state-machine-test"]
      :d24-remediation-scenarios d24-scenarios
      :d25-remediation-scenarios d25-scenarios

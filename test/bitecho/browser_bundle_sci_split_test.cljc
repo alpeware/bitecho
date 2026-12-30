@@ -19,7 +19,8 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -33,25 +34,23 @@
            (witness/slash-puzzle-cid)))
     (is (true? (puzzle-ops/sci-loaded?)))))
 
-(deftest prop-command-requires-sci-classification-test
-  (testing "Generative classification: SCI verbs and puzzle_source locks require SCI; status/storage/tracker do not"
-    (let [sci-verb-gen (gen/elements ["puzzle-eval" "puzzle-hash" "spend" "settle" "settle-intent" "release-intent"])
-          non-sci-verb-gen (gen/elements ["status" "account" "inbox" "storage-get" "storage-put"
-                                          "artifact-get" "tracker-live-fold" "datalog-query" "discover"])
-          psrc-gen (gen/elements ["(fn [e s] [])" "(fn [e s] [[:release 1 (:receiver e)]])"])
-          res (tc/quick-check
-               50
-               (prop/for-all [sv sci-verb-gen
-                              nv non-sci-verb-gen
-                              psrc psrc-gen]
-                             (and (true? (puzzle-ops/command-requires-sci? sv {}))
-                                  (true? (puzzle-ops/command-requires-sci? "lock-intent" {"puzzle_source" psrc}))
-                                  (true? (puzzle-ops/command-requires-sci? "lock" {"puzzle-source" psrc}))
-                                  (true? (puzzle-ops/command-requires-sci? "refund-intent" {"puzzle_source" psrc}))
-                                  (false? (puzzle-ops/command-requires-sci? "lock-intent" {"amount" 10 "receiver" "abc"}))
-                                  (false? (puzzle-ops/command-requires-sci? "lock-intent" {"puzzle_source" "   "}))
-                                  (false? (puzzle-ops/command-requires-sci? nv {"subnet_id" "bitecho.org/dev"})))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Generative classification: SCI verbs and puzzle_source locks require SCI; status/storage/tracker do not"}
+  prop-command-requires-sci-classification-test
+  50
+  (let [sci-verb-gen (gen/elements ["puzzle-eval" "puzzle-hash" "spend" "settle" "settle-intent" "release-intent"])
+        non-sci-verb-gen (gen/elements ["status" "account" "inbox" "storage-get" "storage-put"
+                                        "artifact-get" "tracker-live-fold" "datalog-query" "discover"])
+        psrc-gen (gen/elements ["(fn [e s] [])" "(fn [e s] [[:release 1 (:receiver e)]])"])]
+    (prop/for-all [sv sci-verb-gen
+                   nv non-sci-verb-gen
+                   psrc psrc-gen]
+                  (and (true? (puzzle-ops/command-requires-sci? sv {}))
+                       (true? (puzzle-ops/command-requires-sci? "lock-intent" {"puzzle_source" psrc}))
+                       (true? (puzzle-ops/command-requires-sci? "lock" {"puzzle-source" psrc}))
+                       (true? (puzzle-ops/command-requires-sci? "refund-intent" {"puzzle_source" psrc}))
+                       (false? (puzzle-ops/command-requires-sci? "lock-intent" {"amount" 10 "receiver" "abc"}))
+                       (false? (puzzle-ops/command-requires-sci? "lock-intent" {"puzzle_source" "   "}))
+                       (false? (puzzle-ops/command-requires-sci? nv {"subnet_id" "bitecho.org/dev"}))))))
 
 (deftest unloaded-sci-boundary-fails-closed-test
   (testing "When SCI runtime is unloaded, puzzle evaluation, executor, escrow, and light-core puzzle verbs fail closed cleanly"

@@ -16,7 +16,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as transport-rpc]

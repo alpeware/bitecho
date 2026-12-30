@@ -36,7 +36,7 @@
             [bitecho.schema :as schema]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.shell.server-shared :as server-shared]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.bucket :as bucket]
@@ -809,136 +809,133 @@
       (is (some #(and (= :fx/persist (:fx/type %)) (= :escrow-settled (get-in % [:record :kind]))) fx-end))
       (is (not (contains? (:channel-hwm s-end) "esc-pin-1"))))))
 
-(deftest prop-pipeline-stateful-model-invariants-test
-  (testing "Rule 1: 100-trial stateful command model across lifecycle, paid calls, retries, WAL failures, stale gen & pruning"
-    (let [prov (env2-h/kp-from-seed 41)
-          caller (env2-h/kp-from-seed 42)
-          svc-spec (make-paid-service "core.datalog" :burn 10 (:spki-hex prov))
-          res
-          (tc/quick-check
-           100
-           (prop/for-all
-            [ops (gen/vector
-                  (gen/one-of
-                   [(gen/tuple (gen/return :admit-fresh) (gen/choose 1 6))
-                    (gen/tuple (gen/return :replay-last))
-                    (gen/tuple (gen/return :wal-ack-ok))
-                    (gen/tuple (gen/return :wal-ack-fail))
-                    (gen/tuple (gen/return :exec-ok))
-                    (gen/tuple (gen/return :exec-fail))
-                    (gen/tuple (gen/return :exec-stale-gen))
-                    (gen/tuple (gen/return :tick) (gen/choose 100 6000))])
-                  1 25)]
-            (let [st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
-                                                     :signing-configured? true
-                                                     :active-reserve-cap 4
-                                                     :committed-ring-cap 8})
-                  [st1 _] (pipeline/register-service st0 svc-spec)
-                  svc (registry/lookup-service (:registry st1) "core.datalog")]
-              (loop [st st1
-                     seq-n 1
-                     now 1000
-                     last-call nil
-                     rem-ops ops]
-                (if (empty? rem-ops)
-                  (and (<= (count (:active-leases st)) 4)
-                       (<= (count (:committed-receipts st)) 8)
-                       (= (count (:active-leases st)) (count (:active-by-idemp st))))
-                  (let [op (first rem-ops)]
-                    (case (first op)
-                      :admit-fresh
-                      (let [rid (str "m-" seq-n)
-                            call (make-paid-call {:caller caller :svc svc :op :query :req-id rid
-                                                  :payload {:n (second op)} :ch-id "ch-burn-1" :seq-n seq-n
-                                                  :cur-ep 10 :now-ms now :max-price 10})
-                            [st' fx] (pipeline/admit-call st call {})]
-                        (if (every? :fx/type fx)
-                          (recur st' (inc seq-n) now call (rest rem-ops))
-                          false))
+(defspec ^{:doc "Rule 1: 100-trial stateful command model across lifecycle, paid calls, retries, WAL failures, stale gen & pruning"}
+  prop-pipeline-stateful-model-invariants-test
+  100
+  (let [prov (env2-h/kp-from-seed 41)
+        caller (env2-h/kp-from-seed 42)
+        svc-spec (make-paid-service "core.datalog" :burn 10 (:spki-hex prov))]
+    (prop/for-all
+     [ops (gen/vector
+           (gen/one-of
+            [(gen/tuple (gen/return :admit-fresh) (gen/choose 1 6))
+             (gen/tuple (gen/return :replay-last))
+             (gen/tuple (gen/return :wal-ack-ok))
+             (gen/tuple (gen/return :wal-ack-fail))
+             (gen/tuple (gen/return :exec-ok))
+             (gen/tuple (gen/return :exec-fail))
+             (gen/tuple (gen/return :exec-stale-gen))
+             (gen/tuple (gen/return :tick) (gen/choose 100 6000))])
+           1 25)]
+     (let [st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
+                                              :signing-configured? true
+                                              :active-reserve-cap 4
+                                              :committed-ring-cap 8})
+           [st1 _] (pipeline/register-service st0 svc-spec)
+           svc (registry/lookup-service (:registry st1) "core.datalog")]
+       (loop [st st1
+              seq-n 1
+              now 1000
+              last-call nil
+              rem-ops ops]
+         (if (empty? rem-ops)
+           (and (<= (count (:active-leases st)) 4)
+                (<= (count (:committed-receipts st)) 8)
+                (= (count (:active-leases st)) (count (:active-by-idemp st))))
+           (let [op (first rem-ops)]
+             (case (first op)
+               :admit-fresh
+               (let [rid (str "m-" seq-n)
+                     call (make-paid-call {:caller caller :svc svc :op :query :req-id rid
+                                           :payload {:n (second op)} :ch-id "ch-burn-1" :seq-n seq-n
+                                           :cur-ep 10 :now-ms now :max-price 10})
+                     [st' fx] (pipeline/admit-call st call {})]
+                 (if (every? :fx/type fx)
+                   (recur st' (inc seq-n) now call (rest rem-ops))
+                   false))
 
-                      :replay-last
-                      (if-not last-call
-                        (recur st seq-n now last-call (rest rem-ops))
-                        (let [[st' fx] (pipeline/admit-call st (assoc last-call :now-ms now) {})]
-                          (if (and (= (:channel-hwm st) (:channel-hwm st'))
-                                   (every? :fx/type fx))
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false)))
+               :replay-last
+               (if-not last-call
+                 (recur st seq-n now last-call (rest rem-ops))
+                 (let [[st' fx] (pipeline/admit-call st (assoc last-call :now-ms now) {})]
+                   (if (and (= (:channel-hwm st) (:channel-hwm st'))
+                            (every? :fx/type fx))
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false)))
 
-                      :wal-ack-ok
-                      (if-let [[lid lease] (first (filter (fn [[_ l]] (#{:wal-reserve-pending :wal-commit-pending} (:phase l)))
-                                                          (:active-leases st)))]
-                        (let [k (if (= :wal-reserve-pending (:phase lease)) :reserve :commit)
-                              [st' fx] (pipeline/complete-wal-write st {:lease-id lid :kind k :ok? true})]
-                          (if (every? :fx/type fx)
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false))
-                        (recur st seq-n now last-call (rest rem-ops)))
+               :wal-ack-ok
+               (if-let [[lid lease] (first (filter (fn [[_ l]] (#{:wal-reserve-pending :wal-commit-pending} (:phase l)))
+                                                   (:active-leases st)))]
+                 (let [k (if (= :wal-reserve-pending (:phase lease)) :reserve :commit)
+                       [st' fx] (pipeline/complete-wal-write st {:lease-id lid :kind k :ok? true})]
+                   (if (every? :fx/type fx)
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false))
+                 (recur st seq-n now last-call (rest rem-ops)))
 
-                      :wal-ack-fail
-                      (if-let [[lid lease] (first (filter (fn [[_ l]] (#{:wal-reserve-pending :wal-commit-pending} (:phase l)))
-                                                          (:active-leases st)))]
-                        (let [k (if (= :wal-reserve-pending (:phase lease)) :reserve :commit)
-                              before-rcpts (:committed-receipts st)
-                              before-hwm (:channel-hwm st)
-                              [st' fx] (pipeline/complete-wal-write st {:lease-id lid :kind k :ok? false :error :io-fail})]
+               :wal-ack-fail
+               (if-let [[lid lease] (first (filter (fn [[_ l]] (#{:wal-reserve-pending :wal-commit-pending} (:phase l)))
+                                                   (:active-leases st)))]
+                 (let [k (if (= :wal-reserve-pending (:phase lease)) :reserve :commit)
+                       before-rcpts (:committed-receipts st)
+                       before-hwm (:channel-hwm st)
+                       [st' fx] (pipeline/complete-wal-write st {:lease-id lid :kind k :ok? false :error :io-fail})]
                           ;; WAL failure MUST NOT mutate committed-receipts or channel-hwm!
-                          (if (and (= before-rcpts (:committed-receipts st'))
-                                   (= before-hwm (:channel-hwm st'))
-                                   (nil? (get-in st' [:active-leases lid]))
-                                   (every? :fx/type fx))
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false))
-                        (recur st seq-n now last-call (rest rem-ops)))
+                   (if (and (= before-rcpts (:committed-receipts st'))
+                            (= before-hwm (:channel-hwm st'))
+                            (nil? (get-in st' [:active-leases lid]))
+                            (every? :fx/type fx))
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false))
+                 (recur st seq-n now last-call (rest rem-ops)))
 
-                      :exec-ok
-                      (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
-                        (let [[st' fx] (pipeline/complete-execution
-                                        st {:lease-id lid :lease-generation (:lease-generation lease)
-                                            :service-generation (:service-generation lease)
-                                            :now-ms now :current-epoch 10 :ok? true :result {:ok true}
-                                            :provider-privkey (:private prov)})]
-                          (if (every? :fx/type fx)
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false))
-                        (recur st seq-n now last-call (rest rem-ops)))
+               :exec-ok
+               (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
+                 (let [[st' fx] (pipeline/complete-execution
+                                 st {:lease-id lid :lease-generation (:lease-generation lease)
+                                     :service-generation (:service-generation lease)
+                                     :now-ms now :current-epoch 10 :ok? true :result {:ok true}
+                                     :provider-privkey (:private prov)})]
+                   (if (every? :fx/type fx)
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false))
+                 (recur st seq-n now last-call (rest rem-ops)))
 
-                      :exec-fail
-                      (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
-                        (let [before-rcpts (:committed-receipts st)
-                              [st' fx] (pipeline/complete-execution
-                                        st {:lease-id lid :lease-generation (:lease-generation lease)
-                                            :service-generation (:service-generation lease)
-                                            :now-ms now :current-epoch 10 :ok? false :error :transient})]
+               :exec-fail
+               (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
+                 (let [before-rcpts (:committed-receipts st)
+                       [st' fx] (pipeline/complete-execution
+                                 st {:lease-id lid :lease-generation (:lease-generation lease)
+                                     :service-generation (:service-generation lease)
+                                     :now-ms now :current-epoch 10 :ok? false :error :transient})]
                           ;; Transient failure MUST NOT cache into committed-receipts!
-                          (if (and (= before-rcpts (:committed-receipts st'))
-                                   (every? :fx/type fx))
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false))
-                        (recur st seq-n now last-call (rest rem-ops)))
+                   (if (and (= before-rcpts (:committed-receipts st'))
+                            (every? :fx/type fx))
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false))
+                 (recur st seq-n now last-call (rest rem-ops)))
 
-                      :exec-stale-gen
-                      (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
-                        (let [[st' fx] (pipeline/complete-execution
-                                        st {:lease-id lid :lease-generation (inc (:lease-generation lease))
-                                            :service-generation (:service-generation lease)
-                                            :now-ms now :current-epoch 10 :ok? true :result {:stale true}
-                                            :provider-privkey (:private prov)})]
+               :exec-stale-gen
+               (if-let [[lid lease] (first (filter (fn [[_ l]] (= :executing (:phase l))) (:active-leases st)))]
+                 (let [[st' fx] (pipeline/complete-execution
+                                 st {:lease-id lid :lease-generation (inc (:lease-generation lease))
+                                     :service-generation (:service-generation lease)
+                                     :now-ms now :current-epoch 10 :ok? true :result {:stale true}
+                                     :provider-privkey (:private prov)})]
                           ;; Stale generation MUST leave live lease intact!
-                          (if (and (= st st')
-                                   (contains? (:active-leases st') lid)
-                                   (some #(= :rpc-stale-generation-callback (:code %)) fx))
-                            (recur st' seq-n now last-call (rest rem-ops))
-                            false))
-                        (recur st seq-n now last-call (rest rem-ops)))
+                   (if (and (= st st')
+                            (contains? (:active-leases st') lid)
+                            (some #(= :rpc-stale-generation-callback (:code %)) fx))
+                     (recur st' seq-n now last-call (rest rem-ops))
+                     false))
+                 (recur st seq-n now last-call (rest rem-ops)))
 
-                      :tick
-                      (let [now' (+ now (second op))
-                            [st' fx] (pipeline/tick-and-prune st {:now-ms now' :current-epoch 10})]
-                        (if (every? :fx/type fx)
-                          (recur st' seq-n now' last-call (rest rem-ops))
-                          false)))))))))]
-      (is (:pass? res) (pr-str res)))))
+               :tick
+               (let [now' (+ now (second op))
+                     [st' fx] (pipeline/tick-and-prune st {:now-ms now' :current-epoch 10})]
+                 (if (every? :fx/type fx)
+                   (recur st' seq-n now' last-call (rest rem-ops))
+                   false))))))))))
 
 (deftest service-gateway-h2a-h3-h5-regressions-test
   (testing "H2a stale-gen leaves live lease intact; H3 no spent double-subtraction; H5 bounded pinned escrows & safe channel prune"
@@ -1278,174 +1275,168 @@
                 {:cmd :gw-call :amount amt :exec-ok? exec-ok?})
               (gen/tuple (gen/choose 1 40) gen/boolean))]))
 
-(deftest prop-cross-stack-spend-conservation-test
-  (testing "100-trial stateful command model proves zero cross-stack double-spend (Bug #9a) and zero unbilled :enforce writes (Bug #9b)"
-    (let [issuer (make-test-kp "s4b-issuer")
-          caller (make-test-kp "s4b-caller")
-          prov (make-test-kp "s4b-prov")
-          dac-id "dac-cross-stack-1"
-          res
-          (tc/quick-check
-           100
-           (prop/for-all [raw-cap (gen/choose 20 160)
-                          core-spent-frac (gen/choose 0 50)
-                          cmds (gen/vector gen-cross-stack-cmd 1 25)]
-                         (let [core-spent (quot (* raw-cap core-spent-frac) 100)
-                               dac (make-signed-spend-dac issuer (:pub caller) dac-id raw-cap 500)
-                               gw0 (init-test-datalog-pipeline (:pub prov))
-                               svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
-                               init {:pl-st gw0
-                                     :pending-storage []
-                                     :next-seq 1
-                                     :writes-committed 0
-                                     :writes-billed 0
-                                     :ok? true}
-                               final
-                               (reduce
-                                (fn [{:keys [pl-st pending-storage next-seq writes-committed writes-billed ok?] :as acc} c]
-                                  (if-not ok?
-                                    acc
-                                    (let [assert-inv
-                                          (fn [ps wc wb]
-                                            (let [tot (server-ctx/payment-ledger-used ps dac-id core-spent)]
-                                              (and (<= tot raw-cap)
-                                                   (>= tot core-spent)
-                                                   (= wc wb))))]
-                                      (case (:cmd c)
-                                        :storage-write
-                                        (let [v (make-voucher dac next-seq (str "s-" next-seq))
-                                              [p1 r1] (server-ctx/reserve-storage-voucher
-                                                       pl-st
-                                                       {:op :blob-put :voucher v :req-id (str "r-" next-seq)
-                                                        :charge-amount (:amount c) :core-spent core-spent}
-                                                       {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
-                                          (if-not (:ok? r1)
-                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
+(defspec ^{:doc "100-trial stateful command model proves zero cross-stack double-spend (Bug #9a) and zero unbilled :enforce writes (Bug #9b)"}
+  prop-cross-stack-spend-conservation-test
+  100
+  (let [issuer (make-test-kp "s4b-issuer")
+        caller (make-test-kp "s4b-caller")
+        prov (make-test-kp "s4b-prov")
+        dac-id "dac-cross-stack-1"]
+    (prop/for-all [raw-cap (gen/choose 20 160)
+                   core-spent-frac (gen/choose 0 50)
+                   cmds (gen/vector gen-cross-stack-cmd 1 25)]
+                  (let [core-spent (quot (* raw-cap core-spent-frac) 100)
+                        dac (make-signed-spend-dac issuer (:pub caller) dac-id raw-cap 500)
+                        gw0 (init-test-datalog-pipeline (:pub prov))
+                        svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
+                        init {:pl-st gw0
+                              :pending-storage []
+                              :next-seq 1
+                              :writes-committed 0
+                              :writes-billed 0
+                              :ok? true}
+                        final
+                        (reduce
+                         (fn [{:keys [pl-st pending-storage next-seq writes-committed writes-billed ok?] :as acc} c]
+                           (if-not ok?
+                             acc
+                             (let [assert-inv
+                                   (fn [ps wc wb]
+                                     (let [tot (server-ctx/payment-ledger-used ps dac-id core-spent)]
+                                       (and (<= tot raw-cap)
+                                            (>= tot core-spent)
+                                            (= wc wb))))]
+                               (case (:cmd c)
+                                 :storage-write
+                                 (let [v (make-voucher dac next-seq (str "s-" next-seq))
+                                       [p1 r1] (server-ctx/reserve-storage-voucher
+                                                pl-st
+                                                {:op :blob-put :voucher v :req-id (str "r-" next-seq)
+                                                 :charge-amount (:amount c) :core-spent core-spent}
+                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                   (if-not (:ok? r1)
+                                     (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
                                 ;; Only attempt write AFTER reservation succeeds!
-                                            (if (:write-ok? c)
-                                              (let [[p2 r2] (server-ctx/commit-storage-voucher p1 (:reserve-id r1)
-                                                                                               {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
-                                                (if (:ok? r2)
-                                                  (assoc acc
-                                                         :pl-st p2
-                                                         :next-seq (inc next-seq)
-                                                         :writes-committed (inc writes-committed)
-                                                         :writes-billed (inc writes-billed)
-                                                         :ok? (assert-inv p2 (inc writes-committed) (inc writes-billed)))
-                                                  (assoc acc :pl-st p2 :ok? false)))
+                                     (if (:write-ok? c)
+                                       (let [[p2 r2] (server-ctx/commit-storage-voucher p1 (:reserve-id r1)
+                                                                                        {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                         (if (:ok? r2)
+                                           (assoc acc
+                                                  :pl-st p2
+                                                  :next-seq (inc next-seq)
+                                                  :writes-committed (inc writes-committed)
+                                                  :writes-billed (inc writes-billed)
+                                                  :ok? (assert-inv p2 (inc writes-committed) (inc writes-billed)))
+                                           (assoc acc :pl-st p2 :ok? false)))
                                   ;; Write failed -> release reservation cleanly, 0 billed, 0 written!
-                                              (let [[p2 _] (server-ctx/release-storage-voucher p1 (:reserve-id r1))]
-                                                (assoc acc
-                                                       :pl-st p2
-                                                       :next-seq (inc next-seq)
-                                                       :ok? (assert-inv p2 writes-committed writes-billed))))))
+                                       (let [[p2 _] (server-ctx/release-storage-voucher p1 (:reserve-id r1))]
+                                         (assoc acc
+                                                :pl-st p2
+                                                :next-seq (inc next-seq)
+                                                :ok? (assert-inv p2 writes-committed writes-billed))))))
 
-                                        :storage-reserve-only
-                                        (let [v (make-voucher dac next-seq (str "sr-" next-seq))
-                                              [p1 r1] (server-ctx/reserve-storage-voucher
-                                                       pl-st
-                                                       {:op :blob-put :voucher v :req-id (str "rr-" next-seq)
-                                                        :charge-amount (:amount c) :core-spent core-spent}
-                                                       {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
-                                          (if (:ok? r1)
-                                            (assoc acc
-                                                   :pl-st p1
-                                                   :pending-storage (conj pending-storage (:reserve-id r1))
-                                                   :next-seq (inc next-seq)
-                                                   :ok? (assert-inv p1 writes-committed writes-billed))
-                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))))
+                                 :storage-reserve-only
+                                 (let [v (make-voucher dac next-seq (str "sr-" next-seq))
+                                       [p1 r1] (server-ctx/reserve-storage-voucher
+                                                pl-st
+                                                {:op :blob-put :voucher v :req-id (str "rr-" next-seq)
+                                                 :charge-amount (:amount c) :core-spent core-spent}
+                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                   (if (:ok? r1)
+                                     (assoc acc
+                                            :pl-st p1
+                                            :pending-storage (conj pending-storage (:reserve-id r1))
+                                            :next-seq (inc next-seq)
+                                            :ok? (assert-inv p1 writes-committed writes-billed))
+                                     (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))))
 
-                                        :storage-commit-oldest
-                                        (if (empty? pending-storage)
-                                          acc
-                                          (let [rid (first pending-storage)
-                                                [p1 r1] (server-ctx/commit-storage-voucher pl-st rid
-                                                                                           {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
-                                            (assoc acc
-                                                   :pl-st p1
-                                                   :pending-storage (subvec pending-storage 1)
-                                                   :writes-committed (if (:ok? r1) (inc writes-committed) writes-committed)
-                                                   :writes-billed (if (:ok? r1) (inc writes-billed) writes-billed)
-                                                   :ok? (and (:ok? r1)
-                                                             (assert-inv p1 (inc writes-committed) (inc writes-billed))))))
+                                 :storage-commit-oldest
+                                 (if (empty? pending-storage)
+                                   acc
+                                   (let [rid (first pending-storage)
+                                         [p1 r1] (server-ctx/commit-storage-voucher pl-st rid
+                                                                                    {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                     (assoc acc
+                                            :pl-st p1
+                                            :pending-storage (subvec pending-storage 1)
+                                            :writes-committed (if (:ok? r1) (inc writes-committed) writes-committed)
+                                            :writes-billed (if (:ok? r1) (inc writes-billed) writes-billed)
+                                            :ok? (and (:ok? r1)
+                                                      (assert-inv p1 (inc writes-committed) (inc writes-billed))))))
 
-                                        :storage-release-oldest
-                                        (if (empty? pending-storage)
-                                          acc
-                                          (let [rid (first pending-storage)
-                                                [p1 _] (server-ctx/release-storage-voucher pl-st rid)]
-                                            (assoc acc
-                                                   :pl-st p1
-                                                   :pending-storage (subvec pending-storage 1)
-                                                   :ok? (assert-inv p1 writes-committed writes-billed))))
+                                 :storage-release-oldest
+                                 (if (empty? pending-storage)
+                                   acc
+                                   (let [rid (first pending-storage)
+                                         [p1 _] (server-ctx/release-storage-voucher pl-st rid)]
+                                     (assoc acc
+                                            :pl-st p1
+                                            :pending-storage (subvec pending-storage 1)
+                                            :ok? (assert-inv p1 writes-committed writes-billed))))
 
-                                        :gw-call
-                                        (let [amt (long (:amount c))
-                                              rid (str "gw-" next-seq)
-                                              payload {:q next-seq}
-                                              adm (admit-test-datalog-call
-                                                   pl-st
-                                                   {:sender (:pub caller) :req-id rid :payload payload
-                                                    :current-epoch 10 :now-ms (* next-seq 100) :channel-id dac-id
-                                                    :channel-cap (max 0 (- raw-cap core-spent)) :channel-raw-cap raw-cap
-                                                    :channel-spent core-spent :channel-expiry-epoch 500 :faucet-dac? false
-                                                    :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id
-                                                                               :amt amt :rid rid :payload payload :vseq next-seq})})
-                                              p1 (:gateway adm)]
-                                          (if-not (:ok? adm)
-                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
-                                            (let [comp (complete-test-datalog-call
-                                                        p1
-                                                        {:lease-id (:lease-id adm)
-                                                         :lease-generation (:lease-generation adm)
-                                                         :service-generation (:service-generation adm)
-                                                         :ok? (:exec-ok? c)
-                                                         :result {:rows []}
-                                                         :error (when-not (:exec-ok? c) :boom)
-                                                         :actual-charge-ech amt
-                                                         :now-ms (+ (* next-seq 100) 10)
-                                                         :current-epoch 10
-                                                         :provider-privkey (:priv prov)})
-                                                  p2 (:gateway comp)]
-                                              (assoc acc
-                                                     :pl-st p2
-                                                     :next-seq (inc next-seq)
-                                                     :ok? (assert-inv p2 writes-committed writes-billed)))))))))
-                                init
-                                cmds)]
-                           (:ok? final))))]
-      (is (:pass? res) (str "Cross-stack spend conservation failed: " (pr-str res))))))
+                                 :gw-call
+                                 (let [amt (long (:amount c))
+                                       rid (str "gw-" next-seq)
+                                       payload {:q next-seq}
+                                       adm (admit-test-datalog-call
+                                            pl-st
+                                            {:sender (:pub caller) :req-id rid :payload payload
+                                             :current-epoch 10 :now-ms (* next-seq 100) :channel-id dac-id
+                                             :channel-cap (max 0 (- raw-cap core-spent)) :channel-raw-cap raw-cap
+                                             :channel-spent core-spent :channel-expiry-epoch 500 :faucet-dac? false
+                                             :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id
+                                                                        :amt amt :rid rid :payload payload :vseq next-seq})})
+                                       p1 (:gateway adm)]
+                                   (if-not (:ok? adm)
+                                     (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
+                                     (let [comp (complete-test-datalog-call
+                                                 p1
+                                                 {:lease-id (:lease-id adm)
+                                                  :lease-generation (:lease-generation adm)
+                                                  :service-generation (:service-generation adm)
+                                                  :ok? (:exec-ok? c)
+                                                  :result {:rows []}
+                                                  :error (when-not (:exec-ok? c) :boom)
+                                                  :actual-charge-ech amt
+                                                  :now-ms (+ (* next-seq 100) 10)
+                                                  :current-epoch 10
+                                                  :provider-privkey (:priv prov)})
+                                           p2 (:gateway comp)]
+                                       (assoc acc
+                                              :pl-st p2
+                                              :next-seq (inc next-seq)
+                                              :ok? (assert-inv p2 writes-committed writes-billed)))))))))
+                         init
+                         cmds)]
+                    (:ok? final)))))
 
-(deftest prop-envelope-v2-closed-table-and-dtls-strip-test
-  (testing "100-trial Envelope v2 closed 8-family validation & :chain/consensus :dtls-attestation wire-stripping"
-    (let [res
-          (tc/quick-check
-           100
-           (prop/for-all [fam (gen/elements (vec (keys env2/envelope-v2-type-table)))
-                          bad-fam (gen/elements [:unknown/op :evil/type :rpc/legacy nil "rpc/call"])
-                          att-str (gen/not-empty gen/string-alphanumeric)
-                          epoch (gen/choose 1 1000000)]
-                         (let [valid-env (env2/sample-envelope-v2 fam {:epoch epoch})
-                               v-ok (env2/validate-envelope-v2 valid-env)
-                               v-bad-t (env2/validate-envelope-v2 (assoc valid-env :t bad-fam))
-                               v-bad-v (env2/validate-envelope-v2 (assoc valid-env :v 1))
+(defspec ^{:doc "100-trial Envelope v2 closed 8-family validation & :chain/consensus :dtls-attestation wire-stripping"}
+  prop-envelope-v2-closed-table-and-dtls-strip-test
+  100
+  (prop/for-all [fam (gen/elements (vec (keys env2/envelope-v2-type-table)))
+                 bad-fam (gen/elements [:unknown/op :evil/type :rpc/legacy nil "rpc/call"])
+                 att-str (gen/not-empty gen/string-alphanumeric)
+                 epoch (gen/choose 1 1000000)]
+                (let [valid-env (env2/sample-envelope-v2 fam {:epoch epoch})
+                      v-ok (env2/validate-envelope-v2 valid-env)
+                      v-bad-t (env2/validate-envelope-v2 (assoc valid-env :t bad-fam))
+                      v-bad-v (env2/validate-envelope-v2 (assoc valid-env :v 1))
                    ;; Wire-injected :dtls-attestation MUST be rejected by strict wire validation
                    ;; AND stripped identically by canonical-envelope-v2-sha256!
-                               cons-env (env2/sample-envelope-v2 :chain/consensus {:epoch epoch})
-                               cons-with-att (assoc cons-env :dtls-attestation {:peer-fp att-str})
-                               v-att-wire (env2/validate-envelope-v2 cons-with-att {:from-wire? true})
-                               h-clean (env2/canonical-envelope-v2-sha256 cons-env)
-                               h-att (env2/canonical-envelope-v2-sha256 cons-with-att)]
-                           (and (= 8 (count env2/envelope-v2-type-table))
-                                (:ok? v-ok)
-                                (not (:ok? v-bad-t))
-                                (= :env2-unknown-type (:error v-bad-t))
-                                (not (:ok? v-bad-v))
-                                (= :env2-unsupported-version (:error v-bad-v))
-                                (not (:ok? v-att-wire))
-                                (= :env2-wire-dtls-attestation-forbidden (:error v-att-wire))
-                                (= h-clean h-att)))))]
-      (is (:pass? res) (str "Envelope v2 property failed: " (pr-str res))))))
+                      cons-env (env2/sample-envelope-v2 :chain/consensus {:epoch epoch})
+                      cons-with-att (assoc cons-env :dtls-attestation {:peer-fp att-str})
+                      v-att-wire (env2/validate-envelope-v2 cons-with-att {:from-wire? true})
+                      h-clean (env2/canonical-envelope-v2-sha256 cons-env)
+                      h-att (env2/canonical-envelope-v2-sha256 cons-with-att)]
+                  (and (= 8 (count env2/envelope-v2-type-table))
+                       (:ok? v-ok)
+                       (not (:ok? v-bad-t))
+                       (= :env2-unknown-type (:error v-bad-t))
+                       (not (:ok? v-bad-v))
+                       (= :env2-unsupported-version (:error v-bad-v))
+                       (not (:ok? v-att-wire))
+                       (= :env2-wire-dtls-attestation-forbidden (:error v-att-wire))
+                       (= h-clean h-att)))))
 
 (deftest envelope-v2-twelve-cross-runtime-golden-vectors-test
   (testing "All canonical Envelope v2 golden vectors validate and match pinned cross-runtime SHA-256 on JVM & CLJS"
@@ -2344,7 +2335,9 @@
       (and (empty? (:stdout-events res)) (some? prev-ptr)) :idempotent
       :else :other)))
 
-(deftest r4-differential-parity-all-replication-handlers-test
+(defspec ^{:doc "Property: R4 differential parity holds across all replication handlers."}
+  r4-differential-parity-all-replication-handlers-test
+  25
   (let [ed-kp (crypto/generate-keypair (det-bytes 31 32))
         pub-hex (basalt/bytes->hex (:public ed-kp))
         subnet "devnet.bitecho.org"
@@ -2353,56 +2346,54 @@
                   :term (gen/choose 0 3)
                   :tag (gen/elements [:a :b :c]))
         gen-seq (gen/vector gen-step 2 6)
-        prop-parity
-        (prop/for-all
-         [steps gen-seq]
-         (every?
-          (fn [kind]
-            (let [path (case kind
-                         :storage (str "storage/" pub-hex "/slot-r4")
-                         :artifact (str "artifacts/" pub-hex "/doc-r4")
-                         :capability (str "capabilities/" pub-hex "/cap-r4"))
-                  handler (case kind
-                            :storage wire-ingress/handle-wire-storage-replicate
-                            :artifact wire-ingress/handle-wire-artifact-replicate
-                            :capability wire-ingress/handle-wire-capability-replicate)]
-              (loop [rem steps
-                     w-st {}
-                     d-st {:blobs {} :pointers {} :pointer-chains {}}]
-                (if-not (seq rem)
-                  true
-                  (let [{:keys [seq term tag]} (first rem)
-                        {:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path seq term tag)
-                        existing (or (when (= :capability kind) (get-in w-st [:capabilities [subnet path]]))
-                                     (record/state-resolve-pointer w-st subnet path))
-                        cur-seq (long (or (when existing (:pointer/seq existing))
-                                          (record/state-min-seq w-st subnet path)
-                                          0))
-                        ptr-ver (data/verify-pointer ptr nil)
-                        expected-ord (record/compare-record-order existing ptr
-                                                                  {:principal-type (:principal-type ptr-ver)
-                                                                   :min-floor cur-seq})
-                        w-res (env2-h/native->compat (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob}))
-                        actual-ord (classify-wire-res w-res existing)
-                        d-st0 (if blob (assoc-in d-st [:blobs (:blob/cid blob)] blob) d-st)
-                        d-res (data/apply-pointer d-st0 ptr nil)
-                        d-ord (cond
-                                (= :remote-pointer-equivocation (:error d-res)) :equivocation
-                                (:applied? d-res) :advance
-                                (:stale? d-res) (if (= expected-ord :idempotent) :idempotent :stale)
-                                :else :other)
-                        equiv-diag-ok? (if (= :equivocation expected-ord)
-                                         (= (inc (long (get-in w-st [:diagnostics :replication-equivocation] 0)))
-                                            (long (get-in (:state w-res) [:diagnostics :replication-equivocation] 0)))
-                                         true)]
-                    (if (and (= expected-ord actual-ord)
-                             (= expected-ord d-ord)
-                             equiv-diag-ok?)
-                      (recur (rest rem) (:state w-res) (:state d-res))
-                      false))))))
-          [:storage :artifact :capability]))
-        res (tc/quick-check 25 prop-parity)]
-    (is (:pass? res) (pr-str res))))
+        prop-parity (prop/for-all
+                     [steps gen-seq]
+                     (every?
+                      (fn [kind]
+                        (let [path (case kind
+                                     :storage (str "storage/" pub-hex "/slot-r4")
+                                     :artifact (str "artifacts/" pub-hex "/doc-r4")
+                                     :capability (str "capabilities/" pub-hex "/cap-r4"))
+                              handler (case kind
+                                        :storage wire-ingress/handle-wire-storage-replicate
+                                        :artifact wire-ingress/handle-wire-artifact-replicate
+                                        :capability wire-ingress/handle-wire-capability-replicate)]
+                          (loop [rem steps
+                                 w-st {}
+                                 d-st {:blobs {} :pointers {} :pointer-chains {}}]
+                            (if-not (seq rem)
+                              true
+                              (let [{:keys [seq term tag]} (first rem)
+                                    {:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path seq term tag)
+                                    existing (or (when (= :capability kind) (get-in w-st [:capabilities [subnet path]]))
+                                                 (record/state-resolve-pointer w-st subnet path))
+                                    cur-seq (long (or (when existing (:pointer/seq existing))
+                                                      (record/state-min-seq w-st subnet path)
+                                                      0))
+                                    ptr-ver (data/verify-pointer ptr nil)
+                                    expected-ord (record/compare-record-order existing ptr
+                                                                              {:principal-type (:principal-type ptr-ver)
+                                                                               :min-floor cur-seq})
+                                    w-res (env2-h/native->compat (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob}))
+                                    actual-ord (classify-wire-res w-res existing)
+                                    d-st0 (if blob (assoc-in d-st [:blobs (:blob/cid blob)] blob) d-st)
+                                    d-res (data/apply-pointer d-st0 ptr nil)
+                                    d-ord (cond
+                                            (= :remote-pointer-equivocation (:error d-res)) :equivocation
+                                            (:applied? d-res) :advance
+                                            (:stale? d-res) (if (= expected-ord :idempotent) :idempotent :stale)
+                                            :else :other)
+                                    equiv-diag-ok? (if (= :equivocation expected-ord)
+                                                     (= (inc (long (get-in w-st [:diagnostics :replication-equivocation] 0)))
+                                                        (long (get-in (:state w-res) [:diagnostics :replication-equivocation] 0)))
+                                                     true)]
+                                (if (and (= expected-ord actual-ord)
+                                         (= expected-ord d-ord)
+                                         equiv-diag-ok?)
+                                  (recur (rest rem) (:state w-res) (:state d-res))
+                                  false))))))
+                      [:storage :artifact :capability]))]
+    prop-parity))
 
 (deftest r4-non-leader-term-bump-and-equivocation-test
   (let [ed-kp (crypto/generate-keypair (det-bytes 41 32))

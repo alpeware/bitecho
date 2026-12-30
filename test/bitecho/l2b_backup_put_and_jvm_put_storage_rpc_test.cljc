@@ -7,7 +7,8 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
             [clojure.test :refer [deftest is testing #?(:cljs async)]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [bitecho.core.data :as data])
@@ -45,34 +46,32 @@
     (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :chunk-length-exceeds-mtu})))
     (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? true})))))
 
-(deftest prop-decode-http-rpc-non-2xx-preserves-rpc-error-test
-  (testing "BUG-STORAGE-RPC-400-MASKED-AS-402: non-2xx HTTP responses preserve structured rpc-error (JSON + Fressian)"
-    (let [gen-status (gen/elements [400 402 403 409 413 422 500 503])
-          gen-err (gen/elements [:unauthorized-pointer-path
-                                 :pointer-seq-stale
-                                 :payment-required
-                                 :spend-dac-denied
-                                 :invalid-pointer-put
-                                 :cid-mismatch])
-          res (tc/quick-check
-               40
-               (prop/for-all [status gen-status
-                              err-kw gen-err
-                              use-fressian? gen/boolean]
-                             (let [body-map (if use-fressian?
-                                              (let [rpc-res (rpc/make-rpc-res "req-1" false nil err-kw)
-                                                    hex (fressian/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))]
-                                                {"ok" false "error" (name err-kw) "rpc_res_hex" hex})
-                                              {"ok" false "error" (name err-kw) "detail" "refused"})
-                                   decoded (ln-shared/decode-http-rpc-response {:status status :body-map body-map})]
-                               (and (false? (:ok? decoded))
-                                    (= :http-rpc-non-2xx (:error decoded))
-                                    (= status (:status decoded))
-                                    (= err-kw (:rpc-error decoded))
-                                    (if use-fressian?
-                                      (= err-kw (get-in decoded [:rpc-res :error]))
-                                      (= "refused" (:detail decoded)))))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+(defspec ^{:doc "BUG-STORAGE-RPC-400-MASKED-AS-402: non-2xx HTTP responses preserve structured rpc-error (JSON + Fressian)"}
+  prop-decode-http-rpc-non-2xx-preserves-rpc-error-test
+  40
+  (let [gen-status (gen/elements [400 402 403 409 413 422 500 503])
+        gen-err (gen/elements [:unauthorized-pointer-path
+                               :pointer-seq-stale
+                               :payment-required
+                               :spend-dac-denied
+                               :invalid-pointer-put
+                               :cid-mismatch])]
+    (prop/for-all [status gen-status
+                   err-kw gen-err
+                   use-fressian? gen/boolean]
+                  (let [body-map (if use-fressian?
+                                   (let [rpc-res (rpc/make-rpc-res "req-1" false nil err-kw)
+                                         hex (fressian/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))]
+                                     {"ok" false "error" (name err-kw) "rpc_res_hex" hex})
+                                   {"ok" false "error" (name err-kw) "detail" "refused"})
+                        decoded (ln-shared/decode-http-rpc-response {:status status :body-map body-map})]
+                    (and (false? (:ok? decoded))
+                         (= :http-rpc-non-2xx (:error decoded))
+                         (= status (:status decoded))
+                         (= err-kw (:rpc-error decoded))
+                         (if use-fressian?
+                           (= err-kw (get-in decoded [:rpc-res :error]))
+                           (= "refused" (:detail decoded))))))))
 
 (deftest storage-rpc-l1-l2-error-and-detail-bounds-test
   (testing "L1: strips leading colon, rejects oversized/invalid untrusted JSON error strings without interning"

@@ -6,7 +6,8 @@
             #?(:clj [bitecho.shell.http :as shell-http])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
@@ -94,43 +95,39 @@
     (is (= {"Vary" "accept-encoding"}
            (core-infra/merge-vary-accept-encoding {"Vary" "accept-encoding"})))))
 
-(deftest prop-negotiate-content-encoding-always-supported-or-nil-test
-  (testing "generative: negotiate-content-encoding only ever returns a member of supported-encodings or nil"
-    (let [tok-gen (gen/elements ["br" "gzip" "deflate" "zstd" "identity" "*" "br;q=0" "gzip;q=0.5" "br;q=0.9" "gzip;q=0" "bad;q=xyz"])
-          hdr-gen (gen/fmap #(str/join ", " %) (gen/vector tok-gen 0 6))
-          supp-gen (gen/elements [[:br :gzip] [:gzip] [:br] []])
-          res (tc/quick-check
-               100
-               (prop/for-all [hdr hdr-gen
-                              supp supp-gen]
-                             (let [chosen (core-infra/negotiate-content-encoding hdr supp)]
-                               (or (nil? chosen) (some #(= chosen %) supp)))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+(defspec ^{:doc "generative: negotiate-content-encoding only ever returns a member of supported-encodings or nil"}
+  prop-negotiate-content-encoding-always-supported-or-nil-test
+  100
+  (let [tok-gen (gen/elements ["br" "gzip" "deflate" "zstd" "identity" "*" "br;q=0" "gzip;q=0.5" "br;q=0.9" "gzip;q=0" "bad;q=xyz"])
+        hdr-gen (gen/fmap #(str/join ", " %) (gen/vector tok-gen 0 6))
+        supp-gen (gen/elements [[:br :gzip] [:gzip] [:br] []])]
+    (prop/for-all [hdr hdr-gen
+                   supp supp-gen]
+                  (let [chosen (core-infra/negotiate-content-encoding hdr supp)]
+                    (or (nil? chosen) (some #(= chosen %) supp))))))
 
-(deftest prop-bounded-compression-cache-invariants-test
-  (testing "generative: bounded compression cache strictly enforces max-entries and max-total-bytes"
-    (let [entry-gen (gen/tuple (gen/fmap #(str "cid-" %) (gen/choose 1 20))
-                               (gen/elements [:br :gzip])
-                               (gen/choose 100 1200))
-          res (tc/quick-check
-               80
-               (prop/for-all [ops (gen/vector entry-gen 1 40)]
-                             (let [max-entries 4
-                                   max-bytes 2000
-                                   final-cache
-                                   (reduce (fn [c [cid enc sz]]
-                                             (core-infra/compression-cache-put
-                                              c cid enc {:size sz :data (str cid "-" (name enc))} sz
-                                              {:max-entries max-entries :max-total-bytes max-bytes}))
-                                           (core-infra/new-compression-cache)
-                                           ops)]
-                               (and (<= (count (:entries final-cache)) max-entries)
-                                    (<= (:total-bytes final-cache) max-bytes)
-                                    (= (:total-bytes final-cache)
-                                       (reduce + 0 (map :size (vals (:entries final-cache)))))
-                                    (= (count (:order final-cache))
-                                       (count (:entries final-cache)))))))]
-      (is (true? (:pass? res)) (pr-str res)))))
+(defspec ^{:doc "generative: bounded compression cache strictly enforces max-entries and max-total-bytes"}
+  prop-bounded-compression-cache-invariants-test
+  80
+  (let [entry-gen (gen/tuple (gen/fmap #(str "cid-" %) (gen/choose 1 20))
+                             (gen/elements [:br :gzip])
+                             (gen/choose 100 1200))]
+    (prop/for-all [ops (gen/vector entry-gen 1 40)]
+                  (let [max-entries 4
+                        max-bytes 2000
+                        final-cache
+                        (reduce (fn [c [cid enc sz]]
+                                  (core-infra/compression-cache-put
+                                   c cid enc {:size sz :data (str cid "-" (name enc))} sz
+                                   {:max-entries max-entries :max-total-bytes max-bytes}))
+                                (core-infra/new-compression-cache)
+                                ops)]
+                    (and (<= (count (:entries final-cache)) max-entries)
+                         (<= (:total-bytes final-cache) max-bytes)
+                         (= (:total-bytes final-cache)
+                            (reduce + 0 (map :size (vals (:entries final-cache)))))
+                         (= (count (:order final-cache))
+                            (count (:entries final-cache))))))))
 
 (deftest compression-cache-oversized-item-not-cached-test
   (testing "an entry larger than max-total-bytes is skipped cleanly without corrupting cache"

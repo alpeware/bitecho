@@ -10,7 +10,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]

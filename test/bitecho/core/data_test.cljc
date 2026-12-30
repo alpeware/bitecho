@@ -18,7 +18,7 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
             [bitecho.storage.chunk-constants :as chunk-const]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]

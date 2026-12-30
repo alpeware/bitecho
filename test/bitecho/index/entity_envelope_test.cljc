@@ -4,7 +4,8 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.index.entity-envelope :as ee]
             [clojure.string :as str]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -36,25 +37,23 @@
      :entity/updated-at-ms ts
      :entity/payload {:note (str "v" seq-n)}}))
 
-(deftest prop-fold-envelopes-order-independence-and-monotonicity-test
-  (testing "BIP-UNIFIED-ENTITY-ENVELOPE: fold-envelopes is permutation-invariant, keeps highest :entity/seq, and enforces prev-seqs rollback guard"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [envs (gen/vector gen-envelope 1 25)
-                              min-seq (gen/choose 1 10)]
-                             (let [f1 (ee/fold-envelopes envs)
-                                   f2 (ee/fold-envelopes (reverse envs))
-                                   by-key1 (:by-key f1)
-                                   by-key2 (:by-key f2)
-                                   prev-seqs (into {} (map (fn [k] [k min-seq]) (keys by-key1)))
-                                   f-guarded (ee/fold-envelopes envs {:prev-seqs prev-seqs})]
-                               (and (true? (:ok? f1))
-                                    (= by-key1 by-key2)
-                                    (every? (fn [[_k env]]
-                                              (>= (:entity/seq env) min-seq))
-                                            (:by-key f-guarded))
-                                    (every? (fn [d] (= :fx/diagnose (:fx/type d))) (:diagnostics f-guarded))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "BIP-UNIFIED-ENTITY-ENVELOPE: fold-envelopes is permutation-invariant, keeps highest :entity/seq, and enforces prev-seqs rollback guard"}
+  prop-fold-envelopes-order-independence-and-monotonicity-test
+  50
+  (prop/for-all [envs (gen/vector gen-envelope 1 25)
+                 min-seq (gen/choose 1 10)]
+                (let [f1 (ee/fold-envelopes envs)
+                      f2 (ee/fold-envelopes (reverse envs))
+                      by-key1 (:by-key f1)
+                      by-key2 (:by-key f2)
+                      prev-seqs (into {} (map (fn [k] [k min-seq]) (keys by-key1)))
+                      f-guarded (ee/fold-envelopes envs {:prev-seqs prev-seqs})]
+                  (and (true? (:ok? f1))
+                       (= by-key1 by-key2)
+                       (every? (fn [[_k env]]
+                                 (>= (:entity/seq env) min-seq))
+                               (:by-key f-guarded))
+                       (every? (fn [d] (= :fx/diagnose (:fx/type d))) (:diagnostics f-guarded))))))
 
 (deftest authority-pinning-and-fail-closed-validation-test
   (testing "Spoofed authorities and malformed envelopes fail closed with counted :diagnose"

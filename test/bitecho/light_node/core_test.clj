@@ -25,7 +25,7 @@
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]

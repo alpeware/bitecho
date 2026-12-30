@@ -15,7 +15,8 @@
             [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -30,33 +31,31 @@
                                      {:key-epoch known-epoch :min-key-epoch 1}})
         (dissoc :keybox-keyring))))
 
-(deftest cold-start-keybox-never-downgrades-to-cleartext-prop-test
-  (testing "Generative: persisted :keybox-known-epochs prevents cleartext downgrade across restarts and triggers bounded keybox fetch"
-    (let [res (tc/quick-check
-               40
-               (prop/for-all [ep (gen/choose 1 50)
-                              suffix (gen/fmap #(str "chat/team-" %) (gen/choose 1 999))]
-                             (let [st (make-cold-state suffix ep)
-                                   resolved (hub-msg/resolve-outbound-broadcast-epoch-key st suffix)
-                                   prep (hub-dispatch/prepare-broadcast-compat
-                                         st
-                                         {"subnet_id" suffix
-                                          "message" "hello after restart"
-                                          "now_ms" 1797720000000}
-                                         {:now-ms 1797720000000})
-                                   fetch-fx (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects prep))
-                                   diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects prep))]
-                               (and (= :missing-key (:status resolved))
-                                    (= ep (:key-epoch resolved))
-                                    (false? (:ok? prep))
-                                    (= "encrypted-broadcast-missing-key" (get-in prep [:response "error"]))
-                                    (empty? (:net-envelopes prep))
-                                    (= 10000 (:balance (:state prep)))
-                                    (= 1 (count diag-fx))
-                                    (= 1 (count fetch-fx))
-                                    (= ep (:key-epoch (first fetch-fx)))
-                                    (= :outbound-missing-key (:trigger (first fetch-fx)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Generative: persisted :keybox-known-epochs prevents cleartext downgrade across restarts and triggers bounded keybox fetch"}
+  cold-start-keybox-never-downgrades-to-cleartext-prop-test
+  40
+  (prop/for-all [ep (gen/choose 1 50)
+                 suffix (gen/fmap #(str "chat/team-" %) (gen/choose 1 999))]
+                (let [st (make-cold-state suffix ep)
+                      resolved (hub-msg/resolve-outbound-broadcast-epoch-key st suffix)
+                      prep (hub-dispatch/prepare-broadcast-compat
+                            st
+                            {"subnet_id" suffix
+                             "message" "hello after restart"
+                             "now_ms" 1797720000000}
+                            {:now-ms 1797720000000})
+                      fetch-fx (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects prep))
+                      diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects prep))]
+                  (and (= :missing-key (:status resolved))
+                       (= ep (:key-epoch resolved))
+                       (false? (:ok? prep))
+                       (= "encrypted-broadcast-missing-key" (get-in prep [:response "error"]))
+                       (empty? (:net-envelopes prep))
+                       (= 10000 (:balance (:state prep)))
+                       (= 1 (count diag-fx))
+                       (= 1 (count fetch-fx))
+                       (= ep (:key-epoch (first fetch-fx)))
+                       (= :outbound-missing-key (:trigger (first fetch-fx)))))))
 
 (deftest cold-start-policy-encrypted-members-and-cleartext-subnet-parity-test
   (testing "Subnet with :confidentiality/mode :encrypted-members (even with :reject-cleartext? false) fails closed on cold start"

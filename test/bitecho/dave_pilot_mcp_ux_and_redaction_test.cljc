@@ -4,6 +4,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -17,49 +19,47 @@
            :mdns-hostname "nexus-host.local"
            :default-p2p-candidates ["udp://192.168.1.42:5011" "tcp://192.168.1.42:5011"])))
 
-(deftest prop-inbox-since-seq-filter-invariants-test
-  (testing "BUG-INBOX-SINCE-SEQ-FILTER: generative invariants for since_seq filtering across broadcasts and 1:1 messages"
-    (let [gen-seqs (gen/vector (gen/choose 1 5000) 0 25)
-          res (tc/quick-check
-               50
-               (prop/for-all [bseqs gen-seqs
-                              mseqs gen-seqs
-                              cutoff (gen/choose 0 5000)
-                              peek? gen/boolean]
-                             (let [bcasts (mapv (fn [s] {:subnet-id "bitecho.org/welcome-01"
-                                                         :seq s
-                                                         :broadcast_seq s
-                                                         :from "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                                                         :text (str "b-" s)})
-                                                bseqs)
-                                   msgs (mapv (fn [s] {:subnet-id "devnet.bitecho.org"
-                                                       :seq s
-                                                       :from "302a300506032b6570032100cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                                                       :text (str "m-" s)})
-                                              mseqs)
-                                   st (assoc (make-test-state) :broadcast-inbox bcasts :inbox msgs)
-                                   out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" cutoff "peek" peek?} nil)
-                                   resp (:response out)
-                                   ret-b (get resp "broadcasts")
-                                   ret-m (get resp "messages")
-                                   rem-b (:broadcast-inbox (:state out))
-                                   rem-m (:inbox (:state out))
-                                   exp-b (filterv #(> (:seq %) cutoff) bcasts)
-                                   exp-m (filterv #(> (:seq %) cutoff) msgs)]
-                               (and (true? (get resp "ok"))
-                                    (= cutoff (get resp "since_seq"))
-                                    (= (count exp-b) (count ret-b))
-                                    (= (count exp-m) (count ret-m))
-                                    (every? #(> (long (:seq %)) cutoff) ret-b)
-                                    (every? #(> (long (:seq %)) cutoff) ret-m)
-                                    (if peek?
-                                      (and (= (count bcasts) (count rem-b))
-                                           (= (count msgs) (count rem-m)))
-                                      (and (= (- (count bcasts) (count exp-b)) (count rem-b))
-                                           (= (- (count msgs) (count exp-m)) (count rem-m))
-                                           (every? #(<= (long (:seq %)) cutoff) rem-b)
-                                           (every? #(<= (long (:seq %)) cutoff) rem-m)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "BUG-INBOX-SINCE-SEQ-FILTER: generative invariants for since_seq filtering across broadcasts and 1:1 messages"}
+  prop-inbox-since-seq-filter-invariants-test
+  50
+  (let [gen-seqs (gen/vector (gen/choose 1 5000) 0 25)]
+    (prop/for-all [bseqs gen-seqs
+                   mseqs gen-seqs
+                   cutoff (gen/choose 0 5000)
+                   peek? gen/boolean]
+                  (let [bcasts (mapv (fn [s] {:subnet-id "bitecho.org/welcome-01"
+                                              :seq s
+                                              :broadcast_seq s
+                                              :from "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                              :text (str "b-" s)})
+                                     bseqs)
+                        msgs (mapv (fn [s] {:subnet-id "devnet.bitecho.org"
+                                            :seq s
+                                            :from "302a300506032b6570032100cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                            :text (str "m-" s)})
+                                   mseqs)
+                        st (assoc (make-test-state) :broadcast-inbox bcasts :inbox msgs)
+                        out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" cutoff "peek" peek?} nil)
+                        resp (:response out)
+                        ret-b (get resp "broadcasts")
+                        ret-m (get resp "messages")
+                        rem-b (:broadcast-inbox (:state out))
+                        rem-m (:inbox (:state out))
+                        exp-b (filterv #(> (:seq %) cutoff) bcasts)
+                        exp-m (filterv #(> (:seq %) cutoff) msgs)]
+                    (and (true? (get resp "ok"))
+                         (= cutoff (get resp "since_seq"))
+                         (= (count exp-b) (count ret-b))
+                         (= (count exp-m) (count ret-m))
+                         (every? #(> (long (:seq %)) cutoff) ret-b)
+                         (every? #(> (long (:seq %)) cutoff) ret-m)
+                         (if peek?
+                           (and (= (count bcasts) (count rem-b))
+                                (= (count msgs) (count rem-m)))
+                           (and (= (- (count bcasts) (count exp-b)) (count rem-b))
+                                (= (- (count msgs) (count exp-m)) (count rem-m))
+                                (every? #(<= (long (:seq %)) cutoff) rem-b)
+                                (every? #(<= (long (:seq %)) cutoff) rem-m))))))))
 
 (deftest inbox-since-seq-fail-closed-invalid-test
   (testing "BUG-INBOX-SINCE-SEQ-FILTER: non-numeric or negative since_seq fails closed with counted :diagnose"

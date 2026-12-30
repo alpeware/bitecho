@@ -31,122 +31,118 @@
     {:pubkey-hex (basalt/bytes->hex (:public kp))
      :privkey-bytes (:private kp)}))
 
-(deftest prop-select-storage-rpc-voucher-invariants-test
-  (testing "Pure Sans-IO select-storage-rpc-voucher filters revoked/expired/exhausted/disallowed-op, stamps unique :nonce, and emits :diagnose on miss"
-    (let [issuer (make-test-keypair)
-          holder (make-test-keypair)
-          res (tc/quick-check
-               50
-               (prop/for-all [cur-ep (gen/choose 100 500)
-                              req-ech (gen/choose 1 50)
-                              revoked? gen/boolean
-                              expired? gen/boolean
-                              exhausted? gen/boolean
-                              op-allowed? gen/boolean
-                              from-faucet? gen/boolean
-                              req-id-num (gen/choose 1 9999)]
-                             (let [cap (if exhausted? (max 1 (dec req-ech)) (+ req-ech 100))
-                                   spent (if exhausted? cap 0)
-                                   exp-ep (if expired? (dec cur-ep) (+ cur-ep 50))
-                                   allowed-ops (if op-allowed?
-                                                 #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}
-                                                 #{:datalog-query})
-                                   dac (cond-> (spend-dac/issue-spend-dac
-                                                (:pubkey-hex issuer)
-                                                (:privkey-bytes issuer)
-                                                {:dac-id "dac-gen-1"
-                                                 :holder (:pubkey-hex holder)
-                                                 :cap cap
-                                                 :spent spent
-                                                 :issued-epoch 1
-                                                 :expiry-epoch exp-ep
-                                                 :allowed-ops allowed-ops})
-                                         revoked? (assoc :revoked? true))
-                                   st (if from-faucet?
-                                        {:faucet-spend-dacs {"dac-gen-1" {:dac-id "dac-gen-1"
-                                                                          :spend-dac dac}}}
-                                        {:spend-dacs {"dac-gen-1" dac}})
-                                   req-id (str "rpc-" req-id-num)
-                                   sel (rpc/select-storage-rpc-voucher
-                                        st
-                                        {:op :blob-put-chunk
-                                         :current-epoch cur-ep
-                                         :required-ech req-ech
-                                         :req-id req-id})
-                                   expected-ok? (and (not revoked?)
-                                                     (not expired?)
-                                                     (not exhausted?)
-                                                     op-allowed?)]
-                               (if expected-ok?
-                                 (and (true? (:ok? sel))
-                                      (= "dac-gen-1" (get-in sel [:voucher :dac-id]))
-                                      (= req-id (get-in sel [:voucher :nonce]))
-                                      (>= (:remaining-ech sel) req-ech))
-                                 (and (false? (:ok? sel))
-                                      (nil? (:voucher sel))
-                                      (= :fx/diagnose (get-in sel [:diagnose :fx/type])))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Pure Sans-IO select-storage-rpc-voucher filters revoked/expired/exhausted/disallowed-op, stamps unique :nonce, and emits :diagnose on miss"}
+  prop-select-storage-rpc-voucher-invariants-test
+  50
+  (let [issuer (make-test-keypair)
+        holder (make-test-keypair)]
+    (prop/for-all [cur-ep (gen/choose 100 500)
+                   req-ech (gen/choose 1 50)
+                   revoked? gen/boolean
+                   expired? gen/boolean
+                   exhausted? gen/boolean
+                   op-allowed? gen/boolean
+                   from-faucet? gen/boolean
+                   req-id-num (gen/choose 1 9999)]
+                  (let [cap (if exhausted? (max 1 (dec req-ech)) (+ req-ech 100))
+                        spent (if exhausted? cap 0)
+                        exp-ep (if expired? (dec cur-ep) (+ cur-ep 50))
+                        allowed-ops (if op-allowed?
+                                      #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}
+                                      #{:datalog-query})
+                        dac (cond-> (spend-dac/issue-spend-dac
+                                     (:pubkey-hex issuer)
+                                     (:privkey-bytes issuer)
+                                     {:dac-id "dac-gen-1"
+                                      :holder (:pubkey-hex holder)
+                                      :cap cap
+                                      :spent spent
+                                      :issued-epoch 1
+                                      :expiry-epoch exp-ep
+                                      :allowed-ops allowed-ops})
+                              revoked? (assoc :revoked? true))
+                        st (if from-faucet?
+                             {:faucet-spend-dacs {"dac-gen-1" {:dac-id "dac-gen-1"
+                                                               :spend-dac dac}}}
+                             {:spend-dacs {"dac-gen-1" dac}})
+                        req-id (str "rpc-" req-id-num)
+                        sel (rpc/select-storage-rpc-voucher
+                             st
+                             {:op :blob-put-chunk
+                              :current-epoch cur-ep
+                              :required-ech req-ech
+                              :req-id req-id})
+                        expected-ok? (and (not revoked?)
+                                          (not expired?)
+                                          (not exhausted?)
+                                          op-allowed?)]
+                    (if expected-ok?
+                      (and (true? (:ok? sel))
+                           (= "dac-gen-1" (get-in sel [:voucher :dac-id]))
+                           (= req-id (get-in sel [:voucher :nonce]))
+                           (>= (:remaining-ech sel) req-ech))
+                      (and (false? (:ok? sel))
+                           (nil? (:voucher sel))
+                           (= :fx/diagnose (get-in sel [:diagnose :fx/type]))))))))
 
-(deftest prop-verify-storage-rpc-voucher-balance-fail-closed-test
-  (testing "verify-storage-rpc-voucher-balance rejects forged/untrusted/expired/revoked vouchers (balance=0) and computes exact ledger-adjusted balance for valid signed Spend-DACs"
-    (let [trusted (make-test-keypair)
-          untrusted (make-test-keypair)
-          holder (make-test-keypair)
-          res (tc/quick-check
-               50
-               (prop/for-all [cap (gen/choose 10 500)
-                              v-spent (gen/choose 0 50)
-                              l-spent (gen/choose 0 50)
-                              cur-ep (gen/choose 10 200)]
-                             (let [valid-dac (spend-dac/issue-spend-dac
-                                              (:pubkey-hex trusted)
-                                              (:privkey-bytes trusted)
-                                              {:dac-id "dac-valid"
-                                               :holder (:pubkey-hex holder)
-                                               :cap cap
-                                               :spent (min v-spent (dec cap))
-                                               :issued-epoch 1
-                                               :expiry-epoch (+ cur-ep 100)
-                                               :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
-                                   untrusted-dac (spend-dac/issue-spend-dac
-                                                  (:pubkey-hex untrusted)
-                                                  (:privkey-bytes untrusted)
-                                                  {:dac-id "dac-untrusted"
-                                                   :holder (:pubkey-hex holder)
-                                                   :cap cap
-                                                   :spent 0
-                                                   :issued-epoch 1
-                                                   :expiry-epoch (+ cur-ep 100)})
-                                   forged-map {:dac-id "forged"
-                                               :type :spend-dac
-                                               :issuer (:pubkey-hex trusted)
-                                               :holder (:pubkey-hex holder)
-                                               :cap 999999
-                                               :spent 0
-                                               :expiry-epoch (+ cur-ep 100)
-                                               :signature "deadbeef"}
-                                   opts {:current-epoch cur-ep
-                                         :trusted-dac-anchors #{(:pubkey-hex trusted)}
-                                         :op :blob-put-chunk
-                                         :ledger-spent l-spent}
-                                   v-ok (rpc/verify-storage-rpc-voucher-balance valid-dac opts)
-                                   v-untrusted (rpc/verify-storage-rpc-voucher-balance untrusted-dac opts)
-                                   v-forged (rpc/verify-storage-rpc-voucher-balance forged-map opts)
-                                   v-nil (rpc/verify-storage-rpc-voucher-balance nil opts)
-                                   expected-bal (max 0 (- cap (max (min v-spent (dec cap)) l-spent)))]
-                               (and (true? (:ok? v-ok))
-                                    (= expected-bal (:balance v-ok))
-                                    (= "dac-valid" (:dac-id v-ok))
-                                    (false? (:ok? v-untrusted))
-                                    (= 0 (:balance v-untrusted))
-                                    (= :invalid-voucher (:reason v-untrusted))
-                                    (false? (:ok? v-forged))
-                                    (= 0 (:balance v-forged))
-                                    (= :invalid-voucher (:reason v-forged))
-                                    (false? (:ok? v-nil))
-                                    (= 0 (:balance v-nil))
-                                    (= :missing-voucher (:reason v-nil))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "verify-storage-rpc-voucher-balance rejects forged/untrusted/expired/revoked vouchers (balance=0) and computes exact ledger-adjusted balance for valid signed Spend-DACs"}
+  prop-verify-storage-rpc-voucher-balance-fail-closed-test
+  50
+  (let [trusted (make-test-keypair)
+        untrusted (make-test-keypair)
+        holder (make-test-keypair)]
+    (prop/for-all [cap (gen/choose 10 500)
+                   v-spent (gen/choose 0 50)
+                   l-spent (gen/choose 0 50)
+                   cur-ep (gen/choose 10 200)]
+                  (let [valid-dac (spend-dac/issue-spend-dac
+                                   (:pubkey-hex trusted)
+                                   (:privkey-bytes trusted)
+                                   {:dac-id "dac-valid"
+                                    :holder (:pubkey-hex holder)
+                                    :cap cap
+                                    :spent (min v-spent (dec cap))
+                                    :issued-epoch 1
+                                    :expiry-epoch (+ cur-ep 100)
+                                    :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+                        untrusted-dac (spend-dac/issue-spend-dac
+                                       (:pubkey-hex untrusted)
+                                       (:privkey-bytes untrusted)
+                                       {:dac-id "dac-untrusted"
+                                        :holder (:pubkey-hex holder)
+                                        :cap cap
+                                        :spent 0
+                                        :issued-epoch 1
+                                        :expiry-epoch (+ cur-ep 100)})
+                        forged-map {:dac-id "forged"
+                                    :type :spend-dac
+                                    :issuer (:pubkey-hex trusted)
+                                    :holder (:pubkey-hex holder)
+                                    :cap 999999
+                                    :spent 0
+                                    :expiry-epoch (+ cur-ep 100)
+                                    :signature "deadbeef"}
+                        opts {:current-epoch cur-ep
+                              :trusted-dac-anchors #{(:pubkey-hex trusted)}
+                              :op :blob-put-chunk
+                              :ledger-spent l-spent}
+                        v-ok (rpc/verify-storage-rpc-voucher-balance valid-dac opts)
+                        v-untrusted (rpc/verify-storage-rpc-voucher-balance untrusted-dac opts)
+                        v-forged (rpc/verify-storage-rpc-voucher-balance forged-map opts)
+                        v-nil (rpc/verify-storage-rpc-voucher-balance nil opts)
+                        expected-bal (max 0 (- cap (max (min v-spent (dec cap)) l-spent)))]
+                    (and (true? (:ok? v-ok))
+                         (= expected-bal (:balance v-ok))
+                         (= "dac-valid" (:dac-id v-ok))
+                         (false? (:ok? v-untrusted))
+                         (= 0 (:balance v-untrusted))
+                         (= :invalid-voucher (:reason v-untrusted))
+                         (false? (:ok? v-forged))
+                         (= 0 (:balance v-forged))
+                         (= :invalid-voucher (:reason v-forged))
+                         (false? (:ok? v-nil))
+                         (= 0 (:balance v-nil))
+                         (= :missing-voucher (:reason v-nil)))))))
 
 (deftest shadow-and-enforce-voucher-auth-telemetry-test
   (testing "Shadow mode counts voucher_auth_ok on verified paid vouchers (without inflating would_charge_count) and voucher_auth_failed on forged vouchers; enforce mode rejects forged vouchers"

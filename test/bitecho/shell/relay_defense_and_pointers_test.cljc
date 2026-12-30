@@ -25,7 +25,7 @@
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
@@ -2003,92 +2003,88 @@
      :epoch-spent epoch-spent
      :revoked? revoked?}))
 
-(deftest prop-normalize-verified-chain-state-snapshot-vdacs-roundtrip-test
-  (testing "Generative invariant: 0..N vault-spend-dacs pass normalize-verified-chain-state-snapshot across EDN, JSON, and snake_case JSON"
-    (let [val-id (make-validator-identity)
-          holder-id (make-validator-identity)
-          holder-pk (:pubkey-hex holder-id)
-          res (tc/quick-check
-               40
-               (prop/for-all [bal (gen/choose 0 1000000)
-                              sq (gen/choose 0 500)
-                              fin-ep (gen/choose 1 400000)
-                              nonce gen/string-alphanumeric
-                              vdacs (gen/vector (gen-vdac holder-pk) 0 4)]
-                             (let [uniq-vdacs (vals (into {} (map (fn [d] [(:dac-id d) d]) vdacs)))
-                                   vdac-map (into {} (map (fn [d] [(:dac-id d) d]) uniq-vdacs))
-                                   st {:ledger {holder-pk {:balance bal :spendable bal :seq sq :deps []}}
-                                       :last-executed-finalized-epoch fin-ep
-                                       :escrows {}
-                                       :vaults {}
-                                       :vault-spend-dacs vdac-map}
-                                   signed (core-mesh/build-validator-chain-state-snapshot st val-id holder-pk nonce)
-                                   edn-norm (relay/normalize-verified-chain-state-snapshot signed)
-                                   json-norm (relay/normalize-verified-chain-state-snapshot (json-roundtrip signed))
-                                   snake-norm (relay/normalize-verified-chain-state-snapshot (snapshot->snake-case-json-map signed))
-                                   expected-vdacs (when (seq uniq-vdacs)
-                                                    (vec (sort-by :dac-id uniq-vdacs)))]
-                               (and (some? signed)
-                                    (some? edn-norm)
-                                    (some? json-norm)
-                                    (some? snake-norm)
-                                    (= (relay/canonical-chain-state-snapshot-str signed)
-                                       (relay/canonical-chain-state-snapshot-str edn-norm)
-                                       (relay/canonical-chain-state-snapshot-str json-norm)
-                                       (relay/canonical-chain-state-snapshot-str snake-norm))
-                                    (= expected-vdacs
-                                       (when (seq (:vault-spend-dacs edn-norm))
-                                         (vec (sort-by :dac-id (:vault-spend-dacs edn-norm)))))
-                                    (= expected-vdacs
-                                       (when (seq (:vault-spend-dacs json-norm))
-                                         (vec (sort-by :dac-id (:vault-spend-dacs json-norm)))))
-                                    (= expected-vdacs
-                                       (when (seq (:vault-spend-dacs snake-norm))
-                                         (vec (sort-by :dac-id (:vault-spend-dacs snake-norm)))))))))]
-      (is (:pass? res) (str "Property failed: " (pr-str res))))))
+(defspec ^{:doc "Generative invariant: 0..N vault-spend-dacs pass normalize-verified-chain-state-snapshot across EDN, JSON, and snake_case JSON"}
+  prop-normalize-verified-chain-state-snapshot-vdacs-roundtrip-test
+  40
+  (let [val-id (make-validator-identity)
+        holder-id (make-validator-identity)
+        holder-pk (:pubkey-hex holder-id)]
+    (prop/for-all [bal (gen/choose 0 1000000)
+                   sq (gen/choose 0 500)
+                   fin-ep (gen/choose 1 400000)
+                   nonce gen/string-alphanumeric
+                   vdacs (gen/vector (gen-vdac holder-pk) 0 4)]
+                  (let [uniq-vdacs (vals (into {} (map (fn [d] [(:dac-id d) d]) vdacs)))
+                        vdac-map (into {} (map (fn [d] [(:dac-id d) d]) uniq-vdacs))
+                        st {:ledger {holder-pk {:balance bal :spendable bal :seq sq :deps []}}
+                            :last-executed-finalized-epoch fin-ep
+                            :escrows {}
+                            :vaults {}
+                            :vault-spend-dacs vdac-map}
+                        signed (core-mesh/build-validator-chain-state-snapshot st val-id holder-pk nonce)
+                        edn-norm (relay/normalize-verified-chain-state-snapshot signed)
+                        json-norm (relay/normalize-verified-chain-state-snapshot (json-roundtrip signed))
+                        snake-norm (relay/normalize-verified-chain-state-snapshot (snapshot->snake-case-json-map signed))
+                        expected-vdacs (when (seq uniq-vdacs)
+                                         (vec (sort-by :dac-id uniq-vdacs)))]
+                    (and (some? signed)
+                         (some? edn-norm)
+                         (some? json-norm)
+                         (some? snake-norm)
+                         (= (relay/canonical-chain-state-snapshot-str signed)
+                            (relay/canonical-chain-state-snapshot-str edn-norm)
+                            (relay/canonical-chain-state-snapshot-str json-norm)
+                            (relay/canonical-chain-state-snapshot-str snake-norm))
+                         (= expected-vdacs
+                            (when (seq (:vault-spend-dacs edn-norm))
+                              (vec (sort-by :dac-id (:vault-spend-dacs edn-norm)))))
+                         (= expected-vdacs
+                            (when (seq (:vault-spend-dacs json-norm))
+                              (vec (sort-by :dac-id (:vault-spend-dacs json-norm)))))
+                         (= expected-vdacs
+                            (when (seq (:vault-spend-dacs snake-norm))
+                              (vec (sort-by :dac-id (:vault-spend-dacs snake-norm))))))))))
 
-(deftest prop-tampering-vdac-fields-fails-verification-test
-  (testing "Tampering with any signed vault-spend-dac field or stripping/injecting vdacs returns nil"
-    (let [val-id (make-validator-identity)
-          holder-id (make-validator-identity)
-          holder-pk (:pubkey-hex holder-id)
-          res (tc/quick-check
-               25
-               (prop/for-all [vdac (gen-vdac holder-pk)
-                              fin-ep (gen/choose 1 400000)]
-                             (let [st {:ledger {holder-pk {:balance 0 :spendable 0 :seq 0 :deps []}}
-                                       :last-executed-finalized-epoch fin-ep
-                                       :escrows {}
-                                       :vaults {}
-                                       :vault-spend-dacs {(:dac-id vdac) vdac}}
-                                   signed (core-mesh/build-validator-chain-state-snapshot st val-id holder-pk "n-tamper")
-                                   tampered-bps (assoc-in signed [:vault-spend-dacs 0 :max-per-epoch-bps]
-                                                          (inc (:max-per-epoch-bps vdac)))
-                                   tampered-revoked (assoc-in signed [:vault-spend-dacs 0 :revoked?]
-                                                              (not (:revoked? vdac)))
-                                   tampered-dac-id (assoc-in signed [:vault-spend-dacs 0 :dac-id]
-                                                             (str (:dac-id vdac) "-evil"))
-                                   tampered-vault-id (assoc-in signed [:vault-spend-dacs 0 :vault-id]
-                                                               (str (:vault-id vdac) "-evil"))
-                                   tampered-holder (assoc-in signed [:vault-spend-dacs 0 :holder-pubkey]
-                                                             (str holder-pk "00"))
-                                   tampered-issued (assoc-in signed [:vault-spend-dacs 0 :issued-epoch]
-                                                             (inc (:issued-epoch vdac)))
-                                   tampered-expires (assoc-in signed [:vault-spend-dacs 0 :expires-epoch]
-                                                              (inc (:expires-epoch vdac)))
-                                   stripped (dissoc signed :vault-spend-dacs)
-                                   injected (update signed :vault-spend-dacs conj (assoc vdac :dac-id "vdac-injected"))]
-                               (and (some? (relay/normalize-verified-chain-state-snapshot signed))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-bps))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-revoked))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-dac-id))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-vault-id))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-holder))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-issued))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot tampered-expires))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot stripped))
-                                    (nil? (relay/normalize-verified-chain-state-snapshot injected))))))]
-      (is (:pass? res) (str "Tamper property failed: " (pr-str res))))))
+(defspec ^{:doc "Tampering with any signed vault-spend-dac field or stripping/injecting vdacs returns nil"}
+  prop-tampering-vdac-fields-fails-verification-test
+  25
+  (let [val-id (make-validator-identity)
+        holder-id (make-validator-identity)
+        holder-pk (:pubkey-hex holder-id)]
+    (prop/for-all [vdac (gen-vdac holder-pk)
+                   fin-ep (gen/choose 1 400000)]
+                  (let [st {:ledger {holder-pk {:balance 0 :spendable 0 :seq 0 :deps []}}
+                            :last-executed-finalized-epoch fin-ep
+                            :escrows {}
+                            :vaults {}
+                            :vault-spend-dacs {(:dac-id vdac) vdac}}
+                        signed (core-mesh/build-validator-chain-state-snapshot st val-id holder-pk "n-tamper")
+                        tampered-bps (assoc-in signed [:vault-spend-dacs 0 :max-per-epoch-bps]
+                                               (inc (:max-per-epoch-bps vdac)))
+                        tampered-revoked (assoc-in signed [:vault-spend-dacs 0 :revoked?]
+                                                   (not (:revoked? vdac)))
+                        tampered-dac-id (assoc-in signed [:vault-spend-dacs 0 :dac-id]
+                                                  (str (:dac-id vdac) "-evil"))
+                        tampered-vault-id (assoc-in signed [:vault-spend-dacs 0 :vault-id]
+                                                    (str (:vault-id vdac) "-evil"))
+                        tampered-holder (assoc-in signed [:vault-spend-dacs 0 :holder-pubkey]
+                                                  (str holder-pk "00"))
+                        tampered-issued (assoc-in signed [:vault-spend-dacs 0 :issued-epoch]
+                                                  (inc (:issued-epoch vdac)))
+                        tampered-expires (assoc-in signed [:vault-spend-dacs 0 :expires-epoch]
+                                                   (inc (:expires-epoch vdac)))
+                        stripped (dissoc signed :vault-spend-dacs)
+                        injected (update signed :vault-spend-dacs conj (assoc vdac :dac-id "vdac-injected"))]
+                    (and (some? (relay/normalize-verified-chain-state-snapshot signed))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-bps))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-revoked))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-dac-id))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-vault-id))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-holder))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-issued))
+                         (nil? (relay/normalize-verified-chain-state-snapshot tampered-expires))
+                         (nil? (relay/normalize-verified-chain-state-snapshot stripped))
+                         (nil? (relay/normalize-verified-chain-state-snapshot injected)))))))
 
 (deftest prism-faucet-vdac-snapshot-regression-test
   (testing "Prism exact snapshot shape (0 balance, 1 vdac-faucet-* with epoch-spent {}, revoked? false)"

@@ -12,6 +12,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing] #?@(:cljs [:include-macros true])]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
   #?(:cljs (:require-macros [cljs.test :refer [async]])))
@@ -775,67 +777,63 @@
 ;; G-D2: Generative & Unit Tests for Lifted Pure MCP Bridge Planners & Sanitizers
 ;; =============================================================================
 
-(deftest prop-g-d2-mcp-bridge-sanitizers-and-stats-test
-  (testing "sanitize-mcp-bridge-payload is CLJS sorted-map safe and redacts nested JSON content secrets"
-    (let [res (tc/quick-check
-               40
-               (prop/for-all [secret gen/string-alphanumeric
-                              safe-v gen/string-alphanumeric]
-                             (let [sm (sorted-map "result" (sorted-map "content" [{"type" "text"
-                                                                                   "text" (str "{\"privkey_hex\":\"" secret "\",\"ok\":true}")}]
-                                                                       "safe" safe-v
-                                                                       "seed_hex" secret))
-                                   fake-parse (fn [s]
-                                                (if (str/includes? s "privkey_hex")
-                                                  {"privkey_hex" secret "ok" true}
-                                                  {}))
-                                   fake-write (fn [m] (str "{\"privkey_hex\":\"" (get m "privkey_hex") "\",\"ok\":" (get m "ok") "}"))
-                                   out (bridge/sanitize-mcp-bridge-payload sm fake-parse fake-write)]
-                               (and (= "[REDACTED]" (get-in out ["result" "seed_hex"]))
-                                    (= safe-v (get-in out ["result" "safe"]))
-                                    (str/includes? (get-in out ["result" "content" 0 "text"]) "[REDACTED]")))))]
-      (is (:pass? res) (pr-str res))))
+(defspec ^{:doc "sanitize-mcp-bridge-payload is CLJS sorted-map safe and redacts nested JSON content secrets"}
+  prop-g-d2-mcp-bridge-sanitizers-and-stats-test-1
+  40
+  (prop/for-all [secret gen/string-alphanumeric
+                 safe-v gen/string-alphanumeric]
+                (let [sm (sorted-map "result" (sorted-map "content" [{"type" "text"
+                                                                      "text" (str "{\"privkey_hex\":\"" secret "\",\"ok\":true}")}]
+                                                          "safe" safe-v
+                                                          "seed_hex" secret))
+                      fake-parse (fn [s]
+                                   (if (str/includes? s "privkey_hex")
+                                     {"privkey_hex" secret "ok" true}
+                                     {}))
+                      fake-write (fn [m] (str "{\"privkey_hex\":\"" (get m "privkey_hex") "\",\"ok\":" (get m "ok") "}"))
+                      out (bridge/sanitize-mcp-bridge-payload sm fake-parse fake-write)]
+                  (and (= "[REDACTED]" (get-in out ["result" "seed_hex"]))
+                       (= safe-v (get-in out ["result" "safe"]))
+                       (str/includes? (get-in out ["result" "content" 0 "text"]) "[REDACTED]")))))
 
-  (testing "record-bridge-decision-stats maintains requests == allowed + denied and accumulates diagnostics"
-    (let [gen-dec (gen/let [ok? gen/boolean
-                            diag-k (gen/elements [:denied :forbidden :bad-origin])]
-                    (if ok?
-                      {:ok? true}
-                      {:ok? false :diagnostics [{:kind diag-k}]}))
-          res (tc/quick-check
-               50
-               (prop/for-all [decs (gen/vector gen-dec 0 25)]
-                             (let [final (reduce bridge/record-bridge-decision-stats {} decs)
-                                   exp-ok (count (filter :ok? decs))
-                                   exp-no (- (count decs) exp-ok)]
-                               (and (= (count decs) (or (:requests final) 0))
-                                    (= exp-ok (or (:allowed final) 0))
-                                    (= exp-no (or (:denied final) 0))
-                                    (= exp-no (count (:diagnostics final)))))))]
-      (is (:pass? res) (pr-str res))))
+(defspec ^{:doc "record-bridge-decision-stats maintains requests == allowed + denied and accumulates diagnostics"}
+  prop-g-d2-mcp-bridge-sanitizers-and-stats-test-2
+  50
+  (let [gen-dec (gen/let [ok? gen/boolean
+                          diag-k (gen/elements [:denied :forbidden :bad-origin])]
+                  (if ok?
+                    {:ok? true}
+                    {:ok? false :diagnostics [{:kind diag-k}]}))]
+    (prop/for-all [decs (gen/vector gen-dec 0 25)]
+                  (let [final (reduce bridge/record-bridge-decision-stats {} decs)
+                        exp-ok (count (filter :ok? decs))
+                        exp-no (- (count decs) exp-ok)]
+                    (and (= (count decs) (or (:requests final) 0))
+                         (= exp-ok (or (:allowed final) 0))
+                         (= exp-no (or (:denied final) 0))
+                         (= exp-no (count (:diagnostics final))))))))
 
-  (testing "plan-bridge-decision-action handles all decision actions deterministically"
-    (let [res (tc/quick-check
-               40
-               (prop/for-all [action (gen/elements [:ignore-notification :ignore-response :reject
-                                                    :direct-response :execute-rpc :confirm-and-execute :unknown])
-                              has-confirm? gen/boolean
-                              req-id gen/string-alphanumeric]
-                             (let [dec (case action
-                                         (:reject :direct-response) {:action action :rpc-response {"jsonrpc" "2.0" "id" req-id "result" {"ok" true}}}
-                                         :execute-rpc {:action :execute-rpc :rpc-req {"id" req-id "method" "ping"}}
-                                         :confirm-and-execute {:action :confirm-and-execute :tool "bitecho_send" :cmd "send"
-                                                               :cmd-map {"cmd" "send"} :rpc-req {"id" req-id}}
-                                         {:action action})
-                                   plan (bridge/plan-bridge-decision-action dec has-confirm? identity str)]
-                               (case action
-                                 (:ignore-notification :ignore-response :unknown) (= :ignore (:plan plan))
-                                 (:reject :direct-response) (and (= :reply (:plan plan)) (map? (:envelope plan)))
-                                 :execute-rpc (and (= :execute-rpc (:plan plan)) (= req-id (:req-id plan)))
-                                 :confirm-and-execute (if has-confirm?
-                                                        (and (= :confirm-and-execute (:plan plan)) (= req-id (:req-id plan)))
-                                                        (and (= :deny (:plan plan)) (= -32002 (:code plan))))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "plan-bridge-decision-action handles all decision actions deterministically"}
+  prop-g-d2-mcp-bridge-sanitizers-and-stats-test-3
+  40
+  (prop/for-all [action (gen/elements [:ignore-notification :ignore-response :reject
+                                       :direct-response :execute-rpc :confirm-and-execute :unknown])
+                 has-confirm? gen/boolean
+                 req-id gen/string-alphanumeric]
+                (let [dec (case action
+                            (:reject :direct-response) {:action action :rpc-response {"jsonrpc" "2.0" "id" req-id "result" {"ok" true}}}
+                            :execute-rpc {:action :execute-rpc :rpc-req {"id" req-id "method" "ping"}}
+                            :confirm-and-execute {:action :confirm-and-execute :tool "bitecho_send" :cmd "send"
+                                                  :cmd-map {"cmd" "send"} :rpc-req {"id" req-id}}
+                            {:action action})
+                      plan (bridge/plan-bridge-decision-action dec has-confirm? identity str)]
+                  (case action
+                    (:ignore-notification :ignore-response :unknown) (= :ignore (:plan plan))
+                    (:reject :direct-response) (and (= :reply (:plan plan)) (map? (:envelope plan)))
+                    :execute-rpc (and (= :execute-rpc (:plan plan)) (= req-id (:req-id plan)))
+                    :confirm-and-execute (if has-confirm?
+                                           (and (= :confirm-and-execute (:plan plan)) (= req-id (:req-id plan)))
+                                           (and (= :deny (:plan plan)) (= -32002 (:code plan))))))))
 
 (deftest test-g-d2-lifted-mcp-bridge-planners
   (testing "attributed-bc-envelope? and build-bc-scoped-reply"

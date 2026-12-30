@@ -79,7 +79,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.sync.core :as sync-core]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
             [bitecho.transport.rpc :as rpc]
@@ -3387,110 +3387,107 @@
        v0
        (map-indexed vector (take n swaps))))))
 
-(deftest prop-apply-record-equivocation-and-tombstone-resurrection-impossible
-  (testing "Rule 1: apply-record, data/apply-pointer, light_node/core & core/infra prevent equivocation, tombstone resurrection, forged :principal-type, and min-floor bypass"
-    (let [kp (crypto/generate-keypair)
-          pk (fressian/bytes->hex (:public kp))
-          sk (:private kp)
-          sub "bitecho.org/dev"
-          path "plans/test-rec"
-          res
-          (tc/quick-check
-           50
-           (prop/for-all
-            [base-seq (gen/choose 2 50)
-             seed-a (gen/choose 1 10000)
-             seed-b (gen/choose 10001 20000)
-             high-term (gen/choose 2 10)
-             lower-seq (gen/choose 1 1)]
-            (let [cid-a (make-cid (str "a-" seed-a))
-                  cid-b (make-cid (str "b-" seed-b))
-                  t0 (record/init-record-table)
+(defspec ^{:doc "Rule 1: apply-record, data/apply-pointer, light_node/core & core/infra prevent equivocation, tombstone resurrection, forged :principal-type, and min-floor bypass"}
+  prop-apply-record-equivocation-and-tombstone-resurrection-impossible
+  50
+  (let [kp (crypto/generate-keypair)
+        pk (fressian/bytes->hex (:public kp))
+        sk (:private kp)
+        sub "bitecho.org/dev"
+        path "plans/test-rec"]
+    (prop/for-all
+     [base-seq (gen/choose 2 50)
+      seed-a (gen/choose 1 10000)
+      seed-b (gen/choose 10001 20000)
+      high-term (gen/choose 2 10)
+      lower-seq (gen/choose 1 1)]
+     (let [cid-a (make-cid (str "a-" seed-a))
+           cid-b (make-cid (str "b-" seed-b))
+           t0 (record/init-record-table)
                   ;; (a) Live -> same (term, seq) different live CID => :remote-pointer-equivocation
-                  r1 (record/apply-record t0 {:subnet sub :path path :target cid-a :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
-                  r-eq-ll (record/apply-record (:table r1) {:subnet sub :path path :target cid-b :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
+           r1 (record/apply-record t0 {:subnet sub :path path :target cid-a :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
+           r-eq-ll (record/apply-record (:table r1) {:subnet sub :path path :target cid-b :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
                   ;; (b) Live -> same (term, seq) tombstone (nil) => :remote-pointer-equivocation
-                  r-eq-lt (record/apply-record (:table r1) {:subnet sub :path path :target nil :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
+           r-eq-lt (record/apply-record (:table r1) {:subnet sub :path path :target nil :seq base-seq :leader-term 0} {:principal-type :self-path-owner})
                   ;; (c) Tombstone at base-seq+1 -> same (term, seq) live CID => :remote-pointer-equivocation (never resurrects!)
-                  r-tomb (record/apply-record (:table r1) {:subnet sub :path path :target nil :seq (inc base-seq) :leader-term 0} {:principal-type :self-path-owner})
-                  r-eq-tl (record/apply-record (:table r-tomb) {:subnet sub :path path :target cid-b :seq (inc base-seq) :leader-term 0} {:principal-type :self-path-owner})
+           r-tomb (record/apply-record (:table r1) {:subnet sub :path path :target nil :seq (inc base-seq) :leader-term 0} {:principal-type :self-path-owner})
+           r-eq-tl (record/apply-record (:table r-tomb) {:subnet sub :path path :target cid-b :seq (inc base-seq) :leader-term 0} {:principal-type :self-path-owner})
                   ;; (d) Axiom M1 + S3-D1: forged :principal-type :leader on incoming record MUST NOT bypass non-leader seq monotonicity!
-                  r-forged-leader (record/apply-record
-                                   (:table r-tomb)
-                                   {:subnet sub :path path :target cid-b :seq lower-seq :leader-term high-term :principal-type :leader}
-                                   {:principal-type :self-path-owner})
+           r-forged-leader (record/apply-record
+                            (:table r-tomb)
+                            {:subnet sub :path path :target cid-b :seq lower-seq :leader-term high-term :principal-type :leader}
+                            {:principal-type :self-path-owner})
                   ;; (e) Trusted opts {:principal-type :leader} DOES allow higher term with lower seq
-                  r-true-leader (record/apply-record
-                                 (:table r-tomb)
-                                 {:subnet sub :path path :target cid-b :seq lower-seq :leader-term high-term}
-                                 {:principal-type :leader})
+           r-true-leader (record/apply-record
+                          (:table r-tomb)
+                          {:subnet sub :path path :target cid-b :seq lower-seq :leader-term high-term}
+                          {:principal-type :leader})
                   ;; (f) core/data/apply-pointer: same (term, seq) larger CID MUST reject :remote-pointer-equivocation (closing pointer-order-tuple bug!)
-                  [lo-cid hi-cid] (if (neg? (compare cid-a cid-b)) [cid-a cid-b] [cid-b cid-a])
-                  p-lo (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target lo-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-                  p-hi (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target hi-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-                  d0 (data/init-data-state)
-                  d1 (data/apply-pointer d0 p-lo {:subnet sub :replication-pin-only? true})
-                  d-eq (data/apply-pointer (:state d1) p-hi {:subnet sub :replication-pin-only? true})
+           [lo-cid hi-cid] (if (neg? (compare cid-a cid-b)) [cid-a cid-b] [cid-b cid-a])
+           p-lo (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target lo-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-hi (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target hi-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           d0 (data/init-data-state)
+           d1 (data/apply-pointer d0 p-lo {:subnet sub :replication-pin-only? true})
+           d-eq (data/apply-pointer (:state d1) p-hi {:subnet sub :replication-pin-only? true})
                   ;; (g) light_node/core: tombstone vs live at equal (term, seq) MUST reject equivocation; min-floor cannot be bypassed by bumping term when existing-ptr is nil!
-                  p-tomb-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-                  p-live-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-                  p-termbump-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-b :pointer/seq 1 :pointer/leader-term high-term :pointer/authority pk})
-                  ln0 (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
-                          (assoc-in [:artifact-pointers [sub path]] p-tomb-ln)
-                          (assoc-in [:pointers [sub path]] p-tomb-ln)
-                          (assoc-in [:artifact-tombstones [sub path]] p-tomb-ln))
-                  ln-eq (hub-storage/hydrate-fetched-artifact-pointer ln0 sub path p-live-ln)
-                  ln-floor (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
-                               (assoc-in [:artifact-min-seqs [sub path]] (+ base-seq 5)))
-                  ln-bypass (hub-storage/hydrate-fetched-artifact-pointer ln-floor sub path p-termbump-ln)
+           p-tomb-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-live-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-termbump-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-b :pointer/seq 1 :pointer/leader-term high-term :pointer/authority pk})
+           ln0 (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
+                   (assoc-in [:artifact-pointers [sub path]] p-tomb-ln)
+                   (assoc-in [:pointers [sub path]] p-tomb-ln)
+                   (assoc-in [:artifact-tombstones [sub path]] p-tomb-ln))
+           ln-eq (hub-storage/hydrate-fetched-artifact-pointer ln0 sub path p-live-ln)
+           ln-floor (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
+                        (assoc-in [:artifact-min-seqs [sub path]] (+ base-seq 5)))
+           ln-bypass (hub-storage/hydrate-fetched-artifact-pointer ln-floor sub path p-termbump-ln)
                   ;; (h) migrate-light-state MUST NOT let stale :artifact-pointers resurrect higher-seq :artifact-tombstones
-                  p-old-live (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
-                  p-new-tomb (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
-                  migrated (hub-pers/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
-                                                          :artifact-tombstones {[sub path] p-new-tomb}})
+           p-old-live (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
+           p-new-tomb (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
+           migrated (hub-pers/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
+                                                   :artifact-tombstones {[sub path] p-new-tomb}})
                   ;; (i) core/infra/matching-hosted-pointers-for-cid prefers authoritative [:data :pointers] over stale legacy :pointers
-                  inst {:subnet-id sub
-                        :data {:pointers {[sub path] p-new-tomb}}
-                        :pointers {[sub path] p-old-live}}
-                  matches (core-infra/matching-hosted-pointers-for-cid inst cid-a)
+           inst {:subnet-id sub
+                 :data {:pointers {[sub path] p-new-tomb}}
+                 :pointers {[sub path] p-old-live}}
+           matches (core-infra/matching-hosted-pointers-for-cid inst cid-a)
                   ;; (j) wave-c/apply-policy-update rejects nil-vs-live equivocation at equal seq
-                  [wc-st wc-fx] (wave-c/apply-policy-update {:policy-seq-floor base-seq :policy-cid nil}
-                                                            {:pointer/seq base-seq :pointer/target cid-a})
+           [wc-st wc-fx] (wave-c/apply-policy-update {:policy-seq-floor base-seq :policy-cid nil}
+                                                     {:pointer/seq base-seq :pointer/target cid-a})
                   ;; (k) Lumen S3 seam note #2: equal-(term, seq) divergent target with equal zone-serial MUST reject :equivocation before :stale
-                  z-ord (record/compare-record-order
-                         {:seq base-seq :leader-term 0 :target cid-a :zone-serial 10}
-                         {:seq base-seq :leader-term 0 :target cid-b :zone-serial 10}
-                         {:principal-type :pubkey})]
-              (and (:ok? r1)
-                   (= :equivocation z-ord)
-                   (false? (:ok? r-eq-ll)) (= :remote-pointer-equivocation (:error r-eq-ll))
-                   (= (:table r1) (:table r-eq-ll))
-                   (some #(= :fx/diagnose (:fx/type %)) (:effects r-eq-ll))
-                   (false? (:ok? r-eq-lt)) (= :remote-pointer-equivocation (:error r-eq-lt))
-                   (= (:table r1) (:table r-eq-lt))
-                   (:ok? r-tomb) (nil? (record/resolve-record (:table r-tomb) sub path))
-                   (false? (:ok? r-eq-tl)) (= :remote-pointer-equivocation (:error r-eq-tl))
-                   (= (:table r-tomb) (:table r-eq-tl))
+           z-ord (record/compare-record-order
+                  {:seq base-seq :leader-term 0 :target cid-a :zone-serial 10}
+                  {:seq base-seq :leader-term 0 :target cid-b :zone-serial 10}
+                  {:principal-type :pubkey})]
+       (and (:ok? r1)
+            (= :equivocation z-ord)
+            (false? (:ok? r-eq-ll)) (= :remote-pointer-equivocation (:error r-eq-ll))
+            (= (:table r1) (:table r-eq-ll))
+            (some #(= :fx/diagnose (:fx/type %)) (:effects r-eq-ll))
+            (false? (:ok? r-eq-lt)) (= :remote-pointer-equivocation (:error r-eq-lt))
+            (= (:table r1) (:table r-eq-lt))
+            (:ok? r-tomb) (nil? (record/resolve-record (:table r-tomb) sub path))
+            (false? (:ok? r-eq-tl)) (= :remote-pointer-equivocation (:error r-eq-tl))
+            (= (:table r-tomb) (:table r-eq-tl))
                    ;; Axiom M1 forged :principal-type rejected as stale
-                   (false? (:ok? r-forged-leader)) (true? (:stale? r-forged-leader))
-                   (= (:table r-tomb) (:table r-forged-leader))
+            (false? (:ok? r-forged-leader)) (true? (:stale? r-forged-leader))
+            (= (:table r-tomb) (:table r-forged-leader))
                    ;; Trusted :leader opts succeeds
-                   (:ok? r-true-leader) (= cid-b (:target (record/resolve-record (:table r-true-leader) sub path)))
+            (:ok? r-true-leader) (= cid-b (:target (record/resolve-record (:table r-true-leader) sub path)))
                    ;; core/data equivocation rejected
-                   (:applied? d1) (false? (:ok? d-eq)) (= :remote-pointer-equivocation (:error d-eq))
-                   (= lo-cid (:pointer/target (data/resolve-pointer (:state d-eq) sub path)))
+            (:applied? d1) (false? (:ok? d-eq)) (= :remote-pointer-equivocation (:error d-eq))
+            (= lo-cid (:pointer/target (data/resolve-pointer (:state d-eq) sub path)))
                    ;; light_node tombstone equivocation + min-floor bypass rejected
-                   (false? (:ok? ln-eq)) (= :remote-pointer-equivocation (:error ln-eq))
-                   (false? (:ok? ln-bypass)) (= :stale-remote-pointer (:error ln-bypass))
+            (false? (:ok? ln-eq)) (= :remote-pointer-equivocation (:error ln-eq))
+            (false? (:ok? ln-bypass)) (= :stale-remote-pointer (:error ln-bypass))
                    ;; migrate-light-state preserves newer tombstone in canonical :record-table
-                   (nil? (record/resolve-record (:record-table migrated) sub path))
-                   (= (inc base-seq) (:pointer/seq (record/state-resolve-tombstone migrated sub path)))
+            (nil? (record/resolve-record (:record-table migrated) sub path))
+            (= (inc base-seq) (:pointer/seq (record/state-resolve-tombstone migrated sub path)))
                    ;; core/infra authoritative pointers ignore stale legacy shadow
-                   (empty? matches)
+            (empty? matches)
                    ;; wave-c catches nil-vs-live equivocation
-                   (= :policy-equivocation (:last-error wc-st))
-                   (some #(= :policy-equivocation (:reason %)) wc-fx)))))]
-      (is (:pass? res) (pr-str res)))))
+            (= :policy-equivocation (:last-error wc-st))
+            (some #(= :policy-equivocation (:reason %)) wc-fx))))))
 
 (deftest prop-apply-record-permutation-fold-and-atomic-archive
   (testing "Rule 1: Permutation-confluent fold, strict BIP-035 delta invariants, bounded :chunk-manifest chain, chain-atomic archive eviction, and counted downgrade diagnostics"
@@ -3931,69 +3928,66 @@
       (is (= pipeline/default-max-pinned-escrows (:max-pinned-escrows gw-bad)))
       (is (= pipeline/default-replay-window-epochs (:replay-window-epochs gw-bad))))))
 
-(deftest prop-plugin-rpc-sibling-lifecycle-isolation-test
-  (testing "H2b: sibling svc-b lifecycle transitions NEVER wedge svc-a live :in-flight completion"
-    (let [b-a (make-plugin-bundle {:service-id "svc-a" :version 1})
-          b-b1 (make-plugin-bundle {:service-id "svc-b" :version 1})
-          b-b2 (make-plugin-bundle {:service-id "svc-b" :version 2})
-          res
-          (tc/quick-check
-           40
-           (prop/for-all
-            [b-ops (gen/vector (gen/elements [:disable-b :enable-b :upgrade-b :rollback-b :remove-b]) 1 8)]
-            (let [r0 (-> (prpc/init-plugin-registry {})
-                         (install-and-enable b-a)
-                         (install-and-enable b-b1))
+(defspec ^{:doc "H2b: sibling svc-b lifecycle transitions NEVER wedge svc-a live :in-flight completion"}
+  prop-plugin-rpc-sibling-lifecycle-isolation-test
+  40
+  (let [b-a (make-plugin-bundle {:service-id "svc-a" :version 1})
+        b-b1 (make-plugin-bundle {:service-id "svc-b" :version 1})
+        b-b2 (make-plugin-bundle {:service-id "svc-b" :version 2})]
+    (prop/for-all
+     [b-ops (gen/vector (gen/elements [:disable-b :enable-b :upgrade-b :rollback-b :remove-b]) 1 8)]
+     (let [r0 (-> (prpc/init-plugin-registry {})
+                  (install-and-enable b-a)
+                  (install-and-enable b-b1))
                   ;; Admit live invocation on svc-a
-                  [r1 fx1] (prpc/transition-plugin-registry
-                            r0 {:type :admit-invoke
-                                :op :plugin.svc-a/run
-                                :sender pk-caller-1
-                                :member-subnets #{"bitecho.org/dev"}
-                                :req-id "req-a-live"
-                                :payload {:x 42}
-                                :now-ms 2000})
-                  exec-a (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
+           [r1 fx1] (prpc/transition-plugin-registry
+                     r0 {:type :admit-invoke
+                         :op :plugin.svc-a/run
+                         :sender pk-caller-1
+                         :member-subnets #{"bitecho.org/dev"}
+                         :req-id "req-a-live"
+                         :payload {:x 42}
+                         :now-ms 2000})
+           exec-a (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
                   ;; Churn sibling svc-b through arbitrary lifecycle transitions
-                  r2 (reduce
-                      (fn [acc op]
-                        (first
-                         (case op
-                           :disable-b (prpc/transition-plugin-registry acc {:type :disable-plugin :service-id "svc-b"})
-                           :enable-b (prpc/transition-plugin-registry acc {:type :enable-plugin :service-id "svc-b"})
-                           :upgrade-b (prpc/transition-plugin-registry
-                                       acc {:type :install-plugin
-                                            :manifest-bytes (:manifest-bytes b-b2)
-                                            :expected-manifest-cid (:manifest-cid b-b2)
-                                            :source-bytes (:source-bytes b-b2)
-                                            :expected-authority pk-auth-1
-                                            :actual-authority pk-auth-1
-                                            :operator-policy {:allowed-capabilities #{:cap/none}}})
-                           :rollback-b (prpc/transition-plugin-registry acc {:type :rollback-plugin :service-id "svc-b"})
-                           :remove-b (prpc/transition-plugin-registry acc {:type :remove-plugin :service-id "svc-b"}))))
-                      r1
-                      b-ops)
+           r2 (reduce
+               (fn [acc op]
+                 (first
+                  (case op
+                    :disable-b (prpc/transition-plugin-registry acc {:type :disable-plugin :service-id "svc-b"})
+                    :enable-b (prpc/transition-plugin-registry acc {:type :enable-plugin :service-id "svc-b"})
+                    :upgrade-b (prpc/transition-plugin-registry
+                                acc {:type :install-plugin
+                                     :manifest-bytes (:manifest-bytes b-b2)
+                                     :expected-manifest-cid (:manifest-cid b-b2)
+                                     :source-bytes (:source-bytes b-b2)
+                                     :expected-authority pk-auth-1
+                                     :actual-authority pk-auth-1
+                                     :operator-policy {:allowed-capabilities #{:cap/none}}})
+                    :rollback-b (prpc/transition-plugin-registry acc {:type :rollback-plugin :service-id "svc-b"})
+                    :remove-b (prpc/transition-plugin-registry acc {:type :remove-plugin :service-id "svc-b"}))))
+               r1
+               b-ops)
                   ;; Complete svc-a with its original generation & service-generation -> MUST SUCCEED!
-                  [r3 fx3] (prpc/transition-plugin-registry
-                            r2 {:type :complete-invoke
-                                :service-id "svc-a"
-                                :sender pk-caller-1
-                                :req-id "req-a-live"
-                                :generation (:generation exec-a)
-                                :service-generation (:service-generation exec-a)
-                                :ok? true
-                                :data {:z 1 :a 2}
-                                :now-ms 2100})
-                  res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx3))
-                  audit-fx (first (filter #(= :audit (:op %)) fx3))]
-              (and (some? exec-a)
-                   (integer? (:service-generation exec-a))
-                   (some? res-fx)
-                   (true? (get-in res-fx [:response :ok?]))
-                   (nil? (get-in r3 [:plugins "svc-a" :in-flight]))
-                   (= (:result-sha256 audit-fx)
-                      (registry/canonical-payload-sha256 {:ok? true :data {:a 2 :z 1}}))))))]
-      (is (:pass? res) (pr-str res)))))
+           [r3 fx3] (prpc/transition-plugin-registry
+                     r2 {:type :complete-invoke
+                         :service-id "svc-a"
+                         :sender pk-caller-1
+                         :req-id "req-a-live"
+                         :generation (:generation exec-a)
+                         :service-generation (:service-generation exec-a)
+                         :ok? true
+                         :data {:z 1 :a 2}
+                         :now-ms 2100})
+           res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx3))
+           audit-fx (first (filter #(= :audit (:op %)) fx3))]
+       (and (some? exec-a)
+            (integer? (:service-generation exec-a))
+            (some? res-fx)
+            (true? (get-in res-fx [:response :ok?]))
+            (nil? (get-in r3 [:plugins "svc-a" :in-flight]))
+            (= (:result-sha256 audit-fx)
+               (registry/canonical-payload-sha256 {:ok? true :data {:a 2 :z 1}})))))))
 
 (deftest plugin-rpc-stale-service-gen-fressian-and-skip-idempotency-test
   (testing "Stale :service-generation fails closed leaving live slot intact; plugin_rpc keeps zero duplicate :applied-req-ids ring"
@@ -4560,88 +4554,87 @@
                            :policy {:current-epoch 10 :network-uri s5b1-net-uri :genesis-cid gen-cid
                                     :trust-anchors #{(:pid issuer)}}}))))))))
 
-(deftest prop-wave-a-authority-narrowing-and-max-safe-int-test
+(defspec ^{:doc "test.check: attenuated Wave A child never exceeds parent authority window"}
+  prop-wave-a-authority-narrowing-and-max-safe-int-test-1
+  30
   (let [issuer (env2-h/kp-from-seed 73)
         holder (env2-h/kp-from-seed 79)
         delegate (env2-h/kp-from-seed 83)]
-    (testing "test.check: attenuated Wave A child never exceeds parent authority window"
-      (let [res (tc/quick-check
-                 30
-                 (prop/for-all [kind (gen/elements [:admission :read :peer-rpc :app-grant :caretaker :write])
-                                p-nb (gen/choose 1 20)
-                                p-dur (gen/choose 10 80)
-                                c-off-nb (gen/choose 0 5)
-                                c-off-exp (gen/choose 0 5)
-                                cur-ep (gen/choose 0 110)]
-                               (let [p-exp (+ p-nb p-dur)
-                                     c-nb (+ p-nb c-off-nb)
-                                     c-exp (- p-exp c-off-exp)
-                                     op (case kind :read :pointer-get :write :pointer-put :speak)
-                                     pglob (when (#{:read :write} kind) "data/*")
-                                     parent-res (grant/issue-grant
-                                                 (:private issuer)
-                                                 (cond-> {:grant/kind kind
-                                                          :grant/issuer (:pid issuer)
-                                                          :grant/subject (:pid holder)
-                                                          :grant/network-uri s5b1-net-uri
-                                                          :grant/genesis-cid gen-cid
-                                                          :grant/subnet subnet-id
-                                                          :grant/ops #{op}
-                                                          :grant/budget {:kind :none}
-                                                          :grant/not-before p-nb
-                                                          :grant/expires p-exp}
-                                                   pglob (assoc :grant/path-glob pglob)))]
-                                 (if (or (not (:ok? parent-res)) (<= c-exp c-nb))
-                                   true
-                                   (let [parent (:grant parent-res)
-                                         att (grant/attenuate-grant
-                                              parent
-                                              (:private holder)
-                                              {:grant/subject (:pid delegate)
-                                               :grant/not-before c-nb
-                                               :grant/expires c-exp})]
-                                     (if-not (:ok? att)
-                                       false
-                                       (let [pol {:current-epoch cur-ep :network-uri s5b1-net-uri :genesis-cid gen-cid}
-                                             child-ok? (true? (:ok? (grant/authorized?
-                                                                     {:grant (:grant att)
-                                                                      :parent-chain [parent]
-                                                                      :request (cond-> {:op op :subnet subnet-id :actor (:pid delegate)}
-                                                                                 pglob (assoc :path "data/item"))
-                                                                      :policy pol})))
-                                             parent-ok? (true? (:ok? (grant/authorized?
-                                                                      {:grant parent
-                                                                       :request (cond-> {:op op :subnet subnet-id :actor (:pid holder)}
-                                                                                  pglob (assoc :path "data/item"))
-                                                                       :policy pol})))]
-                                         (or (not child-ok?) parent-ok?))))))))]
-        (is (:pass? res) (pr-str res))))
-
-    (testing "test.check: MAX_SAFE_INTEGER caretaker budget boundary has zero float64 rounding flake"
-      (let [res (tc/quick-check
-                 25
-                 (prop/for-all [amt (gen/fmap #(- max-safe-int %) (gen/choose 0 50))
-                                sp (gen/choose 1 50)]
-                               (let [g-res (grant/issue-caretaker-grant
-                                            (:private issuer)
-                                            {:grant/issuer (:pid issuer)
+    (prop/for-all [kind (gen/elements [:admission :read :peer-rpc :app-grant :caretaker :write])
+                   p-nb (gen/choose 1 20)
+                   p-dur (gen/choose 10 80)
+                   c-off-nb (gen/choose 0 5)
+                   c-off-exp (gen/choose 0 5)
+                   cur-ep (gen/choose 0 110)]
+                  (let [p-exp (+ p-nb p-dur)
+                        c-nb (+ p-nb c-off-nb)
+                        c-exp (- p-exp c-off-exp)
+                        op (case kind :read :pointer-get :write :pointer-put :speak)
+                        pglob (when (#{:read :write} kind) "data/*")
+                        parent-res (grant/issue-grant
+                                    (:private issuer)
+                                    (cond-> {:grant/kind kind
+                                             :grant/issuer (:pid issuer)
                                              :grant/subject (:pid holder)
                                              :grant/network-uri s5b1-net-uri
                                              :grant/genesis-cid gen-cid
                                              :grant/subnet subnet-id
-                                             :grant/ops #{:sync}
-                                             :grant/budget {:kind :cap-ech :cap max-safe-int :spent sp}
-                                             :grant/not-before 1
-                                             :grant/expires 100})
-                                     auth (grant/authorized?
-                                           {:grant (:grant g-res)
-                                            :request {:op :sync :subnet subnet-id :actor (:pid holder) :amount amt}
-                                            :policy {:current-epoch 10 :network-uri s5b1-net-uri :genesis-cid gen-cid
-                                                     :trust-anchors #{(:pid issuer)}}})]
-                                 (if (> sp (- max-safe-int amt))
-                                   (and (false? (:ok? auth)) (= :grant-budget-exceeded (:error auth)))
-                                   (true? (:ok? auth))))))]
-        (is (:pass? res) (pr-str res))))))
+                                             :grant/ops #{op}
+                                             :grant/budget {:kind :none}
+                                             :grant/not-before p-nb
+                                             :grant/expires p-exp}
+                                      pglob (assoc :grant/path-glob pglob)))]
+                    (if (or (not (:ok? parent-res)) (<= c-exp c-nb))
+                      true
+                      (let [parent (:grant parent-res)
+                            att (grant/attenuate-grant
+                                 parent
+                                 (:private holder)
+                                 {:grant/subject (:pid delegate)
+                                  :grant/not-before c-nb
+                                  :grant/expires c-exp})]
+                        (if-not (:ok? att)
+                          false
+                          (let [pol {:current-epoch cur-ep :network-uri s5b1-net-uri :genesis-cid gen-cid}
+                                child-ok? (true? (:ok? (grant/authorized?
+                                                        {:grant (:grant att)
+                                                         :parent-chain [parent]
+                                                         :request (cond-> {:op op :subnet subnet-id :actor (:pid delegate)}
+                                                                    pglob (assoc :path "data/item"))
+                                                         :policy pol})))
+                                parent-ok? (true? (:ok? (grant/authorized?
+                                                         {:grant parent
+                                                          :request (cond-> {:op op :subnet subnet-id :actor (:pid holder)}
+                                                                     pglob (assoc :path "data/item"))
+                                                          :policy pol})))]
+                            (or (not child-ok?) parent-ok?)))))))))
+
+(defspec ^{:doc "test.check: MAX_SAFE_INTEGER caretaker budget boundary has zero float64 rounding flake"}
+  prop-wave-a-authority-narrowing-and-max-safe-int-test-2
+  25
+  (let [issuer (env2-h/kp-from-seed 73)
+        holder (env2-h/kp-from-seed 79)]
+    (prop/for-all [amt (gen/fmap #(- max-safe-int %) (gen/choose 0 50))
+                   sp (gen/choose 1 50)]
+                  (let [g-res (grant/issue-caretaker-grant
+                               (:private issuer)
+                               {:grant/issuer (:pid issuer)
+                                :grant/subject (:pid holder)
+                                :grant/network-uri s5b1-net-uri
+                                :grant/genesis-cid gen-cid
+                                :grant/subnet subnet-id
+                                :grant/ops #{:sync}
+                                :grant/budget {:kind :cap-ech :cap max-safe-int :spent sp}
+                                :grant/not-before 1
+                                :grant/expires 100})
+                        auth (grant/authorized?
+                              {:grant (:grant g-res)
+                               :request {:op :sync :subnet subnet-id :actor (:pid holder) :amount amt}
+                               :policy {:current-epoch 10 :network-uri s5b1-net-uri :genesis-cid gen-cid
+                                        :trust-anchors #{(:pid issuer)}}})]
+                    (if (> sp (- max-safe-int amt))
+                      (and (false? (:ok? auth)) (= :grant-budget-exceeded (:error auth)))
+                      (true? (:ok? auth)))))))
 
 ;; Graduated from test/bitecho/bip059_s6_4_ishell_convergence_test.cljc (Wave 9B)
 
@@ -4666,41 +4659,39 @@
                          (gen/elements [:p1 :p2 :p3])
                          (gen/elements [:disk-full :io-error])))]))
 
-(deftest prop-shell-lifecycle-generation-fencing-and-zero-silent-drops-test
-  (testing "Model-based command-sequence invariant: monotonic generation, stale callbacks always diagnosed, zero split-authority liveness"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [cmds (gen/vector s64-gen-lifecycle-cmd 1 35)]
-                             (loop [st (rt-adapter/init-shell-lifecycle {:peer-id :ns1})
-                                    rem-cmds cmds]
-                               (if (empty? rem-cmds)
-                                 (and (>= (:generation st) 0)
-                                      (contains? #{:idle :dialing :open :closed :degraded} (:phase st))
-                                      (= (rt-adapter/connected? st) (= :open (:phase st)))
-                                      (:ok? (bip048-rt/sanitize-persist-durable {:epoch 1 :peer-id :ns1})))
-                                 (let [raw-cmd (first rem-cmds)
-                                       cur-gen (:generation st)
-                                       ev (if (contains? raw-cmd :gen-offset)
-                                            (-> raw-cmd
-                                                (dissoc :gen-offset)
-                                                (assoc :generation (max 0 (+ cur-gen (:gen-offset raw-cmd)))))
-                                            raw-cmd)
-                                       [st' fx] (rt-adapter/transition-shell-lifecycle st ev)
-                                       ev-gen (:generation ev)
-                                       stale? (and (some? ev-gen)
-                                                   (contains? #{:dial-open :dial-fail :close :persist-ack :persist-fail} (:op ev))
-                                                   (not= ev-gen cur-gen))
-                                       diag-fx (filter #(= :fx/diagnose (:fx/type %)) fx)]
-                                   (and (>= (:generation st') cur-gen)
-                                        (contains? #{:idle :dialing :open :closed :degraded} (:phase st'))
-                                        (if stale?
-                                          (and (= (:phase st') (:phase st))
-                                               (= (:generation st') cur-gen)
-                                               (= (:ignored-stale st') (inc (:ignored-stale st)))
-                                               (some #(= :stale-generation-ignored (:code %)) diag-fx))
-                                          true)
-                                        (recur st' (rest rem-cmds))))))))]
-      (is (:result res) (str "Property failed: " (pr-str res))))))
+(defspec ^{:doc "Model-based command-sequence invariant: monotonic generation, stale callbacks always diagnosed, zero split-authority liveness"}
+  prop-shell-lifecycle-generation-fencing-and-zero-silent-drops-test
+  50
+  (prop/for-all [cmds (gen/vector s64-gen-lifecycle-cmd 1 35)]
+                (loop [st (rt-adapter/init-shell-lifecycle {:peer-id :ns1})
+                       rem-cmds cmds]
+                  (if (empty? rem-cmds)
+                    (and (>= (:generation st) 0)
+                         (contains? #{:idle :dialing :open :closed :degraded} (:phase st))
+                         (= (rt-adapter/connected? st) (= :open (:phase st)))
+                         (:ok? (bip048-rt/sanitize-persist-durable {:epoch 1 :peer-id :ns1})))
+                    (let [raw-cmd (first rem-cmds)
+                          cur-gen (:generation st)
+                          ev (if (contains? raw-cmd :gen-offset)
+                               (-> raw-cmd
+                                   (dissoc :gen-offset)
+                                   (assoc :generation (max 0 (+ cur-gen (:gen-offset raw-cmd)))))
+                               raw-cmd)
+                          [st' fx] (rt-adapter/transition-shell-lifecycle st ev)
+                          ev-gen (:generation ev)
+                          stale? (and (some? ev-gen)
+                                      (contains? #{:dial-open :dial-fail :close :persist-ack :persist-fail} (:op ev))
+                                      (not= ev-gen cur-gen))
+                          diag-fx (filter #(= :fx/diagnose (:fx/type %)) fx)]
+                      (and (>= (:generation st') cur-gen)
+                           (contains? #{:idle :dialing :open :closed :degraded} (:phase st'))
+                           (if stale?
+                             (and (= (:phase st') (:phase st))
+                                  (= (:generation st') cur-gen)
+                                  (= (:ignored-stale st') (inc (:ignored-stale st)))
+                                  (some #(= :stale-generation-ignored (:code %)) diag-fx))
+                             true)
+                           (recur st' (rest rem-cmds))))))))
 
 (deftest ishell-platform-adapter-failure-injection-and-zero-silent-drops-test
   (testing "kernel-exec/exec-effects! + fx/partition-effects executes all 6 canonical :fx/* families, catches injected failures, and diagnoses invalid/unhandled effects"
@@ -6363,63 +6354,61 @@
     :allowed-ops ops
     :dac-id (str "dac-pregate-" (crypto/sha256-hex (fressian/utf8->bytes (str holder-hex "-" cap))))}))
 
-(deftest prop-nullifier-multi-epoch-and-monotonic-seq-hwm-test
-  (testing "BIP-057 Pre-Gate (Twin A H6): spent [dac-id nonce] rejected across retained epochs E..E+15 and monotonic :seq HWM rejects replays even at E+100"
-    (let [issuer-kp (crypto/generate-keypair)
-          holder-kp (crypto/generate-keypair)
-          issuer-hex (fressian/bytes->hex (:public issuer-kp))
-          holder-hex (fressian/bytes->hex (:public holder-kp))
-          dac (make-test-spend-dac issuer-kp holder-hex 10000 #{:datalog-query :blob-get-chunk})
-          base-opts {:trusted-dac-anchors #{issuer-hex}
-                     :revoked-dacs #{}
-                     :charge-amount 100}
-          res (tc/quick-check
-               25
-               (prop/for-all [ep-delta (gen/choose 0 15)
-                              seq-a (gen/choose 1 50)]
-                             (let [ep0 1000
-                                   req1 {:op :datalog-query
-                                         :req-id (str "req-a-" seq-a)
-                                         :voucher (assoc dac :nonce (str "n-" seq-a))}
-                                   [st1 r1] (server-ctx/reduce-rpc-voucher-charge
-                                             (rpc/init-voucher-ledger-state)
-                                             req1
-                                             (assoc base-opts :current-epoch ep0))
-                                   [_st2 r2] (server-ctx/reduce-rpc-voucher-charge
-                                              st1
-                                              req1
-                                              (assoc base-opts :current-epoch (+ ep0 ep-delta)))
+(defspec ^{:doc "BIP-057 Pre-Gate (Twin A H6): spent [dac-id nonce] rejected across retained epochs E..E+15 and monotonic :seq HWM rejects replays even at E+100"}
+  prop-nullifier-multi-epoch-and-monotonic-seq-hwm-test
+  25
+  (let [issuer-kp (crypto/generate-keypair)
+        holder-kp (crypto/generate-keypair)
+        issuer-hex (fressian/bytes->hex (:public issuer-kp))
+        holder-hex (fressian/bytes->hex (:public holder-kp))
+        dac (make-test-spend-dac issuer-kp holder-hex 10000 #{:datalog-query :blob-get-chunk})
+        base-opts {:trusted-dac-anchors #{issuer-hex}
+                   :revoked-dacs #{}
+                   :charge-amount 100}]
+    (prop/for-all [ep-delta (gen/choose 0 15)
+                   seq-a (gen/choose 1 50)]
+                  (let [ep0 1000
+                        req1 {:op :datalog-query
+                              :req-id (str "req-a-" seq-a)
+                              :voucher (assoc dac :nonce (str "n-" seq-a))}
+                        [st1 r1] (server-ctx/reduce-rpc-voucher-charge
+                                  (rpc/init-voucher-ledger-state)
+                                  req1
+                                  (assoc base-opts :current-epoch ep0))
+                        [_st2 r2] (server-ctx/reduce-rpc-voucher-charge
+                                   st1
+                                   req1
+                                   (assoc base-opts :current-epoch (+ ep0 ep-delta)))
                                    ;; Monotonic :seq HWM test across 100 epochs (beyond 16-epoch bucket window)
-                                   req-s1 {:op :datalog-query
-                                           :req-id "req-seq-1"
-                                           :voucher (assoc dac :nonce "sn-1" :seq seq-a)}
-                                   req-s-replay {:op :datalog-query
-                                                 :req-id "req-seq-replay"
-                                                 :voucher (assoc dac :nonce "sn-2" :seq seq-a)}
-                                   req-s-next {:op :datalog-query
-                                               :req-id "req-seq-next"
-                                               :voucher (assoc dac :nonce "sn-3" :seq (inc seq-a))}
-                                   [sts1 rs1] (server-ctx/reduce-rpc-voucher-charge
-                                               (rpc/init-voucher-ledger-state)
-                                               req-s1
-                                               (assoc base-opts :current-epoch ep0))
-                                   [_sts2 rs-replay] (server-ctx/reduce-rpc-voucher-charge
-                                                      sts1
-                                                      req-s-replay
-                                                      (assoc base-opts :current-epoch (+ ep0 100)))
-                                   [sts3 rs-next] (server-ctx/reduce-rpc-voucher-charge
-                                                   sts1
-                                                   req-s-next
-                                                   (assoc base-opts :current-epoch (+ ep0 100)))]
-                               (and (true? (:ok? r1))
-                                    (false? (:ok? r2))
-                                    (= :voucher-replay (:error r2))
-                                    (true? (:ok? rs1))
-                                    (false? (:ok? rs-replay))
-                                    (= :voucher-replay (:error rs-replay))
-                                    (true? (:ok? rs-next))
-                                    (= (inc seq-a) (get-in sts3 [:channel-hwm (:dac-id dac) :seq]))))))]
-      (is (:pass? res) (pr-str res)))))
+                        req-s1 {:op :datalog-query
+                                :req-id "req-seq-1"
+                                :voucher (assoc dac :nonce "sn-1" :seq seq-a)}
+                        req-s-replay {:op :datalog-query
+                                      :req-id "req-seq-replay"
+                                      :voucher (assoc dac :nonce "sn-2" :seq seq-a)}
+                        req-s-next {:op :datalog-query
+                                    :req-id "req-seq-next"
+                                    :voucher (assoc dac :nonce "sn-3" :seq (inc seq-a))}
+                        [sts1 rs1] (server-ctx/reduce-rpc-voucher-charge
+                                    (rpc/init-voucher-ledger-state)
+                                    req-s1
+                                    (assoc base-opts :current-epoch ep0))
+                        [_sts2 rs-replay] (server-ctx/reduce-rpc-voucher-charge
+                                           sts1
+                                           req-s-replay
+                                           (assoc base-opts :current-epoch (+ ep0 100)))
+                        [sts3 rs-next] (server-ctx/reduce-rpc-voucher-charge
+                                        sts1
+                                        req-s-next
+                                        (assoc base-opts :current-epoch (+ ep0 100)))]
+                    (and (true? (:ok? r1))
+                         (false? (:ok? r2))
+                         (= :voucher-replay (:error r2))
+                         (true? (:ok? rs1))
+                         (false? (:ok? rs-replay))
+                         (= :voucher-replay (:error rs-replay))
+                         (true? (:ok? rs-next))
+                         (= (inc seq-a) (get-in sts3 [:channel-hwm (:dac-id dac) :seq])))))))
 
 (deftest enforce-rpc-voucher-policy-defer-commit-no-predebit-collision-test
   (testing "BIP-057 Pre-Gate (b88a897 M1): :defer-voucher-commit? true validates without 1-ECH pre-debit so variable-price commit charges exact 100 ECH with same req-id"
@@ -7515,7 +7504,9 @@
         (is (= 2 (get-in norm [:provider-principal-proof :multisig-descriptor :threshold])))
         (is (= :mldsa65 (get-in norm [:provider-principal-proof :member-proofs 0 :signer-alg])))))))
 
-(deftest prop-hh1b-rotated-caller-concurrency-cap-test
+(defspec ^{:doc "L2 Generative check: rotated echp1... caller cannot bypass :burn per-caller concurrency cap via classical vs PQC alias"}
+  prop-hh1b-rotated-caller-concurrency-cap-test
+  10
   (let [dsa-prov (pqc/default-mldsa65-provider)
         prov-kp (crypto/generate-keypair)
         prov-pk (fressian/bytes->hex (:public prov-kp))
@@ -7531,63 +7522,61 @@
                            :new-signer caller-signer
                            :epoch 100}))
         rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))]
-    (testing "L2 Generative check: rotated echp1... caller cannot bypass :burn per-caller concurrency cap via classical vs PQC alias"
-      (let [res (tc/quick-check
-                 10
-                 (prop/for-all [a1 (gen/elements [:old :new])
-                                a2 (gen/elements [:old :new])
-                                a3 (gen/elements [:old :new])]
-                               (let [spec (gw/make-native-datalog-service-spec
-                                           {:price-ech 100 :settlement-mode :burn :advertise? true})
-                                     [gw0 _] (pipeline/register-service
-                                              (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
-                                              (assoc spec :executor-id :exec/datalog))
-                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
-                                                                      :op :datalog-query
-                                                                      :current-epoch 500})
-                                     mk-admit (fn [gw alias-k idx]
-                                                (let [sender (if (= :old alias-k) old-pk caller-pid)
-                                                      signer (if (= :old alias-k) (:private old-kp) caller-signer)
-                                                      ch-id (str "dac-rot-conc-" idx)
-                                                      req-id (str "req-rot-conc-" idx)
-                                                      payload {:where '[[:e :a :v]] :idx idx}
-                                                      ca (gw/sign-caller-auth
-                                                          signer
-                                                          {:channel-id ch-id
-                                                           :holder sender
-                                                           :recipient-principal nil
-                                                           :settlement-mode :burn
-                                                           :max-price-ech 100
-                                                           :seq 1
-                                                           :quote-hash (:quote-hash q)
-                                                           :req-id req-id
-                                                           :payload-sha256 (gw/canonical-payload-sha256 payload)})]
-                                                  (test-admit-dl-pipeline
-                                                   gw {:sender sender
-                                                       :req-id req-id
-                                                       :payload payload
-                                                       :current-epoch 500
-                                                       :now-ms (+ 1000 idx)
-                                                       :channel-id ch-id
-                                                       :channel-cap 5000
-                                                       :channel-expiry-epoch 2000
-                                                       :faucet-dac? true
-                                                       :rotation-registry rot-reg
-                                                       :payment {:dac-id ch-id
-                                                                 :voucher-nonce (str "vn-conc-" idx)
-                                                                 :max-price-ech 100
-                                                                 :quote-binding (:quote q)
-                                                                 :caller-auth ca}})))
-                                     r1 (mk-admit gw0 a1 1)
-                                     r2 (mk-admit (:gateway r1) a2 2)
-                                     r3 (mk-admit (:gateway r2) a3 3)]
-                                 (and (true? (:ok? r1))
-                                      (true? (:ok? r2))
-                                      (false? (:ok? r3))
-                                      (= :rpc-caller-concurrency-limit (:error r3))))))]
-        (is (true? (:result res)) (pr-str res))))))
+    (prop/for-all [a1 (gen/elements [:old :new])
+                   a2 (gen/elements [:old :new])
+                   a3 (gen/elements [:old :new])]
+                  (let [spec (gw/make-native-datalog-service-spec
+                              {:price-ech 100 :settlement-mode :burn :advertise? true})
+                        [gw0 _] (pipeline/register-service
+                                 (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
+                                 (assoc spec :executor-id :exec/datalog))
+                        q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                         :op :datalog-query
+                                                         :current-epoch 500})
+                        mk-admit (fn [gw alias-k idx]
+                                   (let [sender (if (= :old alias-k) old-pk caller-pid)
+                                         signer (if (= :old alias-k) (:private old-kp) caller-signer)
+                                         ch-id (str "dac-rot-conc-" idx)
+                                         req-id (str "req-rot-conc-" idx)
+                                         payload {:where '[[:e :a :v]] :idx idx}
+                                         ca (gw/sign-caller-auth
+                                             signer
+                                             {:channel-id ch-id
+                                              :holder sender
+                                              :recipient-principal nil
+                                              :settlement-mode :burn
+                                              :max-price-ech 100
+                                              :seq 1
+                                              :quote-hash (:quote-hash q)
+                                              :req-id req-id
+                                              :payload-sha256 (gw/canonical-payload-sha256 payload)})]
+                                     (test-admit-dl-pipeline
+                                      gw {:sender sender
+                                          :req-id req-id
+                                          :payload payload
+                                          :current-epoch 500
+                                          :now-ms (+ 1000 idx)
+                                          :channel-id ch-id
+                                          :channel-cap 5000
+                                          :channel-expiry-epoch 2000
+                                          :faucet-dac? true
+                                          :rotation-registry rot-reg
+                                          :payment {:dac-id ch-id
+                                                    :voucher-nonce (str "vn-conc-" idx)
+                                                    :max-price-ech 100
+                                                    :quote-binding (:quote q)
+                                                    :caller-auth ca}})))
+                        r1 (mk-admit gw0 a1 1)
+                        r2 (mk-admit (:gateway r1) a2 2)
+                        r3 (mk-admit (:gateway r2) a3 3)]
+                    (and (true? (:ok? r1))
+                         (true? (:ok? r2))
+                         (false? (:ok? r3))
+                         (= :rpc-caller-concurrency-limit (:error r3)))))))
 
-(deftest prop-hh1c-pqc-wal-hex-normalization-cold-restart-test
+(defspec ^{:doc "Gate HH-1c (Vector 2122): PQC 0x03/0x04 gateway proofs & settlement receipts hex-normalize byte arrays for EDN WAL cold-restart replay"}
+  prop-hh1c-pqc-wal-hex-normalization-cold-restart-test
+  9
   (let [dsa-prov (pqc/default-mldsa65-provider)
         prov-ed (crypto/generate-keypair)
         prov-ed-pk (fressian/bytes->hex (:public prov-ed))
@@ -7614,100 +7603,96 @@
                :privkey-bytes (:private prov-ed)
                :principal-id prov-pid
                :mldsa65-keypair prov-pqc}]
-    (testing "Gate HH-1c (Vector 2122): PQC 0x03/0x04 gateway proofs & settlement receipts hex-normalize byte arrays for EDN WAL cold-restart replay"
-      (let [res (tc/quick-check
-                 9
-                 (prop/for-all [alg (gen/elements [:mldsa65 :hybrid :multisig])
-                                idx (gen/choose 1 1000)]
-                               (let [wal-buf (atom [])
-                                     gw-ctx (server-shared/maybe-init-native-datalog-service-gateway!
-                                             {:cfg {:enable-datalog-service-gateway? true
-                                                    :datalog-service-price-ech 100
-                                                    :datalog-service-settlement-mode :burn
-                                                    :datalog-service-advertise? true}
-                                              :ident ident
-                                              :default-state-dir "/tmp/hh1c-wal-test"
-                                              :load-wal-lines-fn (fn [_] [])
-                                              :make-atom-fn atom
-                                              :append-wal-fn (fn [dir effs]
-                                                               (when-let [s (server-shared/format-service-gateway-wal-payload dir effs)]
-                                                                 (swap! wal-buf conj s)))
-                                              :now-ms 1000})
-                                     gw0 @(:service-gateway-atom gw-ctx)
-                                     sign-fn (:service-gateway-sign-fn gw-ctx)
-                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
-                                                                      :op :datalog-query
-                                                                      :current-epoch 500})
-                                     [sender signer]
-                                     (case alg
-                                       :mldsa65 [c-pqc-pid {:signer-alg :mldsa65 :signer-pk (:public-key c-pqc) :signer-sk (:private-key c-pqc)}]
-                                       :hybrid [c-hyb-pid {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk c-hyb-pk :signer-sk c-hyb-sk}]
-                                       :multisig [ms-pid ms-signer])
-                                     req-id (str "hh1c-req-" (name alg) "-" idx)
-                                     ch-id (str "dac-hh1c-" idx)
-                                     payload {:where '[[:e :a :v]] :idx idx}
-                                     ca (gw/sign-caller-auth
-                                         signer
-                                         {:channel-id ch-id
-                                          :holder sender
-                                          :recipient-principal nil
-                                          :settlement-mode :burn
-                                          :max-price-ech 100
-                                          :seq 1
-                                          :quote-hash (:quote-hash q)
-                                          :req-id req-id
-                                          :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                                     adm (test-admit-dl-pipeline
-                                          gw0 {:sender sender
-                                               :req-id req-id
-                                               :payload payload
-                                               :current-epoch 500
-                                               :now-ms 2000
-                                               :channel-id ch-id
-                                               :channel-cap 5000
-                                               :channel-expiry-epoch 2000
-                                               :faucet-dac? true
-                                               :require-pqc-identity? true
-                                               :payment {:dac-id ch-id
-                                                         :voucher-nonce (str "vn-hh1c-" idx)
-                                                         :max-price-ech 100
-                                                         :quote-binding (:quote q)
-                                                         :caller-auth ca}})
-                                     comp (test-complete-dl-pipeline
-                                           (:gateway adm)
-                                           {:ok? true
-                                            :lease-id (:lease-id adm)
-                                            :lease-generation (:lease-generation adm)
-                                            :service-generation (:service-generation adm)
-                                            :current-epoch 500
-                                            :actual-charge-ech 100
-                                            :now-ms 2005
-                                            :provider-sign-fn sign-fn})
-                                     gw2 (:gateway comp)
-                                     _ ((:service-gateway-wal-fn gw-ctx) (concat (:effects adm) (:effects comp)))
-                                     wal-text (apply str @wal-buf)
-                                     wal-lines (remove str/blank? (str/split-lines wal-text))
-                                     replayed (test-init-dl-pipeline
-                                               {:provider-principal prov-pid
-                                                :signing-configured? true
-                                                :price-ech 100
-                                                :settlement-mode :burn
-                                                :advertise? true
-                                                :wal-lines wal-lines
-                                                :now-ms 3000})
-                                     receipt (:receipt (first (vals (:committed-receipts replayed))))
-                                     ver (gw/verify-settlement-receipt
-                                          receipt
-                                          {:provider-pubkey prov-pid
-                                           :require-pqc-identity? true})]
-                                 (and (true? (:ok? adm))
-                                      (some? gw2)
-                                      (seq wal-lines)
-                                      (not (str/includes? wal-text "#object"))
-                                      (false? (:paid-admission-halted? replayed))
-                                      (some? receipt)
-                                      (true? (:ok? ver))))))]
-        (is (true? (:result res)) (pr-str res))))))
+    (prop/for-all [alg (gen/elements [:mldsa65 :hybrid :multisig])
+                   idx (gen/choose 1 1000)]
+                  (let [wal-buf (atom [])
+                        gw-ctx (server-shared/maybe-init-native-datalog-service-gateway!
+                                {:cfg {:enable-datalog-service-gateway? true
+                                       :datalog-service-price-ech 100
+                                       :datalog-service-settlement-mode :burn
+                                       :datalog-service-advertise? true}
+                                 :ident ident
+                                 :default-state-dir "/tmp/hh1c-wal-test"
+                                 :load-wal-lines-fn (fn [_] [])
+                                 :make-atom-fn atom
+                                 :append-wal-fn (fn [dir effs]
+                                                  (when-let [s (server-shared/format-service-gateway-wal-payload dir effs)]
+                                                    (swap! wal-buf conj s)))
+                                 :now-ms 1000})
+                        gw0 @(:service-gateway-atom gw-ctx)
+                        sign-fn (:service-gateway-sign-fn gw-ctx)
+                        q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                         :op :datalog-query
+                                                         :current-epoch 500})
+                        [sender signer]
+                        (case alg
+                          :mldsa65 [c-pqc-pid {:signer-alg :mldsa65 :signer-pk (:public-key c-pqc) :signer-sk (:private-key c-pqc)}]
+                          :hybrid [c-hyb-pid {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk c-hyb-pk :signer-sk c-hyb-sk}]
+                          :multisig [ms-pid ms-signer])
+                        req-id (str "hh1c-req-" (name alg) "-" idx)
+                        ch-id (str "dac-hh1c-" idx)
+                        payload {:where '[[:e :a :v]] :idx idx}
+                        ca (gw/sign-caller-auth
+                            signer
+                            {:channel-id ch-id
+                             :holder sender
+                             :recipient-principal nil
+                             :settlement-mode :burn
+                             :max-price-ech 100
+                             :seq 1
+                             :quote-hash (:quote-hash q)
+                             :req-id req-id
+                             :payload-sha256 (gw/canonical-payload-sha256 payload)})
+                        adm (test-admit-dl-pipeline
+                             gw0 {:sender sender
+                                  :req-id req-id
+                                  :payload payload
+                                  :current-epoch 500
+                                  :now-ms 2000
+                                  :channel-id ch-id
+                                  :channel-cap 5000
+                                  :channel-expiry-epoch 2000
+                                  :faucet-dac? true
+                                  :require-pqc-identity? true
+                                  :payment {:dac-id ch-id
+                                            :voucher-nonce (str "vn-hh1c-" idx)
+                                            :max-price-ech 100
+                                            :quote-binding (:quote q)
+                                            :caller-auth ca}})
+                        comp (test-complete-dl-pipeline
+                              (:gateway adm)
+                              {:ok? true
+                               :lease-id (:lease-id adm)
+                               :lease-generation (:lease-generation adm)
+                               :service-generation (:service-generation adm)
+                               :current-epoch 500
+                               :actual-charge-ech 100
+                               :now-ms 2005
+                               :provider-sign-fn sign-fn})
+                        gw2 (:gateway comp)
+                        _ ((:service-gateway-wal-fn gw-ctx) (concat (:effects adm) (:effects comp)))
+                        wal-text (apply str @wal-buf)
+                        wal-lines (remove str/blank? (str/split-lines wal-text))
+                        replayed (test-init-dl-pipeline
+                                  {:provider-principal prov-pid
+                                   :signing-configured? true
+                                   :price-ech 100
+                                   :settlement-mode :burn
+                                   :advertise? true
+                                   :wal-lines wal-lines
+                                   :now-ms 3000})
+                        receipt (:receipt (first (vals (:committed-receipts replayed))))
+                        ver (gw/verify-settlement-receipt
+                             receipt
+                             {:provider-pubkey prov-pid
+                              :require-pqc-identity? true})]
+                    (and (true? (:ok? adm))
+                         (some? gw2)
+                         (seq wal-lines)
+                         (not (str/includes? wal-text "#object"))
+                         (false? (:paid-admission-halted? replayed))
+                         (some? receipt)
+                         (true? (:ok? ver)))))))
 
 ;; Graduated from test/bitecho/bip059_s0_safety_and_metrics_test.cljc (Wave 9B)
 

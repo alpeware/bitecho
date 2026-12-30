@@ -14,7 +14,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]

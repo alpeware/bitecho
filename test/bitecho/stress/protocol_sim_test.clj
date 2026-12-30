@@ -1,4 +1,4 @@
-(ns bitecho.stress.bip001-sim-test
+(ns bitecho.stress.protocol-sim-test
   "Generative and unit tests for Milestone D21/D22: Track A In-Memory End-to-End & Governance
    Simulation for BIP-001 (`A-D21-1`..`4`, `A-CARB-D21-1`..`5`, `A-D22-1`..`5`)."
   (:require [bitecho.stress.bip001-sim :as bip001]

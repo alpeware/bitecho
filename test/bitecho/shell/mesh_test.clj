@@ -40,7 +40,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
             [clojure.core.async :as async]
             [clojure.data.json :as json]

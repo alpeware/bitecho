@@ -14,7 +14,7 @@
             [bitecho.shell.infra :as infra]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as cc]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]

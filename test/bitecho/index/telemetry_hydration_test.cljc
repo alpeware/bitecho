@@ -14,7 +14,7 @@
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]

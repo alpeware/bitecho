@@ -27,7 +27,7 @@
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
@@ -792,36 +792,34 @@
       (is (= 0 (get-in st' [:account :spendable])))
       (is (= 1 (get-in st' [:diagnostics :insufficient-funds]))))))
 
-(deftest prop-faucet-spend-dac-cap-conservation-test
-  (testing "Sequence of offers and explicit draws never exceeds faucet Spend-DAC cap or drives spendable negative"
-    (let [{:keys [state priv peer]} (make-test-node-with-faucet 0 2000)
-          gen-ops (gen/vector
-                   (gen/one-of
-                    [(gen/fmap (fn [amt] {:op :draw :amt amt}) (gen/choose 100 900))
-                     (gen/fmap (fn [burn] {:op :offer :burn burn}) (gen/choose 500 900))])
-                   1 8)
-          res (tc/quick-check
-               40
-               (prop/for-all [ops gen-ops]
-                             (let [final-st
-                                   (reduce
-                                    (fn [st {:keys [op amt burn]}]
-                                      (let [cmd (if (= op :draw)
-                                                  {"cmd" "spend-dac-spend"
-                                                   "dac_id" "vdac-faucet-test-1"
-                                                   "amount" amt}
-                                                  {"cmd" "offer"
-                                                   "to" peer
-                                                   "burn" burn})]
-                                        (:state (hub-dispatch/handle-command st cmd priv))))
-                                    state
-                                    ops)
-                                   drawn (long (get-in final-st [:faucet-spend-dacs "vdac-faucet-test-1" :drawn] 0))
-                                   spendable (long (get-in final-st [:account :spendable] 0))]
-                               (and (>= drawn 0)
-                                    (<= drawn 2000)
-                                    (>= spendable 0)))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Sequence of offers and explicit draws never exceeds faucet Spend-DAC cap or drives spendable negative"}
+  prop-faucet-spend-dac-cap-conservation-test
+  40
+  (let [{:keys [state priv peer]} (make-test-node-with-faucet 0 2000)
+        gen-ops (gen/vector
+                 (gen/one-of
+                  [(gen/fmap (fn [amt] {:op :draw :amt amt}) (gen/choose 100 900))
+                   (gen/fmap (fn [burn] {:op :offer :burn burn}) (gen/choose 500 900))])
+                 1 8)]
+    (prop/for-all [ops gen-ops]
+                  (let [final-st
+                        (reduce
+                         (fn [st {:keys [op amt burn]}]
+                           (let [cmd (if (= op :draw)
+                                       {"cmd" "spend-dac-spend"
+                                        "dac_id" "vdac-faucet-test-1"
+                                        "amount" amt}
+                                       {"cmd" "offer"
+                                        "to" peer
+                                        "burn" burn})]
+                             (:state (hub-dispatch/handle-command st cmd priv))))
+                         state
+                         ops)
+                        drawn (long (get-in final-st [:faucet-spend-dacs "vdac-faucet-test-1" :drawn] 0))
+                        spendable (long (get-in final-st [:account :spendable] 0))]
+                    (and (>= drawn 0)
+                         (<= drawn 2000)
+                         (>= spendable 0))))))
 
 ;; Graduated from test/bitecho/d83_bip038_spend_dac_hardening_test.cljc (Wave 9B)
 
@@ -1077,42 +1075,40 @@
       (is (= :voucher-replay (:error r-replay)))
       (is (false? (:ok? r-wrong-op))))))
 
-(deftest bip038-gate4-l3-server-side-voucher-nullifier-and-cap-prop-test
-  (testing "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"
-    (let [issuer (env2-h/gen-kp-hex)
-          holder (env2-h/gen-kp-hex)
-          res (tc/quick-check
-               30
-               (prop/for-all
-                [cap (gen/choose 100 500)
-                 charge1 (gen/choose 10 80)]
-                (let [dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
-                                                     {:dac-id (str "dac-l3-" cap "-" charge1)
-                                                      :holder (:pubkey-hex holder)
-                                                      :cap cap
-                                                      :issued-epoch 1
-                                                      :expiry-epoch 100})
-                      opts {:current-epoch 50
-                            :trusted-dac-anchors #{(:pubkey-hex issuer)}
-                            :revoked-dacs #{}
-                            :charge-amount charge1}
-                      req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
-                      l0 (server-ctx/init-payment-ledger)
-                      [l1 r1] (server-ctx/reduce-rpc-voucher-charge l0 req1 opts)
+(defspec ^{:doc "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"}
+  bip038-gate4-l3-server-side-voucher-nullifier-and-cap-prop-test
+  30
+  (let [issuer (env2-h/gen-kp-hex)
+        holder (env2-h/gen-kp-hex)]
+    (prop/for-all
+     [cap (gen/choose 100 500)
+      charge1 (gen/choose 10 80)]
+     (let [dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
+                                          {:dac-id (str "dac-l3-" cap "-" charge1)
+                                           :holder (:pubkey-hex holder)
+                                           :cap cap
+                                           :issued-epoch 1
+                                           :expiry-epoch 100})
+           opts {:current-epoch 50
+                 :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                 :revoked-dacs #{}
+                 :charge-amount charge1}
+           req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+           l0 (server-ctx/init-payment-ledger)
+           [l1 r1] (server-ctx/reduce-rpc-voucher-charge l0 req1 opts)
                       ;; Replaying the exact same req-id / nullifier MUST fail closed
-                      [l2 r-replay] (server-ctx/reduce-rpc-voucher-charge l1 req1 opts)
+           [l2 r-replay] (server-ctx/reduce-rpc-voucher-charge l1 req1 opts)
                       ;; Spending more than remaining cap MUST fail closed
-                      req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
-                      [_ r-over] (server-ctx/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
-                  (and (true? (:ok? r1))
-                       (= charge1 (get-in l1 [:channel-hwm (:dac-id dac) :spent]))
-                       (false? (:ok? r-replay))
-                       (= :voucher-replay (:error r-replay))
-                       (= :fx/diagnose (get-in r-replay [:diagnose :fx/type]))
-                       (false? (:ok? r-over))
-                       (= :voucher-cap-exceeded (:error r-over))
-                       (= :fx/diagnose (get-in r-over [:diagnose :fx/type]))))))]
-      (is (:pass? res) (pr-str res)))))
+           req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+           [_ r-over] (server-ctx/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
+       (and (true? (:ok? r1))
+            (= charge1 (get-in l1 [:channel-hwm (:dac-id dac) :spent]))
+            (false? (:ok? r-replay))
+            (= :voucher-replay (:error r-replay))
+            (= :fx/diagnose (get-in r-replay [:diagnose :fx/type]))
+            (false? (:ok? r-over))
+            (= :voucher-cap-exceeded (:error r-over))
+            (= :fx/diagnose (get-in r-over [:diagnose :fx/type])))))))
 
 (deftest bip038-gate3-vault-create-cli-and-validator-wiring-test
   (testing "Gate 3: :vault-create is wired through CLI, light-node, core-mesh allowlists, and sm/handle-event"

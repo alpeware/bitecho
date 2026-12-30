@@ -17,7 +17,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])

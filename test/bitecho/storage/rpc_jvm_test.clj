@@ -10,7 +10,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as jvm-http]
             [bitecho.shell.infra :as shell-infra]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.data.json :as json]
             [clojure.string :as str]

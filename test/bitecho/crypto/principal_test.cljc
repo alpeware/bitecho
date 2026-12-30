@@ -33,7 +33,7 @@
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -178,32 +178,30 @@
           (is (false? (:ok? r)) (str "Must reject: " label))
           (is (= :fx/diagnose (get-in r [:diagnose :fx/type])) (str "Must emit :diagnose: " label)))))))
 
-(deftest prop-multisig-order-independence-and-validation
-  (testing "0x04 multisig PID is permutation-invariant and rejects invalid thresholds/duplicates"
-    (let [res (tc/quick-check
-               25
-               (prop/for-all [m1 (gen/vector (gen/choose 0 255) 32)
-                              m2 (gen/vector (gen/choose 0 255) 32)
-                              m3 (gen/vector (gen/choose 0 255) 32)
-                              k (gen/choose 1 3)]
-                             (if (< (count (set [m1 m2 m3])) 3)
-                               true
-                               (let [p1 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m1)))
-                                     p2 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m2)))
-                                     p3 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m3)))
-                                     r1 (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p1 p2 p3]})
-                                     r2 (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p3 p1 p2]})
-                                     r-dup (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p1 p1 p2]})
-                                     r-bad-k (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold 4 :members [p1 p2 p3]})
-                                     r-zero-k (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold 0 :members [p1 p2 p3]})]
-                                 (and (true? (:ok? r1))
-                                      (= (:principal-id r1) (:principal-id r2))
-                                      (= 63 (count (:principal-id r1)))
-                                      (false? (:ok? r-dup))
-                                      (= :fx/diagnose (get-in r-dup [:diagnose :fx/type]))
-                                      (false? (:ok? r-bad-k))
-                                      (false? (:ok? r-zero-k)))))))]
-      (is (:result res) (pr-str res)))))
+(defspec ^{:doc "0x04 multisig PID is permutation-invariant and rejects invalid thresholds/duplicates"}
+  prop-multisig-order-independence-and-validation
+  25
+  (prop/for-all [m1 (gen/vector (gen/choose 0 255) 32)
+                 m2 (gen/vector (gen/choose 0 255) 32)
+                 m3 (gen/vector (gen/choose 0 255) 32)
+                 k (gen/choose 1 3)]
+                (if (< (count (set [m1 m2 m3])) 3)
+                  true
+                  (let [p1 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m1)))
+                        p2 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m2)))
+                        p3 (:principal-id (bech32m/principal->bech32m (bytes-from-seq m3)))
+                        r1 (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p1 p2 p3]})
+                        r2 (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p3 p1 p2]})
+                        r-dup (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold k :members [p1 p1 p2]})
+                        r-bad-k (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold 4 :members [p1 p2 p3]})
+                        r-zero-k (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold 0 :members [p1 p2 p3]})]
+                    (and (true? (:ok? r1))
+                         (= (:principal-id r1) (:principal-id r2))
+                         (= 63 (count (:principal-id r1)))
+                         (false? (:ok? r-dup))
+                         (= :fx/diagnose (get-in r-dup [:diagnose :fx/type]))
+                         (false? (:ok? r-bad-k))
+                         (false? (:ok? r-zero-k)))))))
 
 (deftest normalize-principal-id-n-plus-1-test
   (testing "Unified N+1 normalizer: echp1 v1 always accepted; v0 gated by :allow-v0?; bare 64-hex never treated as v1"
@@ -405,66 +403,64 @@
       (is (false? (:ok? bad-ctx)))
       (is (= :invalid-proof-context (get-in bad-ctx [:diagnose :reason]))))))
 
-(deftest prop-single-authoritative-account-after-rotation
-  (testing "Twin Catch #5: Model-based command-sequence test — no reachable state has writes under both v0 and v1"
-    (let [prov (pqc/default-mldsa65-provider)
-          ed (crypto/generate-keypair)
-          dsa (pqc/mldsa65-keygen prov)
-          _ (is (true? (:ok? dsa)))
-          v0-id (fressian/bytes->hex (:public ed))
-          v1-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
-          rot-rec (:record (principal/sign-rotation-record
-                            {:prev-principal-id v0-id
-                             :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
-                             :new-principal-id v1-id
-                             :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
-                             :epoch 240010}
-                            prov))
-          res (tc/quick-check
-               25
-               (prop/for-all [cmds (gen/vector (gen/elements [:write-v0 :write-v1 :rotate :read-v0 :read-v1]) 1 15)]
-                             (loop [rem-cmds cmds
-                                    reg (principal/init-rotation-registry)
-                                    acct-writes {v0-id 0 v1-id 0}
-                                    rotated? false
-                                    ok? true]
-                               (if (or (empty? rem-cmds) (not ok?))
-                                 ok?
-                                 (let [cmd (first rem-cmds)]
-                                   (case cmd
-                                     :rotate
-                                     (let [r (principal/apply-rotation-binding reg rot-rec prov)]
-                                       (if rotated?
-                                         (recur (rest rem-cmds) reg acct-writes rotated? (and (false? (:ok? r))
-                                                                                              (= :dual-identity-conflict (get-in r [:diagnose :reason]))))
-                                         (recur (rest rem-cmds) (:registry r)
-                                                {v0-id 0 v1-id (+ (get acct-writes v0-id) (get acct-writes v1-id))}
-                                                true
-                                                (true? (:ok? r)))))
+(defspec ^{:doc "Twin Catch #5: Model-based command-sequence test — no reachable state has writes under both v0 and v1"}
+  prop-single-authoritative-account-after-rotation
+  25
+  (let [prov (pqc/default-mldsa65-provider)
+        ed (crypto/generate-keypair)
+        dsa (pqc/mldsa65-keygen prov)
+        _ (is (true? (:ok? dsa)))
+        v0-id (fressian/bytes->hex (:public ed))
+        v1-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id v0-id
+                           :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
+                           :new-principal-id v1-id
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
+                           :epoch 240010}
+                          prov))]
+    (prop/for-all [cmds (gen/vector (gen/elements [:write-v0 :write-v1 :rotate :read-v0 :read-v1]) 1 15)]
+                  (loop [rem-cmds cmds
+                         reg (principal/init-rotation-registry)
+                         acct-writes {v0-id 0 v1-id 0}
+                         rotated? false
+                         ok? true]
+                    (if (or (empty? rem-cmds) (not ok?))
+                      ok?
+                      (let [cmd (first rem-cmds)]
+                        (case cmd
+                          :rotate
+                          (let [r (principal/apply-rotation-binding reg rot-rec prov)]
+                            (if rotated?
+                              (recur (rest rem-cmds) reg acct-writes rotated? (and (false? (:ok? r))
+                                                                                   (= :dual-identity-conflict (get-in r [:diagnose :reason]))))
+                              (recur (rest rem-cmds) (:registry r)
+                                     {v0-id 0 v1-id (+ (get acct-writes v0-id) (get acct-writes v1-id))}
+                                     true
+                                     (true? (:ok? r)))))
 
-                                     :write-v0
-                                     (let [chk (principal/check-dual-identity-write reg v0-id)]
-                                       (if rotated?
-                                         (recur (rest rem-cmds) reg acct-writes rotated?
-                                                (and (false? (:ok? chk))
-                                                     (= :dual-identity-conflict (get-in chk [:diagnose :reason]))
-                                                     (zero? (get acct-writes v0-id))))
-                                         (recur (rest rem-cmds) reg (update acct-writes v0-id inc) rotated? (true? (:ok? chk)))))
+                          :write-v0
+                          (let [chk (principal/check-dual-identity-write reg v0-id)]
+                            (if rotated?
+                              (recur (rest rem-cmds) reg acct-writes rotated?
+                                     (and (false? (:ok? chk))
+                                          (= :dual-identity-conflict (get-in chk [:diagnose :reason]))
+                                          (zero? (get acct-writes v0-id))))
+                              (recur (rest rem-cmds) reg (update acct-writes v0-id inc) rotated? (true? (:ok? chk)))))
 
-                                     :write-v1
-                                     (let [chk (principal/check-dual-identity-write reg v1-id)]
-                                       (recur (rest rem-cmds) reg (update acct-writes v1-id inc) rotated? (true? (:ok? chk))))
+                          :write-v1
+                          (let [chk (principal/check-dual-identity-write reg v1-id)]
+                            (recur (rest rem-cmds) reg (update acct-writes v1-id inc) rotated? (true? (:ok? chk))))
 
-                                     :read-v0
-                                     (let [resolved (principal/resolve-authoritative-id reg v0-id)]
-                                       (recur (rest rem-cmds) reg acct-writes rotated?
-                                              (= resolved (if rotated? v1-id v0-id))))
+                          :read-v0
+                          (let [resolved (principal/resolve-authoritative-id reg v0-id)]
+                            (recur (rest rem-cmds) reg acct-writes rotated?
+                                   (= resolved (if rotated? v1-id v0-id))))
 
-                                     :read-v1
-                                     (let [resolved (principal/resolve-authoritative-id reg v1-id)]
-                                       (recur (rest rem-cmds) reg acct-writes rotated?
-                                              (= resolved v1-id)))))))))]
-      (is (:result res) (pr-str res)))))
+                          :read-v1
+                          (let [resolved (principal/resolve-authoritative-id reg v1-id)]
+                            (recur (rest rem-cmds) reg acct-writes rotated?
+                                   (= resolved v1-id))))))))))
 
 (deftest wave1b-n-plus-1-identifier-wiring-test
   (testing "Wave 1B: backup/core, browser/allowed-persistence-key?, storage, subnet, and data accept v1 echp1... alongside v0"
@@ -584,62 +580,60 @@
               (is (= :pqc-dsa-invalid-sig (:error r-hyb-top)))
               (is (= :fx/diagnose (get-in r-hyb-top [:diagnose :fx/type]))))))))))
 
-(deftest prop-principal-proof-hex-sig-roundtrip-and-malformed-fail-closed
-  (testing "Generative test.check: valid hex round-trips verify and arbitrary malformed :sig values fail closed without throwing"
-    (let [prov (pqc/default-mldsa65-provider)
-          ed (crypto/generate-keypair)
-          dsa (pqc/mldsa65-keygen prov)
-          _ (is (true? (:ok? dsa)))
-          pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed)))
-          pid-dsa (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
-          pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
-                                                                {:ed25519-pk (:public ed)
-                                                                 :mldsa65-pk (:public-key dsa)}))
-          msg (fressian/utf8->bytes "prop-hex-sig-msg")
-          p-ed (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
-                                                           {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
-                                                           msg prov))))
-          p-dsa (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
-                                                            {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
-                                                            msg prov))))
-          p-hyb (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
-                                                            {:signer-alg :hybrid-ed25519-mldsa65
-                                                             :signer-pk {:ed25519-pk (:public ed) :mldsa65-pk (:public-key dsa)}
-                                                             :signer-sk {:ed25519-sk (:private ed) :mldsa65-sk (:private-key dsa)}}
-                                                            msg prov))))
-          malformed-gen (gen/one-of [gen/string-ascii
-                                     gen/small-integer
-                                     gen/keyword
-                                     (gen/return nil)
-                                     (gen/vector gen/small-integer 0 4)
-                                     (gen/map gen/keyword gen/string-ascii {:max-elements 3})])
-          res (tc/quick-check
-               30
-               (prop/for-all [bad malformed-gen
-                              upper? gen/boolean]
-                             (let [ok-ed (:ok? (principal/verify-principal-proof
-                                                pid-ed msg (if upper? (update p-ed :sig str/upper-case) p-ed) prov))
-                                   ok-dsa (:ok? (principal/verify-principal-proof
-                                                 pid-dsa msg (if upper? (update p-dsa :sig str/upper-case) p-dsa) prov))
-                                   ok-hyb (:ok? (principal/verify-principal-proof
-                                                 pid-hyb msg (if upper?
-                                                               (-> p-hyb
-                                                                   (update-in [:sig :ed25519-sig] str/upper-case)
-                                                                   (update-in [:sig :mldsa65-sig] str/upper-case))
-                                                               p-hyb) prov))
-                                   r-ed (principal/verify-principal-proof pid-ed msg (assoc p-ed :sig bad) prov)
-                                   r-dsa (principal/verify-principal-proof pid-dsa msg (assoc p-dsa :sig bad) prov)
-                                   r-hyb (principal/verify-principal-proof pid-hyb msg (assoc p-hyb :sig bad) prov)]
-                               (and (true? ok-ed)
-                                    (true? ok-dsa)
-                                    (true? ok-hyb)
-                                    (false? (:ok? r-ed))
-                                    (= :fx/diagnose (get-in r-ed [:diagnose :fx/type]))
-                                    (false? (:ok? r-dsa))
-                                    (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type]))
-                                    (false? (:ok? r-hyb))
-                                    (= :fx/diagnose (get-in r-hyb [:diagnose :fx/type]))))))]
-      (is (:result res) (pr-str res)))))
+(defspec ^{:doc "Generative test.check: valid hex round-trips verify and arbitrary malformed :sig values fail closed without throwing"}
+  prop-principal-proof-hex-sig-roundtrip-and-malformed-fail-closed
+  30
+  (let [prov (pqc/default-mldsa65-provider)
+        ed (crypto/generate-keypair)
+        dsa (pqc/mldsa65-keygen prov)
+        _ (is (true? (:ok? dsa)))
+        pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed)))
+        pid-dsa (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+        pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                              {:ed25519-pk (:public ed)
+                                                               :mldsa65-pk (:public-key dsa)}))
+        msg (fressian/utf8->bytes "prop-hex-sig-msg")
+        p-ed (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                         {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
+                                                         msg prov))))
+        p-dsa (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                          {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
+                                                          msg prov))))
+        p-hyb (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                          {:signer-alg :hybrid-ed25519-mldsa65
+                                                           :signer-pk {:ed25519-pk (:public ed) :mldsa65-pk (:public-key dsa)}
+                                                           :signer-sk {:ed25519-sk (:private ed) :mldsa65-sk (:private-key dsa)}}
+                                                          msg prov))))
+        malformed-gen (gen/one-of [gen/string-ascii
+                                   gen/small-integer
+                                   gen/keyword
+                                   (gen/return nil)
+                                   (gen/vector gen/small-integer 0 4)
+                                   (gen/map gen/keyword gen/string-ascii {:max-elements 3})])]
+    (prop/for-all [bad malformed-gen
+                   upper? gen/boolean]
+                  (let [ok-ed (:ok? (principal/verify-principal-proof
+                                     pid-ed msg (if upper? (update p-ed :sig str/upper-case) p-ed) prov))
+                        ok-dsa (:ok? (principal/verify-principal-proof
+                                      pid-dsa msg (if upper? (update p-dsa :sig str/upper-case) p-dsa) prov))
+                        ok-hyb (:ok? (principal/verify-principal-proof
+                                      pid-hyb msg (if upper?
+                                                    (-> p-hyb
+                                                        (update-in [:sig :ed25519-sig] str/upper-case)
+                                                        (update-in [:sig :mldsa65-sig] str/upper-case))
+                                                    p-hyb) prov))
+                        r-ed (principal/verify-principal-proof pid-ed msg (assoc p-ed :sig bad) prov)
+                        r-dsa (principal/verify-principal-proof pid-dsa msg (assoc p-dsa :sig bad) prov)
+                        r-hyb (principal/verify-principal-proof pid-hyb msg (assoc p-hyb :sig bad) prov)]
+                    (and (true? ok-ed)
+                         (true? ok-dsa)
+                         (true? ok-hyb)
+                         (false? (:ok? r-ed))
+                         (= :fx/diagnose (get-in r-ed [:diagnose :fx/type]))
+                         (false? (:ok? r-dsa))
+                         (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type]))
+                         (false? (:ok? r-hyb))
+                         (= :fx/diagnose (get-in r-hyb [:diagnose :fx/type])))))))
 
 (deftest window2-pqc-deploy-authority-dual-anchor-defaults-test
   (testing "Post-grace W4_MS is sole default deploy authority; historical W2_MS and Ed25519 constants remain valid for audit/override"

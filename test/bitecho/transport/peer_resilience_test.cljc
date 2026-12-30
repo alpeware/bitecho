@@ -28,7 +28,7 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.status.core :as status-core]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -583,144 +583,141 @@
       (is (false? (:pc-closed? r-err)))
       (is (some? (:error r-err))))))
 
-(deftest prop-out-of-order-p2p-signaling-corpus
-  (testing "Rule 1 / Axiom L1 generative corpus: answer-before-offer-ack, connected-before-answer, duplicate answer, close-after-reconnect, stale-gen callbacks"
-    (let [op-gen (gen/elements [:offer
-                                :connect-matched
-                                :connect-stale
-                                :answer-empty-new-seq
-                                :answer-empty-dup-seq
-                                :answer-nonempty-new-seq
-                                :disconnect-stale
-                                :disconnect-matched
-                                :delayed-close-old-session])
-          prop-res
-          (tc/quick-check
-           60
-           (prop/for-all
-            [ops (gen/vector op-gen 4 14)]
-            (let [{:keys [sid alice alice-kp bob-pub] :as ctx} (make-open-pair-states)
-                  norm-bob (hub-common/normalize-pubkey-hex bob-pub)
-                  old-sid "1111111111111111111111111111111111111111111111111111111111111111"
+(defspec ^{:doc "Rule 1 / Axiom L1 generative corpus: answer-before-offer-ack, connected-before-answer, duplicate answer, close-after-reconnect, stale-gen callbacks"}
+  prop-out-of-order-p2p-signaling-corpus
+  60
+  (let [op-gen (gen/elements [:offer
+                              :connect-matched
+                              :connect-stale
+                              :answer-empty-new-seq
+                              :answer-empty-dup-seq
+                              :answer-nonempty-new-seq
+                              :disconnect-stale
+                              :disconnect-matched
+                              :delayed-close-old-session])]
+    (prop/for-all
+     [ops (gen/vector op-gen 4 14)]
+     (let [{:keys [sid alice alice-kp bob-pub] :as ctx} (make-open-pair-states)
+           norm-bob (hub-common/normalize-pubkey-hex bob-pub)
+           old-sid "1111111111111111111111111111111111111111111111111111111111111111"
                   ;; Pre-build a small pool of signed answers (seq 1..15) so test stays fast
-                  ans-cache (atom {})
-                  get-ans (fn [cands sseq]
-                            (let [k [cands sseq]]
-                              (or (get @ans-cache k)
-                                  (let [b (build-signed-p2p-answer-wire ctx {:candidates cands :signal-seq sseq})]
-                                    (swap! ans-cache assoc k b)
-                                    b))))
-                  p2p-peers (atom {})
-                  ingress-peers (atom {})
-                  state-atom (atom alice)]
-              (loop [rem ops
-                     gen-counter 1
-                     ans-seq 0
-                     ok? true]
-                (if (or (empty? rem) (not ok?))
-                  ok?
-                  (let [op (first rem)
-                        st @state-atom
-                        cur-gen (long (or (get-in st [:sessions sid :p2p :generation]) 0))
-                        was-open? (true? (get-in st [:sessions sid :p2p :connected?]))
-                        prev-stale (long (or (get-in st [:diagnostics :ignored-stale]) 0))]
-                    (case op
-                      :offer
-                      (let [r (hub-dispatch/handle-command st {"cmd" "p2p-offer" "session_id" sid "transport" "webrtc"} (:private-key alice-kp))]
-                        (reset! state-atom (:state r))
-                        (recur (rest rem) gen-counter ans-seq true))
+           ans-cache (atom {})
+           get-ans (fn [cands sseq]
+                     (let [k [cands sseq]]
+                       (or (get @ans-cache k)
+                           (let [b (build-signed-p2p-answer-wire ctx {:candidates cands :signal-seq sseq})]
+                             (swap! ans-cache assoc k b)
+                             b))))
+           p2p-peers (atom {})
+           ingress-peers (atom {})
+           state-atom (atom alice)]
+       (loop [rem ops
+              gen-counter 1
+              ans-seq 0
+              ok? true]
+         (if (or (empty? rem) (not ok?))
+           ok?
+           (let [op (first rem)
+                 st @state-atom
+                 cur-gen (long (or (get-in st [:sessions sid :p2p :generation]) 0))
+                 was-open? (true? (get-in st [:sessions sid :p2p :connected?]))
+                 prev-stale (long (or (get-in st [:diagnostics :ignored-stale]) 0))]
+             (case op
+               :offer
+               (let [r (hub-dispatch/handle-command st {"cmd" "p2p-offer" "session_id" sid "transport" "webrtc"} (:private-key alice-kp))]
+                 (reset! state-atom (:state r))
+                 (recur (rest rem) gen-counter ans-seq true))
 
-                      :connect-matched
-                      (let [next-g (inc (max gen-counter cur-gen))
-                            r (hub-dispatch/handle-command st
-                                                           (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation next-g})
-                                                           (:private-key alice-kp))
-                            st' (:state r)]
-                        (reset! state-atom st')
-                        (swap! p2p-peers assoc norm-bob {:session-id sid :generation next-g :close-fn (fn [] nil)})
-                        (recur (rest rem) next-g ans-seq
-                               (and (true? (get-in st' [:sessions sid :p2p :connected?]))
-                                    (false? (get-in st' [:sessions sid :p2p :force-redial?])))))
+               :connect-matched
+               (let [next-g (inc (max gen-counter cur-gen))
+                     r (hub-dispatch/handle-command st
+                                                    (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation next-g})
+                                                    (:private-key alice-kp))
+                     st' (:state r)]
+                 (reset! state-atom st')
+                 (swap! p2p-peers assoc norm-bob {:session-id sid :generation next-g :close-fn (fn [] nil)})
+                 (recur (rest rem) next-g ans-seq
+                        (and (true? (get-in st' [:sessions sid :p2p :connected?]))
+                             (false? (get-in st' [:sessions sid :p2p :force-redial?])))))
 
-                      :connect-stale
-                      (if (<= cur-gen 1)
-                        (recur (rest rem) gen-counter ans-seq true)
-                        (let [r (hub-dispatch/handle-command st
-                                                             (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation (dec cur-gen)})
-                                                             (:private-key alice-kp))
-                              st' (:state r)]
-                          (reset! state-atom st')
-                          (recur (rest rem) gen-counter ans-seq
-                                 (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
-                                      (= (inc prev-stale) (long (or (get-in st' [:diagnostics :ignored-stale]) 0)))))))
+               :connect-stale
+               (if (<= cur-gen 1)
+                 (recur (rest rem) gen-counter ans-seq true)
+                 (let [r (hub-dispatch/handle-command st
+                                                      (light-rt/build-p2p-channel-state-cmd sid true {:transport "webrtc" :generation (dec cur-gen)})
+                                                      (:private-key alice-kp))
+                       st' (:state r)]
+                   (reset! state-atom st')
+                   (recur (rest rem) gen-counter ans-seq
+                          (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
+                               (= (inc prev-stale) (long (or (get-in st' [:diagnostics :ignored-stale]) 0)))))))
 
-                      :answer-empty-new-seq
-                      (let [next-s (inc ans-seq)
-                            r (hub-dispatch/handle-wire-payload st (get-ans [] next-s) (:private-key alice-kp) {:now-ms 1000})
-                            st' (:state r)]
-                        (reset! state-atom st')
+               :answer-empty-new-seq
+               (let [next-s (inc ans-seq)
+                     r (hub-dispatch/handle-wire-payload st (get-ans [] next-s) (:private-key alice-kp) {:now-ms 1000})
+                     st' (:state r)]
+                 (reset! state-atom st')
                         ;; Invariant: empty-candidates :p2p-answer MUST NEVER clobber an open leg!
-                        (recur (rest rem) gen-counter next-s
-                               (if was-open?
-                                 (true? (get-in st' [:sessions sid :p2p :connected?]))
-                                 true)))
+                 (recur (rest rem) gen-counter next-s
+                        (if was-open?
+                          (true? (get-in st' [:sessions sid :p2p :connected?]))
+                          true)))
 
-                      :answer-empty-dup-seq
-                      (if (zero? ans-seq)
-                        (recur (rest rem) gen-counter ans-seq true)
-                        (let [r (hub-dispatch/handle-wire-payload st (get-ans [] ans-seq) (:private-key alice-kp) {:now-ms 1000})
-                              st' (:state r)]
-                          (reset! state-atom st')
-                          (recur (rest rem) gen-counter ans-seq
-                                 (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?]))))))
+               :answer-empty-dup-seq
+               (if (zero? ans-seq)
+                 (recur (rest rem) gen-counter ans-seq true)
+                 (let [r (hub-dispatch/handle-wire-payload st (get-ans [] ans-seq) (:private-key alice-kp) {:now-ms 1000})
+                       st' (:state r)]
+                   (reset! state-atom st')
+                   (recur (rest rem) gen-counter ans-seq
+                          (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?]))))))
 
-                      :answer-nonempty-new-seq
-                      (let [next-s (inc ans-seq)
-                            r (hub-dispatch/handle-wire-payload st (get-ans ["udp://198.51.100.10:5012"] next-s) (:private-key alice-kp) {:now-ms 1000})
-                            st' (:state r)]
-                        (reset! state-atom st')
+               :answer-nonempty-new-seq
+               (let [next-s (inc ans-seq)
+                     r (hub-dispatch/handle-wire-payload st (get-ans ["udp://198.51.100.10:5012"] next-s) (:private-key alice-kp) {:now-ms 1000})
+                     st' (:state r)]
+                 (reset! state-atom st')
                         ;; If connected & :force-redial? was cleared, must remain connected!
-                        (recur (rest rem) gen-counter next-s
-                               (if (and was-open? (not (true? (get-in st [:sessions sid :p2p :force-redial?]))))
-                                 (true? (get-in st' [:sessions sid :p2p :connected?]))
-                                 true)))
+                 (recur (rest rem) gen-counter next-s
+                        (if (and was-open? (not (true? (get-in st [:sessions sid :p2p :force-redial?]))))
+                          (true? (get-in st' [:sessions sid :p2p :connected?]))
+                          true)))
 
-                      :disconnect-stale
-                      (if (<= cur-gen 1)
-                        (recur (rest rem) gen-counter ans-seq true)
-                        (let [had-peer? (contains? @p2p-peers norm-bob)
-                              r (hub-dispatch/handle-command st
-                                                             (light-rt/build-p2p-channel-state-cmd sid false {:error "stale" :generation (dec cur-gen)})
-                                                             (:private-key alice-kp))
-                              st' (:state r)]
-                          (reset! state-atom st')
-                          (when-let [ci (:p2p-close-peer r)]
-                            (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
-                          (recur (rest rem) gen-counter ans-seq
-                                 (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
-                                      (= had-peer? (contains? @p2p-peers norm-bob))
-                                      (nil? (:p2p-close-peer r))))))
+               :disconnect-stale
+               (if (<= cur-gen 1)
+                 (recur (rest rem) gen-counter ans-seq true)
+                 (let [had-peer? (contains? @p2p-peers norm-bob)
+                       r (hub-dispatch/handle-command st
+                                                      (light-rt/build-p2p-channel-state-cmd sid false {:error "stale" :generation (dec cur-gen)})
+                                                      (:private-key alice-kp))
+                       st' (:state r)]
+                   (reset! state-atom st')
+                   (when-let [ci (:p2p-close-peer r)]
+                     (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
+                   (recur (rest rem) gen-counter ans-seq
+                          (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
+                               (= had-peer? (contains? @p2p-peers norm-bob))
+                               (nil? (:p2p-close-peer r))))))
 
-                      :disconnect-matched
-                      (let [r (hub-dispatch/handle-command st
-                                                           (light-rt/build-p2p-channel-state-cmd sid false {:error "closed" :generation (when (pos? cur-gen) cur-gen)})
-                                                           (:private-key alice-kp))
-                            st' (:state r)]
-                        (reset! state-atom st')
-                        (when-let [ci (:p2p-close-peer r)]
-                          (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
-                        (recur (rest rem) gen-counter ans-seq
-                               (and (false? (get-in st' [:sessions sid :p2p :connected?]))
-                                    (not (contains? @p2p-peers norm-bob)))))
+               :disconnect-matched
+               (let [r (hub-dispatch/handle-command st
+                                                    (light-rt/build-p2p-channel-state-cmd sid false {:error "closed" :generation (when (pos? cur-gen) cur-gen)})
+                                                    (:private-key alice-kp))
+                     st' (:state r)]
+                 (reset! state-atom st')
+                 (when-let [ci (:p2p-close-peer r)]
+                   (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
+                 (recur (rest rem) gen-counter ans-seq
+                        (and (false? (get-in st' [:sessions sid :p2p :connected?]))
+                             (not (contains? @p2p-peers norm-bob)))))
 
-                      :delayed-close-old-session
-                      (let [had-peer? (contains? @p2p-peers norm-bob)
-                            res (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers
-                                                                 {:peer norm-bob :session-id old-sid :generation (max 1 cur-gen)})]
-                        (recur (rest rem) gen-counter ans-seq
-                               (and (= had-peer? (contains? @p2p-peers norm-bob))
-                                    (if had-peer? (= :ignore-stale (:action res)) (= :missing (:action res)))))))))))))]
-      (is (:pass? prop-res) (str "test.check failed: " (pr-str prop-res))))))
+               :delayed-close-old-session
+               (let [had-peer? (contains? @p2p-peers norm-bob)
+                     res (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers
+                                                          {:peer norm-bob :session-id old-sid :generation (max 1 cur-gen)})]
+                 (recur (rest rem) gen-counter ans-seq
+                        (and (= had-peer? (contains? @p2p-peers norm-bob))
+                             (if had-peer? (= :ignore-stale (:action res)) (= :missing (:action res))))))))))))))
 
 ;; =============================================================================
 ;; Graduated from wave12c_p2p_ring_and_keybox_ux_test.cljc

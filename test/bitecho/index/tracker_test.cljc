@@ -13,6 +13,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -39,93 +41,89 @@
 ;; 1. Generative Fold Determinism & Permutation Invariance
 ;; =============================================================================
 
-(deftest fold-actor-logs-permutation-invariance-test
-  (testing "folding actor logs in any permutation produces the exact same canonical snapshot"
-    (let [gen-ev (gen/let [actor gen-actor
-                           ts (gen/choose 1000 5000)
-                           n (gen/choose 1 99)
-                           item-id gen-item-id
-                           kind gen-kind
-                           st gen-open-state
-                           prio gen-priority
-                           go? gen/boolean]
-                   {:actor actor
-                    :event {:event-id (str (name actor) "-" n)
-                            :ts-ms ts
-                            :op :upsert
-                            :item-id item-id
-                            :fields {:kind kind
-                                     :title (str "Title " item-id)
-                                     :state st
-                                     :priority prio
-                                     :owner actor
-                                     :simon-go? go?
-                                     :blocked-by #{}
-                                     :blocking-gates []
-                                     :evidence {:note "ok"}}}})
-          res (tc/quick-check
-               60
-               (prop/for-all [pairs (gen/vector gen-ev 1 18)]
-                             (let [by-actor (group-by :actor pairs)
-                                   logs (mapv (fn [[a ps]]
-                                                {:schema "bitecho/tracker-actor-log-v1"
-                                                 :actor a
-                                                 :events (mapv :event ps)})
-                                              by-actor)
-                                   rev-logs (mapv (fn [l] (update l :events (comp vec reverse)))
-                                                  (reverse logs))
-                                   r1 (tracker/fold-actor-logs logs)
-                                   r2 (tracker/fold-actor-logs rev-logs)]
-                               (= (:snapshot r1) (:snapshot r2)))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "folding actor logs in any permutation produces the exact same canonical snapshot"}
+  fold-actor-logs-permutation-invariance-test
+  60
+  (let [gen-ev (gen/let [actor gen-actor
+                         ts (gen/choose 1000 5000)
+                         n (gen/choose 1 99)
+                         item-id gen-item-id
+                         kind gen-kind
+                         st gen-open-state
+                         prio gen-priority
+                         go? gen/boolean]
+                 {:actor actor
+                  :event {:event-id (str (name actor) "-" n)
+                          :ts-ms ts
+                          :op :upsert
+                          :item-id item-id
+                          :fields {:kind kind
+                                   :title (str "Title " item-id)
+                                   :state st
+                                   :priority prio
+                                   :owner actor
+                                   :simon-go? go?
+                                   :blocked-by #{}
+                                   :blocking-gates []
+                                   :evidence {:note "ok"}}}})]
+    (prop/for-all [pairs (gen/vector gen-ev 1 18)]
+                  (let [by-actor (group-by :actor pairs)
+                        logs (mapv (fn [[a ps]]
+                                     {:schema "bitecho/tracker-actor-log-v1"
+                                      :actor a
+                                      :events (mapv :event ps)})
+                                   by-actor)
+                        rev-logs (mapv (fn [l] (update l :events (comp vec reverse)))
+                                       (reverse logs))
+                        r1 (tracker/fold-actor-logs logs)
+                        r2 (tracker/fold-actor-logs rev-logs)]
+                    (= (:snapshot r1) (:snapshot r2))))))
 
 ;; =============================================================================
 ;; 2. Strict `:closed` Invariant + Zero Silent Failures (Rule 5)
 ;; =============================================================================
 
-(deftest strict-closed-invariant-generative-test
-  (testing "closing an item requires non-empty :evidence AND empty :blocking-gates; violations emit :diagnose"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [has-evidence? gen/boolean
-                              gates (gen/elements [[] [:simon-sign-off] [:soak :wiring]])]
-                             (let [log {:schema "bitecho/tracker-actor-log-v1"
-                                        :actor :vector
-                                        :events [{:event-id "v-1"
-                                                  :ts-ms 1000
-                                                  :op :upsert
-                                                  :item-id "BIP-042"
-                                                  :fields {:kind :bip
-                                                           :title "BIP-042"
-                                                           :state :verifying
-                                                           :priority :p1
-                                                           :owner :nexus
-                                                           :simon-go? false
-                                                           :blocking-gates [:soak]
-                                                           :evidence {:merge "abc"}}}
-                                                 {:event-id "v-2"
-                                                  :ts-ms 2000
-                                                  :op :upsert
-                                                  :item-id "BIP-042"
-                                                  :fields {:kind :bip
-                                                           :title "BIP-042"
-                                                           :state :closed
-                                                           :priority :p1
-                                                           :owner :nexus
-                                                           :simon-go? true
-                                                           :blocking-gates gates
-                                                           :evidence (if has-evidence? {:merge "abc"} {})}}]}
-                                   {:keys [snapshot diagnostics]} (tracker/fold-actor-logs [log])
-                                   item (first (:items snapshot))
-                                   valid-close? (and has-evidence? (empty? gates))]
-                               (if valid-close?
-                                 (and (= :closed (:state item))
-                                      (empty? diagnostics))
-                                 (and (= :verifying (:state item))
-                                      (= 1 (count diagnostics))
-                                      (= :fx/diagnose (:fx/type (first diagnostics)))
-                                      (= :invalid-closed-transition (:reason (first diagnostics))))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "closing an item requires non-empty :evidence AND empty :blocking-gates; violations emit :diagnose"}
+  strict-closed-invariant-generative-test
+  100
+  (prop/for-all [has-evidence? gen/boolean
+                 gates (gen/elements [[] [:simon-sign-off] [:soak :wiring]])]
+                (let [log {:schema "bitecho/tracker-actor-log-v1"
+                           :actor :vector
+                           :events [{:event-id "v-1"
+                                     :ts-ms 1000
+                                     :op :upsert
+                                     :item-id "BIP-042"
+                                     :fields {:kind :bip
+                                              :title "BIP-042"
+                                              :state :verifying
+                                              :priority :p1
+                                              :owner :nexus
+                                              :simon-go? false
+                                              :blocking-gates [:soak]
+                                              :evidence {:merge "abc"}}}
+                                    {:event-id "v-2"
+                                     :ts-ms 2000
+                                     :op :upsert
+                                     :item-id "BIP-042"
+                                     :fields {:kind :bip
+                                              :title "BIP-042"
+                                              :state :closed
+                                              :priority :p1
+                                              :owner :nexus
+                                              :simon-go? true
+                                              :blocking-gates gates
+                                              :evidence (if has-evidence? {:merge "abc"} {})}}]}
+                      {:keys [snapshot diagnostics]} (tracker/fold-actor-logs [log])
+                      item (first (:items snapshot))
+                      valid-close? (and has-evidence? (empty? gates))]
+                  (if valid-close?
+                    (and (= :closed (:state item))
+                         (empty? diagnostics))
+                    (and (= :verifying (:state item))
+                         (= 1 (count diagnostics))
+                         (= :fx/diagnose (:fx/type (first diagnostics)))
+                         (= :invalid-closed-transition (:reason (first diagnostics))))))))
 
 ;; =============================================================================
 ;; 3. Real `clj-datalog` Projection & "All Open BIPs" Acceptance Query
@@ -346,31 +344,29 @@
       (is (str/includes? md-fail "Datalog query failed"))
       (is (not (str/includes? md-fail "## Open BIPs\n\n_None._"))))))
 
-(deftest telemetry-watcher-poll0-baseline-l5-test
-  (testing "L5 generative: Poll 0 with unseeded watcher-state NEVER fires cumulative counter alerts, seeds baseline + emits :telemetry-baseline-seeded"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [td (gen/choose 0 50)
-                              sla (gen/choose 0 50)
-                              lag (gen/choose 0 20)
-                              snap-slow (gen/choose 0 20)]
-                             (let [snap {:node-id "ns1"
-                                         :sync {:stalled false :stall_duration_ms 0}
-                                         :off_heap_attribution {:unattributed_ab_pct 2.0}
-                                         :diagnostics {:telemetry-digest-publish-rejected td
-                                                       :sla-report-publish-rejected sla
-                                                       :event_loop_lag_high lag
-                                                       :snapshot_encode_slow snap-slow}}
-                                   p0 (tracker/step-telemetry-watcher nil [snap] {:items []} {:now-ms 1000 :actor :axiom})
-                                   p1 (tracker/step-telemetry-watcher (:watcher-state p0) [snap] {:items []} {:now-ms 2000 :actor :axiom})
-                                   spiked (assoc-in snap [:diagnostics :event_loop_lag_high] (inc lag))
-                                   p2 (tracker/step-telemetry-watcher (:watcher-state p1) [spiked] {:items []} {:now-ms 3000 :actor :axiom})]
-                               (and (empty? (:events p0))
-                                    (true? (get-in p0 [:watcher-state :seeded?]))
-                                    (some #(= :telemetry-baseline-seeded (:reason %)) (:diagnostics p0))
-                                    (empty? (:events p1))
-                                    (= ["AUTO-EVENT-LOOP-LAG-NS1"] (mapv :item-id (:events p2)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "L5 generative: Poll 0 with unseeded watcher-state NEVER fires cumulative counter alerts, seeds baseline + emits :telemetry-baseline-seeded"}
+  telemetry-watcher-poll0-baseline-l5-test
+  50
+  (prop/for-all [td (gen/choose 0 50)
+                 sla (gen/choose 0 50)
+                 lag (gen/choose 0 20)
+                 snap-slow (gen/choose 0 20)]
+                (let [snap {:node-id "ns1"
+                            :sync {:stalled false :stall_duration_ms 0}
+                            :off_heap_attribution {:unattributed_ab_pct 2.0}
+                            :diagnostics {:telemetry-digest-publish-rejected td
+                                          :sla-report-publish-rejected sla
+                                          :event_loop_lag_high lag
+                                          :snapshot_encode_slow snap-slow}}
+                      p0 (tracker/step-telemetry-watcher nil [snap] {:items []} {:now-ms 1000 :actor :axiom})
+                      p1 (tracker/step-telemetry-watcher (:watcher-state p0) [snap] {:items []} {:now-ms 2000 :actor :axiom})
+                      spiked (assoc-in snap [:diagnostics :event_loop_lag_high] (inc lag))
+                      p2 (tracker/step-telemetry-watcher (:watcher-state p1) [spiked] {:items []} {:now-ms 3000 :actor :axiom})]
+                  (and (empty? (:events p0))
+                       (true? (get-in p0 [:watcher-state :seeded?]))
+                       (some #(= :telemetry-baseline-seeded (:reason %)) (:diagnostics p0))
+                       (empty? (:events p1))
+                       (= ["AUTO-EVENT-LOOP-LAG-NS1"] (mapv :item-id (:events p2)))))))
 
 #?(:clj
    (deftest tracker-fold-shell-and-script-wiring-l1-test

@@ -15,6 +15,8 @@
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -53,42 +55,40 @@
 ;; 1. Pure Generative Tests (Rule 1 & Rule 2)
 ;; =============================================================================
 
-(deftest plan-rpc-chunk-slices-generative-test
-  (testing "any valid total-bytes and requested chunk size yields contiguous <= 192 KiB slices summing to total-bytes"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [total-bytes (gen/choose 1 (* 10 1024 1024))
-                              req-chunk (gen/elements [nil
-                                                       chunk-const/min-chunk-bytes
-                                                       131072
-                                                       163840
-                                                       chunk-const/max-rpc-storage-chunk-bytes
-                                                       262144
-                                                       chunk-const/default-chunk-bytes
-                                                       chunk-const/max-chunk-bytes])]
-                             (let [plan (chunk-const/plan-rpc-chunk-slices total-bytes req-chunk)]
-                               (and (:ok? plan)
-                                    (let [slices (:slices plan)
-                                          eff-cs (:chunk-size plan)
-                                          sum-sz (reduce + 0 (map :size slices))
-                                          clamped? (boolean (and req-chunk (> req-chunk chunk-const/max-rpc-storage-chunk-bytes)))]
-                                      (and (<= eff-cs chunk-const/max-rpc-storage-chunk-bytes)
-                                           (>= eff-cs chunk-const/min-chunk-bytes)
-                                           (= total-bytes sum-sz)
-                                           (every? true?
-                                                   (map-indexed
-                                                    (fn [idx {:keys [index offset size]}]
-                                                      (and (= idx index)
-                                                           (= (* idx eff-cs) offset)
-                                                           (pos? size)
-                                                           (<= size eff-cs)
-                                                           (<= size chunk-const/max-rpc-storage-chunk-bytes)))
-                                                    slices))
-                                           (if clamped?
-                                             (and (= eff-cs chunk-const/max-rpc-storage-chunk-bytes)
-                                                  (some #(= :cap-ceiling-clamped (:kind %)) (:effects plan)))
-                                             (empty? (:effects plan)))))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "any valid total-bytes and requested chunk size yields contiguous <= 192 KiB slices summing to total-bytes"}
+  plan-rpc-chunk-slices-generative-test
+  100
+  (prop/for-all [total-bytes (gen/choose 1 (* 10 1024 1024))
+                 req-chunk (gen/elements [nil
+                                          chunk-const/min-chunk-bytes
+                                          131072
+                                          163840
+                                          chunk-const/max-rpc-storage-chunk-bytes
+                                          262144
+                                          chunk-const/default-chunk-bytes
+                                          chunk-const/max-chunk-bytes])]
+                (let [plan (chunk-const/plan-rpc-chunk-slices total-bytes req-chunk)]
+                  (and (:ok? plan)
+                       (let [slices (:slices plan)
+                             eff-cs (:chunk-size plan)
+                             sum-sz (reduce + 0 (map :size slices))
+                             clamped? (boolean (and req-chunk (> req-chunk chunk-const/max-rpc-storage-chunk-bytes)))]
+                         (and (<= eff-cs chunk-const/max-rpc-storage-chunk-bytes)
+                              (>= eff-cs chunk-const/min-chunk-bytes)
+                              (= total-bytes sum-sz)
+                              (every? true?
+                                      (map-indexed
+                                       (fn [idx {:keys [index offset size]}]
+                                         (and (= idx index)
+                                              (= (* idx eff-cs) offset)
+                                              (pos? size)
+                                              (<= size eff-cs)
+                                              (<= size chunk-const/max-rpc-storage-chunk-bytes)))
+                                       slices))
+                              (if clamped?
+                                (and (= eff-cs chunk-const/max-rpc-storage-chunk-bytes)
+                                     (some #(= :cap-ceiling-clamped (:kind %)) (:effects plan)))
+                                (empty? (:effects plan)))))))))
 
 (deftest try-parse-chunk-manifest-bytes-generative-test
   (testing "canonical BIP-017a manifests round-trip through try-parse-chunk-manifest-bytes; non-manifests return nil"

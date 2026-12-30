@@ -1,9 +1,9 @@
 (ns bitecho.browser-webcrypto-restore-test
   (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer [deftest is testing async]])
-            [clojure.test.check :as tc]
+            #?(:cljs [cljs.test :refer [deftest is testing async]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:cljs [bitecho.basalt.core :as basalt])
@@ -13,32 +13,30 @@
             #?(:cljs [bitecho.fressian :as fressian])
             #?(:cljs [goog.object :as gobj])))
 
-(deftest prop-nil-privkey-surfaces-accurate-tier-and-hint-test
-  (testing "Invoking signing verbs with nil privkey-bytes fails closed with keystore-locked + accurate tier & hint (incl. string tier coercion)"
-    (let [verbs ["transfer" "offer" "broadcast" "send" "spend-dac-spend" "vault-create" "close"]
-          tiers [:ephemeral-readonly-orphaned "ephemeral-readonly-orphaned"
-                 :webcrypto-non-extractable :webauthn-locked :ephemeral-memory]
-          pk (apply str (repeat 64 "a"))
-          res (tc/quick-check
-               50
-               (prop/for-all [verb (gen/elements verbs)
-                              tier (gen/elements tiers)]
-                             (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
-                                   out (hub-dispatch/handle-command st {"cmd" verb} nil)
-                                   resp (:response out)
-                                   diag (first (:effects out))
-                                   exp-tier-str (if (keyword? tier) (name tier) tier)]
-                               (and (false? (get resp "ok"))
-                                    (= "keystore-locked" (get resp "error"))
-                                    (= exp-tier-str (get resp "keystore_security_tier"))
-                                    (string? (get resp "hint"))
-                                    (not (str/blank? (get resp "hint")))
-                                    (if (= exp-tier-str "ephemeral-readonly-orphaned")
-                                      (str/includes? (str/lower-case (get resp "hint")) "ephemeral")
-                                      true)
-                                    (= :keystore-locked-write-rejected (:reason diag))
-                                    (= 1 (get-in (:state out) [:diagnostics :keystore-locked-write-rejected]))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Invoking signing verbs with nil privkey-bytes fails closed with keystore-locked + accurate tier & hint (incl. string tier coercion)"}
+  prop-nil-privkey-surfaces-accurate-tier-and-hint-test
+  50
+  (let [verbs ["transfer" "offer" "broadcast" "send" "spend-dac-spend" "vault-create" "close"]
+        tiers [:ephemeral-readonly-orphaned "ephemeral-readonly-orphaned"
+               :webcrypto-non-extractable :webauthn-locked :ephemeral-memory]
+        pk (apply str (repeat 64 "a"))]
+    (prop/for-all [verb (gen/elements verbs)
+                   tier (gen/elements tiers)]
+                  (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
+                        out (hub-dispatch/handle-command st {"cmd" verb} nil)
+                        resp (:response out)
+                        diag (first (:effects out))
+                        exp-tier-str (if (keyword? tier) (name tier) tier)]
+                    (and (false? (get resp "ok"))
+                         (= "keystore-locked" (get resp "error"))
+                         (= exp-tier-str (get resp "keystore_security_tier"))
+                         (string? (get resp "hint"))
+                         (not (str/blank? (get resp "hint")))
+                         (if (= exp-tier-str "ephemeral-readonly-orphaned")
+                           (str/includes? (str/lower-case (get resp "hint")) "ephemeral")
+                           true)
+                         (= :keystore-locked-write-rejected (:reason diag))
+                         (= 1 (get-in (:state out) [:diagnostics :keystore-locked-write-rejected])))))))
 
 #?(:cljs
    (defn- make-mock-idb

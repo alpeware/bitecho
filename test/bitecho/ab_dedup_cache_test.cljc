@@ -1,7 +1,8 @@
 (ns bitecho.ab-dedup-cache-test
   (:require [bitecho.status.core :as status-core]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -93,66 +94,65 @@
     (gen/tuple (gen/return :query-clock-backwards)
                (gen/choose 1 5000))]))
 
-(deftest prop-ab-dedup-cache-state-machine-invariants-test
-  (let [ttl status-core/default-ab-dedup-ttl-ms
-        res (tc/quick-check
-             100
-             (prop/for-all [ops (gen/vector gen-ab-op 1 40)]
-                           (loop [st (status-core/init-full-node-runtime-metrics {})
-                                  rem-ops ops
-                                  t 100000
-                                  baseline? false
-                                  last-store nil
-                                  exp-hits 0
-                                  exp-misses 0]
-                             (if (empty? rem-ops)
-                               (and (= exp-hits (get-in st [:ab-dedup-cache :hits]))
-                                    (= exp-hits (get-in st [:diagnostics :ab-dedup-cache-hits]))
-                                    (= exp-misses (get-in st [:ab-dedup-cache :misses]))
-                                    (= exp-misses (get-in st [:diagnostics :ab-dedup-cache-misses])))
-                               (let [op (first rem-ops)]
-                                 (case (first op)
-                                   :init-baseline
-                                   (let [[_ cur-ab] op
-                                         st' (status-core/transition-full-node-runtime-metrics
-                                              st
-                                              {:type :sample-runtime-baseline-ab
-                                               :current-ab cur-ab
-                                               :app-buckets-bytes 0
-                                               :now-ms t})]
-                                     (recur st' (rest rem-ops) (+ t 10) true last-store exp-hits exp-misses))
+(defspec ^{:doc "Property: AB dedup cache preserves TTL, eviction, and backwards-clock safety invariants."}
+  prop-ab-dedup-cache-state-machine-invariants-test
+  100
+  (let [ttl status-core/default-ab-dedup-ttl-ms]
+    (prop/for-all [ops (gen/vector gen-ab-op 1 40)]
+                  (loop [st (status-core/init-full-node-runtime-metrics {})
+                         rem-ops ops
+                         t 100000
+                         baseline? false
+                         last-store nil
+                         exp-hits 0
+                         exp-misses 0]
+                    (if (empty? rem-ops)
+                      (and (= exp-hits (get-in st [:ab-dedup-cache :hits]))
+                           (= exp-hits (get-in st [:diagnostics :ab-dedup-cache-hits]))
+                           (= exp-misses (get-in st [:ab-dedup-cache :misses]))
+                           (= exp-misses (get-in st [:diagnostics :ab-dedup-cache-misses])))
+                      (let [op (first rem-ops)]
+                        (case (first op)
+                          :init-baseline
+                          (let [[_ cur-ab] op
+                                st' (status-core/transition-full-node-runtime-metrics
+                                     st
+                                     {:type :sample-runtime-baseline-ab
+                                      :current-ab cur-ab
+                                      :app-buckets-bytes 0
+                                      :now-ms t})]
+                            (recur st' (rest rem-ops) (+ t 10) true last-store exp-hits exp-misses))
 
-                                   :query-and-update
-                                   (let [[_ dt st-b dc-b bypass?] op
-                                         now-ms (+ t dt)
-                                         q (status-core/resolve-ab-dedup-cache st now-ms {:ttl-ms ttl :bypass? bypass?})
-                                         should-hit? (and (not bypass?)
-                                                          baseline?
-                                                          (some? last-store)
-                                                          (< (- now-ms (:t last-store)) ttl))]
-                                     (if (not= should-hit? (boolean (:hit? q)))
-                                       false
-                                       (if should-hit?
-                                         (if (and (= (:st last-store) (:st-ab-bytes q))
-                                                  (= (:dc last-store) (:dc-total-ab-bytes q)))
-                                           (let [st' (status-core/transition-full-node-runtime-metrics
-                                                      st {:type :ab-dedup-cache-hit})]
-                                             (recur st' (rest rem-ops) now-ms baseline? last-store (inc exp-hits) exp-misses))
-                                           false)
-                                         (let [st' (status-core/transition-full-node-runtime-metrics
-                                                    st {:type :ab-dedup-cache-store
-                                                        :st-ab-bytes st-b
-                                                        :dc-total-ab-bytes dc-b
-                                                        :now-ms now-ms})]
-                                           (recur st' (rest rem-ops) now-ms baseline?
-                                                  {:t now-ms :st (max 0 (long st-b)) :dc (max 0 (long dc-b))}
-                                                  exp-hits (inc exp-misses))))))
+                          :query-and-update
+                          (let [[_ dt st-b dc-b bypass?] op
+                                now-ms (+ t dt)
+                                q (status-core/resolve-ab-dedup-cache st now-ms {:ttl-ms ttl :bypass? bypass?})
+                                should-hit? (and (not bypass?)
+                                                 baseline?
+                                                 (some? last-store)
+                                                 (< (- now-ms (:t last-store)) ttl))]
+                            (if (not= should-hit? (boolean (:hit? q)))
+                              false
+                              (if should-hit?
+                                (if (and (= (:st last-store) (:st-ab-bytes q))
+                                         (= (:dc last-store) (:dc-total-ab-bytes q)))
+                                  (let [st' (status-core/transition-full-node-runtime-metrics
+                                             st {:type :ab-dedup-cache-hit})]
+                                    (recur st' (rest rem-ops) now-ms baseline? last-store (inc exp-hits) exp-misses))
+                                  false)
+                                (let [st' (status-core/transition-full-node-runtime-metrics
+                                           st {:type :ab-dedup-cache-store
+                                               :st-ab-bytes st-b
+                                               :dc-total-ab-bytes dc-b
+                                               :now-ms now-ms})]
+                                  (recur st' (rest rem-ops) now-ms baseline?
+                                         {:t now-ms :st (max 0 (long st-b)) :dc (max 0 (long dc-b))}
+                                         exp-hits (inc exp-misses))))))
 
-                                   :query-clock-backwards
-                                   (let [[_ back-dt] op
-                                         back-ms (if last-store (- (:t last-store) back-dt) (- t back-dt))
-                                         q (status-core/resolve-ab-dedup-cache st back-ms {:ttl-ms ttl})]
-                                     (if (:hit? q)
-                                       false
-                                       (recur st (rest rem-ops) t baseline? last-store exp-hits exp-misses)))))))))]
-    (is (:pass? res) (str "Property failed: " (pr-str res)))))
+                          :query-clock-backwards
+                          (let [[_ back-dt] op
+                                back-ms (if last-store (- (:t last-store) back-dt) (- t back-dt))
+                                q (status-core/resolve-ab-dedup-cache st back-ms {:ttl-ms ttl})]
+                            (if (:hit? q)
+                              false
+                              (recur st (rest rem-ops) t baseline? last-store exp-hits exp-misses))))))))))

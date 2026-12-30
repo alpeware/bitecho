@@ -1,4 +1,4 @@
-(ns bitecho.d85-mcp-shared-orchestrator-parity-test
+(ns bitecho.shell.mcp-orchestrator-parity-test
   "Automation & parity guard suite for FOLLOWUP-MCP-SHARED-ORCHESTRATOR-PARITY:
    - Rule 6 verb-class parity across `run-one-shot!` and `execute-mcp-command-async!`
      via `ln-shared/execute-hydrated-command-async!`.

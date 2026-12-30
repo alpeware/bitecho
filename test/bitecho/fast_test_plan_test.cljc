@@ -26,7 +26,7 @@
     (keys plan/fast-excluded-namespaces)
     ['bitecho.sim.vopr-test
      'bitecho.stress.release-proof-test
-     'bitecho.e2e.d29-remediation-scenario-test])))
+     'bitecho.e2e.remediation-and-tokenomics-test])))
 
 (def ^:private gen-discovered-ns-pool
   (gen/let [pures (gen/vector-distinct gen-pure-ns-sym {:min-elements 3 :max-elements 30})
@@ -130,7 +130,7 @@
       (is (= [{:reason :unknown-flag :flag "--bogus-flag"}] (:diagnostics res)))))
 
   (testing "Versioned exclusion list explicitly covers knossos/soak/socket/fuzz bottlenecks"
-    (is (some? (plan/exclusion-reason 'bitecho.d46-bip019-fepoch1-test)))
+    (is (some? (plan/exclusion-reason 'bitecho.shell.epoch-soak-test)))
     (is (some? (plan/exclusion-reason 'bitecho.shell.http-relay-test)))
     (is (some? (plan/exclusion-reason 'bitecho.node-bundle-test)))
     (is (some? (plan/exclusion-reason 'bitecho.sim.vopr-test)))
@@ -143,23 +143,23 @@
 
 (deftest test-cljs-fast-runner-discovery-selection-and-codegen
   (testing "extract-cljs-runner-namespaces parses portable *-test namespaces cleanly"
-    (let [sample "(ns bitecho.cljs-test-runner\n  (:require [bitecho.d46-bip019-fepoch1-test]\n            [bitecho.economy.puzzle]\n            [bitecho.bip052-wave1-vcs-patch-and-gate-test]\n            [bitecho.fast-test-plan-test]\n            [cljs.test :as test]))"
+    (let [sample "(ns bitecho.cljs-test-runner\n  (:require [bitecho.shell.epoch-soak-test]\n            [bitecho.economy.puzzle]\n            [bitecho.bip052-wave1-vcs-patch-and-gate-test]\n            [bitecho.fast-test-plan-test]\n            [cljs.test :as test]))"
           extracted (plan/extract-cljs-runner-namespaces sample)
           sel-fast (plan/select-cljs-fast-namespaces extracted {})
-          sel-explicit (plan/select-cljs-fast-namespaces extracted {:namespaces ['bitecho.d46-bip019-fepoch1-test]})
+          sel-explicit (plan/select-cljs-fast-namespaces extracted {:namespaces ['bitecho.shell.epoch-soak-test]})
           src (plan/render-cljs-targeted-runner-source (:namespaces sel-fast) {:main-ns 'bitecho.cljs-targeted-runner})]
       (is (= ['bitecho.bip052-wave1-vcs-patch-and-gate-test
-              'bitecho.d46-bip019-fepoch1-test
-              'bitecho.fast-test-plan-test]
+              'bitecho.fast-test-plan-test
+              'bitecho.shell.epoch-soak-test]
              extracted))
       (is (= ['bitecho.bip052-wave1-vcs-patch-and-gate-test
               'bitecho.fast-test-plan-test]
              (:namespaces sel-fast)))
       (is (= 1 (:excluded-count sel-fast)))
-      (is (= ['bitecho.d46-bip019-fepoch1-test] (:namespaces sel-explicit)))
+      (is (= ['bitecho.shell.epoch-soak-test] (:namespaces sel-explicit)))
       (is (re-find #"\(ns bitecho\.cljs-targeted-runner" src))
       (is (re-find #"\[bitecho\.fast-test-plan-test\]" src))
-      (is (not (re-find #"d46-bip019-fepoch1-test" src))))))
+      (is (not (re-find #"shell\.epoch-soak-test" src))))))
 
 (defspec ^{:doc "Property: Repeated -n / --ns flags deduplicate namespaces preserving first-seen order."}
   prop-parse-fast-args-dedups-namespaces

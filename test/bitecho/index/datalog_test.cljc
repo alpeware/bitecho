@@ -21,7 +21,8 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datalog.btree :as btree]))
@@ -155,132 +156,130 @@
 
       [state ri])))
 
-(deftest prop-model-query-equivalence-and-monotonic-invalidation-test
-  (testing "Gate 1: arbitrary publish/overwrite/tombstone/revoke/subscribe/encode-decode sequences maintain exact set-equality and zero stale leakage"
-    (let [subnet-gen (gen/elements ["global" "bitecho.org/dev" "chat/team"])
-          art-path-gen (gen/elements ["plans/a.md" "plans/b.md" "docs/spec.md"])
-          stor-path-gen (gen/elements ["storage/user/slot-1" "storage/user/slot-2"])
-          cap-id-gen (gen/elements ["pin-1" "relay-1" "twin-1"])
-          cap-type-gen (gen/elements [:storage/blob-pinning :relay/bandwidth :compute/twin])
-          auth-gen (gen/elements ["aabbcc" "DDEEFF" test-pub-hex])
-          cid-gen (gen/elements [(apply str (repeat 64 "1"))
-                                 (apply str (repeat 64 "2"))
-                                 (apply str (repeat 64 "3"))
-                                 (apply str (repeat 64 "4"))])
-          cmd-gen (gen/one-of
-                   [(gen/tuple (gen/return :publish-artifact)
-                               subnet-gen art-path-gen (gen/choose 1 20) auth-gen cid-gen
-                               (gen/elements [nil :full :delta])
-                               (gen/elements [nil "anchor-01"])
-                               (gen/elements [nil 0 3]))
-                    (gen/tuple (gen/return :tombstone-artifact)
-                               subnet-gen art-path-gen (gen/choose 1 20) auth-gen)
-                    (gen/tuple (gen/return :publish-storage)
-                               subnet-gen stor-path-gen (gen/choose 1 20) auth-gen cid-gen)
-                    (gen/tuple (gen/return :publish-capability)
-                               subnet-gen cap-id-gen cap-type-gen (gen/choose 0 500) (gen/choose 0 50) (gen/choose 1 20))
-                    (gen/tuple (gen/return :revoke-capability)
-                               subnet-gen cap-id-gen)
-                    (gen/tuple (gen/return :subscribe-subnets)
-                               (gen/vector subnet-gen 0 3))
-                    (gen/return [:roundtrip-encode-decode])])
-          res (tc/quick-check
-               25
-               (prop/for-all [cmds (gen/vector cmd-gen 1 25)]
-                             (let [init-st {:pubkey test-pub-hex
-                                            :pointers {}
-                                            :artifact-pointers {}
-                                            :artifact-tombstones {}
-                                            :storage-pointers {}
-                                            :capabilities {}
-                                            :capability-blobs {}
-                                            :blobs {}
-                                            :subscribed-subnets #{"global"}}
-                                   init-ri (ridx/hydrate-read-index init-st)
-                                   [final-st final-ri] (reduce apply-model-cmd [init-st init-ri] cmds)
+(defspec ^{:doc "Gate 1: arbitrary publish/overwrite/tombstone/revoke/subscribe/encode-decode sequences maintain exact set-equality and zero stale leakage"}
+  prop-model-query-equivalence-and-monotonic-invalidation-test
+  25
+  (let [subnet-gen (gen/elements ["global" "bitecho.org/dev" "chat/team"])
+        art-path-gen (gen/elements ["plans/a.md" "plans/b.md" "docs/spec.md"])
+        stor-path-gen (gen/elements ["storage/user/slot-1" "storage/user/slot-2"])
+        cap-id-gen (gen/elements ["pin-1" "relay-1" "twin-1"])
+        cap-type-gen (gen/elements [:storage/blob-pinning :relay/bandwidth :compute/twin])
+        auth-gen (gen/elements ["aabbcc" "DDEEFF" test-pub-hex])
+        cid-gen (gen/elements [(apply str (repeat 64 "1"))
+                               (apply str (repeat 64 "2"))
+                               (apply str (repeat 64 "3"))
+                               (apply str (repeat 64 "4"))])
+        cmd-gen (gen/one-of
+                 [(gen/tuple (gen/return :publish-artifact)
+                             subnet-gen art-path-gen (gen/choose 1 20) auth-gen cid-gen
+                             (gen/elements [nil :full :delta])
+                             (gen/elements [nil "anchor-01"])
+                             (gen/elements [nil 0 3]))
+                  (gen/tuple (gen/return :tombstone-artifact)
+                             subnet-gen art-path-gen (gen/choose 1 20) auth-gen)
+                  (gen/tuple (gen/return :publish-storage)
+                             subnet-gen stor-path-gen (gen/choose 1 20) auth-gen cid-gen)
+                  (gen/tuple (gen/return :publish-capability)
+                             subnet-gen cap-id-gen cap-type-gen (gen/choose 0 500) (gen/choose 0 50) (gen/choose 1 20))
+                  (gen/tuple (gen/return :revoke-capability)
+                             subnet-gen cap-id-gen)
+                  (gen/tuple (gen/return :subscribe-subnets)
+                             (gen/vector subnet-gen 0 3))
+                  (gen/return [:roundtrip-encode-decode])])]
+    (prop/for-all [cmds (gen/vector cmd-gen 1 25)]
+                  (let [init-st {:pubkey test-pub-hex
+                                 :pointers {}
+                                 :artifact-pointers {}
+                                 :artifact-tombstones {}
+                                 :storage-pointers {}
+                                 :capabilities {}
+                                 :capability-blobs {}
+                                 :blobs {}
+                                 :subscribed-subnets #{"global"}}
+                        init-ri (ridx/hydrate-read-index init-st)
+                        [final-st final-ri] (reduce apply-model-cmd [init-st init-ri] cmds)
                                    ;; Native reference sets (excluding tombstones, storage, and capabilities
                                    ;; from shared `:artifact-pointers` map after decode hydration)
-                                   all-live-ptrs (record/state-all-pointers final-st)
-                                   ref-live-artifacts
-                                   (into #{}
-                                         (keep (fn [[[s p] ptr]]
-                                                 (when (and (not (:pointer/tombstone? ptr))
-                                                            (some? (:pointer/target ptr))
-                                                            (not (str/starts-with? (str p) "storage/"))
-                                                            (not (str/starts-with? (str p) "capability/"))
-                                                            (not (str/includes? (str p) "/capability/"))
-                                                            (not (contains? (:artifact-tombstones final-st) [s p]))
-                                                            (not (contains? (:capabilities final-st) [s p])))
-                                                   [s p (:pointer/target ptr) (long (:pointer/seq ptr))
-                                                    (str/lower-case (str (:pointer/authority ptr)))
-                                                    (:pointer/mode ptr) (:pointer/anchor-cid ptr) (:pointer/chain-depth ptr)])))
-                                         all-live-ptrs)
-                                   idx-live-artifacts
-                                   (into #{}
-                                         (map (fn [row]
-                                                [(:pointer/subnet row) (:pointer/path row) (:pointer/target-cid row)
-                                                 (long (:pointer/seq row)) (:pointer/authority row)
-                                                 (:pointer/mode row) (:pointer/anchor-cid row) (:pointer/chain-depth row)]))
-                                         (ridx/query-pointers final-ri {:kind :artifact}))
-                                   ref-tombstones
-                                   (into #{}
-                                         (map (fn [[[s p] ptr]]
-                                                [s p (long (:pointer/seq ptr)) true]))
-                                         (:artifact-tombstones final-st))
-                                   idx-tombstones
-                                   (into #{}
-                                         (map (fn [row]
-                                                [(:pointer/subnet row) (:pointer/path row)
-                                                 (long (:pointer/seq row)) (:pointer/tombstoned? row)]))
-                                         (ridx/query-pointers final-ri {:kind :artifact :tombstoned-only? true}))
-                                   ref-storage
-                                   (into #{}
-                                         (keep (fn [[[s p] ptr]]
-                                                 (when (and (str/starts-with? (str p) "storage/")
-                                                            (some? (:pointer/target ptr)))
-                                                   [s p (:pointer/target ptr) (long (:pointer/seq ptr))])))
-                                         all-live-ptrs)
-                                   idx-storage
-                                   (into #{}
-                                         (map (fn [row]
-                                                [(:pointer/subnet row) (:pointer/path row)
-                                                 (:pointer/target-cid row) (long (:pointer/seq row))]))
-                                         (ridx/query-pointers final-ri {:kind :storage}))
-                                   ref-caps
-                                   (into #{}
-                                         (keep (fn [[[s p] ptr]]
-                                                 (let [cid (:pointer/target ptr)
-                                                       blob (or (get-in final-st [:capability-blobs cid])
-                                                                (get-in final-st [:blobs cid]))]
-                                                   (when (and ptr blob)
-                                                     (let [u (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})]
-                                                       (when (:ok? u)
-                                                         (let [d (:capability u)]
-                                                           [s p (:capability/id d) (long (:capability/price-echo d))
-                                                            (long (:capability/burn-floor d)) (long (:pointer/seq ptr))])))))))
-                                         (:capabilities final-st))
-                                   idx-caps
-                                   (into #{}
-                                         (map (fn [row]
-                                                [(:capability/subnet row) (:capability/path row) (:capability/id row)
-                                                 (long (:capability/price-echo row)) (long (:capability/burn-floor row))
-                                                 (long (:capability/seq row))]))
-                                         (ridx/query-capabilities final-ri {}))
+                        all-live-ptrs (record/state-all-pointers final-st)
+                        ref-live-artifacts
+                        (into #{}
+                              (keep (fn [[[s p] ptr]]
+                                      (when (and (not (:pointer/tombstone? ptr))
+                                                 (some? (:pointer/target ptr))
+                                                 (not (str/starts-with? (str p) "storage/"))
+                                                 (not (str/starts-with? (str p) "capability/"))
+                                                 (not (str/includes? (str p) "/capability/"))
+                                                 (not (contains? (:artifact-tombstones final-st) [s p]))
+                                                 (not (contains? (:capabilities final-st) [s p])))
+                                        [s p (:pointer/target ptr) (long (:pointer/seq ptr))
+                                         (str/lower-case (str (:pointer/authority ptr)))
+                                         (:pointer/mode ptr) (:pointer/anchor-cid ptr) (:pointer/chain-depth ptr)])))
+                              all-live-ptrs)
+                        idx-live-artifacts
+                        (into #{}
+                              (map (fn [row]
+                                     [(:pointer/subnet row) (:pointer/path row) (:pointer/target-cid row)
+                                      (long (:pointer/seq row)) (:pointer/authority row)
+                                      (:pointer/mode row) (:pointer/anchor-cid row) (:pointer/chain-depth row)]))
+                              (ridx/query-pointers final-ri {:kind :artifact}))
+                        ref-tombstones
+                        (into #{}
+                              (map (fn [[[s p] ptr]]
+                                     [s p (long (:pointer/seq ptr)) true]))
+                              (:artifact-tombstones final-st))
+                        idx-tombstones
+                        (into #{}
+                              (map (fn [row]
+                                     [(:pointer/subnet row) (:pointer/path row)
+                                      (long (:pointer/seq row)) (:pointer/tombstoned? row)]))
+                              (ridx/query-pointers final-ri {:kind :artifact :tombstoned-only? true}))
+                        ref-storage
+                        (into #{}
+                              (keep (fn [[[s p] ptr]]
+                                      (when (and (str/starts-with? (str p) "storage/")
+                                                 (some? (:pointer/target ptr)))
+                                        [s p (:pointer/target ptr) (long (:pointer/seq ptr))])))
+                              all-live-ptrs)
+                        idx-storage
+                        (into #{}
+                              (map (fn [row]
+                                     [(:pointer/subnet row) (:pointer/path row)
+                                      (:pointer/target-cid row) (long (:pointer/seq row))]))
+                              (ridx/query-pointers final-ri {:kind :storage}))
+                        ref-caps
+                        (into #{}
+                              (keep (fn [[[s p] ptr]]
+                                      (let [cid (:pointer/target ptr)
+                                            blob (or (get-in final-st [:capability-blobs cid])
+                                                     (get-in final-st [:blobs cid]))]
+                                        (when (and ptr blob)
+                                          (let [u (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})]
+                                            (when (:ok? u)
+                                              (let [d (:capability u)]
+                                                [s p (:capability/id d) (long (:capability/price-echo d))
+                                                 (long (:capability/burn-floor d)) (long (:pointer/seq ptr))])))))))
+                              (:capabilities final-st))
+                        idx-caps
+                        (into #{}
+                              (map (fn [row]
+                                     [(:capability/subnet row) (:capability/path row) (:capability/id row)
+                                      (long (:capability/price-echo row)) (long (:capability/burn-floor row))
+                                      (long (:capability/seq row))]))
+                              (ridx/query-capabilities final-ri {}))
                                    ;; Verify zero stale target-cid on tombstoned pointers
-                                   tombstone-clean?
-                                   (every? #(nil? (:pointer/target-cid %))
-                                           (ridx/query-pointers final-ri {:kind :artifact :tombstoned-only? true}))
+                        tombstone-clean?
+                        (every? #(nil? (:pointer/target-cid %))
+                                (ridx/query-pointers final-ri {:kind :artifact :tombstoned-only? true}))
                                    ;; Verify subscribed subnets parity
-                                   subs-match?
-                                   (= (set (map str (:subscribed-subnets final-st)))
-                                      (set (ridx/query-subscribed-subnets final-ri)))]
-                               (and (= ref-live-artifacts idx-live-artifacts)
-                                    (= ref-tombstones idx-tombstones)
-                                    (= ref-storage idx-storage)
-                                    (= ref-caps idx-caps)
-                                    tombstone-clean?
-                                    subs-match?))))]
-      (is (:pass? res) (pr-str res)))))
+                        subs-match?
+                        (= (set (map str (:subscribed-subnets final-st)))
+                           (set (ridx/query-subscribed-subnets final-ri)))]
+                    (and (= ref-live-artifacts idx-live-artifacts)
+                         (= ref-tombstones idx-tombstones)
+                         (= ref-storage idx-storage)
+                         (= ref-caps idx-caps)
+                         tombstone-clean?
+                         subs-match?)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Persistence & BIP-033 Budget Invariant + Legacy 4-Map Fixture (L1)
@@ -346,75 +345,71 @@
 ;; Gate 3: Hard Secrets Boundary Guard
 ;; ---------------------------------------------------------------------------
 
-(deftest prop-secrets-boundary-guard-test
-  (testing "Gate 3: zero forbidden persistence keys or session crypto secrets ever appear in any transacted datom"
-    (let [secret-keys (set/union sroot/forbidden-persistence-keys
-                                 #{:ephemeral-priv :ratchet :pq-secret-key :handshake-state
-                                   :tx-key :rx-key :offer-nonce :group-key-bytes})
-          res (tc/quick-check
-               20
-               (prop/for-all [secret-val (gen/fmap #(str "secret" %) gen/string-alphanumeric)]
-                             (let [sentinel (str "SECRET-" secret-val)
-                                   poisoned-state
-                                   (merge
-                                    {:pubkey test-pub-hex
-                                     :pointers {["global" "plans/ok.md"]
-                                                {:pointer/path "plans/ok.md"
-                                                 :pointer/target "cid-ok"
-                                                 :pointer/seq 1
-                                                 :pointer/authority test-pub-hex
-                                                 :private-key sentinel
-                                                 :tx-key sentinel}}
-                                     :artifact-pointers {["global" "plans/ok.md"]
-                                                         {:pointer/path "plans/ok.md"
-                                                          :pointer/target "cid-ok"
-                                                          :pointer/seq 1
-                                                          :pointer/authority test-pub-hex
-                                                          :node-privkey sentinel}}
-                                     :sessions {"sess-1" {:ephemeral-priv sentinel
-                                                          :ratchet sentinel
-                                                          :pq-secret-key sentinel
-                                                          :handshake-state sentinel
-                                                          :tx-key sentinel
-                                                          :rx-key sentinel
-                                                          :offer-nonce sentinel}}
-                                     :group-key-bytes sentinel
-                                     :subscribed-subnets #{"global"}}
-                                    (into {} (map (fn [k] [k sentinel]) secret-keys)))
-                                   ri (ridx/hydrate-read-index poisoned-state)
-                                   datoms (btree/to-vec (get-in ri [:db :eavt]))]
-                               (and (pos? (count datoms))
-                                    (every? (fn [[_e a v _tx]]
-                                              (and (not (contains? secret-keys a))
-                                                   (not= v sentinel)))
-                                            datoms)))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Gate 3: zero forbidden persistence keys or session crypto secrets ever appear in any transacted datom"}
+  prop-secrets-boundary-guard-test
+  20
+  (let [secret-keys (set/union sroot/forbidden-persistence-keys
+                               #{:ephemeral-priv :ratchet :pq-secret-key :handshake-state
+                                 :tx-key :rx-key :offer-nonce :group-key-bytes})]
+    (prop/for-all [secret-val (gen/fmap #(str "secret" %) gen/string-alphanumeric)]
+                  (let [sentinel (str "SECRET-" secret-val)
+                        poisoned-state
+                        (merge
+                         {:pubkey test-pub-hex
+                          :pointers {["global" "plans/ok.md"]
+                                     {:pointer/path "plans/ok.md"
+                                      :pointer/target "cid-ok"
+                                      :pointer/seq 1
+                                      :pointer/authority test-pub-hex
+                                      :private-key sentinel
+                                      :tx-key sentinel}}
+                          :artifact-pointers {["global" "plans/ok.md"]
+                                              {:pointer/path "plans/ok.md"
+                                               :pointer/target "cid-ok"
+                                               :pointer/seq 1
+                                               :pointer/authority test-pub-hex
+                                               :node-privkey sentinel}}
+                          :sessions {"sess-1" {:ephemeral-priv sentinel
+                                               :ratchet sentinel
+                                               :pq-secret-key sentinel
+                                               :handshake-state sentinel
+                                               :tx-key sentinel
+                                               :rx-key sentinel
+                                               :offer-nonce sentinel}}
+                          :group-key-bytes sentinel
+                          :subscribed-subnets #{"global"}}
+                         (into {} (map (fn [k] [k sentinel]) secret-keys)))
+                        ri (ridx/hydrate-read-index poisoned-state)
+                        datoms (btree/to-vec (get-in ri [:db :eavt]))]
+                    (and (pos? (count datoms))
+                         (every? (fn [[_e a v _tx]]
+                                   (and (not (contains? secret-keys a))
+                                        (not= v sentinel)))
+                                 datoms))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 4: CLJS Comparator & Normalization Safety
 ;; ---------------------------------------------------------------------------
 
-(deftest prop-cljs-comparator-and-normalization-safety-test
-  (testing "Gate 4: heterogeneous inputs (keywords, strings, mixed-case hex, nils, tombstones) never throw CompareError"
-    (let [res (tc/quick-check
-               30
-               (prop/for-all [sub (gen/elements ["global" "bitecho.org/dev" :dev])
-                              path (gen/elements ["a/b" "plans/x.md" "" :k])
-                              auth (gen/elements [nil "AABBCC" "ddeeff" :auth])
-                              seq-n (gen/choose 0 100)
-                              tomb? gen/boolean]
-                             (let [ri0 (ridx/init-read-index)
-                                   ptr {:pointer/path path
-                                        :pointer/target (when-not tomb? "cid-x")
-                                        :pointer/seq seq-n
-                                        :pointer/authority auth
-                                        :pointer/tombstone? tomb?}
-                                   ri1 (if tomb?
-                                         (ridx/tombstone-pointer ri0 sub path :artifact ptr)
-                                         (ridx/upsert-pointer ri0 sub path :artifact ptr))
-                                   rows (ridx/query-pointers ri1 {:kind :artifact :include-tombstoned? true})]
-                               (= 1 (count rows)))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Gate 4: heterogeneous inputs (keywords, strings, mixed-case hex, nils, tombstones) never throw CompareError"}
+  prop-cljs-comparator-and-normalization-safety-test
+  30
+  (prop/for-all [sub (gen/elements ["global" "bitecho.org/dev" :dev])
+                 path (gen/elements ["a/b" "plans/x.md" "" :k])
+                 auth (gen/elements [nil "AABBCC" "ddeeff" :auth])
+                 seq-n (gen/choose 0 100)
+                 tomb? gen/boolean]
+                (let [ri0 (ridx/init-read-index)
+                      ptr {:pointer/path path
+                           :pointer/target (when-not tomb? "cid-x")
+                           :pointer/seq seq-n
+                           :pointer/authority auth
+                           :pointer/tombstone? tomb?}
+                      ri1 (if tomb?
+                            (ridx/tombstone-pointer ri0 sub path :artifact ptr)
+                            (ridx/upsert-pointer ri0 sub path :artifact ptr))
+                      rows (ridx/query-pointers ri1 {:kind :artifact :include-tombstoned? true})]
+                  (= 1 (count rows)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Verified-Once Capability & Light-Node Read-Path Integration

@@ -1,4 +1,4 @@
-(ns bitecho.test-env2-helpers
+(ns bitecho.test-envelope-helpers
   "Shared test-only Envelope v2 (`:v 2`) signer & wrapper helpers for Gate G-A (Wave 49b).
    Memoizes deterministic ML-DSA-65 keypairs per seed/privkey so generative `test.check`
    suites stay fast while exercising real ML-DSA-65 signed `:v 2` envelopes end-to-end."

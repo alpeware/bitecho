@@ -25,7 +25,7 @@
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]

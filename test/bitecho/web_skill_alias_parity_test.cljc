@@ -2,7 +2,8 @@
   (:require [bitecho.core.infra :as infra]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -45,25 +46,23 @@
       (is (true? (:allowed? (infra/public-web-http-read-allowed? "/skill" opts))))
       (is (true? (:allowed? (infra/public-web-http-read-allowed? "/SKILL.md" opts)))))))
 
-(deftest web-subpath-candidates-property-test
-  (testing "generative invariants for arbitrary safe subpaths (JVM & CLJS parity)"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [subpath gen-safe-subpath]
-                             (let [jvm-cands (infra/web-subpath-candidates subpath)
-                                   cljs-cands (infra/web-subpath-candidates subpath {:include-bare? true})]
-                               (and (= jvm-cands
-                                       [(str "web/" subpath)
-                                        (str "web/" subpath ".html")
-                                        (str "web/" subpath "/index.html")
-                                        (str "web/" subpath "/index.md")])
-                                    (= cljs-cands
-                                       [(str "web/" subpath)
-                                        subpath
-                                        (str "web/" subpath ".html")
-                                        (str "web/" subpath "/index.html")
-                                        (str "web/" subpath "/index.md")])
-                                    (= (first jvm-cands) (first cljs-cands))
-                                    (every? string? cljs-cands)
-                                    (= (count cljs-cands) (count (distinct cljs-cands)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "generative invariants for arbitrary safe subpaths (JVM & CLJS parity)"}
+  web-subpath-candidates-property-test
+  50
+  (prop/for-all [subpath gen-safe-subpath]
+                (let [jvm-cands (infra/web-subpath-candidates subpath)
+                      cljs-cands (infra/web-subpath-candidates subpath {:include-bare? true})]
+                  (and (= jvm-cands
+                          [(str "web/" subpath)
+                           (str "web/" subpath ".html")
+                           (str "web/" subpath "/index.html")
+                           (str "web/" subpath "/index.md")])
+                       (= cljs-cands
+                          [(str "web/" subpath)
+                           subpath
+                           (str "web/" subpath ".html")
+                           (str "web/" subpath "/index.html")
+                           (str "web/" subpath "/index.md")])
+                       (= (first jvm-cands) (first cljs-cands))
+                       (every? string? cljs-cands)
+                       (= (count cljs-cands) (count (distinct cljs-cands)))))))

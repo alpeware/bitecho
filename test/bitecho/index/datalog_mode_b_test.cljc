@@ -41,7 +41,7 @@
             [bitecho.state.root :as sroot]
             #?(:clj [bitecho.state.root-manifest :as root-manifest])
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.data.json :as json])
             #?(:clj [clojure.edn :as edn])

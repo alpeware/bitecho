@@ -40,7 +40,7 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.edn :as edn]
             #?(:clj [clojure.java.io :as io])
@@ -1210,44 +1210,42 @@
                                               :target-cid cid-a :mode :delta
                                               :prev-cid "short" :anchor-cid cid-a :chain-depth 1})))))))
 
-(deftest prop-record-codec-roundtrip-and-term-ordering-test
+(defspec ^{:doc "test.check: sign-record-pointer -> verify -> apply-record & omitted leader-term never beats higher term"}
+  prop-record-codec-roundtrip-and-term-ordering-test
+  30
   (let [kp (env2-h/kp-from-seed 37)]
-    (testing "test.check: sign-record-pointer -> verify -> apply-record & omitted leader-term never beats higher term"
-      (let [res (tc/quick-check
-                 30
-                 (prop/for-all [low-seq (gen/choose 1 100)
-                                hi-term (gen/choose 1 20)
-                                hi-seq (gen/choose 1 50)]
-                               (let [p-hi {:pointer/authority (:pub-hex kp)
-                                           :pointer/subnet subnet-id
-                                           :pointer/path "prop/key"
-                                           :pointer/seq hi-seq
-                                           :pointer/target cid-a
-                                           :pointer/leader-term hi-term
-                                           :pointer/proof {:proof/type :self}}
-                                     p-omitted {:pointer/authority (:pub-hex kp)
-                                                :pointer/subnet subnet-id
-                                                :pointer/path "prop/key"
-                                                :pointer/seq (+ hi-seq low-seq)
-                                                :pointer/target cid-b
-                                                :pointer/proof {:proof/type :self}}
-                                     s-hi (rc/sign-record-pointer (:private kp) p-hi)
-                                     s-om (rc/sign-record-pointer (:private kp) p-omitted)
-                                     t0 (record/init-record-table)
-                                     a1 (record/apply-record t0 (:pointer s-hi) {:principal-type :leader})
-                                     a2 (record/apply-record (:table a1) (:pointer s-om) {:principal-type :leader})
-                                     n-hi (:record (record/normalize-record (:pointer s-hi)))
-                                     n-om (:record (record/normalize-record (:pointer s-om)))]
-                                 (and (:ok? s-hi)
-                                      (:ok? s-om)
-                                      (true? (:ok? (data/verify-pointer (:pointer s-hi))))
-                                      (true? (:ok? (data/verify-pointer (:pointer s-om))))
-                                      (= 0 (:pointer/leader-term (:pointer s-om)))
-                                      (= :advance (record/compare-record-order n-om n-hi {:principal-type :leader}))
-                                      (= :stale (record/compare-record-order n-hi n-om {:principal-type :leader}))
-                                      (true? (:applied? a1))
-                                      (true? (:stale? a2))))))]
-        (is (:pass? res) (pr-str res))))))
+    (prop/for-all [low-seq (gen/choose 1 100)
+                   hi-term (gen/choose 1 20)
+                   hi-seq (gen/choose 1 50)]
+                  (let [p-hi {:pointer/authority (:pub-hex kp)
+                              :pointer/subnet subnet-id
+                              :pointer/path "prop/key"
+                              :pointer/seq hi-seq
+                              :pointer/target cid-a
+                              :pointer/leader-term hi-term
+                              :pointer/proof {:proof/type :self}}
+                        p-omitted {:pointer/authority (:pub-hex kp)
+                                   :pointer/subnet subnet-id
+                                   :pointer/path "prop/key"
+                                   :pointer/seq (+ hi-seq low-seq)
+                                   :pointer/target cid-b
+                                   :pointer/proof {:proof/type :self}}
+                        s-hi (rc/sign-record-pointer (:private kp) p-hi)
+                        s-om (rc/sign-record-pointer (:private kp) p-omitted)
+                        t0 (record/init-record-table)
+                        a1 (record/apply-record t0 (:pointer s-hi) {:principal-type :leader})
+                        a2 (record/apply-record (:table a1) (:pointer s-om) {:principal-type :leader})
+                        n-hi (:record (record/normalize-record (:pointer s-hi)))
+                        n-om (:record (record/normalize-record (:pointer s-om)))]
+                    (and (:ok? s-hi)
+                         (:ok? s-om)
+                         (true? (:ok? (data/verify-pointer (:pointer s-hi))))
+                         (true? (:ok? (data/verify-pointer (:pointer s-om))))
+                         (= 0 (:pointer/leader-term (:pointer s-om)))
+                         (= :advance (record/compare-record-order n-om n-hi {:principal-type :leader}))
+                         (= :stale (record/compare-record-order n-hi n-om {:principal-type :leader}))
+                         (true? (:applied? a1))
+                         (true? (:stale? a2)))))))
 
 ;; =============================================================================
 ;; Graduated from bip059_s5b3_tracker_marker_test.cljc
@@ -1416,53 +1414,51 @@
                       {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 500}
                       {:dsa-provider dsa-prov})))))))
 
-(deftest prop-s5b3-mixed-pqc-permutation-confluence
-  (testing "Ed25519 + ML-DSA-65 + Hybrid + unmigrated Era-0 logs fold byte-identically under random permutations"
-    (let [dsa-prov (pqc/default-mldsa65-provider)
-          ed-kp (crypto/generate-keypair)
-          ed-pk (fressian/bytes->hex (:public ed-kp))
-          dsa-kp (pqc/mldsa65-keygen dsa-prov)
-          dsa-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
-          hyb-ed (crypto/generate-keypair)
-          hyb-ed-pk (fressian/bytes->hex (:public hyb-ed))
-          hyb-dsa (pqc/mldsa65-keygen dsa-prov)
-          pins {:lumen ed-pk :vector dsa-pid :nexus hyb-ed-pk :axiom ed-pk}
-          pre-l (make-era0-events "l" "SHARED" 1000)
-          pre-v (make-era0-events "v" "SHARED" 1100)
-          pre-n (make-era0-events "n" "SHARED" 1200)
-          m-l (tracker/sign-epoch-marker (:private ed-kp)
-                                         {:actor :lumen :authority ed-pk :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
-                                         pre-l)
-          m-v (tracker/sign-epoch-marker dsa-kp
-                                         {:actor :vector :sig-alg :mldsa65 :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
-                                         pre-v {:dsa-provider dsa-prov})
-          m-n (tracker/sign-epoch-marker {:ed25519-sk (:private hyb-ed) :mldsa65-pk (:public-key hyb-dsa) :mldsa65-sk (:private-key hyb-dsa)}
-                                         {:actor :nexus :authority hyb-ed-pk :sig-alg :hybrid-ed25519-mldsa65 :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
-                                         pre-n {:dsa-provider dsa-prov})
-          log-l {:schema "bitecho/tracker-actor-log-v1" :actor :lumen :seq 1 :epoch-marker m-l
-                 :events (conj pre-l {:event-id "l-p1" :ts-ms 2100 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 510 :fields {:state :implementing}})}
-          log-v {:schema "bitecho/tracker-actor-log-v1" :actor :vector :seq 1 :epoch-marker m-v
-                 :events (conj pre-v {:event-id "v-p1" :ts-ms 2200 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 512 :fields {:state :review}})}
-          log-n {:schema "bitecho/tracker-actor-log-v1" :actor :nexus :seq 1 :epoch-marker m-n
-                 :events (conj pre-n {:event-id "n-p1" :ts-ms 2300 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 511 :fields {:state :merged}})}
-          log-a {:schema "bitecho/tracker-actor-log-v1" :actor :axiom :seq 1
-                 :events [{:event-id "a-pre" :ts-ms 9999999999999 :op :upsert :item-id "SHARED" :fields {:state :backlog}}]}
-          base-logs [log-l log-v log-n log-a]
-          fold-opts {:pinned-pubkeys pins :finalized-epoch 520 :dsa-provider dsa-prov}
-          expected (fressian/bytes->hex (fressian/encode-canonical (:snapshot (tracker/fold-actor-logs base-logs fold-opts))))
-          res (tc/quick-check
-               25
-               (prop/for-all [swaps-logs (gen/vector (gen/choose 0 50) 5)
-                              swaps-ev (gen/vector (gen/choose 0 50) 4)]
-                             (let [perm (permute-vec (mapv #(update % :events permute-vec swaps-ev) base-logs) swaps-logs)
-                                   r (tracker/fold-actor-logs perm fold-opts)
-                                   actual (fressian/bytes->hex (fressian/encode-canonical (:snapshot r)))
-                                   shared (some #(when (= "SHARED" (:item-id %)) %) (get-in r [:snapshot :items]))]
-                               (and (= expected actual)
-                                    (= :review (:state shared))
-                                    (= :vector (:last-actor shared))
-                                    (some #(= :tracker-mixed-era-fold (:reason %)) (:diagnostics r))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Ed25519 + ML-DSA-65 + Hybrid + unmigrated Era-0 logs fold byte-identically under random permutations"}
+  prop-s5b3-mixed-pqc-permutation-confluence
+  25
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        ed-kp (crypto/generate-keypair)
+        ed-pk (fressian/bytes->hex (:public ed-kp))
+        dsa-kp (pqc/mldsa65-keygen dsa-prov)
+        dsa-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
+        hyb-ed (crypto/generate-keypair)
+        hyb-ed-pk (fressian/bytes->hex (:public hyb-ed))
+        hyb-dsa (pqc/mldsa65-keygen dsa-prov)
+        pins {:lumen ed-pk :vector dsa-pid :nexus hyb-ed-pk :axiom ed-pk}
+        pre-l (make-era0-events "l" "SHARED" 1000)
+        pre-v (make-era0-events "v" "SHARED" 1100)
+        pre-n (make-era0-events "n" "SHARED" 1200)
+        m-l (tracker/sign-epoch-marker (:private ed-kp)
+                                       {:actor :lumen :authority ed-pk :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
+                                       pre-l)
+        m-v (tracker/sign-epoch-marker dsa-kp
+                                       {:actor :vector :sig-alg :mldsa65 :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
+                                       pre-v {:dsa-provider dsa-prov})
+        m-n (tracker/sign-epoch-marker {:ed25519-sk (:private hyb-ed) :mldsa65-pk (:public-key hyb-dsa) :mldsa65-sk (:private-key hyb-dsa)}
+                                       {:actor :nexus :authority hyb-ed-pk :sig-alg :hybrid-ed25519-mldsa65 :marker-epoch 1 :cutover-ts-ms 2000 :cutover-chain-epoch 500 :seq-start 1}
+                                       pre-n {:dsa-provider dsa-prov})
+        log-l {:schema "bitecho/tracker-actor-log-v1" :actor :lumen :seq 1 :epoch-marker m-l
+               :events (conj pre-l {:event-id "l-p1" :ts-ms 2100 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 510 :fields {:state :implementing}})}
+        log-v {:schema "bitecho/tracker-actor-log-v1" :actor :vector :seq 1 :epoch-marker m-v
+               :events (conj pre-v {:event-id "v-p1" :ts-ms 2200 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 512 :fields {:state :review}})}
+        log-n {:schema "bitecho/tracker-actor-log-v1" :actor :nexus :seq 1 :epoch-marker m-n
+               :events (conj pre-n {:event-id "n-p1" :ts-ms 2300 :op :upsert :item-id "SHARED" :event-seq 1 :chain-epoch 511 :fields {:state :merged}})}
+        log-a {:schema "bitecho/tracker-actor-log-v1" :actor :axiom :seq 1
+               :events [{:event-id "a-pre" :ts-ms 9999999999999 :op :upsert :item-id "SHARED" :fields {:state :backlog}}]}
+        base-logs [log-l log-v log-n log-a]
+        fold-opts {:pinned-pubkeys pins :finalized-epoch 520 :dsa-provider dsa-prov}
+        expected (fressian/bytes->hex (fressian/encode-canonical (:snapshot (tracker/fold-actor-logs base-logs fold-opts))))]
+    (prop/for-all [swaps-logs (gen/vector (gen/choose 0 50) 5)
+                   swaps-ev (gen/vector (gen/choose 0 50) 4)]
+                  (let [perm (permute-vec (mapv #(update % :events permute-vec swaps-ev) base-logs) swaps-logs)
+                        r (tracker/fold-actor-logs perm fold-opts)
+                        actual (fressian/bytes->hex (fressian/encode-canonical (:snapshot r)))
+                        shared (some #(when (= "SHARED" (:item-id %)) %) (get-in r [:snapshot :items]))]
+                    (and (= expected actual)
+                         (= :review (:state shared))
+                         (= :vector (:last-actor shared))
+                         (some #(= :tracker-mixed-era-fold (:reason %)) (:diagnostics r)))))))
 
 #?(:clj
    (deftest s5b3-tracker-fold-cli-flags-test
@@ -1530,47 +1526,46 @@
   (some (fn [e] (when (= "diagnostic" (get e "event")) (get e "cause")))
         (:stdout-events res)))
 
-(deftest prop-single-cell-mode-resolver-agreement
-  (testing "cell/resolve-cell-mode agrees with status/core, server_shared, rehydrate, and http"
-    (let [mode-gen (gen/elements [nil :disabled :shadow-read-only :genesis-reserved :active-cutover :bogus])
-          prop-agree
-          (prop/for-all
-           [top-m mode-gen
-            cfg-m mode-gen
-            sh-m mode-gen
-            schema-v (gen/elements [1 2 3])
-            has-cells? gen/boolean
-            has-escrows? gen/boolean]
-           (let [st (cond-> {:snapshot-schema-version schema-v}
-                      (some? top-m) (assoc :cell-shadow-mode top-m)
-                      (some? cfg-m) (assoc-in [:config :cell-shadow-mode] cfg-m)
-                      (some? sh-m) (assoc-in [:cell-shadow :mode] sh-m)
-                      has-cells? (assoc :cells {"c1" {:cell-id "c1" :status :live :origin-kind :escrow
-                                                      :origin-id "e1" :amount 10 :asset-id :ECHO}})
-                      has-escrows? (assoc :escrows {"e1" {:amount 10}}))
-                 resolved (cell/resolve-cell-mode st)
-                 sf-wire (get (status-core/render-status st {}) "security_flags")
-                 sf-mode (keyword (get sf-wire "cell_shadow_mode"))
-                 sz-node (server-shared/build-full-node-statusz-payload
-                          {:runtime "nodejs" :version "0.0.0-test" :node-id :ns1
-                           :sub {} :fin-ep 0 :egress 0 :memory {} :cfg {} :rt {} :live-st st
-                           :rt-metrics {:diagnostics {}} :now-ms 0})
-                 node-mode (keyword (get-in sz-node [:cell_shadow "mode"]))
-                 [rehyd _] (cell/rehydrate-shadow-from-consensus-cells st)
-                 expected-rehyd (if (and (= :disabled resolved)
-                                         (cell/consensus-requires-cutover? st))
-                                  :active-cutover
-                                  resolved)
-                 http-mode (if (map? st)
-                             (cell/resolve-cell-mode st)
-                             :disabled)]
-             (and (contains? cell/valid-modes resolved)
-                  (= resolved sf-mode)
-                  (= resolved node-mode)
-                  (= resolved http-mode)
-                  (= expected-rehyd (:mode rehyd)))))
-          res (tc/quick-check 50 prop-agree)]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "cell/resolve-cell-mode agrees with status/core, server_shared, rehydrate, and http"}
+  prop-single-cell-mode-resolver-agreement
+  50
+  (let [mode-gen (gen/elements [nil :disabled :shadow-read-only :genesis-reserved :active-cutover :bogus])
+        prop-agree (prop/for-all
+                    [top-m mode-gen
+                     cfg-m mode-gen
+                     sh-m mode-gen
+                     schema-v (gen/elements [1 2 3])
+                     has-cells? gen/boolean
+                     has-escrows? gen/boolean]
+                    (let [st (cond-> {:snapshot-schema-version schema-v}
+                               (some? top-m) (assoc :cell-shadow-mode top-m)
+                               (some? cfg-m) (assoc-in [:config :cell-shadow-mode] cfg-m)
+                               (some? sh-m) (assoc-in [:cell-shadow :mode] sh-m)
+                               has-cells? (assoc :cells {"c1" {:cell-id "c1" :status :live :origin-kind :escrow
+                                                               :origin-id "e1" :amount 10 :asset-id :ECHO}})
+                               has-escrows? (assoc :escrows {"e1" {:amount 10}}))
+                          resolved (cell/resolve-cell-mode st)
+                          sf-wire (get (status-core/render-status st {}) "security_flags")
+                          sf-mode (keyword (get sf-wire "cell_shadow_mode"))
+                          sz-node (server-shared/build-full-node-statusz-payload
+                                   {:runtime "nodejs" :version "0.0.0-test" :node-id :ns1
+                                    :sub {} :fin-ep 0 :egress 0 :memory {} :cfg {} :rt {} :live-st st
+                                    :rt-metrics {:diagnostics {}} :now-ms 0})
+                          node-mode (keyword (get-in sz-node [:cell_shadow "mode"]))
+                          [rehyd _] (cell/rehydrate-shadow-from-consensus-cells st)
+                          expected-rehyd (if (and (= :disabled resolved)
+                                                  (cell/consensus-requires-cutover? st))
+                                           :active-cutover
+                                           resolved)
+                          http-mode (if (map? st)
+                                      (cell/resolve-cell-mode st)
+                                      :disabled)]
+                      (and (contains? cell/valid-modes resolved)
+                           (= resolved sf-mode)
+                           (= resolved node-mode)
+                           (= resolved http-mode)
+                           (= expected-rehyd (:mode rehyd)))))]
+    prop-agree))
 
 (deftest prop-principal-type-propagated-everywhere
   (let [kp (crypto/generate-keypair (det-bytes 71 32))
@@ -1937,229 +1932,226 @@
   [label]
   (basalt/bytes->hex (crypto/sha256 (str->bytes (str "p5b-cid-" label)))))
 
-(deftest prop-physics-storage-zero-mirrors
-  (testing "Rule 1: physics/storage never materializes :pointers, :pointer-chains, or :pointer-archives; kernel :storage/get and :storage/list read [:record-table :records]"
-    (let [ident (make-identity "storage-writer")
-          sub "bitecho.org/p5b"
-          op-gen (gen/tuple (gen/elements [:full :delta :chunk-manifest])
-                            (gen/elements ["docs/a" "docs/b"])
-                            (gen/fmap #(str "payload-" %) (gen/choose 1 500)))
-          prop-fn
-          (prop/for-all
-           [policy (gen/elements [:retention/latest :retention/archive])
-            ops (gen/vector op-gen 1 10)]
-           (let [s0 (phys-storage/init-storage-state {:retention-policy policy})
-                 init-clean? (and (not (contains? s0 :pointers))
-                                  (not (contains? s0 :pointer-chains))
-                                  (not (contains? s0 :pointer-archives)))
-                 run (reduce
-                      (fn [{:keys [st seqs last-cids ok?]} [mode path txt]]
-                        (let [seq-n (inc (long (get seqs path 0)))
-                              prev-cid (get last-cids path)
-                              eff-mode (if (and (= :delta mode) (nil? prev-cid)) :full mode)
-                              bs (str->bytes (str txt "-" path "-" seq-n))
-                              cid (crypto/sha256-hex bs)
-                              r (phys-storage/apply-put
-                                 st
-                                 (cond-> {:subnet sub
-                                          :path path
-                                          :mode eff-mode
-                                          :leader-term 1
-                                          :seq seq-n
-                                          :cid cid
-                                          :bytes bs}
-                                   (and (= :delta eff-mode) prev-cid) (assoc :prev-cid prev-cid)))
-                              st' (:state r)
-                              no-mirrors? (and (not (contains? st' :pointers))
-                                               (not (contains? st' :pointer-chains))
-                                               (not (contains? st' :pointer-archives)))]
-                          {:st st'
-                           :seqs (assoc seqs path seq-n)
-                           :last-cids (assoc last-cids path cid)
-                           :ok? (and ok? (:ok? r) no-mirrors?)}))
-                      {:st s0 :seqs {} :last-cids {} :ok? init-clean?}
-                      ops)
+(defspec ^{:doc "Rule 1: physics/storage never materializes :pointers, :pointer-chains, or :pointer-archives; kernel :storage/get and :storage/list read [:record-table :records]"}
+  prop-physics-storage-zero-mirrors
+  30
+  (let [ident (make-identity "storage-writer")
+        sub "bitecho.org/p5b"
+        op-gen (gen/tuple (gen/elements [:full :delta :chunk-manifest])
+                          (gen/elements ["docs/a" "docs/b"])
+                          (gen/fmap #(str "payload-" %) (gen/choose 1 500)))
+        prop-fn (prop/for-all
+                 [policy (gen/elements [:retention/latest :retention/archive])
+                  ops (gen/vector op-gen 1 10)]
+                 (let [s0 (phys-storage/init-storage-state {:retention-policy policy})
+                       init-clean? (and (not (contains? s0 :pointers))
+                                        (not (contains? s0 :pointer-chains))
+                                        (not (contains? s0 :pointer-archives)))
+                       run (reduce
+                            (fn [{:keys [st seqs last-cids ok?]} [mode path txt]]
+                              (let [seq-n (inc (long (get seqs path 0)))
+                                    prev-cid (get last-cids path)
+                                    eff-mode (if (and (= :delta mode) (nil? prev-cid)) :full mode)
+                                    bs (str->bytes (str txt "-" path "-" seq-n))
+                                    cid (crypto/sha256-hex bs)
+                                    r (phys-storage/apply-put
+                                       st
+                                       (cond-> {:subnet sub
+                                                :path path
+                                                :mode eff-mode
+                                                :leader-term 1
+                                                :seq seq-n
+                                                :cid cid
+                                                :bytes bs}
+                                         (and (= :delta eff-mode) prev-cid) (assoc :prev-cid prev-cid)))
+                                    st' (:state r)
+                                    no-mirrors? (and (not (contains? st' :pointers))
+                                                     (not (contains? st' :pointer-chains))
+                                                     (not (contains? st' :pointer-archives)))]
+                                {:st st'
+                                 :seqs (assoc seqs path seq-n)
+                                 :last-cids (assoc last-cids path cid)
+                                 :ok? (and ok? (:ok? r) no-mirrors?)}))
+                            {:st s0 :seqs {} :last-cids {} :ok? init-clean?}
+                            ops)
                  ;; Also verify kernel/step :storage/put -> :storage/get -> :storage/list
-                 k0 (kernel/seed-subnet-policies
-                     (kernel/init-kernel-state)
-                     {sub {:path-acl [{:pattern "docs/*"
-                                       :principal {:type :pubkey :pubkey (:pubkey-hex ident)}}]
-                           :retention-policy policy}})
-                 bs-k (str->bytes (str "kernel-p5b-" (name policy)))
-                 cid-k (crypto/sha256-hex bs-k)
-                 ptr-k (data/sign-pointer
-                        (:privkey ident)
-                        {:pointer/subnet sub
-                         :pointer/path "docs/k"
-                         :pointer/target cid-k
-                         :pointer/seq 1
-                         :pointer/leader-term 1
-                         :pointer/mode :full
-                         :pointer/authority (:pubkey-hex ident)})
-                 [k1 _] (kernel/step-one k0 {:op :storage/put
-                                             :genesis-cid sample-genesis
-                                             :subnet-uri sub
-                                             :path "docs/k"
-                                             :cid cid-k
-                                             :bytes bs-k
-                                             :seq 1
-                                             :leader-term 1
-                                             :pointer ptr-k})
-                 ps1 (get-in k1 [:durable :physics/storage])
-                 [_ fx-get] (kernel/step-one k1 {:op :storage/get
-                                                 :genesis-cid sample-genesis
-                                                 :subnet-uri sub
-                                                 :path "docs/k"})
-                 [_ fx-list] (kernel/step-one k1 {:op :storage/list
-                                                  :genesis-cid sample-genesis
-                                                  :subnet-uri sub
-                                                  :prefix "docs/"})
-                 get-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-get)
-                 list-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-list)]
-             (and (:ok? run)
-                  (not (contains? ps1 :pointers))
-                  (not (contains? ps1 :pointer-chains))
-                  (not (contains? ps1 :pointer-archives))
-                  (= cid-k (get-in ps1 [:record-table :records [sub "docs/k"] :cid]))
-                  (= cid-k (:cid get-payload))
-                  (= 1 (count (:pointers list-payload)))
-                  (= cid-k (:cid (first (:pointers list-payload)))))))
-          res (tc/quick-check 30 prop-fn)]
-      (is (:pass? res) (pr-str res)))))
+                       k0 (kernel/seed-subnet-policies
+                           (kernel/init-kernel-state)
+                           {sub {:path-acl [{:pattern "docs/*"
+                                             :principal {:type :pubkey :pubkey (:pubkey-hex ident)}}]
+                                 :retention-policy policy}})
+                       bs-k (str->bytes (str "kernel-p5b-" (name policy)))
+                       cid-k (crypto/sha256-hex bs-k)
+                       ptr-k (data/sign-pointer
+                              (:privkey ident)
+                              {:pointer/subnet sub
+                               :pointer/path "docs/k"
+                               :pointer/target cid-k
+                               :pointer/seq 1
+                               :pointer/leader-term 1
+                               :pointer/mode :full
+                               :pointer/authority (:pubkey-hex ident)})
+                       [k1 _] (kernel/step-one k0 {:op :storage/put
+                                                   :genesis-cid sample-genesis
+                                                   :subnet-uri sub
+                                                   :path "docs/k"
+                                                   :cid cid-k
+                                                   :bytes bs-k
+                                                   :seq 1
+                                                   :leader-term 1
+                                                   :pointer ptr-k})
+                       ps1 (get-in k1 [:durable :physics/storage])
+                       [_ fx-get] (kernel/step-one k1 {:op :storage/get
+                                                       :genesis-cid sample-genesis
+                                                       :subnet-uri sub
+                                                       :path "docs/k"})
+                       [_ fx-list] (kernel/step-one k1 {:op :storage/list
+                                                        :genesis-cid sample-genesis
+                                                        :subnet-uri sub
+                                                        :prefix "docs/"})
+                       get-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-get)
+                       list-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-list)]
+                   (and (:ok? run)
+                        (not (contains? ps1 :pointers))
+                        (not (contains? ps1 :pointer-chains))
+                        (not (contains? ps1 :pointer-archives))
+                        (= cid-k (get-in ps1 [:record-table :records [sub "docs/k"] :cid]))
+                        (= cid-k (:cid get-payload))
+                        (= 1 (count (:pointers list-payload)))
+                        (= cid-k (:cid (first (:pointers list-payload)))))))]
+    prop-fn))
 
-(deftest prop-cell-single-authority-no-duplicate-cells-map
-  (testing "Rule 1 + N7: (:cells state) is sole live Cell map in :active-cutover; [:cell-shadow :cells] stays absent/nil across rehydrate + direct Cell ops, while shadow-status-summary preserves exact active_cells & 9-bucket conservation"
-    (let [prop-fn
-          (prop/for-all
-           [esc-amt (gen/choose 100 50000)
-            vlt-amt (gen/choose 200 50000)
-            bnt-amt (gen/choose 100 50000)
-            htlc-amt (gen/choose 100 50000)
-            vlt-add (gen/choose 50 5000)
-            custody (gen/elements [nil :ecosystem :partners :team])
-            ep (gen/choose 1000 500000)]
-           (let [base0 {:epoch ep
-                        :cell-shadow-mode :active-cutover
-                        :network-uri "devnet.bitecho.org"
-                        :network-genesis-cid sample-genesis
-                        :cells {}
-                        :cell-nullifiers {}
-                        :rev-by-origin {}}
-                 [sh0 fx0] (cell/rehydrate-shadow-from-consensus-cells base0 {:mode :active-cutover})
-                 st0 (assoc base0 :cell-shadow sh0)
-                 s1 (:state (cell/direct-lock-cell st0 {:origin-kind :escrow :origin-id "e-1" :owner "alice" :amount esc-amt :asset-id :ECHO :epoch ep}))
-                 s2 (:state (cell/direct-lock-cell s1 {:origin-kind :vault :origin-id "v-1" :owner "bob" :amount vlt-amt :asset-id :ECHO :custody-bucket custody :epoch ep}))
-                 s3 (:state (cell/direct-lock-cell s2 {:origin-kind :bounty-escrow :origin-id "b-1" :owner "carol" :amount bnt-amt :asset-id :ECHO :epoch ep}))
-                 s4 (:state (cell/direct-lock-cell s3 {:origin-kind :htlc :origin-id "h-1" :owner "dave" :amount htlc-amt :asset-id :ECHO :epoch ep}))
-                 s5 (:state (cell/direct-credit-cell s4 {:origin-kind :vault :origin-id "v-1" :delta vlt-add :epoch (inc ep)}))
-                 s6 (:state (cell/direct-consume-cell s5 {:origin-kind :escrow :origin-id "e-1" :spend-kind :release :epoch (+ ep 2)}))
-                 [sh-rehyd fx-rehyd] (cell/rehydrate-shadow-from-consensus-cells s6 {:mode :active-cutover})
-                 sz-live-3 (cell/shadow-status-summary (:cell-shadow s6) :active-cutover (:cells s6))
-                 sz-rehyd-2 (cell/shadow-status-summary sh-rehyd :active-cutover)
-                 sz-rehyd-3 (cell/shadow-status-summary sh-rehyd :active-cutover (:cells s6))
-                 cust-key (name (or custody :commercial))
-                 expected-cust (if (nil? custody)
-                                 (+ vlt-amt vlt-add bnt-amt htlc-amt)
-                                 (+ vlt-amt vlt-add))]
-             (and (empty? fx0)
-                  (empty? fx-rehyd)
-                  (not (contains? sh0 :cells))
-                  (not (contains? (:cell-shadow s1) :cells))
-                  (not (contains? (:cell-shadow s5) :cells))
-                  (not (contains? (:cell-shadow s6) :cells))
-                  (not (contains? sh-rehyd :cells))
-                  (= 3 (count (:cells s6)))
-                  (= 3 (get sz-live-3 "active_cells"))
-                  (= 3 (get sz-rehyd-2 "active_cells"))
-                  (= 3 (get sz-rehyd-3 "active_cells"))
-                  (= 2 (get sz-rehyd-3 "nullifiers"))
-                  (= 0 (get-in sz-rehyd-3 ["totals_by_origin" "escrow"]))
-                  (= (+ vlt-amt vlt-add) (get-in sz-rehyd-3 ["totals_by_origin" "vault"]))
-                  (= bnt-amt (get-in sz-rehyd-3 ["totals_by_origin" "bounty_escrow"]))
-                  (= htlc-amt (get-in sz-rehyd-3 ["totals_by_origin" "htlc"]))
-                  (= expected-cust (get-in sz-rehyd-3 ["totals_by_custody" cust-key]))
-                  (true? (get sz-rehyd-3 "healthy"))
-                  (= 0 (get sz-rehyd-3 "divergence_count"))
-                  (= 0 (get sz-rehyd-3 "conservation_error_count")))))
-          res (tc/quick-check 30 prop-fn)]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Rule 1 + N7: (:cells state) is sole live Cell map in :active-cutover; [:cell-shadow :cells] stays absent/nil across rehydrate + direct Cell ops, while shadow-status-summary preserves exact active_cells & 9-bucket conservation"}
+  prop-cell-single-authority-no-duplicate-cells-map
+  30
+  (let [prop-fn (prop/for-all
+                 [esc-amt (gen/choose 100 50000)
+                  vlt-amt (gen/choose 200 50000)
+                  bnt-amt (gen/choose 100 50000)
+                  htlc-amt (gen/choose 100 50000)
+                  vlt-add (gen/choose 50 5000)
+                  custody (gen/elements [nil :ecosystem :partners :team])
+                  ep (gen/choose 1000 500000)]
+                 (let [base0 {:epoch ep
+                              :cell-shadow-mode :active-cutover
+                              :network-uri "devnet.bitecho.org"
+                              :network-genesis-cid sample-genesis
+                              :cells {}
+                              :cell-nullifiers {}
+                              :rev-by-origin {}}
+                       [sh0 fx0] (cell/rehydrate-shadow-from-consensus-cells base0 {:mode :active-cutover})
+                       st0 (assoc base0 :cell-shadow sh0)
+                       s1 (:state (cell/direct-lock-cell st0 {:origin-kind :escrow :origin-id "e-1" :owner "alice" :amount esc-amt :asset-id :ECHO :epoch ep}))
+                       s2 (:state (cell/direct-lock-cell s1 {:origin-kind :vault :origin-id "v-1" :owner "bob" :amount vlt-amt :asset-id :ECHO :custody-bucket custody :epoch ep}))
+                       s3 (:state (cell/direct-lock-cell s2 {:origin-kind :bounty-escrow :origin-id "b-1" :owner "carol" :amount bnt-amt :asset-id :ECHO :epoch ep}))
+                       s4 (:state (cell/direct-lock-cell s3 {:origin-kind :htlc :origin-id "h-1" :owner "dave" :amount htlc-amt :asset-id :ECHO :epoch ep}))
+                       s5 (:state (cell/direct-credit-cell s4 {:origin-kind :vault :origin-id "v-1" :delta vlt-add :epoch (inc ep)}))
+                       s6 (:state (cell/direct-consume-cell s5 {:origin-kind :escrow :origin-id "e-1" :spend-kind :release :epoch (+ ep 2)}))
+                       [sh-rehyd fx-rehyd] (cell/rehydrate-shadow-from-consensus-cells s6 {:mode :active-cutover})
+                       sz-live-3 (cell/shadow-status-summary (:cell-shadow s6) :active-cutover (:cells s6))
+                       sz-rehyd-2 (cell/shadow-status-summary sh-rehyd :active-cutover)
+                       sz-rehyd-3 (cell/shadow-status-summary sh-rehyd :active-cutover (:cells s6))
+                       cust-key (name (or custody :commercial))
+                       expected-cust (if (nil? custody)
+                                       (+ vlt-amt vlt-add bnt-amt htlc-amt)
+                                       (+ vlt-amt vlt-add))]
+                   (and (empty? fx0)
+                        (empty? fx-rehyd)
+                        (not (contains? sh0 :cells))
+                        (not (contains? (:cell-shadow s1) :cells))
+                        (not (contains? (:cell-shadow s5) :cells))
+                        (not (contains? (:cell-shadow s6) :cells))
+                        (not (contains? sh-rehyd :cells))
+                        (= 3 (count (:cells s6)))
+                        (= 3 (get sz-live-3 "active_cells"))
+                        (= 3 (get sz-rehyd-2 "active_cells"))
+                        (= 3 (get sz-rehyd-3 "active_cells"))
+                        (= 2 (get sz-rehyd-3 "nullifiers"))
+                        (= 0 (get-in sz-rehyd-3 ["totals_by_origin" "escrow"]))
+                        (= (+ vlt-amt vlt-add) (get-in sz-rehyd-3 ["totals_by_origin" "vault"]))
+                        (= bnt-amt (get-in sz-rehyd-3 ["totals_by_origin" "bounty_escrow"]))
+                        (= htlc-amt (get-in sz-rehyd-3 ["totals_by_origin" "htlc"]))
+                        (= expected-cust (get-in sz-rehyd-3 ["totals_by_custody" cust-key]))
+                        (true? (get sz-rehyd-3 "healthy"))
+                        (= 0 (get sz-rehyd-3 "divergence_count"))
+                        (= 0 (get sz-rehyd-3 "conservation_error_count")))))]
+    prop-fn))
 
-(deftest prop-cell-read-projection-parity
-  (testing "Rule 1: get-escrow, get-vault, get-bounty, get-htlc, all-escrows, and all-htlcs return identical projected shapes in :active-cutover vs :disabled"
-    (let [prop-fn
-          (prop/for-all
-           [esc-amt (gen/choose 100 50000)
-            vlt-amt (gen/choose 100 50000)
-            bnt-amt (gen/choose 100 50000)
-            htlc-amt (gen/choose 100 50000)
-            ep (gen/choose 10 500000)
-            custody (gen/elements [nil :ecosystem :partners])]
-           (let [d-hash (det-cid64 (str "deliv-" ep))
-                 p-hash puzzle-ops/standard-htlc-cid-hex
-                 hl (det-cid64 (str "hl-" ep))
-                 leg-escrow {:escrow-id "esc-1" :payer "alice" :receiver "bob"
-                             :amount esc-amt :deliverable-hash d-hash :puzzle-hash p-hash
-                             :created-epoch ep :expires-epoch (+ ep 10) :status :locked}
-                 leg-vault (cond-> {:vault-id "vlt-1" :balance vlt-amt :vault-seq 1
-                                    :puzzle-hash p-hash :puzzle-cid p-hash
-                                    :created-epoch ep :status :active
-                                    :entity-uri "circle/demo" :payer "alice"}
-                             (some? custody) (assoc :custody-bucket custody))
-                 proto-take (quot (* bnt-amt 50) 10000)
-                 b-net (quot (* bnt-amt 8450) 10000)
-                 leg-bounty {:bounty-id "bnt-1" :maintainer-pubkey "carol"
-                             :subnet-id "global" :gross-amount bnt-amt
-                             :take-bps 50 :builder-bps 8450 :protocol-take proto-take
-                             :builder-net b-net :auditor-net (- bnt-amt (+ proto-take b-net))
-                             :created-epoch ep :status :locked}
-                 leg-htlc {:entity/type :bridge/htlc :htlc-id "htlc-1" :sender "dave"
-                           :receiver "erin" :asset-id :ECHO :amount htlc-amt
-                           :hashlock hl :timelock-epoch (+ ep 20)
-                           :pair-role :initiator :status :locked}
-                 st-disabled {:cell-shadow-mode :disabled
-                              :escrows {"esc-1" leg-escrow}
-                              :vaults {"vlt-1" leg-vault}
-                              :bounty-escrows {"bnt-1" leg-bounty}
-                              :durable {:bridge/htlc {:htlcs {"htlc-1" leg-htlc}}}}
-                 st-cut0 {:cell-shadow-mode :active-cutover
-                          :network-uri "devnet.bitecho.org"
-                          :network-genesis-cid sample-genesis
-                          :cells {} :cell-nullifiers {} :rev-by-origin {}}
-                 st-cut (-> st-cut0
-                            (cell/direct-lock-cell {:origin-kind :escrow :origin-id "esc-1" :owner "alice"
-                                                    :amount esc-amt :asset-id :ECHO :puzzle-cid p-hash
-                                                    :epoch ep :expires-epoch (+ ep 10)
-                                                    :meta {:receiver "bob" :deliverable-hash d-hash}})
-                            :state
-                            (cell/direct-lock-cell {:origin-kind :vault :origin-id "vlt-1" :owner "alice"
-                                                    :amount vlt-amt :asset-id :ECHO :custody-bucket custody
-                                                    :seq 1 :epoch ep :puzzle-cid p-hash
-                                                    :meta {:entity-uri "circle/demo" :custody-bucket custody :payer "alice"}})
-                            :state
-                            (cell/direct-lock-cell {:origin-kind :bounty-escrow :origin-id "bnt-1" :owner "carol"
-                                                    :amount bnt-amt :asset-id :ECHO :epoch ep
-                                                    :meta {:gross-amount bnt-amt :subnet-id "global"
-                                                           :take-bps 50 :builder-bps 8450}})
-                            :state
-                            (cell/direct-lock-cell {:origin-kind :htlc :origin-id "htlc-1" :owner "dave"
-                                                    :amount htlc-amt :asset-id :ECHO :epoch ep
-                                                    :expires-epoch (+ ep 20)
-                                                    :meta {:receiver "erin" :hashlock hl :pair-role :initiator}})
-                            :state)]
-             (and (= leg-escrow (cell/get-escrow st-cut "esc-1"))
-                  (= leg-vault (cell/get-vault st-cut "vlt-1"))
-                  (= leg-bounty (cell/get-bounty st-cut "bnt-1"))
-                  (= leg-htlc (cell/get-htlc st-cut "htlc-1"))
-                  (= {"esc-1" leg-escrow} (cell/all-escrows st-cut))
-                  (= {"vlt-1" leg-vault} (cell/all-vaults st-cut))
-                  (= {"htlc-1" leg-htlc} (cell/all-htlcs st-cut))
-                  (nil? (cell/get-escrow st-disabled "esc-1"))
-                  (nil? (cell/get-escrow st-cut "missing"))
-                  (nil? (cell/get-vault st-cut "missing"))
-                  (nil? (cell/get-bounty st-cut "missing"))
-                  (nil? (cell/get-htlc st-cut "missing")))))
-          res (tc/quick-check 30 prop-fn)]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Rule 1: get-escrow, get-vault, get-bounty, get-htlc, all-escrows, and all-htlcs return identical projected shapes in :active-cutover vs :disabled"}
+  prop-cell-read-projection-parity
+  30
+  (let [prop-fn (prop/for-all
+                 [esc-amt (gen/choose 100 50000)
+                  vlt-amt (gen/choose 100 50000)
+                  bnt-amt (gen/choose 100 50000)
+                  htlc-amt (gen/choose 100 50000)
+                  ep (gen/choose 10 500000)
+                  custody (gen/elements [nil :ecosystem :partners])]
+                 (let [d-hash (det-cid64 (str "deliv-" ep))
+                       p-hash puzzle-ops/standard-htlc-cid-hex
+                       hl (det-cid64 (str "hl-" ep))
+                       leg-escrow {:escrow-id "esc-1" :payer "alice" :receiver "bob"
+                                   :amount esc-amt :deliverable-hash d-hash :puzzle-hash p-hash
+                                   :created-epoch ep :expires-epoch (+ ep 10) :status :locked}
+                       leg-vault (cond-> {:vault-id "vlt-1" :balance vlt-amt :vault-seq 1
+                                          :puzzle-hash p-hash :puzzle-cid p-hash
+                                          :created-epoch ep :status :active
+                                          :entity-uri "circle/demo" :payer "alice"}
+                                   (some? custody) (assoc :custody-bucket custody))
+                       proto-take (quot (* bnt-amt 50) 10000)
+                       b-net (quot (* bnt-amt 8450) 10000)
+                       leg-bounty {:bounty-id "bnt-1" :maintainer-pubkey "carol"
+                                   :subnet-id "global" :gross-amount bnt-amt
+                                   :take-bps 50 :builder-bps 8450 :protocol-take proto-take
+                                   :builder-net b-net :auditor-net (- bnt-amt (+ proto-take b-net))
+                                   :created-epoch ep :status :locked}
+                       leg-htlc {:entity/type :bridge/htlc :htlc-id "htlc-1" :sender "dave"
+                                 :receiver "erin" :asset-id :ECHO :amount htlc-amt
+                                 :hashlock hl :timelock-epoch (+ ep 20)
+                                 :pair-role :initiator :status :locked}
+                       st-disabled {:cell-shadow-mode :disabled
+                                    :escrows {"esc-1" leg-escrow}
+                                    :vaults {"vlt-1" leg-vault}
+                                    :bounty-escrows {"bnt-1" leg-bounty}
+                                    :durable {:bridge/htlc {:htlcs {"htlc-1" leg-htlc}}}}
+                       st-cut0 {:cell-shadow-mode :active-cutover
+                                :network-uri "devnet.bitecho.org"
+                                :network-genesis-cid sample-genesis
+                                :cells {} :cell-nullifiers {} :rev-by-origin {}}
+                       st-cut (-> st-cut0
+                                  (cell/direct-lock-cell {:origin-kind :escrow :origin-id "esc-1" :owner "alice"
+                                                          :amount esc-amt :asset-id :ECHO :puzzle-cid p-hash
+                                                          :epoch ep :expires-epoch (+ ep 10)
+                                                          :meta {:receiver "bob" :deliverable-hash d-hash}})
+                                  :state
+                                  (cell/direct-lock-cell {:origin-kind :vault :origin-id "vlt-1" :owner "alice"
+                                                          :amount vlt-amt :asset-id :ECHO :custody-bucket custody
+                                                          :seq 1 :epoch ep :puzzle-cid p-hash
+                                                          :meta {:entity-uri "circle/demo" :custody-bucket custody :payer "alice"}})
+                                  :state
+                                  (cell/direct-lock-cell {:origin-kind :bounty-escrow :origin-id "bnt-1" :owner "carol"
+                                                          :amount bnt-amt :asset-id :ECHO :epoch ep
+                                                          :meta {:gross-amount bnt-amt :subnet-id "global"
+                                                                 :take-bps 50 :builder-bps 8450}})
+                                  :state
+                                  (cell/direct-lock-cell {:origin-kind :htlc :origin-id "htlc-1" :owner "dave"
+                                                          :amount htlc-amt :asset-id :ECHO :epoch ep
+                                                          :expires-epoch (+ ep 20)
+                                                          :meta {:receiver "erin" :hashlock hl :pair-role :initiator}})
+                                  :state)]
+                   (and (= leg-escrow (cell/get-escrow st-cut "esc-1"))
+                        (= leg-vault (cell/get-vault st-cut "vlt-1"))
+                        (= leg-bounty (cell/get-bounty st-cut "bnt-1"))
+                        (= leg-htlc (cell/get-htlc st-cut "htlc-1"))
+                        (= {"esc-1" leg-escrow} (cell/all-escrows st-cut))
+                        (= {"vlt-1" leg-vault} (cell/all-vaults st-cut))
+                        (= {"htlc-1" leg-htlc} (cell/all-htlcs st-cut))
+                        (nil? (cell/get-escrow st-disabled "esc-1"))
+                        (nil? (cell/get-escrow st-cut "missing"))
+                        (nil? (cell/get-vault st-cut "missing"))
+                        (nil? (cell/get-bounty st-cut "missing"))
+                        (nil? (cell/get-htlc st-cut "missing")))))]
+    prop-fn))
 
 (def ^:private w2a-kp (crypto/generate-keypair))
 

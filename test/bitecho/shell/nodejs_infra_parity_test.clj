@@ -1,4 +1,4 @@
-(ns bitecho.d36-nodejs-infra-parity-test
+(ns bitecho.shell.nodejs-infra-parity-test
   "Milestone D36 Remediation (`BIP-010 / BIP-011`): Full JVM Infra-Node Parity in Node.js (`dist/bitecho-full-node.cjs`).
    Strict TDD (AGENTS.md Rule 1):
    1. `prop-infra-shell-lifecycle-single-authority-and-stale-gen` (model-based `test.check` lifecycle & stale-gen callbacks)
@@ -21,7 +21,7 @@
             [bitecho.shell.infra :as jvm-infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]

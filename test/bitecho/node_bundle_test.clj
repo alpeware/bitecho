@@ -9,7 +9,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]

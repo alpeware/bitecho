@@ -16,7 +16,7 @@
             [bitecho.shell.light-node-shared :as shared]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]

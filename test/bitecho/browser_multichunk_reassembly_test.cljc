@@ -21,6 +21,8 @@
             [bitecho.browser-cli :as browser-cli]
             [clojure.string :as str]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -62,52 +64,50 @@
     (is (= "application/octet-stream"
            (browser-cli/resolve-manifest-media-type {} nil)))))
 
-(deftest format-reassembled-artifact-result-generative-test
-  (testing "Pure format-reassembled-artifact-result formats success with total_sha256/size-bytes/chunked? and fails closed on errors"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [total-sha gen-hex64
-                              manifest-cid gen-hex64
-                              total-bytes (gen/choose 196609 (* 4 1024 1024))
-                              ok? gen/boolean
-                              err-kw (gen/elements [:chunk-fetch-failed :chunk-size-mismatch :blob-cid-mismatch :manifest-total-sha256-mismatch])]
-                             (let [mval {:manifest {"version" 1
-                                                    "artifact_name" "axiom.edn"
-                                                    "content_type" "application/edn"
-                                                    "total_bytes" total-bytes
-                                                    "total_sha256" total-sha}
-                                         :manifest-cid manifest-cid}
-                                   rres (if ok?
-                                          {:ok? true
-                                           :cid total-sha
-                                           :bytes ::fake-payload
-                                           :size-bytes total-bytes
-                                           :manifest-cid manifest-cid
-                                           :manifest (:manifest mval)
-                                           :transport :http}
-                                          {:ok? false
-                                           :error err-kw
-                                           :diagnose {:type :diagnose :reason err-kw}})
-                                   out (browser-cli/format-reassembled-artifact-result mval rres "application/octet-stream")]
-                               (if ok?
-                                 (and (true? (:ok? out))
-                                      (= total-sha (:cid out))
-                                      (= total-sha (:total-sha256 out))
-                                      (= total-bytes (:size-bytes out))
-                                      (= ::fake-payload (:bytes out))
-                                      (true? (:chunked? out))
-                                      (= manifest-cid (:manifest-cid out))
-                                      (= "application/edn" (:media-type out))
-                                      (= "application/edn" (:content-type out))
-                                      (nil? (:error out)))
-                                 (and (false? (:ok? out))
-                                      (nil? (:bytes out))
-                                      (nil? (:cid out))
-                                      (true? (:chunked? out))
-                                      (= manifest-cid (:manifest-cid out))
-                                      (= (name err-kw) (:error out))
-                                      (some? (:diagnose out)))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Pure format-reassembled-artifact-result formats success with total_sha256/size-bytes/chunked? and fails closed on errors"}
+  format-reassembled-artifact-result-generative-test
+  50
+  (prop/for-all [total-sha gen-hex64
+                 manifest-cid gen-hex64
+                 total-bytes (gen/choose 196609 (* 4 1024 1024))
+                 ok? gen/boolean
+                 err-kw (gen/elements [:chunk-fetch-failed :chunk-size-mismatch :blob-cid-mismatch :manifest-total-sha256-mismatch])]
+                (let [mval {:manifest {"version" 1
+                                       "artifact_name" "axiom.edn"
+                                       "content_type" "application/edn"
+                                       "total_bytes" total-bytes
+                                       "total_sha256" total-sha}
+                            :manifest-cid manifest-cid}
+                      rres (if ok?
+                             {:ok? true
+                              :cid total-sha
+                              :bytes ::fake-payload
+                              :size-bytes total-bytes
+                              :manifest-cid manifest-cid
+                              :manifest (:manifest mval)
+                              :transport :http}
+                             {:ok? false
+                              :error err-kw
+                              :diagnose {:type :diagnose :reason err-kw}})
+                      out (browser-cli/format-reassembled-artifact-result mval rres "application/octet-stream")]
+                  (if ok?
+                    (and (true? (:ok? out))
+                         (= total-sha (:cid out))
+                         (= total-sha (:total-sha256 out))
+                         (= total-bytes (:size-bytes out))
+                         (= ::fake-payload (:bytes out))
+                         (true? (:chunked? out))
+                         (= manifest-cid (:manifest-cid out))
+                         (= "application/edn" (:media-type out))
+                         (= "application/edn" (:content-type out))
+                         (nil? (:error out)))
+                    (and (false? (:ok? out))
+                         (nil? (:bytes out))
+                         (nil? (:cid out))
+                         (true? (:chunked? out))
+                         (= manifest-cid (:manifest-cid out))
+                         (= (name err-kw) (:error out))
+                         (some? (:diagnose out)))))))
 
 ;; =============================================================================
 ;; 2. CLJS Browser Runtime Tests (`get-artifact-v1` + `ctl artifact-get`)

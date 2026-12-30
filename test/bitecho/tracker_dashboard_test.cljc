@@ -3,6 +3,8 @@
             [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [clojure.java.io :as io])))
@@ -56,35 +58,33 @@
        :actors [:axiom :lumen :nexus :vector]
        :items (vec deduped)})))
 
-(deftest tracker-dashboard-stats-property-invariants-test
-  (testing "generative conservation, velocity monotonicity, and deterministic ordering invariants"
-    (let [res (tc/quick-check
-               50
-               (prop/for-all [snap gen-snapshot]
-                             (let [stats (td/compute-dashboard-stats snap {:now-ms base-now-ms :window-days 7})
-                                   items (:items snap)
-                                   expected-terminal (count (filter #(contains? td/terminal-states (:state %)) items))
-                                   expected-open (- (count items) expected-terminal)
-                                   vel (:velocity stats)
-                                   daily-sum (reduce + 0 (map :count (:daily-closed vel)))
-                                   expected-waiting-simon (count (filter #(and (not (contains? td/terminal-states (:state %)))
-                                                                               (contains? (set (:waiting-on %)) :simon))
-                                                                         items))]
-                               (and (true? (:ok? stats))
-                                    (= td/dashboard-stats-schema (:schema stats))
-                                    (= (count items) (:total-items stats))
-                                    (= expected-open (:open-count stats))
-                                    (= expected-terminal (:terminal-count stats))
-                                    (= (:total-items stats) (+ (:open-count stats) (:terminal-count stats)))
-                                    (= (:total-items stats) (reduce + 0 (vals (:by-state stats))))
-                                    (= expected-waiting-simon (:waiting-on-simon-count stats))
-                                    (= expected-waiting-simon (count (:waiting-on-simon stats)))
-                                    (<= (:closed-24h vel) (:closed-7d vel))
-                                    (<= (:closed-7d vel) (:closed-count stats))
-                                    (= daily-sum (:closed-7d vel))
-                                    (= 7 (count (:daily-closed vel)))
-                                    (empty? (:diagnostics stats))))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "generative conservation, velocity monotonicity, and deterministic ordering invariants"}
+  tracker-dashboard-stats-property-invariants-test
+  50
+  (prop/for-all [snap gen-snapshot]
+                (let [stats (td/compute-dashboard-stats snap {:now-ms base-now-ms :window-days 7})
+                      items (:items snap)
+                      expected-terminal (count (filter #(contains? td/terminal-states (:state %)) items))
+                      expected-open (- (count items) expected-terminal)
+                      vel (:velocity stats)
+                      daily-sum (reduce + 0 (map :count (:daily-closed vel)))
+                      expected-waiting-simon (count (filter #(and (not (contains? td/terminal-states (:state %)))
+                                                                  (contains? (set (:waiting-on %)) :simon))
+                                                            items))]
+                  (and (true? (:ok? stats))
+                       (= td/dashboard-stats-schema (:schema stats))
+                       (= (count items) (:total-items stats))
+                       (= expected-open (:open-count stats))
+                       (= expected-terminal (:terminal-count stats))
+                       (= (:total-items stats) (+ (:open-count stats) (:terminal-count stats)))
+                       (= (:total-items stats) (reduce + 0 (vals (:by-state stats))))
+                       (= expected-waiting-simon (:waiting-on-simon-count stats))
+                       (= expected-waiting-simon (count (:waiting-on-simon stats)))
+                       (<= (:closed-24h vel) (:closed-7d vel))
+                       (<= (:closed-7d vel) (:closed-count stats))
+                       (= daily-sum (:closed-7d vel))
+                       (= 7 (count (:daily-closed vel)))
+                       (empty? (:diagnostics stats))))))
 
 (deftest tracker-dashboard-fail-closed-malformed-snapshot-test
   (testing "malformed or non-tracker snapshots fail closed with counted :diagnose effect"

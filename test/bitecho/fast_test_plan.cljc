@@ -23,9 +23,9 @@
 (def fast-excluded-namespaces
   "Versioned exclusion map (`ns-sym -> reason-kw`) for `:fast` cloud-VM runs.
    Full-rig seats (`Vector`, `Nexus`) continue running all excluded suites pre-merge."
-  {'bitecho.d46-bip019-fepoch1-test :slow-soak
+  {'bitecho.shell.epoch-soak-test :slow-soak
    'bitecho.stress-e2e-test :e2e-integration
-   'bitecho.tokenomics-v2-e2e-test :e2e-integration
+   'bitecho.e2e.remediation-and-tokenomics-test :e2e-integration
    'bitecho.node-bundle-test :dist-bundle-subprocess
    'bitecho.experiments-test :jepsen-or-rhizome
    'bitecho.shell.http-relay-test :socket-or-network
@@ -38,32 +38,22 @@
    'bitecho.shell.persistence-test :disk-or-shell-io
    'bitecho.batch3-faucet-spend-dac-test :socket-or-network
    'bitecho.bip026-cli-hardening-test :socket-or-network
-   'bitecho.bip026-gate-test :slow-soak
+   'bitecho.shell.soak-and-contagion-test :slow-soak
    'bitecho.bip041-dns-delegation-test :socket-or-network
    'bitecho.storage.rpc-jvm-test :socket-or-network
    'bitecho.ctl-statusz-cli-test :socket-or-network
-   'bitecho.d24-remediation-scenarios-test :socket-or-network
-   'bitecho.d25-remediation-scenarios-test :socket-or-network
-   'bitecho.d26-remediation-scenarios-test :socket-or-network
-   'bitecho.d27-publishing-and-remediation-test :socket-or-network
-   'bitecho.d28-autosync-and-p2p-ack-hotfix-test :socket-or-network
-   'bitecho.d30-artifact-publishing-scenarios-test :socket-or-network
-   'bitecho.d31-unification-iii-scenarios-test :socket-or-network
-   'bitecho.d32-bip006-onboarding-and-network-test :socket-or-network
-   'bitecho.d32-mcp-surface-and-standalone-test :socket-or-network
-   'bitecho.d33-bip007-low-latency-and-infra-test :socket-or-network
-   'bitecho.d34-bip008-contagion-and-soak-test :slow-soak
+   'bitecho.shell.remediation-scenarios-test :socket-or-network
+   'bitecho.shell.network-and-mcp-integration-test :socket-or-network
    'bitecho.d36-bip010-yubikey-faucet-and-node-infra-test :socket-or-network
-   'bitecho.d36-nodejs-infra-parity-test :dist-bundle-subprocess
+   'bitecho.shell.nodejs-infra-parity-test :dist-bundle-subprocess
    'bitecho.d38-bip013-observability-defense-and-autoupdate-test :socket-or-network
    'bitecho.d40-pupd1-self-update-test :socket-or-network
    'bitecho.d41-bip015-governance-and-docs-test :subprocess-or-docs
-   'bitecho.d52-bip022-stage-d1-mesh-updater-test :full-tree-static-audit
-   'bitecho.d54-bip024-integration-test :socket-or-network
+   'bitecho.shell.mesh-updater-audit-test :full-tree-static-audit
    'bitecho.d54-standalone-mcp-http-and-bun-test :socket-or-network
    'bitecho.d56-bip028-phase2-shells-test :full-tree-static-audit
    'bitecho.d57-bip028-phase3-jvm-shells-test :full-tree-static-audit
-   'bitecho.d85-mcp-shared-orchestrator-parity-test :socket-or-network
+   'bitecho.shell.mcp-orchestrator-parity-test :socket-or-network
    'bitecho.bip040-wave-b-test :full-tree-static-audit
    'bitecho.bip044-replication-backpressure-test :full-tree-static-audit
    'bitecho.shell.agent-sim-test :e2e-integration
@@ -73,7 +63,6 @@
    'bitecho.light-node.core-test :socket-or-network
    'bitecho.state-machine-test :socket-or-network
    'bitecho.state-machine-ttl-test :socket-or-network
-   'bitecho.track-a-matrix-v3-07-08-test :socket-or-network
    'bitecho.wire-first-statusz-chain-state-test :socket-or-network
    'bitecho.economy.account-fuzz-test :fuzz-heavy
    'bitecho.state-machine-fuzz-test :fuzz-heavy
@@ -82,7 +71,7 @@
 (def cljs-fast-excluded-namespaces
   "Versioned exclusion map (`ns-sym -> reason-kw`) for CLJS `--fast` cloud-VM runs.
    Full-rig seats (`Nexus`, `Vector`) run all CLJS namespaces via `clojure -M:test-cljs`."
-  {'bitecho.d46-bip019-fepoch1-test :slow-soak})
+  {'bitecho.shell.epoch-soak-test :slow-soak})
 
 (defn exclusion-reason
   "Returns the exclusion reason keyword for `ns-sym`, or `nil` if `ns-sym` is in `:fast`."

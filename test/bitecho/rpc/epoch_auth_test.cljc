@@ -14,7 +14,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as datalog]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])

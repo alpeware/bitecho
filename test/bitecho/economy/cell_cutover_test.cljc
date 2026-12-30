@@ -36,7 +36,7 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -2535,7 +2535,9 @@
 (def ^:private gen-pos-amt
   (gen/choose 10 500000))
 
-(deftest prop-e1-manifest-cid-signed-and-tamper-rejected
+(defspec ^{:doc "Property: Gate E1 manifest CID is signed and any tampered payload is rejected fail-closed."}
+  prop-e1-manifest-cid-signed-and-tamper-rejected
+  25
   (let [dsa-prov (pqc/default-mldsa65-provider)
         kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "gate-e1-manifest-seed")))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
@@ -2552,65 +2554,62 @@
                                      dsa-prov))
                          man-cid (get-in canon [:artifacts :light-node-manifest-cid])]
                      (cond-> (merge full-ptr canon {:principal-proof pf})
-                       man-cid (assoc :light-node-manifest-cid man-cid))))
-        res (tc/quick-check
-             25
-             (prop/for-all [code-cid gen-hex-64
-                            man-cid gen-hex-64
-                            alt-cid gen-hex-64
-                            seq-n (gen/choose 1 100000)]
-                           (if (= man-cid alt-cid)
-                             true
-                             (let [base {:network "devnet"
-                                         :seq seq-n
-                                         :activate-at-epoch 370000
-                                         :code-target-cid code-cid
-                                         :light-node-cid code-cid
-                                         :light-node-manifest-cid man-cid
-                                         :author-pubkey pid
-                                         :domains {:cell-shadow {:cell-shadow-mode :shadow-read-only}}}
-                                   signed (sign-pqc base)
-                                   st {:trusted-deploy-authorities #{pid}
-                                       :deploy-channel :canary}
-                                   ok-res (deploy/verify-config-pointer st signed {:check-seq? false})
+                       man-cid (assoc :light-node-manifest-cid man-cid))))]
+    (prop/for-all [code-cid gen-hex-64
+                   man-cid gen-hex-64
+                   alt-cid gen-hex-64
+                   seq-n (gen/choose 1 100000)]
+                  (if (= man-cid alt-cid)
+                    true
+                    (let [base {:network "devnet"
+                                :seq seq-n
+                                :activate-at-epoch 370000
+                                :code-target-cid code-cid
+                                :light-node-cid code-cid
+                                :light-node-manifest-cid man-cid
+                                :author-pubkey pid
+                                :domains {:cell-shadow {:cell-shadow-mode :shadow-read-only}}}
+                          signed (sign-pqc base)
+                          st {:trusted-deploy-authorities #{pid}
+                              :deploy-channel :canary}
+                          ok-res (deploy/verify-config-pointer st signed {:check-seq? false})
                        ;; Tamper 1: mutate top-level :light-node-manifest-cid only
-                                   tamper-top (deploy/verify-config-pointer
-                                               st (assoc signed :light-node-manifest-cid alt-cid) {:check-seq? false})
+                          tamper-top (deploy/verify-config-pointer
+                                      st (assoc signed :light-node-manifest-cid alt-cid) {:check-seq? false})
                        ;; Tamper 2: mutate both top-level and [:artifacts :light-node-manifest-cid]
-                                   tamper-both (deploy/verify-config-pointer
-                                                st (-> signed
-                                                       (assoc :light-node-manifest-cid alt-cid)
-                                                       (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
-                                                {:check-seq? false})
+                          tamper-both (deploy/verify-config-pointer
+                                       st (-> signed
+                                              (assoc :light-node-manifest-cid alt-cid)
+                                              (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
+                                       {:check-seq? false})
                        ;; Tamper 3 (M1): sign WITHOUT manifest CID, then tack unsigned :light-node-manifest-cid or :manifest-cid
-                                   signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
-                                   tamper-inject (deploy/verify-config-pointer
-                                                  st (assoc signed-no-man :light-node-manifest-cid alt-cid)
-                                                  {:check-seq? false})
-                                   tamper-inject-generic (deploy/verify-config-pointer
-                                                          st (assoc signed-no-man :manifest-cid alt-cid)
-                                                          {:check-seq? false})
+                          signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
+                          tamper-inject (deploy/verify-config-pointer
+                                         st (assoc signed-no-man :light-node-manifest-cid alt-cid)
+                                         {:check-seq? false})
+                          tamper-inject-generic (deploy/verify-config-pointer
+                                                 st (assoc signed-no-man :manifest-cid alt-cid)
+                                                 {:check-seq? false})
                        ;; M3: string-keyed :artifacts + top-level manifest CID fails closed (no ClassCastException!)
-                                   mixed-keys-res (deploy/verify-config-pointer
-                                                   st (assoc base :artifacts {"light-node" "abcd"})
-                                                   {:check-seq? false})
+                          mixed-keys-res (deploy/verify-config-pointer
+                                          st (assoc base :artifacts {"light-node" "abcd"})
+                                          {:check-seq? false})
                        ;; L1: sign-pqc emits self-consistent top-level + :artifacts
-                                   l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
-                                   l1-ok (deploy/verify-config-pointer st l1-signed {:check-seq? false})]
-                               (and (true? (:ok? ok-res))
-                                    (= man-cid (:light-node-manifest-cid signed))
-                                    (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
-                                    (= man-cid (get-in (deploy/canonical-config-pointer-map signed)
-                                                       [:artifacts :light-node-manifest-cid]))
-                                    (= man-cid (deploy/resolve-bundle-manifest-cid signed :light-node))
-                                    (false? (:ok? tamper-top))
-                                    (false? (:ok? tamper-both))
-                                    (false? (:ok? tamper-inject))
-                                    (false? (:ok? tamper-inject-generic))
-                                    (= {:ok? false :error :malformed-config-pointer} mixed-keys-res)
-                                    (true? (:ok? l1-ok))
-                                    (= alt-cid (:light-node-manifest-cid l1-signed)))))))]
-    (is (:pass? res) (pr-str res))))
+                          l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
+                          l1-ok (deploy/verify-config-pointer st l1-signed {:check-seq? false})]
+                      (and (true? (:ok? ok-res))
+                           (= man-cid (:light-node-manifest-cid signed))
+                           (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
+                           (= man-cid (get-in (deploy/canonical-config-pointer-map signed)
+                                              [:artifacts :light-node-manifest-cid]))
+                           (= man-cid (deploy/resolve-bundle-manifest-cid signed :light-node))
+                           (false? (:ok? tamper-top))
+                           (false? (:ok? tamper-both))
+                           (false? (:ok? tamper-inject))
+                           (false? (:ok? tamper-inject-generic))
+                           (= {:ok? false :error :malformed-config-pointer} mixed-keys-res)
+                           (true? (:ok? l1-ok))
+                           (= alt-cid (:light-node-manifest-cid l1-signed))))))))
 
 (defspec ^{:doc "Generative property: prop-e2a-partial-sunset-burn-vs-normal-spend."}
   prop-e2a-partial-sunset-burn-vs-normal-spend 40
