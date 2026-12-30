@@ -574,19 +574,21 @@
                                              (or (not require-pqc-identity?)
                                                  (principal/pqc-signer-alg? (:signer-alg vr)))
                                              (principal/principal-equal? desc-dir-pub (:principal-id vr) rotation-registry))))
-                             (boolean (:ok? (principal/verify-dual-wire
-                                             desc-dir-pub payload-bytes "bitecho-directory-v1"
-                                             (canonical-directory-descriptor desc (:kem-keys kem-res))
-                                             (:directory-signature desc)
-                                             {:allow-v0? true :rotation-registry rotation-registry}))))]
+                             (let [ver (principal/verify-dual-wire
+                                        desc-dir-pub payload-bytes "bitecho-directory-v1"
+                                        (canonical-directory-descriptor desc (:kem-keys kem-res))
+                                        (:directory-signature desc)
+                                        {:allow-v0? true :rotation-registry rotation-registry})]
+                               (when (:ok? ver) (or (:effects ver) []))))]
            (if-not dir-sig-ok?
              {:ok? false :valid? false :error "invalid-directory-signature"}
-             {:ok? true
-              :valid? true
-              :descriptor (cond-> (assoc (canonical-directory-descriptor desc (:kem-keys kem-res))
-                                         :directory-pubkey desc-dir-pub)
-                            (:directory-signature desc) (assoc :directory-signature (:directory-signature desc))
-                            (:principal-proof desc) (assoc :principal-proof (:principal-proof desc)))}))))
+             (cond-> {:ok? true
+                      :valid? true
+                      :descriptor (cond-> (assoc (canonical-directory-descriptor desc (:kem-keys kem-res))
+                                                 :directory-pubkey desc-dir-pub)
+                                    (:directory-signature desc) (assoc :directory-signature (:directory-signature desc))
+                                    (:principal-proof desc) (assoc :principal-proof (:principal-proof desc)))}
+               (and (sequential? dir-sig-ok?) (seq dir-sig-ok?)) (assoc :effects (vec dir-sig-ok?)))))))
      (catch #?(:clj Exception :cljs :default) _ {:ok? false :valid? false :error "malformed-descriptor"}))))
 
 (defn check-directory-suite-compatibility

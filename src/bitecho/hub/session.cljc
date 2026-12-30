@@ -2715,11 +2715,11 @@
                  (if-not commitment-valid?
                    [state []]
                    (let [ep (long (:epoch msg))
-                         sig-valid? (true? (:ok? (principal/verify-dual-wire
-                                                  caller (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 ep)
-                                                  "bitecho-rendezvous-reveal-v1"
-                                                  (rdv-reveal-payload sid caller callee offer-hash caller-x25519 ep) (:signature msg))))]
-                     (if-not sig-valid?
+                         sig-ver (principal/verify-dual-wire
+                                  caller (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 ep)
+                                  "bitecho-rendezvous-reveal-v1"
+                                  (rdv-reveal-payload sid caller callee offer-hash caller-x25519 ep) (:signature msg))]
+                     (if-not (true? (:ok? sig-ver))
                        [state []]
                        (let [caller-eph (try (basalt/hex->bytes caller-x25519) (catch #?(:clj Exception :cljs :default) _ nil))
                              keys (when caller-eph
@@ -2759,7 +2759,7 @@
                                  (reduce (fn [[cur-st acc-fx] early-msg]
                                            (let [[st1 fx1] (handle-wire-sealed-msg cur-st early-msg privkey-bytes opts)]
                                              [st1 (into acc-fx fx1)]))
-                                         [state-after-clear [(common/stdout-fx est-evt)]]
+                                         [state-after-clear (into (vec (:effects sig-ver)) [(common/stdout-fx est-evt)])]
                                          early-msgs)]
                              [final-state replayed-fx]))))))))))))
      (catch #?(:clj Exception :cljs :default) _

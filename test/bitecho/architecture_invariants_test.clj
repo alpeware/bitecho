@@ -86,14 +86,14 @@
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
    :max-core-shell-requires 2
-   ;; BIP-073 / BIP-074B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
+   ;; BIP-073 / BIP-074B / BIP-075A Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
    :max-core-io-calls 744
-   :min-type-table-field-readers 1
+   :min-type-table-field-readers 6
    :max-admission-stacks 7
    :max-quorum-counters-outside-verify-threshold 4
    :max-record-table-instances 5
-   :max-unverified-order-calls 3
+   :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0})
 

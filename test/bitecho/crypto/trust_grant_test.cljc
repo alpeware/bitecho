@@ -1042,3 +1042,23 @@
                        (true? (:admitted? (subnet/check-gate-admission pol i1 {:type :put-blob :sender pid})))
                        (false? (:applied? (subnet/reduce-subnet i0 {:type :grant-revocation :revocation rev :finalized-epoch 60 :rotation-registry rot})))
                        (true? (:applied? (subnet/reduce-subnet i1 {:type :grant-revocation :revocation rev :finalized-epoch 60})))))))
+
+(defspec ^{:doc "BIP-075A (Lumen 1092 L1): Call sites of principal/verify-dual-wire forward :legacy-wire-sig-accepted diag on legacy pipe-signed wire inputs."}
+  prop-bip075a-legacy-wire-sig-accepted-diag-forwarded 15
+  (prop/for-all [seed (gen/choose 1 5000) ep (gen/choose 1 500)]
+                (let [k1 (env2-h/kp-from-seed seed) k2 (env2-h/kp-from-seed (inc seed))
+                      p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1) sl #(:sig (principal/prove sk %))
+                      has-leg? #(boolean (some (fn [e] (= :legacy-wire-sig-accepted (:code e))) (:effects %)))
+                      dac (hub-econ/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
+                      dl (grant/format-dac-v1-signing-str p1 p2 ep (+ ep 10) 5 ["broadcast"])
+                      r-dac-c (grant/verify-dac-v1 dac)
+                      r-dac-l (grant/verify-dac-v1 (assoc dac :signature (sl dl)))
+                      poll-l (relay/verify-poll-request {:current-epoch ep} {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1" :signature (sl (relay/poll-signing-str-v2 p1 1 ep "n1"))})
+                      poll-c (relay/verify-poll-request {:current-epoch ep} {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1" :signature (relay/sign-poll-request-v2 sk {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"})})
+                      pop (hub-id/create-directory-pop sk {:domain "bitecho.org" :nickname "alice" :pubkey p1 :home-set ["n1"] :epoch ep})
+                      desc (hub-id/sign-directory-descriptor sk p1 pop {:issued-epoch ep :expires-epoch (+ ep 10)})
+                      r-dir-c (hub-id/verify-directory-descriptor desc p1 ep)
+                      r-dir-l (hub-id/verify-directory-descriptor (assoc desc :directory-signature (sl (hub-id/directory-descriptor-signing-payload desc))) p1 ep)]
+                  (and (:ok? r-dac-c) (not (has-leg? r-dac-c)) (:ok? r-dac-l) (has-leg? r-dac-l)
+                       (:ok? poll-c) (not (has-leg? poll-c)) (:ok? poll-l) (has-leg? poll-l)
+                       (:ok? r-dir-c) (not (has-leg? r-dir-c)) (:ok? r-dir-l) (has-leg? r-dir-l)))))

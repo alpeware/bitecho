@@ -1185,11 +1185,13 @@
            (when (and (fressian/bytes? bs) (<= (fressian/count-bytes bs) max-peer-rpc-wire-bytes)) bs)))))))
 
 (defn decode-peer-rpc-v2-bytes
-  "BIP-060 W3-B: Decodes canonical Envelope v2 (`:v 2`) `:rpc/call`/`:rpc/reply` bytes
-   from an unsealed E2EE `:session/msg` payload. Rejects `BPR1:` / malformed frames fail-closed."
+  "BIP-060 W3-B + BIP-075A (Lumen 1099 L1): Decodes canonical Envelope v2 (`:v 2`) `:rpc/call`/`:rpc/reply`
+   bytes from an unsealed E2EE `:session/msg` payload. Rejects `BPR1:` / malformed frames fail-closed.
+   Trust boundary: inner frames are authenticated by the outer E2EE session AEAD; `:verify? :optional`
+   additionally verifies responder `:proof`/`:from` fail-closed whenever present while preserving N-1 unsigned frames."
   [wire-bytes]
   (when (and (fressian/bytes? wire-bytes) (<= 1 (fressian/count-bytes wire-bytes) max-peer-rpc-wire-bytes))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? false})
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true})
           b (:body envelope)]
       (when ok?
         (case (:t envelope)

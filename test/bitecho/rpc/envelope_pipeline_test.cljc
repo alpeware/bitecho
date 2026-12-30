@@ -1498,51 +1498,26 @@
                 :dl-run-fn (fn [_ _] {:ok? true :data {:results [] :fuel-used 10} :charged-ech 0})})
           handlers (:handlers ctx)]
 
-      ;; 1. Public-web allowlisted chunk bypasses voucher in :enforce mode at 0 ECH!
-      (let [r-pub ((:blob-get-chunk handlers) {:cid public-cid :offset 0 :length 1024} {:sender nil :req-id "pub-1"})]
-        (is (:ok? r-pub))
-        (is (= public-cid (get-in r-pub [:data :cid]))))
+      ;; 1-2. Public-web allowlisted chunk bypasses voucher; private chunk fails closed
+      (let [r-pub ((:blob-get-chunk handlers) {:cid public-cid :offset 0 :length 1024} {:sender nil :req-id "pub-1"})
+            r-priv ((:blob-get-chunk handlers) {:cid private-cid :offset 0 :length 1024} {:sender nil :req-id "priv-1"})]
+        (is (and (:ok? r-pub) (= public-cid (get-in r-pub [:data :cid])) (not (:ok? r-priv)) (= :storage-voucher-insufficient (:error r-priv)))))
 
-      ;; 2. Non-allowlisted private chunk FAILS CLOSED without voucher in :enforce mode!
-      (let [r-priv ((:blob-get-chunk handlers) {:cid private-cid :offset 0 :length 1024} {:sender nil :req-id "priv-1"})]
-        (is (not (:ok? r-priv)))
-        (is (= :storage-voucher-insufficient (:error r-priv))))
-
-      ;; 3. Failed storage write rolls back reservation cleanly (Bug #9b — 0 ECH leaked!)
+      ;; 3-4. Failed write rolls back cleanly; successful write bills 60 ECH
       (reset! fail-next-write? true)
-      (let [r-fail ((:blob-put handlers)
-                    {:bytes (fressian/utf8->bytes "blob-fail-1")}
-                    {:sender (:pub caller) :req-id "bp-fail" :voucher (make-voucher dac 1 "n-fail")})]
-        (is (not (:ok? r-fail)))
-        (is (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0))))
-
-      ;; 4. Successful :blob-put bills 60 ECH in :enforce mode
+      (let [r-fail ((:blob-put handlers) {:bytes (fressian/utf8->bytes "blob-fail-1")} {:sender (:pub caller) :req-id "bp-fail" :voucher (make-voucher dac 1 "n-fail")})]
+        (is (and (not (:ok? r-fail)) (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0)))))
       (reset! fail-next-write? false)
-      (let [r-put ((:blob-put handlers)
-                   {:bytes (fressian/utf8->bytes "blob-ok-1")}
-                   {:sender (:pub caller) :req-id "bp-ok" :voucher (make-voucher dac 2 "n-ok")})]
-        (is (:ok? r-put))
-        (is (= 60 (server-ctx/payment-ledger-used @pl-atom dac-id 0))))
+      (let [r-put ((:blob-put handlers) {:bytes (fressian/utf8->bytes "blob-ok-1")} {:sender (:pub caller) :req-id "bp-ok" :voucher (make-voucher dac 2 "n-ok")})]
+        (is (and (:ok? r-put) (= 60 (server-ctx/payment-ledger-used @pl-atom dac-id 0)))))
 
-      ;; 5. Cross-stack :datalog-query for 50 ECH on SAME dac-id (only 40 ECH left!) MUST FAIL CLOSED (Bug #9a)!
+      ;; 5-6. Cross-stack :datalog-query budget exhaustion & seq replay fail closed
       (let [svc (get-in @pl-atom [:registry :services gw/native-datalog-service-id])
-            q-body {:where []}
-            r-dl ((:datalog-query handlers)
-                  {:datalog q-body
-                   :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt 50 :rid "dl-over" :payload {:datalog q-body} :vseq 3})}
-                  {:sender (:pub caller) :req-id "dl-over"})]
-        (is (not (:ok? r-dl)))
-        (is (= :rpc-insufficient-balance (:error r-dl))))
-
-      ;; 6. Cross-stack :datalog-query with replayed seq 2 (already used by :blob-put!) MUST FAIL CLOSED!
-      (let [svc (get-in @pl-atom [:registry :services gw/native-datalog-service-id])
-            q-body {:where []}
-            r-dl ((:datalog-query handlers)
-                  {:datalog q-body
-                   :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt 30 :rid "dl-replay" :payload {:datalog q-body} :vseq 2})}
-                  {:sender (:pub caller) :req-id "dl-replay"})]
-        (is (not (:ok? r-dl)))
-        (is (= :rpc-voucher-replay (:error r-dl)))))))
+            dl (fn [rid amt vseq]
+                 ((:datalog-query handlers) {:datalog {:where []} :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt amt :rid rid :payload {:datalog {:where []}} :vseq vseq})}
+                                            {:sender (:pub caller) :req-id rid}))
+            r1 (dl "dl-over" 50 3) r2 (dl "dl-replay" 30 2)]
+        (is (and (not (:ok? r1)) (= :rpc-insufficient-balance (:error r1)) (not (:ok? r2)) (= :rpc-voucher-replay (:error r2))))))))
 
 (deftest s4b-r2-review-fixes-regression-test
   (testing "Vector H1/Prism L1 (read cross-stack cap+seq), Vector H2 (write-fn throw rollback), Vector M1 (gw in-flight seq), Vector M2 (gw-wal-fn fail-closed), Prism M1 (cross-stack lock)"
@@ -1561,128 +1536,71 @@
           subnet-st {:subnet-id "bitecho.org/dev"
                      :epoch 10
                      :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap 100 :spent 0 :expiry-epoch 500}}}
+          step-a (fn [a] (fn [f] (let [box (volatile! nil)] (swap! a #(let [[s r] (f %)] (vreset! box r) s)) @box)))
           mk-ctx (fn []
                    (server-ctx/build-server-rpc-ctx
                     {:runtime-name "test"
-                     :config {:storage-metering-policy {:metering-mode :enforce
-                                                        :write-ech-per-kib 40
-                                                        :read-ech-per-kib 25}
-                              :paid-reads-enabled? true
-                              :trusted-dac-anchors #{(:pub issuer)}}
-                     :subnet-read-fn (fn [] subnet-st)
-                     :current-epoch-fn (fn [] 10)
-                     :now-ms-fn (fn [] 20000)
-                     :meter-step-fn (fn [f] (let [box (volatile! nil)] (swap! meter-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                     :meter-read-fn (fn [] @meter-atom)
-                     :payment-ledger-step-fn (fn [f] (let [box (volatile! nil)] (swap! pl-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                     :payment-ledger-read-fn (fn [] @pl-atom)
+                     :config {:storage-metering-policy {:metering-mode :enforce :write-ech-per-kib 40 :read-ech-per-kib 25}
+                              :paid-reads-enabled? true :trusted-dac-anchors #{(:pub issuer)}}
+                     :subnet-read-fn #(do subnet-st) :current-epoch-fn #(do 10) :now-ms-fn #(do 20000)
+                     :meter-step-fn (step-a meter-atom) :meter-read-fn #(deref meter-atom)
+                     :payment-ledger-step-fn (step-a pl-atom) :payment-ledger-read-fn #(deref pl-atom)
                      :gw-wal-fn (fn [effs]
-                                  (let [kinds (set (keep #(get-in % [:record :kind]) effs))]
+                                  (let [ks (set (keep #(get-in % [:record :kind]) effs))]
                                     (cond
-                                      (and (= :fail-reserve @wal-mode) (contains? kinds :reserve))
-                                      {:ok? false :error :disk-io-reserve}
-                                      (and (= :fail-commit @wal-mode) (contains? kinds :commit))
-                                      {:ok? false :error :disk-io-commit}
+                                      (and (= :fail-reserve @wal-mode) (contains? ks :reserve)) {:ok? false :error :disk-io-reserve}
+                                      (and (= :fail-commit @wal-mode) (contains? ks :commit)) {:ok? false :error :disk-io-commit}
                                       :else {:ok? true})))
-                     :gw-sign-fn (fn [payload] (crypto/sign (:priv prov) payload))
-                     :resolve-cid-blob-fn (fn [cid]
-                                            (if-let [b (get @stored cid)]
-                                              {:ok? true :blob b}
-                                              {:ok? false :error :not-found}))
-                     :submit-event-fn (fn [_]
-                                        (when @throw-write?
-                                          (throw (ex-info "disk exploded" {:cause :io})))
-                                        {:ok? true :applied? true})
+                     :gw-sign-fn #(crypto/sign (:priv prov) %)
+                     :resolve-cid-blob-fn #(if-let [b (get @stored %)] {:ok? true :blob b} {:ok? false :error :not-found})
+                     :submit-event-fn (fn [_] (when @throw-write? (throw (ex-info "disk exploded" {:cause :io}))) {:ok? true :applied? true})
                      :dl-run-fn (fn [_ _] {:ok? true :data {:results [] :fuel-used 10} :charged-ech 0})}))
           mk-dl-req (fn [rid amt vseq]
-                      (let [q-body {:where []}]
-                        {:datalog q-body
-                         :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id
-                                                    :amt amt :rid rid :payload {:datalog q-body} :vseq vseq})}))]
+                      {:datalog {:where []}
+                       :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt amt :rid rid :payload {:datalog {:where []}} :vseq vseq})})]
 
       ;; 1. Vector H2: throwing inside submit-event-fn MUST release :active-leases cleanly!
       (reset! throw-write? true)
       (is (thrown? #?(:clj Throwable :cljs js/Error)
-                   ((:blob-put (:handlers (mk-ctx)))
-                    {:bytes (fressian/utf8->bytes "throw-blob")}
-                    {:sender (:pub caller) :req-id "bp-throw" :voucher (make-voucher dac 1 "n-throw")})))
-      (is (empty? (:active-leases @pl-atom)))
-      (is (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0)))
+                   ((:blob-put (:handlers (mk-ctx))) {:bytes (fressian/utf8->bytes "throw-blob")}
+                                                     {:sender (:pub caller) :req-id "bp-throw" :voucher (make-voucher dac 1 "n-throw")})))
+      (is (and (empty? (:active-leases @pl-atom)) (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0))))
       (reset! throw-write? false)
 
       ;; 2. Vector M1: in-flight gateway reserve with seq 5 blocks storage voucher with seq 5!
       (let [adm (admit-test-datalog-call
-                 @pl-atom
-                 {:sender (:pub caller)
-                  :req-id "dl-inflight-5"
-                  :payload {:datalog {:where []}}
-                  :current-epoch 10
-                  :now-ms 20000
-                  :channel-id dac-id
-                  :channel-cap 100
-                  :channel-raw-cap 100
-                  :channel-spent 0
-                  :channel-expiry-epoch 500
-                  :faucet-dac? false
-                  :payment (:payment (mk-dl-req "dl-inflight-5" 80 5))})
+                 @pl-atom {:sender (:pub caller) :req-id "dl-inflight-5" :payload {:datalog {:where []}} :current-epoch 10 :now-ms 20000
+                           :channel-id dac-id :channel-cap 100 :channel-raw-cap 100 :channel-spent 0 :channel-expiry-epoch 500 :faucet-dac? false
+                           :payment (:payment (mk-dl-req "dl-inflight-5" 80 5))})
             _ (reset! pl-atom (:gateway adm))
-            vchk-same-seq (server-ctx/verify-cross-stack-voucher-balance
-                           (make-voucher dac 5 "n-seq5") @pl-atom
-                           {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{} :op :blob-put :req-id "bp-5"})]
-        (is (not (:ok? vchk-same-seq)))
-        (is (= :voucher-replay (:reason vchk-same-seq)))
+            vchk (server-ctx/verify-cross-stack-voucher-balance
+                  (make-voucher dac 5 "n-seq5") @pl-atom
+                  {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{} :op :blob-put :req-id "bp-5"})
+            r-get ((:blob-get-chunk (:handlers (mk-ctx))) {:cid priv-cid :offset 0 :length 1024}
+                                                          {:sender (:pub caller) :req-id "get-over" :voucher (make-voucher dac 6 "n-get6")})]
+        (is (and (not (:ok? vchk)) (= :voucher-replay (:reason vchk))
+                 (not (:ok? r-get)) (= :storage-voucher-insufficient (:error r-get))))
 
-        ;; 3. Vector H1 + Prism L1: read (:blob-get-chunk, 25 ECH) sees 80 ECH active gateway reserve (only 20 ECH left!) -> FAILS CLOSED!
-        (let [r-get ((:blob-get-chunk (:handlers (mk-ctx)))
-                     {:cid priv-cid :offset 0 :length 1024}
-                     {:sender (:pub caller) :req-id "get-over" :voucher (make-voucher dac 6 "n-get6")})]
-          (is (not (:ok? r-get)))
-          (is (= :storage-voucher-insufficient (:error r-get))))
+        ;; 3b. Axiom L2: :datalog-query remaining-balance deducts active gateway reserve
+        (let [r-dl-over ((:datalog-query (:handlers (mk-ctx))) (mk-dl-req "dl-over-rem" 25 6) {:sender (:pub caller) :req-id "dl-over-rem"})]
+          (is (and (not (:ok? r-dl-over)) (= :rpc-insufficient-balance (:error r-dl-over)))))
+        (reset! pl-atom (:gateway (complete-test-datalog-call
+                                   @pl-atom {:lease-id (:lease-id adm) :lease-generation (:lease-generation adm)
+                                             :service-generation (:service-generation adm) :ok? false :error :test-release :now-ms 20001 :current-epoch 10}))))
 
-        ;; 3b. Axiom L2: :datalog-query remaining-balance deducts active gateway reserve (100 - 80 = 20, so a 25 ECH request fails closed on insufficient balance, NOT over-admitting)
-        (let [r-dl-over ((:datalog-query (:handlers (mk-ctx)))
-                         (mk-dl-req "dl-over-rem" 25 6)
-                         {:sender (:pub caller) :req-id "dl-over-rem"})]
-          (is (not (:ok? r-dl-over)))
-          (is (= :rpc-insufficient-balance (:error r-dl-over))))
+      ;; 3c. Axiom L1: malformed non-numeric :offset / :length in :blob-get-chunk fails cleanly
+      (doseq [[rid req] [["get-bad-off" {:cid priv-cid :offset "bad" :length 1024}]
+                         ["get-bad-len" {:cid priv-cid :offset 0 :length "bad"}]]
+              :let [r ((:blob-get-chunk (:handlers (mk-ctx))) req {:sender (:pub caller) :req-id rid})]]
+        (is (and (not (:ok? r)) (= :invalid-chunk-range (:error r)))))
 
-        ;; Release gateway in-flight lease before WAL tests
-        (let [rel (complete-test-datalog-call
-                   @pl-atom {:lease-id (:lease-id adm)
-                             :lease-generation (:lease-generation adm)
-                             :service-generation (:service-generation adm)
-                             :ok? false :error :test-release :now-ms 20001 :current-epoch 10})]
-          (reset! pl-atom (:gateway rel))))
-
-      ;; 3c. Axiom L1: malformed non-numeric :offset / :length in :blob-get-chunk fails cleanly with :invalid-chunk-range (no ClassCastException)
-      (let [r-bad-off ((:blob-get-chunk (:handlers (mk-ctx)))
-                       {:cid priv-cid :offset "bad" :length 1024}
-                       {:sender (:pub caller) :req-id "get-bad-off"})
-            r-bad-len ((:blob-get-chunk (:handlers (mk-ctx)))
-                       {:cid priv-cid :offset 0 :length "bad"}
-                       {:sender (:pub caller) :req-id "get-bad-len"})]
-        (is (not (:ok? r-bad-off)))
-        (is (= :invalid-chunk-range (:error r-bad-off)))
-        (is (not (:ok? r-bad-len)))
-        (is (= :invalid-chunk-range (:error r-bad-len))))
-
-      ;; 4. Vector M2 (reserve WAL failure): fails closed :rpc-wal-write-failed AND releases active reserve!
+      ;; 4 & 5. Vector M2 (reserve & commit WAL failures): fail closed :rpc-wal-write-failed
       (reset! wal-mode :fail-reserve)
-      (let [r-wal-res ((:datalog-query (:handlers (mk-ctx)))
-                       (mk-dl-req "dl-wal-r" 20 7)
-                       {:sender (:pub caller) :req-id "dl-wal-r"})]
-        (is (not (:ok? r-wal-res)))
-        (is (= :rpc-wal-write-failed (:error r-wal-res)))
-        (is (empty? (:active-leases @pl-atom))))
-
-      ;; 5. Vector M2 (commit WAL failure): fails closed :rpc-wal-write-failed WITHOUT returning un-fsynced receipt!
+      (let [r ((:datalog-query (:handlers (mk-ctx))) (mk-dl-req "dl-wal-r" 20 7) {:sender (:pub caller) :req-id "dl-wal-r"})]
+        (is (and (not (:ok? r)) (= :rpc-wal-write-failed (:error r)) (empty? (:active-leases @pl-atom)))))
       (reset! wal-mode :fail-commit)
-      (let [r-wal-com ((:datalog-query (:handlers (mk-ctx)))
-                       (mk-dl-req "dl-wal-c" 20 8)
-                       {:sender (:pub caller) :req-id "dl-wal-c"})]
-        (is (not (:ok? r-wal-com)))
-        (is (= :rpc-wal-write-failed (:error r-wal-com)))
-        (is (nil? (:settlement-receipt r-wal-com)))))))
+      (let [r ((:datalog-query (:handlers (mk-ctx))) (mk-dl-req "dl-wal-c" 20 8) {:sender (:pub caller) :req-id "dl-wal-c"})]
+        (is (and (not (:ok? r)) (= :rpc-wal-write-failed (:error r)) (nil? (:settlement-receipt r))))))))
 
 ;; =============================================================================
 ;; Graduated from p6_2a_type_table_hop_and_msgid_test.cljc
@@ -1694,47 +1612,26 @@
   (let [prov (pqc/default-mldsa65-provider)
         kp (pqc/mldsa65-keygen prov)
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
-    {:signer {:signer-alg :mldsa65
-              :signer-pk (:public-key kp)
-              :signer-sk (:private-key kp)
-              :principal-id pid}
-     :principal-id pid
-     :provider prov}))
+    {:signer {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}
+     :principal-id pid :provider prov}))
 
 (defn- sample-envelope
   ([fam] (sample-envelope fam {}))
   ([fam extra]
-   (let [base
-         (case fam
-           :rpc/call
-           {:v 2 :t :rpc/call :id "rpc-1" :net test-net :to {:kind :peer :id "p1"}
-            :body {:id "rpc-1" :op :ping :payload {}}}
-           :rpc/reply
-           {:v 2 :t :rpc/reply :id "rep-1" :net test-net :to {:kind :peer :id "p1"}
-            :body {:in-reply-to "rpc-1" :op :ping :ok? true :data {:pong true}}}
-           :tx/intent
-           {:v 2 :t :tx/intent :id "tx-1" :net test-net :to {:kind :validator :id "v1"}
-            :body {:tx-id "tx-1" :sender "s1" :ops [{:op :noop}] :nonce 1}}
-           :record/put
-           {:v 2 :t :record/put :id "rec-1" :net test-net :to {:kind :subnet :id "sub1"}
-            :body {:subnet "sub1" :path "p/1" :seq 1 :target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
-           :gossip/msg
-           (let [gbody {:hello "world"}
-                 gid (env2/canonical-gossip-content-id gbody)]
-             {:v 2 :t :gossip/msg :id gid :net test-net :to {:kind :subnet :id "sub1"}
-              :body {:subnet "sub1" :msg-id gid :seq 1 :body gbody}})
-           :session/msg
-           {:v 2 :t :session/msg :id "ses-1" :net test-net :to {:kind :peer :id "p1"}
-            :body {:session-id "s1" :counter 0 :ciphertext "abcd"}}
-           :cas/chunk
-           (let [raw (fressian/utf8->bytes "hello-cas")
-                 cid (basalt/bytes->hex (crypto/sha256 raw))]
-             {:v 2 :t :cas/chunk :id "cas-1" :net test-net :to {:kind :peer :id "p1"}
-              :body {:cid cid :offset 0 :bytes raw}})
-           :chain/consensus
-           {:v 2 :t :chain/consensus :id "con-1" :net test-net :to {:kind :validator :id "v1"}
-            :body {:epoch 1 :view 0 :kind :proposal :block-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}})]
-     (merge base extra))))
+   (let [gbody {:hello "world"} gid (env2/canonical-gossip-content-id gbody)
+         raw (fressian/utf8->bytes "hello-cas") cid (basalt/bytes->hex (crypto/sha256 raw))
+         mk (fn [id to body] {:v 2 :t fam :id id :net test-net :to to :body body})]
+     (merge
+      (case fam
+        :rpc/call (mk "rpc-1" {:kind :peer :id "p1"} {:id "rpc-1" :op :ping :payload {}})
+        :rpc/reply (mk "rep-1" {:kind :peer :id "p1"} {:in-reply-to "rpc-1" :op :ping :ok? true :data {:pong true}})
+        :tx/intent (mk "tx-1" {:kind :validator :id "v1"} {:tx-id "tx-1" :sender "s1" :ops [{:op :noop}] :nonce 1})
+        :record/put (mk "rec-1" {:kind :subnet :id "sub1"} {:subnet "sub1" :path "p/1" :seq 1 :target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        :gossip/msg (mk gid {:kind :subnet :id "sub1"} {:subnet "sub1" :msg-id gid :seq 1 :body gbody})
+        :session/msg (mk "ses-1" {:kind :peer :id "p1"} {:session-id "s1" :counter 0 :ciphertext "abcd"})
+        :cas/chunk (mk "cas-1" {:kind :peer :id "p1"} {:cid cid :offset 0 :bytes raw})
+        :chain/consensus (mk "con-1" {:kind :validator :id "v1"} {:epoch 1 :view 0 :kind :proposal :block-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}))
+      extra))))
 
 (deftest protocol-skew-policy-and-type-table-test
   (testing "All 17 canonical skew policy entries match exact legacy numeric values"
@@ -1756,160 +1653,100 @@
                     :datalog/max-advisory-clock-skew-ms     600000
                     :grant/legacy-max-future-skew-epochs    2
                     :validator-quorum/inband-max-epoch-skew 2}]
-      (is (= 17 (count pol)))
-      (is (= expected pol))
-      (is (map? pol))
-      ;; Re-bound legacy named defs preserve exact numeric values
-      (is (= 64 tracker/default-max-chain-epoch-skew))
-      (is (= 120 hub-pers/default-max-offer-epoch-skew))
-      (is (= 120 relay/default-max-poll-skew-epochs))
-      (is (= 60 core-storage/default-transport-skew-epochs))
-      (is (= 300000 data/default-pointer-skew-ms))
-      (is (= 60000 data/acme-pointer-skew-ms))
-      (is (= 300000 core-infra/http-blob-auth-max-skew-ms))
-      (is (= 180 core-infra/http-blob-auth-max-skew-epochs))
-      (is (= 300000 core-infra/http-read-auth-max-skew-ms))
-      (is (= 180 core-infra/http-read-auth-max-skew-epochs))
-      (is (= 120000 disco/default-skew-tolerance-ms))
-      (is (= 30 peer-rpc/default-max-epoch-skew))
-      (is (= 600000 (:max-advisory-clock-skew-ms cap-datalog/default-datalog-limits)))))
+      (is (and (= 17 (count pol)) (= expected pol) (map? pol)))
+      (doseq [[e a] [[64 tracker/default-max-chain-epoch-skew] [120 hub-pers/default-max-offer-epoch-skew]
+                     [120 relay/default-max-poll-skew-epochs] [60 core-storage/default-transport-skew-epochs]
+                     [300000 data/default-pointer-skew-ms] [60000 data/acme-pointer-skew-ms]
+                     [300000 core-infra/http-blob-auth-max-skew-ms] [180 core-infra/http-blob-auth-max-skew-epochs]
+                     [300000 core-infra/http-read-auth-max-skew-ms] [180 core-infra/http-read-auth-max-skew-epochs]
+                     [120000 disco/default-skew-tolerance-ms] [30 peer-rpc/default-max-epoch-skew]
+                     [600000 (:max-advisory-clock-skew-ms cap-datalog/default-datalog-limits)]]]
+        (is (= e a)))))
 
   (testing "envelope-v2-type-table exposes all 6 policy fields for all 8 envelope families"
     (is (= 8 (count env2/envelope-v2-type-table)))
     (doseq [[fam spec] env2/envelope-v2-type-table]
-      (is (pos-int? (:max-skew-epochs spec)) (str fam " missing pos-int :max-skew-epochs"))
-      (is (pos-int? (:max-skew-ms spec)) (str fam " missing pos-int :max-skew-ms"))
-      (is (map? (:window spec)) (str fam " missing :window policy map"))
-      (is (map? (:rate spec)) (str fam " missing :rate policy map"))
-      (is (keyword? (:admission spec)) (str fam " missing :admission keyword"))
-      (is (pos-int? (:max-hops spec)) (str fam " missing pos-int :max-hops")))))
+      (is (and (pos-int? (:max-skew-epochs spec)) (pos-int? (:max-skew-ms spec))
+               (map? (:window spec)) (map? (:rate spec))
+               (keyword? (:admission spec)) (pos-int? (:max-hops spec)))
+          (str fam " missing policy fields")))))
 
 (deftest advance-hop-and-validation-test
   (testing "N-1 wire compat: default envelopes do NOT carry :hop or :max-hops"
     (let [env (sample-envelope :rpc/call)]
-      (is (not (contains? env :hop)))
-      (is (not (contains? env :max-hops)))
-      (is (:ok? (env2/validate-envelope-v2 env)))))
+      (is (and (not (contains? env :hop)) (not (contains? env :max-hops)) (:ok? (env2/validate-envelope-v2 env))))))
 
   (testing "advance-hop defaults :hop to 0 and :max-hops from type-table, increments cleanly, fails closed at limit"
     (let [env (sample-envelope :rpc/call)
           fam-limit (:max-hops (get env2/envelope-v2-type-table :rpc/call))
-          step1 (env2/advance-hop env)]
-      (is (:ok? step1))
-      (is (= 1 (:hop step1)))
-      (is (= fam-limit (:max-hops step1)))
-      (is (= 1 (get-in step1 [:envelope :hop])))
-      ;; Advance to limit
-      (let [at-limit (assoc env :hop fam-limit)
-            blocked (env2/advance-hop at-limit)]
-        (is (false? (:ok? blocked)))
-        (is (= :env2-hop-limit-exceeded (:error blocked)))
-        (is (= :fx/diagnose (get-in blocked [:diagnose :fx/type])))
-        (is (= :env2-hop-limit-exceeded (get-in blocked [:diagnose :code])))
-        (is (= :fx/diagnose (get-in blocked [:effects 0 :fx/type]))))))
+          step1 (env2/advance-hop env)
+          blocked (env2/advance-hop (assoc env :hop fam-limit))]
+      (is (and (:ok? step1) (= 1 (:hop step1)) (= fam-limit (:max-hops step1)) (= 1 (get-in step1 [:envelope :hop]))))
+      (is (and (false? (:ok? blocked)) (= :env2-hop-limit-exceeded (:error blocked))
+               (= :fx/diagnose (get-in blocked [:diagnose :fx/type]))
+               (= :env2-hop-limit-exceeded (get-in blocked [:diagnose :code]))
+               (= :fx/diagnose (get-in blocked [:effects 0 :fx/type]))))))
 
   (testing "advance-hop respects explicit :max-hops and rejects invalid :hop / :max-hops"
-    (let [env (sample-envelope :gossip/msg {:max-hops 2})
-          r1 (env2/advance-hop env)
+    (let [r1 (env2/advance-hop (sample-envelope :gossip/msg {:max-hops 2}))
           r2 (env2/advance-hop (:envelope r1))
           r3 (env2/advance-hop (:envelope r2))]
-      (is (= 1 (:hop r1)))
-      (is (= 2 (:hop r2)))
-      (is (false? (:ok? r3)))
-      (is (= :env2-hop-limit-exceeded (:error r3))))
-
-    (doseq [bad-hop [-1 "1" 1.5 :zero]]
-      (let [res (env2/advance-hop (sample-envelope :rpc/call {:hop bad-hop}))]
-        (is (false? (:ok? res)) (str "Expected failure for :hop " bad-hop))
-        (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))
-      (is (false? (:ok? (env2/validate-envelope-v2 (sample-envelope :rpc/call {:hop bad-hop}))))))
-
-    (doseq [bad-max [0 -2 "4" 999]]
-      (let [res (env2/advance-hop (sample-envelope :rpc/call {:max-hops bad-max}))]
-        (is (false? (:ok? res)) (str "Expected failure for :max-hops " bad-max))
-        (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))
-      (is (false? (:ok? (env2/validate-envelope-v2 (sample-envelope :rpc/call {:max-hops bad-max}))))))))
+      (is (and (= 1 (:hop r1)) (= 2 (:hop r2)) (false? (:ok? r3)) (= :env2-hop-limit-exceeded (:error r3)))))
+    (doseq [[k bads] [[:hop [-1 "1" 1.5 :zero]] [:max-hops [0 -2 "4" 999]]]
+            v bads
+            :let [env (sample-envelope :rpc/call {k v}) res (env2/advance-hop env)]]
+      (is (and (false? (:ok? res)) (= :fx/diagnose (get-in res [:diagnose :fx/type]))
+               (false? (:ok? (env2/validate-envelope-v2 env))))
+          (str "Expected failure for " k " " v)))))
 
 (deftest signature-preservation-across-hops-test
   (let [{:keys [signer provider]} (make-mldsa65-signer)
-        env (sample-envelope :gossip/msg {:max-hops 4})
-        signed-res (env2/sign-envelope-v2 env signer {:dsa-provider provider})
-        signed (:envelope signed-res)]
-    (is (:ok? signed-res))
-    (is (not (contains? signed :hop)) "Signing must not auto-emit :hop")
-    (is (= 4 (:max-hops signed)))
-    (testing "Advancing hop 1..3 times preserves ML-DSA-65 verification"
-      (loop [cur signed
-             n 1]
-        (when (<= n 3)
-          (let [adv (env2/advance-hop cur)
-                ver (env2/verify-envelope-v2 (:envelope adv) {:dsa-provider provider})]
-            (is (:ok? adv) (str "advance-hop failed at hop " n))
-            (is (= n (:hop adv)))
-            (is (:ok? ver) (str "verify-envelope-v2 failed after hop " n ": " (:error ver)))
-            (recur (:envelope adv) (inc n))))))
-    (testing "Mutating :max-hops FAILS ML-DSA-65 signature verification"
-      (let [tampered (assoc signed :max-hops 5)
-            ver (env2/verify-envelope-v2 tampered {:dsa-provider provider})]
-        (is (false? (:ok? ver)) "Mutating :max-hops must invalidate signature")))))
+        sres (env2/sign-envelope-v2 (sample-envelope :gossip/msg {:max-hops 4}) signer {:dsa-provider provider})
+        signed (:envelope sres)]
+    (is (and (:ok? sres) (not (contains? signed :hop)) (= 4 (:max-hops signed))))
+    (loop [cur signed n 1]
+      (when (<= n 3)
+        (let [adv (env2/advance-hop cur) ver (env2/verify-envelope-v2 (:envelope adv) {:dsa-provider provider})]
+          (is (and (:ok? adv) (= n (:hop adv)) (:ok? ver)) (str "hop " n))
+          (recur (:envelope adv) (inc n)))))
+    (is (false? (:ok? (env2/verify-envelope-v2 (assoc signed :max-hops 5) {:dsa-provider provider}))))))
 
 (deftest envelope-v2-msg-id-test
   (let [{:keys [signer provider]} (make-mldsa65-signer)
-        env (sample-envelope :rpc/call {:max-hops 3})
-        signed (:envelope (env2/sign-envelope-v2 env signer {:dsa-provider provider}))
+        signed (:envelope (env2/sign-envelope-v2 (sample-envelope :rpc/call {:max-hops 3}) signer {:dsa-provider provider}))
         mid (env2/envelope-v2-msg-id signed)
-        expected-sha (str/lower-case
-                      (basalt/bytes->hex
-                       (crypto/sha256 (:bytes (env2/envelope-v2-signing-bytes signed)))))]
-    (is (string? mid))
-    (is (some? (re-matches #"^[0-9a-f]{64}$" mid)))
-    (is (= expected-sha mid))
-    (is (= mid (env2/envelope-v2-msg-id (assoc signed :hop 3 :proof {:fake 1}))))
-    (let [ver (env2/verify-envelope-v2 signed {:dsa-provider provider})]
-      (is (:ok? ver))
-      (is (= mid (:msg-id ver)))
-      (is (= "rpc-1" (get-in ver [:envelope :id])) "Legacy :id preserved (dual-accept)"))))
+        exp (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes (env2/envelope-v2-signing-bytes signed)))))
+        ver (env2/verify-envelope-v2 signed {:dsa-provider provider})]
+    (is (and (string? mid) (some? (re-matches #"^[0-9a-f]{64}$" mid)) (= exp mid)
+             (= mid (env2/envelope-v2-msg-id (assoc signed :hop 3 :proof {:fake 1})))
+             (:ok? ver) (= mid (:msg-id ver)) (= "rpc-1" (get-in ver [:envelope :id]))))))
 
 (defspec ^{:fast true
            :doc "envelope-v2-msg-id is deterministic 64-hex SHA-256 of signing bytes and strictly invariant to :hop and :proof."}
   prop-msg-id-invariant-to-hop-and-proof 25
   (prop/for-all [fam (gen/elements [:rpc/call :rpc/reply :tx/intent :record/put :gossip/msg :session/msg :cas/chunk])
-                 hop1 (gen/choose 0 4)
-                 hop2 (gen/choose 0 4)
-                 fake-sig gen/string-alphanumeric]
+                 hop1 (gen/choose 0 4) hop2 (gen/choose 0 4) fake-sig gen/string-alphanumeric]
                 (let [env (sample-envelope fam {:hop hop1})
-                      mutated (assoc env :hop hop2 :proof {:alg :fake :sig fake-sig})
-                      mid1 (env2/envelope-v2-msg-id env)
-                      mid2 (env2/envelope-v2-msg-id mutated)
-                      sb (:bytes (env2/envelope-v2-signing-bytes env))
-                      expected (basalt/bytes->hex (crypto/sha256 sb))]
-                  (and (= mid1 mid2)
-                       (= mid1 expected)
+                      mid1 (env2/envelope-v2-msg-id env)]
+                  (and (= mid1 (env2/envelope-v2-msg-id (assoc env :hop hop2 :proof {:alg :fake :sig fake-sig})))
+                       (= mid1 (basalt/bytes->hex (crypto/sha256 (:bytes (env2/envelope-v2-signing-bytes env)))))
                        (some? (re-matches #"^[0-9a-f]{64}$" mid1))))))
 
 (defspec ^{:fast true
            :doc "advance-hop increments :hop up to :max-hops while preserving ML-DSA-65 verification & :msg-id, then fails closed with :env2-hop-limit-exceeded."}
   prop-advance-hop-preserves-sig-and-fails-closed 10
-  (prop/for-all [fam (gen/elements [:rpc/call :tx/intent :gossip/msg :session/msg])
-                 max-h (gen/choose 1 4)]
+  (prop/for-all [fam (gen/elements [:rpc/call :tx/intent :gossip/msg :session/msg]) max-h (gen/choose 1 4)]
                 (let [{:keys [signer provider]} (make-mldsa65-signer)
-                      env (sample-envelope fam {:max-hops max-h})
-                      signed (:envelope (env2/sign-envelope-v2 env signer {:dsa-provider provider}))
+                      signed (:envelope (env2/sign-envelope-v2 (sample-envelope fam {:max-hops max-h}) signer {:dsa-provider provider}))
                       orig-mid (env2/envelope-v2-msg-id signed)]
-                  (loop [cur signed
-                         h 0]
+                  (loop [cur signed h 0]
                     (let [adv (env2/advance-hop cur)]
                       (if (< h max-h)
                         (let [ver (env2/verify-envelope-v2 (:envelope adv) {:dsa-provider provider})]
-                          (if (and (:ok? adv)
-                                   (= (inc h) (:hop adv))
-                                   (:ok? ver)
-                                   (= orig-mid (:msg-id ver)))
+                          (if (and (:ok? adv) (= (inc h) (:hop adv)) (:ok? ver) (= orig-mid (:msg-id ver)))
                             (recur (:envelope adv) (inc h))
                             false))
-                        (and (false? (:ok? adv))
-                             (= :env2-hop-limit-exceeded (:error adv))
-                             (= :fx/diagnose (get-in adv [:diagnose :fx/type])))))))))
+                        (and (false? (:ok? adv)) (= :env2-hop-limit-exceeded (:error adv)) (= :fx/diagnose (get-in adv [:diagnose :fx/type])))))))))
 
 ;; =============================================================================
 ;; Graduated from p6a_envelope_rule5_hygiene_test.cljc
@@ -1917,161 +1754,78 @@
 
 (defn- deterministic-bytes
   [seed-offset n]
-  #?(:clj (let [bs (byte-array n)]
-            (dotimes [i n] (aset bs i (unchecked-byte (mod (+ seed-offset (* i 17)) 256))))
-            bs)
-     :cljs (let [bs (js/Uint8Array. n)]
-             (dotimes [i n] (aset bs i (mod (+ seed-offset (* i 17)) 256)))
-             bs)))
+  (let [xs (map #(mod (+ seed-offset (* % 17)) 256) (range n))]
+    #?(:clj (byte-array (map unchecked-byte xs))
+       :cljs (js/Uint8Array.from (clj->js xs)))))
 
 (defn- p6a-make-mldsa65-signer
   [seed-offset]
-  (let [prov (pqc/default-mldsa65-provider)
-        ed-kp (crypto/generate-keypair (deterministic-bytes (+ seed-offset 100) 32))
-        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
-        bundle (kp/build-v0-to-mldsa65-rotation-bundle
-                {:ed25519-pubkey-hex ed-pub-hex
-                 :ed25519-privkey-bytes (:private ed-kp)
-                 :mldsa65-seed-bytes (deterministic-bytes seed-offset 32)
-                 :epoch 240750}
-                prov)]
-    {:signer-alg :mldsa65
-     :signer-pk (:public-key bundle)
-     :signer-sk (:private-key bundle)
-     :principal-id (:principal-id bundle)}))
+  (let [ed-kp (crypto/generate-keypair (deterministic-bytes (+ seed-offset 100) 32))
+        b (kp/build-v0-to-mldsa65-rotation-bundle
+           {:ed25519-pubkey-hex (basalt/bytes->hex (:public ed-kp)) :ed25519-privkey-bytes (:private ed-kp)
+            :mldsa65-seed-bytes (deterministic-bytes seed-offset 32) :epoch 240750}
+           (pqc/default-mldsa65-provider))]
+    {:signer-alg :mldsa65 :signer-pk (:public-key b) :signer-sk (:private-key b) :principal-id (:principal-id b)}))
 
 (defn- nested-vec
   "Builds a deeply nested vector of depth `d` to trigger Fressian `:wire-depth-exceeded`."
   [d]
-  (loop [i 0 v [:leaf]]
-    (if (< i d)
-      (recur (inc i) [v])
-      v)))
+  (nth (iterate vector [:leaf]) d))
 
 (deftest n12-relay-v2-resolution-and-bounded-decode-test
   (let [signer (p6a-make-mldsa65-signer 11)
         ed-kp (crypto/generate-keypair (deterministic-bytes 12 32))
         ed-pub-hex (basalt/bytes->hex (:public ed-kp))
-        st0 (relay/init-relay-state {:min-signaling-burn 0})]
+        st0 (relay/init-relay-state {:min-signaling-burn 0})
+        wrap-g (fn [id payload]
+                 (core-mesh/wrap-agent-event-detailed
+                  {:type :receive-gossip :subnet-id "devnet.bitecho.org"
+                   :message {:id id :subnet-id "devnet.bitecho.org" :burn-amount 0 :payload payload}}
+                  ed-pub-hex (:private ed-kp) nil {:mldsa65-signer signer :envelope-v2-emit? true}))
+        depth-fail? (fn [r]
+                      (and (false? (:ok? r)) (= :wire-depth-exceeded (:error r))
+                           (= 1 (get-in r [:state :diagnostics :rejected]))
+                           (= 1 (get-in r [:state :diagnostics :wire-depth-exceeded]))
+                           (boolean (some #(and (= :fx/diagnose (:fx/type %)) (= :wire-depth-exceeded (:reason %))) (:effects r)))))]
     (testing "v2-ok? resolves ev-type, gossip-msg, raw-inner-payload, and inner-type from (:envelope inbound)"
-      (let [inner-payload (fressian/encode-wire {:bitecho/type :p2p-broadcast
-                                                 :type :p2p-broadcast
-                                                 :subnet-id "devnet.bitecho.org"
-                                                 :body "hello-p6a"})
-            gossip-ev {:type :receive-gossip
-                       :subnet-id "devnet.bitecho.org"
-                       :message {:id "gossip-p6a-1"
-                                 :subnet-id "devnet.bitecho.org"
-                                 :burn-amount 0
-                                 :payload inner-payload}}
-            wrapped (core-mesh/wrap-agent-event-detailed
-                     gossip-ev ed-pub-hex (:private ed-kp) nil
-                     {:mldsa65-signer signer :envelope-v2-emit? true})
-            _ (is (true? (:ok? wrapped)))
-            wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
-            res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes wire-bs :now-ms 1796942000000})]
-        (is (true? (:ok? res)) (pr-str res))
-        (is (some #(= :forward-to-validators (:op %)) (:effects res)))))
+      (let [w (wrap-g "gossip-p6a-1" (fressian/encode-wire {:bitecho/type :p2p-broadcast :type :p2p-broadcast :subnet-id "devnet.bitecho.org" :body "hello-p6a"}))
+            res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w)) :now-ms 1796942000000})]
+        (is (and (true? (:ok? w)) (true? (:ok? res)) (some #(= :forward-to-validators (:op %)) (:effects res))) (pr-str res))))
 
-    (testing "Outer wire bytes exceeding Fressian depth bounds fail closed with :diagnose + diagnostics bump"
-      (let [bomb-bs (fressian/encode-wire (nested-vec 70))
-            res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes bomb-bs :now-ms 1796942000001})]
-        (is (false? (:ok? res)))
-        (is (= :wire-depth-exceeded (:error res)))
-        (is (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :wire-depth-exceeded (:reason %)))
-                  (:effects res)))
-        (is (= 1 (get-in res [:state :diagnostics :rejected])))
-        (is (= 1 (get-in res [:state :diagnostics :wire-depth-exceeded])))))
-
-    (testing "Inner gossip raw-inner-payload exceeding Fressian bounds fails closed with :diagnose + diagnostics bump"
-      (let [inner-bomb (fressian/encode-wire (nested-vec 70))
-            gossip-ev {:type :receive-gossip
-                       :subnet-id "devnet.bitecho.org"
-                       :message {:id "gossip-p6a-bomb"
-                                 :subnet-id "devnet.bitecho.org"
-                                 :burn-amount 0
-                                 :payload inner-bomb}}
-            wrapped (core-mesh/wrap-agent-event-detailed
-                     gossip-ev ed-pub-hex (:private ed-kp) nil
-                     {:mldsa65-signer signer :envelope-v2-emit? true})
-            _ (is (true? (:ok? wrapped)))
-            wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
-            res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes wire-bs :now-ms 1796942000002})]
-        (is (false? (:ok? res)))
-        (is (= :wire-depth-exceeded (:error res)))
-        (is (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :wire-depth-exceeded (:reason %)))
-                  (:effects res)))
-        (is (= 1 (get-in res [:state :diagnostics :rejected])))
-        (is (= 1 (get-in res [:state :diagnostics :wire-depth-exceeded])))))
+    (testing "Outer and inner wire bytes exceeding Fressian depth bounds fail closed with :diagnose + diagnostics bump"
+      (let [bomb (fressian/encode-wire (nested-vec 70))
+            w (wrap-g "gossip-p6a-bomb" bomb)]
+        (is (true? (:ok? w)))
+        (is (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes bomb :now-ms 1796942000001})))
+        (is (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w)) :now-ms 1796942000002})))))
 
     (testing "Generative N12: excessive nesting depth in outer or inner wire bytes always fails closed with counted :diagnose"
       (let [res (tc/quick-check
                  10
-                 (prop/for-all [depth (gen/choose 65 80)
-                                inner? gen/boolean]
+                 (prop/for-all [depth (gen/choose 65 80) inner? gen/boolean]
                                (let [bomb (fressian/encode-wire (nested-vec depth))
-                                     wire-bs (if inner?
-                                               (let [w (core-mesh/wrap-agent-event-detailed
-                                                        {:type :receive-gossip
-                                                         :subnet-id "devnet.bitecho.org"
-                                                         :message {:id (str "g-" depth)
-                                                                   :subnet-id "devnet.bitecho.org"
-                                                                   :burn-amount 0
-                                                                   :payload bomb}}
-                                                        ed-pub-hex (:private ed-kp) nil
-                                                        {:mldsa65-signer signer :envelope-v2-emit? true})]
-                                                 (core-mesh/encode-agent-envelope-wire (:envelope w)))
-                                               bomb)
-                                     out (relay/reduce-relay st0 {:type :relay-submit
-                                                                  :wire-bytes wire-bs
-                                                                  :now-ms 1796942000010})]
-                                 (and (false? (:ok? out))
-                                      (= :wire-depth-exceeded (:error out))
-                                      (= 1 (get-in out [:state :diagnostics :rejected]))
-                                      (= 1 (get-in out [:state :diagnostics :wire-depth-exceeded]))
-                                      (some #(and (= :fx/diagnose (:fx/type %))
-                                                  (= :wire-depth-exceeded (:reason %)))
-                                            (:effects out))))))]
+                                     wire-bs (if inner? (core-mesh/encode-agent-envelope-wire (:envelope (wrap-g (str "g-" depth) bomb))) bomb)]
+                                 (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes wire-bs :now-ms 1796942000010})))))]
         (is (:pass? res) (pr-str res))))))
 
 (deftest n9-principal-rotate-fail-closed-and-detailed-wrap-test
   (let [ed-kp (crypto/generate-keypair (deterministic-bytes 21 32))
         ed-pub-hex (basalt/bytes->hex (:public ed-kp))
-        prov (pqc/default-mldsa65-provider)
         bundle (kp/build-v0-to-mldsa65-rotation-bundle
-                {:ed25519-pubkey-hex ed-pub-hex
-                 :ed25519-privkey-bytes (:private ed-kp)
-                 :mldsa65-seed-bytes (deterministic-bytes 22 32)
-                 :epoch 240750}
-                prov)
-        signer {:signer-alg :mldsa65
-                :signer-pk (:public-key bundle)
-                :signer-sk (:private-key bundle)
-                :principal-id (:principal-id bundle)}]
+                {:ed25519-pubkey-hex ed-pub-hex :ed25519-privkey-bytes (:private ed-kp)
+                 :mldsa65-seed-bytes (deterministic-bytes 22 32) :epoch 240750}
+                (pqc/default-mldsa65-provider))
+        signer {:signer-alg :mldsa65 :signer-pk (:public-key bundle) :signer-sk (:private-key bundle) :principal-id (:principal-id bundle)}
+        fail-rot? #(and (false? (:ok? %)) (nil? (:envelope %)) (map? (:diagnose %)))]
     (testing "build-principal-rotate-envelope without :mldsa65-signer fails closed (no v1 fallback) with :diagnose"
-      (let [r4 (hub-dispatch/build-principal-rotate-envelope
-                ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle))
-            r5 (hub-dispatch/build-principal-rotate-envelope
-                ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle) {})]
-        (is (false? (:ok? r4)))
-        (is (nil? (:envelope r4)))
-        (is (map? (:diagnose r4)))
-        (is (false? (:ok? r5)))
-        (is (nil? (:envelope r5)))
-        (is (map? (:diagnose r5)))))
+      (is (fail-rot? (hub-dispatch/build-principal-rotate-envelope ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle))))
+      (is (fail-rot? (hub-dispatch/build-principal-rotate-envelope ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle) {}))))
 
     (testing "build-principal-rotate-envelope with :mldsa65-signer succeeds with :v 2 envelope"
-      (let [r (hub-dispatch/build-principal-rotate-envelope
-               ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle)
-               {:mldsa65-signer signer})]
-        (is (true? (:ok? r)))
-        (is (= :v2 (:wire-version r)))
-        (is (= 2 (get-in r [:envelope :v])))
-        (let [u (core-mesh/unwrap-authenticated-agent-event-detailed (:envelope r))]
-          (is (true? (:ok? u)))
-          (is (= :principal-rotate (get-in u [:event :type]))))))
+      (let [r (hub-dispatch/build-principal-rotate-envelope ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle) {:mldsa65-signer signer})
+            u (core-mesh/unwrap-authenticated-agent-event-detailed (:envelope r))]
+        (is (and (true? (:ok? r)) (= :v2 (:wire-version r)) (= 2 (get-in r [:envelope :v]))
+                 (true? (:ok? u)) (= :principal-rotate (get-in u [:event :type]))))))
 
     (testing "Generative N9: any opts without :mldsa65-signer/:signer fails closed with :diagnose"
       (let [res (tc/quick-check
@@ -2079,12 +1833,7 @@
                  (prop/for-all [sub (gen/elements ["devnet.bitecho.org" "global" "bitecho.org/dev"])
                                 extra-k (gen/elements [:foo :bar :net-uri])
                                 extra-v (gen/elements [nil "devnet.bitecho.org" 123])]
-                               (let [out (hub-dispatch/build-principal-rotate-envelope
-                                          ed-pub-hex (:private ed-kp) sub (:record bundle)
-                                          {extra-k extra-v})]
-                                 (and (false? (:ok? out))
-                                      (nil? (:envelope out))
-                                      (map? (:diagnose out))))))]
+                               (fail-rot? (hub-dispatch/build-principal-rotate-envelope ed-pub-hex (:private ed-kp) sub (:record bundle) {extra-k extra-v}))))]
         (is (:pass? res) (pr-str res))))))
 
 (deftest r5-unwrap-detailed-and-callers-test
@@ -2099,41 +1848,21 @@
         v1-agent-frame {:agent-pubkey ed-pub-hex
                         :event {:type :query-chain-state :pubkey ed-pub-hex}
                         :signature "deadbeef"}]
-    (testing "unwrap-authenticated-agent-event-detailed returns full structured map on valid :v 2"
-      (let [res (core-mesh/unwrap-authenticated-agent-event-detailed valid-env)]
-        (is (true? (:ok? res)))
-        (is (= :v2 (:wire-version res)))
-        (is (= (:principal-id signer) (:verified-sender res)))
-        (is (= 2 (get-in res [:envelope :v])))
-        (is (= :query-chain-state (get-in res [:event :type])))
-        (is (vector? (:effects res)))
-        (is (= (dissoc (:event res) :rng)
-               (dissoc (:event (core-mesh/unwrap-authenticated-agent-event-detailed valid-env)) :rng)))))
-
-    (testing "unwrap-authenticated-agent-event-detailed rejects retired :v 1 with :diagnose and :effects"
-      (let [res (core-mesh/unwrap-authenticated-agent-event-detailed v1-agent-frame)]
-        (is (false? (:ok? res)))
-        (is (= :env2-v1-wire-retired (:error res)))
-        (is (= :v1 (:wire-version res)))
-        (is (map? (:diagnose res)))
-        (is (seq (:effects res)))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed v1-agent-frame))))))
+    (testing "unwrap-authenticated-agent-event-detailed returns full structured map on valid :v 2 and rejects retired :v 1"
+      (let [res (core-mesh/unwrap-authenticated-agent-event-detailed valid-env)
+            r1 (core-mesh/unwrap-authenticated-agent-event-detailed v1-agent-frame)]
+        (is (and (true? (:ok? res)) (= :v2 (:wire-version res)) (= (:principal-id signer) (:verified-sender res))
+                 (= 2 (get-in res [:envelope :v])) (= :query-chain-state (get-in res [:event :type])) (vector? (:effects res))
+                 (= (dissoc (:event res) :rng) (dissoc (:event (core-mesh/unwrap-authenticated-agent-event-detailed valid-env)) :rng))))
+        (is (and (false? (:ok? r1)) (= :env2-v1-wire-retired (:error r1)) (= :v1 (:wire-version r1))
+                 (map? (:diagnose r1)) (seq (:effects r1)) (nil? (:event r1))))))
 
     (testing "Generative R5: malformed / non-map / retired-v1 inputs never throw and always emit :diagnose + :effects"
       (let [res (tc/quick-check
                  25
-                 (prop/for-all [bad (gen/one-of [gen/int gen/string-ascii
-                                                 (gen/return nil)
-                                                 (gen/return {})
-                                                 (gen/return {:v 2 :body :bad})
-                                                 (gen/return v1-agent-frame)])]
+                 (prop/for-all [bad (gen/one-of [gen/int gen/string-ascii (gen/return nil) (gen/return {}) (gen/return {:v 2 :body :bad}) (gen/return v1-agent-frame)])]
                                (let [out (core-mesh/unwrap-authenticated-agent-event-detailed bad)]
-                                 (and (false? (:ok? out))
-                                      (keyword? (:error out))
-                                      (map? (:diagnose out))
-                                      (vector? (:effects out))
-                                      (pos? (count (:effects out)))
-                                      (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad)))))))]
+                                 (and (false? (:ok? out)) (keyword? (:error out)) (map? (:diagnose out)) (vector? (:effects out)) (pos? (count (:effects out))) (nil? (:event out))))))]
         (is (:pass? res) (pr-str res))))
 
     (testing "Migrated ingress callers surface :diagnose/:effects without double-decode"
@@ -2141,24 +1870,11 @@
             srv-v1 (server-shared/unwrap-server-agent-event-and-track v1-agent-frame {})
             wi-bad (wire-ingress/unwrap-wire-message-detailed {:v 2 :t :rpc/call :body {:op :bitecho.env2/agent-event}})
             rpc-bad (transport-rpc/try-dispatch-relay-rpc-envelope v1-agent-frame {})
-            bind-bad (hub-dispatch/unwrap-p2p-link-bind-frame
-                      {:v 2 :body {:op :bitecho.env2/agent-event
-                                   :payload {:event {:type :p2p-link-bind :sender ed-pub-hex}}}})]
-        (is (= :v2 (:wire-version srv-ok)))
-        (is (map? (:unwrapped srv-ok)))
-        (is (= :env2-v1-wire-retired (:error srv-v1)))
-        (is (map? (:diagnose srv-v1)))
-        (is (seq (:effects srv-v1)))
-        (is (false? (:ok? wi-bad)))
-        (is (map? (:diagnose wi-bad)))
-        (is (seq (:effects wi-bad)))
-        (is (false? (:handled? rpc-bad)))
-        (is (map? (:diagnose rpc-bad)))
-        (is (seq (:effects rpc-bad)))
-        (is (true? (:v2? bind-bad)))
-        (is (false? (:valid-v2? bind-bad)))
-        (is (map? (:diagnose bind-bad)))
-        (is (seq (:effects bind-bad)))))
+            bind-bad (hub-dispatch/unwrap-p2p-link-bind-frame {:v 2 :body {:op :bitecho.env2/agent-event :payload {:event {:type :p2p-link-bind :sender ed-pub-hex}}}})]
+        (is (and (= :v2 (:wire-version srv-ok)) (map? (:unwrapped srv-ok))
+                 (= :env2-v1-wire-retired (:error srv-v1)) (false? (:ok? wi-bad)) (false? (:handled? rpc-bad))
+                 (true? (:v2? bind-bad)) (false? (:valid-v2? bind-bad))
+                 (every? #(and (map? (:diagnose %)) (seq (:effects %))) [srv-v1 wi-bad rpc-bad bind-bad])))))
 
     #?(:clj
        (testing "shell/mesh.clj execute-mesh-conn-effects! defaults :on-diagnose! to default-mesh-conn-diagnose!"
@@ -2174,57 +1890,26 @@
 
 (deftest r8-canonical-chain-state-snapshot-parity-test
   (testing "Gen-2 snapshot aliases (:validator, :vault_spend_dacs, :network_generation, :network_genesis_cid) match identically"
-    (let [snap-kw {:validator "val-pub-gen2"
-                   :pubkey "agent-pub-1"
-                   :finalized-epoch 120
-                   :balance 5000
-                   :spendable 4500
-                   :seq 9
-                   :deps ["dep-a" "dep-b"]
-                   :escrows [{:escrow-id "e1" :payer "p1" :receiver "r1" :amount 500 :status :locked}]
+    (let [snap-kw {:validator "val-pub-gen2" :pubkey "agent-pub-1" :finalized-epoch 120 :balance 5000 :spendable 4500 :seq 9
+                   :deps ["dep-a" "dep-b"] :escrows [{:escrow-id "e1" :payer "p1" :receiver "r1" :amount 500 :status :locked}]
                    :vault_spend_dacs [{:dac_id "d1" :vault_id "v1" :holder "h1" :max_per_epoch_bps 250 :issued_epoch 10 :expires_epoch 200 :status :active}]
-                   :nonce "nonce-42"
-                   :network_generation 2
-                   :network_genesis_cid "ABCDEF0123456789"}
-          s-relay (relay/canonical-chain-state-snapshot-str snap-kw)
+                   :nonce "nonce-42" :network_generation 2 :network_genesis_cid "ABCDEF0123456789"}
           s-sync (hub-sync/canonical-chain-state-snapshot-str snap-kw)]
-      (is (= s-relay s-sync))
-      (is (str/includes? s-sync "|val-pub-gen2|"))
-      (is (str/includes? s-sync "|vdacs:"))
-      (is (str/includes? s-sync "|gen:2"))
-      (is (str/includes? s-sync "|gcid:abcdef0123456789"))))
+      (is (= (relay/canonical-chain-state-snapshot-str snap-kw) s-sync))
+      (is (every? #(str/includes? s-sync %) ["|val-pub-gen2|" "|vdacs:" "|gen:2" "|gcid:abcdef0123456789"]))))
 
   (testing "Generative R8: hub/sync and relay canonical-chain-state-snapshot-str agree on all snapshots"
     (let [snap-gen (gen/let [val-k (gen/elements [:validator :validator-pubkey "validator_pubkey"])
-                             val-v gen/string-alphanumeric
-                             pk gen/string-alphanumeric
-                             ep (gen/choose 0 100000)
-                             bal (gen/choose 0 1000000)
-                             spd (gen/choose 0 1000000)
-                             sq (gen/choose 0 1000)
+                             val-v gen/string-alphanumeric pk gen/string-alphanumeric
+                             ep (gen/choose 0 100000) bal (gen/choose 0 1000000) spd (gen/choose 0 1000000) sq (gen/choose 0 1000)
                              vdac-k (gen/elements [:vault-spend-dacs :vault_spend_dacs "vault_spend_dacs"])
-                             gen-k (gen/elements [:network-generation :network_generation "network_generation"])
-                             gen-v (gen/choose 1 4)
+                             gen-k (gen/elements [:network-generation :network_generation "network_generation"]) gen-v (gen/choose 1 4)
                              gcid-k (gen/elements [:network-genesis-cid :network_genesis_cid "network_genesis_cid"])
                              gcid-v (gen/one-of [(gen/return nil) gen/string-alphanumeric])]
-                     {val-k val-v
-                      :pubkey pk
-                      :finalized-epoch ep
-                      :balance bal
-                      :spendable spd
-                      :seq sq
-                      :deps []
-                      :escrows []
-                      vdac-k [{:dac-id "dac-1" :vault-id "v-1" :holder-pubkey "h-1"
-                               :max-per-epoch-bps 100 :issued-epoch 1 :expires-epoch 99 :status :active}]
-                      :nonce "n1"
-                      gen-k gen-v
-                      gcid-k gcid-v})
-          res (tc/quick-check
-               40
-               (prop/for-all [snap snap-gen]
-                             (= (relay/canonical-chain-state-snapshot-str snap)
-                                (hub-sync/canonical-chain-state-snapshot-str snap))))]
+                     {val-k val-v :pubkey pk :finalized-epoch ep :balance bal :spendable spd :seq sq :deps [] :escrows []
+                      vdac-k [{:dac-id "dac-1" :vault-id "v-1" :holder-pubkey "h-1" :max-per-epoch-bps 100 :issued-epoch 1 :expires-epoch 99 :status :active}]
+                      :nonce "n1" gen-k gen-v gcid-k gcid-v})
+          res (tc/quick-check 40 (prop/for-all [snap snap-gen] (= (relay/canonical-chain-state-snapshot-str snap) (hub-sync/canonical-chain-state-snapshot-str snap))))]
       (is (:pass? res) (pr-str res)))))
 
 (def ^:private n11-expected-pub-hex
@@ -2245,36 +1930,16 @@
 (deftest n11-record-pointer-leader-term-golden-vectors-test
   (let [kp (crypto/generate-keypair (deterministic-bytes 42 32))
         pub-hex (basalt/bytes->hex (:public kp))
-        base {:pointer/authority pub-hex
-              :pointer/subnet "bitecho.org/dev"
-              :pointer/path "docs/p6a-golden.edn"
-              :pointer/seq 7
-              :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              :pointer/proof {:proof/type :self}}
-        p-omit (rc/prepare-record-pointer-unsigned base)
-        p-zero (rc/prepare-record-pointer-unsigned (assoc base :pointer/leader-term 0))
-        p-two (rc/prepare-record-pointer-unsigned (assoc base :pointer/leader-term 2))
-        s-omit (rc/sign-record-pointer (:private kp) base)
-        s-zero (rc/sign-record-pointer (:private kp) (assoc base :pointer/leader-term 0))
-        s-two (rc/sign-record-pointer (:private kp) (assoc base :pointer/leader-term 2))]
-    (is (= n11-expected-pub-hex pub-hex))
-    (testing "(a) omitted :pointer/leader-term equals explicit :pointer/leader-term 0 byte-for-byte"
-      (is (true? (:ok? p-omit)))
-      (is (true? (:ok? p-zero)))
-      (is (= n11-expected-signing-bytes-term0-hex (basalt/bytes->hex (:signing-bytes p-omit))))
-      (is (= (basalt/bytes->hex (:signing-bytes p-omit))
-             (basalt/bytes->hex (:signing-bytes p-zero))))
-      (is (= n11-expected-sig-term0-hex (get-in s-omit [:pointer :pointer/sig])))
-      (is (= (get-in s-omit [:pointer :pointer/sig])
-             (get-in s-zero [:pointer :pointer/sig]))))
-    (testing "(b) explicit :pointer/leader-term 2 differs deterministically"
-      (is (true? (:ok? p-two)))
-      (is (= n11-expected-signing-bytes-term2-hex (basalt/bytes->hex (:signing-bytes p-two))))
-      (is (not= (basalt/bytes->hex (:signing-bytes p-zero))
-                (basalt/bytes->hex (:signing-bytes p-two))))
-      (is (= n11-expected-sig-term2-hex (get-in s-two [:pointer :pointer/sig])))
-      (is (not= (get-in s-zero [:pointer :pointer/sig])
-                (get-in s-two [:pointer :pointer/sig]))))))
+        base {:pointer/authority pub-hex :pointer/subnet "bitecho.org/dev" :pointer/path "docs/p6a-golden.edn"
+              :pointer/seq 7 :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :pointer/proof {:proof/type :self}}
+        [p-omit p-zero p-two] (mapv #(rc/prepare-record-pointer-unsigned (if % (assoc base :pointer/leader-term %) base)) [nil 0 2])
+        [s-omit s-zero s-two] (mapv #(get-in (rc/sign-record-pointer (:private kp) (if % (assoc base :pointer/leader-term %) base)) [:pointer :pointer/sig]) [nil 0 2])
+        [h-omit h-zero h-two] (mapv #(basalt/bytes->hex (:signing-bytes %)) [p-omit p-zero p-two])]
+    (is (and (= n11-expected-pub-hex pub-hex) (every? #(true? (:ok? %)) [p-omit p-zero p-two])
+             (= n11-expected-signing-bytes-term0-hex h-omit h-zero)
+             (= n11-expected-sig-term0-hex s-omit s-zero)
+             (= n11-expected-signing-bytes-term2-hex h-two) (not= h-zero h-two)
+             (= n11-expected-sig-term2-hex s-two) (not= s-zero s-two)))))
 
 ;; =============================================================================
 ;; Graduated from p6b_v2_native_ingress_and_r4_test.cljc
@@ -2282,30 +1947,20 @@
 
 (defn- det-bytes
   [seed-offset n]
-  #?(:clj (let [bs (byte-array n)]
-            (dotimes [i n] (aset bs i (unchecked-byte (mod (+ seed-offset (* i 19)) 256))))
-            bs)
-     :cljs (let [bs (js/Uint8Array. n)]
-             (dotimes [i n] (aset bs i (mod (+ seed-offset (* i 19)) 256)))
-             bs)))
+  (let [xs (map #(mod (+ seed-offset (* % 19)) 256) (range n))]
+    #?(:clj (byte-array (map unchecked-byte xs))
+       :cljs (js/Uint8Array.from (clj->js xs)))))
 
 (defn- make-rotated-mldsa65-signer
   [seed-offset]
-  (let [prov (pqc/default-mldsa65-provider)
-        ed-kp (crypto/generate-keypair (det-bytes (+ seed-offset 100) 32))
+  (let [ed-kp (crypto/generate-keypair (det-bytes (+ seed-offset 100) 32))
         ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         bundle (kp/build-v0-to-mldsa65-rotation-bundle
-                {:ed25519-pubkey-hex ed-pub-hex
-                 :ed25519-privkey-bytes (:private ed-kp)
-                 :mldsa65-seed-bytes (det-bytes seed-offset 32)
-                 :epoch 240800}
-                prov)]
-    {:signer-alg :mldsa65
-     :signer-pk (:public-key bundle)
-     :signer-sk (:private-key bundle)
-     :principal-id (:principal-id bundle)
-     :ed-kp ed-kp
-     :ed-pub-hex ed-pub-hex}))
+                {:ed25519-pubkey-hex ed-pub-hex :ed25519-privkey-bytes (:private ed-kp)
+                 :mldsa65-seed-bytes (det-bytes seed-offset 32) :epoch 240800}
+                (pqc/default-mldsa65-provider))]
+    {:signer-alg :mldsa65 :signer-pk (:public-key bundle) :signer-sk (:private-key bundle)
+     :principal-id (:principal-id bundle) :ed-kp ed-kp :ed-pub-hex ed-pub-hex}))
 
 (defn- make-signed-ptr-and-blob
   [ed-kp subnet path seq-n term payload-tag]
@@ -2399,90 +2054,58 @@
 (deftest r4-non-leader-term-bump-and-equivocation-test
   (let [ed-kp (crypto/generate-keypair (det-bytes 41 32))
         pub-hex (basalt/bytes->hex (:public ed-kp))
-        subnet "devnet.bitecho.org"]
+        subnet "devnet.bitecho.org"
+        apply-p (fn [h st path sq tm tag]
+                  (let [{:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path sq tm tag)]
+                    (env2-h/native->compat (h st (cond-> {:subnet-id subnet :path path :pointer ptr} blob (assoc :blob blob))))))]
     (testing "Non-leader cannot advance by bumping :pointer/leader-term without increasing :pointer/seq"
-      (doseq [[label handler path]
-              [[:storage wire-ingress/handle-wire-storage-replicate (str "storage/" pub-hex "/nl")]
-               [:artifact wire-ingress/handle-wire-artifact-replicate (str "artifacts/" pub-hex "/nl")]
-               [:capability wire-ingress/handle-wire-capability-replicate (str "capabilities/" pub-hex "/nl")]]]
-        (let [p1 (make-signed-ptr-and-blob ed-kp subnet path 5 0 :v1)
-              r1 (env2-h/native->compat (handler {} {:subnet-id subnet :path path :pointer (:ptr p1) :blob (:blob p1)}))
-              st1 (:state r1)
-              ;; Higher term=9, LOWER seq=4 -> MUST be stale-sequence
-              p-low (make-signed-ptr-and-blob ed-kp subnet path 4 9 :v2)
-              r-low (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-low) :blob (:blob p-low)}))
-              ;; Higher term=9, EQUAL seq=5, DIFFERENT target -> MUST be remote-pointer-equivocation
-              p-eq-diff (make-signed-ptr-and-blob ed-kp subnet path 5 9 :v2)
-              r-eq-diff (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-diff) :blob (:blob p-eq-diff)}))
-              ;; Higher term=9, EQUAL seq=5, SAME target -> MUST be idempotent
-              p-eq-same (make-signed-ptr-and-blob ed-kp subnet path 5 9 :v1)
-              r-eq-same (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-same) :blob (:blob p-eq-same)}))]
-          (is (= "stale-sequence" (diag-cause r-low)) (str label " lower seq + higher term"))
-          (is (= "remote-pointer-equivocation" (diag-cause r-eq-diff)) (str label " equal seq + diff target"))
-          (is (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-equivocation])) (str label " equiv diag"))
-          (is (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-rejected])) (str label " rej diag"))
-          (is (empty? (:stdout-events r-eq-same)) (str label " idempotent no-op")))))
+      (doseq [[label h path] [[:storage wire-ingress/handle-wire-storage-replicate (str "storage/" pub-hex "/nl")]
+                              [:artifact wire-ingress/handle-wire-artifact-replicate (str "artifacts/" pub-hex "/nl")]
+                              [:capability wire-ingress/handle-wire-capability-replicate (str "capabilities/" pub-hex "/nl")]]
+              :let [st1 (:state (apply-p h {} path 5 0 :v1))
+                    r-low (apply-p h st1 path 4 9 :v2)
+                    r-eq-diff (apply-p h st1 path 5 9 :v2)
+                    r-eq-same (apply-p h st1 path 5 9 :v1)]]
+        (is (and (= "stale-sequence" (diag-cause r-low))
+                 (= "remote-pointer-equivocation" (diag-cause r-eq-diff))
+                 (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-equivocation]))
+                 (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-rejected]))
+                 (empty? (:stdout-events r-eq-same)))
+            (str label))))
 
     (testing "Equal (term, seq) live CID vs nil tombstone on artifact-replicate is remote-pointer-equivocation"
       (let [path (str "artifacts/" pub-hex "/tomb")
-            p-live (make-signed-ptr-and-blob ed-kp subnet path 2 0 :live)
-            st1 (:state (env2-h/native->compat
-                         (wire-ingress/handle-wire-artifact-replicate
-                          {} {:subnet-id subnet :path path :pointer (:ptr p-live) :blob (:blob p-live)})))
-            p-tomb (make-signed-ptr-and-blob ed-kp subnet path 2 0 nil)
-            r-tomb (env2-h/native->compat
-                    (wire-ingress/handle-wire-artifact-replicate
-                     st1 {:subnet-id subnet :path path :pointer (:ptr p-tomb)}))]
-        (is (= "remote-pointer-equivocation" (diag-cause r-tomb)))
-        (is (= 1 (get-in (:state r-tomb) [:diagnostics :replication-equivocation])))
-        (is (= 1 (get-in (:state r-tomb) [:diagnostics :replication-rejected])))))))
+            st1 (:state (apply-p wire-ingress/handle-wire-artifact-replicate {} path 2 0 :live))
+            r-tomb (apply-p wire-ingress/handle-wire-artifact-replicate st1 path 2 0 nil)]
+        (is (and (= "remote-pointer-equivocation" (diag-cause r-tomb))
+                 (= 1 (get-in (:state r-tomb) [:diagnostics :replication-equivocation]))
+                 (= 1 (get-in (:state r-tomb) [:diagnostics :replication-rejected]))))))))
 
 (deftest v2-native-ingress-and-axiom-l2-test
   (let [signer (make-rotated-mldsa65-signer 51)
-        sign-env (fn [env]
-                   (let [s-res (env2/sign-envelope-v2 env signer)]
-                     (is (true? (:ok? s-res)) (pr-str s-res))
-                     (:envelope s-res)))]
+        sign-env (fn [env] (let [r (env2/sign-envelope-v2 env signer)] (is (true? (:ok? r)) (pr-str r)) (:envelope r)))
+        mk-rpc (fn [id] (sign-env {:v 2 :t :rpc/call :id id :net env2/default-net-uri :from (:principal-id signer) :to {:kind :validator :id "ns1"} :cap {:min-v 1 :max-v 2} :body {:id id :op :chain-state :payload {:local-only? true}}}))]
     (testing "decode-inbound-wire-v1-or-v2 omits :v1-message on v2 frames and preserves :envelope"
-      (let [rpc-env (sign-env {:v 2 :t :rpc/call :id "p6b-rpc-1" :net env2/default-net-uri
-                               :from (:principal-id signer) :to {:kind :validator :id "ns1"}
-                               :cap {:min-v 1 :max-v 2}
-                               :body {:id "p6b-rpc-1" :op :chain-state :payload {:local-only? true}}})
-            dec (env2/decode-envelope-v2-wire (fressian/encode-canonical rpc-env) {:net-uri env2/default-net-uri})]
-        (is (and (:ok? dec) (= 2 (:wire-version dec)) (= :rpc/call (:type dec))
-                 (not (contains? dec :v1-message)) (= :chain-state (get-in dec [:envelope :body :op]))))))
+      (let [dec (env2/decode-envelope-v2-wire (fressian/encode-canonical (mk-rpc "p6b-rpc-1")) {:net-uri env2/default-net-uri})]
+        (is (and (:ok? dec) (= 2 (:wire-version dec)) (= :rpc/call (:type dec)) (not (contains? dec :v1-message)) (= :chain-state (get-in dec [:envelope :body :op]))))))
 
     (testing "unwrap-authenticated-agent-event-detailed round-trips :rpc/call and :gossip/msg v2-natively"
-      (let [rpc-env (sign-env {:v 2 :t :rpc/call :id "p6b-rpc-2" :net env2/default-net-uri
-                               :from (:principal-id signer) :to {:kind :validator :id "ns1"}
-                               :cap {:min-v 1 :max-v 2}
-                               :body {:id "p6b-rpc-2" :op :chain-state :payload {:local-only? true}}})
-            u-rpc (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-canonical rpc-env))
-            g-wrapped (core-mesh/wrap-agent-event-detailed
-                       {:type :receive-gossip :subnet-id "devnet.bitecho.org"
-                        :message {:id "g-p6b-1" :payload (det-bytes 7 8)}}
-                       (:ed-pub-hex signer) (:private (:ed-kp signer)) nil
-                       {:mldsa65-signer signer :envelope-v2-emit? true})
-            u-gossip (core-mesh/unwrap-authenticated-agent-event-detailed
-                      (core-mesh/encode-agent-envelope-wire (:envelope g-wrapped)))]
+      (let [u-rpc (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-canonical (mk-rpc "p6b-rpc-2")))
+            g-w (core-mesh/wrap-agent-event-detailed {:type :receive-gossip :subnet-id "devnet.bitecho.org" :message {:id "g-p6b-1" :payload (det-bytes 7 8)}} (:ed-pub-hex signer) (:private (:ed-kp signer)) nil {:mldsa65-signer signer :envelope-v2-emit? true})
+            u-g (core-mesh/unwrap-authenticated-agent-event-detailed (core-mesh/encode-agent-envelope-wire (:envelope g-w)))]
         (is (and (:ok? u-rpc) (= :rpc-req (get-in u-rpc [:event :type])) (= (:principal-id signer) (:verified-sender u-rpc))
-                 (:ok? u-gossip) (= :receive-gossip (get-in u-gossip [:event :type])) (= "devnet.bitecho.org" (get-in u-gossip [:event :subnet-id]))))))
+                 (:ok? u-g) (= :receive-gossip (get-in u-g [:event :type])) (= "devnet.bitecho.org" (get-in u-g [:event :subnet-id]))))))
 
     (testing "project-relay-forward-envelope reads v2 :gossip/msg and :rpc/call directly"
       (let [p-g (server-shared/project-relay-forward-envelope {:v 2 :t :gossip/msg :subnet "sub-outer" :body {:kind :receive-gossip :subnet "sub-inner" :body {:id "m1"}}})
             p-a (server-shared/project-relay-forward-envelope {:v 2 :t :rpc/call :subnet "sub-rpc" :body {:op :bitecho.env2/agent-event :payload {:event {:type :p2p-offer :message {:id "m2"}}}}})]
-        (is (= [{:ev-type :receive-gossip :gossip-msg {:id "m1"} :sub-id "sub-inner"}
-                {:ev-type :p2p-offer :gossip-msg {:id "m2"} :sub-id "sub-rpc"}]
+        (is (= [{:ev-type :receive-gossip :gossip-msg {:id "m1"} :sub-id "sub-inner"} {:ev-type :p2p-offer :gossip-msg {:id "m2"} :sub-id "sub-rpc"}]
                (mapv #(select-keys % [:ev-type :gossip-msg :sub-id]) [p-g p-a])))))
 
     (testing "Valid :session/msg decodes v2-natively; disallowed :session/msg :kind (Axiom L2) fails closed with :diagnose"
-      (let [base-sess {:v 2 :t :session/msg :id "p6b-s-1" :net env2/default-net-uri
-                       :from (:principal-id signer) :to {:kind :peer :id "peer-1"}
-                       :cap {:min-v 1 :max-v 2}
-                       :body {:session-id "s1" :counter 1 :kind :offer :ciphertext (det-bytes 9 16)}}
+      (let [base-sess {:v 2 :t :session/msg :id "p6b-s-1" :net env2/default-net-uri :from (:principal-id signer) :to {:kind :peer :id "peer-1"} :cap {:min-v 1 :max-v 2} :body {:session-id "s1" :counter 1 :kind :offer :ciphertext (det-bytes 9 16)}}
             dec-good (env2/decode-envelope-v2-wire (fressian/encode-canonical (sign-env base-sess)) {:net-uri env2/default-net-uri})
-            u-bad (core-mesh/unwrap-authenticated-agent-event-detailed
-                   (fressian/encode-canonical (assoc-in (assoc base-sess :id "p6b-s-2") [:body :kind] :reconfigure-membership)))]
+            u-bad (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-canonical (assoc-in (assoc base-sess :id "p6b-s-2") [:body :kind] :reconfigure-membership)))]
         (is (and (:ok? dec-good) (= :session/msg (:type dec-good)) (= :offer (get-in dec-good [:envelope :body :kind]))
                  (false? (:ok? u-bad)) (= :env2-invalid-body (:error u-bad)) (some? (:diagnose u-bad)) (seq (:effects u-bad))))))))
 
@@ -2732,3 +2355,41 @@
                              (let [fbs (:wire-bytes (first (filter #(= :forward-to-validators (:op %)) (:effects r)))) df (when fbs (env2/decode-envelope-v2-wire fbs {:net-uri env2/default-net-uri}))]
                                (if (and (:ok? r) (:ok? df) (= (inc h) (get-in df [:envelope :hop]))) (recur (inc h) fbs) false))
                              (and (not (:ok? r)) (= :env2-hop-limit-exceeded (:error r)) (boolean (some #(= :env2-hop-limit-exceeded (:reason %)) (:effects r))) (= 1 (get-in r [:state :diagnostics :env2-hop-limit-exceeded]))))))))))
+
+(defspec ^{:doc "BIP-075A: admit-wire-frame behaviorally enforces all 6 type-table policy fields (:wire-strip-keys, :max-skew-epochs, :max-skew-ms, :admission, :window, :rate) with counted :fx/diagnose."}
+  prop-bip075a-type-table-policy-enforcement-and-diag 10
+  (prop/for-all [ep (gen/choose 100 500) now-ms (gen/choose 1000000 5000000) n (gen/choose 1 5000)]
+                (let [m (make-mldsa-id (str "p75-" n)) sg (:signer m) pid (:principal-id m)
+                      cs (get env2/envelope-v2-type-table :rpc/call)
+                      mk (fn [fam extra] (:envelope (env2/sign-envelope-v2 (merge (env2/sample-envelope-v2 fam) {:net env2/default-net-uri :from pid} extra) sg)))
+                      eb #(env2/canonical-envelope-v2-bytes %)
+                      call (fn [id e t] (mk :rpc/call {:id id :epoch e :ts-ms t :body {:id id :op :ping :payload {}}}))
+                      ok-c (call (str "c-" n) ep now-ms)
+                      bad-ep (call (str "ce-" n) (+ ep (:max-skew-epochs cs) 1) now-ms)
+                      bad-ms (call (str "cm-" n) ep (+ now-ms (:max-skew-ms cs) 1))
+                      uns (merge (env2/sample-envelope-v2 :rpc/call) {:net env2/default-net-uri :id (str "cu-" n) :epoch ep :ts-ms now-ms :body {:id (str "cu-" n) :op :ping :payload {}}})
+                      gp {:id (str "g-" n)} gcid (env2/canonical-gossip-content-id gp)
+                      g-env (mk :gossip/msg {:id gcid :subnet "bad-sub" :epoch ep :ts-ms now-ms :body {:subnet "bad-sub" :msg-id gcid :seq 1 :body gp}})
+                      con (merge (env2/sample-envelope-v2 :chain/consensus) {:net env2/default-net-uri :id (str "co-" n) :epoch ep :ts-ms now-ms})
+                      att (env2/make-dtls-attestation {:peer-fp "fp1" :peer-pubkey "pk1" :dtls-version "1.3" :dtls-group "x25519" :generation 1 :term 1})
+                      tx (fn [id nc] (mk :tx/intent {:id id :epoch ep :ts-ms now-ms :body {:tx-id id :sender pid :ops [{:op :noop}] :nonce nc}}))
+                      base {:current-epoch ep :now-ms now-ms :enforce-admission? true}
+                      ad #(env2/admit-wire-frame %1 (eb %2) %3)
+                      r-ok (ad {} ok-c base)
+                      r-ad4 (ad {} con (assoc base :verify? false :dtls-attestation att))
+                      r-tx1 (ad {} (tx (str "t1-" n) 5) base)
+                      r-lim (reduce (fn [st i] (:ingress-state (ad st (call (str "rl-" n "-" i) ep now-ms) base)))
+                                    {} (range (get-in cs [:rate :per-min])))
+                      over-e (call (str "ro-" n) ep now-ms)
+                      r-nx (ad r-lim over-e (assoc base :now-ms (+ now-ms 60000)))
+                      diag? (fn [r c] (and (not (:ok? r)) (= c (:error r)) (boolean (some #(= c (:code %)) (:effects r)))))]
+                  (and (:ok? r-ok) (:ok? r-ad4) (:ok? r-tx1) (:ok? r-nx)
+                       (not (contains? (env2/strip-wire-only-fields (env2/attach-dtls-attestation con att)) :dtls-attestation))
+                       (diag? (ad {} bad-ep base) :env2-epoch-skew-exceeded)
+                       (diag? (ad {} bad-ms base) :env2-ts-skew-exceeded)
+                       (diag? (ad {} uns (assoc base :verify? false)) :env2-admission-denied)
+                       (diag? (ad {} g-env (assoc base :admitted-subnets #{"ok-sub"})) :env2-admission-denied)
+                       (diag? (ad {} con (assoc base :verify? false)) :env2-admission-denied)
+                       (diag? (ad (:ingress-state r-ok) ok-c base) :env2-window-replay)
+                       (diag? (ad (:ingress-state r-tx1) (tx (str "t0-" n) 5) base) :env2-window-replay)
+                       (diag? (ad r-lim over-e base) :env2-rate-limited)))))

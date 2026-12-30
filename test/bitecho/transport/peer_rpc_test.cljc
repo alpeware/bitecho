@@ -13,11 +13,13 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.registry :as rpc-reg]
             #?(:clj [bitecho.shell.light-node :as light-node])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl :as sci-repl]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -458,3 +460,21 @@
                           (peer-rpc/devops-idempotency-cache-key nil op (str "  " k "  ")))
                        (= [pk :devops/service-status k]
                           (peer-rpc/devops-idempotency-cache-key (str/upper-case pk) op k))))))
+
+(defspec ^{:doc "BIP-075A (Lumen 1099 L1): :rpc/reply verifies responder signature fail-closed when present while accepting legacy unsigned N-1 replies."}
+  prop-bip075a-rpc-reply-optional-sig-verification 10
+  (prop/for-all [n (gen/choose 1 5000)]
+                (let [kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "rep-" n)))
+                      pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+                      sg {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)}
+                      rid (str "req-" n)
+                      uns {:v 2 :t :rpc/reply :id rid :net env2/default-net-uri :to {:kind :peer :id "client"}
+                           :body {:in-reply-to rid :op :ping :ok? true :data {:n n}}}
+                      signed (:envelope (env2/sign-envelope-v2 (assoc uns :from pid) sg))
+                      tampered (assoc-in signed [:body :data :n] (inc n))
+                      forged (assoc-in signed [:proof :sig] (apply str (repeat (count (get-in signed [:proof :sig])) "0")))
+                      bs #(env2/canonical-envelope-v2-bytes %)
+                      d1 #(transport-rpc/decode-rpc-res-wire (bs %))
+                      d2 #(peer-rpc/decode-peer-rpc-v2-bytes (bs %))]
+                  (and (= {:n n} (:data (d1 uns)) (:data (d1 signed)) (:result (d2 uns)) (:result (d2 signed)))
+                       (every? nil? [(d1 tampered) (d1 forged) (d2 tampered) (d2 forged)])))))

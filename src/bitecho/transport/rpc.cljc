@@ -1797,10 +1797,14 @@
                     (select-keys rpc-res [:data :error :settlement-receipt :diagnose]))}))))
 
 (defn decode-rpc-res-wire
-  "BIP-062 Wave 1: Strictly decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes fail-closed."
+  "BIP-062 Wave 1 + BIP-075A (Lumen 1099 L1): Strictly decodes canonical Envelope v2 (`:v 2`)
+   `:rpc/reply` bytes fail-closed.
+   Trust boundary: uses `:verify? :optional` so any `:rpc/reply` carrying responder `:proof`/`:from`
+   is cryptographically verified fail-closed, while legacy unsigned N-1 replies over TLS/authenticated
+   transport continue to decode cleanly with zero wire break."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? false))
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? :optional :allow-v0? true))
           res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))

@@ -975,8 +975,9 @@
                      (not (:ok? ver-res)) (err "invalid-dac-signature")
                      :else
                      (let [base (assoc canon-payload :dac-id expected-id)]
-                       (assoc base :ok? true :valid? true
-                              :dac (assoc base :bitecho/type :dac :signature sig-norm))))))))))
+                       (cond-> (assoc base :ok? true :valid? true
+                                      :dac (assoc base :bitecho/type :dac :signature sig-norm))
+                         (seq (:effects ver-res)) (assoc :effects (vec (:effects ver-res))))))))))))
        (catch #?(:clj Exception :cljs :default) _ (err "malformed-dac"))))))
 
 ;; =============================================================================

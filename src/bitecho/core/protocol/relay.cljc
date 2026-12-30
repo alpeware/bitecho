@@ -951,10 +951,10 @@
                :else
                (let [signing-str (poll-signing-str-v2 norm-pk (or since-seq 0) poll-ep nonce-str)
                      canon-payload {:pubkey norm-pk :since-seq (long (or since-seq 0)) :poll-epoch (long poll-ep) :nonce nonce-str}
-                     valid? (boolean (:ok? (principal/verify-dual-wire
-                                            norm-pk signing-str "bitecho-relay-poll-v2"
-                                            canon-payload signature)))]
-                 (if valid?
+                     ver (principal/verify-dual-wire
+                          norm-pk signing-str "bitecho-relay-poll-v2"
+                          canon-payload signature)]
+                 (if (:ok? ver)
                    (cond-> {:ok? true
                             :auth-version :v2
                             :pubkey norm-pk
@@ -963,7 +963,8 @@
                             :poll-epoch poll-ep
                             :nonce-epoch (max poll-ep srv-ep)
                             :now-ms (if (pos? now) now 0)}
-                     (some? pruned-v2) (assoc :pruned-nonces-v2 pruned-v2))
+                     (some? pruned-v2) (assoc :pruned-nonces-v2 pruned-v2)
+                     (seq (:effects ver)) (assoc :effects (vec (:effects ver))))
                    {:ok? false :error :poll-auth-failed :auth-version :v2 :reason :invalid-signature}))))))
 
        ;; Retired v1 wall-clock poll auth: fail closed with counted :fx/diagnose
