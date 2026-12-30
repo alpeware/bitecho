@@ -270,7 +270,9 @@
 
 (defn- update-by-target
   [by-target k old-target new-target]
-  (if (= old-target new-target)
+  (if (and (= old-target new-target)
+           (or (nil? new-target)
+               (contains? (get by-target new-target) k)))
     by-target
     (let [bt1 (if (some? old-target)
                 (let [s (disj (get by-target old-target #{}) k)]

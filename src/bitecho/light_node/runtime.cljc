@@ -380,7 +380,9 @@
                  :last-advanced-ms (:last-advanced-ms sync-st')
                  :stalled? (:stalled? sync-st')
                  :stall-started-ms (:stall-started-ms sync-st')
-                 :stall-duration-ms (:stall-duration-ms sync-st')}
+                 :stall-duration-ms (:stall-duration-ms sync-st')
+                 :sleep-wake-gap-detected? (boolean (:sleep-wake-gap-detected? sync-st'))
+                 :last-sleep-wake-gap-ms (:last-sleep-wake-gap-ms sync-st')}
         state' (cond-> (-> state
                            (assoc :auto-sync-stall-tracker tracker
                                   :auto-sync-last-error (:last-error sync-st'))

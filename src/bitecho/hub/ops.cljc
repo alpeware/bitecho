@@ -21,6 +21,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
@@ -238,11 +239,17 @@
                          runtime-ctx)
          canonical (status-core/render-status state eff-rctx)
          combined-diags (merge merged-diags (get canonical "diagnostics"))
+         recent-k-dropped (obs/count-recent-drops (:recent-drop-timestamps kdiag) eff-now)
+         sleep-wake-gap? (boolean (get-in canonical ["sync" "sleep_wake_gap_detected"]))
+         last-sleep-wake-gap-ms (get-in canonical ["sync" "last_sleep_wake_gap_ms"])
          resp (cond-> (merge canonical
                              {"delivery_telemetry" delivery-telemetry-resp
                               "diagnostics" combined-diags
                               "kernel_diagnostics" kdiag
                               "kernel_dropped" k-dropped
+                              "recent_kernel_dropped" recent-k-dropped
+                              "sleep_wake_gap_detected" sleep-wake-gap?
+                              "last_sleep_wake_gap_ms" last-sleep-wake-gap-ms
                               "autonomous" (:autonomous? state)
                               "pending_offers_count" (count (:pending-offers state))
                               "pending_rendezvous_count" (count (:pending-rendezvous state {}))

@@ -18,6 +18,7 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.observability.core :as obs]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
@@ -80,22 +81,37 @@
 (defn fold-diagnostics
   "Folds `:fx/diagnose` effects into `[:diagnostics]` preserving strict conservation:
    `:dropped == (reduce + 0 (vals :causes))`. Info-severity diagnostics (`:severity :info`)
-   increment `[:diagnostics :info code]` without incrementing `:dropped`."
-  [state effects]
-  (let [next-state
-        (reduce
-         (fn [st fx]
-           (if (= :fx/diagnose (:fx/type fx))
-             (let [code (or (:code fx) :unknown-diagnostic)]
-               (if (= :info (:severity fx))
-                 (update-in st [:diagnostics :info code] (fnil inc 0))
-                 (-> st
-                     (update-in [:diagnostics :dropped] (fnil inc 0))
-                     (update-in [:diagnostics :causes code] (fnil inc 0)))))
-             st))
-         state
-         effects)]
-    [next-state (vec effects)]))
+   increment `[:diagnostics :info code]` without incrementing `:dropped`.
+   When a positive timestamp is available (`:now-ms` on effect, `now-ms` arg, or state),
+   also updates the bounded 5-minute `:recent-drop-timestamps` sliding window."
+  ([state effects]
+   (fold-diagnostics state effects nil))
+  ([state effects now-ms]
+   (let [fallback-now (or now-ms
+                          (:now-ms state)
+                          (get-in state [:ephemeral :now-ms])
+                          (get-in state [:durable :light :now-ms]))
+         next-state
+         (reduce
+          (fn [st fx]
+            (if (= :fx/diagnose (:fx/type fx))
+              (let [code (or (:code fx) :unknown-diagnostic)]
+                (if (= :info (:severity fx))
+                  (update-in st [:diagnostics :info code] (fnil inc 0))
+                  (let [ts (or (:now-ms fx) fallback-now)]
+                    (update st :diagnostics
+                            (fn [d]
+                              (let [d0 (or d {:dropped 0 :causes {} :info {}})
+                                    d1 (-> d0
+                                           (update :dropped (fnil inc 0))
+                                           (update-in [:causes code] (fnil inc 0)))]
+                                (if (and (number? ts) (pos? (long ts)))
+                                  (update d1 :recent-drop-timestamps obs/record-windowed-drop (long ts))
+                                  d1)))))))
+              st))
+          state
+          effects)]
+     [next-state (vec effects)])))
 
 (defmulti apply-verb
   "Pure transition: `(apply-verb state conformed-event) -> [state' effects]`."
@@ -1027,17 +1043,18 @@
    non-legacy / deferred-crypto events), central generation fencing (`SC-3`), declarative
    schema conformance (`SC-2`), and diagnostic conservation (`SC-3`). Returns `[state' effects]`."
   [state raw-event]
-  (let [op (when (map? raw-event) (:op raw-event))]
+  (let [op (when (map? raw-event) (:op raw-event))
+        ev-now (when (map? raw-event) (or (:now-ms raw-event) (get-in raw-event [:opts :now-ms])))]
     (cond
       (contains-fn? raw-event)
       (fold-diagnostics state [{:fx/type :fx/diagnose
                                 :code :impure-event-fn-rejected
-                                :op op}])
+                                :op op}] ev-now)
 
       (reject-secret-keys-for-event? raw-event op)
       (fold-diagnostics state [{:fx/type :fx/diagnose
                                 :code :secret-event-rejected
-                                :op op}])
+                                :op op}] ev-now)
 
       :else
       (let [scope [(:genesis-cid raw-event) (:scope raw-event)]
@@ -1048,14 +1065,14 @@
           (fold-diagnostics state [{:fx/type :fx/diagnose
                                     :code :missing-generation
                                     :op op
-                                    :scope scope}])
+                                    :scope scope}] ev-now)
 
           (and (integer? ev-gen) (< (long ev-gen) cur-gen))
           (fold-diagnostics state [{:fx/type :fx/diagnose
                                     :code :stale-generation-ignored
                                     :scope scope
                                     :ev-gen (long ev-gen)
-                                    :cur-gen cur-gen}])
+                                    :cur-gen cur-gen}] ev-now)
 
           :else
           (let [{:keys [ok? unknown-op? value missing invalid excess valid-flags]} (schema/conform raw-event)]
@@ -1063,21 +1080,21 @@
               unknown-op?
               (fold-diagnostics state [{:fx/type :fx/diagnose
                                         :code :unknown-protocol-verb
-                                        :op op}])
+                                        :op op}] ev-now)
 
               (not ok?)
               (fold-diagnostics state [{:fx/type :fx/diagnose
                                         :code :invalid-verb-schema
                                         :op op
                                         :missing missing
-                                        :invalid invalid}])
+                                        :invalid invalid}] ev-now)
 
               (and (strict-ingress? raw-event) (seq excess))
               (fold-diagnostics state [{:fx/type :fx/diagnose
                                         :code :unknown-cli-flag
                                         :op (:op value)
                                         :flags (vec (sort (keys excess)))
-                                        :valid-flags valid-flags}])
+                                        :valid-flags valid-flags}] ev-now)
 
               :else
               (let [[state1 fx] (apply-verb state value)
@@ -1095,7 +1112,7 @@
                                  :code :unknown-wire-keys
                                  :op (:op value)
                                  :keys (vec (sort (keys excess)))}))]
-                (fold-diagnostics state2 fx')))))))))
+                (fold-diagnostics state2 fx' ev-now)))))))))
 
 (defn step
   "Batch Sans-IO transition: `(step state events) -> {:state state' :effects effects'}`."

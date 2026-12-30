@@ -1250,32 +1250,80 @@
       :else
       (fcore/write-raw-bytes w (fcore/encode-canonical ba)))))
 
+(defprotocol IChunkedCursor
+  (next-item! [this])
+  (has-more? [this]))
+
+(deftype ValCursor [v]
+  IChunkedCursor
+  (next-item! [_] v)
+  (has-more? [_] false))
+
+#?(:clj
+   (deftype IterCursor [^java.util.Iterator it]
+     IChunkedCursor
+     (next-item! [_] (.next it))
+     (has-more? [_] (.hasNext it)))
+   :cljs
+   (deftype IterCursor [it]
+     IChunkedCursor
+     (next-item! [_] (.next it))
+     (has-more? [_] (.hasNext it))))
+
+#?(:clj
+   (deftype MapCursor [^java.util.Iterator it ^java.util.ArrayDeque pending]
+     IChunkedCursor
+     (next-item! [_]
+       (if (.isEmpty pending)
+         (let [^java.util.Map$Entry e (.next it)
+               v (.getValue e)]
+           (.addLast pending (if (nil? v) ::nil-val v))
+           (.getKey e))
+         (let [v (.removeFirst pending)]
+           (when-not (identical? v ::nil-val) v))))
+     (has-more? [_]
+       (or (not (.isEmpty pending)) (.hasNext it))))
+   :cljs
+   (deftype MapCursor [it pending]
+     IChunkedCursor
+     (next-item! [_]
+       (if (zero? (.-length pending))
+         (let [e (.next it)]
+           (.push pending (val e))
+           (key e))
+         (.pop pending)))
+     (has-more? [_]
+       (or (pos? (.-length pending)) (.hasNext it)))))
+
+(defn- make-priority-cache
+  []
+  #?(:clj (java.util.HashMap.)
+     :cljs (js/Map.)))
+
 (defn- write-cached-string!
   [w pcache s]
   (cond
     (nil? s)
-    (do
-      (fcore/write-raw-byte w fcore/tag-null)
-      pcache)
+    (fcore/write-raw-byte w fcore/tag-null)
 
     (and (string? s) (zero? (count s)))
-    (do
-      (fcore/write-raw-byte w fcore/tag-string-packed-length-start)
-      pcache)
+    (fcore/write-raw-byte w fcore/tag-string-packed-length-start)
 
     :else
-    (if-let [idx (get pcache s)]
-      (do
+    (let [idx #?(:clj (.get ^java.util.HashMap pcache s)
+                 :cljs (.get pcache s))]
+      (if (some? idx)
         (if (< idx 32)
           (fcore/write-raw-byte w (+ fcore/tag-priority-cache-packed-start idx))
           (do
             (fcore/write-raw-byte w fcore/tag-get-priority-cache)
             (fcore/write-fressian-int w idx)))
-        pcache)
-      (let [new-idx (count pcache)]
-        (fcore/write-raw-byte w fcore/tag-put-priority-cache)
-        (write-string-direct! w s)
-        (assoc pcache s new-idx)))))
+        (let [new-idx #?(:clj (.size ^java.util.HashMap pcache)
+                         :cljs (.-size pcache))]
+          (fcore/write-raw-byte w fcore/tag-put-priority-cache)
+          (write-string-direct! w s)
+          #?(:clj (.put ^java.util.HashMap pcache s new-idx)
+             :cljs (.set pcache s new-idx)))))))
 
 (defn- encode-one-value!
   [w pcache stack val]
@@ -1283,79 +1331,77 @@
     (nil? val)
     (do
       (fcore/write-raw-byte w fcore/tag-null)
-      [pcache stack])
+      stack)
 
     (true? val)
     (do
       (fcore/write-raw-byte w fcore/tag-true)
-      [pcache stack])
+      stack)
 
     (false? val)
     (do
       (fcore/write-raw-byte w fcore/tag-false)
-      [pcache stack])
+      stack)
 
     (keyword? val)
     (do
       (fcore/write-raw-byte w fcore/tag-key)
-      (let [pc1 (write-cached-string! w pcache (namespace val))
-            pc2 (write-cached-string! w pc1 (name val))]
-        [pc2 stack]))
+      (write-cached-string! w pcache (namespace val))
+      (write-cached-string! w pcache (name val))
+      stack)
 
     (symbol? val)
     (do
       (fcore/write-raw-byte w fcore/tag-sym)
-      (let [pc1 (write-cached-string! w pcache (namespace val))
-            pc2 (write-cached-string! w pc1 (name val))]
-        [pc2 stack]))
+      (write-cached-string! w pcache (namespace val))
+      (write-cached-string! w pcache (name val))
+      stack)
 
     (map? val)
-    (let [entries (vec val)
-          cnt (count entries)]
+    (let [cnt (count val)]
       (fcore/write-raw-byte w fcore/tag-map)
       (write-list-header! w (* 2 cnt))
-      [pcache (if (pos? cnt)
-                (conj stack {:kind :map :entries entries :idx 0 :len cnt :phase :key})
-                stack)])
+      (if (pos? cnt)
+        (conj stack (MapCursor. #?(:clj (.iterator ^Iterable val) :cljs (iter val))
+                                #?(:clj (java.util.ArrayDeque. 1) :cljs #js [])))
+        stack))
 
     (set? val)
-    (let [items (vec val)
-          cnt (count items)]
+    (let [cnt (count val)]
       (fcore/write-raw-byte w fcore/tag-set)
       (write-list-header! w cnt)
-      [pcache (if (pos? cnt)
-                (conj stack {:kind :seq :items items :idx 0 :len cnt})
-                stack)])
+      (if (pos? cnt)
+        (conj stack (IterCursor. #?(:clj (.iterator ^Iterable val) :cljs (iter val))))
+        stack))
 
     (sequential? val)
-    (let [items (vec val)
-          cnt (count items)]
+    (let [cnt (count val)]
       (write-list-header! w cnt)
-      [pcache (if (pos? cnt)
-                (conj stack {:kind :seq :items items :idx 0 :len cnt})
-                stack)])
+      (if (pos? cnt)
+        (conj stack (IterCursor. #?(:clj (.iterator ^Iterable val) :cljs (iter val))))
+        stack))
 
     (string? val)
     (do
       (write-string-direct! w val)
-      [pcache stack])
+      stack)
 
     (and (int? val)
          #?(:clj (not (instance? clojure.lang.BigInt val))
             :cljs (and (js/Number.isSafeInteger val))))
     (do
       (fcore/write-fressian-int w val)
-      [pcache stack])
+      stack)
 
     (fcore/bytes? val)
     (do
       (write-bytes-direct! w val)
-      [pcache stack])
+      stack)
 
     :else
     (do
       (fcore/write-raw-bytes w (fcore/encode-canonical val))
-      [pcache stack])))
+      stack)))
 
 (defprotocol IReusableByteWriter
   (reset-writer! [this])
@@ -1441,8 +1487,8 @@
    (let [rw (:reusable-writer opts)]
      (when rw
        (reset-writer! rw))
-     {:stack [{:kind :val :value val}]
-      :priority-cache {}
+     {:stack [(ValCursor. val)]
+      :priority-cache (make-priority-cache)
       :chunks []
       :reusable-writer rw
       :items-encoded 0
@@ -1454,8 +1500,8 @@
                                            default-chunked-encode-max-items)))})))
 
 (defn encode-step
-  "BIP-027 S2 / BIP-028 Phase 4: Advances a cooperative chunked Fressian encoder by at most
-   `max-items` items (defaulting to `(:max-items-per-step state)`)."
+  "BIP-027 S2 / BIP-028 Phase 4 / BIP-066 Wave 2: Advances a cooperative chunked Fressian encoder
+   by at most `max-items` items using zero-churn cursor frames."
   ([state]
    (encode-step state (:max-items-per-step state)))
   ([state max-items]
@@ -1463,9 +1509,9 @@
      state
      (let [limit (max 1 (long (or max-items (:max-items-per-step state) default-chunked-encode-max-items)))
            rw (:reusable-writer state)
-           w (or rw (fcore/make-byte-writer))]
+           w (or rw (fcore/make-byte-writer))
+           pc (:priority-cache state)]
        (loop [stk (:stack state)
-              pc (:priority-cache state)
               n 0]
          (if (or (>= n limit) (empty? stk))
            (let [chunks' (if rw
@@ -1480,48 +1526,15 @@
                                (:chunks state))))]
              (assoc state
                     :stack stk
-                    :priority-cache pc
                     :chunks chunks'
                     :items-encoded (+ (long (:items-encoded state 0)) n)
                     :steps (inc (long (:steps state 0)))
                     :done? (empty? stk)))
            (let [frame (peek stk)
-                 rest-stk (pop stk)]
-             (case (:kind frame)
-               :val
-               (let [[pc' stk'] (encode-one-value! w pc rest-stk (:value frame))]
-                 (recur stk' pc' (inc n)))
-
-               :seq
-               (let [items (:items frame)
-                     idx (:idx frame)
-                     len (:len frame)
-                     item (nth items idx)
-                     next-idx (inc idx)
-                     parent-stk (if (< next-idx len)
-                                  (conj rest-stk (assoc frame :idx next-idx))
-                                  rest-stk)
-                     [pc' stk'] (encode-one-value! w pc parent-stk item)]
-                 (recur stk' pc' (inc n)))
-
-               :map
-               (let [entries (:entries frame)
-                     idx (:idx frame)
-                     len (:len frame)
-                     [k v] (nth entries idx)]
-                 (if (= :key (:phase frame))
-                   (let [parent-stk (conj rest-stk (assoc frame :phase :val))
-                         [pc' stk'] (encode-one-value! w pc parent-stk k)]
-                     (recur stk' pc' (inc n)))
-                   (let [next-idx (inc idx)
-                         parent-stk (if (< next-idx len)
-                                      (conj rest-stk (assoc frame :idx next-idx :phase :key))
-                                      rest-stk)
-                         [pc' stk'] (encode-one-value! w pc parent-stk v)]
-                     (recur stk' pc' (inc n)))))
-
-               ;; Defensive fallback for unknown frame
-               (recur rest-stk pc (inc n))))))))))
+                 item (next-item! frame)
+                 parent-stk (if (has-more? frame) stk (pop stk))
+                 stk' (encode-one-value! w pc parent-stk item)]
+             (recur stk' (inc n)))))))))
 
 (defn abort-chunked-encode
   "BIP-027 S2: Purely aborts an in-flight chunked encode, immediately releasing stack & chunks."

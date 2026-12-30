@@ -170,7 +170,12 @@
                      (safe-map-get state :auto-sync-last-error)
                      (safe-map-get st-diags :auto-sync-last-error))
         last-adv (or (safe-map-get eff-ss :last-advanced-ms)
-                     (safe-map-get tracker :last-advanced-ms))]
+                     (safe-map-get tracker :last-advanced-ms))
+        sleep-wake-gap? (boolean (or (safe-map-get eff-ss :sleep-wake-gap-detected?)
+                                     (safe-map-get tracker :sleep-wake-gap-detected?)
+                                     false))
+        last-gap-ms (or (safe-map-get eff-ss :last-sleep-wake-gap-ms)
+                        (safe-map-get tracker :last-sleep-wake-gap-ms))]
     {"enabled" enabled?
      "interval_ms" interval-ms
      "in_flight" in-flight?
@@ -181,7 +186,9 @@
      "stall_threshold_ms" stall-thresh
      "stalled_count" stalled-cnt
      "last_error" last-err
-     "last_advanced_ms" last-adv}))
+     "last_advanced_ms" last-adv
+     "sleep_wake_gap_detected" sleep-wake-gap?
+     "last_sleep_wake_gap_ms" last-gap-ms}))
 
 (defn- normalize-diagnostics
   [state runtime-ctx phase-str eff-gen last-err]

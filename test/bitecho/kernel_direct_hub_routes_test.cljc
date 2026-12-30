@@ -52,6 +52,7 @@
             [bitecho.light-node.args :as ln-args]
             [bitecho.light-node.cli :as cli]
             #?(:clj [bitecho.main :as main])
+            [bitecho.observability.core :as obs]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.rpc.correlate :as correlate]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -77,6 +78,7 @@
             [bitecho.state-machine :as sm]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.sync.core :as sync-core]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
@@ -9912,3 +9914,77 @@
                        (false? (get rej-rep "ok"))
                        (seq rej-diags)
                        (= cid1 (:target (record/resolve-record (:record-table st-rej) sub p-path)))))))
+
+(defspec ^{:doc "BIP-066 Wave 2 Target C (Lumen 1067): Pure sliding-window drop counter enforces 5-minute expiry and O(1) bounded cap (<=256), sleep-wake gap detector flags >60s wall-clock jumps, and light-node ctl status surfaces recent_kernel_dropped, sleep_wake_gap_detected, and last_sleep_wake_gap_ms alongside monotonic kernel_dropped."}
+  prop-bip066-w2-windowed-drop-counter-and-sleep-wake-status 50
+  (prop/for-all [old-count (gen/choose 1 10)
+                 recent-count (gen/choose 0 12)
+                 burst-count (gen/choose 260 320)
+                 gap-excess (gen/choose 1 120000)
+                 normal-dt (gen/choose 1000 60000)]
+                (let [base-ts 1000000
+                      ;; 1. Sliding window expiry: old drops (> 300s ago) expire; recent drops stay counted
+                      ts-after-old (reduce (fn [acc i]
+                                             (obs/record-windowed-drop acc (+ base-ts (* i 100))))
+                                           []
+                                           (range old-count))
+                      query-now (+ base-ts 350000)
+                      ts-after-recent (reduce (fn [acc i]
+                                                (obs/record-windowed-drop acc (- query-now (* i 1000))))
+                                              ts-after-old
+                                              (range recent-count))
+                      recent-cnt (obs/count-recent-drops ts-after-recent query-now)
+                      ;; 2. O(1) cap: burst > 256 timestamps is strictly capped at 256
+                      burst-ts (reduce (fn [acc i]
+                                         (obs/record-windowed-drop acc (+ query-now i)))
+                                       []
+                                       (range burst-count))
+                      ;; 3. Sleep-wake gap detection: > 60000ms detected, <= 60000ms not detected
+                      normal-gap (obs/detect-sleep-wake-gap base-ts (+ base-ts normal-dt))
+                      big-gap-ms (+ obs/default-sleep-wake-gap-ms gap-excess)
+                      sleep-gap (obs/detect-sleep-wake-gap base-ts (+ base-ts big-gap-ms))
+                      ;; 4. step-auto-sync + kernel fold-diagnostics + hub-ops/exec-status integration
+                      s0 (sync-core/init-sync-state {:generation 1})
+                      [s1 _] (sync-core/step-auto-sync s0 {:type :tick :generation 1 :now-ms base-ts :active? true})
+                      [s2 _] (sync-core/step-auto-sync s1 {:type :fetch-ok :generation 1 :now-ms (+ base-ts 100) :finalized-epoch 10})
+                      [s3 _] (sync-core/step-auto-sync s2 {:type :tick :generation 1 :now-ms (+ base-ts big-gap-ms) :active? true})
+                      [s4 _] (sync-core/step-auto-sync s3 {:type :fetch-ok :generation 1 :now-ms (+ base-ts big-gap-ms 100) :finalized-epoch 11})
+                      k0 (kernel/init-kernel-state {:light {:epoch 11}})
+                      [k1 _] (kernel/fold-diagnostics k0 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms base-ts}])
+                      [k2 _] (kernel/fold-diagnostics k1 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms query-now}])
+                      status-resp (hub-common/fx-reply (second (hub-ops/exec-status k2 query-now {:sync-state s4 :now-ms query-now})))]
+                  (and (= recent-count recent-cnt)
+                       (<= (count burst-ts) obs/default-drop-window-max-entries)
+                       (= obs/default-drop-window-max-entries (count burst-ts))
+                       (false? (:detected? normal-gap))
+                       (nil? (:gap-ms normal-gap))
+                       (true? (:detected? sleep-gap))
+                       (= big-gap-ms (:gap-ms sleep-gap))
+                       ;; ctl status preserves monotonic kernel_dropped AND surfaces new windowed + sleep-wake fields
+                       (= 2 (get status-resp "kernel_dropped"))
+                       (= 1 (get status-resp "recent_kernel_dropped"))
+                       (true? (get status-resp "sleep_wake_gap_detected"))
+                       (= big-gap-ms (get status-resp "last_sleep_wake_gap_ms"))))))
+
+(defspec ^{:doc "BIP-066 Wave 2 (Vector 2358 L1): Lazily migrated legacy pointer advancing :seq with the same :target still populates :by-target reverse CID index."}
+  prop-bip066-w2-legacy-pointer-same-target-populates-by-target 25
+  (prop/for-all [seq-n (gen/choose 2 500)]
+                (let [kp (crypto/generate-keypair)
+                      pubkey (basalt/bytes->hex (:public kp))
+                      privkey (:private kp)
+                      sub "devnet.bitecho.org"
+                      p-path "site/index.html"
+                      cid (data/compute-cid (fressian/utf8->bytes (str "same-target-" seq-n)))
+                      ptr1 (data/sign-pointer privkey {:pointer/authority pubkey :pointer/subnet sub
+                                                       :pointer/path p-path :pointer/seq (dec seq-n)
+                                                       :pointer/target cid :pointer/proof {:proof/type :self}})
+                      ptr2 (data/sign-pointer privkey {:pointer/authority pubkey :pointer/subnet sub
+                                                       :pointer/path p-path :pointer/seq seq-n
+                                                       :pointer/target cid :pointer/proof {:proof/type :self}})
+                      ;; Simulate legacy state with :pointers populated but empty :record-table/:by-target
+                      legacy-st {:pointers {[sub p-path] ptr1}}
+                      res (record/apply-pointer-record legacy-st ptr2 {:strict-delta? false})
+                      bt (get-in res [:state :record-table :by-target])]
+                  (and (true? (:ok? res))
+                       (contains? (get bt cid) [sub p-path])))))
+

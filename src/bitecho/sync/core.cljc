@@ -2,7 +2,8 @@
   "Uniform Periodic Sync & F-EPOCH-1 Loud-Stall Contract (BIP-022 Stage B, Row 5; Rules 2, 4, 5).
    Single pure generation-tagged `.cljc` reducer shared identically across Browser, Node.js Light,
    and JVM Light shells."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.observability.core :as obs]
+            [clojure.string :as str]))
 
 (def default-sync-interval-ms
   "Unified periodic sync cadence (15s) across Node.js, JVM, and Browser (:visible)."
@@ -46,6 +47,9 @@
     :stalled? false
     :stall-started-ms nil
     :stall-duration-ms 0
+    :last-tick-ms nil
+    :sleep-wake-gap-detected? false
+    :last-sleep-wake-gap-ms nil
     :last-error nil
     :diagnostics {:stale-auto-sync-callback 0
                   :ignored-stale 0
@@ -128,7 +132,14 @@
         (let [vis (if (contains? event :visibility)
                     (if (= :hidden (:visibility event)) :hidden :visible)
                     (:visibility st))
-              st-vis (assoc st :visibility vis)
+              tick-now (when (and (some? (:now-ms event)) (pos? (long (:now-ms event))))
+                         (long (:now-ms event)))
+              gap (when tick-now
+                    (obs/detect-sleep-wake-gap (:last-tick-ms st) tick-now))
+              st-vis (cond-> (assoc st :visibility vis)
+                       tick-now (assoc :last-tick-ms tick-now)
+                       (:detected? gap) (assoc :sleep-wake-gap-detected? true
+                                               :last-sleep-wake-gap-ms (:gap-ms gap)))
               active? (if (contains? event :active?) (boolean (:active? event)) true)]
           (cond
             (or (not (:enabled? st-vis)) (not active?))

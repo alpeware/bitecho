@@ -455,3 +455,105 @@
                        (fressian/read-u16-be bx 0))
                     true)))))
 
+(def ^:private gen-rich-chunked-leaf
+  (gen/one-of
+   [gen/small-integer
+    gen/large-integer
+    (gen/double* {:infinite? false :NaN? false})
+    (gen/return nil)
+    gen/boolean
+    gen/string-alphanumeric
+    gen/string
+    (gen/return "")
+    (gen/return "hi 🌍🚀!")
+    gen/keyword
+    gen/keyword-ns
+    gen/symbol
+    gen/symbol-ns
+    (gen/fmap fressian/to-byte-array (gen/vector (gen/choose 0 255) 0 32))]))
+
+(def ^:private gen-rich-chunked-value
+  (gen/recursive-gen
+   (fn [inner]
+     (gen/one-of
+      [(gen/vector inner 0 6)
+       (gen/fmap #(apply list %) (gen/vector inner 0 4))
+       (gen/fmap set (gen/vector inner 0 5))
+       (gen/map gen/keyword inner {:max-elements 6})
+       (gen/fmap #(into (sorted-map) %) (gen/map gen/string-alphanumeric inner {:max-elements 5}))]))
+   gen-rich-chunked-leaf))
+
+(defn- normalize-bytes-for-eq
+  [x]
+  (cond
+    (fressian/bytes? x) [:bytes (fressian/bytes->hex x)]
+    (map? x) (into {} (map (fn [[k v]] [(normalize-bytes-for-eq k) (normalize-bytes-for-eq v)]) x))
+    (set? x) (into #{} (map normalize-bytes-for-eq) x)
+    (sequential? x) (mapv normalize-bytes-for-eq x)
+    :else x))
+
+(defn- run-chunked-to-bytes
+  [val max-items rw]
+  (loop [st (fressian/init-chunked-encode
+             val
+             (cond-> {:max-items-per-step max-items}
+               rw (assoc :reusable-writer rw)))]
+    (if (:done? st)
+      (fressian/finalize-chunked-encode st)
+      (recur (fressian/encode-step st)))))
+
+(defspec ^{:doc "BIP-066 Wave 2 Target A: Optimized chunked Fressian encoder uses zero-churn cursor frames (no per-item frame map assoc), produces 100% byte-for-byte identical output across slice sizes and reusable writers, and roundtrips identically across all Clojure/CLJS types."}
+  prop-bip066-w2-chunked-encode-cursor-byte-identical-and-roundtrip 60
+  (for-all [val gen-rich-chunked-value
+            max-items (gen/choose 1 24)]
+           (let [rw1 (fressian/make-reusable-writer 256)
+                 rw2 (fressian/make-reusable-writer 256)
+                 b-chunked (run-chunked-to-bytes val max-items nil)
+                 b-rw (run-chunked-to-bytes val max-items rw1)
+                 b-sync (fressian/encode-with-writer! rw2 val)
+                 h-chunked (fressian/bytes->hex b-chunked)
+                 h-rw (fressian/bytes->hex b-rw)
+                 h-sync (fressian/bytes->hex b-sync)
+                 decoded (fressian/decode b-chunked)
+                 ;; Step once on a non-empty container to assert cursor frame (not persistent map)
+                 probe-st1 (fressian/encode-step (fressian/init-chunked-encode {:a 1 :b [2 3 4]} {:max-items-per-step 1}))
+                 top-frame (peek (:stack probe-st1))]
+             (and (some? top-frame)
+                  (not (map? top-frame))
+                  (= h-chunked h-rw)
+                  (= h-chunked h-sync)
+                  (= (normalize-bytes-for-eq val)
+                     (normalize-bytes-for-eq decoded))))))
+
+(deftest test-bip066-w2-chunked-encode-large-validator-state-benchmark
+  (testing "BIP-066 Wave 2 Target A: Large nested validator-like state encodes byte-identically across slice sizes using cursor frames"
+    (let [state {:epoch 245000
+                 :node-id :ns3
+                 :ledger (into {}
+                               (map (fn [i]
+                                      [(str "acct-" i)
+                                       {:balance (* i 1000)
+                                        :seq i
+                                        :tags #{:active :verified}
+                                        :deps [(str "d-" i) (str "d-" (inc i))]}]))
+                               (range 1200))
+                 :blocks (mapv (fn [i]
+                                 {:epoch (+ 244800 i)
+                                  :hash (str "blk-" i)
+                                  :sig (fressian/to-byte-array [1 2 3 4 5 6 7 8])})
+                               (range 200))
+                 :petnames (into (sorted-map) (map (fn [i] [(str "p" i) (str "pk-" i)])) (range 100))}
+          probe-st1 (fressian/encode-step (fressian/init-chunked-encode state {:max-items-per-step 1}))
+          rw-chunked (fressian/make-reusable-writer 65536)
+          rw-sync (fressian/make-reusable-writer 65536)
+          b-chunked (run-chunked-to-bytes state 512 rw-chunked)
+          b-sync (fressian/encode-with-writer! rw-sync state)]
+      (is (not (map? (peek (:stack probe-st1))))
+          "Chunked encoder stack frames MUST be cursor deftypes, not persistent maps")
+      (is (= (fressian/bytes->hex b-chunked)
+             (fressian/bytes->hex b-sync))
+          "Chunked 512-item encode MUST be byte-for-byte identical to synchronous encode-with-writer!")
+      (is (= 245000 (:epoch (fressian/decode b-chunked))))
+      (is (= 1200 (count (:ledger (fressian/decode b-chunked))))))))
+
+
