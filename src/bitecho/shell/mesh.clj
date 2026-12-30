@@ -88,7 +88,7 @@
    private key material, and converts the :murmur-cache :queue into a standard vector."
   [state]
   (-> state
-      state-root/sanitize-state-root-for-persistence
+      (state-root/sanitize-validator-snapshot-for-persistence core-mesh/bulk-pure-snapshot-keys)
       core-mesh/strip-unserializable-state))
 
 (defn restore-unserializable-state

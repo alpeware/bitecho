@@ -2160,7 +2160,7 @@
                          (false? (:backed-off? res))
                          (empty? (:effects res)))))))
 
-(defspec ^{:doc "Pointer snapshot saves immediately on nominal/force?, debounces with counted :diagnose on elevated/shedding."}
+(defspec ^{:doc "Pointer snapshot saves immediately on force?/elapsed, coalesces over 5s on nominal, and debounces with shedding :diagnose on elevated/shedding."}
   prop-decide-pointer-snapshot-backoff-invariants 150
   (prop/for-all [tier (gen/elements [nil :nominal :elevated :shedding])
                  force? gen/boolean
@@ -2171,22 +2171,32 @@
                            {:force? force?
                             :last-saved-ms last-ms
                             :now-ms now-ms
-                            :pressure-state tier})]
+                            :pressure-state tier})
+                      norm-tier (if (contains? #{:nominal :elevated :shedding} tier) tier :nominal)]
                   (cond
-                    (or force? (nil? tier) (= tier :nominal))
+                    (or force? (>= elapsed (:effective-interval-ms res)))
                     (and (true? (:persist? res))
                          (false? (:defer? res))
+                         (false? (:backed-off? res))
+                         (false? (:coalesced? res))
                          (= 0 (:delay-ms res))
                          (empty? (:effects res)))
 
-                    (>= elapsed (:effective-interval-ms res))
-                    (and (true? (:persist? res))
-                         (false? (:defer? res))
-                         (empty? (:effects res)))
+                    (= norm-tier :nominal)
+                    (and (false? (:persist? res))
+                         (true? (:defer? res))
+                         (false? (:backed-off? res))
+                         (true? (:coalesced? res))
+                         (pos? (:delay-ms res))
+                         (<= (:delay-ms res) obs/default-nominal-pointer-snapshot-debounce-ms)
+                         (= 1 (count (:effects res)))
+                         (= :pointer-snapshot-coalesced-nominal (:reason (first (:effects res)))))
 
                     :else
                     (and (false? (:persist? res))
                          (true? (:defer? res))
+                         (true? (:backed-off? res))
+                         (false? (:coalesced? res))
                          (pos? (:delay-ms res))
                          (<= (:delay-ms res) obs/max-pointer-snapshot-backoff-ms)
                          (= 1 (count (:effects res)))

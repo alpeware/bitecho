@@ -595,7 +595,7 @@
             "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"
             "grant-revocations" "by-grant-id" "revoked-ids"
             ;; BIP-064 P5 canonical :record-table persistence keys
-            "record-table" "records" "chains" "archives" "pinned-checkpoints" "grace-queue"
+            "record-table" "records" "by-target" "chains" "archives" "pinned-checkpoints" "grace-queue"
             "max-archive-entries" "max-archive-bytes" "min-grace-epochs"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)

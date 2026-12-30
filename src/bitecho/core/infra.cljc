@@ -2270,19 +2270,29 @@
 
 (defn matching-hosted-pointers-for-cid
   "Pure helper extracting all hosted pointers `[{:subnet s :path p} ...]` in `inst`
-   whose normalized `:pointer/target` equals normalized `cid`."
+   whose normalized `:pointer/target` equals normalized `cid` in `O(1)` via `:by-target`."
   [inst cid]
   (when-let [ncid (normalize-cid cid)]
-    (let [raw-ptrs (authoritative-hosted-pointers inst)]
-      (into []
-            (keep (fn [[k ptr]]
-                    (when (= (normalize-cid (:pointer/target ptr)) ncid)
-                      {:subnet (or (:pointer/subnet ptr)
-                                   (when (vector? k) (str (first k)))
-                                   (:subnet-id inst))
-                       :path (or (:pointer/path ptr)
-                                 (if (vector? k) (str (second k)) (str k)))})))
-            raw-ptrs))))
+    (let [d (:data inst)
+          src (if (and (map? d) (or (contains? d :record-table) (contains? d :pointers)))
+                d
+                inst)
+          ks (record/matching-pointer-keys-for-target src ncid)]
+      (if (empty? ks)
+        []
+        (let [leg-lookup (fn [k]
+                           (or (get-in src [:storage-pointers k])
+                               (get-in src [:artifact-pointers k])
+                               (get-in src [:pointers k])))]
+          (into []
+                (map (fn [k]
+                       (if (and (vector? k) (= 2 (count k)))
+                         {:subnet (str (first k))
+                          :path (str (second k))}
+                         (let [ptr (leg-lookup k)]
+                           {:subnet (or (:pointer/subnet ptr) (:subnet-id inst))
+                            :path (or (:pointer/path ptr) (str k))}))))
+                ks))))))
 
 (defn public-web-pointer-target-cid?
   "Pure predicate returning true iff `cid` is targeted by at least one hosted pointer in

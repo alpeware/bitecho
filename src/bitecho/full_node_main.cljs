@@ -862,13 +862,13 @@
          (do
            (swap! runtime-metrics-atom
                   (fn [m]
-                    (-> m
-                        (update-in [:diagnostics :pointer-snapshot-backoff-shedding] inc0)
-                        (update :pointer-snapshot-debounce assoc
-                                :pending-state subnet-state
-                                :pending-state-dir state-dir
-                                :pending-shell-atom shell-atom
-                                :pending-subnet-atom subnet-atom))))
+                    (cond-> (update m :pointer-snapshot-debounce assoc
+                                    :pending-state subnet-state
+                                    :pending-state-dir state-dir
+                                    :pending-shell-atom shell-atom
+                                    :pending-subnet-atom subnet-atom)
+                      (:backed-off? dec-res)
+                      (update-in [:diagnostics :pointer-snapshot-backoff-shedding] inc0))))
            (doseq [eff (:effects dec-res)]
              (log-diagnostic! eff))
            (when-not (a-get runtime-metrics-atom :pointer-snapshot-debounce :timer-id)
@@ -1558,9 +1558,8 @@
         rt-ep (schema/long0 (when-let [ea (:epoch-atom rt)] @ea))]
     (max v-fin rt-ep)))
 
-(defn- count-proc-self-fds []
-  (try-nil #(when (.existsSync node-fs "/proc/self/fd")
-              (alength (.readdirSync node-fs "/proc/self/fd")))))
+(def ^:private full-node-ab-dedup-ttl-ms 60000)
+(def ^:private full-node-ab-dedup-max-nodes 5000)
 
 (defn- count-tcp-socket-wraps []
   (try-nil #(when (fn? (aget js/process "_getActiveHandles"))
@@ -1638,7 +1637,7 @@
         ab-cached (status-core/resolve-ab-dedup-cache
                    rt-metrics
                    ab-now-ms
-                   {:ttl-ms status-core/default-ab-dedup-ttl-ms})
+                   {:ttl-ms full-node-ab-dedup-ttl-ms})
         scratch-ab-bytes (long (fressian/writer-capacity-bytes snapshot-scratch-writer))
         [st-ab-bytes dc-total-ab-bytes]
         (if (:hit? ab-cached)
@@ -1651,7 +1650,8 @@
                 st-b (measure-ab-bytes-dedup
                       seen-abs
                       [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
-                       (when-let [sa (:subnet-atom rt)] @sa)])
+                       (when-let [sa (:subnet-atom rt)] @sa)]
+                      full-node-ab-dedup-max-nodes)
                 dc-roots (when vnode
                            (let [extract-node (fn [n]
                                                 (when n
@@ -1670,7 +1670,7 @@
                               (mapcat (fn [c] (extract-node (:node c))) live-peers)
                               (extract-listener (:agent-listener vnode))
                               (extract-listener (:agent-tcp-listener vnode)))))
-                dc-b (measure-ab-bytes-dedup seen-abs dc-roots)]
+                dc-b (measure-ab-bytes-dedup seen-abs dc-roots full-node-ab-dedup-max-nodes)]
             (swap! runtime-metrics-atom
                    status-core/transition-full-node-runtime-metrics
                    {:type :ab-dedup-cache-store
@@ -1687,11 +1687,6 @@
                            st-ab-bytes
                            dc-sess-ab-bytes
                            tls-ab-bytes)
-        ;; On first boot, run GC before measuring node_runtime_baseline_ab_bytes so boot garbage isn't baked in
-        _ (when (nil? (:runtime-baseline-ab @runtime-metrics-atom))
-            (let [gc-fn (aget js/globalThis "gc")]
-              (when (fn? gc-fn)
-                (try (gc-fn) (catch :default _ nil)))))
         ;; Sample process.memoryUsage AFTER measuring app buckets so attributed <= array_buffers_bytes (Axiom L3)
         mem-raw0 (or (read-mem) mem-raw)
         memory0 (core-infra/normalize-memory-telemetry mem-raw0)
@@ -1770,7 +1765,7 @@
       :ab-dm (:diagnostics @runtime-metrics-atom)
       :pt-reg pt-reg
       :tcp-socket-wraps (count-tcp-socket-wraps)
-      :open-fds (count-proc-self-fds)
+      :open-fds (get-in rt-metrics [:os-telemetry :open_fds])
       :cfg cfg
       :rt rt
       :live-st live-st
@@ -3999,9 +3994,13 @@
                        :last-saved-ms last-saved-ms
                        :now-ms now-ms
                        :min-interval-ms 60000
-                       :pressure-state (get-in rm-snap [:defense-state :pressure-state])})
+                       :pressure-state (get-in rm-snap [:defense-state :pressure-state])
+                       :current-epoch curr-fin-ep
+                       :last-saved-epoch (:finalized-epoch prev-entry)})
              should-save? (:persist? dec-res)
-             sanitize-state #(-> % core-mesh/strip-unserializable-state state-root/sanitize-state-root-for-persistence)
+             sanitize-state #(-> %
+                                 core-mesh/strip-unserializable-state
+                                 (state-root/sanitize-validator-snapshot-for-persistence core-mesh/bulk-pure-snapshot-keys))
              mark-saved! (fn [ep fname]
                            (swap! runtime-metrics-atom update-in [:last-saved-snapshots path-key]
                                   #(-> (or % {})

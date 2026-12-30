@@ -91,8 +91,8 @@
           [(instance? java.util.Random x)
            (and (some? x) (= "clojure.core.async.impl.channels.ManyToManyChannel" (.getName (class x))))])))
 
-(def ^:private bulk-pure-snapshot-keys
-  "Large pure-data validator state collections that never contain PRNGs or channels;
+(def bulk-pure-snapshot-keys
+  "Large pure-data validator state collections that never contain PRNGs, channels, or secrets;
    skipping recursive walk over these keys avoids O(100k)-node deep copies on every snapshot."
   #{:blocks :pending-receipts :known-receipt-order :executed-receipt-order :receipt-epochs
     :ledger :genesis-ledger :block-vote-proofs :block-votes :future-votes

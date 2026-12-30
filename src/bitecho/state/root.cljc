@@ -276,6 +276,61 @@
       (strip-forbidden-recursive (custom-fn base))
       base)))
 
+(defn- strip-validator-snapshot-top-level
+  [root skip-bulk-keys]
+  (cond
+    (record? root)
+    (reduce-kv
+     (fn [acc k v]
+       (cond
+         (and (keyword? k)
+              (or (= "shell" (namespace k))
+                  (contains? forbidden-persistence-keys k)))
+         (dissoc acc k)
+
+         (and (keyword? k) (contains? skip-bulk-keys k))
+         acc
+
+         :else
+         (assoc acc k (strip-forbidden-recursive v))))
+     root
+     root)
+
+    (map? root)
+    (reduce-kv
+     (fn [acc k v]
+       (cond
+         (and (keyword? k)
+              (or (= "shell" (namespace k))
+                  (contains? forbidden-persistence-keys k)))
+         acc
+
+         (and (keyword? k) (contains? skip-bulk-keys k))
+         (assoc acc k v)
+
+         :else
+         (assoc acc k (strip-forbidden-recursive v))))
+     (empty root)
+     root)
+
+    :else
+    (strip-forbidden-recursive root)))
+
+(defn sanitize-validator-snapshot-for-persistence
+  "BIP-066 Wave 1: O(1)-bulk validator snapshot persistence sanitizer.
+   Drops top-level `:shell/*` and `forbidden-persistence-keys`, preserves values under
+   `skip-bulk-keys` untouched (`identical?`, zero walk/copy), recursively strips all
+   remaining keys, and preserves any custom `[:shell/persistence :sanitizer]` hook."
+  [root skip-bulk-keys]
+  (let [skip-set (or skip-bulk-keys #{})
+        custom-fn (when (map? root)
+                    (some-> (schema/safe-map-get root :shell/persistence)
+                            (schema/safe-map-get :sanitizer)))
+        base (strip-validator-snapshot-top-level root skip-set)]
+    (if (fn? custom-fn)
+      (strip-validator-snapshot-top-level (custom-fn base) skip-set)
+      base)))
+
 (defn read-telemetry-source
   "BIP-028 §3.1 (Fail-Visible Telemetry): Looks up `path` inside `root`.
    When the source is missing or `nil`, returns `[nil updated-root [diagnose-eff]]`

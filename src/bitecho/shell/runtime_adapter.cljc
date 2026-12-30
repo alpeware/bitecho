@@ -472,30 +472,20 @@
 
 #?(:cljs
    (defn refresh-post-gc-anchor!
-     "Shared Node.js BIP-028 Phase 4 post-GC ArrayBuffer anchor refresher for full & light nodes."
+     "Shared Node.js BIP-028 Phase 4 + BIP-066 Wave 1 passive post-GC ArrayBuffer anchor refresher
+      for full & light nodes (zero synchronous `gc-fn` stop-the-world pauses)."
      [read-anchor-fn reset-anchor! snap-down! attributed-bytes current-ab now-ms]
-     (let [gc-fn (when (exists? js/globalThis) (aget js/globalThis "gc"))
-           cur (read-anchor-fn)
-           ab0 (:last-post-gc-ab cur)
-           ran-gc? (and (fn? gc-fn)
-                        (or (nil? ab0)
-                            (>= (- (long now-ms) (schema/long0 (:last-gc-ms cur))) 30000)))]
+     (let [cur (read-anchor-fn)
+           ab0 (:last-post-gc-ab cur)]
        (cond
-         ran-gc?
-         (try
-           (gc-fn)
-           (gc-fn)
-           (let [ab (if (and (exists? js/process) (fn? (.-memoryUsage ^js js/process)))
-                      (schema/long0 (.-arrayBuffers ^js (.memoryUsage ^js js/process)))
-                      0)]
-             (reset-anchor! ab (schema/long0 attributed-bytes) now-ms))
-           (catch :default _ nil))
+         (nil? ab0)
+         (reset-anchor! (schema/long0 current-ab) (schema/long0 attributed-bytes) now-ms)
 
          (and (number? current-ab) (number? ab0) (< (long current-ab) (long ab0)))
          (snap-down! (long current-ab) (schema/long0 attributed-bytes))
 
          :else nil)
-       (assoc (read-anchor-fn) :just-ran-gc? (boolean ran-gc?)))))
+       (assoc (read-anchor-fn) :just-ran-gc? false))))
 
 #?(:cljs
    (defn measure-ab-bytes-dedup

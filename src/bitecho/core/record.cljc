@@ -65,6 +65,7 @@
     :max-archive-bytes (max 1 (long max-archive-bytes))
     :min-grace-epochs (max 0 (long min-grace-epochs))
     :records {}
+    :by-target {}
     :chains {}
     :archives {}
     :pinned-checkpoints #{}
@@ -258,13 +259,60 @@
   [rec chain units]
   (into #{} (concat (keep :target (cons rec chain)) (mapcat unit-cids units))))
 
+(defn- build-by-target
+  [records]
+  (reduce-kv (fn [acc k rec]
+               (if-let [t (:target rec)]
+                 (update acc t (fnil conj #{}) k)
+                 acc))
+             {}
+             (or records {})))
+
+(defn- update-by-target
+  [by-target k old-target new-target]
+  (if (= old-target new-target)
+    by-target
+    (let [bt1 (if (some? old-target)
+                (let [s (disj (get by-target old-target #{}) k)]
+                  (if (empty? s)
+                    (dissoc by-target old-target)
+                    (assoc by-target old-target s)))
+                by-target)]
+      (if (some? new-target)
+        (update bt1 new-target (fnil conj #{}) k)
+        bt1))))
+
 (defn- direct-table-cids
   [table]
-  (let [head-cids (keep :target (vals (:records table)))
-        chain-cids (mapcat #(keep :target %) (vals (:chains table)))
-        arch-cids (mapcat #(mapcat unit-cids %) (vals (:archives table)))
-        ckpt-cids (or (:pinned-checkpoints table) #{})]
-    (into #{} (concat head-cids chain-cids arch-cids ckpt-cids))))
+  (let [acc (transient #{})
+        bt (:by-target table)
+        acc (if (map? bt)
+              (reduce-kv (fn [a cid _] (conj! a cid)) acc bt)
+              (reduce-kv (fn [a _ rec] (if-let [t (:target rec)] (conj! a t) a)) acc (or (:records table) {})))
+        chains (:chains table)
+        acc (if (seq chains)
+              (reduce-kv (fn [a _ ch]
+                           (reduce (fn [a2 rec] (if-let [t (:target rec)] (conj! a2 t) a2)) a ch))
+                         acc
+                         chains)
+              acc)
+        archives (:archives table)
+        acc (if (seq archives)
+              (reduce-kv (fn [a _ units]
+                           (reduce (fn [a2 u]
+                                     (reduce (fn [a3 rec] (if-let [t (:target rec)] (conj! a3 t) a3))
+                                             a2
+                                             (:entries u)))
+                                   a
+                                   units))
+                         acc
+                         archives)
+              acc)
+        ckpts (:pinned-checkpoints table)
+        acc (if (seq ckpts)
+              (reduce conj! acc ckpts)
+              acc)]
+    (persistent! acc)))
 
 (defn- prune-grace-queue
   [grace-queue active-cids current-epoch min-grace-epochs]
@@ -426,8 +474,13 @@
                                          (into #{} (remove (key-cids rec new-chain units))
                                                (key-cids existing prev-chain prev-units))
                                          #{})
+                         bt0 (if (map? (:by-target table))
+                               (:by-target table)
+                               (build-by-target (:records table)))
+                         bt1 (update-by-target bt0 k (:target existing) (:target rec))
                          t1 (-> table
                                 (assoc-in [:records k] rec)
+                                (assoc :by-target bt1)
                                 (assoc-in [:chains k] new-chain)
                                 (assoc-in [:archives k] units))
                          gq-raw (or (:grace-queue table) {})
@@ -514,6 +567,98 @@
           asset-cids (keep #(schema/normalize-cid64 (or (:cid %) (get % "cid"))) assets)]
       (concat top-cids asset-cids))))
 
+(defn- conj-cid!
+  [acc raw]
+  (if-let [c (schema/normalize-cid64 raw)]
+    (conj! acc c)
+    acc))
+
+(defn- conj-cids!
+  [acc xs]
+  (if (seq xs)
+    (reduce conj-cid! acc xs)
+    acc))
+
+(defn- conj-ptr-map-cids!
+  [acc m]
+  (if (seq m)
+    (reduce-kv (fn [a _ v]
+                 (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
+                   (conj-cid! a (or (:pointer/target p) (:target p) (:cid p)))))
+               acc
+               m)
+    acc))
+
+(defn- conj-chain-map-cids!
+  [acc m]
+  (if (seq m)
+    (reduce-kv (fn [a _ c]
+                 (if (sequential? c)
+                   (reduce (fn [a2 e]
+                             (conj-cid! a2 (if (string? e) e (or (:target e) (:cid e)))))
+                           a
+                           c)
+                   a))
+               acc
+               m)
+    acc))
+
+(defn- conj-archive-map-cids!
+  [acc m]
+  (if (seq m)
+    (reduce-kv (fn [a _ units]
+                 (if (sequential? units)
+                   (reduce (fn [a2 u]
+                             (let [es (if (:entries u) (:entries u) [u])]
+                               (reduce (fn [a3 e]
+                                         (conj-cid! a3 (if (string? e) e (or (:target e) (:cid e)))))
+                                       a2
+                                       es)))
+                           a
+                           units)
+                   a))
+               acc
+               m)
+    acc))
+
+(defn- conj-release-cids!
+  [acc rel]
+  (if (map? rel)
+    (reduce conj! acc (extract-release-asset-cids rel))
+    acc))
+
+(defn matching-pointer-keys-for-target
+  "BIP-066 Wave 1: O(1) reverse lookup of active pointer keys `[subnet path]` in `state` whose
+   normalized target equals `ncid`, using `[:record-table :by-target]` with legacy map fallback
+   only when legacy maps are non-empty or `:by-target` is absent."
+  [state ncid]
+  (if-not (and (map? state) (some? ncid))
+    #{}
+    (let [rt (:record-table state)
+          recs (:records rt)
+          bt (:by-target rt)
+          rt-keys (cond
+                    (map? bt) (get bt ncid #{})
+                    (seq recs) (reduce-kv (fn [acc k rec]
+                                            (if (= (:target rec) ncid) (conj acc k) acc))
+                                          #{}
+                                          recs)
+                    :else #{})
+          leg-p (:pointers state)
+          leg-a (:artifact-pointers state)
+          leg-s (:storage-pointers state)]
+      (if-not (or (seq leg-p) (seq leg-a) (seq leg-s))
+        rt-keys
+        (let [leg-merged (merge leg-p leg-a leg-s)]
+          (reduce-kv
+           (fn [acc k ptr]
+             (if (and (not (and (map? recs) (contains? recs k)))
+                      (= (schema/normalize-cid64 (:pointer/target ptr)) ncid))
+               (conj acc k)
+               acc))
+           rt-keys
+           leg-merged))))))
+
 (defn collect-state-pinned-cids
   "Shared pure pin-closure collector (`Axiom L2`) for production GC & cache eviction shells
    (`node_main.cljs`, `shell/light_node.clj`, `shell/browser.cljc`, `shell/light_node_shared.cljc`).
@@ -523,37 +668,27 @@
    (BIP-017a chunk children + `config/*` deploy assets)."
   ([state] (collect-state-pinned-cids state nil))
   ([state external-cids]
-   (let [ptr-target (fn [v]
-                      (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
-                        (schema/normalize-cid64 (or (:pointer/target p) (:target p) (:cid p)))))
-         ptr-maps [(:pointers state)
-                   (get-in state [:data :pointers])
-                   (:artifact-pointers state)
-                   (:storage-pointers state)
-                   (:capabilities state)
-                   (get-in state [:governance :pointers])]
-         rt-cids (concat (when-let [rt (:record-table state)] (pinned-cids rt))
-                         (when-let [rt (get-in state [:data :record-table])] (pinned-cids rt))
-                         (when-let [rt (get-in state [:governance :record-table])] (pinned-cids rt)))
-         chain-entries (mapcat (fn [c] (if (sequential? c) c []))
-                               (concat (vals (or (:pointer-chains state) {}))
-                                       (vals (or (get-in state [:data :pointer-chains]) {}))))
-         arch-entries (mapcat (fn [a]
-                                (if (sequential? a)
-                                  (mapcat #(if (:entries %) (:entries %) [%]) a)
-                                  []))
-                              (vals (or (:pointer-archives state) {})))]
-     (into #{}
-           (concat rt-cids
-                   (keep schema/normalize-cid64 (or (:pinned-cids state) []))
-                   (keep schema/normalize-cid64 (or (:pinned-checkpoint-cids state) []))
-                   (keep schema/normalize-cid64 (or (get-in state [:data :pinned-checkpoint-cids]) []))
-                   (mapcat #(keep ptr-target (vals (or % {}))) ptr-maps)
-                   (keep (fn [e] (schema/normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) chain-entries)
-                   (keep (fn [e] (schema/normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) arch-entries)
-                   (extract-release-asset-cids (:active-release state))
-                   (extract-release-asset-cids (:lkg-release state))
-                   (keep schema/normalize-cid64 (or external-cids [])))))))
+   (let [acc (transient #{})
+         acc (if-let [rt (:record-table state)] (reduce conj! acc (pinned-cids rt)) acc)
+         acc (if-let [rt (get-in state [:data :record-table])] (reduce conj! acc (pinned-cids rt)) acc)
+         acc (if-let [rt (get-in state [:governance :record-table])] (reduce conj! acc (pinned-cids rt)) acc)
+         acc (-> acc
+                 (conj-cids! (:pinned-cids state))
+                 (conj-cids! (:pinned-checkpoint-cids state))
+                 (conj-cids! (get-in state [:data :pinned-checkpoint-cids]))
+                 (conj-ptr-map-cids! (:pointers state))
+                 (conj-ptr-map-cids! (get-in state [:data :pointers]))
+                 (conj-ptr-map-cids! (:artifact-pointers state))
+                 (conj-ptr-map-cids! (:storage-pointers state))
+                 (conj-ptr-map-cids! (:capabilities state))
+                 (conj-ptr-map-cids! (get-in state [:governance :pointers]))
+                 (conj-chain-map-cids! (:pointer-chains state))
+                 (conj-chain-map-cids! (get-in state [:data :pointer-chains]))
+                 (conj-archive-map-cids! (:pointer-archives state))
+                 (conj-release-cids! (:active-release state))
+                 (conj-release-cids! (:lkg-release state))
+                 (conj-cids! external-cids))]
+     (persistent! acc))))
 
 ;; =============================================================================
 ;; BIP-064 Wave 1 (`P5`): Canonical `:record-table` State Projection & Apply Helpers

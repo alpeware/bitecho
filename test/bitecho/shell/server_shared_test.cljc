@@ -10868,4 +10868,195 @@
             (is (= #{:peer-chain-state-response :peer-ledger-sync-response :artifact-blob-chunk-res}
                    (set (map #(get-in % [:msg :body :payload :type]) decoded-replies))))))))))
 
+;; =============================================================================
+;; BIP-066 Wave 1: e2-micro CPU Headroom & Validator Hot-Path Relief
+;; =============================================================================
+
+(def ^:private gen-bip066-cid64
+  (gen/fmap (fn [n]
+              #?(:clj (format "%064x" (long n))
+                 :cljs (let [s (.toString n 16)]
+                         (str (apply str (repeat (- 64 (count s)) "0")) s))))
+            (gen/choose 1 12)))
+
+(defspec ^{:doc "BIP-066 Wave 1 Target 1: sanitize-validator-snapshot-for-persistence is semantically equivalent to sanitize-state-root-for-persistence while preserving identical? references for bulk-pure-snapshot-keys."}
+  prop-bip066-sanitize-validator-snapshot-o1-bulk-identity 100
+  (prop/for-all [epoch (gen/choose 0 10000)
+                 block-count (gen/choose 0 5)
+                 include-shell? gen/boolean
+                 include-custom? gen/boolean]
+                (let [blocks (into {} (map (fn [i] [(str "b-" i) {:epoch i :data [1 2 3]}]) (range block-count)))
+                      ledger {"alice" {:balance (+ 100 epoch) :seq 1} "bob" {:balance 50 :seq 0}}
+                      mempool {"tx-1" {:amount 10}}
+                      petnames (sorted-map "alice" "pk-alice" "bob" "pk-bob")
+                      base-state (cond-> {:epoch epoch :blocks blocks :ledger ledger :mempool mempool
+                                          :petnames petnames
+                                          :config {:max-peers 8 :private-key "secret-nested" :connected? true}
+                                          :deploy {:active-cid "abc" :shell/temp :drop-me}
+                                          :private-key "secret-top" :connection-error "transient-err"}
+                                   include-shell? (assoc :shell/runtime {:atom :drop} :shell/http {:port 8080})
+                                   include-custom? (assoc-in [:shell/persistence :sanitizer]
+                                                             (fn [m] (assoc m :custom-sanitized? true))))
+                      expected (state-root/sanitize-state-root-for-persistence base-state)
+                      actual (state-root/sanitize-validator-snapshot-for-persistence
+                              base-state core-mesh/bulk-pure-snapshot-keys)]
+                  (and (= expected actual)
+                       (identical? blocks (:blocks actual))
+                       (identical? ledger (:ledger actual))
+                       (identical? mempool (:mempool actual))
+                       (not (contains? actual :private-key))
+                       (not (contains? actual :shell/runtime))
+                       (not (contains? (:config actual) :private-key))
+                       (= include-custom? (true? (:custom-sanitized? actual)))))))
+
+(defspec ^{:doc "BIP-066 Wave 1 Target 2a: decide-validator-snapshot-persistence gates saves when current-epoch <= last-saved-epoch (unless force? or first save), while remaining backward-compatible when epochs are omitted."}
+  prop-bip066-decide-validator-snapshot-dirty-epoch-gating 150
+  (prop/for-all [tier (gen/elements [nil :nominal :elevated :shedding])
+                 force? gen/boolean
+                 last-saved-ms (gen/elements [0 500000])
+                 elapsed (gen/choose 0 400000)
+                 last-ep (gen/choose 0 1000)
+                 ep-delta (gen/choose -2 5)]
+                (let [now-ms (+ last-saved-ms elapsed)
+                      cur-ep (max 0 (+ last-ep ep-delta))
+                      res (obs/decide-validator-snapshot-persistence
+                           {:force? force? :last-saved-ms last-saved-ms :now-ms now-ms
+                            :min-interval-ms 60000 :pressure-state tier
+                            :current-epoch cur-ep :last-saved-epoch last-ep})
+                      clean? (and (not force?) (pos? last-saved-ms) (<= cur-ep last-ep))]
+                  (if clean?
+                    (and (false? (:persist? res)) (false? (:backed-off? res))
+                         (true? (:clean-epoch? res)) (empty? (:effects res)))
+                    (let [base-res (obs/decide-validator-snapshot-persistence
+                                    {:force? force? :last-saved-ms last-saved-ms :now-ms now-ms
+                                     :min-interval-ms 60000 :pressure-state tier})]
+                      (and (= (:persist? base-res) (:persist? res))
+                           (= (:backed-off? base-res) (:backed-off? res))
+                           (= (:effects base-res) (:effects res))
+                           (not (:clean-epoch? res))))))))
+
+(defspec ^{:doc "BIP-066 Wave 1 Target 2b: decide-pointer-snapshot-backoff coalesces nominal saves over 5s without incrementing shedding backoff, and emits shedding diagnose only under elevated/shedding."}
+  prop-bip066-decide-pointer-snapshot-nominal-coalescing 150
+  (prop/for-all [tier (gen/elements [nil :nominal :elevated :shedding])
+                 force? gen/boolean
+                 last-saved-ms (gen/elements [0 500000])
+                 elapsed (gen/choose 0 90000)]
+                (let [now-ms (+ last-saved-ms elapsed)
+                      res (obs/decide-pointer-snapshot-backoff
+                           {:force? force? :last-saved-ms last-saved-ms :now-ms now-ms :pressure-state tier})
+                      norm-tier (if (contains? #{:nominal :elevated :shedding} tier) tier :nominal)
+                      exp-eff (case norm-tier
+                                :shedding obs/default-shedding-pointer-snapshot-backoff-ms
+                                :elevated obs/default-elevated-pointer-snapshot-backoff-ms
+                                obs/default-nominal-pointer-snapshot-debounce-ms)
+                      immediate? (or force? (<= last-saved-ms 0) (zero? exp-eff) (>= elapsed exp-eff))]
+                  (and (= 5000 obs/default-nominal-pointer-snapshot-debounce-ms)
+                       (= exp-eff (:effective-interval-ms res))
+                       (cond
+                         immediate?
+                         (and (true? (:persist? res)) (false? (:defer? res))
+                              (false? (:backed-off? res)) (false? (:coalesced? res))
+                              (= 0 (:delay-ms res)) (empty? (:effects res)))
+                         (= norm-tier :nominal)
+                         (and (false? (:persist? res)) (true? (:defer? res))
+                              (false? (:backed-off? res)) (true? (:coalesced? res))
+                              (pos? (:delay-ms res)) (<= (:delay-ms res) exp-eff)
+                              (= :pointer-snapshot-coalesced-nominal (:reason (first (:effects res)))))
+                         :else
+                         (and (false? (:persist? res)) (true? (:defer? res))
+                              (true? (:backed-off? res)) (false? (:coalesced? res))
+                              (pos? (:delay-ms res))
+                              (= :pointer-snapshot-backoff-shedding (:reason (first (:effects res))))))))))
+
+#?(:cljs
+   (defspec ^{:doc "BIP-066 Wave 1 Target 3: refresh-post-gc-anchor! NEVER invokes globalThis.gc synchronously, initializes passively on first call, and snaps down on lower current-ab."}
+     prop-bip066-refresh-post-gc-anchor-zero-sync-gc 50
+     (prop/for-all [samples (gen/vector
+                             (gen/tuple (gen/choose 1000 5000000)
+                                        (gen/choose 500 4000000)
+                                        (gen/choose 0 120000))
+                             1 12)]
+                   (let [orig-gc (aget js/globalThis "gc")
+                         gc-calls (atom 0)
+                         anchor-atom (atom {})
+                         reset-fn (fn [ab attr now-ms]
+                                    (swap! anchor-atom assoc :last-post-gc-ab ab :last-post-gc-attr attr :last-gc-ms now-ms))
+                         snap-fn (fn [ab attr]
+                                   (swap! anchor-atom assoc :last-post-gc-ab ab :last-post-gc-attr attr))]
+                     (aset js/globalThis "gc" (fn [] (swap! gc-calls inc)))
+                     (try
+                       (let [res (reduce
+                                  (fn [{:keys [now-ms min-ab ok?]} [cur-ab attr dt]]
+                                    (let [t (+ now-ms dt)
+                                          out (rt-adapter/refresh-post-gc-anchor!
+                                               #(deref anchor-atom) reset-fn snap-fn attr cur-ab t)
+                                          exp-ab (if (nil? min-ab) cur-ab (min min-ab cur-ab))]
+                                      {:now-ms t :min-ab exp-ab
+                                       :ok? (and ok? (false? (:just-ran-gc? out)) (= exp-ab (:last-post-gc-ab out)))}))
+                                  {:now-ms 100000 :min-ab nil :ok? true}
+                                  samples)]
+                         (and (:ok? res) (= 0 @gc-calls)))
+                       (finally
+                         (if (some? orig-gc)
+                           (aset js/globalThis "gc" orig-gc)
+                           (js-delete js/globalThis "gc"))))))))
+
+(def ^:private gen-bip066-ptr-op
+  (gen/let [subnet (gen/elements ["bitecho.org/infra" "app.example/web" "private.net/s1"])
+            path (gen/elements ["dist/a.js" "config/core.edn" "docs/index.md" "data/x.bin" "web/app/main.js"])
+            target (gen/one-of [gen-bip066-cid64 (gen/return nil)])]
+    {:subnet subnet :path path :target target}))
+
+(defspec ^{:doc "BIP-066 Wave 1 Target 4: record/apply-record maintains exact :by-target bijection, and matching-hosted-pointers-for-cid matches authoritative-hosted-pointers scan with precedence preserved."}
+  prop-bip066-record-by-target-bijection-and-matching-hosted-pointers 100
+  (prop/for-all [ops (gen/vector gen-bip066-ptr-op 1 25)
+                 probe-cid gen-bip066-cid64
+                 stale-cid gen-bip066-cid64]
+                (let [bijection? (fn [t]
+                                   (let [recs (:records t) bt (:by-target t)]
+                                     (and (map? bt)
+                                          (every? (fn [[k rec]]
+                                                    (if-let [tg (:target rec)]
+                                                      (contains? (get bt tg) k)
+                                                      (not-any? #(contains? % k) (vals bt))))
+                                                  recs)
+                                          (every? (fn [[cid ks]]
+                                                    (and (set? ks) (pos? (count ks))
+                                                         (every? #(= cid (:target (get recs %))) ks)))
+                                                  bt))))
+                      {:keys [table ok?]}
+                      (reduce
+                       (fn [{:keys [table seq-map ok?]} {:keys [subnet path target]}]
+                         (let [k [subnet path]
+                               next-seq (inc (long (get seq-map k 0)))
+                               res (record/apply-record
+                                    table
+                                    {:subnet subnet :path path :seq next-seq :leader-term 0 :target target :mode :full}
+                                    {:strict-delta? false})
+                               t' (:table res)]
+                           {:table t'
+                            :seq-map (if (:applied? res) (assoc seq-map k next-seq) seq-map)
+                            :ok? (and ok? (bijection? t'))}))
+                       {:table (record/init-record-table) :seq-map {} :ok? true}
+                       ops)
+                      inst {:subnet-id "bitecho.org/infra"
+                            :pointers {["stale.sub" "old.bin"]
+                                       {:pointer/subnet "stale.sub" :pointer/path "old.bin" :pointer/target stale-cid}}
+                            :data {:record-table table}}
+                      all-targets (into (set [probe-cid stale-cid]) (keys (:by-target table)))
+                      check-cid (fn [c]
+                                  (= (set (keep (fn [[k ptr]]
+                                                  (when (= (core-infra/normalize-cid (:pointer/target ptr))
+                                                           (core-infra/normalize-cid c))
+                                                    {:subnet (or (:pointer/subnet ptr) (first k))
+                                                     :path (or (:pointer/path ptr) (second k))}))
+                                                (core-infra/authoritative-hosted-pointers inst)))
+                                     (set (core-infra/matching-hosted-pointers-for-cid inst c))))]
+                  (and ok?
+                       (every? check-cid all-targets)
+                       (= (conj (into #{} (keep :target) (vals (:records table))) stale-cid)
+                          (record/collect-state-pinned-cids inst))
+                       (= (into #{} (keep :target) (vals (:records table)))
+                          (record/collect-state-pinned-cids {:data {:record-table table}}))))))
+
 
