@@ -5,19 +5,6 @@
             [bitecho.basalt.core-test]
             [bitecho.bip-a-wave1b-relay-hardening-test]
             [bitecho.bip-a-wave2-read-isolation-red-test]
-            [bitecho.bip050-wave1a-datalog-mode-b-test]
-            [bitecho.bip050-wave1b-archival-telemetry-test]
-            [bitecho.bip050-wave1b-witness-election-test]
-            [bitecho.bip050-wave2b-mode-b-and-lkg-test]
-            [bitecho.bip050-wave2c-witness-archive-browser-canary-test]
-            [bitecho.bip059-cell-shadow-test]
-            [bitecho.bip059-s1-step-effect-algebra-test]
-            [bitecho.bip059-s2-trust-grant-test]
-            [bitecho.bip059-s4-call-pipeline-model-test]
-            [bitecho.bip059-s4b-server-ctx-and-envelope-v2-test]
-            [bitecho.bip059-s5-1b-dual-read-test]
-            [bitecho.bip059-s5b2-record-codec-test]
-            [bitecho.bip059-s5b3-tracker-marker-test]
             [bitecho.bridge.htlc-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
@@ -36,8 +23,10 @@
             [bitecho.core.protocol.relay-test]
             [bitecho.core.subnet-test]
             [bitecho.crypto-salsa20-parity-test]
+            [bitecho.crypto.ceremony-and-crl-test]
             [bitecho.crypto.hybrid-pqc-test]
             [bitecho.crypto.principal-test]
+            [bitecho.crypto.trust-grant-test]
             [bitecho.d46-bip019-fepoch1-test]
             [bitecho.d47-bip020-delivery-telemetry-test]
             [bitecho.d48-bip021-subnet-session-updater-test]
@@ -46,24 +35,8 @@
             [bitecho.d51-bip022-stage-c-state-identity-test]
             [bitecho.d52-bip022-stage-d1-mesh-updater-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
-            [bitecho.d59-burn-receipt-catchup-test]
-            [bitecho.d60-bip028-phase4-accountability-test]
-            [bitecho.d61-bip030-relay-defense-test]
-            [bitecho.d62-bip031-spend-dac-cose-closeout-test]
-            [bitecho.d63-bip030-shell-wiring-test]
-            [bitecho.d64-fd-diagnostics-test]
-            [bitecho.d65-d3-d4-preeval-and-vault-ctl-test]
-            [bitecho.d66-d2-pointer-readthrough-test]
-            [bitecho.d67-p2p-transport-routing-redial-test]
-            [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
-            [bitecho.d69-datachannel-keepalive-and-live-count-test]
-            [bitecho.d70-bip033-pr1-persistence-and-resilience-test]
-            [bitecho.d71-bip033-pr2-telemetry-and-attribution-test]
-            [bitecho.d72-bip035-delta-storage-pointers-test]
-            [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.d85-mcp-shared-orchestrator-parity-test]
             [bitecho.d86-bip037-wave8-shared-helpers-test]
-            [bitecho.d87-chain-state-vdac-snapshot-test]
             [bitecho.d89-browser-yubikey-mldsa65-upgrade-test]
             [bitecho.d89-prism-dx-cli-followups-test]
             [bitecho.d90-browser-directory-http-parity-test]
@@ -72,26 +45,25 @@
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
+            [bitecho.economy.burn-and-accountability-test]
             [bitecho.economy.burn-test]
+            [bitecho.economy.cell-cutover-test]
+            [bitecho.economy.cell-shadow-test]
             [bitecho.economy.puzzle]
             [bitecho.economy.rollup-test]
             [bitecho.economy.treasury-test]
             [bitecho.fast-test-plan-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
-            [bitecho.gate-c1b-htlc-cell-shadow-mirror-test]
-            [bitecho.gate-c1b-live-and-lgb1-test]
-            [bitecho.gate-c2a-cell-cutover-and-option-b-test]
-            [bitecho.gate-c2b2-5ledger-deletion-test]
-            [bitecho.gate-e-pre-deletion-hardening-test]
-            [bitecho.gate-gb3b1-echp1-readiness-test]
             [bitecho.http-compression-test]
             [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
+            [bitecho.index.datalog-mode-b-test]
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.index.entity-envelope-test]
+            [bitecho.index.telemetry-hydration-test]
             [bitecho.kernel-direct-hub-routes-test]
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.light-node.unification-test]
@@ -104,18 +76,13 @@
             [bitecho.node-mesh-open-peers-test]
             [bitecho.option-b-genesis-reset-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
-            [bitecho.p2a-grant-revocation-persistence-test]
-            [bitecho.p5a-record-and-mode-resolver-test]
-            [bitecho.p5b-cell-single-authority-and-storage-cleanup-test]
-            [bitecho.p6-2a-type-table-hop-and-msgid-test]
-            [bitecho.p6a-envelope-rule5-hygiene-test]
-            [bitecho.p6b-v2-native-ingress-and-r4-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
+            [bitecho.rpc.envelope-pipeline-test]
+            [bitecho.rpc.epoch-auth-test]
             [bitecho.rpc.paid-service-test]
-            [bitecho.s2-epoch-anchored-freshness-test]
-            [bitecho.safety-gate-0a-cell-hardening-test]
             [bitecho.shell.browser-test]
+            [bitecho.shell.relay-defense-and-pointers-test]
             [bitecho.shell.server-shared-test]
             [bitecho.state-machine-portability-test]
             [bitecho.statusz-dashboard-test]
@@ -128,31 +95,14 @@
             [bitecho.track1b-agent-conns-tombstone-reap-test]
             [bitecho.tracker-dashboard-test]
             [bitecho.transport.mealy-rpc-test]
+            [bitecho.transport.peer-resilience-test]
             [bitecho.transport.peer-rpc-test]
             [bitecho.transport.plugin-rpc-test]
             [bitecho.transport.rpc-unification-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.vcs.core-test]
-            [bitecho.wave10a-epoch-poll-auth-test]
-            [bitecho.wave10b-epoch-http-auth-test]
-            [bitecho.wave10c-epoch-expiry-and-faucet-bucket-test]
-            [bitecho.wave11a-autosync-dtls-slim-and-poll-v2-test]
-            [bitecho.wave11b-telemetry-retention-and-stall-acc-test]
-            [bitecho.wave11c-datalog-telemetry-hydration-test]
-            [bitecho.wave12a-p2p-force-redial-and-teardown-test]
-            [bitecho.wave12c-p2p-ring-and-keybox-ux-test]
-            [bitecho.wave13a-browser-disconnect-and-backoff-test]
-            [bitecho.wave13b-dtls-flood-defense-test]
-            [bitecho.wave37-e2-micro-cpu-resilience-test]
             [bitecho.wave45-gate2-findings-ab-and-scenarios-test]
-            [bitecho.window1-ceremony-prep-test]
-            [bitecho.window1-step2-mldsa65-shell-test]
-            [bitecho.window1-step2b-fleet-mldsa65-test]
-            [bitecho.window2-bootstrap-and-browser-pqc-test]
-            [bitecho.window2-deploy-crl-shell-wiring-test]
-            [bitecho.window2-deploy-quorum-crl-floor-test]
-            [bitecho.window2-principal-proof-prep-test]
             [bitecho.wire-negotiation-test]
             [cljs.test :as test :refer-macros [run-tests]]))
 
@@ -199,9 +149,6 @@
                'bitecho.browser-multichunk-reassembly-test
                'bitecho.crypto.hybrid-pqc-test
                'bitecho.economy.rollup-test
-               'bitecho.bip050-wave1a-datalog-mode-b-test
-               'bitecho.bip050-wave1b-archival-telemetry-test
-               'bitecho.bip050-wave1b-witness-election-test
                'bitecho.bridge.htlc-test
                'bitecho.bug-jvm-ctl-put-relay-send-failed-test
                'bitecho.browser-cli-and-webrtc-diagnostics-test
@@ -233,13 +180,6 @@
                'bitecho.core.subnet-test
                'bitecho.crypto-salsa20-parity-test
                'bitecho.crypto.principal-test
-               'bitecho.window1-ceremony-prep-test
-               'bitecho.window1-step2-mldsa65-shell-test
-               'bitecho.window1-step2b-fleet-mldsa65-test
-               'bitecho.window2-bootstrap-and-browser-pqc-test
-               'bitecho.window2-deploy-quorum-crl-floor-test
-               'bitecho.window2-deploy-crl-shell-wiring-test
-               'bitecho.window2-principal-proof-prep-test
                'bitecho.d47-bip020-delivery-telemetry-test
                'bitecho.d48-bip021-subnet-session-updater-test
                'bitecho.d49-bip022-stage-a-operator-safety-test
@@ -247,31 +187,15 @@
                'bitecho.d51-bip022-stage-c-state-identity-test
                'bitecho.d52-bip022-stage-d1-mesh-updater-test
                'bitecho.d54-bip024-circles-on-subnets-test
-               'bitecho.d59-burn-receipt-catchup-test
-               'bitecho.d60-bip028-phase4-accountability-test
-               'bitecho.d61-bip030-relay-defense-test
-               'bitecho.d62-bip031-spend-dac-cose-closeout-test
-               'bitecho.d63-bip030-shell-wiring-test
-               'bitecho.d64-fd-diagnostics-test
-               'bitecho.d65-d3-d4-preeval-and-vault-ctl-test
-               'bitecho.d66-d2-pointer-readthrough-test
-               'bitecho.d67-p2p-transport-routing-redial-test
-               'bitecho.d68-p2p-stun-udp-and-taxonomy-test
-               'bitecho.d69-datachannel-keepalive-and-live-count-test
-               'bitecho.d70-bip033-pr1-persistence-and-resilience-test
-               'bitecho.d71-bip033-pr2-telemetry-and-attribution-test
                'bitecho.index.datalog-projections-test
                'bitecho.index.datalog-rolodex-test
                'bitecho.index.datalog-test
                'bitecho.index.entity-envelope-test
                'bitecho.marketplace-datalog-bounty-sci-test
-               'bitecho.d72-bip035-delta-storage-pointers-test
                'bitecho.light-node.unification-test
                'bitecho.transport.rpc-unification-test
-               'bitecho.d84-broadcast-burn-enforcement-test
                'bitecho.d85-mcp-shared-orchestrator-parity-test
                'bitecho.d86-bip037-wave8-shared-helpers-test
-               'bitecho.d87-chain-state-vdac-snapshot-test
                'bitecho.d89-prism-dx-cli-followups-test
                'bitecho.d89-browser-yubikey-mldsa65-upgrade-test
                'bitecho.d90-browser-directory-http-parity-test
@@ -294,54 +218,30 @@
                'bitecho.statusz-dashboard-test
                'bitecho.mcp-bridge-test
                'bitecho.vcs.core-test
-               'bitecho.bip050-wave2b-mode-b-and-lkg-test
-               'bitecho.bip050-wave2c-witness-archive-browser-canary-test
                'bitecho.transport.peer-rpc-test
                'bitecho.transport.mealy-rpc-test
                'bitecho.rpc.paid-service-test
                'bitecho.transport.plugin-rpc-test
-               'bitecho.bip059-cell-shadow-test
-               'bitecho.bip059-s1-step-effect-algebra-test
-               'bitecho.bip059-s2-trust-grant-test
-               'bitecho.bip059-s4-call-pipeline-model-test
-               'bitecho.bip059-s4b-server-ctx-and-envelope-v2-test
-               'bitecho.bip059-s5-1b-dual-read-test
                'bitecho.hub-persistence-test
-               'bitecho.bip059-s5b2-record-codec-test
-               'bitecho.bip059-s5b3-tracker-marker-test
                'bitecho.hub-wire-ingress-test
                'bitecho.kernel-direct-hub-routes-test
                'bitecho.track1b-agent-conns-tombstone-reap-test
-               'bitecho.wave10a-epoch-poll-auth-test
-               'bitecho.wave10b-epoch-http-auth-test
-               'bitecho.wave10c-epoch-expiry-and-faucet-bucket-test
-               'bitecho.wave11a-autosync-dtls-slim-and-poll-v2-test
-               'bitecho.wave11b-telemetry-retention-and-stall-acc-test
-               'bitecho.wave11c-datalog-telemetry-hydration-test
-               'bitecho.wave12a-p2p-force-redial-and-teardown-test
-               'bitecho.wave12c-p2p-ring-and-keybox-ux-test
-               'bitecho.wave13a-browser-disconnect-and-backoff-test
-               'bitecho.wave13b-dtls-flood-defense-test
-               'bitecho.wave37-e2-micro-cpu-resilience-test
                'bitecho.wave45-gate2-findings-ab-and-scenarios-test
-               'bitecho.gate-c1b-htlc-cell-shadow-mirror-test
-               'bitecho.gate-c1b-live-and-lgb1-test
-               'bitecho.gate-c2a-cell-cutover-and-option-b-test
-               'bitecho.gate-c2b2-5ledger-deletion-test
-               'bitecho.gate-e-pre-deletion-hardening-test
-               'bitecho.gate-gb3b1-echp1-readiness-test
                'bitecho.option-b-light-genesis-cache-clear-test
                'bitecho.phase2-schema-v2-digest-and-fee-controller-test
                'bitecho.option-b-genesis-reset-test
-               'bitecho.p6a-envelope-rule5-hygiene-test
-               'bitecho.p6b-v2-native-ingress-and-r4-test
-               'bitecho.p2a-grant-revocation-persistence-test
-               'bitecho.p5a-record-and-mode-resolver-test
-               'bitecho.p5b-cell-single-authority-and-storage-cleanup-test
-               'bitecho.safety-gate-0a-cell-hardening-test
-               'bitecho.s2-epoch-anchored-freshness-test
                'bitecho.chunked-artifact-put-get-fix-test
-               'bitecho.p6-2a-type-table-hop-and-msgid-test
-               'bitecho.fast-test-plan-test)))
+               'bitecho.fast-test-plan-test
+               'bitecho.crypto.ceremony-and-crl-test
+               'bitecho.crypto.trust-grant-test
+               'bitecho.economy.burn-and-accountability-test
+               'bitecho.economy.cell-cutover-test
+               'bitecho.economy.cell-shadow-test
+               'bitecho.index.datalog-mode-b-test
+               'bitecho.index.telemetry-hydration-test
+               'bitecho.rpc.envelope-pipeline-test
+               'bitecho.rpc.epoch-auth-test
+               'bitecho.shell.relay-defense-and-pointers-test
+               'bitecho.transport.peer-resilience-test)))
 
 (set! *main-cli-fn* -main)

@@ -1,20 +1,12 @@
-(ns bitecho.bip059-s2-trust-grant-test
-  "BIP-059 Phase A Wave S2 (`BIP-059-S2-TRUST-GRANT`) Strict-TDD Suite (Rules 1-6):
-   - P2: `bitecho.crypto.principal` unified SPKI registry, canonical `normalize-principal`,
-     domain-separated `signing-bytes`, closed `principal-spec`, single `verify-threshold`
-     with alias/rotation/CRL/twin closure, plus fixed `check-dual-identity-write` & cycle checks.
-   - P3: `bitecho.core.grant` frozen `:bitecho/grant-v1` schema, explicit `:grant/kind`,
-     zero `:budget nil` punning, bounded `:parent-cid` monotonic attenuation (`max-depth 8`),
-     revocation staleness bounds (`max-staleness 64`), overflow-safe `BigInt` bps math,
-     8 legacy adapters (incl. read-only `vault-dac->grant`), and unified `grant/authorized?`.
-   - Phase-A zero-wire-break golden vectors (`JVM` + `CLJS`), `W4_MS` `0x04` deploy /
-     `web/app/release` quorum vectors, verified `d0161f8` security fixes, and SCI/ratchet gates."
+(ns bitecho.crypto.trust-grant-test
+  "Canonical trust grant verification and revocation persistence test suite (graduated from BIP-059 S2 & P2a)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
             [bitecho.core.caretaker :as caretaker]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -24,29 +16,36 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.telemetry-archive :as archive]
+            [bitecho.rpc.pipeline :as rpc-pipe]
             [bitecho.rpc.server-ctx :as server-ctx]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
             [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
             [clojure.test.check :as tc]
-            [clojure.test.check.clojure-test :refer [defspec]]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+;; =============================================================================
+;; Graduated from bip059_s2_trust_grant_test.cljc
+;; =============================================================================
 
 (defn- flip-first-hex
   [s]
   (if (and (string? s) (seq s))
     (str (if (= \0 (first s)) \1 \0) (subs s 1))
     s))
-
-;; =============================================================================
-;; 1. P2 Principal, Alias Collapse, Rotation Safety & `verify-threshold`
-;; =============================================================================
 
 (deftest prop-identity-alias-threshold-conservation-test
   (testing "P2 canonical SPKI constants, normalization across 64/88/ech1/echp1, and retired 64-hex protection"
@@ -146,10 +145,6 @@
         (is (= :revoked-principal-signer (:error crl-res)))
         (is (false? (:ok? twin-res)))
         (is (= :advisory-twin-signing-forbidden (:error twin-res)))))))
-
-;; =============================================================================
-;; 2. Domain Separation & W4_MS 0x04 Deploy / Release Quorum Vectors
-;; =============================================================================
 
 (deftest prop-domain-separation-non-replayability-test
   (testing "P2 signing-bytes requires domain-tag and net-uri; rejects cross-domain / cross-network / cross-context replay"
@@ -252,10 +247,6 @@
           (is (= :invalid-dac-proof (:error ver-bad)))
           (is (= "invalid-dac-signature" (:detail ver-bad))))))))
 
-;; =============================================================================
-;; 3. P3 Explicit `:grant/kind`, Anti-Punning & Overflow-Safe Integer Math
-;; =============================================================================
-
 (deftest prop-no-nil-punning-or-kind-confusion-test
   (testing "P3 explicit :grant/kind validation rejects nil budget, empty ops, float/neg amounts, nil clocks, and self-delegation"
     (let [issuer (env2-h/kp-from-seed 41)
@@ -322,10 +313,6 @@
 
     ;; Vault BigInt bps overflow check (bal = 10^15 * 500 bps overflows JVM signed Long!)
     (is (= 50000000000000 (grant/safe-mul-quot-10000 1000000000000000 500)))))
-
-;; =============================================================================
-;; 4. Bounded `:parent-cid` Attenuation & Revocation Staleness
-;; =============================================================================
 
 (deftest prop-attenuation-and-revocation-chain-test
   (testing "Monotonic attenuation narrowing, depth<=8 cap, cycle defense, ancestor revocation, and revocation staleness"
@@ -411,10 +398,6 @@
                                      chk (grant/verify-attenuation-chain forged [root-g] pol)]
                                  (false? (:ok? chk)))))]
         (is (:pass? res) (pr-str res))))))
-
-;; =============================================================================
-;; 5. Phase-A Golden Wire Vectors, 8 Legacy Adapters & d0161f8 Fixes
-;; =============================================================================
 
 (deftest phase-a-legacy-compatibility-and-d0161f8-security-fixes-test
   (testing "Writers preserve exact legacy wire payloads across all 8 delegation formats + unified adapters"
@@ -546,12 +529,6 @@
           rd (relay/check-subnet-read-admission rs "bitecho.org/dev" pid nil 10)]
       (is (true? (:admitted? spk)))
       (is (true? (:admitted? rd))))))
-
-;; =============================================================================
-;; 6. S2 Static Purity, Duplicate-SPKI Elimination & Metrics Ratchet Gates
-;; =============================================================================
-
-;; Static purity/diagnostics ratchet superseded by homoiconic_compression_ratchet_test.clj (Wave 9B).
 
 (deftest s2-r2-review-fixes-and-live-paths-test
   (testing "Vector P0 H1 & L1: principal/verify target-id binding, live data/sm quorum defense, and raw proof vectors"
@@ -967,3 +944,293 @@
                            (>= ep 50) (and (false? (:ok? pol-res)) (= :grant-expired (:error pol-res)))
                            (> amt 200) (and (false? (:ok? pol-res)) (= :grant-budget-exceeded (:error pol-res)))
                            :else (true? (:ok? pol-res))))))))
+
+;; =============================================================================
+;; Graduated from p2a_grant_revocation_persistence_test.cljc
+;; =============================================================================
+
+(def ^:private net-uri "devnet.bitecho.org")
+
+(def ^:private gen-cid (apply str (repeat 64 "a")))
+
+(def ^:private subnet-id "bitecho.org/dev")
+
+(defn- make-test-policy
+  [issuer]
+  (let [base {:subnet/id subnet-id
+              :subnet/parent-id "global"
+              :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist
+                            :gate/trust-anchors #{(:pid issuer)}
+                            :gate/governance {:governance/type :cold-key-or-quorum :cold-pubkey (:pid issuer)
+                                              :signers #{(:pid issuer)} :threshold 1}}
+              :subnet/path-acl [{:pattern "subnet/policy" :principal {:type :governance}}]
+              :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
+              :subnet/replication {:replication/blobs :eager-push :replication/pointers :leader-election}}]
+    (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))))
+
+(defn- make-test-grant
+  [issuer holder ops]
+  (let [res (grant/issue-peer-rpc-grant
+             (:private issuer)
+             {:grant/issuer (:pid issuer)
+              :grant/subject (:pid holder)
+              :grant/network-uri net-uri
+              :grant/genesis-cid gen-cid
+              :grant/subnet subnet-id
+              :grant/ops ops
+              :grant/path-glob "svc/demo/**"
+              :grant/not-before 1
+              :grant/expires 100
+              :grant/budget {:kind :none}})]
+    (assert (:ok? res) (str "issue-peer-rpc-grant failed: " res))
+    (:grant res)))
+
+(defn- make-signed-rev
+  [signer-kp gid epoch reason]
+  (let [res (grant/sign-grant-revocation
+             (:private signer-kp)
+             {:bitecho/type :grant-revocation-v1
+              :grant/id gid
+              :grant/issuer (:pid signer-kp)
+              :grant/network-uri net-uri
+              :grant/genesis-cid gen-cid
+              :grant/subnet subnet-id
+              :grant/revoked-at-epoch epoch
+              :grant/reason reason})]
+    (assert (:ok? res) (str "sign-grant-revocation failed: " res))
+    (:revocation res)))
+
+(deftest monotonicity-and-rule5-diagnostics-test
+  (let [issuer (env2-h/kp-from-seed 11)
+        holder (env2-h/kp-from-seed 22)
+        stranger (env2-h/kp-from-seed 33)
+        g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
+        gid (:grant/id g)
+        opts {:finalized-epoch 50 :pinned-anchors #{(:pid issuer)} :network-uri net-uri :genesis-cid gen-cid}]
+    (testing "apply-grant-revocation emits counted :fx/diagnose on :ignored-stale"
+      (let [r20 (make-signed-rev issuer gid 20 :key-compromise)
+            r10 (make-signed-rev issuer gid 10 :other)
+            f1 (grant/apply-grant-revocation nil r20 opts)
+            fstale (grant/apply-grant-revocation (:state f1) r10 opts)
+            fx (first (:effects fstale))]
+        (is (= :revoked (:status f1)))
+        (is (= :ignored-stale (:status fstale)))
+        (is (= (:state f1) (:state fstale)))
+        (is (= 1 (count (:effects fstale))))
+        (is (= :fx/diagnose (:fx/type fx)))
+        (is (= :grant-revocation-ignored-stale (:code fx)))
+        (is (= :grant-revocation-ignored-stale (:reason fx)))
+        (is (= :info (:severity fx)))
+        (is (= gid (:grant-id fx)))
+        (is (= 10 (:epoch fx)))
+        (is (= 20 (:existing-epoch fx)))))
+
+    (testing "hydrate-grant-revocations derives :revoked-ids from :by-grant-id without drift"
+      (let [r20 (make-signed-rev issuer gid 20 :key-compromise)]
+        (is (= {:by-grant-id {} :revoked-ids #{}} (grant/hydrate-grant-revocations nil)))
+        (is (= {:by-grant-id {} :revoked-ids #{}} (grant/hydrate-grant-revocations {})))
+        (is (= {:by-grant-id {} :revoked-ids #{}}
+               (grant/hydrate-grant-revocations {:revoked-ids #{"phantom-drifted-id"}})))
+        (is (= {:by-grant-id {gid r20} :revoked-ids #{gid}}
+               (grant/hydrate-grant-revocations {:by-grant-id {gid r20} :revoked-ids #{}})))))
+
+    (testing "normalize-wire-grant-v1 handles JSON/string/snake_case keys for grant & revocation; peer_rpc delegates"
+      (let [r20 (make-signed-rev issuer gid 20 :key-compromise)
+            to-wire-proof (fn [p]
+                            (into {}
+                                  (map (fn [[k v]]
+                                         [(str/replace (name k) "-" "_")
+                                          (if (keyword? v) (name v) v)]))
+                                  p))
+            wire-rev {"bitecho/type" "grant-revocation-v1"
+                      "grant/id" gid
+                      "grant/issuer" (:pid issuer)
+                      "grant/network_uri" net-uri
+                      "grant/genesis_cid" gen-cid
+                      "grant/subnet" subnet-id
+                      "grant/revoked_at_epoch" 20
+                      "grant/reason" "key-compromise"
+                      "grant/proof" (to-wire-proof (:grant/proof r20))}
+            norm-g (grant/normalize-wire-grant-v1 wire-rev)
+            norm-p (peer-rpc/normalize-wire-grant-v1 wire-rev)]
+        (is (= norm-g norm-p))
+        (is (= :grant-revocation-v1 (:bitecho/type norm-g)))
+        (is (= :key-compromise (:grant/reason norm-g)))
+        (is (true? (:ok? (grant/verify-grant-revocation norm-g opts))))))
+
+    (testing "Generative replay-grant-revocations monotonicity, duplicate, conflict, stale & forged invariants"
+      (let [reasons [:key-compromise :policy-change :superseded :expired-early :operator-revoke :other]
+            pre-revs (into {}
+                           (for [ep [5 10 15 20 25]
+                                 rsn reasons]
+                             [[ep rsn] (make-signed-rev issuer gid ep rsn)]))
+            forged-rev (make-signed-rev stranger gid 30 :key-compromise)
+            step-gen (gen/one-of
+                      [(gen/fmap (fn [[ep rsn]] {:kind :valid :ep ep :rev (get pre-revs [ep rsn])})
+                                 (gen/tuple (gen/elements [5 10 15 20 25]) (gen/elements reasons)))
+                       (gen/return {:kind :forged :rev forged-rev})])
+            prop-res (tc/quick-check
+                      40
+                      (prop/for-all [steps (gen/vector step-gen 1 12)]
+                                    (let [revs (mapv :rev steps)
+                                          res (grant/replay-grant-revocations nil revs opts)
+                                          valid-eps (keep #(when (= :valid (:kind %)) (:ep %)) steps)
+                                          st (:state res)
+                                          fxs (:effects res)]
+                                      (and (= (:revoked-ids st) (set (keys (:by-grant-id st))))
+                                           (if (seq valid-eps)
+                                             (and (contains? (:revoked-ids st) gid)
+                                                  (= (apply max valid-eps)
+                                                     (get-in st [:by-grant-id gid :grant/revoked-at-epoch])))
+                                             (empty? (:revoked-ids st)))
+                                           (every? #(= :fx/diagnose (:fx/type %)) fxs)
+                                           (let [forged-cnt (count (filter #(= :forged (:kind %)) steps))]
+                                             (= forged-cnt
+                                                (count (filter #(= :grant-revocation-unauthorized-issuer (:code %)) fxs))))))))]
+        (is (true? (:result prop-res)) (str "quick-check failed: " prop-res))))))
+
+(deftest persistence-roundtrip-and-legacy-hydration-test
+  (let [issuer (env2-h/kp-from-seed 41)
+        holder (env2-h/kp-from-seed 42)
+        g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
+        gid (:grant/id g)
+        r20 (make-signed-rev issuer gid 20 :operator-revoke)
+        opts {:finalized-epoch 30 :pinned-anchors #{(:pid issuer)} :network-uri net-uri :genesis-cid gen-cid}
+        base-st (hub-pers/init-light-state {:pubkey (:spki-hex holder)}
+                                           {:trusted-dac-anchors #{(:pid issuer)}
+                                            :network-uri net-uri
+                                            :network-genesis-cid gen-cid})]
+    (testing "init-light-state initializes :grant-revocations"
+      (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations base-st))))
+
+    (testing "encode-light-state -> decode-light-state -> hydrate-light-state-after-decode preserves :grant-revocations"
+      (let [applied (grant/apply-grant-revocation (:grant-revocations base-st) r20 opts)
+            st-with-rev (assoc base-st :grant-revocations (:state applied))
+            encoded (hub-pers/encode-light-state st-with-rev)
+            decoded (hub-pers/decode-light-state encoded)
+            hydrated (hub-pers/hydrate-light-state-after-decode decoded)
+            grev (:grant-revocations hydrated)]
+        (is (= #{gid} (:revoked-ids grev)))
+        (is (= (:revoked-ids grev) (set (keys (:by-grant-id grev)))))
+        (is (= 20 (get-in grev [:by-grant-id gid :grant/revoked-at-epoch])))))
+
+    (testing "Legacy snapshot lacking :grant-revocations hydrates cleanly and preserves :revoked-dacs"
+      (let [legacy-st (-> base-st
+                          (dissoc :grant-revocations)
+                          (assoc :revoked-dacs #{"legacy-dac-1"}))
+            encoded (hub-pers/encode-light-state legacy-st)
+            decoded (hub-pers/decode-light-state encoded)
+            hydrated (hub-pers/hydrate-light-state-after-decode decoded)]
+        (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations hydrated)))
+        (is (= #{"legacy-dac-1"} (:revoked-dacs hydrated)))))))
+
+(deftest live-exec-dac-revoke-subnet-rpc-and-status-test
+  (let [issuer (env2-h/kp-from-seed 51)
+        holder (env2-h/kp-from-seed 52)
+        stranger (env2-h/kp-from-seed 53)
+        g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
+        gid (:grant/id g)
+        r20 (make-signed-rev issuer gid 20 :key-compromise)
+        r10 (make-signed-rev issuer gid 10 :other)
+        r-forged (make-signed-rev stranger gid 25 :key-compromise)
+        st0 (-> (hub-pers/init-light-state {:pubkey (:spki-hex holder)}
+                                           {:trusted-dac-anchors #{(:pid issuer)}
+                                            :network-uri net-uri
+                                            :network-genesis-cid gen-cid})
+                (assoc :epoch 30 :dac g))]
+    (testing "exec-dac-revoke routes :grant-revocation-v1, mirrors :revoked-dacs, clears matching :dac, bumps diagnostics"
+      (let [[st1 fx1] (hub-econ/exec-dac-revoke st0 {"revocation" r20})
+            [st2 fx-stale] (hub-econ/exec-dac-revoke st1 {"revocation" r10})
+            [st3 fx-forged] (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})
+            resp1 (:payload (first fx1))
+            resp-stale (:payload (first fx-stale))
+            resp-forged (:payload (first fx-forged))]
+        (is (= {"ok" true "revoked" true "status" "revoked" "grant_id" gid}
+               (select-keys resp1 ["ok" "revoked" "status" "grant_id"])))
+        (is (nil? (:dac st1)))
+        (is (contains? (get-in st1 [:grant-revocations :revoked-ids]) gid))
+        (is (contains? (:revoked-dacs st1) gid))
+        (is (= "ignored-stale" (get resp-stale "status")))
+        (is (= 1 (get-in st2 [:diagnostics :grant-revocation-ignored-stale])))
+        (is (false? (get resp-forged "ok")))
+        (is (= 1 (get-in st3 [:diagnostics :grant-revocation-unauthorized-issuer])))
+        (is (= 1 (get (:payload (first (second (hub-ops/exec-status st2 1000)))) "grant_revocations_count")))))
+
+    (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
+      (let [leg-dac (hub-econ/create-dac (:private issuer)
+                                         {:anchor-pubkey (:spki-hex issuer)
+                                          :agent-pubkey (:spki-hex holder)
+                                          :issued-epoch 1
+                                          :expires-epoch 100
+                                          :max-spend-per-epoch 100
+                                          :scopes [:relay]})
+            leg-rev (hub-econ/create-dac-revocation (:private issuer)
+                                                    {:dac-id (:dac-id leg-dac)
+                                                     :anchor-pubkey (:spki-hex issuer)
+                                                     :agent-pubkey (:spki-hex holder)
+                                                     :revoked-epoch 10})
+            st-leg (assoc st0 :dac leg-dac)
+            [st-out fx-out] (hub-econ/exec-dac-revoke st-leg {"revocation" leg-rev})
+            resp (:payload (first fx-out))]
+        (is (true? (get resp "ok")))
+        (is (= (:dac-id leg-dac) (get resp "dac_id")))
+        (is (nil? (:dac st-out)))
+        (is (contains? (:revoked-dacs st-out) (:dac-id leg-dac)))))
+
+    (let [svc (assoc (service-gw/make-native-datalog-service-spec {:price-ech 0 :settlement-mode :free :advertise? false})
+                     :executor-id :exec/datalog :require-grant? true)
+          [pipe0 _] (rpc-pipe/register-service
+                     (rpc-pipe/init-pipeline-state {:provider-principal (:pid issuer) :signing-configured? true}) svc)
+          call-req {:service-id service-gw/native-datalog-service-id :op :datalog-query :req-id "req-1"
+                    :sender (:pid holder) :subnet subnet-id :path "svc/demo/run" :grant g :payload {:datalog {:where []}} :now-ms 1000}
+          grant-pol {:current-epoch 30 :network-uri net-uri :genesis-cid gen-cid :trust-anchors #{(:pid issuer)}}
+          revoked-fx? #(some (fn [e] (and (= :fx/diagnose (:fx/type e)) (= :rpc-unauthorized (:code e)) (= :grant-revoked (:grant-error e)))) %)]
+      (testing "core/subnet :grant-revocation event arm + rpc/server_ctx + rpc/pipeline fail-closed"
+        (let [init-res (subnet/init-subnet-instance (make-test-policy issuer))
+              inst0 (assoc (:instance init-res) :network-uri net-uri :network-genesis-cid gen-cid)
+              _ (is (true? (:ok? init-res)))
+              _ (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations inst0)))
+              make-ctx #(assoc (server-ctx/build-server-rpc-ctx {:config {:trusted-dac-anchors #{(:pid issuer)}}
+                                                                 :subnet-read-fn (constantly %) :current-epoch-fn (constantly 30)})
+                               :subnet subnet-id :grant-policy grant-pol)
+              [_ fx-before] (rpc-pipe/admit-call pipe0 call-req (make-ctx inst0))
+              sub-rev-res (subnet/reduce-subnet inst0 {:type :grant-revocation :revocation r20 :epoch 30})
+              inst1 (:state sub-rev-res)
+              inst2 (:state (subnet/reduce-subnet inst1 {:type :grant-revocation :revocation r10 :epoch 30}))
+              sctx-after (make-ctx inst1)
+              [_ fx-after] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-2") sctx-after)]
+          (is (some #(= :fx/exec (:fx/type %)) fx-before))
+          (is (true? (:applied? sub-rev-res)))
+          (is (= :revoked (:status sub-rev-res)))
+          (is (contains? (get-in inst1 [:grant-revocations :revoked-ids]) gid))
+          (is (contains? (:revoked-dac-ids (subnet/pointer-verify-ctx inst1 (:pid holder) 1000)) gid))
+          (is (= 1 (get-in inst2 [:diagnostics :grant-revocation-ignored-stale])))
+          (is (contains? (:revoked-ids sctx-after) gid))
+          (is (contains? (:revoked-dacs sctx-after) gid))
+          (is (revoked-fx? fx-after))))
+
+      (testing "Legacy :revoked-dacs unioned into rpc/pipeline authorization checks"
+        (let [[_ fx] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-leg")
+                                          {:subnet subnet-id :revoked-dacs #{gid} :grant-policy grant-pol})]
+          (is (revoked-fx? fx)))))))
+
+(defspec ^{:doc "C4: subnet/reduce-subnet :grant-revocation never trusts event-supplied :pinned-anchors."}
+  prop-c4-subnet-grant-revocation-ignores-event-pinned-anchors 30
+  (prop/for-all [rev-ep (gen/choose 1 50)
+                 reason (gen/elements [:key-compromise :operator-revoke :other])]
+                (let [issuer (env2-h/kp-from-seed 61)
+                      holder (env2-h/kp-from-seed 62)
+                      attacker (env2-h/kp-from-seed 63)
+                      g (make-test-grant issuer holder #{:capability-invoke})
+                      gid (:grant/id g)
+                      forged-rev (make-signed-rev attacker gid rev-ep reason)
+                      inst0 (assoc (:instance (subnet/init-subnet-instance (make-test-policy issuer)))
+                                   :network-uri net-uri :network-genesis-cid gen-cid :epoch 60)
+                      res (subnet/reduce-subnet inst0 {:type :grant-revocation
+                                                       :revocation forged-rev
+                                                       :pinned-anchors #{(:pid attacker)}
+                                                       :finalized-epoch 60})]
+                  (and (false? (:applied? res))
+                       (= :grant-revocation-unauthorized-issuer (:error res))
+                       (not (contains? (get-in res [:state :revoked-dac-ids]) gid))
+                       (not (contains? (get-in res [:state :grant-revocations :revoked-ids]) gid))))))
