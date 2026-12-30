@@ -354,7 +354,7 @@
       (not (contains? valid-origin-kinds origin-kind)) (ld :cell-invalid-origin-kind {:origin-kind origin-kind})
       (not (non-blank? origin-id)) (ld :cell-invalid-origin-id od)
       (not (and (not= :none eff-asset) (schema/valid-asset-id? eff-asset))) (ld :cell-invalid-asset-id {:asset-id asset-id})
-      (not (safe-nonneg-int? amount)) (ld :cell-invalid-amount {:amount amount})
+      (not (and (safe-nonneg-int? amount) (pos? (long amount)))) (ld :cell-invalid-amount {:amount amount})
       (not (contains? valid-custody-buckets custody-bucket)) (ld :cell-invalid-custody-bucket {:custody-bucket custody-bucket})
       (not (valid-meta-map? eff-meta)) (ld :cell-meta-bound-exceeded {:meta-keys (when (map? eff-meta) (count eff-meta))})
       (and (some? owner-multisig) (or (not= :vault origin-kind) (not (valid-owner-multisig? owner-multisig))))
@@ -836,44 +836,25 @@
   [st]
   (project-all-kind st :htlc project-htlc-from-cell))
 
+(defn- legacy-map-for
+  [st ok]
+  (when (and (account/unset-cell-mode? st) (account/has-legacy-locked-maps? st))
+    (if (= :htlc ok)
+      (or (get-in st [:durable :bridge/htlc :htlcs]) (:htlcs st))
+      (get st ({:escrow :escrows :vault :vaults :bounty-escrow :bounty-escrows} ok)))))
+
 (defn- get-projected
   [st ok id proj]
-  (some-> (cell-by-origin st ok id) proj))
+  (or (some-> (cell-by-origin st ok id) proj)
+      (get (legacy-map-for st ok) id)))
 
-(defn get-escrow
-  "P5-B canonical read projection for `:escrow`."
-  [st eid]
-  (get-projected st :escrow eid project-escrow-from-cell))
-
-(defn get-vault
-  "P5-B canonical read projection for `:vault`."
-  [st vid]
-  (get-projected st :vault vid project-vault-from-cell))
-
-(defn get-bounty
-  "P5-B canonical read projection for `:bounty-escrow`."
-  [st bid]
-  (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell))
-
-(defn get-htlc
-  "P5-B canonical read projection for `:bridge/htlc`."
-  [st hid]
-  (get-projected st :htlc hid project-htlc-from-cell))
-
-(defn all-escrows
-  "P5-B canonical read projection: returns `{escrow-id escrow}`."
-  [st]
-  (project-escrows-from-cells st))
-
-(defn all-vaults
-  "BIP-065 Wave 2A canonical read projection: returns `{vault-id vault}`."
-  [st]
-  (project-all-kind st :vault project-vault-from-cell))
-
-(defn all-htlcs
-  "P5-B canonical read projection: returns `{htlc-id htlc}`."
-  [st]
-  (project-htlcs-from-cells st))
+(defn get-escrow "P5-B canonical read projection for `:escrow`." [st eid] (get-projected st :escrow eid project-escrow-from-cell))
+(defn get-vault "P5-B canonical read projection for `:vault`." [st vid] (get-projected st :vault vid project-vault-from-cell))
+(defn get-bounty "P5-B canonical read projection for `:bounty-escrow`." [st bid] (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell))
+(defn get-htlc "P5-B canonical read projection for `:bridge/htlc`." [st hid] (get-projected st :htlc hid project-htlc-from-cell))
+(defn all-escrows "P5-B canonical read projection: returns `{escrow-id escrow}`." [st] (or (legacy-map-for st :escrow) (project-escrows-from-cells st)))
+(defn all-vaults "BIP-065 Wave 2A canonical read projection: returns `{vault-id vault}`." [st] (or (legacy-map-for st :vault) (project-all-kind st :vault project-vault-from-cell)))
+(defn all-htlcs "P5-B canonical read projection: returns `{htlc-id htlc}`." [st] (or (legacy-map-for st :htlc) (project-htlcs-from-cells st)))
 
 (defn- st->sh
   [st]

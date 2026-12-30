@@ -10,6 +10,7 @@
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -20,6 +21,14 @@
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(defn- acct
+  [bal]
+  (account/map->AccountState {:balance bal :seq 0 :deps []}))
+
+(defn- tx-payload
+  ([tx] (fressian/encode-canonical {:transfer (into {} tx)}))
+  ([id tx] (fressian/encode-canonical {:id id :transfer (into {} tx)})))
 
 (deftest ^{:doc "Tests that init-state returns a correctly shaped state map."} init-state-test
   (let [initial-peers [{:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "A"}
@@ -59,7 +68,7 @@
                        :seq 1
                        :deps []}
           tx (account/create-transfer (:private kp) unsigned-tx)
-          payload (.getBytes (pr-str {:id "msg-1" :transfer tx}) "UTF-8")
+          payload (tx-payload "msg-1" tx)
           event {:type :on-deliver :payload payload :message-id "msg-1"}
           result (sm/handle-event state event)]
       (is (= initial-ledger (:ledger (:state result))))
@@ -74,9 +83,9 @@
   (testing "init-state with a :genesis-ledger entry yields only that entry, not granting 1000 ECHO to node-pubkey"
     (let [kp (crypto/generate-keypair)
           genesis-pub (basalt/bytes->hex (:public kp))
-          cfg (assoc config/default-config :genesis-ledger {genesis-pub (account/map->AccountState {:balance 500 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {genesis-pub (acct 500)})
           state (sm/init-state [] "node-pub-1" cfg)]
-      (is (= {genesis-pub (account/map->AccountState {:balance 500 :seq 0 :deps []})}
+      (is (= {genesis-pub (acct 500)}
              (:ledger state)))
       (is (nil? (get-in state [:ledger "node-pub-1"]))))))
 
@@ -93,7 +102,7 @@
                        :seq 1
                        :deps []}
           tx (account/create-transfer (:private node-kp) unsigned-tx)
-          payload (.getBytes (pr-str {:id "msg-unfunded" :transfer tx}) "UTF-8")
+          payload (tx-payload "msg-unfunded" tx)
           res (sm/handle-event state {:type :on-deliver :payload payload :message-id "msg-unfunded"})]
       (is (= (:ledger state) (:ledger (:state res))))
       (is (= {} (:ledger (:state res))))
@@ -104,7 +113,7 @@
   (testing "Transfer from account seeded via (:genesis-ledger cfg) succeeds"
     (let [kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
-          genesis-ledger {sender-pub (account/map->AccountState {:balance 500 :seq 0 :deps []})}
+          genesis-ledger {sender-pub (acct 500)}
           cfg (merge config/default-config {:genesis-ledger genesis-ledger})
           state (sm/init-state [] "node-pubkey-1" cfg)
           unsigned-tx {:sender sender-pub
@@ -113,7 +122,7 @@
                        :seq 1
                        :deps []}
           tx (account/create-transfer (:private kp) unsigned-tx)
-          payload (.getBytes (pr-str {:id "msg-2" :transfer tx}) "UTF-8")
+          payload (tx-payload "msg-2" tx)
           event {:type :on-deliver :payload payload :message-id "msg-2"}
           result (sm/handle-event state event)
           updated-ledger (:ledger (:state result))]
@@ -131,7 +140,7 @@
                 (let [node-pub "local-node-pubkey"
                       genesis-kp (crypto/generate-keypair)
                       genesis-pub (basalt/bytes->hex (:public genesis-kp))
-                      cfg (merge config/default-config {:genesis-ledger {genesis-pub (account/map->AccountState {:balance genesis-bal :seq 0 :deps []})}})
+                      cfg (merge config/default-config {:genesis-ledger {genesis-pub (acct genesis-bal)}})
                       state (sm/init-state [] node-pub cfg)
                       initial-ledger (:ledger state)
                       initial-total-supply (reduce + (map :balance (vals initial-ledger)))]
@@ -145,7 +154,7 @@
                                        :seq 1
                                        :deps []}
                           tx (account/create-transfer (:private unauth-kp) unsigned-tx)
-                          payload (.getBytes (pr-str {:id "unauth" :transfer tx}) "UTF-8")
+                          payload (tx-payload "unauth" tx)
                           result (sm/handle-event state {:type :on-deliver :payload payload :message-id "unauth"})
                           final-ledger (:ledger (:state result))]
           ;; Invariant: ledger is completely unchanged
@@ -159,7 +168,7 @@
                                        :seq 1
                                        :deps []}
                           tx (account/create-transfer (:private genesis-kp) unsigned-tx)
-                          payload (.getBytes (pr-str {:id "auth" :transfer tx}) "UTF-8")
+                          payload (tx-payload "auth" tx)
                           result (sm/handle-event state {:type :on-deliver :payload payload :message-id "auth"})
                           final-ledger (:ledger (:state result))
                           final-total-supply (reduce + (map :balance (vals final-ledger)))]
@@ -263,7 +272,7 @@
 (deftest signaling-burn-state-machine-test
   (testing "Direct :signaling-burn event decrements sender ledger balance and increments [:epoch-burns current-epoch]"
     (let [sender "sender-pub-1"
-          cfg (assoc config/default-config :genesis-ledger {sender (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender (acct 1000)})
           state (sm/init-state [] "node-pub-1" cfg)
           res (sm/handle-event state {:type :signaling-burn :sender sender :burn 250})
           new-state (:state res)]
@@ -275,7 +284,7 @@
 
   (testing "Direct :signaling-burn with default burn amount when not specified"
     (let [sender "sender-pub-2"
-          cfg (assoc config/default-config :genesis-ledger {sender (account/map->AccountState {:balance 500 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender (acct 500)})
           state (sm/init-state [] "node-pub-1" cfg)
           res (sm/handle-event state {:type :signaling-burn :sender sender})
           new-state (:state res)]
@@ -284,7 +293,7 @@
 
   (testing "Direct :signaling-burn rejects when burn is below min-signaling-burn or sender has insufficient funds"
     (let [sender "sender-pub-3"
-          cfg (assoc config/default-config :genesis-ledger {sender (account/map->AccountState {:balance 80 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender (acct 80)})
           state (sm/init-state [] "node-pub-1" cfg)]
       (testing "Below minimum burn"
         (let [res (sm/handle-event state {:type :signaling-burn :sender sender :burn (dec burn/min-signaling-burn)})]
@@ -301,7 +310,7 @@
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
           kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
           state (sm/init-state [peer] "node-pub-1" cfg)
           res (sm/handle-event state {:type :broadcast
                                       :sender sender-pub
@@ -317,7 +326,7 @@
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
           kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
           state (sm/init-state [peer] "node-pub-1" cfg)
           res (sm/handle-event state {:type :broadcast
                                       :sender sender-pub
@@ -332,7 +341,7 @@
   (testing "Broadcast event rejects when sender balance is insufficient for requested burn"
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
           sender-pub "poor-sender"
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 50 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 50)})
           state (sm/init-state [peer] "node-pub-1" cfg)
           res (sm/handle-event state {:type :broadcast
                                       :sender sender-pub
@@ -356,7 +365,7 @@
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
           kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
           state (sm/init-state [peer] "node-pub-1" cfg)
           res (sm/handle-event state {:type :broadcast
                                       :sender sender-pub
@@ -371,7 +380,7 @@
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
           kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
           state (sm/init-state [peer] "node-pub-1" cfg)
           res-false (sm/handle-event state {:type :broadcast
                                             :sender sender-pub
@@ -393,7 +402,7 @@
           kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public kp))
           sender-priv (:private kp)
-          cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+          cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
           state (assoc (sm/init-state [peer] "node-pub-1" cfg) :epoch 0)
           res (sm/handle-event state {:type :broadcast
                                       :sender sender-pub
@@ -434,7 +443,7 @@
           (is (seq (:commands inbound-res)))))
 
       (testing "Inbound gossip from known ledger account with balance < :burn-amount is rejected"
-        (let [poor-cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 50 :seq 0 :deps []})})
+        (let [poor-cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 50)})
               poor-state (assoc (sm/init-state [peer] "node-pub-1" poor-cfg) :epoch 0)
               inbound-res (sm/handle-event poor-state {:type :receive-gossip :message msg :rng (java.util.Random. 42)})]
           (is (= poor-state (:state inbound-res)))
@@ -459,7 +468,7 @@
           (is (not (contains? (:contagion-known-ids (:state inbound-res)) "msg-unknown-1")))))
 
       (testing "Inbound gossip where sender is local node (node-pubkey) does not deduct again"
-        (let [self-cfg (assoc config/default-config :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
+        (let [self-cfg (assoc config/default-config :genesis-ledger {sender-pub (acct 1000)})
               self-state (assoc (sm/init-state [peer] sender-pub self-cfg) :epoch 0)
               inbound-res (sm/handle-event self-state {:type :receive-gossip :message msg :rng (java.util.Random. 42)})
               new-state (:state inbound-res)]
@@ -483,7 +492,7 @@
                       final-msg (if tamper-burn? (assoc msg :burn-amount (+ burn-amt 50)) msg)
                       genesis-ledger (if unseeded-sender?
                                        {}
-                                       {sender-pub (account/map->AccountState {:balance initial-balance :seq 0 :deps []})})
+                                       {sender-pub (acct initial-balance)})
                       cfg (assoc config/default-config :genesis-ledger genesis-ledger)
                       state (assoc (sm/init-state [peer] "node-local" cfg) :epoch 0)
                       res (sm/handle-event state {:type :receive-gossip :message final-msg :rng (java.util.Random. 42)})
@@ -508,7 +517,7 @@
   (prop/for-all [initial-balance (gen/choose 500 5000)
                  burn-amount (gen/choose 100 500)]
                 (let [sender "burning-node"
-                      cfg (assoc config/default-config :genesis-ledger {sender (account/map->AccountState {:balance initial-balance :seq 0 :deps []})})
+                      cfg (assoc config/default-config :genesis-ledger {sender (acct initial-balance)})
                       state (sm/init-state [] "local-node" cfg)
                       initial-ledger (:ledger state)
                       initial-total-supply (reduce + (map :balance (vals initial-ledger)))
@@ -527,7 +536,7 @@
                  node-id (gen/elements ["node-alpha" "node-beta" "node-gamma"])]
                 (let [entries (into {} (map-indexed (fn [i b]
                                                       [(str "genesis-pub-" i)
-                                                       (account/map->AccountState {:balance b :seq 0 :deps []})])
+                                                       (acct b)])
                                                     balances))
                       cfg (assoc config/default-config :genesis-ledger entries)
                       state (sm/init-state [] node-id cfg)]
@@ -632,7 +641,7 @@
     (let [custody-kp (crypto/generate-keypair)
           custody-pub (basalt/bytes->hex (:public custody-kp))
           receiver-pub "partner-pub"
-          genesis-ledger {custody-pub (account/map->AccountState {:balance 5000 :seq 0 :deps []})}
+          genesis-ledger {custody-pub (acct 5000)}
           cfg (assoc config/default-config :genesis-ledger genesis-ledger)
           state (sm/init-state [] "my-node" cfg)
           unsigned-tx {:sender custody-pub
@@ -641,7 +650,7 @@
                        :seq 1
                        :deps []}
           tx (account/create-transfer (:private custody-kp) unsigned-tx)
-          payload (.getBytes (pr-str {:id "custody-tx" :transfer tx}) "UTF-8")
+          payload (tx-payload "custody-tx" tx)
           res (sm/handle-event state {:type :on-deliver :payload payload :message-id "custody-tx"})
           new-state (:state res)]
       (is (= 3500 (:balance (get-in new-state [:ledger custody-pub]))))
@@ -662,7 +671,7 @@
                       receiver-pub "partner-node"
                       cfg (assoc config/default-config
                                  :treasury-pubkey t-pub
-                                 :genesis-ledger {custody-pub (account/map->AccountState {:balance custody-bal :seq 0 :deps []})})
+                                 :genesis-ledger {custody-pub (acct custody-bal)})
                       state (sm/init-state [] "my-node" cfg)
                       unsigned-tx {:sender custody-pub
                                    :receiver receiver-pub
@@ -670,7 +679,7 @@
                                    :seq 1
                                    :deps []}
                       tx (account/create-transfer (:private custody-kp) unsigned-tx)
-                      payload (.getBytes (pr-str {:id "tx-drawdown" :transfer tx}) "UTF-8")
+                      payload (tx-payload "tx-drawdown" tx)
                       res-drawdown (sm/handle-event state {:type :on-deliver :payload payload :message-id "tx-drawdown"})
                       state-after-drawdown (:state res-drawdown)
                       allocs {"mesh-node" mint-amt}
@@ -753,7 +762,7 @@
           custody-pub (basalt/bytes->hex (:public custody-kp))
           custody-priv (:private custody-kp)
           cfg (assoc config/default-config
-                     :genesis-ledger {custody-pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})}
+                     :genesis-ledger {custody-pub (acct 10000)}
                      :custody-pubkey custody-pub
                      :custody-privkey custody-priv
                      :custody-allocations [{:receiver "grantee-x" :amount 2500}])
@@ -767,7 +776,7 @@
   (testing "handle-tick executes bootstrap sunset burn when reaching bootstrap-sunset-epoch"
     (let [custody-pub "sunset-custody-pub"
           cfg (assoc config/default-config
-                     :genesis-ledger {custody-pub (account/map->AccountState {:balance 5000 :seq 0 :deps []})}
+                     :genesis-ledger {custody-pub (acct 5000)}
                      :custody-pubkey custody-pub
                      :bootstrap-sunset-epoch 3)
           state (assoc (sm/init-state [] "my-node" cfg) :epoch 2)
@@ -793,7 +802,7 @@
                                  :treasury-trailing-epochs 10
                                  :validators ["v-node"]
                                  :mesh-nodes {"m-node" 1.0}
-                                 :genesis-ledger {custody-pub (account/map->AccountState {:balance 20000 :seq 0 :deps []})}
+                                 :genesis-ledger {custody-pub (acct 20000)}
                                  :custody-pubkey custody-pub
                                  :custody-privkey custody-priv
                                  :custody-allocations [{:receiver "grantee-y" :amount custody-amt}])
@@ -815,7 +824,7 @@
   (let [payer "payer-node"
         receiver "receiver-node"
         cfg (assoc config/default-config
-                   :genesis-ledger {payer (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
+                   :genesis-ledger {payer (acct 10000)})
         state (assoc (sm/init-state [] "my-node" cfg) :epoch 0)]
     (testing "Valid settle-intent deducts amount from payer, credits net to receiver, and records take in epoch-settlement-takes"
       ;; Amount 1000 with default 50 bps take: take = 5, net = 995
@@ -900,7 +909,7 @@
                      :treasury-trailing-epochs 1
                      :validators [val-pub]
                      :mesh-nodes {mesh-pub 1.0}
-                     :genesis-ledger {payer (account/map->AccountState {:balance 100000 :seq 0 :deps []})})
+                     :genesis-ledger {payer (acct 100000)})
           state (assoc (sm/init-state [] "my-node" cfg) :epoch 0)
           ;; Settle intent for 40,000 with 50 bps take: take = 200, net = 39,800
           settle-res (sm/handle-event state {:type :settle-intent
@@ -958,7 +967,7 @@
                       receiver "receiver-node"
                       cfg (assoc config/default-config
                                  :settlement-take-bps configured-take-bps
-                                 :genesis-ledger {payer (account/map->AccountState {:balance initial-payer-bal :seq 0 :deps []})})
+                                 :genesis-ledger {payer (acct initial-payer-bal)})
                       state (assoc (sm/init-state [] "local-node" cfg) :epoch 2)
                       res (sm/handle-event state {:type :settle-intent
                                                   :payer payer
@@ -1033,7 +1042,7 @@
                      :custody-privkey c-priv
                      :custody-allocations [{:receiver "p1" :amount 300}
                                            {:receiver "p2" :amount 400}]
-                     :genesis-ledger {c-pub (account/map->AccountState {:balance 500 :seq 0 :deps []})})
+                     :genesis-ledger {c-pub (acct 500)})
           state (assoc (sm/init-state [] "my-node" cfg) :epoch 0)
           res (sm/handle-event state {:type :tick :rng (java.util.Random. 42)})
           new-state (:state res)]
@@ -1172,7 +1181,7 @@
           base-state (-> (sm/init-state [] "my-node")
                          (assoc :epoch 0)
                          (assoc-in [:ledger callee-pub]
-                                   (account/map->AccountState {:balance 100 :seq 0 :deps []}))
+                                   (acct 100))
                          (assoc-in [:home-sets [callee-pub 0]]
                                    {:status :ok :home-nodes candidates :price 10 :degraded? false}))]
 
@@ -1245,8 +1254,8 @@
                       {:node-id "h2" :price price}
                       {:node-id "h3" :price price}]
           ;; Setup ledger: callee has 100, home-node has 10
-          ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                  home-node (account/map->AccountState {:balance 10 :seq 0 :deps []})}
+          ledger {callee-pub (acct 100)
+                  home-node (acct 10)}
           init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                      (assoc :epoch 0)
                      (assoc-in [:home-sets [callee-pub 0]]
@@ -1295,8 +1304,8 @@
                       callee-pub (basalt/bytes->hex (:public callee-kp))
                       callee-priv (:private callee-kp)
                       home-node "home-prop-node"
-                      ledger {callee-pub (account/map->AccountState {:balance callee-init-bal :seq 0 :deps []})
-                              home-node (account/map->AccountState {:balance home-init-bal :seq 0 :deps []})}
+                      ledger {callee-pub (acct callee-init-bal)
+                              home-node (acct home-init-bal)}
                       candidates [{:node-id home-node :price price}
                                   {:node-id "h2" :price price}
                                   {:node-id "h3" :price price}]
@@ -1343,7 +1352,7 @@
                       cum-debit (* seq-num price)
                       ledger (if absent?
                                {}
-                               {callee-pub (account/map->AccountState {:balance callee-bal :seq 0 :deps []})})
+                               {callee-pub (acct callee-bal)})
                       state (-> (sm/init-state [] "my-node")
                                 (assoc :epoch 0)
                                 (assoc :ledger ledger)
@@ -1462,7 +1471,7 @@
                  burn-amount (gen/choose 50 300)]
                 (let [sender "broadcasting-node"
                       peer {:ip "127.0.0.1" :port 8001 :pubkey "peer-pubkey" :hash "peer-hash"}
-                      cfg (assoc config/default-config :genesis-ledger {sender (account/map->AccountState {:balance initial-balance :seq 0 :deps []})})
+                      cfg (assoc config/default-config :genesis-ledger {sender (acct initial-balance)})
                       state (sm/init-state [peer] "local-node" cfg)
                       res (sm/handle-event state {:type :broadcast
                                                   :sender sender
@@ -1546,7 +1555,7 @@
                     {:node-id "h3" :price price}]]
 
     (testing "handle-receive-offer-header rejects offer header when callee is in ledger and underfunded"
-      (let [ledger {callee-pub (account/map->AccountState {:balance 15 :seq 0 :deps []})}
+      (let [ledger {callee-pub (acct 15)}
             init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                        (assoc :epoch 0)
                        (assoc-in [:home-sets [callee-pub 0]]
@@ -1565,7 +1574,7 @@
         (is (empty? (:pending-vouchers (:state res))))))
 
     (testing "handle-receive-offer-header accepts offer header when callee balance >= cum-debit"
-      (let [ledger {callee-pub (account/map->AccountState {:balance 20 :seq 0 :deps []})}
+      (let [ledger {callee-pub (acct 20)}
             init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                        (assoc :epoch 0)
                        (assoc-in [:home-sets [callee-pub 0]]
@@ -1581,8 +1590,8 @@
         (is (= 1 (count (:pending-vouchers (:state res)))))))
 
     (testing "voucher settlement fails closed when callee balance is less than voucher debit at tick"
-      (let [ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                    home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+      (let [ledger {callee-pub (acct 100)
+                    home-node (acct 50)}
             init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                        (assoc :epoch 0)
                        (assoc-in [:home-sets [callee-pub 0]]
@@ -1616,7 +1625,7 @@
     (let [sender-kp (crypto/generate-keypair)
           sender-pub (basalt/bytes->hex (:public sender-kp))
           sender-priv (:private sender-kp)
-          ledger {sender-pub (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+          ledger {sender-pub (acct 100000)}
           st (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                  (assoc :epoch 0)
                  (assoc :global-echo-sample #{sender-pub})
@@ -1745,8 +1754,8 @@
         home-node "home-node-settle"
         price 15
         candidates [{:node-id home-node :price price}]
-        ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                home-node (account/map->AccountState {:balance 10 :seq 0 :deps []})}
+        ledger {callee-pub (acct 100)
+                home-node (acct 10)}
         init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                    (assoc :epoch 0)
                    (assoc-in [:home-sets [callee-pub 0]]
@@ -1854,8 +1863,8 @@
                       callee-priv (:private callee-kp)
                       home-node "home-node"
                       candidates [{:node-id home-node :price price}]
-                      funded-ledger {callee-pub (account/map->AccountState {:balance (+ cum-debit 1000) :seq 0 :deps []})
-                                     home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+                      funded-ledger {callee-pub (acct (+ cum-debit 1000))
+                                     home-node (acct 50)}
                       init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger funded-ledger))
                                  (assoc :epoch 0)
                                  (assoc-in [:home-sets [callee-pub 0]]
@@ -2039,8 +2048,8 @@
         candidates [{:node-id home-node :price 20}]
         price 20
         ;; Callee funded with 100 initially, then drained to 10 mid-epoch
-        ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+        ledger {callee-pub (acct 100)
+                home-node (acct 50)}
         init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                    (assoc :epoch 0)
                    (assoc-in [:home-sets [callee-pub 0]]
@@ -2088,8 +2097,8 @@
   (let [callee-kp (crypto/generate-keypair)
         callee-pub (basalt/bytes->hex (:public callee-kp))
         home-node "home-node"
-        ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+        ledger {callee-pub (acct 100)
+                home-node (acct 50)}
         init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger ledger))
                    (assoc :epoch 0)
                    (assoc-in [:home-sets [callee-pub 0]]
@@ -2117,8 +2126,8 @@
         home-node "home-node"
         candidates [{:node-id home-node :price 20}]
         cfg (assoc config/default-config :frozen-log-retention-epochs 2)
-        ledger {callee-pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+        ledger {callee-pub (acct 100)
+                home-node (acct 50)}
         init-s (-> (sm/init-state [] "my-node" (assoc cfg :genesis-ledger ledger))
                    (assoc :epoch 0)
                    (assoc-in [:home-sets [callee-pub 0]]
@@ -2218,8 +2227,8 @@
                       home-node "home-node"
                       candidates [{:node-id home-node :price price}]
                       underfunded-bal (max 0 (- cum-debit 1))
-                      funded-ledger {callee-pub (account/map->AccountState {:balance (+ cum-debit 1000) :seq 0 :deps []})
-                                     home-node (account/map->AccountState {:balance 50 :seq 0 :deps []})}
+                      funded-ledger {callee-pub (acct (+ cum-debit 1000))
+                                     home-node (acct 50)}
                       init-s (-> (sm/init-state [] "my-node" (assoc config/default-config :genesis-ledger funded-ledger))
                                  (assoc :epoch 0)
                                  (assoc-in [:home-sets [callee-pub 0]]
@@ -2460,8 +2469,8 @@
           hash-b (basalt/bytes->hex (crypto/sha256 payload-b))
           burn 500
           cfg (assoc config/default-config
-                     :genesis-ledger {sender-a (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      sender-b (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
+                     :genesis-ledger {sender-a (acct 10000)
+                                      sender-b (acct 10000)})
           state (assoc (sm/init-state [] "node-local" cfg) :epoch 0)
           ;; Sender A sends payload-a with spoofed message-id = hash-b
           sieve-a (sieve/wrap-message payload-a (:private kp-a) (:public kp-a) burn)
@@ -2489,7 +2498,7 @@
           burn 500
           cfg (assoc config/default-config
                      :gossip-ttl-epochs 2
-                     :genesis-ledger {sender (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
+                     :genesis-ledger {sender (acct 10000)})
           state (assoc (sm/init-state [] "node-local" cfg) :epoch 0)
           sieve-msg (sieve/wrap-message payload (:private kp) (:public kp) burn)
           res1 (sm/handle-event state {:type :receive-gossip :message sieve-msg})
@@ -2548,7 +2557,7 @@
                       msg-id (basalt/bytes->hex (crypto/sha256 payload))
                       cfg (assoc config/default-config
                                  :gossip-ttl-epochs 2
-                                 :genesis-ledger {sender-pub (account/map->AccountState {:balance initial-balance :seq 0 :deps []})})
+                                 :genesis-ledger {sender-pub (acct initial-balance)})
                       state (assoc (sm/init-state [] "node-local" cfg) :epoch 0)
                       sieve-msg (sieve/wrap-message payload (:private kp) (:public kp) burn-amt)
                       res1 (sm/handle-event state {:type :receive-gossip :message sieve-msg :rng (java.util.Random. 42)})
@@ -2650,11 +2659,11 @@
                       client-pub (basalt/bytes->hex (:public client-kp))
                       receiver-kp (crypto/generate-keypair)
                       receiver-pub (basalt/bytes->hex (:public receiver-kp))
-                      genesis-ledger {pub0 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                                      pub1 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                                      pub2 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                                      client-pub (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                                      receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                      genesis-ledger {pub0 (acct 1000000)
+                                      pub1 (acct 1000000)
+                                      pub2 (acct 1000000)
+                                      client-pub (acct 1000000)
+                                      receiver-pub (acct 0)}
                       cfg (assoc config/devnet-config
                                  :genesis-ledger genesis-ledger
                                  :peers-map peers-map
@@ -2671,7 +2680,7 @@
                                    :seq 1
                                    :deps []}
                       tx (account/create-transfer (:private client-kp) unsigned-tx)
-                      transfer-payload (.getBytes (pr-str {:transfer tx}) "UTF-8")
+                      transfer-payload (tx-payload tx)
           ;; Epoch 1: Proposer is node1 (pub1). Inject signaling burn and intent into node1.
                       s1-burned (:state (sm/handle-event init-s1 {:type :signaling-burn :sender client-pub :burn burn-amt}))
                       s1-intent (:state (sm/handle-event s1-burned {:type :settle-intent :payer client-pub :receiver receiver-pub :amount intent-amt}))
@@ -2724,11 +2733,11 @@
           client-pub (basalt/bytes->hex (:public client-kp))
           receiver-kp (crypto/generate-keypair)
           receiver-pub (basalt/bytes->hex (:public receiver-kp))
-          genesis-ledger {pub0 (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                          pub1 (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                          pub2 (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                          client-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                          receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+          genesis-ledger {pub0 (acct 1000)
+                          pub1 (acct 1000)
+                          pub2 (acct 1000)
+                          client-pub (acct 1000)
+                          receiver-pub (acct 0)}
           cfg (assoc config/devnet-config
                      :genesis-ledger genesis-ledger
                      :peers-map peers-map
@@ -2802,7 +2811,7 @@
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 100000)}
                      :peers-map {pub (:public kp)}
                      :max-tracked-receipts 5)
           s0 (sm/init-state [] pub (assoc cfg :keypair kp))
@@ -2842,7 +2851,7 @@
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 10000)}
                      :peers-map {pub (:public kp)})
           s0 (sm/init-state [] pub (assoc cfg :keypair kp))
           ;; 1. Block 0 at epoch 0 with genesis parent, executed
@@ -2899,7 +2908,7 @@
   (let [kp (crypto/generate-keypair)
         pub (basalt/bytes->hex (:public kp))
         cfg (assoc config/devnet-config
-                   :genesis-ledger {pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})}
+                   :genesis-ledger {pub (acct 10000)}
                    :peers-map {pub (:public kp)})
         s0 (sm/init-state [] pub (assoc cfg :keypair kp))
         burn-receipt {:receipt-id "burn:node:1:1"
@@ -2998,8 +3007,8 @@
           receiver-kp (crypto/generate-keypair)
           receiver-pub (basalt/bytes->hex (:public receiver-kp))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 10000)
+                                      receiver-pub (acct 0)}
                      :peers-map {pub (:public kp)})
           s0 (sm/init-state [] pub (assoc cfg :keypair kp))
           ;; 1. Stage first burn and first settle intent in epoch 0
@@ -3050,8 +3059,8 @@
                       {:node-id "n2" :price 10}
                       {:node-id "n3" :price 10}]
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      home-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 10000)
+                                      home-pub (acct 1000)}
                      :peers-map {pub (:public kp)}
                      :max-pending-receipts 0)
           s0 (sm/init-state [] pub (assoc cfg :keypair kp))
@@ -3098,8 +3107,8 @@
           receiver-kp (crypto/generate-keypair)
           receiver-pub (basalt/bytes->hex (:public receiver-kp))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 100 :seq 0 :deps []})
-                                      receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 100)
+                                      receiver-pub (acct 0)}
                      :peers-map {pub (:public kp)})
           s0 (sm/init-state [] pub (assoc cfg :keypair kp))
           ;; Block with overspending settle-intent (amount 500 > balance 100) and overspending burn (200 > 100)
@@ -3128,9 +3137,9 @@
           node-kp (crypto/generate-keypair)
           node-pub (basalt/bytes->hex (:public node-kp))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {sender-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                      receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})
-                                      node-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})}
+                     :genesis-ledger {sender-pub (acct 1000)
+                                      receiver-pub (acct 0)
+                                      node-pub (acct 1000)}
                      :peers-map {node-pub (:public node-kp)})
           s0 (sm/init-state [] node-pub (assoc cfg :keypair node-kp))
           ;; Transfer 1: seq 1, deps []
@@ -3141,7 +3150,7 @@
                                         :seq 1
                                         :deps []
                                         :network-uri "devnet.bitecho.org"})
-          payload1 (.getBytes (pr-str {:transfer tx1}) "UTF-8")
+          payload1 (tx-payload tx1)
           res1 (sm/handle-event s0 {:type :on-deliver :payload payload1 :message-id "tx1"})
           s1 (:state res1)
           _ (is (= 1 (count (:pending-receipts s1))))
@@ -3155,7 +3164,7 @@
                                         :seq 2
                                         :deps [tx1-hash]
                                         :network-uri "devnet.bitecho.org"})
-          payload2 (.getBytes (pr-str {:transfer tx2}) "UTF-8")
+          payload2 (tx-payload tx2)
           res2 (sm/handle-event s1 {:type :on-deliver :payload payload2 :message-id "tx2"})
           s2 (:state res2)]
       (is (= 2 (count (:pending-receipts s2))))
@@ -3183,8 +3192,8 @@
         node-pub (basalt/bytes->hex (:public node-kp))
         cfg (config/make-config
              {:mode :consensus
-              :genesis-ledger {callee-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                               node-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+              :genesis-ledger {callee-pub (acct 1000)
+                               node-pub (acct 0)}
               :peers-map {node-pub (:public node-kp)}})
         s0 (sm/init-state [] node-pub (assoc cfg :keypair node-kp))
         ;; Register home set for callee with keyword :node1 at price 10
@@ -3235,8 +3244,8 @@
           node-pub (basalt/bytes->hex (:public node-kp))
           cfg (config/make-config
                {:mode :consensus
-                :genesis-ledger {callee-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                 node-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                :genesis-ledger {callee-pub (acct 1000)
+                                 node-pub (acct 0)}
                 :peers-map {node-pub (:public node-kp)}})
           s0 (sm/init-state [] node-pub (assoc cfg :keypair node-kp))
           ;; 1. Register home set with mixed keyword candidates [:node1 :node2]
@@ -3288,8 +3297,8 @@
           node-pub (basalt/bytes->hex (:public node-kp))
           cfg (config/make-config
                {:mode :consensus
-                :genesis-ledger {callee-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                 node-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                :genesis-ledger {callee-pub (acct 1000)
+                                 node-pub (acct 0)}
                 :peers-map {node-pub (:public node-kp)}})
           s0 (sm/init-state [] node-pub (assoc cfg :keypair node-kp))
           ;; Notice: NO home set is registered for callee for epoch 1
@@ -3360,9 +3369,9 @@
                      bob-pub (:public bob-kp)}
           cfg (assoc config/default-config
                      :peers-map peers-map
-                     :genesis-ledger {alice-pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      attacker-pub (account/map->AccountState {:balance 500 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})})
+                     :genesis-ledger {alice-pub (acct 10000)
+                                      attacker-pub (acct 500)
+                                      bob-pub (acct 0)})
           consensus-state (sm/init-state [] alice-pub (assoc cfg :keypair alice-kp))
           standalone-state (sm/init-state [] alice-pub (dissoc cfg :peers-map))]
 
@@ -3595,10 +3604,10 @@
                       client-pub (basalt/bytes->hex (:public client-kp))
                       faulty-kp (crypto/generate-keypair)
                       faulty-pub (basalt/bytes->hex (:public faulty-kp))
-                      genesis-ledger {pub0 (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      pub1 (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      pub2 (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      client-pub (account/map->AccountState {:balance 1000000 :seq 0 :deps []})}
+                      genesis-ledger {pub0 (acct 10000)
+                                      pub1 (acct 10000)
+                                      pub2 (acct 10000)
+                                      client-pub (acct 1000000)}
                       cfg (assoc config/devnet-config
                                  :genesis-ledger genesis-ledger
                                  :peers-map peers-map
@@ -3738,8 +3747,8 @@
                       hashes (mapv (fn [s] (basalt/bytes->hex (crypto/sha256 (.getBytes (str s) "UTF-8")))) secrets)
                       cfg (assoc config/default-config
                                  :settlement-take-bps take-bps
-                                 :genesis-ledger {alice-pub (account/map->AccountState {:balance initial-alice-bal :seq 0 :deps []})
-                                                  bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})})
+                                 :genesis-ledger {alice-pub (acct initial-alice-bal)
+                                                  bob-pub (acct 0)})
                       init-st (assoc (sm/init-state [] alice-pub cfg) :epoch 1)
                       final-st (first
                                 (reduce
@@ -3850,8 +3859,8 @@
           bob-pub (basalt/bytes->hex (:public bob-kp))
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           cfg (assoc config/default-config
-                     :genesis-ledger {alice-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})})
+                     :genesis-ledger {alice-pub (acct 1000)
+                                      bob-pub (acct 0)})
           st (assoc (sm/init-state [] alice-pub cfg) :epoch 1)]
 
       ;; 1. Sender spoofing on lock-intent fails closed
@@ -3940,8 +3949,8 @@
           bob-pub (basalt/bytes->hex (:public bob-kp))
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 1000)
+                                      bob-pub (acct 0)}
                      :peers-map {pub (:public kp)})
           s0 (assoc (sm/init-state [] pub (assoc cfg :keypair kp)) :epoch 1)
           eid (escrow/compute-escrow-id pub bob-pub 400 d-hash 1 10 "c1")
@@ -4000,8 +4009,8 @@
           bob-pub (basalt/bytes->hex (:public bob-kp))
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           cfg (assoc config/default-config
-                     :genesis-ledger {alice-pub (account/map->AccountState {:balance 1000 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})})
+                     :genesis-ledger {alice-pub (acct 1000)
+                                      bob-pub (acct 0)})
           st (assoc (sm/init-state [] alice-pub cfg) :epoch 1)]
       ;; string epoch on lock-intent
       (is (= st (:state (sm/handle-event st {:type :lock-intent :payer alice-pub :receiver bob-pub :amount 100 :deliverable-hash d-hash :epoch "1" :expires-epoch 5}))))
@@ -4028,9 +4037,9 @@
           charlie-pub (basalt/bytes->hex (:public charlie-kp))
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           cfg (assoc config/default-config
-                     :genesis-ledger {alice-pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})
-                                      charlie-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})})
+                     :genesis-ledger {alice-pub (acct 10000)
+                                      bob-pub (acct 0)
+                                      charlie-pub (acct 0)})
           s0 (assoc (sm/init-state [] alice-pub cfg) :epoch 200)]
       ;; 1. Rejects lock with created-epoch < current-epoch - 168 (created-epoch 30 < 200 - 168 = 32)
       (let [res-stale (sm/handle-event s0 {:type :lock-intent
@@ -4093,8 +4102,8 @@
           bob-pub (basalt/bytes->hex (:public bob-kp))
           d-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub (account/map->AccountState {:balance 10000 :seq 0 :deps []})
-                                      bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+                     :genesis-ledger {pub (acct 10000)
+                                      bob-pub (acct 0)}
                      :peers-map {pub (:public kp)})
           s0 (assoc (sm/init-state [] pub (assoc cfg :keypair kp)) :epoch 200)
           ;; created-epoch 30 is < 200 - 168 = 32 -> stale!
@@ -4129,11 +4138,11 @@
           secret1 "deliverable-alpha"
           d-hash1 (basalt/bytes->hex (crypto/sha256 (.getBytes secret1 "UTF-8")))
           d-hash2 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          genesis-ledger {pub0 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                          pub1 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                          pub2 (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                          client-pub (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
-                          receiver-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+          genesis-ledger {pub0 (acct 1000000)
+                          pub1 (acct 1000000)
+                          pub2 (acct 1000000)
+                          client-pub (acct 1000000)
+                          receiver-pub (acct 0)}
           cfg (assoc config/devnet-config
                      :genesis-ledger genesis-ledger
                      :peers-map peers-map
@@ -4193,9 +4202,9 @@
                       peer3 (basalt/make-peer "10.0.0.3" 5000 (:public kp3))
                       cfg (assoc config/devnet-config
                                  :murmur-k 2
-                                 :genesis-ledger {pub1 (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                                                  pub2 (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                                                  pub3 (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+                                 :genesis-ledger {pub1 (acct 100000)
+                                                  pub2 (acct 100000)
+                                                  pub3 (acct 100000)}
                                  :peers-map {pub1 (:public kp1) pub2 (:public kp2) pub3 (:public kp3)}
                                  :validators [pub1 pub2 pub3]
                                  :mesh-nodes [pub1 pub2 pub3])
@@ -4228,8 +4237,8 @@
           peer2 {:pubkey pub2 :ip "127.0.0.1" :port 5002}
           cfg (assoc config/devnet-config
                      :murmur-k 2
-                     :genesis-ledger {pub1 (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                                      pub2 (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+                     :genesis-ledger {pub1 (acct 100000)
+                                      pub2 (acct 100000)}
                      :peers-map {pub1 (:public kp1) pub2 (:public kp2)}
                      :validators [pub1 pub2]
                      :mesh-nodes [pub1 pub2])
@@ -4257,9 +4266,9 @@
           pub2 (basalt/bytes->hex (:public kp2))
           pub3 (basalt/bytes->hex (:public kp3))
           cfg (assoc config/devnet-config
-                     :genesis-ledger {pub1 (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                                      pub2 (account/map->AccountState {:balance 100000 :seq 0 :deps []})
-                                      pub3 (account/map->AccountState {:balance 100000 :seq 0 :deps []})}
+                     :genesis-ledger {pub1 (acct 100000)
+                                      pub2 (acct 100000)
+                                      pub3 (acct 100000)}
                      :peers-map {pub1 (:public kp1) pub2 (:public kp2) pub3 (:public kp3)}
                      :validators [pub1 pub2 pub3]
                      :mesh-nodes [pub1 pub2 pub3])
@@ -4288,7 +4297,7 @@
           _ (is (contains? (:executed-finalized-blocks s-fin302) h302))
           ;; Phase 2: Stage a transfer receipt at epoch 310 (notarized in block b310 extending h303, not yet finalized)
           tx (account/create-transfer (:private kp1) {:sender pub1 :receiver pub2 :amount 5000 :seq 1 :deps [] :network-uri "devnet.bitecho.org"})
-          tx-bytes (.getBytes (pr-str {:transfer (into {} tx)}) "UTF-8")
+          tx-bytes (tx-payload tx)
           tx-receipt {:receipt-id (str "transfer:" (basalt/bytes->hex (crypto/sha256 tx-bytes)))
                       :type :transfer
                       :sender pub1

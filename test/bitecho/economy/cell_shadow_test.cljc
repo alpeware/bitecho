@@ -2712,3 +2712,36 @@
          (is (str/includes? status-line ":active-cutover"))
          (is (str/includes? status-line "Safety Gate 0"))
          (is (str/includes? (str/lower-case status-line) "retroactive"))))))
+
+(defspec ^{:doc "BIP-072A R2a/R2b/R2c: Unset-mode legacy maps never silently zero locked funds; active-cutover boot guards run unconditionally; <=0 amount Cell locks are rejected."}
+  prop-r2-legacy-ledger-boot-guards-and-pos-cell-locks 30
+  (let [kp (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r2b-v1")))
+        ident {:node-id :n1 :pubkey-hex (basalt/bytes->hex (:public kp)) :keypair kp}
+        err-of (fn [f] (try (f) nil (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (:error (ex-data e)))))]
+    (prop/for-all [amt (gen/choose 1 5000)
+                   nonpos (gen/one-of [(gen/return 0) (gen/choose -500 0)])
+                   ok (gen/elements [:escrow :vault :bounty-escrow :htlc :voucher-channel])
+                   bad-cid (gen/elements ["" "not-hex" (apply str (repeat 63 "a"))])]
+                  (let [le {:escrow-id "e1" :payer "a" :receiver "b" :amount amt :status :locked}
+                        lv {:vault-id "v1" :owner "a" :balance amt :status :active}
+                        lb {:bounty-id "b1" :owner "c" :gross-amount amt :status :locked}
+                        lh {:htlc-id "h1" :sender "d" :receiver "e" :asset-id :ECHO :amount amt :status :locked}
+                        leg {:epoch 5 :ledger {"a" {:balance amt :seq 0 :deps []}}
+                             :escrows {"e1" le} :vaults {"v1" lv} :bounty-escrows {"b1" lb}
+                             :durable {:bridge/htlc {:htlcs {"h1" lh}}}}
+                        bk (account/sum-vault-buckets leg)
+                        lr (cell/direct-lock-cell (make-cutover-state {})
+                                                  {:origin-kind ok :origin-id "z1" :owner "a" :amount nonpos
+                                                   :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1})]
+                    (and (= :disabled (account/resolve-cell-mode leg))
+                         (= amt (:escrows bk) (:vaults bk) (:bounties bk) (:htlcs bk))
+                         (= (* 5 amt) (treasury/total-supply-ech leg))
+                         (= le (cell/get-escrow leg "e1")) (= lv (cell/get-vault leg "v1"))
+                         (= lb (cell/get-bounty leg "b1")) (= lh (cell/get-htlc leg "h1"))
+                         (= {"e1" le} (cell/all-escrows leg)) (= {"v1" lv} (cell/all-vaults leg)) (= {"h1" lh} (cell/all-htlcs leg))
+                         (= :active-cutover-requires-schema-v2
+                            (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :protocol {:snapshot-schema-version 1 :network-genesis-cid sample-genesis}} ident)))
+                         (= :active-cutover-requires-genesis-cid
+                            (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :protocol {:snapshot-schema-version 2 :network-genesis-cid bad-cid}} ident)))
+                         (false? (:ok? lr)) (= :cell-invalid-amount (:error lr))
+                         (boolean (some #(= :fx/diagnose (:fx/type %)) (:effects lr))))))))

@@ -314,19 +314,36 @@
                  (let [tv (or (get-in s [:config :tokenomics-version]) (:tokenomics-version s))]
                    (and (integer? tv) (>= (long tv) 2))))))))
 
+(defn- raw-cell-mode
+  [s]
+  (when (map? s)
+    (or (:cell-shadow-mode s) (get-in s [:config :cell-shadow-mode]) (get-in s [:cell-shadow :mode]))))
+
+(defn has-legacy-locked-maps?
+  "Returns true when `state` carries non-empty legacy locked maps while `:cells` are empty."
+  [s]
+  (boolean
+   (and (map? s) (not-any? seq [(:cells s) (get-in s [:cell-shadow :cells])])
+        (some seq [(:escrows s) (:bounty-escrows s) (:vaults s) (:htlcs s)
+                   (get-in s [:rollup-ledger :escrows]) (get-in s [:durable :bridge/htlc :htlcs])]))))
+
+(defn unset-cell-mode?
+  "Returns true when `state` has no explicit valid `:cell-shadow-mode` or genesis cutover marker."
+  [s]
+  (and (map? s) (not (cell-cutover-genesis? s)) (not (contains? valid-cell-modes (raw-cell-mode s)))))
+
 (defn resolve-cell-mode
   "Single-authority Cell lifecycle mode resolver across `state`.
    Immutable genesis/schema cutover markers (`cell-cutover-genesis?`) ALWAYS resolve to `:active-cutover`.
-   Unset states default to `:active-cutover` (BIP-065 Wave 2A)."
+   Unset states carrying non-empty legacy locked maps with empty `:cells` safely resolve to `:disabled`
+   so locked funds are never silently zeroed (BIP-072A R2a).
+   Fresh unset states default to `:active-cutover` (BIP-065 Wave 2A)."
   [state]
-  (let [m (when (map? state)
-            (or (:cell-shadow-mode state)
-                (get-in state [:config :cell-shadow-mode])
-                (get-in state [:cell-shadow :mode])))]
+  (let [m (raw-cell-mode state)]
     (cond
-      (not (map? state)) :active-cutover
-      (cell-cutover-genesis? state) :active-cutover
+      (or (not (map? state)) (cell-cutover-genesis? state)) :active-cutover
       (contains? valid-cell-modes m) m
+      (has-legacy-locked-maps? state) :disabled
       :else :active-cutover)))
 
 (defn resolve-voucher-channel
@@ -367,11 +384,20 @@
                                 #(when (and (map? %) (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO)))
                                    (max 0 (- (vault-long0 % :cap) (vault-long0 % :spent))))))
      :htlcs (if cut? (sc :htlc)
-                (sum-k (get-in state [:durable :bridge/htlc :htlcs])
+                (sum-k (or (seq (get-in state [:durable :bridge/htlc :htlcs])) (:htlcs state))
                        #(when (and (map? %) (= :locked (:status %)) (= :ECHO (or (:asset-id %) :ECHO))) (vault-long0 % :amount))))
      :root-unallocated (vault-long0 state :root-unallocated)
      :total-burned (vault-long0 state :total-burned)
      :sunset-custody-burned (vault-long0 state :sunset-custody-burned)}))
+
+(defn sum-legacy-locked-echo
+  "Sums locked non-chartered ECHO across legacy ledger maps (reusing `sum-vault-buckets`)."
+  [st]
+  (let [ch (or (:chartered-vaults st) #{})
+        b (sum-vault-buckets (assoc st :cell-shadow-mode :disabled :cell-cutover-genesis? false
+                                    :snapshot-schema-version 1 :tokenomics-version 1 :config nil
+                                    :vaults (into {} (remove (fn [[k v]] (or (= :dissolved (:status v)) (:chartered? v) (contains? ch k)))) (:vaults st))))]
+    (reduce + 0 (map b [:escrows :bounties :vaults :rollup-escrows :htlcs]))))
 
 (defn verify-7-bucket-conservation
   "Enforces the full 7-bucket 42B `INV-C1` conservation law."

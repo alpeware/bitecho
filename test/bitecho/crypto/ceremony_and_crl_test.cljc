@@ -3219,6 +3219,7 @@
                       :quorum-size 1
                       :ballots {(:pub-hex ed1) (circle/sign-consent-ballot (:priv ed1) (:pub-hex ed1) prop-cid :consent)}}
             st-sm {:config {:require-pqc-identity? true}
+                   :cell-shadow-mode :active-cutover
                    :entity-descriptors {"org/c1" {:path "org/c1" :vault-id "v-c1" :status :active}}
                    :vaults {"v-c1" {:vault-id "v-c1" :balance 1000 :status :active :custody-bucket :team}
                             "v-p" {:vault-id "v-p" :balance 5000 :status :active :custody-bucket :team}}}

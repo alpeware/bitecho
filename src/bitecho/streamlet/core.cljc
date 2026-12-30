@@ -1309,20 +1309,26 @@
           (and active-res (not (:ok? active-res)))
           (assoc :error (:error active-res) :effects (:effects active-res)))
         (let [b-hash (hash-block block)
-              validator-hexes (:validators active-res)
-              validator-set (set validator-hexes)
-              threshold (:quorum-threshold active-res)
+              validator-set (set (:validators active-res))
+              threshold (long (or (:quorum-threshold active-res) 0))
+              pqc-opts (state-pqc-opts state)
+              rot-reg (:rotation-registry state)
               verified-votes
-              (into {}
-                    (filter (fn [[voter-hex vote]]
-                              (when (and (string? voter-hex)
-                                         (contains? validator-set (normalize-validator-hex voter-hex))
-                                         (map? vote)
-                                         (= (:block-hash vote) b-hash))
-                                (when-let [voter-pk (resolve-peer-pubkey-bytes state voter-hex)]
-                                  (verify-vote-signature vote voter-pk (state-pqc-opts state)))))
-                            votes-map))]
-          {:valid? (>= (count verified-votes) threshold)
+              (:v
+               (reduce (fn [{:keys [seen v] :as acc} [voter-hex vote]]
+                         (let [cv (when (string? voter-hex) (normalize-validator-hex voter-hex))
+                               eqk (or (first (sort (principal/identity-alias-set cv rot-reg))) cv)]
+                           (if (and cv (contains? validator-set cv) (not (contains? v cv)) (not (contains? seen eqk))
+                                    (map? vote) (= (:block-hash vote) b-hash))
+                             (let [pk (or (when (str/starts-with? cv "echp1") (resolve-validator-key state cv))
+                                          (resolve-peer-pubkey-bytes state voter-hex))]
+                               (if (and pk (verify-vote-signature vote pk pqc-opts))
+                                 {:seen (conj seen eqk) :v (assoc v cv vote)}
+                                 acc))
+                             acc)))
+                       {:seen #{} :v {}}
+                       votes-map))]
+          {:valid? (and (pos? threshold) (>= (count verified-votes) threshold))
            :b-hash b-hash
            :block block
            :voter-set (set (keys verified-votes))

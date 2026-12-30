@@ -26,6 +26,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.spend-dac :as spend-dac]
@@ -10013,5 +10014,26 @@
                        (= [:n1] @closed)
                        (= 1 (:unknown mesh-res))
                        (>= (count @mesh-diags) 2)))))
+
+(defspec ^{:doc "BIP-072A R3: Oversized payloads, Fressian backref bombs, and raw EDN strings/record constructors are rejected fail-closed by envelope_v2 and state_machine."}
+  prop-r3-no-unbounded-decode-fallbacks 20
+  (let [a (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r3-a")))
+        b (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r3-b")))
+        ap (str/lower-case (basalt/bytes->hex (:public a)))
+        bp (str/lower-case (basalt/bytes->hex (:public b)))
+        tf (account/create-transfer (:private a) {:sender ap :receiver bp :amount 100 :seq 1 :deps []})
+        ok-bs (fressian/encode-canonical {:transfer (into {} tf)})
+        edn-bs (fressian/utf8->bytes (pr-str {:transfer tf}))
+        btec (build-btec-oversized-frame (* 16 1024 1024))
+        unwrap #(core-mesh/unwrap-authenticated-agent-event-detailed
+                 (env2-h/wrap-v2 {:type :on-deliver :payload % :message-id "m-r3"} ap (:private a)))
+        st0 (assoc (sm/init-state [] ap) :ledger {ap (account/map->AccountState {:balance 1000 :seq 0 :deps []})})]
+    (prop/for-all [levels (gen/choose 10 22)]
+                  (let [bomb (build-priority-cache-billion-laughs-bomb levels)
+                        bal #(get-in (:state (sm/handle-event st0 {:type :on-deliver :sender ap :payload %})) [:ledger ap :balance])]
+                    (and (every? #(nil? (:event (unwrap %))) [edn-bs bomb btec])
+                         (some? (:event (unwrap ok-bs)))
+                         (every? #(= 1000 (bal %)) [edn-bs bomb btec])
+                         (= 900 (bal ok-bs)))))))
 
 

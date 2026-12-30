@@ -33,7 +33,6 @@
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.streamlet.core :as streamlet]
-            [clojure.edn :as edn]
             [clojure.set :as set]
             [clojure.string :as string]))
 
@@ -1960,25 +1959,15 @@
      :commands commands}))
 
 (defn- thaw-payload-data
-  "Deserializes a payload map, trying canonical Fressian first.
-   If decoding fails or does not yield a map/record, falls back to legacy EDN string parsing.
+  "Deserializes a payload map strictly via bounded canonical Fressian (`decode-wire-bounded`,
+   BIP-072A R3: zero unbounded `fressian/decode` or `edn/read-string` fallbacks).
+   Fails closed (`nil`) on any decode error, bound violation, or non-map payload.
    Always recursively strips untrusted shell-boundary crypto tags."
   [payload-bytes]
-  (let [pb (fressian/to-byte-array payload-bytes)]
-    (or (try
-          (let [v (fressian/decode pb)]
-            (when (or (map? v) (record? v))
-              (fressian/strip-untrusted-crypto-tags v)))
-          (catch #?(:clj Exception :cljs :default) _ nil))
-        (try
-          (let [payload-str (fressian/bytes->utf8 pb)
-                edn-val (edn/read-string {:default tagged-literal
-                                          :readers {'bitecho.economy.account.Transfer account/map->Transfer
-                                                    'bitecho.economy.account.AccountState account/map->AccountState}}
-                                         payload-str)]
-            (when (or (map? edn-val) (record? edn-val))
-              (fressian/strip-untrusted-crypto-tags edn-val)))
-          (catch #?(:clj Exception :cljs :default) _ nil)))))
+  (let [pb (fressian/to-byte-array payload-bytes)
+        res (when (fressian/bytes? pb) (fressian/decode-wire-bounded pb :cas-chunk))
+        v (when (:ok? res) (:value res))]
+    (when (map? v) (fressian/strip-untrusted-crypto-tags v))))
 
 (declare apply-transfer-payload-to-ledger projected-ledger)
 

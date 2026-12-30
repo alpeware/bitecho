@@ -1669,28 +1669,12 @@
 (defn- gen1-legacy-supply-ech
   "Computes total ECHO supply for a legacy Gen-1 snapshot (before `:cells` exist) during Option B migration."
   [st]
-  (if (or (integer? (:total-supply-ech st)) (seq (:cells st)))
+  (if (or (integer? (:total-supply-ech st))
+          (seq (:cells st))
+          (and (not= :active-cutover (account/resolve-cell-mode st))
+               (account/has-legacy-locked-maps? st)))
     (treasury/total-supply-ech st)
-    (let [chartered (or (:chartered-vaults st) #{})
-          sum-kv (fn [m f]
-                   (if (map? m)
-                     (reduce-kv (fn [acc k v] (+ acc (max 0 (long (or (when (map? v) (f k v)) 0))))) 0 m)
-                     0))
-          echo? #(= :ECHO (or (:asset-id %) :ECHO))
-          locked (+ (sum-kv (:escrows st) #(when (= :locked (:status %2)) (:amount %2)))
-                    (sum-kv (:bounty-escrows st)
-                            #(when (#{:open :locked} (:status %2))
-                               (or (:gross-amount %2) (:reward-amount %2) (:amount %2))))
-                    (sum-kv (:vaults st)
-                            #(when (and (not= :dissolved (:status %2))
-                                        (not (:chartered? %2)) (not (contains? chartered %1)))
-                               (or (:balance %2) (:amount %2))))
-                    (sum-kv (get-in st [:rollup-ledger :escrows])
-                            #(when (and (not (:refunded? %2)) (echo? %2))
-                               (- (long (or (:cap %2) 0)) (long (or (:spent %2) 0)))))
-                    (sum-kv (get-in st [:durable :bridge/htlc :htlcs])
-                            #(when (and (= :locked (:status %2)) (echo? %2)) (:amount %2))))]
-      (+ (treasury/total-supply-ech st) locked))))
+    (+ (treasury/total-supply-ech st) (account/sum-legacy-locked-echo st))))
 
 (defn apply-option-b-genesis-reset-snapshot
   "Pure Gate G-C2a / G-C2b-2 Option B storage-preserving genesis reset snapshot transform:

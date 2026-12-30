@@ -2,9 +2,11 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.streamlet.core :as core]
             [clojure.set :as set]
+            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -1890,3 +1892,33 @@
            (is (zero? (get-in res-huge [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
            (is (= 10 (:epoch res-neg)))
            (is (= 10 (:epoch res-huge))))))))
+
+(defspec ^{:doc "BIP-072A R1: Repeating 1 validator's vote under multiple key spellings (raw64/SPKI88 lower/upper) yields 1 canonical proof, 1 voter, and :valid? false whenever threshold > 1."}
+  prop-r1-streamlet-quorum-dedup-canonical-keys 20
+  (let [mk (fn [s]
+             (let [kp (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes s)))
+                   sp (str/lower-case (basalt/bytes->hex (:public kp)))
+                   r64 (subs sp 24)]
+               {:pub (:public kp) :priv (:private kp) :sp sp :sp-u (str/upper-case sp) :r64 r64 :r64-u (str/upper-case r64)}))
+        vs [(mk "r1-v1") (mk "r1-v2") (mk "r1-v3")]
+        [v1 v2] vs
+        vh (vec (sort (map :sp vs)))
+        pm (into {} (map (juxt :sp :pub) vs))]
+    (prop/for-all [ep (gen/choose 1 40)]
+                  (let [st {:epoch ep :total-nodes 3 :validators vh :peers-map pm :blocks {} :block-depths {}
+                            :block-votes {} :block-vote-proofs {} :notarized-blocks #{} :finalized-blocks #{}}
+                        ldr (first (filter #(= (:sp %) (nth vh (mod ep 3))) vs))
+                        blk (core/sign-block (core/->Block ep "genesis" {:txs []} (:sp ldr)) (:priv ldr))
+                        bh (core/hash-block blk)
+                        mk-v #(core/->Vote bh ep (:sig (principal/prove (:priv %) (fressian/utf8->bytes bh))))
+                        vt1 (mk-v v1)
+                        vt2 (mk-v v2)
+                        atk (core/verify-ancestor-quorum st {:block blk :votes {(:r64 v1) vt1 (:r64-u v1) vt1 (:sp v1) vt1 (:sp-u v1) vt1}})
+                        okv {(:r64 v1) vt1 (:sp-u v1) vt1 (:r64-u v2) vt2 (:sp v2) vt2}
+                        ok (core/verify-ancestor-quorum st {:block blk :votes okv})
+                        ing (core/ingest-verified-ancestors st [{:block blk :votes okv}])]
+                    (and (false? (:valid? atk)) (= 1 (count (:vote-proofs atk)) (count (:voter-set atk)))
+                         (= #{(:sp v1)} (:voter-set atk) (set (keys (:vote-proofs atk))))
+                         (true? (:valid? ok)) (= 2 (count (:vote-proofs ok)) (count (:voter-set ok)))
+                         (= #{(:sp v1) (:sp v2)} (:voter-set ok) (get-in ing [:block-votes bh])
+                            (set (keys (get-in ing [:block-vote-proofs bh])))))))))

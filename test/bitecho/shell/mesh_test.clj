@@ -570,7 +570,7 @@
                     (:htlc-lock :htlc-claim :htlc-refund) {:type t :htlc-id "htlc-1" :payer pub :caller pub}
                     :principal-rotate {:type t :record {:prev-principal-id pub :new-principal-id pid :prev-proof {} :new-proof {}}}
                     :on-deliver (let [tf (account/create-transfer priv {:sender pub :receiver b-pub :amount 50 :seq 1 :deps []})
-                                      p (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))]
+                                      p (fressian/encode-canonical {:transfer (into {} tf)})]
                                   {:type t :payload p :message-id "msg-1"})
                     :submit-vouchers (let [ack (rendezvous/create-delivery-ack priv pub :node1 1 "offer-hash" 1 10)]
                                        {:type t :vouchers [ack]})
@@ -1703,13 +1703,13 @@
     (testing ":on-deliver rejects inner transfer with tampered signature"
       (let [tf (assoc (account/create-transfer bob-priv {:sender bob-pub-hex :receiver alice-pub-hex :amount 100 :seq 1 :deps []})
                       :amount 999)
-            payload (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))
+            payload (fressian/encode-canonical {:transfer (into {} tf)})
             env (env2-h/wrap-v2 {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)]
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))))))
 
     (testing ":on-deliver accepts valid signed inner transfer over Envelope v2"
       (let [tf (account/create-transfer alice-priv {:sender alice-pub-hex :receiver bob-pub-hex :amount 100 :seq 1 :deps []})
-            payload (vec (.getBytes ^String (pr-str {:transfer (into {} tf)}) "UTF-8"))
+            payload (fressian/encode-canonical {:transfer (into {} tf)})
             env (env2-h/wrap-v2 {:type :on-deliver :payload payload :message-id "msg-1"} alice-pub-hex alice-priv)
             unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
         (is (some? unwrapped))
@@ -1852,7 +1852,7 @@
                    (assoc-in [:ledger sender] (account/map->AccountState {:balance 50000 :seq 0 :deps []})))
           tx (account/create-transfer (:private kp) {:sender sender :receiver receiver :amount 1000 :seq 1 :deps []})
           tx-hash (account/transfer-hash tx)
-          payload-bytes (.getBytes (pr-str {:transfer (into {} tx)}) "UTF-8")
+          payload-bytes (fressian/encode-canonical {:transfer (into {} tx)})
           s1 (:state (sm/handle-event init {:type :on-deliver :sender sender :message-id tx-hash :payload payload-bytes}))
           s2 (:state (sm/handle-event s1 {:type :on-deliver :sender sender :message-id "gossip-msg-id-different" :payload payload-bytes}))]
       (is (= 1 (count (:pending-receipts s1))))

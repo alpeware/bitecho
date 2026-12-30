@@ -14,7 +14,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
@@ -22,7 +21,6 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [fressian.lz4 :as flz4]))
 
@@ -1608,71 +1606,63 @@
 
 (defn- verify-v2-on-deliver-transfer-sender
   "Verifies inner `:transfer` `:principal-proof` (including `0x04` `:multisig-mldsa65`) on
-   `:on-deliver` events. Returns `{:ok? true :sender <effective-sender>}` or `{:ok? false}`."
+   `:on-deliver` events. Decodes strictly via `fressian/decode-wire-bounded` (BIP-072A R3:
+   zero unbounded `fressian/decode` or `edn/read-string` fallbacks).
+   Returns `{:ok? true :sender <effective-sender>}` or `{:ok? false ...}`."
   [v1-msg verified-sender opts]
-  (let [raw-p (:payload v1-msg)
-        payload (cond
-                  (fressian/bytes? raw-p) raw-p
-                  (sequential? raw-p) (seq->bytes raw-p)
-                  :else nil)
-        decoded (when (fressian/bytes? payload)
-                  (or (let [v (:value (fressian/decode-wire-bounded payload :cas-chunk))]
-                        (when (or (map? v) (record? v)) v))
-                      (try (let [v (fressian/decode payload)]
-                             (when (or (map? v) (record? v)) v))
-                           (catch #?(:clj Exception :cljs :default) _ nil))
-                      (try (when-let [p-str (try (fressian/bytes->utf8 payload)
-                                                 (catch #?(:clj Exception :cljs :default) _ nil))]
-                             (edn/read-string {:default tagged-literal
-                                               :readers {'bitecho.economy.account.Transfer account/map->Transfer
-                                                         'bitecho.economy.account.AccountState account/map->AccountState}}
-                                              p-str))
-                           (catch #?(:clj Exception :cljs :default) _ nil))))
-        raw-tx (when (map? decoded) (:transfer decoded))
-        tx (when raw-tx
-             (cond
-               (tagged-literal? raw-tx) (:form raw-tx)
-               (map? raw-tx) (reduce-kv assoc {} raw-tx)
-               :else nil))
-        tx-sender (when (map? tx) (:sender tx))
-        pproof (when (map? tx) (or (:principal-proof tx) (get tx "principal_proof")))]
-    (cond
-      (not (map? tx))
+  (let [raw-p (:payload v1-msg)]
+    (if (nil? raw-p)
       {:ok? true :sender verified-sender}
+      (let [payload (cond
+                      (fressian/bytes? raw-p) raw-p
+                      (sequential? raw-p) (seq->bytes raw-p)
+                      :else nil)
+            dec-res (when (fressian/bytes? payload)
+                      (fressian/decode-wire-bounded payload :cas-chunk))]
+        (if-not (:ok? dec-res)
+          (assoc dec-res :ok? false :error (or (:error dec-res) :invalid-wire-payload))
+          (let [v (:value dec-res)
+                raw-tx (when (map? v) (:transfer v))
+                tx (when (map? raw-tx) (reduce-kv assoc {} raw-tx))
+                tx-sender (:sender tx)
+                pproof (or (:principal-proof tx) (get tx "principal_proof"))]
+            (cond
+              (not (map? tx))
+              {:ok? true :sender verified-sender}
 
-      (and (string? tx-sender) (str/starts-with? (str/lower-case (str/trim tx-sender)) "echp1"))
-      (if (map? pproof)
-        (let [unsigned-tx (reduce-kv assoc (sorted-map)
-                                     (dissoc tx :signature :principal-proof "principal_proof"
-                                             :envelope-version "envelope-version" "envelope_version"))
-              tx-bytes (fressian/encode-canonical unsigned-tx)
-              prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))
-              vres (principal/verify-principal-proof tx-sender tx-bytes pproof prov {:context :tx :allow-v0? false})]
-          (if (:ok? vres)
-            {:ok? true :sender (:principal-id vres)}
-            {:ok? false}))
-        {:ok? false})
+              (and (string? tx-sender) (str/starts-with? (str/lower-case (str/trim tx-sender)) "echp1"))
+              (if (map? pproof)
+                (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                                             (dissoc tx :signature :principal-proof "principal_proof"
+                                                     :envelope-version "envelope-version" "envelope_version"))
+                      tx-bytes (fressian/encode-canonical unsigned-tx)
+                      prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))
+                      vres (principal/verify-principal-proof tx-sender tx-bytes pproof prov {:context :tx :allow-v0? false})]
+                  (if (:ok? vres)
+                    {:ok? true :sender (:principal-id vres)}
+                    {:ok? false}))
+                {:ok? false})
 
-      (string? tx-sender)
-      (if (and (map? opts) (:require-pqc-identity? opts))
-        {:ok? false}
-        (let [sig (:signature tx)
-              tx-sig-bytes (cond
-                             (fressian/bytes? sig) sig
-                             (and (sequential? sig) (seq sig)) (seq->bytes sig)
-                             (schema/non-blank-str? sig)
-                             (if (re-matches #"^[0-9a-fA-F]+$" sig)
-                               (basalt/hex->bytes sig)
-                               (fressian/utf8->bytes sig))
-                             :else nil)
-              tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
-              unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
-          (if (and tx-pk-bytes tx-sig-bytes (:ok? (principal/verify tx-pk-bytes unsigned-tx tx-sig-bytes)))
-            {:ok? true :sender tx-sender}
-            {:ok? false})))
+              (string? tx-sender)
+              (if (and (map? opts) (:require-pqc-identity? opts))
+                {:ok? false}
+                (let [sig (:signature tx)
+                      tx-sig-bytes (cond
+                                     (fressian/bytes? sig) sig
+                                     (and (sequential? sig) (seq sig)) (seq->bytes sig)
+                                     (schema/non-blank-str? sig)
+                                     (if (re-matches #"^[0-9a-fA-F]+$" sig)
+                                       (basalt/hex->bytes sig)
+                                       (fressian/utf8->bytes sig))
+                                     :else nil)
+                      tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+                      unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
+                  (if (and tx-pk-bytes tx-sig-bytes (:ok? (principal/verify tx-pk-bytes unsigned-tx tx-sig-bytes)))
+                    {:ok? true :sender tx-sender}
+                    {:ok? false})))
 
-      :else
-      {:ok? true :sender verified-sender})))
+              :else
+              {:ok? true :sender verified-sender})))))))
 
 (defn- canon-agent-principal-id
   [s]
