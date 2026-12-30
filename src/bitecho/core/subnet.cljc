@@ -18,8 +18,6 @@
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.wave-c :as wave-c]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
             [bitecho.fressian :as fressian]
@@ -32,8 +30,7 @@
 
 (defn- effective-revoked-ids
   [state]
-  (into (set (or (:revoked-dac-ids state) #{}))
-        (get-in state [:grant-revocations :revoked-ids])))
+  (get-in (grant/hydrate-revocations state) [:grants :ids]))
 
 (defn normalize-principal-or-pubkey
   "Normalizes checksum-verified v1 `echp1...` Principal IDs (failing closed to nil on bad checksum),
@@ -873,8 +870,9 @@
                                  (fx/record-diag %1 (:code %2)) %1)
                               instance fxs)]
         (if ok?
-          (let [gid (or (:grant/id revocation) (:grant/id norm-rev))]
-            {:state (-> inst-diag (assoc :grant-revocations state) (update :revoked-dac-ids (fnil conj #{}) gid))
+          (let [gid (or (:grant/id revocation) (:grant/id norm-rev))
+                rev-store (grant/revoke-id (grant/hydrate-revocations inst-diag) :grants gid revocation)]
+            {:state (-> inst-diag (assoc :grant-revocations state :revocations rev-store) (update :revoked-dac-ids (fnil conj #{}) gid))
              :applied? true :status status :grant-id gid :effects fxs})
           {:state inst-diag :applied? false :error error :effects fxs}))
 
@@ -1198,6 +1196,20 @@
 ;; 4. Thin Pointer Adapters (Directory, Bootstrap, DAC, Home-Set — UNIFICATION.md §4)
 ;; =============================================================================
 
+(defn canonical-directory-pop-string
+  "Single-source canonical signing string for `bitecho-directory-pop-v1` Proof-of-Possession."
+  ([domain nick agent-pub sorted-hs ep prev-pub]
+   (canonical-directory-pop-string domain nick agent-pub sorted-hs ep prev-pub nil nil))
+  ([domain nick agent-pub sorted-hs ep prev-pub suites-str]
+   (canonical-directory-pop-string domain nick agent-pub sorted-hs ep prev-pub suites-str nil))
+  ([domain nick agent-pub sorted-hs ep prev-pub suites-str kem-str]
+   (let [base (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
+                   (str/join "," sorted-hs) "|" (long (or ep 0)) "|" (or prev-pub ""))
+         with-suites (if (seq suites-str) (str base "|" suites-str) base)]
+     (if (seq kem-str)
+       (str with-suites "|kem=" kem-str)
+       with-suites))))
+
 (defn- verify-directory-pop-payload
   "Cryptographically verifies the agent Proof-of-Possession signature (or ML-DSA-65 `:principal-proof`
    under `:context :pointer`) and optional rotation signature (classical `:rotation-signature` or
@@ -1213,20 +1225,6 @@
                                 (let [r (principal/normalize-id raw {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r))))]
                        [(or v1 (schema/normalize-hex raw)) (some? v1)]))
-           verify-sig (fn [pub v1? pproof sig-hex canon-bytes]
-                        (cond
-                          (and (string? pub) (map? pproof))
-                          (let [ver (principal/verify-principal-proof
-                                     pub canon-bytes pproof (pqc/default-mldsa65-provider)
-                                     {:context :pointer :allow-v0? allow-v0?})]
-                            (and (true? (:ok? ver))
-                                 (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-                          (and allow-v0? (not v1?) pub (string? sig-hex))
-                          (let [pb (basalt/hex->bytes pub) sb (basalt/hex->bytes sig-hex)]
-                            (boolean (and pb sb (crypto/verify pb canon-bytes sb))))
-
-                          :else false))
            domain (lc-trim (or (:domain pop-m) "bitecho.org"))
            nick (lc-trim (:nickname pop-m))
            [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
@@ -1238,15 +1236,25 @@
            rot-pproof (or (:rotation-principal-proof pop-m) (get pop-m "rotation_principal_proof"))
            suites-str (when-let [s (seq (:crypto-suites pop-m))]
                         (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
-           base-canonical (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
-                               (str/join "," hs) "|" ep "|" (or prev-pub ""))
-           canon-bytes (fressian/utf8->bytes (if (seq suites-str) (str base-canonical "|" suites-str) base-canonical))
+           canon-str (canonical-directory-pop-string domain nick agent-pub hs ep prev-pub suites-str)
+           canon-payload (cond-> {:domain domain :nickname nick :pubkey agent-pub :home-set hs :epoch ep :prev-pubkey (or prev-pub "")}
+                           (seq suites-str) (assoc :crypto-suites suites-str))
+           verify-sig (fn [pub v1? pproof sig-hex]
+                        (boolean
+                         (let [use-pproof? (and (string? pub) (map? pproof))
+                               proof (if use-pproof? pproof (when (and allow-v0? (not v1?) pub (string? sig-hex)) sig-hex))]
+                           (when proof
+                             (let [ver (principal/verify-dual-wire
+                                        pub canon-str "bitecho-directory-pop-v1" canon-payload proof
+                                        (if use-pproof? {:context :pointer :allow-v0? allow-v0?} {}))]
+                               (and (true? (:ok? ver))
+                                    (or (not use-pproof?) allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))))))
            pproof (or (:principal-proof pop-m) (get pop-m "principal_proof"))]
-       (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m) canon-bytes)
+       (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m))
          false
          (if (or raw-prev rot-sig rot-pproof)
            (and (not= prev-pub agent-pub)
-                (verify-sig prev-pub prev-v1? rot-pproof rot-sig canon-bytes))
+                (verify-sig prev-pub prev-v1? rot-pproof rot-sig))
            true)))
      (catch #?(:clj Exception :cljs :default) _ false))))
 
@@ -1412,8 +1420,8 @@
         iss-ep (long (or issued-epoch 0))
         exp-ep (long (or expires-epoch 0))
         max-spend (long (or max-spend-per-epoch 0))
-        canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," caps))
-        dac-sig (basalt/bytes->hex (crypto/sign anchor-privkey (fressian/utf8->bytes canonical-str)))
+        canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend caps)
+        dac-sig (:sig (principal/prove anchor-privkey canonical-str))
         dac-map {:bitecho/type :dac
                  :dac-id (data/compute-cid (fressian/utf8->bytes canonical-str))
                  :anchor-pubkey norm-anchor
@@ -1438,6 +1446,13 @@
     (if-not (:ok? ptr-res)
       ptr-res
       {:blob blob :pointer (:pointer ptr-res) :dac dac-map})))
+
+(defn issue-subnet-grant
+  "Pure BIP-070 Wave 1 subnet capability grant issuer delegating directly to `bitecho.core.grant/issue-grant`."
+  ([issuer-signer spec]
+   (grant/issue-grant issuer-signer spec))
+  ([issuer-signer spec dsa-provider]
+   (grant/issue-grant issuer-signer spec dsa-provider)))
 
 (defn verify-dac-pointer
   "Verifies a `\"dac/<agent>\"` `Pointer` + `Blob` against `expected-anchor-pubkey` and `current-epoch`."

@@ -164,14 +164,14 @@
    (let [alg (or (:alg kp)
                  (when (pqc-witness-pubkey? (or (:pub-hex kp) (:public kp))) :mldsa65)
                  :ed25519)
-         msg-bytes (crypto/canonical-signing-bytes tuple)]
+         msg-bytes (fressian/encode-canonical tuple)]
      (if (= :mldsa65 alg)
        (let [prov (or dsa-provider (pqc/default-mldsa65-provider))
              res (pqc/mldsa65-sign prov (:private kp) msg-bytes)]
          (if (:ok? res)
            (str/lower-case (basalt/bytes->hex (:signature res)))
            (throw (ex-info "ML-DSA-65 witness signing failed" res))))
-       (str/lower-case (basalt/bytes->hex (crypto/sign (:private kp) msg-bytes)))))))
+       (:sig (principal/prove (:private kp) msg-bytes))))))
 
 (defn- witness-th-opts
   [{:keys [require-pqc-identity? dsa-provider rotation-registry]}]
@@ -197,7 +197,7 @@
   ([pubkey tuple sig]
    (verify-canonical-witness pubkey tuple sig {}))
   ([pubkey tuple sig opts]
-   (verify-norm-bytes-witness (normalize-witness-pubkey pubkey) (crypto/canonical-signing-bytes tuple) sig opts)))
+   (verify-norm-bytes-witness (normalize-witness-pubkey pubkey) (fressian/encode-canonical tuple) sig opts)))
 
 ;; =============================================================================
 ;; 3. Governance Activation Policy (`bitecho.org/infra @ params/witness-election`)

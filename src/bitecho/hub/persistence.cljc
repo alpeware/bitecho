@@ -196,7 +196,9 @@
           (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
                   (contains? state :grant-revocations)
-                  (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state))))
+                  (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
+                  true
+                  (assoc :revocations (grant/hydrate-revocations state)))
           (dissoc :event-history :broadcast-seen :read-index :read-index-ops :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
@@ -217,6 +219,7 @@
           sub-set (when (contains? state :subscribed-subnets)
                     (into #{} (remove str/blank? (map str (or (:subscribed-subnets state) #{})))))
           hydrated (cond-> (assoc state
+                                  :revocations (grant/hydrate-revocations state)
                                   :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
                      (some? direct-inbox) (assoc :inbox direct-inbox)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
@@ -506,6 +509,7 @@
             :petnames {}
             :dac nil
             :dac-spend nil
+            :revocations (grant/init-revocation-store)
             :revoked-dacs #{}
             :grant-revocations {:by-grant-id {} :revoked-ids #{}}
             :directory-cache {}

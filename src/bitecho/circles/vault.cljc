@@ -140,7 +140,7 @@
        (map? sig-or-proof)
        (let [ver (principal/verify-principal-proof
                   eff-id
-                  (crypto/canonical-signing-bytes tuple)
+                  (fressian/encode-canonical tuple)
                   sig-or-proof
                   (pqc/default-mldsa65-provider)
                   {:context :tx :allow-v0? (boolean allow-v0?)})
@@ -159,7 +159,7 @@
             (not (str/blank? sig-or-proof))
             (string? eff-id)
             (not (str/starts-with? eff-id "echp1")))
-       (crypto/verify-canonical eff-id tuple sig-or-proof)
+       (boolean (:ok? (principal/verify eff-id tuple sig-or-proof)))
 
        :else false))))
 
@@ -443,7 +443,7 @@
                                           :vault-id (:vault-id v) :vault-seq (long att-seq)
                                           :epoch (long att-ep) :metric-id (:metric-id att)
                                           :score-bps (long score-bps)})]
-                      (if-not (crypto/verify-canonical norm-pk bytes-primary sig)
+                      (if-not (:ok? (principal/verify norm-pk bytes-primary sig))
                         {:ok? false :error :invalid-oracle-signature :detail {:oracle-pubkey norm-pk}}
                         (recur (rest rem-entries)
                                (assoc acc norm-pk

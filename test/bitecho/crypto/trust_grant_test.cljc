@@ -13,12 +13,16 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.escrow :as escrow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-id]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.observability.telemetry-archive :as archive]
             [bitecho.rpc.pipeline :as rpc-pipe]
             [bitecho.rpc.server-ctx :as server-ctx]
@@ -48,6 +52,10 @@
   (if (and (string? s) (seq s))
     (str (if (= \0 (first s)) \1 \0) (subs s 1))
     s))
+
+(defn- mldsa-proof
+  [kp ctx bs prov]
+  (:proof (principal/prove {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)} bs {:context ctx :dsa-provider prov})))
 
 (deftest prop-identity-alias-threshold-conservation-test
   (testing "P2 canonical SPKI constants, normalization across 64/88/ech1/echp1, and retired 64-hex protection"
@@ -125,13 +133,7 @@
       ;; 0x04 multisig-mldsa65 with revoked inner member must fail closed
       (let [ms-desc {:version 1 :threshold 1 :members [m1-id m2-id]}
             ms-id (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
-            p1 (:proof (principal/sign-principal-proof
-                        {:signer-alg :mldsa65
-                         :signer-pk (:public-key m1)
-                         :signer-sk (:private-key m1)
-                         :context :grant}
-                        payload-bytes
-                        dsa-prov))
+            p1 (mldsa-proof m1 :grant payload-bytes dsa-prov)
             ms-proof {:principal-id ms-id
                       :signer-alg :multisig-mldsa65
                       :multisig-descriptor ms-desc
@@ -168,13 +170,7 @@
                              (let [b1 (:bytes (principal/signing-bytes (str "d1-" dom1) (str "n1-" net1) val-n))
                                    b2 (:bytes (principal/signing-bytes (str "d2-" dom2) (str "n1-" net1) val-n))
                                    b3 (:bytes (principal/signing-bytes (str "d1-" dom1) (str "n2-" net2) val-n))
-                                   pf (:proof (principal/sign-principal-proof
-                                               {:signer-alg :mldsa65
-                                                :signer-pk (:public-key pqc-kp)
-                                                :signer-sk (:private-key pqc-kp)
-                                                :context :grant}
-                                               b1
-                                               dsa-prov))
+                                   pf (mldsa-proof pqc-kp :grant b1 dsa-prov)
                                    v-ok (principal/verify pid b1 pf {:context :grant :dsa-provider dsa-prov})
                                    v-dom (principal/verify pid b2 pf {:context :grant :dsa-provider dsa-prov})
                                    v-net (principal/verify pid b3 pf {:context :grant :dsa-provider dsa-prov})
@@ -192,12 +188,8 @@
             rel {:release-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :seq 97 :files {"bitecho-browser.js" {:size 100}}}
             rcid (app-release/release-cid rel)
             payload-bytes (fressian/utf8->bytes (app-release/release-envelope-signing-payload rcid))
-            p-1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key pqc-kp)
-                                                         :signer-sk (:private-key pqc-kp) :context :pointer}
-                                                        payload-bytes dsa-prov))
-            p-2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key m2)
-                                                         :signer-sk (:private-key m2) :context :pointer}
-                                                        payload-bytes dsa-prov))
+            p-1 (mldsa-proof pqc-kp :pointer payload-bytes dsa-prov)
+            p-2 (mldsa-proof m2 :pointer payload-bytes dsa-prov)
             env-ok {:release-cid rcid :sigs [{:owner-pubkey pid :principal-proof p-1}
                                              {:owner-pubkey m2-id :principal-proof p-2}]}
             env-bad-ed {:release-cid rcid :sigs [{:owner-pubkey (:spki-hex k1) :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}
@@ -216,8 +208,8 @@
               ptr-bytes (crypto/canonical-signing-bytes
                          (deploy/canonical-config-pointer-signing-payload
                           (deploy/canonical-config-pointer-map ptr)))
-              mp1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key pqc-kp) :signer-sk (:private-key pqc-kp) :context :pointer} ptr-bytes dsa-prov))
-              mp2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key m2) :signer-sk (:private-key m2) :context :pointer} ptr-bytes dsa-prov))
+              mp1 (mldsa-proof pqc-kp :pointer ptr-bytes dsa-prov)
+              mp2 (mldsa-proof m2 :pointer ptr-bytes dsa-prov)
               ptr-0x04 (assoc ptr :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor ms-desc :member-proofs [mp1 mp2] :context :pointer})]
           (is (true? (schema/valid-principal? m3-id)))
           (is (true? (:ok? (state-root/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
@@ -251,67 +243,38 @@
 
 (deftest prop-no-nil-punning-or-kind-confusion-test
   (testing "P3 explicit :grant/kind validation rejects nil budget, empty ops, float/neg amounts, nil clocks, and self-delegation"
-    (let [issuer (env2-h/kp-from-seed 41)
-          holder (env2-h/kp-from-seed 42)
-          base-spend {:bitecho/type :grant-v1
-                      :grant/kind :spend
-                      :grant/issuer (:spki-hex issuer)
-                      :grant/subject (:spki-hex holder)
-                      :grant/network-uri "devnet.bitecho.org"
-                      :grant/genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
-                      :grant/subnet "bitecho.org/dev"
-                      :grant/ops #{:blob-get-chunk :pointer-get}
-                      :grant/path-glob "patches/*"
-                      :grant/budget {:kind :cap-ech :cap 500 :spent 0}
-                      :grant/not-before 10
-                      :grant/expires 100
+    (let [issuer (env2-h/kp-from-seed 41) holder (env2-h/kp-from-seed 42)
+          g-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          base-spend {:bitecho/type :grant-v1 :grant/kind :spend :grant/issuer (:spki-hex issuer) :grant/subject (:spki-hex holder)
+                      :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid g-cid :grant/subnet "bitecho.org/dev"
+                      :grant/ops #{:blob-get-chunk :pointer-get} :grant/path-glob "patches/*"
+                      :grant/budget {:kind :cap-ech :cap 500 :spent 0} :grant/not-before 10 :grant/expires 100
                       :grant/nonce-policy {:mode :epoch-nullifier}}
           signed-spend (grant/sign-grant (:private issuer) base-spend)
-          signed-adm (grant/sign-grant (:private issuer)
-                                       (assoc base-spend
-                                              :grant/kind :admission
-                                              :grant/ops #{:subnet-join :read}
-                                              :grant/budget {:kind :none}))
-          ;; Malformed mutations
-          bad-adm-budget (assoc signed-adm :grant/budget {:kind :cap-ech :cap 100 :spent 0})
-          bad-adm-op (assoc signed-adm :grant/ops #{:transfer})
-          bad-spend-nil-budget (assoc base-spend :grant/budget nil)
-          bad-spend-zero-cap (assoc base-spend :grant/budget {:kind :cap-ech :cap 0 :spent 0})
-          bad-spend-empty-ops (assoc base-spend :grant/ops #{})
-          self-issued (grant/sign-grant (:private issuer)
-                                        (assoc base-spend :grant/subject (:raw64-hex issuer)))
-          base-pol {:network-uri "devnet.bitecho.org"
-                    :genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
-                    :trust-anchors #{(:spki-hex issuer)}
-                    :current-epoch 50
-                    :revocation-sync-epoch 50}
-          base-req {:op :blob-get-chunk
-                    :subnet "bitecho.org/dev"
-                    :path "patches/foo.patch"
-                    :actor (:spki-hex holder)
-                    :amount 25
-                    :burn-fee 5}]
-      (is (true? (:ok? (grant/authorized? {:grant signed-spend :request base-req :policy base-pol}))))
+          signed-adm (grant/sign-grant (:private issuer) (assoc base-spend :grant/kind :admission :grant/ops #{:subnet-join :read} :grant/budget {:kind :none}))
+          base-pol {:network-uri "devnet.bitecho.org" :genesis-cid g-cid :trust-anchors #{(:spki-hex issuer)} :current-epoch 50 :revocation-sync-epoch 50}
+          base-req {:op :blob-get-chunk :subnet "bitecho.org/dev" :path "patches/foo.patch" :actor (:spki-hex holder) :amount 25 :burn-fee 5}
+          auth? (fn [g req pol] (:ok? (grant/authorized? {:grant g :request req :policy pol})))]
+      (is (true? (auth? signed-spend base-req base-pol)))
       ;; Admission grant can never spend funds
-      (is (false? (:ok? (grant/authorized? {:grant bad-adm-budget :request {:op :subnet-join :subnet "bitecho.org/dev" :actor (:spki-hex holder)} :policy base-pol}))))
-      (is (false? (:ok? (grant/authorized? {:grant bad-adm-op :request {:op :transfer :subnet "bitecho.org/dev" :actor (:spki-hex holder) :amount 10} :policy base-pol}))))
+      (is (false? (auth? (assoc signed-adm :grant/budget {:kind :cap-ech :cap 100 :spent 0}) {:op :subnet-join :subnet "bitecho.org/dev" :actor (:spki-hex holder)} base-pol)))
+      (is (false? (auth? (assoc signed-adm :grant/ops #{:transfer}) {:op :transfer :subnet "bitecho.org/dev" :actor (:spki-hex holder) :amount 10} base-pol)))
       ;; Nil/zero/empty punning fail closed
-      (is (false? (:ok? (grant/validate-grant-schema bad-spend-nil-budget))))
-      (is (false? (:ok? (grant/validate-grant-schema bad-spend-zero-cap))))
-      (is (false? (:ok? (grant/validate-grant-schema bad-spend-empty-ops))))
+      (doseq [bad [(assoc base-spend :grant/budget nil)
+                   (assoc base-spend :grant/budget {:kind :cap-ech :cap 0 :spent 0})
+                   (assoc base-spend :grant/ops #{})]]
+        (is (false? (:ok? (grant/validate-grant-schema bad)))))
       ;; Half-open expiry boundary [not-before, expires) + missing nil clock fail closed
-      (is (true? (:ok? (grant/authorized? {:grant signed-spend :request base-req :policy (assoc base-pol :current-epoch 10)}))))
-      (is (false? (:ok? (grant/authorized? {:grant signed-spend :request base-req :policy (assoc base-pol :current-epoch 9)}))))
-      (is (false? (:ok? (grant/authorized? {:grant signed-spend :request base-req :policy (assoc base-pol :current-epoch 100)}))))
-      (is (false? (:ok? (grant/authorized? {:grant signed-spend :request base-req :policy (dissoc base-pol :current-epoch)}))))
+      (is (true? (auth? signed-spend base-req (assoc base-pol :current-epoch 10))))
+      (doseq [p [(assoc base-pol :current-epoch 9) (assoc base-pol :current-epoch 100) (dissoc base-pol :current-epoch)]]
+        (is (false? (auth? signed-spend base-req p))))
       ;; Negative / zero / float amount fails closed with :fx/diagnose
-      (let [r-neg (grant/authorized? {:grant signed-spend :request (assoc base-req :amount -10) :policy base-pol})
-            r-float (grant/authorized? {:grant signed-spend :request (assoc base-req :amount 1.5) :policy base-pol})]
+      (let [r-neg (grant/authorized? {:grant signed-spend :request (assoc base-req :amount -10) :policy base-pol})]
         (is (false? (:ok? r-neg)))
         (is (= :fx/diagnose (get-in r-neg [:effects 0 :fx/type])))
-        (is (false? (:ok? r-float))))
+        (is (false? (auth? signed-spend (assoc base-req :amount 1.5) base-pol))))
       ;; Self-delegation across 64-hex vs 88-hex fails closed
-      (is (false? (:ok? (grant/authorized? {:grant self-issued :request base-req :policy base-pol})))))
+      (is (false? (auth? (grant/sign-grant (:private issuer) (assoc base-spend :grant/subject (:raw64-hex issuer))) base-req base-pol))))
 
     ;; Vault BigInt bps overflow check (bal = 10^15 * 500 bps overflows JVM signed Long!)
     (is (= 50000000000000 (grant/safe-mul-quot-10000 1000000000000000 500)))))
@@ -358,25 +321,17 @@
                :path "patches/v1/r2.patch"
                :actor (:spki-hex b-kp)
                :amount 50}]
-      (is (true? (:ok? child-g)))
-      (is (= 1 (get-in child-g [:grant :grant/depth])))
-      (is (= (:grant/id root-g) (get-in child-g [:grant :grant/parent-cid])))
-      (is (true? (:ok? (grant/authorized? {:grant (:grant child-g)
-                                           :parent-chain [root-g]
-                                           :request req
-                                           :policy pol}))))
-      ;; Stale revocation sync fails closed (:revocation-state-stale)
-      (let [r-stale (grant/authorized? {:grant (:grant child-g)
-                                        :parent-chain [root-g]
-                                        :request req
-                                        :policy (assoc pol :current-epoch 200 :revocation-sync-epoch 50)})]
+      (let [auth-child #(grant/authorized? {:grant (:grant child-g) :parent-chain [root-g] :request req :policy %})
+            r-stale (auth-child (assoc pol :current-epoch 200 :revocation-sync-epoch 50))
+            r-rev (auth-child (assoc pol :revoked-ids #{(:grant/id root-g)}))]
+        (is (true? (:ok? child-g)))
+        (is (= 1 (get-in child-g [:grant :grant/depth])))
+        (is (= (:grant/id root-g) (get-in child-g [:grant :grant/parent-cid])))
+        (is (true? (:ok? (auth-child pol))))
+        ;; Stale revocation sync fails closed (:revocation-state-stale)
         (is (false? (:ok? r-stale)))
-        (is (= :revocation-state-stale (:error r-stale))))
-      ;; Root revocation invalidates child grant
-      (let [r-rev (grant/authorized? {:grant (:grant child-g)
-                                      :parent-chain [root-g]
-                                      :request req
-                                      :policy (assoc pol :revoked-ids #{(:grant/id root-g)})})]
+        (is (= :revocation-state-stale (:error r-stale)))
+        ;; Root revocation invalidates child grant
         (is (false? (:ok? r-rev)))
         (is (= :grant-revoked (:error r-rev))))
       ;; Widening ANY axis fails closed (generative check)
@@ -601,172 +556,71 @@
       (let [vals-coll [(:spki-hex alice) (:spki-hex charlie)]
             mesh-coll ["node1"]
             sm-bytes (sm/reconfigure-membership-signing-bytes "rcpt-h1" 10 vals-coll mesh-coll)
-            bob-tx-pf (:proof (principal/sign-principal-proof
-                               {:signer-alg :ed25519 :signer-pk (:spki-hex bob) :signer-sk (:private bob) :context :tx}
-                               sm-bytes dsa-prov))
-            alice-tx-pf (:proof (principal/sign-principal-proof
-                                 {:signer-alg :ed25519 :signer-pk (:spki-hex alice) :signer-sk (:private alice) :context :tx}
-                                 sm-bytes dsa-prov))
-            charlie-tx-pf (:proof (principal/sign-principal-proof
-                                   {:signer-alg :ed25519 :signer-pk (:spki-hex charlie) :signer-sk (:private charlie) :context :tx}
-                                   sm-bytes dsa-prov))
+            mk-pf #(:proof (principal/prove {:signer-alg :ed25519 :signer-pk (:spki-hex %) :signer-sk (:private %)} sm-bytes {:context :tx :dsa-provider dsa-prov}))
+            [bob-tx-pf alice-tx-pf charlie-tx-pf] (mapv mk-pf [bob alice charlie])
             sm-st {:root-owner-multisig {:pubkeys #{(:pid alice) (:pid charlie)} :threshold 2}}
             rcpt-base {:receipt-id "rcpt-h1" :effective-epoch 10 :validators vals-coll :mesh-nodes mesh-coll}]
-        (is (false? (sm/verify-reconfigure-membership?
-                     sm-st
-                     (assoc rcpt-base :root-signatures {(:pid alice) bob-tx-pf (:pid charlie) bob-tx-pf}))))
-        (is (true? (sm/verify-reconfigure-membership?
-                    sm-st
-                    (assoc rcpt-base :root-signatures {(:pid alice) alice-tx-pf (:pid charlie) charlie-tx-pf})))))
+        (is (false? (sm/verify-reconfigure-membership? sm-st (assoc rcpt-base :root-signatures {(:pid alice) bob-tx-pf (:pid charlie) bob-tx-pf}))))
+        (is (true? (sm/verify-reconfigure-membership? sm-st (assoc rcpt-base :root-signatures {(:pid alice) alice-tx-pf (:pid charlie) charlie-tx-pf})))))
       ;; Vector H1 Repro #2: forged :grant-v1 claiming :grant/issuer alice signed with bob's key
-      (let [gen-cid "4444444444444444444444444444444444444444444444444444444444444444"
-            raw-g {:bitecho/type :grant-v1
-                   :grant/kind :spend
-                   :grant/issuer (:pid alice)
-                   :grant/subject (:pid dave)
-                   :grant/network-uri "devnet.bitecho.org"
-                   :grant/genesis-cid gen-cid
-                   :grant/subnet "bitecho.org/dev"
-                   :grant/ops #{:transfer}
-                   :grant/path-glob nil
-                   :grant/budget {:kind :cap-ech :cap 100 :spent 0}
-                   :grant/not-before 0
-                   :grant/expires 100
-                   :grant/depth 0}
-            gid (grant/grant-id raw-g)
+      (let [raw-g {:bitecho/type :grant-v1 :grant/kind :spend :grant/issuer (:pid alice) :grant/subject (:pid dave)
+                   :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid "4444444444444444444444444444444444444444444444444444444444444444"
+                   :grant/subnet "bitecho.org/dev" :grant/ops #{:transfer} :grant/path-glob nil
+                   :grant/budget {:kind :cap-ech :cap 100 :spent 0} :grant/not-before 0 :grant/expires 100 :grant/depth 0}
             sb (:bytes (principal/signing-bytes "bitecho-grant-v1" "devnet.bitecho.org" raw-g))
-            bob-g-pf (:proof (principal/sign-principal-proof
-                              {:signer-alg :ed25519 :signer-pk (:spki-hex bob) :signer-sk (:private bob) :context :grant}
-                              sb dsa-prov))
-            forged-g (assoc raw-g :grant/id gid :grant/proof bob-g-pf)
-            r-forged (grant/authorized? {:grant forged-g
+            bob-g-pf (:proof (principal/prove {:signer-alg :ed25519 :signer-pk (:spki-hex bob) :signer-sk (:private bob)} sb {:context :grant :dsa-provider dsa-prov}))
+            r-forged (grant/authorized? {:grant (assoc raw-g :grant/id (grant/grant-id raw-g) :grant/proof bob-g-pf)
                                          :request {:op :transfer :subnet "bitecho.org/dev" :actor (:pid dave) :amount 10}
                                          :policy {:current-epoch 10 :trust-anchors #{(:pid alice)}}})]
         (is (false? (:ok? r-forged)))
         (is (= :principal-id-binding-mismatch (:error r-forged))))))
 
   (testing "Nexus H1/Vector H2 (:legacy-adapter?), Vector H3 (map subject hop), Vector M1 (empty anchors/request), Nexus M1 (BigInt), Nexus M2 (nil glob & reserved prefixes), Nexus L1 (bad ints)"
-    (let [issuer (env2-h/kp-from-seed 91)
-          holder (env2-h/kp-from-seed 92)
-          attacker (env2-h/kp-from-seed 93)
-          net "devnet.bitecho.org"
-          gen-cid "5555555555555555555555555555555555555555555555555555555555555555"
+    (let [issuer (env2-h/kp-from-seed 91) holder (env2-h/kp-from-seed 92) attacker (env2-h/kp-from-seed 93)
+          net "devnet.bitecho.org" gen-cid "5555555555555555555555555555555555555555555555555555555555555555"
           pol {:network-uri net :genesis-cid gen-cid :trust-anchors #{(:pid issuer)} :current-epoch 10}
           max-i #?(:clj Long/MAX_VALUE :cljs 9007199254740991)]
       ;; Nexus H1 / Vector H2: forged :legacy-adapter? true without trusted :allow-legacy-adapter? fails closed
-      (let [forged-legacy {:bitecho/type :grant-v1
-                           :grant/id "forged-legacy"
-                           :grant/kind :write
-                           :grant/issuer (:pid issuer)
-                           :grant/subject (:pid holder)
-                           :grant/network-uri net
-                           :grant/genesis-cid ""
-                           :grant/subnet "bitecho.org/dev"
-                           :grant/ops #{:pointer-put}
-                           :grant/path-glob "config/*"
-                           :grant/budget {:kind :none}
-                           :grant/not-before 0
-                           :grant/expires 100
-                           :grant/depth 0
-                           :legacy-adapter? true}
+      (let [forged-legacy {:bitecho/type :grant-v1 :grant/id "forged-legacy" :grant/kind :write :grant/issuer (:pid issuer) :grant/subject (:pid holder)
+                           :grant/network-uri net :grant/genesis-cid "" :grant/subnet "bitecho.org/dev" :grant/ops #{:pointer-put}
+                           :grant/path-glob "config/*" :grant/budget {:kind :none} :grant/not-before 0 :grant/expires 100 :grant/depth 0 :legacy-adapter? true}
             sdac (spend-dac/issue-spend-dac (:spki-hex issuer) (:private issuer)
                                             {:dac-id "sd-h2" :holder (:spki-hex holder) :cap 500 :issued-epoch 1 :expiry-epoch 100 :allowed-ops #{:blob-get-chunk}})
             g-sdac (:grant (grant/spend-dac->grant sdac {:network-uri net :genesis-cid gen-cid}))
-            sdac-req {:op :blob-get-chunk :subnet "global" :path "blobs/x" :actor (:spki-hex holder) :amount 10}]
-        (is (false? (:ok? (grant/authorized? {:grant forged-legacy
-                                              :request {:op :pointer-put :subnet "bitecho.org/dev" :path "config/devnet/active.edn" :actor (:pid holder)}
-                                              :policy pol}))))
+            sdac-req {:op :blob-get-chunk :subnet "global" :path "blobs/x" :actor (:spki-hex holder) :amount 10}
+            ev-ok? #(:ok? (grant/evaluate-grant-policy {:grant % :request sdac-req :policy pol}))]
+        (is (false? (:ok? (grant/authorized? {:grant forged-legacy :request {:op :pointer-put :subnet "bitecho.org/dev" :path "config/devnet/active.edn" :actor (:pid holder)} :policy pol}))))
         (is (false? (:ok? (grant/authorized? {:grant g-sdac :request sdac-req :policy pol}))))
         (is (false? (:ok? (grant/authorized? {:grant g-sdac :request sdac-req :policy (assoc pol :allow-legacy-adapter? true)}))))
-        (is (true? (:ok? (grant/evaluate-grant-policy {:grant g-sdac :request sdac-req :policy pol}))))
-        (is (false? (:ok? (grant/evaluate-grant-policy {:grant (assoc g-sdac :grant/parent-cid "p1")
-                                                        :request sdac-req
-                                                        :policy pol}))))
-        (is (false? (:ok? (grant/evaluate-grant-policy {:grant (assoc g-sdac :grant/ops #{})
-                                                        :request sdac-req
-                                                        :policy pol})))))
+        (is (true? (ev-ok? g-sdac)))
+        (is (false? (ev-ok? (assoc g-sdac :grant/parent-cid "p1"))))
+        (is (false? (ev-ok? (assoc g-sdac :grant/ops #{})))))
       ;; Vector H3: verify-attenuation-hop map-subject and composite-subject fail-closed checks
-      (let [root-map (grant/sign-grant
-                      (:private issuer)
-                      {:bitecho/type :grant-v1
-                       :grant/kind :spend
-                       :grant/issuer (:pid issuer)
-                       :grant/subject {:kind :pubkey :id (:pid holder)}
-                       :grant/network-uri net
-                       :grant/genesis-cid gen-cid
-                       :grant/subnet "bitecho.org/dev"
-                       :grant/ops #{:transfer}
-                       :grant/path-glob nil
-                       :grant/budget {:kind :cap-ech :cap 500 :spent 0}
-                       :grant/not-before 1
-                       :grant/expires 100})
+      (let [mk (fn [k overrides]
+                 (grant/sign-grant (:private k)
+                                   (merge {:bitecho/type :grant-v1 :grant/kind :spend :grant/issuer (:pid k)
+                                           :grant/network-uri net :grant/genesis-cid gen-cid :grant/subnet "bitecho.org/dev"
+                                           :grant/ops #{:transfer} :grant/path-glob nil :grant/not-before 1 :grant/expires 100}
+                                          overrides)))
+            root-map (mk issuer {:grant/subject {:kind :pubkey :id (:pid holder)} :grant/budget {:kind :cap-ech :cap 500 :spent 0}})
             ok-child (grant/attenuate-grant root-map (:private holder) {:grant/subject (:pid attacker) :grant/budget {:kind :cap-ech :cap 100 :spent 0}})
-            bad-child (grant/sign-grant
-                       (:private attacker)
-                       {:bitecho/type :grant-v1
-                        :grant/kind :spend
-                        :grant/issuer (:pid attacker)
-                        :grant/subject (:pid attacker)
-                        :grant/parent-cid (:grant/id root-map)
-                        :grant/depth 1
-                        :grant/network-uri net
-                        :grant/genesis-cid gen-cid
-                        :grant/subnet "bitecho.org/dev"
-                        :grant/ops #{:transfer}
-                        :grant/path-glob nil
-                        :grant/budget {:kind :cap-ech :cap 100 :spent 0}
-                        :grant/not-before 1
-                        :grant/expires 100})
-            root-thresh (grant/sign-grant
-                         (:private issuer)
-                         {:bitecho/type :grant-v1
-                          :grant/kind :admission
-                          :grant/issuer (:pid issuer)
-                          :grant/subject {:kind :threshold :threshold 2 :members [(:pid issuer) (:pid holder)]}
-                          :grant/network-uri net
-                          :grant/genesis-cid gen-cid
-                          :grant/subnet "bitecho.org/dev"
-                          :grant/ops #{:subnet-join}
-                          :grant/path-glob nil
-                          :grant/budget {:kind :none}
-                          :grant/not-before 1
-                          :grant/expires 100})
-            bad-thresh-child (grant/sign-grant
-                              (:private attacker)
-                              {:bitecho/type :grant-v1
-                               :grant/kind :admission
-                               :grant/issuer (:pid attacker)
-                               :grant/subject (:pid attacker)
-                               :grant/parent-cid (:grant/id root-thresh)
-                               :grant/depth 1
-                               :grant/network-uri net
-                               :grant/genesis-cid gen-cid
-                               :grant/subnet "bitecho.org/dev"
-                               :grant/ops #{:subnet-join}
-                               :grant/path-glob nil
-                               :grant/budget {:kind :none}
-                               :grant/not-before 1
-                               :grant/expires 100})]
+            bad-child (mk attacker {:grant/subject (:pid attacker) :grant/parent-cid (:grant/id root-map)
+                                    :grant/depth 1 :grant/budget {:kind :cap-ech :cap 100 :spent 0}})
+            root-thresh (mk issuer {:grant/kind :admission :grant/subject {:kind :threshold :threshold 2 :members [(:pid issuer) (:pid holder)]}
+                                    :grant/ops #{:subnet-join} :grant/budget {:kind :none}})
+            bad-thresh-child (mk attacker {:grant/kind :admission :grant/subject (:pid attacker) :grant/parent-cid (:grant/id root-thresh)
+                                           :grant/depth 1 :grant/ops #{:subnet-join} :grant/budget {:kind :none}})]
         (is (true? (:ok? ok-child)))
         (is (true? (:ok? (grant/verify-attenuation-chain (:grant ok-child) [root-map] pol))))
         (is (false? (:ok? (grant/verify-attenuation-chain bad-child [root-map] pol))))
         (is (= :grant-attenuation-signer-mismatch (:error (grant/verify-attenuation-chain bad-child [root-map] pol))))
         (is (false? (:ok? (grant/verify-attenuation-chain bad-thresh-child [root-thresh] pol)))))
       ;; Vector M1: explicit :trust-anchors #{} & empty/partial request map fail closed
-      (let [g-path (grant/sign-grant
-                    (:private issuer)
-                    {:bitecho/type :grant-v1
-                     :grant/kind :write
-                     :grant/issuer (:pid issuer)
-                     :grant/subject (:pid holder)
-                     :grant/network-uri net
-                     :grant/genesis-cid gen-cid
-                     :grant/subnet "bitecho.org/dev"
-                     :grant/ops #{:pointer-put}
-                     :grant/path-glob "patches/*"
-                     :grant/budget {:kind :none}
-                     :grant/not-before 1
-                     :grant/expires 100})]
+      (let [g-path (grant/sign-grant (:private issuer)
+                                     {:bitecho/type :grant-v1 :grant/kind :write :grant/issuer (:pid issuer) :grant/subject (:pid holder)
+                                      :grant/network-uri net :grant/genesis-cid gen-cid :grant/subnet "bitecho.org/dev"
+                                      :grant/ops #{:pointer-put} :grant/path-glob "patches/*" :grant/budget {:kind :none}
+                                      :grant/not-before 1 :grant/expires 100})]
         (is (false? (:ok? (grant/verify-attenuation-chain g-path [] {:trust-anchors #{}}))))
         (is (= :grant-untrusted-root (:error (grant/verify-attenuation-chain g-path [] {:trust-anchors #{}}))))
         (is (false? (:ok? (grant/authorized? {:grant g-path :request {} :policy pol}))))
@@ -829,78 +683,26 @@
         (is (true? (:ok? r-bps)))
         (is (:pass? prop-ovf) (pr-str prop-ovf)))
       ;; Nexus M2: :grant/path-glob nil bypass & wildcard/dir/* denial on reserved paths
-      (let [bad-write (grant/sign-grant
-                       (:private issuer)
-                       {:bitecho/type :grant-v1
-                        :grant/kind :write
-                        :grant/issuer (:pid issuer)
-                        :grant/subject (:pid holder)
-                        :grant/network-uri net
-                        :grant/genesis-cid gen-cid
-                        :grant/subnet "bitecho.org/dev"
-                        :grant/ops #{:pointer-put}
-                        :grant/path-glob nil
-                        :grant/budget {:kind :none}
-                        :grant/not-before 1
-                        :grant/expires 100})
-            nil-glob-spend (grant/sign-grant
-                            (:private issuer)
-                            {:bitecho/type :grant-v1
-                             :grant/kind :spend
-                             :grant/issuer (:pid issuer)
-                             :grant/subject (:pid holder)
-                             :grant/network-uri net
-                             :grant/genesis-cid gen-cid
-                             :grant/subnet "bitecho.org/dev"
-                             :grant/ops #{:transfer}
-                             :grant/path-glob nil
-                             :grant/budget {:kind :cap-ech :cap 100 :spent 0}
-                             :grant/not-before 1
-                             :grant/expires 100})
-            star-write (grant/sign-grant
-                        (:private issuer)
-                        {:bitecho/type :grant-v1
-                         :grant/kind :write
-                         :grant/issuer (:pid issuer)
-                         :grant/subject (:pid holder)
-                         :grant/network-uri net
-                         :grant/genesis-cid gen-cid
-                         :grant/subnet "bitecho.org/dev"
-                         :grant/ops #{:pointer-put}
-                         :grant/path-glob "*"
-                         :grant/budget {:kind :none}
-                         :grant/not-before 1
-                         :grant/expires 100})
-            dir-star-write (grant/sign-grant
-                            (:private issuer)
-                            {:bitecho/type :grant-v1
-                             :grant/kind :write
-                             :grant/issuer (:pid issuer)
-                             :grant/subject (:pid holder)
-                             :grant/network-uri net
-                             :grant/genesis-cid gen-cid
-                             :grant/subnet "bitecho.org/dev"
-                             :grant/ops #{:pointer-put}
-                             :grant/path-glob "dir/*"
-                             :grant/budget {:kind :none}
-                             :grant/not-before 1
-                             :grant/expires 100})]
+      (let [mk-w (fn [knd ops glob b]
+                   (grant/sign-grant (:private issuer)
+                                     {:bitecho/type :grant-v1 :grant/kind knd :grant/issuer (:pid issuer) :grant/subject (:pid holder)
+                                      :grant/network-uri net :grant/genesis-cid gen-cid :grant/subnet "bitecho.org/dev"
+                                      :grant/ops ops :grant/path-glob glob :grant/budget b :grant/not-before 1 :grant/expires 100}))
+            auth-ok? (fn [g op path & [amt]]
+                       (:ok? (grant/authorized? {:grant g
+                                                 :request (cond-> {:op op :subnet "bitecho.org/dev" :path path :actor (:pid holder)}
+                                                            amt (assoc :amount amt))
+                                                 :policy pol})))
+            bad-write (mk-w :write #{:pointer-put} nil {:kind :none})
+            nil-glob-spend (mk-w :spend #{:transfer} nil {:kind :cap-ech :cap 100 :spent 0})
+            star-write (mk-w :write #{:pointer-put} "*" {:kind :none})
+            dir-star-write (mk-w :write #{:pointer-put} "dir/*" {:kind :none})]
         (is (false? (:ok? (grant/validate-grant-schema bad-write))))
-        (is (false? (:ok? (grant/authorized? {:grant nil-glob-spend
-                                              :request {:op :transfer :subnet "bitecho.org/dev" :path "config/devnet/active.edn" :actor (:pid holder) :amount 1}
-                                              :policy pol}))))
-        (is (false? (:ok? (grant/authorized? {:grant star-write
-                                              :request {:op :pointer-put :subnet "bitecho.org/dev" :path "config/devnet/active.edn" :actor (:pid holder)}
-                                              :policy pol}))))
-        (is (false? (:ok? (grant/authorized? {:grant star-write
-                                              :request {:op :pointer-put :subnet "bitecho.org/dev" :path "anchor/sub1" :actor (:pid holder)}
-                                              :policy pol}))))
-        (is (false? (:ok? (grant/authorized? {:grant dir-star-write
-                                              :request {:op :pointer-put :subnet "bitecho.org/dev" :path "dir/root" :actor (:pid holder)}
-                                              :policy pol}))))
-        (is (true? (:ok? (grant/authorized? {:grant star-write
-                                             :request {:op :pointer-put :subnet "bitecho.org/dev" :path "patches/ok.patch" :actor (:pid holder)}
-                                             :policy pol})))))
+        (is (false? (auth-ok? nil-glob-spend :transfer "config/devnet/active.edn" 1)))
+        (is (false? (auth-ok? star-write :pointer-put "config/devnet/active.edn")))
+        (is (false? (auth-ok? star-write :pointer-put "anchor/sub1")))
+        (is (false? (auth-ok? dir-star-write :pointer-put "dir/root")))
+        (is (true? (auth-ok? star-write :pointer-put "patches/ok.patch"))))
       ;; Nexus L1: malformed non-integer / invalid types in legacy adapters fail closed (0 ClassCastException)
       (is (false? (:ok? (grant/dac-v1->grant {:expires-epoch "soon" :scopes ["read"]}))))
       (is (false? (:ok? (grant/spend-dac->grant {:cap 100 :spent :bad :expiry-epoch 50}))))
@@ -1019,13 +821,9 @@
         (is (= :ignored-stale (:status fstale)))
         (is (= (:state f1) (:state fstale)))
         (is (= 1 (count (:effects fstale))))
-        (is (= :fx/diagnose (:fx/type fx)))
-        (is (= :grant-revocation-ignored-stale (:code fx)))
-        (is (= :grant-revocation-ignored-stale (:reason fx)))
-        (is (= :info (:severity fx)))
-        (is (= gid (:grant-id fx)))
-        (is (= 10 (:epoch fx)))
-        (is (= 20 (:existing-epoch fx)))))
+        (is (= {:fx/type :fx/diagnose :code :grant-revocation-ignored-stale :reason :grant-revocation-ignored-stale
+                :severity :info :grant-id gid :epoch 10 :existing-epoch 20}
+               (select-keys fx [:fx/type :code :reason :severity :grant-id :epoch :existing-epoch])))))
 
     (testing "hydrate-grant-revocations derives :revoked-ids from :by-grant-id without drift"
       (let [r20 (make-signed-rev issuer gid 20 :key-compromise)]
@@ -1099,30 +897,19 @@
         r20 (make-signed-rev issuer gid 20 :operator-revoke)
         opts {:finalized-epoch 30 :pinned-anchors #{(:pid issuer)} :network-uri net-uri :genesis-cid gen-cid}
         base-st (hub-pers/init-light-state {:pubkey (:spki-hex holder)}
-                                           {:trusted-dac-anchors #{(:pid issuer)}
-                                            :network-uri net-uri
-                                            :network-genesis-cid gen-cid})]
+                                           {:trusted-dac-anchors #{(:pid issuer)} :network-uri net-uri :network-genesis-cid gen-cid})
+        rt #(-> % hub-pers/encode-light-state hub-pers/decode-light-state hub-pers/hydrate-light-state-after-decode)]
     (testing "init-light-state initializes :grant-revocations"
       (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations base-st))))
 
     (testing "encode-light-state -> decode-light-state -> hydrate-light-state-after-decode preserves :grant-revocations"
-      (let [applied (grant/apply-grant-revocation (:grant-revocations base-st) r20 opts)
-            st-with-rev (assoc base-st :grant-revocations (:state applied))
-            encoded (hub-pers/encode-light-state st-with-rev)
-            decoded (hub-pers/decode-light-state encoded)
-            hydrated (hub-pers/hydrate-light-state-after-decode decoded)
-            grev (:grant-revocations hydrated)]
+      (let [grev (:grant-revocations (rt (assoc base-st :grant-revocations (:state (grant/apply-grant-revocation (:grant-revocations base-st) r20 opts)))))]
         (is (= #{gid} (:revoked-ids grev)))
         (is (= (:revoked-ids grev) (set (keys (:by-grant-id grev)))))
         (is (= 20 (get-in grev [:by-grant-id gid :grant/revoked-at-epoch])))))
 
     (testing "Legacy snapshot lacking :grant-revocations hydrates cleanly and preserves :revoked-dacs"
-      (let [legacy-st (-> base-st
-                          (dissoc :grant-revocations)
-                          (assoc :revoked-dacs #{"legacy-dac-1"}))
-            encoded (hub-pers/encode-light-state legacy-st)
-            decoded (hub-pers/decode-light-state encoded)
-            hydrated (hub-pers/hydrate-light-state-after-decode decoded)]
+      (let [hydrated (rt (-> base-st (dissoc :grant-revocations) (assoc :revoked-dacs #{"legacy-dac-1"})))]
         (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations hydrated)))
         (is (= #{"legacy-dac-1"} (:revoked-dacs hydrated)))))))
 
@@ -1143,39 +930,24 @@
     (testing "exec-dac-revoke routes :grant-revocation-v1, mirrors :revoked-dacs, clears matching :dac, bumps diagnostics"
       (let [[st1 fx1] (hub-econ/exec-dac-revoke st0 {"revocation" r20})
             [st2 fx-stale] (hub-econ/exec-dac-revoke st1 {"revocation" r10})
-            [st3 fx-forged] (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})
-            resp1 (:payload (first fx1))
-            resp-stale (:payload (first fx-stale))
-            resp-forged (:payload (first fx-forged))]
+            [st3 fx-forged] (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})]
         (is (= {"ok" true "revoked" true "status" "revoked" "grant_id" gid}
-               (select-keys resp1 ["ok" "revoked" "status" "grant_id"])))
+               (select-keys (:payload (first fx1)) ["ok" "revoked" "status" "grant_id"])))
         (is (nil? (:dac st1)))
         (is (contains? (get-in st1 [:grant-revocations :revoked-ids]) gid))
         (is (contains? (:revoked-dacs st1) gid))
-        (is (= "ignored-stale" (get resp-stale "status")))
+        (is (= "ignored-stale" (get (:payload (first fx-stale)) "status")))
         (is (= 1 (get-in st2 [:diagnostics :grant-revocation-ignored-stale])))
-        (is (false? (get resp-forged "ok")))
+        (is (false? (get (:payload (first fx-forged)) "ok")))
         (is (= 1 (get-in st3 [:diagnostics :grant-revocation-unauthorized-issuer])))
         (is (= 1 (get (:payload (first (second (hub-ops/exec-status st2 1000)))) "grant_revocations_count")))))
 
     (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
-      (let [leg-dac (hub-econ/create-dac (:private issuer)
-                                         {:anchor-pubkey (:spki-hex issuer)
-                                          :agent-pubkey (:spki-hex holder)
-                                          :issued-epoch 1
-                                          :expires-epoch 100
-                                          :max-spend-per-epoch 100
-                                          :scopes [:relay]})
-            leg-rev (hub-econ/create-dac-revocation (:private issuer)
-                                                    {:dac-id (:dac-id leg-dac)
-                                                     :anchor-pubkey (:spki-hex issuer)
-                                                     :agent-pubkey (:spki-hex holder)
-                                                     :revoked-epoch 10})
-            st-leg (assoc st0 :dac leg-dac)
-            [st-out fx-out] (hub-econ/exec-dac-revoke st-leg {"revocation" leg-rev})
-            resp (:payload (first fx-out))]
-        (is (true? (get resp "ok")))
-        (is (= (:dac-id leg-dac) (get resp "dac_id")))
+      (let [ap {:anchor-pubkey (:spki-hex issuer) :agent-pubkey (:spki-hex holder)}
+            leg-dac (hub-econ/create-dac (:private issuer) (assoc ap :issued-epoch 1 :expires-epoch 100 :max-spend-per-epoch 100 :scopes [:relay]))
+            leg-rev (hub-econ/create-dac-revocation (:private issuer) (assoc ap :dac-id (:dac-id leg-dac) :revoked-epoch 10))
+            [st-out fx-out] (hub-econ/exec-dac-revoke (assoc st0 :dac leg-dac) {"revocation" leg-rev})]
+        (is (= {"ok" true "dac_id" (:dac-id leg-dac)} (select-keys (:payload (first fx-out)) ["ok" "dac_id"])))
         (is (nil? (:dac st-out)))
         (is (contains? (:revoked-dacs st-out) (:dac-id leg-dac)))))
 
@@ -1236,3 +1008,71 @@
                        (= :grant-revocation-unauthorized-issuer (:error res))
                        (not (contains? (get-in res [:state :revoked-dac-ids]) gid))
                        (not (contains? (get-in res [:state :grant-revocations :revoked-ids]) gid))))))
+
+(defspec ^{:doc "BIP-070 W1: principal/prove byte-for-byte parity with crypto/sign & sign-canonical."}
+  prop-principal-prove-byte-parity 20
+  (prop/for-all [seed (gen/choose 1 10000) n (gen/choose 0 9999)]
+                (let [{:keys [public private]} (crypto/generate-keypair seed)
+                      raw (fressian/utf8->bytes (str "m-" n))
+                      p {:m n}
+                      r1 (principal/prove private raw)
+                      r2 (principal/prove private p)]
+                  (and (:ok? r1) (= (fressian/bytes->hex (crypto/sign private raw)) (:sig r1))
+                       (:ok? (principal/verify public raw (:sig r1)))
+                       (:ok? r2) (= (fressian/bytes->hex (crypto/sign-canonical private p)) (:sig r2))
+                       (:ok? (principal/verify public p (:sig r2)))))))
+
+(defspec ^{:doc "BIP-070 W1: N-1 dual-verify accepts legacy pipe bytes AND canonical Fressian [domain payload]."}
+  prop-verify-dual-wire-legacy-and-canonical 20
+  (prop/for-all [seed (gen/choose 1 10000) ep (gen/choose 1 1000)]
+                (let [kp1 (env2-h/kp-from-seed seed) kp2 (env2-h/kp-from-seed (inc seed))
+                      pub1 (:spki-hex kp1) leg (str "bitecho-dac-v1|" ep) pm {:ep ep}
+                      cb (:bytes (principal/signing-bytes "bitecho-dac-v1" pm))
+                      chk #(principal/verify-dual-wire pub1 leg "bitecho-dac-v1" pm (:sig (principal/prove (:private %1) %2)))]
+                  (and (= :legacy (:wire-format (chk kp1 leg)))
+                       (= :canonical (:wire-format (chk kp1 cb)))
+                       (not (:ok? (chk kp2 cb)))))))
+
+(defspec ^{:doc "BIP-070 W1: Canonical revocation store hydration is idempotent, zero-loss, and alias-aware."}
+  prop-canonical-revocation-store-invariants 20
+  (prop/for-all [seed (gen/choose 1 10000) n (gen/choose 1 1000)]
+                (let [old88 (:spki-hex (env2-h/kp-from-seed seed))
+                      new-pid (:pid (env2-h/kp-from-seed (+ seed 1)))
+                      other88 (:spki-hex (env2-h/kp-from-seed (+ seed 2)))
+                      ropts {:rotation-registry {:prev->new {old88 {:v1-id new-pid :epoch 5}} :new->prev {new-pid {:prev-id old88 :epoch 5}}}}
+                      g1 (str "g-" n) d1 (str "d-" n) l1 (str "l-" n)
+                      st (grant/hydrate-revocations {:grant-revocations {:by-grant-id {g1 {:grant/id g1}} :revoked-ids #{g1}}
+                                                     :revoked-dacs #{d1} :revoked-principals #{old88}
+                                                     :revoked-deploy-authorities #{new-pid} :revoked-leases #{l1}})]
+                  (and (= st (grant/hydrate-revocations {:revocations st}))
+                       (grant/revoked? st :grants g1) (grant/revoked? st :grants d1) (grant/revoked? st :leases l1)
+                       (grant/revoked? st :principals new-pid ropts)
+                       (grant/revoked? st :deploy-authorities old88 ropts)
+                       (not (grant/revoked? st :principals other88 ropts))))))
+
+(deftest bip070-w1-dual-verify-and-issue-grant-test
+  (let [k1 (env2-h/kp-from-seed 303) k2 (env2-h/kp-from-seed 404)
+        p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1)
+        sign-can #(:sig (principal/prove sk (:bytes (principal/signing-bytes %1 %2))))
+        rev-m {:anchor-pubkey p1 :agent-pubkey p2 :dac-id "d1" :revoked-epoch 5}
+        pop-m {:domain "bitecho.org" :nickname "alice" :pubkey p1 :home-set ["n1"] :epoch 5}
+        rev (hub-econ/create-dac-revocation sk rev-m)
+        lb (hub-msg/build-p2p-link-bind-envelope p1 sk "s1")
+        pop (hub-id/create-directory-pop sk pop-m)
+        dh (crypto/sha256-hex "deliv")
+        em {:escrow-id "e1" :deliverable-hash dh}
+        snap (hub-sync/sign-chain-state-snapshot {:pubkey p2 :validator-pubkey p1 :finalized-epoch 10 :epoch 10 :balance 100 :nonce "n1"} sk)
+        spec {:grant/kind :admission :grant/issuer p1 :grant/subject p2 :grant/network-uri net-uri
+              :grant/genesis-cid gen-cid :grant/subnet "global" :grant/ops #{:broadcast}
+              :grant/budget {:kind :none} :grant/not-before 0 :grant/expires 100}]
+    (is (hub-econ/verify-dac-revocation rev))
+    (is (hub-econ/verify-dac-revocation (assoc rev :signature (sign-can "bitecho-dac-revoke-v1" rev-m))))
+    (is (hub-msg/verify-p2p-link-bind lb))
+    (is (hub-msg/verify-p2p-link-bind (assoc lb :signature (sign-can "bitecho-p2p-link-bind-v1" {:sender p1 :session-id "s1"}))))
+    (is (hub-id/verify-directory-pop pop))
+    (is (hub-id/verify-directory-pop (assoc pop :pop-signature (sign-can "bitecho-directory-pop-v1" (assoc pop-m :prev-pubkey "")))))
+    (is (escrow/verify-escrow-verdict-sig p1 "e1" dh "PASS" (sign-can "bitecho-escrow-verdict-v1" (assoc em :verdict "PASS"))))
+    (is (escrow/verify-escrow-release-sig p1 "e1" dh (sign-can "bitecho-escrow-release-v1" em)))
+    (is (relay/verify-chain-state-snapshot-signature (assoc snap :signature (sign-can "bitecho-chain-state-snapshot-v1" (dissoc snap :signature)))))
+    (is (and (:ok? (hub-econ/issue-hub-grant sk spec))
+             (:ok? (subnet/issue-subnet-grant sk spec))))))

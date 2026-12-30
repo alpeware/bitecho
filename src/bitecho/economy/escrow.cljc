@@ -7,6 +7,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
@@ -120,31 +121,27 @@
          (let [b (fressian/utf8->bytes s)
                sk (if (string? privkey-bytes)
                     (basalt/hex->bytes (str/trim privkey-bytes))
-                    privkey-bytes)
-               sig (crypto/sign sk b)]
-           (if (string? sig)
-             (str/lower-case sig)
-             (str/lower-case (basalt/bytes->hex sig))))
+                    privkey-bytes)]
+           (:sig (principal/prove sk b)))
          (catch #?(:clj Exception :cljs :default) _ nil))))))
 
 (defn verify-escrow-verdict-sig
   "Verifies a verifier signature strictly against the canonical `escrow-id`-bound
-   verdict string (`canonical-escrow-verdict-str`). Fails closed (false) on blank
-   `escrow-id`, delimiter injection, bare \"PASS\" signatures, deliverable mismatch,
-   verdict mismatch, or invalid key/signature bytes."
+   verdict string (`canonical-escrow-verdict-str`) or canonical Fressian `[domain payload]`
+   (BIP-070 N-1 Dual-Verify). Fails closed (false) on blank `escrow-id`, delimiter injection,
+   bare \"PASS\" signatures, deliverable mismatch, verdict mismatch, or invalid key/signature bytes."
   ([verifier-pubkey-hex escrow-id verdict sig-hex]
    (verify-escrow-verdict-sig verifier-pubkey-hex escrow-id "" verdict sig-hex))
   ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
-   (try
-     (let [pk (schema/normalize-hex verifier-pubkey-hex)
-           sig (schema/normalize-hex sig-hex)
-           s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
-       (boolean
-        (and (string? pk) (not (str/blank? pk))
-             (string? sig) (not (str/blank? sig))
-             (string? s)
-             (crypto/verify pk (fressian/utf8->bytes s) sig))))
-     (catch #?(:clj Exception :cljs :default) _ false))))
+   (let [pk (schema/normalize-hex verifier-pubkey-hex)
+         sig (schema/normalize-hex sig-hex)
+         s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)
+         canon-payload {:escrow-id (str/trim (str escrow-id))
+                        :deliverable-hash (if (nil? deliverable-hash) "" (str/lower-case (str/trim (str deliverable-hash))))
+                        :verdict (str/upper-case (str/trim (str verdict)))}]
+     (boolean
+      (and (schema/non-blank-str? pk) (schema/non-blank-str? sig) (string? s)
+           (:ok? (principal/verify-dual-wire pk s "bitecho-escrow-verdict-v1" canon-payload sig)))))))
 
 (defn canonical-escrow-release-str
   "Formats canonical outcome attestation string for payer Ed25519 release signature."
@@ -158,27 +155,22 @@
   [privkey-bytes escrow-id deliverable-hash]
   (let [s (canonical-escrow-release-str escrow-id deliverable-hash)
         b (fressian/utf8->bytes s)
-        sig (crypto/sign (if (string? privkey-bytes) (basalt/hex->bytes privkey-bytes) privkey-bytes) b)]
-    (if (string? sig) sig (basalt/bytes->hex sig))))
+        sk (if (string? privkey-bytes) (basalt/hex->bytes privkey-bytes) privkey-bytes)]
+    (:sig (principal/prove sk b))))
 
 (defn verify-escrow-release-sig
-  "Verifies payer's Ed25519 signature over canonical outcome release string.
-   Supports shell-boundary pre-verification."
+  "Verifies payer's Ed25519 signature over canonical outcome release string or canonical
+   Fressian `[domain payload]` (BIP-070 N-1 Dual-Verify)."
   [payer-pubkey escrow-id deliverable-hash sig-bytes-or-hex]
   (try
-    (let [pub-bytes (cond
-                      (fressian/bytes? payer-pubkey) payer-pubkey
-                      (string? payer-pubkey) (basalt/hex->bytes payer-pubkey)
-                      :else nil)
-          sig-bytes (cond
-                      (fressian/bytes? sig-bytes-or-hex) sig-bytes-or-hex
-                      (string? sig-bytes-or-hex) (basalt/hex->bytes sig-bytes-or-hex)
-                      :else nil)
-          s (canonical-escrow-release-str escrow-id deliverable-hash)
-          msg-bytes (fressian/utf8->bytes s)]
+    (let [s (canonical-escrow-release-str escrow-id deliverable-hash)
+          canon-payload {:escrow-id (schema/normalize-hex escrow-id)
+                         :deliverable-hash (schema/normalize-hex deliverable-hash)}]
       (boolean
-       (and pub-bytes sig-bytes
-            (crypto/verify pub-bytes msg-bytes sig-bytes))))
+       (and (some? payer-pubkey) (some? sig-bytes-or-hex)
+            (:ok? (principal/verify-dual-wire
+                   payer-pubkey s "bitecho-escrow-release-v1"
+                   canon-payload sig-bytes-or-hex)))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
 (defn verify-deliverable-preimage

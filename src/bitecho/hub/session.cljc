@@ -8,6 +8,7 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.escrow :as escrow]
             [bitecho.errors.core :as errors]
@@ -327,7 +328,7 @@
                                                         :subnet-id sub-id}
                                                  net-uri (assoc :network-uri net-uri)))
                 header-str (canonical-rendezvous-header-str caller callee offer-hash epoch burn-amt topic home-node dac-id suites)
-                sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes header-str)))
+                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes header-str)))
                 wire-payload (cond-> {:protocol-version common/current-wire-version
                                       :wire-format common/current-wire-format
                                       :subnet-id sub-id
@@ -404,7 +405,7 @@
                          sealed/suite-v1-chacha20poly1305)
         ack-str (canonical-rendezvous-ack-str caller callee offer-hash callee-x25519-pub epoch (:signature signed-ack)
                                               (when has-caller-suites? selected-suite))
-        sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes ack-str)))
+        sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes ack-str)))
         ack-payload (cond-> {:protocol-version common/current-wire-version
                              :wire-format common/current-wire-format
                              :subnet-id sub-id
@@ -618,12 +619,12 @@
                                                                  :dac active-dac
                                                                  :subnet-id sub-id}
                                                           net-uri (assoc :network-uri net-uri)))
-                         sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
+                         sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes offer-hash)))
                          caller-mlkem-ek (when (and hybrid-offered? (:ok? kem-kp))
                                            (basalt/bytes->hex (:public-key kem-kp)))
                          caller-mlkem-sig (when caller-mlkem-ek
-                                            (basalt/bytes->hex (crypto/sign privkey-bytes
-                                                                            (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
+                                            (:sig (principal/prove privkey-bytes
+                                                                   (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
                      (if (and hybrid-offered? (not (:ok? kem-kp)))
                        (common/hub-ok (common/bump-diag state :pqc-offer-kem-invalid)
                                       {"ok" false "error" "pqc-kem-keygen-failed"})
@@ -773,7 +774,7 @@
 
                                 :else
                                 (str session-id "-" eph-pub-hex))
-                    sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes sig-input)))
+                    sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-input)))
                     sub-id (str (or (:subnet-id offer) (:subnet-id state) "global"))
                     burn-amt (if (get state :economy-enabled? true) 500 0)
                     accept-payload (cond-> {:protocol-version common/current-wire-version
@@ -867,8 +868,7 @@
                                (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0))
                                          now-ms)))
                 sig-str (hub-msg/canonical-p2p-signal-str :offer session-id (:pubkey state) (:peer session) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes sig-str))
-                sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
                 p2p-open? (true? (get-in session [:p2p :connected?]))
                 burn-floor (common/effective-signaling-burn-floor state)
                 raw-burn (or (get cmd-map "burn") (:burn cmd-map))
@@ -995,8 +995,7 @@
                                (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0))
                                          now-ms)))
                 sig-str (hub-msg/canonical-p2p-signal-str :answer session-id (:pubkey state) (:peer session) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes sig-str))
-                sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
                 p2p-open? (true? (get-in session [:p2p :connected?]))
                 burn-floor (common/effective-signaling-burn-floor state)
                 raw-burn (or (get cmd-map "burn") (:burn cmd-map))
@@ -1807,7 +1806,7 @@
            (let [pname (common/pubkey->petname state (:peer session))
                  sub-id (str (or (:subnet-id state) "global"))
                  burn-amt (if (get state :economy-enabled? true) 500 0)
-                 sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes (str "close-" session-id))))
+                 sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes (str "close-" session-id))))
                  close-payload {:protocol-version common/current-wire-version
                                 :wire-format common/current-wire-format
                                 :subnet-id sub-id
@@ -1852,9 +1851,7 @@
                       (common/valid-pubkey-hex? (:caller msg))
                       (common/valid-pubkey-hex? (:callee msg)))
            [state []]
-           (let [caller-pub (try (basalt/hex->bytes (:caller msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 expected-sid (hub-msg/compute-session-id (:caller msg) (:callee msg) (:caller-ephemeral-pub msg))
+           (let [expected-sid (hub-msg/compute-session-id (:caller msg) (:callee msg) (:caller-ephemeral-pub msg))
                  expected-hash-legacy (compute-offer-hash msg)
                  expected-hash-sealed (sealed/offer-hash msg)
                  wire-dac (or (:dac msg) (get msg "dac"))
@@ -1883,21 +1880,15 @@
                  caller-mlkem-sig (or (:caller-mlkem-sig msg) (get msg "caller_mlkem_sig"))
                  valid-hybrid-kem? (if-not hybrid-selected?
                                      true
-                                     (let [ek-bytes (when (and (string? caller-mlkem-ek)
-                                                               (= (* 2 pqc/mlkem768-ek-bytes) (count caller-mlkem-ek)))
-                                                      (try (basalt/hex->bytes caller-mlkem-ek)
-                                                           (catch #?(:clj Exception :cljs :default) _ nil)))
-                                           kem-sig-bytes (when (string? caller-mlkem-sig)
-                                                           (try (basalt/hex->bytes caller-mlkem-sig)
-                                                                (catch #?(:clj Exception :cljs :default) _ nil)))]
-                                       (boolean (and ek-bytes kem-sig-bytes caller-pub
-                                                     (crypto/verify caller-pub
-                                                                    (fressian/utf8->bytes (str (:offer-hash msg) "|" caller-mlkem-ek))
-                                                                    kem-sig-bytes)))))
+                                     (boolean (and (string? caller-mlkem-ek)
+                                                   (= (* 2 pqc/mlkem768-ek-bytes) (count caller-mlkem-ek))
+                                                   (string? caller-mlkem-sig)
+                                                   (:ok? (principal/verify (:caller msg)
+                                                                           (fressian/utf8->bytes (str (:offer-hash msg) "|" caller-mlkem-ek))
+                                                                           caller-mlkem-sig)))))
                  valid-sig? (and valid-hashes?
                                  valid-suite?
-                                 caller-pub sig-bytes
-                                 (crypto/verify caller-pub (fressian/utf8->bytes (:offer-hash msg)) sig-bytes))
+                                 (boolean (:ok? (principal/verify (:caller msg) (fressian/utf8->bytes (:offer-hash msg)) (:signature msg)))))
                  ref-epoch (:epoch state)
                  wire-dac (or (:dac msg) (get msg "dac"))
                  dac-check (when wire-dac
@@ -1982,9 +1973,7 @@
                [state []]
 
                :else
-               (let [callee-pub (try (basalt/hex->bytes (:callee msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                     sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                     raw-sel-suite (or (:selected-suite msg) (:suite msg))
+               (let [raw-sel-suite (or (:selected-suite msg) (:suite msg))
                      sel-str (when raw-sel-suite (if (keyword? raw-sel-suite) (name raw-sel-suite) (str raw-sel-suite)))
                      offered-suites (set (map #(if (keyword? %) (name %) (str %))
                                               (or (:crypto-suites session) sealed/default-crypto-suites)))
@@ -2011,10 +2000,7 @@
                      valid-ack? (rendezvous/verify-delivery-ack (:delivery-ack msg) (:callee msg))
                      valid-sig? (and suite-valid?
                                      valid-ct-shape?
-                                     callee-pub sig-bytes
-                                     (crypto/verify callee-pub
-                                                    (fressian/utf8->bytes sig-input)
-                                                    sig-bytes))]
+                                     (boolean (:ok? (principal/verify (:callee msg) (fressian/utf8->bytes sig-input) (:signature msg)))))]
                  (cond
                    (and hybrid-effective? (not (and valid-ct-shape? valid-sig?)))
                    [(common/bump-diag state :pqc-accept-kem-failed) []]
@@ -2274,9 +2260,7 @@
                       (= "open" (:state session))
                       (= (:sender msg) (:peer session)))
            [state []]
-           (let [peer-pub (try (basalt/hex->bytes (:peer session)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 ack-seq (long (or (:ack-seq msg) 0))
+           (let [ack-seq (long (or (:ack-seq msg) 0))
                  acked-seq (long (or (:acked-seq msg) 0))
                  raw-peer-high (:peer-high-seq msg)
                  peer-high-seq (long (or raw-peer-high (max ack-seq acked-seq)))
@@ -2289,8 +2273,7 @@
                  ;; BIP-021 §2.4: zero legacy-signature fallback when any rollback field is present
                  canonical-bytes (hub-msg/compute-ack-sign-bytes session-id ack-seq acked-seq seen-vec rollback-fields)
                  valid-sig? (and (not overflow?)
-                                 peer-pub sig-bytes
-                                 (crypto/verify peer-pub canonical-bytes sig-bytes))]
+                                 (boolean (:ok? (principal/verify (:peer session) canonical-bytes (:signature msg)))))]
              (if-not valid-sig?
                [(if overflow?
                   (common/bump-diag state :session-ack-invalid)
@@ -2428,10 +2411,7 @@
              session (get-in state [:sessions session-id])]
          (if-not (and session (not= "closed" (:state session)))
            [state []]
-           (let [sender-pub (try (basalt/hex->bytes (:sender msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                 valid-sig? (and sender-pub sig-bytes
-                                 (crypto/verify sender-pub (fressian/utf8->bytes (str "close-" session-id)) sig-bytes))]
+           (let [valid-sig? (boolean (:ok? (principal/verify (:sender msg) (fressian/utf8->bytes (str "close-" session-id)) (:signature msg))))]
              (if-not valid-sig?
                [state []]
                (let [closed-sess (-> session
@@ -2489,13 +2469,15 @@
                              (or (:dac-id (:dac dac-check)) (get (:dac dac-check) "dac_id")))
                     suites (or (:crypto-suites msg) (get msg "crypto_suites") (get msg "crypto-suites"))
                     header-str (canonical-rendezvous-header-str caller callee offer-hash epoch burn topic home-node dac-id suites)
-                    caller-pub (try (basalt/hex->bytes caller) (catch #?(:clj Exception :cljs :default) _ nil))
-                    sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
+                    header-canon (cond-> {:caller caller :callee callee :offer-hash offer-hash :epoch epoch
+                                          :burn burn :topic topic :home-node home-node :dac-id (or dac-id "")}
+                                   (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites))))
                     suite-neg (sealed/negotiate-crypto-suite (or suites [sealed/suite-v1-chacha20poly1305])
                                                              (rendezvous-classical-suites (:crypto-suites state)))
                     valid-sig? (and (:ok? suite-neg)
-                                    caller-pub sig-bytes
-                                    (crypto/verify caller-pub (fressian/utf8->bytes header-str) sig-bytes))]
+                                    (boolean (:ok? (principal/verify-dual-wire
+                                                    caller header-str "bitecho-rendezvous-header-v1"
+                                                    header-canon (:signature msg)))))]
                 (if-not valid-sig?
                   [state []]
                   (let [pol (or (:rendezvous-policy state)
@@ -2572,11 +2554,13 @@
                                    (contains? offered-suites sealed/suite-v1-chacha20poly1305))
                     effective-suite (or sel-str sealed/suite-v1-chacha20poly1305)
                     ack-str (canonical-rendezvous-ack-str (:caller msg) (:callee msg) offer-hash callee-x25519 epoch ack-sig sel-str)
-                    callee-pub (try (basalt/hex->bytes (:callee msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                    sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
+                    ack-canon (cond-> {:caller (:caller msg) :callee (:callee msg) :offer-hash offer-hash
+                                       :callee-x25519 callee-x25519 :epoch epoch :ack-sig ack-sig}
+                                sel-str (assoc :selected-suite sel-str))
                     sig-valid? (and suite-valid?
-                                    callee-pub sig-bytes
-                                    (crypto/verify callee-pub (fressian/utf8->bytes ack-str) sig-bytes))]
+                                    (boolean (:ok? (principal/verify-dual-wire
+                                                    (:callee msg) ack-str "bitecho-rendezvous-ack-v1"
+                                                    ack-canon (:signature msg)))))]
                 (if-not (and ack-valid? sig-valid?)
                   [state []]
                   (let [session-id (:session-id outbound)
@@ -2590,7 +2574,7 @@
                       (let [sub-id (str (or (:subnet-id outbound) (:subnet-id state) "global"))
                             reveal-str (canonical-rendezvous-reveal-str session-id (:pubkey state) (:callee outbound)
                                                                         offer-hash (:caller-x25519-pub outbound) (:epoch state))
-                            reveal-sig (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes reveal-str)))
+                            reveal-sig (:sig (principal/prove privkey-bytes (fressian/utf8->bytes reveal-str)))
                             reveal-payload {:protocol-version common/current-wire-version
                                             :wire-format common/current-wire-format
                                             :subnet-id sub-id
@@ -2725,10 +2709,11 @@
                  (if-not commitment-valid?
                    [state []]
                    (let [reveal-str (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 (long (:epoch msg)))
-                         caller-pub (try (basalt/hex->bytes caller) (catch #?(:clj Exception :cljs :default) _ nil))
-                         sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                         sig-valid? (and caller-pub sig-bytes
-                                         (crypto/verify caller-pub (fressian/utf8->bytes reveal-str) sig-bytes))]
+                         reveal-canon {:session-id sid :caller caller :callee callee :offer-hash offer-hash
+                                       :caller-x25519 caller-x25519 :epoch (long (:epoch msg))}
+                         sig-valid? (boolean (:ok? (principal/verify-dual-wire
+                                                    caller reveal-str "bitecho-rendezvous-reveal-v1"
+                                                    reveal-canon (:signature msg))))]
                      (if-not sig-valid?
                        [state []]
                        (let [caller-eph (try (basalt/hex->bytes caller-x25519) (catch #?(:clj Exception :cljs :default) _ nil))

@@ -3,7 +3,7 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
@@ -777,7 +777,7 @@
                                :amount req-amt
                                :seq next-seq
                                :deps deps}
-                  signature (crypto/sign-canonical custody-priv unsigned-tx)
+                  signature (basalt/hex->bytes (:sig (principal/prove custody-priv unsigned-tx)))
                   transfer (account/map->Transfer (assoc unsigned-tx :signature (vec signature)))
                   tx-hash (account/transfer-hash transfer)]
               (recur (rest rem-allocs)
@@ -1035,8 +1035,7 @@
 
 (defn- sign-mint-payload
   [treasury-priv payload]
-  (let [priv-bytes (if (string? treasury-priv) (basalt/hex->bytes treasury-priv) treasury-priv)]
-    (basalt/bytes->hex (crypto/sign-canonical priv-bytes payload))))
+  (:sig (principal/prove (if (string? treasury-priv) (basalt/hex->bytes treasury-priv) treasury-priv) payload)))
 
 (defn sign-epoch-mint
   "Cryptographically signs an epoch mint context using the treasury private key.
@@ -1068,16 +1067,11 @@
 
 (defn- verify-mint-payload
   [expected-pub sig payload]
-  (try
-    (let [pub-bytes (if (string? expected-pub) (basalt/hex->bytes expected-pub) expected-pub)
-          sig-bytes (cond
-                      (string? sig) (basalt/hex->bytes sig)
-                      (fressian/bytes? sig) sig
-                      :else #?(:clj (byte-array (map byte sig))
-                               :cljs (js/Uint8Array. (clj->js sig))))]
-      (crypto/verify-canonical pub-bytes payload sig-bytes))
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (let [sig-val (if (or (string? sig) (fressian/bytes? sig))
+                  sig
+                  #?(:clj (byte-array (map byte sig))
+                     :cljs (js/Uint8Array. (clj->js sig))))]
+    (boolean (:ok? (principal/verify expected-pub payload sig-val)))))
 
 (defn verify-mint-signature
   "Cryptographically verifies the treasury signature on epoch mint allocations,

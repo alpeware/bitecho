@@ -194,16 +194,11 @@
                  :holder-pubkey holder-str)))
 
       :else
-      (let [sig-hex (fressian/bytes->hex (crypto/sign signer-or-privkey msg))]
-        (assoc canonical-map :sig sig-hex :holder-pubkey holder-str)))))
+      (assoc canonical-map :sig (:sig (principal/prove signer-or-privkey msg)) :holder-pubkey holder-str))))
 
-(defn- hex->pk-bytes
-  [pk-str]
-  (when (string? pk-str)
-    (let [s (str/lower-case (str/trim pk-str))]
-      (when (and (even? (count s)) (re-matches #"[0-9a-f]+" s))
-        (try (fressian/hex->bytes s)
-             (catch #?(:clj Throwable :cljs :default) _ nil))))))
+(defn- valid-hex-str?
+  [s]
+  (and (string? s) (let [t (str/trim s)] (and (even? (count t)) (boolean (re-matches #"[0-9a-fA-F]+" t))))))
 
 (defn verify-caller-auth
   "Verifies a caller-signed `:caller-auth` against expected request/quote/payload fields (`Axiom M1`).
@@ -217,12 +212,10 @@
           has-proof? (map? pproof)
           sig-hex (:sig caller-auth)
           pk-hex (or (:holder-pubkey caller-auth) (:holder caller-auth))
-          pk-bytes (when-not has-proof? (hex->pk-bytes pk-hex))
-          sig-bytes (when-not has-proof? (hex->pk-bytes sig-hex))
           auth-seq (:seq caller-auth)
           auth-max (:max-price-ech caller-auth)]
       (cond
-        (and (not has-proof?) (not (and pk-bytes sig-bytes)))
+        (and (not has-proof?) (not (and (valid-hex-str? pk-hex) (valid-hex-str? sig-hex))))
         {:ok? false :error :rpc-caller-auth-invalid}
 
         (not (safe-pos-seq? auth-seq))
@@ -257,12 +250,9 @@
         {:ok? false :error :rpc-pqc-identity-required}
 
         :else
-        (let [msg (fressian/encode-canonical (canonical-caller-auth-payload caller-auth))
-              ok? (try (boolean (crypto/verify pk-bytes msg sig-bytes))
-                       (catch #?(:clj Throwable :cljs :default) _ false))]
-          (if ok?
-            {:ok? true :seq (long auth-seq) :max-price-ech (long auth-max)}
-            {:ok? false :error :rpc-caller-auth-invalid-sig}))))))
+        (if (:ok? (principal/verify pk-hex (canonical-caller-auth-payload caller-auth) sig-hex))
+          {:ok? true :seq (long auth-seq) :max-price-ech (long auth-max)}
+          {:ok? false :error :rpc-caller-auth-invalid-sig})))))
 
 (defn compute-receipt-id
   "BIP-057 §4.4 (`Twin A L2`): Provider-scoped canonical `:receipt-id`."
@@ -294,7 +284,7 @@
         sig-val (cond
                   (fn? provider-signer-or-privkey) (provider-signer-or-privkey msg)
                   (map? provider-signer-or-privkey) (sign-principal-proof-for-gateway provider-signer-or-privkey msg)
-                  (some? provider-signer-or-privkey) (crypto/sign provider-signer-or-privkey msg)
+                  (some? provider-signer-or-privkey) (:sig (principal/prove provider-signer-or-privkey msg))
                   :else nil)]
     (if (map? sig-val)
       (assoc body :provider-principal-proof (hex-normalize-proof sig-val))
@@ -309,8 +299,6 @@
     {:ok? false :error :invalid-receipt}
     (let [prov-proof (:provider-principal-proof receipt)
           has-prov-proof? (map? prov-proof)
-          pk-bytes (when-not has-prov-proof? (hex->pk-bytes provider-pubkey))
-          sig-bytes (when-not has-prov-proof? (hex->pk-bytes (:provider-sig receipt)))
           actual (:actual-charge-ech receipt)
           ceiling (:quoted-ceiling-ech receipt)
           burn-ech (:burn-ech receipt)
@@ -320,7 +308,7 @@
         (not= settlement-receipt-schema (:schema receipt))
         {:ok? false :error :invalid-receipt-schema}
 
-        (and (not has-prov-proof?) (not (and pk-bytes sig-bytes)))
+        (and (not has-prov-proof?) (not (and (valid-hex-str? provider-pubkey) (valid-hex-str? (:provider-sig receipt)))))
         {:ok? false :error :invalid-provider-sig}
 
         (not (principals-match? (:provider-principal receipt) provider-pubkey rotation-registry))
@@ -375,8 +363,7 @@
                          {:ok? false :error :rpc-pqc-identity-required}
 
                          :else
-                         (if (try (boolean (crypto/verify pk-bytes msg sig-bytes))
-                                  (catch #?(:clj Throwable :cljs :default) _ false))
+                         (if (:ok? (principal/verify provider-pubkey msg (:provider-sig receipt)))
                            {:ok? true}
                            {:ok? false :error :invalid-provider-sig}))]
           (cond

@@ -10,6 +10,7 @@
             [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.record :as record]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -92,20 +93,10 @@
                          (str/join "," (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
             norm-kem (:kem-keys kem-res)
             kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
-            base-canonical (str "bitecho-directory-pop-v1|" norm-domain "|" norm-nick "|" norm-pub "|"
-                                (str/join "," sorted-hs) "|" ep "|" (or norm-prev ""))
-            with-suites (if (seq suites-str)
-                          (str base-canonical "|" suites-str)
-                          base-canonical)
-            canonical-str (if kem-str
-                            (str with-suites "|kem=" kem-str)
-                            with-suites)
-            sig-bytes (crypto/sign agent-privkey-bytes (fressian/utf8->bytes canonical-str))
-            sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
-            rot-sig-bytes (when norm-prev
-                            (crypto/sign prev-privkey-bytes (fressian/utf8->bytes canonical-str)))
-            rot-sig-hex (when rot-sig-bytes
-                          (if (string? rot-sig-bytes) rot-sig-bytes (basalt/bytes->hex rot-sig-bytes)))]
+            canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
+            sig-hex (:sig (principal/prove agent-privkey-bytes (fressian/utf8->bytes canonical-str)))
+            rot-sig-hex (when norm-prev
+                          (:sig (principal/prove prev-privkey-bytes (fressian/utf8->bytes canonical-str))))]
         (cond-> {:domain norm-domain
                  :nickname norm-nick
                  :pubkey norm-pub
@@ -190,19 +181,19 @@
                kem-ok? (or (nil? raw-kem) (:ok? kem-res))
                kem-str (when (and kem-ok? (some? raw-kem))
                          (sb/canonical-kem-keys-str (:kem-keys kem-res)))
-               base-canonical (str "bitecho-directory-pop-v1|" norm-domain "|" norm-nick "|" norm-pub "|"
-                                   (str/join "," sorted-hs) "|" ep "|" (or norm-prev ""))
-               with-suites (if (seq suites-str)
-                             (str base-canonical "|" suites-str)
-                             base-canonical)
-               canonical-str (if kem-str
-                               (str with-suites "|kem=" kem-str)
-                               with-suites)
-               pub-bytes (try (basalt/hex->bytes norm-pub) (catch #?(:clj Exception :cljs :default) _ nil))
-               sig-bytes (try (basalt/hex->bytes (:pop-signature pop-m)) (catch #?(:clj Exception :cljs :default) _ nil))
+               canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
+               canon-payload (cond-> {:domain norm-domain
+                                      :nickname norm-nick
+                                      :pubkey norm-pub
+                                      :home-set sorted-hs
+                                      :epoch ep
+                                      :prev-pubkey (or norm-prev "")}
+                               (seq suites-str) (assoc :crypto-suites suites-str)
+                               (seq kem-str) (assoc :kem kem-str))
                pop-valid? (boolean (and kem-ok?
-                                        pub-bytes sig-bytes
-                                        (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)))]
+                                        (:ok? (principal/verify-dual-wire
+                                               norm-pub canonical-str "bitecho-directory-pop-v1"
+                                               canon-payload (:pop-signature pop-m)))))]
            (if-not pop-valid?
              false
              (if has-rot?
@@ -211,11 +202,11 @@
                                           (string? rot-sig)
                                           (not (str/blank? rot-sig))
                                           norm-prev
-                                          (not= norm-prev norm-pub))
-                     prev-pub-bytes (when rot-keys-valid? (try (basalt/hex->bytes norm-prev) (catch #?(:clj Exception :cljs :default) _ nil)))
-                     rot-sig-bytes (when rot-keys-valid? (try (basalt/hex->bytes rot-sig) (catch #?(:clj Exception :cljs :default) _ nil)))]
-                 (boolean (and prev-pub-bytes rot-sig-bytes
-                               (crypto/verify prev-pub-bytes (fressian/utf8->bytes canonical-str) rot-sig-bytes))))
+                                          (not= norm-prev norm-pub))]
+                 (boolean (and rot-keys-valid?
+                               (:ok? (principal/verify-dual-wire
+                                      norm-prev canonical-str "bitecho-directory-pop-v1"
+                                      canon-payload rot-sig)))))
                true))))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
@@ -427,8 +418,7 @@
   (when (and (string? directory-pubkey-hex)
              (common/valid-pubkey-hex? directory-pubkey-hex))
     (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
-      (let [dir-sig-bytes (crypto/sign directory-privkey-bytes (directory-descriptor-signing-payload base-desc))
-            dir-sig-hex (if (string? dir-sig-bytes) dir-sig-bytes (basalt/bytes->hex dir-sig-bytes))]
+      (let [dir-sig-hex (:sig (principal/prove directory-privkey-bytes (directory-descriptor-signing-payload base-desc)))]
         (assoc base-desc
                :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
                :directory-signature dir-sig-hex)))))
@@ -585,11 +575,11 @@
                                              (or (not require-pqc-identity?)
                                                  (principal/pqc-signer-alg? (:signer-alg vr)))
                                              (principal/principal-equal? desc-dir-pub (:principal-id vr) rotation-registry))))
-                             (let [hb #(try (basalt/hex->bytes %) (catch #?(:clj Exception :cljs :default) _ nil))
-                                   dir-pub-bytes (hb desc-dir-pub)
-                                   dir-sig-bytes (hb (:directory-signature desc))]
-                               (boolean (and dir-pub-bytes dir-sig-bytes
-                                             (crypto/verify dir-pub-bytes payload-bytes dir-sig-bytes)))))]
+                             (boolean (:ok? (principal/verify-dual-wire
+                                             desc-dir-pub payload-bytes "bitecho-directory-v1"
+                                             (canonical-directory-descriptor desc (:kem-keys kem-res))
+                                             (:directory-signature desc)
+                                             {:allow-v0? true :rotation-registry rotation-registry}))))]
            (if-not dir-sig-ok?
              {:ok? false :valid? false :error "invalid-directory-signature"}
              {:ok? true

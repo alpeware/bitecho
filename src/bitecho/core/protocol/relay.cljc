@@ -12,6 +12,7 @@
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
@@ -254,6 +255,7 @@
       :zero-burn-subnets (:zero-burn-subnets opts)
       :subnet-policies (or (:subnet-policies opts) {})
       :current-epoch (long (or (:current-epoch opts) 0))
+      :revocations (grant/hydrate-revocations opts)
       :revoked-dac-ids (into #{} (or (:revoked-dac-ids opts) []))
       :circle-subnets (:circle-subnets opts)
       :rotation-registry (:rotation-registry opts)
@@ -351,7 +353,7 @@
       (let [allowlist (canonical-id-set (:allowlist eff-policy))
             trust-anchors (canonical-id-set (:trust-anchors eff-policy))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
-            revoked (or (:revoked-dac-ids state) #{})
+            revoked (get-in (grant/hydrate-revocations state) [:grants :ids])
             rot-reg (:rotation-registry state)
             allowlisted? (boolean (and norm-sender (some #(principal/principal-equal? norm-sender % rot-reg) allowlist)))
             dac-ok? (boolean
@@ -633,7 +635,7 @@
       (let [allowlist (canonical-id-set (concat (:read-allowlist eff-policy) (:allowlist eff-policy)))
             trust-anchors (canonical-id-set (:trust-anchors eff-policy))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
-            revoked (or (:revoked-dac-ids state) #{})
+            revoked (get-in (grant/hydrate-revocations state) [:grants :ids])
             rot-reg (:rotation-registry state)
             allowlisted? (boolean (and norm-reader (some #(principal/principal-equal? norm-reader % rot-reg) allowlist)))
             dac-ok? (boolean
@@ -710,10 +712,8 @@
   "Signs an epoch-native v2 poll request using caller's Ed25519 private key.
    Returns 128-hex lowercase signature."
   [privkey-bytes {:keys [pubkey since-seq nonce] :as req}]
-  (let [ep (or (:poll-epoch req) (:poll_epoch req))
-        s (poll-signing-str-v2 pubkey since-seq ep nonce)
-        sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
-    (if (string? sig) sig (basalt/bytes->hex sig))))
+  (let [ep (or (:poll-epoch req) (:poll_epoch req))]
+    (:sig (principal/prove privkey-bytes (poll-signing-str-v2 pubkey since-seq ep nonce)))))
 
 (defn build-poll-auth-fields
   "BIP-060 Wave 3A strict v2-only client helper for `/relay/v1/poll` and `/relay/v1/ack` auth.
@@ -946,10 +946,10 @@
 
                :else
                (let [signing-str (poll-signing-str-v2 norm-pk (or since-seq 0) poll-ep nonce-str)
-                     sig-bytes (try (basalt/hex->bytes signature) (catch #?(:clj Exception :cljs :default) _ nil))
-                     valid? (and (some? sig-bytes)
-                                 (try (crypto/verify norm-pk (fressian/utf8->bytes signing-str) sig-bytes)
-                                      (catch #?(:clj Exception :cljs :default) _ false)))]
+                     canon-payload {:pubkey norm-pk :since-seq (long (or since-seq 0)) :poll-epoch (long poll-ep) :nonce nonce-str}
+                     valid? (boolean (:ok? (principal/verify-dual-wire
+                                            norm-pk signing-str "bitecho-relay-poll-v2"
+                                            canon-payload signature)))]
                  (if valid?
                    (cond-> {:ok? true
                             :auth-version :v2
@@ -1206,14 +1206,9 @@
           sig (or (:signature snapshot) (get snapshot "signature"))]
       (when (and (string? val-pub) (not (str/blank? val-pub))
                  (string? sig) (not (str/blank? sig)))
-        (try
-          (let [val-pub-bytes (basalt/hex->bytes val-pub)
-                sig-bytes (basalt/hex->bytes sig)
-                canonical-str (canonical-chain-state-snapshot-str snapshot)]
-            (boolean
-             (and val-pub-bytes sig-bytes
-                  (crypto/verify val-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes))))
-          (catch #?(:clj Exception :cljs :default) _ false))))))
+        (boolean (:ok? (principal/verify-dual-wire
+                        val-pub (canonical-chain-state-snapshot-str snapshot)
+                        "bitecho-chain-state-snapshot-v1" (dissoc snapshot :signature "signature") sig)))))))
 
 (defn- normalize-vault-spend-dac-entry
   "Normalizes a single `:vault-spend-dac` entry (EDN keyword-keyed or JSON string-keyed)
@@ -1328,11 +1323,9 @@
                 sig (or (:signature env) (get env "signature"))]
             (boolean
              (and sender sid sig
-                  (try
-                    (let [sig-bytes (if (string? sig) (basalt/hex->bytes sig) sig)
-                          sig-str (str "bitecho-p2p-link-bind-v1|" sender "|" sid)]
-                      (crypto/verify (basalt/hex->bytes sender) (fressian/utf8->bytes sig-str) sig-bytes))
-                    (catch #?(:clj Exception :cljs :default) _ false)))))
+                  (:ok? (principal/verify-dual-wire
+                         sender (data/canonical-p2p-link-bind-string sender sid)
+                         "bitecho-p2p-link-bind-v1" {:sender sender :session-id sid} sig)))))
 
           (map? (:message env))
           (some? (sieve/validate-message (:message env)))
@@ -1343,30 +1336,23 @@
                 sig (or (:signature env) (:sig env)
                         (get env "signature") (get env "sig"))]
             (and (some? sender) (some? sig)
-                 (try
-                   (let [sig-bytes (if (string? sig) (basalt/hex->bytes sig) sig)]
-                     (cond
-                       (or (and (:agent-pubkey env) (:event env))
-                           (and (get env "agent-pubkey") (get env "event")))
-                       (let [ev (or (:event env) (get env "event"))
-                             apk (or (:agent-pubkey env) (get env "agent-pubkey"))
-                             clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")]
-                         (crypto/verify sender
-                                        (crypto/canonical-signing-bytes [(or apk "") (crypto/canonicalize-agent-event clean)])
-                                        sig-bytes))
+                 (cond
+                   (or (and (:agent-pubkey env) (:event env))
+                       (and (get env "agent-pubkey") (get env "event")))
+                   (let [ev (or (:event env) (get env "event"))
+                         apk (or (:agent-pubkey env) (get env "agent-pubkey"))
+                         clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")]
+                     (boolean (:ok? (principal/verify sender [(or apk "") (crypto/canonicalize-agent-event clean)] sig))))
 
-                       (or (contains? env :payload) (contains? env "payload"))
-                       (let [p (or (:payload env) (get env "payload"))
-                             p-bytes (if (fressian/bytes? p) p (fressian/utf8->bytes (str p)))
-                             burn (or (:burn-amount env) (get env "burn-amount"))
-                             payload (if burn
-                                       (fressian/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn)))
-                                       p-bytes)]
-                         (crypto/verify sender payload sig-bytes))
+                   (or (contains? env :payload) (contains? env "payload"))
+                   (let [p (or (:payload env) (get env "payload"))
+                         p-bytes (if (fressian/bytes? p) p (fressian/utf8->bytes (str p)))
+                         burn (or (:burn-amount env) (get env "burn-amount"))
+                         payload (if burn (fressian/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn))) p-bytes)]
+                     (boolean (:ok? (principal/verify sender payload sig))))
 
-                       :else
-                       (crypto/verify sender (crypto/canonical-signing-bytes env) sig-bytes)))
-                   (catch #?(:clj Exception :cljs :default) _ false)))))))))
+                   :else
+                   (boolean (:ok? (principal/verify sender env sig)))))))))))
 
 ;; =============================================================================
 ;; 4. Pure Sans-IO Relay Reducer (`reduce-relay`)
@@ -2344,11 +2330,11 @@
       (when (and norm-pk poll-ep ts-ok? skew-ok?
                  (not (str/blank? nonce-str)) (not (str/blank? (str sig)))
                  (not (contains? used-v2 pair-v2)))
-        (let [sig-bytes (try (basalt/hex->bytes sig) (catch #?(:clj Exception :cljs :default) _ nil))
-              signing-str (poll-signing-str-v2 norm-pk since-seq poll-ep nonce-str)]
-          (when (and sig-bytes
-                     (try (crypto/verify norm-pk (fressian/utf8->bytes signing-str) sig-bytes)
-                          (catch #?(:clj Exception :cljs :default) _ false)))
+        (let [signing-str (poll-signing-str-v2 norm-pk since-seq poll-ep nonce-str)
+              canon-payload {:pubkey norm-pk :since-seq (long (or since-seq 0)) :poll-epoch (long poll-ep) :nonce nonce-str}]
+          (when (:ok? (principal/verify-dual-wire
+                       norm-pk signing-str "bitecho-relay-poll-v2"
+                       canon-payload sig))
             norm-pk))))))
 
 (defn extract-authenticated-relay-poll-source

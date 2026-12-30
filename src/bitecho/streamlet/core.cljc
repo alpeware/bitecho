@@ -42,13 +42,12 @@
 (defn block-signing-bytes
   "Serializes block contents excluding signature for Ed25519 signing."
   [block]
-  (crypto/canonical-signing-bytes [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]))
+  (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)])))
 
 (defn sign-block
   "Signs a block with proposer's private key bytes, attaching the hex signature."
   [block private-key]
-  (let [sig-bytes (crypto/sign-canonical private-key [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)])]
-    (assoc block :signature (bytes->hex sig-bytes))))
+  (assoc block :signature (:sig (principal/prove private-key [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]))))
 
 (defn sign-block-hybrid
   "BIP-047 Phase 2C: Signs a Streamlet block with BOTH Ed25519 (`:signature`, N+1 compatible)
@@ -108,9 +107,9 @@
                           (= 128 (count pk-sig-hex))
                           (valid-hex-string? pk-sig-hex)
                           (try
-                            (boolean (crypto/verify pk-bytes
-                                                    (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
-                                                    (basalt/hex->bytes pk-sig-hex)))
+                            (boolean (:ok? (principal/verify pk-bytes
+                                                             (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
+                                                             (basalt/hex->bytes pk-sig-hex))))
                             (catch #?(:clj Throwable :cljs :default) _ false)))
             dsa-pk-b (when bind-ok?
                        (try (basalt/hex->bytes dsa-pk-hex)
@@ -212,9 +211,9 @@
 
                         :else true)]
           (and pqc-ok?
-               (crypto/verify-canonical proposer-pubkey-bytes
-                                        [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                        (basalt/hex->bytes (:signature block)))
+               (:ok? (principal/verify proposer-pubkey-bytes
+                                       [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
+                                       (basalt/hex->bytes (:signature block))))
                (verify-hybrid-signature-fields block proposer-pubkey-bytes msg-bytes opts)))
         (catch #?(:clj Exception :cljs :default) _ false))))))
 
@@ -275,8 +274,8 @@
                                 (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
 
                                 :else true)
-                      ed-ok? (or (crypto/verify pk-bytes msg-bytes sig-bytes)
-                                 (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes))]
+                      ed-ok? (or (:ok? (principal/verify pk-bytes msg-bytes sig-bytes))
+                                 (:ok? (principal/verify pk-bytes (fressian/encode-canonical (:block-hash vote)) sig-bytes)))]
                   (and pqc-ok?
                        ed-ok?
                        (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
@@ -561,8 +560,8 @@
       (let [b-hash (hash-block block)
             msg-bytes (fressian/utf8->bytes b-hash)
             private-key (get-in state [:keypair :private])
-            sig-bytes (crypto/sign private-key msg-bytes)
-            base-vote (->Vote b-hash epoch (bytes->hex sig-bytes))]
+            sig-hex (:sig (principal/prove private-key msg-bytes))
+            base-vote (->Vote b-hash epoch sig-hex)]
         (attach-mldsa65-principal-proof base-vote state msg-bytes)))))
 
 (defn cast-vote-hybrid

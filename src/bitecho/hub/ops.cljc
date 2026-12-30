@@ -9,6 +9,7 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.executor :as executor]
+            [bitecho.core.grant :as grant]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.record :as core-record]
             [bitecho.core.record-codec :as rc]
@@ -266,7 +267,7 @@
                                                                       ["remaining_cap" (hub-econ/faucet-spend-dac-remaining-cap d)]
                                                                       ["network_uri" (:network-uri d)]
                                                                       ["faucet_url" (:faucet-url d)]]))))
-                              "revoked_dacs_count" (count (:revoked-dacs state #{}))
+                              "revoked_dacs_count" (count (get-in (grant/hydrate-revocations state) [:grants :ids]))
                               "grant_revocations_count" (count (get-in state [:grant-revocations :revoked-ids]))
                               "directory_cache_count" (count (:directory-cache state {}))
                               "escrows_count" (count (:escrows state {}))
@@ -1755,10 +1756,10 @@
        (= ftype :peer-rpc-req)
        (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
              verified-subnets (verified-member-subnets-for-peer state sender)
+             rev-store (grant/hydrate-revocations state)
              rev-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
-                                       (:revoked-principals state)
-                                       (:revoked-dacs state)
-                                       (get-in state [:grant-revocations :revoked-ids])))
+                                       (get-in rev-store [:principals :ids])
+                                       (get-in rev-store [:grants :ids])))
              opt-st #(or (% opts) (% state))
              admit-ev {:type :admit-req
                        :req-id (:req-id frame)
@@ -1769,7 +1770,7 @@
                        :payload (:payload frame)
                        :grant (or (:grant frame) (:grant-v1 frame))
                        :dac (:dac frame)
-                       :revoked-dac-ids (:revoked-dacs state)
+                       :revoked-dac-ids (get-in rev-store [:grants :ids])
                        :member-subnets verified-subnets
                        :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                        :req-epoch (when (integer? (:epoch frame)) (long (:epoch frame)))

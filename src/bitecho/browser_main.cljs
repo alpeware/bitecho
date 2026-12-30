@@ -3352,7 +3352,7 @@
                                 :caller-ephemeral-pub caller-eph :epoch epoch :price price
                                 :burn burn :home-node "" :crypto-suites suites :subnet-id sub-id}
                          net-uri (assoc :network-uri net-uri)))
-           sig-hex (basalt/bytes->hex (crypto/sign (:private-key keypair) (fressian/utf8->bytes offer-hash)))
+           sig-hex (:sig (principal/prove (:private-key keypair) offer-hash))
            offer (cond-> {:type :rendezvous-offer :bitecho/type :channel-offer :protocol-version 1
                           :wire-format "fressian-v1" :subnet-id sub-id :session-id sid
                           :caller caller-pub :caller-pubkey caller-pub :callee callee-pub :callee-pubkey callee-pub
@@ -3403,9 +3403,7 @@
                    offer-hash (schema/kget offer-map :offer-hash :offerHash)
                    sig-hex (:signature offer-map)
                    sig-valid? (and (string? caller-pub) (string? offer-hash) (string? sig-hex)
-                                   (crypto/verify (basalt/hex->bytes caller-pub)
-                                                  (fressian/utf8->bytes offer-hash)
-                                                  (basalt/hex->bytes sig-hex)))
+                                   (:ok? (principal/verify caller-pub offer-hash sig-hex)))
                    my-x25519 (:x25519 @na)]
                (cond
                  (not sig-valid?)

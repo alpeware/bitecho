@@ -4,6 +4,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -85,8 +86,8 @@
                            (sequential? priv-spec) [(first priv-spec) (second priv-spec)]
                            (map? priv-spec) [(:priv-a priv-spec) (:priv-b priv-spec)]
                            :else [priv-spec nil])
-         sig-a (when priv-a (vec (crypto/sign (fressian/to-bytes priv-a) digest-bytes)))
-         sig-b (when priv-b (vec (crypto/sign (fressian/to-bytes priv-b) digest-bytes)))]
+         sig-a (when priv-a (vec (fressian/hex->bytes (:sig (principal/prove (fressian/to-bytes priv-a) digest-bytes)))))
+         sig-b (when priv-b (vec (fressian/hex->bytes (:sig (principal/prove (fressian/to-bytes priv-b) digest-bytes)))))]
      (map->EpochTranscript {:epoch epoch
                             :peer-a p-a
                             :peer-b p-b
@@ -99,7 +100,7 @@
   "Appends peer B's signature to a transcript, returning an updated EpochTranscript."
   [transcript priv-b]
   (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
-        sig-b (vec (crypto/sign (fressian/to-bytes priv-b) digest-bytes))]
+        sig-b (vec (fressian/hex->bytes (:sig (principal/prove (fressian/to-bytes priv-b) digest-bytes))))]
     (assoc transcript :sig-b sig-b)))
 
 (defn verify-transcript
@@ -119,13 +120,13 @@
                                                      (:message-roles transcript))]
         (if (= expected-digest (:digest transcript))
           (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
-                valid-a? (crypto/verify (fressian/to-bytes (:peer-a transcript))
-                                        digest-bytes
-                                        (fressian/to-bytes (:sig-a transcript)))
+                valid-a? (:ok? (principal/verify (fressian/to-bytes (:peer-a transcript))
+                                                 digest-bytes
+                                                 (fressian/to-bytes (:sig-a transcript))))
                 valid-b? (if-let [sig-b (:sig-b transcript)]
-                           (crypto/verify (fressian/to-bytes (:peer-b transcript))
-                                          digest-bytes
-                                          (fressian/to-bytes sig-b))
+                           (:ok? (principal/verify (fressian/to-bytes (:peer-b transcript))
+                                                   digest-bytes
+                                                   (fressian/to-bytes sig-b)))
                            true)]
             (boolean (and valid-a? valid-b?)))
           false))
@@ -217,11 +218,11 @@
   (let [peer-hex (to-hex peer-pubkey)
         sorted-ids (vec (sort (map str (or frozen-ids []))))
         payload [epoch peer-hex sorted-ids]
-        sig (crypto/sign-canonical (fressian/to-bytes privkey) payload)]
+        sig-hex (:sig (principal/prove (fressian/to-bytes privkey) payload))]
     {:epoch epoch
      :peer peer-hex
      :frozen-ids sorted-ids
-     :signature (basalt/bytes->hex sig)}))
+     :signature sig-hex}))
 
 (defn verify-frozen-log
   "Verifies a cryptographically signed counterparty frozen log map.
@@ -243,7 +244,7 @@
             payload [(:epoch signed-log) peer-hex sorted-ids]
             pub-bytes (fressian/to-bytes peer-hex)
             sig-bytes (fressian/to-bytes (:signature signed-log))]
-        (boolean (crypto/verify-canonical pub-bytes payload sig-bytes)))
+        (boolean (:ok? (principal/verify pub-bytes payload sig-bytes))))
       false)
     (catch #?(:clj Exception :cljs :default) _
       false)))

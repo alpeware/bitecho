@@ -86,7 +86,7 @@
                      (string? expected-pubkey) (fressian/hex->bytes expected-pubkey)
                      :else nil)]
       (if (and sig-bytes pk-bytes)
-        (crypto/verify pk-bytes (receipt-signing-bytes receipt) sig-bytes)
+        (boolean (:ok? (principal/verify pk-bytes (receipt-signing-bytes receipt) sig-bytes)))
         false))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
@@ -2363,12 +2363,11 @@
 (defn sign-reconfigure-membership
   "Signs a :reconfigure-membership receipt payload with treasury-privkey."
   [treasury-privkey receipt-id effective-epoch validators mesh-nodes]
-  (let [priv-bytes (cond
-                     (fressian/bytes? treasury-privkey) treasury-privkey
-                     (string? treasury-privkey) (fressian/hex->bytes treasury-privkey)
-                     :else (fressian/to-byte-array treasury-privkey))
-        msg-bytes (reconfigure-membership-signing-bytes receipt-id effective-epoch validators mesh-nodes)]
-    (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
+  (:sig (principal/prove
+         (if (or (fressian/bytes? treasury-privkey) (string? treasury-privkey))
+           treasury-privkey
+           (fressian/to-byte-array treasury-privkey))
+         (reconfigure-membership-signing-bytes receipt-id effective-epoch validators mesh-nodes))))
 
 (defn verify-reconfigure-membership?
   "Verifies a :reconfigure-membership receipt.
@@ -2465,7 +2464,7 @@
                                    (fressian/bytes? sig) sig
                                    (string? sig) (fressian/hex->bytes sig)
                                    :else (fressian/to-byte-array sig))]
-                   (crypto/verify pub-bytes msg-bytes sig-bytes))
+                   (boolean (:ok? (principal/verify pub-bytes msg-bytes sig-bytes))))
                  (catch #?(:clj Exception :cljs :default) _
                    false))
 
@@ -4620,12 +4619,9 @@
   "Signs a checkpoint attestation over [\"bitecho-state-checkpoint-v1\" finalized-epoch latest-finalized-block-hash state-digest].
    4-arity returns the hex signature string; 5-arity returns the attestation map."
   ([privkey finalized-epoch latest-finalized-block-hash state-digest]
-   (let [priv-bytes (cond
-                      (fressian/bytes? privkey) privkey
-                      (string? privkey) (fressian/hex->bytes privkey)
-                      :else (fressian/to-byte-array privkey))
-         msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)]
-     (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
+   (:sig (principal/prove
+          (if (or (fressian/bytes? privkey) (string? privkey)) privkey (fressian/to-byte-array privkey))
+          (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest))))
   ([privkey validator-pubkey finalized-epoch latest-finalized-block-hash state-digest]
    {:validator (str validator-pubkey)
     :finalized-epoch (long finalized-epoch)
@@ -4825,7 +4821,7 @@
                                    (streamlet/verify-validator-principal-proof v-hex kdesc msg-bytes (:principal-proof att) pin-opts)
                                    (and (not strict-pqc-qc?)
                                         (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))]
-                                          (and (crypto/verify pub-bytes msg-bytes (as-bytes sig))
+                                          (and (:ok? (principal/verify pub-bytes msg-bytes (as-bytes sig)))
                                                (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts)))))
                                  (catch #?(:clj Exception :cljs :default) _ false)))
                         (conj acc v-hex) acc)))
@@ -5007,8 +5003,7 @@
      (when (and (string? val-pub) (not (string/blank? val-pub)) val-priv)
        (let [norm-pub (string/lower-case (string/trim val-pub))
              payload (ledger-sync-signing-payload nonce norm-pub fin-epoch latest-hash l-hash)
-             sig (crypto/sign-canonical val-priv payload)
-             sig-hex (string/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+             sig-hex (:sig (principal/prove val-priv payload))]
          {:type :peer-ledger-sync-response
           :nonce (str (or nonce ""))
           :validator-pubkey norm-pub
@@ -5054,7 +5049,7 @@
                      r-nonce vpk (:finalized-epoch resp)
                      (:latest-finalized-block-hash resp) (:ledger-hash resp))
             sig-ok? (try
-                      (boolean (crypto/verify-canonical vpk payload sig))
+                      (boolean (:ok? (principal/verify vpk payload sig)))
                       (catch #?(:clj Exception :cljs :default) _ false))]
         (if sig-ok?
           {:ok? true :response (assoc resp :validator-pubkey vpk)}

@@ -7,8 +7,7 @@
    - Layer 3: Capability-Backed Bilateral Builder/Auditor Bounties (`85/15` split, zero-dust conservation, heterogeneous 3-party quorum `A-CARB-D20-1..2`, `A-CARB-D22-2`)
    - Layer 4: Tri-Circle Sociocratic Consent, Reproducible Counterexample Regression Gate, & Deterministic Epoch-Boundary Policy Activation (`INV-D20-3..4`, `A-CARB-D20-3`, `A-D22-1`, `A-CARB-D22-1`)."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
+  (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
@@ -334,34 +333,26 @@
    and Human Anchor maintainer keypairs."
   [{:keys [bounty-id patch-bundle-cid reproducible-sha256
            builder-kp auditor-kp auditor-model maintainer-kp]}]
-  (let [payload (canonical-bounty-claim-payload bounty-id patch-bundle-cid reproducible-sha256)
-        b-sig (basalt/bytes->hex (crypto/sign-canonical (:private builder-kp) payload))
-        a-sig (basalt/bytes->hex (crypto/sign-canonical (:private auditor-kp) payload))
-        m-sig (basalt/bytes->hex (crypto/sign-canonical (:private maintainer-kp) payload))]
+  (let [payload (canonical-bounty-claim-payload bounty-id patch-bundle-cid reproducible-sha256)]
     {:bounty-id bounty-id
      :patch-bundle-cid patch-bundle-cid
      :reproducible-sha256 reproducible-sha256
      :builder {:pubkey (:hex builder-kp)
-               :signature b-sig}
+               :signature (:sig (principal/prove (:private builder-kp) payload))}
      :auditor {:pubkey (:hex auditor-kp)
                :model (or auditor-model "claude-opus-5-5")
                :tests-passed? true
                :lint-clean? true
                :reproducible-sha256 reproducible-sha256
-               :signature a-sig}
+               :signature (:sig (principal/prove (:private auditor-kp) payload))}
      :maintainer {:pubkey (:hex maintainer-kp)
-                  :signature m-sig}}))
+                  :signature (:sig (principal/prove (:private maintainer-kp) payload))}}))
 
 (defn- verify-party-sig
   [pubkey-hex sig-hex payload]
-  (try
-    (and (string? pubkey-hex) (not (str/blank? pubkey-hex))
-         (string? sig-hex) (not (str/blank? sig-hex))
-         (crypto/verify-canonical
-          (basalt/hex->bytes pubkey-hex)
-          payload
-          (basalt/hex->bytes sig-hex)))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (boolean (and (string? pubkey-hex) (not (str/blank? pubkey-hex))
+                (string? sig-hex) (not (str/blank? sig-hex))
+                (:ok? (principal/verify pubkey-hex payload sig-hex)))))
 
 (defn- canon-bounty-party
   [id]

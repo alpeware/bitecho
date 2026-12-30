@@ -1605,6 +1605,7 @@
     "archival-entitlement-receipts" "pending-archival-keybox-refetches"
     "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"
     "grant-revocations" "by-grant-id" "revoked-ids"
+    "revocations" "grants" "principals" "deploy-authorities" "leases"
     ;; BIP-064 P5 canonical :record-table persistence keys
     "record-table" "records" "by-target" "chains" "archives" "pinned-checkpoints" "grace-queue"
     "max-archive-entries" "max-archive-bytes" "min-grace-epochs"})

@@ -413,8 +413,7 @@
                    :grandfathered-digest digest
                    :seq-start (long seq-start)
                    :sig-alg :ed25519}
-             sig-bytes (crypto/sign-canonical sk (canonical-epoch-marker-signing-payload base))
-             sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (fressian/bytes->hex sig-bytes)))]
+             sig-hex (:sig (principal/prove sk (canonical-epoch-marker-signing-payload base)))]
          (assoc base :sig sig-hex))
 
        :mldsa65
@@ -452,14 +451,12 @@
                    :grandfathered-digest digest
                    :seq-start (long seq-start)
                    :sig-alg :mldsa65}
-             payload-bytes (crypto/canonical-signing-bytes (canonical-epoch-marker-signing-payload base))
-             p-res (principal/sign-principal-proof
+             p-res (principal/prove
                     {:signer-alg :mldsa65
                      :signer-pk dsa-pk
-                     :signer-sk dsa-sk
-                     :context :pointer}
-                    payload-bytes
-                    provider)]
+                     :signer-sk dsa-sk}
+                    (canonical-epoch-marker-signing-payload base)
+                    {:context :pointer :dsa-provider provider})]
          (when-not (:ok? p-res)
            (throw (ex-info "ML-DSA-65 epoch marker signing failed" p-res)))
          (let [to-hex (fn [x]
@@ -499,12 +496,10 @@
                    :seq-start (long seq-start)
                    :sig-alg :hybrid-ed25519-mldsa65}
              payload (canonical-epoch-marker-signing-payload base)
-             payload-bytes (crypto/canonical-signing-bytes payload)
-             ed-sig-raw (crypto/sign-canonical ed-sk payload)
-             ed-sig-hex (str/lower-case (if (string? ed-sig-raw) ed-sig-raw (fressian/bytes->hex ed-sig-raw)))
+             payload-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
+             ed-sig-hex (:sig (principal/prove ed-sk payload))
              dsa-pk-hex (str/lower-case (fressian/bytes->hex dsa-pk))
-             bind-sig-raw (crypto/sign ed-sk (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex))
-             bind-sig-hex (str/lower-case (if (string? bind-sig-raw) bind-sig-raw (fressian/bytes->hex bind-sig-raw)))
+             bind-sig-hex (:sig (principal/prove ed-sk (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)))
              dsa-res (pqc/mldsa65-sign provider dsa-sk payload-bytes)]
          (when-not (:ok? dsa-res)
            (throw (ex-info "Hybrid ML-DSA-65 epoch marker signing failed" dsa-res)))
@@ -624,12 +619,13 @@
       (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))
       (boolean
        (and (map? pproof)
-            (:ok? (principal/verify-principal-proof
+            (:ok? (principal/verify
                    auth
-                   (crypto/canonical-signing-bytes payload)
+                   payload
                    pproof
-                   (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                   {:context :pointer :allow-v0? false}))))
+                   {:context :pointer
+                    :allow-v0? false
+                    :dsa-provider (or (:dsa-provider opts) (pqc/default-mldsa65-provider))}))))
 
       (= :hybrid-ed25519-mldsa65 sig-alg)
       (let [sig (:sig marker)
@@ -639,15 +635,15 @@
             pk-sig-hex (normalize-authority-str (:mldsa65-pk-sig marker))]
         (boolean
          (and (string? sig) (not (str/blank? sig))
-              (crypto/verify-canonical auth payload sig)
+              (:ok? (principal/verify auth payload sig))
               (string? norm-auth64)
               (string? dsa-pk-hex) (string? dsa-sig-hex) (string? pk-sig-hex)
               (= 128 (count pk-sig-hex))
-              (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex)
+              (:ok? (principal/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex))
               (try
                 (:ok? (pqc/mldsa65-verify (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
                                           (fressian/hex->bytes dsa-pk-hex)
-                                          (crypto/canonical-signing-bytes payload)
+                                          (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
                                           (fressian/hex->bytes dsa-sig-hex)))
                 (catch #?(:clj Throwable :cljs :default) _ false)))))
 
@@ -655,7 +651,7 @@
       (let [sig (:sig marker)]
         (boolean
          (and (string? sig) (not (str/blank? sig))
-              (crypto/verify-canonical auth payload sig))))
+              (:ok? (principal/verify auth payload sig)))))
 
       :else false)))
 

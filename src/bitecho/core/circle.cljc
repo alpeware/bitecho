@@ -170,21 +170,21 @@
          owner-sigs (into (sorted-map)
                           (keep (fn [{:keys [pubkey privkey]}]
                                   (when-let [spki (normalize-spki-pubkey pubkey)]
-                                    [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                                    [spki (:sig (principal/prove privkey tuple))])))
                           signers)
          pop-signers (or (:incoming-signers opts) signers)
          pop-sigs (into (sorted-map)
                         (keep (fn [{:keys [pubkey privkey]}]
                                 (when-let [spki (normalize-spki-pubkey pubkey)]
                                   (let [pt (incoming-pop-signing-tuple base spki)]
-                                    [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey pt)))]))))
+                                    [spki (:sig (principal/prove privkey pt))]))))
                         pop-signers)
          parent-sigs (when (seq (:parent-signers opts))
                        {:proof/type :directory-entity
                         :signatures (into (sorted-map)
                                           (keep (fn [{:keys [pubkey privkey]}]
                                                   (when-let [spki (normalize-spki-pubkey pubkey)]
-                                                    [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                                                    [spki (:sig (principal/prove privkey tuple))])))
                                           (:parent-signers opts))})]
      (cond-> (assoc base
                     :owner-signatures owner-sigs
@@ -195,7 +195,7 @@
   "Verifies a single Circle signer signature via canonical `principal/verify` (`Slice P2-B`)."
   [signer-id tuple sig {:keys [allow-v0? context] :or {allow-v0? false context :dac}}]
   (boolean
-   (:ok? (principal/verify signer-id (crypto/canonical-signing-bytes tuple) sig
+   (:ok? (principal/verify signer-id tuple sig
                            {:context context :skip-context-wrap? true
                             :allow-v0? (boolean allow-v0?) :pqc-only? (not (boolean allow-v0?))}))))
 
@@ -407,7 +407,7 @@
   "Signs a sociocratic consent ballot `{:vote vote :signature sig-hex}` for `proposal-cid`."
   [privkey voter-pubkey proposal-cid vote]
   (let [tuple (consent-ballot-signing-tuple proposal-cid (normalize-spki-pubkey voter-pubkey) vote)]
-    {:vote vote :signature (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))}))
+    {:vote vote :signature (:sig (principal/prove privkey tuple))}))
 
 (defn verify-consent-round
   "Verifies a constitutional sociocratic consent round (§2.6.1, BIP-026 §1.5 P5.1):
@@ -605,7 +605,7 @@
                       (into (sorted-map)
                             (keep (fn [{:keys [pubkey privkey]}]
                                     (when-let [spki (normalize-spki-pubkey pubkey)]
-                                      [spki (hex-lower (crypto/sign-canonical privkey tuple))])))
+                                      [spki (:sig (principal/prove privkey tuple))])))
                             signers)
                       (map? (:owner-signatures opts)) (:owner-signatures opts))]
      (cond-> base (seq owner-sigs) (assoc :owner-signatures owner-sigs)))))
@@ -721,7 +721,7 @@
         sigs (into (sorted-map)
                    (keep (fn [{:keys [pubkey privkey]}]
                            (when-let [spki (normalize-spki-pubkey pubkey)]
-                             [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                             [spki (:sig (principal/prove privkey tuple))])))
                    root-signers)]
     (assoc base :root-signatures sigs)))
 
@@ -752,7 +752,7 @@
         sigs (into (sorted-map)
                    (keep (fn [{:keys [pubkey privkey]}]
                            (when-let [spki (normalize-spki-pubkey pubkey)]
-                             [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                             [spki (:sig (principal/prove privkey tuple))])))
                    root-signers)]
     (assoc base :root-signatures sigs)))
 

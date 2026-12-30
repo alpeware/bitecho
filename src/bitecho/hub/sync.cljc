@@ -158,12 +158,12 @@
    Returns snapshot with :bitecho/type :chain-state-snapshot, :type :chain-state-snapshot, and :signature hex."
   [snapshot ^bytes validator-privkey-bytes]
   (let [canonical-str (canonical-chain-state-snapshot-str snapshot)
-        sig-bytes (crypto/sign validator-privkey-bytes (fressian/utf8->bytes canonical-str))]
+        sig-hex (:sig (principal/prove validator-privkey-bytes (fressian/utf8->bytes canonical-str)))]
     (assoc snapshot
            :protocol-version common/current-wire-version
            :bitecho/type :chain-state-snapshot
            :type :chain-state-snapshot
-           :signature (basalt/bytes->hex sig-bytes))))
+           :signature sig-hex)))
 
 (defn trusted-validators-for-epoch
   "Pure BIP-026 §1.2 P2.3 (B4) helper: resolves the set of trusted validator public keys
@@ -248,11 +248,10 @@
                       (get snapshot "validator_pubkey"))
           sig (or (:signature snapshot) (get snapshot "signature"))
           canonical-str (canonical-chain-state-snapshot-str snapshot)
-          val-pub-bytes (try (basalt/hex->bytes val-pub) (catch #?(:clj Exception :cljs :default) _ nil))
-          sig-bytes (try (basalt/hex->bytes sig) (catch #?(:clj Exception :cljs :default) _ nil))
-          valid? (and val-pub-bytes sig-bytes
-                      (try (crypto/verify val-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
-                           (catch #?(:clj Exception :cljs :default) _ false)))]
+          canon-payload (dissoc snapshot :signature "signature")
+          valid? (boolean (:ok? (principal/verify-dual-wire
+                                 val-pub canonical-str "bitecho-chain-state-snapshot-v1"
+                                 canon-payload sig)))]
       (if valid?
         (let [raw-escrows (or (:escrows snapshot) (get snapshot "escrows") [])
               escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
@@ -646,11 +645,9 @@
 (defn sign-holder-spend-dac-pop
   "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
   [holder-privkey network-uri nonce holder-pubkey]
-  (str/lower-case
-   (basalt/bytes->hex
-    (crypto/sign-canonical
-     holder-privkey
-     (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)))))
+  (:sig (principal/prove
+         holder-privkey
+         (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey))))
 
 (defn build-spend-dac-claim-request
   "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5).
@@ -834,7 +831,7 @@
      (let [sender (common/normalize-pubkey-hex (:pubkey state))
            ep (long (or (:epoch state) 0))
            signing-payload (canonical-governance-replicate-payload subnet-id op sender ep body)
-           sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes signing-payload))
+           sig-hex (:sig (principal/prove privkey-bytes signing-payload))
            rep-payload {:protocol-version common/current-wire-version
                         :wire-format common/current-wire-format
                         :bitecho/type :governance-replicate
@@ -1158,7 +1155,7 @@
                  b-rcpt-signed (cond
                                  rotated? (attach-event-principal-proof b-rcpt opts)
                                  privkey-bytes (let [c-bytes (fressian/encode-canonical (dissoc b-rcpt :signature "signature"))
-                                                     sig (basalt/bytes->hex (crypto/sign privkey-bytes c-bytes))]
+                                                     sig (:sig (principal/prove privkey-bytes c-bytes))]
                                                  (assoc b-rcpt :signature sig))
                                  :else b-rcpt)
                  rcpt-env (when privkey-bytes
@@ -1254,7 +1251,7 @@
                  claim (if (seq explicit-claim)
                          explicit-claim
                          (let [payload (gov/canonical-bounty-claim-payload bounty-id patch-cid sha256)
-                               m-sig (basalt/bytes->hex (crypto/sign-canonical eff-priv payload))]
+                               m-sig (:sig (principal/prove eff-priv payload))]
                            {:bounty-id bounty-id
                             :patch-bundle-cid patch-cid
                             :reproducible-sha256 sha256
@@ -1290,7 +1287,7 @@
                      settle-rcpt-signed (cond
                                           rotated? (attach-event-principal-proof settle-rcpt opts)
                                           eff-priv (let [c-bytes (fressian/encode-canonical (dissoc settle-rcpt :signature "signature"))
-                                                         sig (basalt/bytes->hex (crypto/sign eff-priv c-bytes))]
+                                                         sig (:sig (principal/prove eff-priv c-bytes))]
                                                      (assoc settle-rcpt :signature sig))
                                           :else settle-rcpt)
                      rcpt-env (when privkey-bytes

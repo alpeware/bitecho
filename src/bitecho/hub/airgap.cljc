@@ -9,6 +9,7 @@
             [bitecho.core.record :as core-record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
@@ -128,6 +129,11 @@
 
     :else []))
 
+(defn canonical-relay-poll-string
+  "Single-source canonical signing string for `bitecho-relay-poll-v1` PoP poll & ack requests."
+  [pk seq-num ts nonce]
+  (str "bitecho-relay-poll-v1|" pk "|" (long (or seq-num 0)) "|" (long (or ts 0)) "|" nonce))
+
 (defn build-ack-request-map
   "Builds an authenticated Proof-of-Possession ack request map signed by privkey-bytes."
   [pubkey-hex ^bytes privkey-bytes ack-seq ack-bseq now-ms]
@@ -135,9 +141,7 @@
         seq-num (long (or ack-seq 0))
         ts (long (or now-ms 0))
         nonce (str "ack-" seq-num "-" (subs pk 0 (min 8 (count pk))) "-" ts)
-        signing-str (str "bitecho-relay-poll-v1|" pk "|" seq-num "|" ts "|" nonce)
-        sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes signing-str))
-        sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))]
+        sig-hex (:sig (principal/prove privkey-bytes (canonical-relay-poll-string pk seq-num ts nonce)))]
     (cond-> {"pubkey" pk
              "ack_seq" seq-num
              "timestamp_ms" ts
@@ -277,9 +281,8 @@
                       (get cmd-map "timestamp_ms") (get cmd-map "timestamp-ms")
                       (:epoch state 0)))
          nonce (str "poll-" since-seq "-" (subs pk 0 (min 8 (count pk))) "-" ts)
-         signing-str (str "bitecho-relay-poll-v1|" pk "|" since-seq "|" ts "|" nonce)
-         sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes signing-str))
-         sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+         signing-str (canonical-relay-poll-string pk since-seq ts nonce)
+         sig-hex (:sig (principal/prove privkey-bytes signing-str))
          eff-subnets (vec (sort (if (fn? subs-fn) (subs-fn state) (or (:subscribed-subnets state) #{}))))
          req {"pubkey" pk
               "since_seq" since-seq

@@ -16,9 +16,8 @@
 (defn create-transfer
   "Creates and signs a transfer using canonical Fressian signing bytes."
   [privkey unsigned-transfer]
-  (let [signature-bytes (crypto/sign-canonical privkey (reduce-kv assoc {} unsigned-transfer))]
-    (map->Transfer (merge (reduce-kv assoc {} unsigned-transfer)
-                          {:signature (vec signature-bytes)}))))
+  (let [m (reduce-kv assoc {} unsigned-transfer)]
+    (map->Transfer (assoc m :signature (vec (basalt/hex->bytes (:sig (principal/prove privkey m))))))))
 
 (defn create-pqc-transfer
   "Creates and signs a transfer with an ML-DSA-65 `:principal-proof` (BIP-032 §2.3)
@@ -107,17 +106,14 @@
              ;; also protects every ledger mutation path under `:require-pqc-identity?`.
              (if (= false (:allow-v0? opts))
                false
-               (let [sender-bytes (if (string? sender)
-                                    (basalt/hex->bytes sender)
-                                    sender)
-                     unsigned-transfer (reduce-kv assoc (sorted-map)
+               (let [unsigned-transfer (reduce-kv assoc (sorted-map)
                                                   (fressian/strip-untrusted-crypto-tags
                                                    (dissoc (reduce-kv assoc {} transfer) :signature)))
                      sig-bytes (if (coll? (:signature transfer))
                                  #?(:clj (byte-array (map byte (:signature transfer)))
                                     :cljs (js/Uint8Array. (clj->js (:signature transfer))))
                                  (:signature transfer))]
-                 (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes))))]
+                 (:ok? (principal/verify sender unsigned-transfer sig-bytes)))))]
 
        (and valid-network-uri? not-retired? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
      (catch #?(:clj Exception :cljs :default) _

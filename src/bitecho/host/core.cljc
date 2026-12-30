@@ -13,9 +13,8 @@
    - `P-HOST-6`: Unified dynamic rolling upgrade pure reducer (single config-pointer advance rolling
      both `:host-target` binpackages and full-node code host-then-node, with atomic combined mechanical
      rollback on failure in either layer and counted `:diagnose` effects)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.core.data :as data]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -135,13 +134,10 @@
 (defn sign-binpkg-artifact
   "Signs a binpkg metadata map with `authority-privkey` (`P-HOST-2`)."
   [authority-privkey pkg-meta]
-  (let [payload (canonical-binpkg-signing-payload pkg-meta)
-        sig (crypto/sign-canonical authority-privkey payload)
-        sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
-    (assoc pkg-meta
-           :sha256-cid (schema/normalize-hex (:sha256-cid pkg-meta))
-           :signer-pubkey (schema/normalize-hex (:signer-pubkey pkg-meta))
-           :signature sig-hex)))
+  (assoc pkg-meta
+         :sha256-cid (schema/normalize-hex (:sha256-cid pkg-meta))
+         :signer-pubkey (schema/normalize-hex (:signer-pubkey pkg-meta))
+         :signature (:sig (principal/prove authority-privkey (canonical-binpkg-signing-payload pkg-meta)))))
 
 (defn verify-binpkg-artifact
   "Fail-closed `.gpkg.tar` package verifier (`P-HOST-2`, `Rule 5`):
@@ -161,14 +157,7 @@
                                                    [])))
         auth-ok? (and (some? signer)
                       (or (empty? trusted) (contains? trusted signer)))
-        sig-ok? (boolean
-                 (when (and (some? signer) (some? sig))
-                   (try
-                     (crypto/verify-canonical
-                      (basalt/hex->bytes signer)
-                      (canonical-binpkg-signing-payload pkg-meta)
-                      (basalt/hex->bytes sig))
-                     (catch #?(:clj Exception :cljs :default) _ false))))]
+        sig-ok? (boolean (and signer sig (:ok? (principal/verify signer (canonical-binpkg-signing-payload pkg-meta) sig))))]
     (if (and hash-ok? auth-ok? sig-ok?)
       {:ok? true
        :cid actual-cid

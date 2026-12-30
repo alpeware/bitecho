@@ -7,6 +7,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.errors.core :as errors]
@@ -331,6 +332,11 @@
        (long (or epoch 0)) "|"
        (or dac-id "")))
 
+(defn canonical-p2p-hub-relay-string
+  "Single-source canonical signing string for `:p2p-hub-relay` wire envelopes."
+  [sub-id norm-sender norm-target sid]
+  (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid))
+
 (defn build-p2p-hub-relay-envelope
   "Builds a zero-burn signed `:p2p-hub-relay` envelope allowing a P2P hub (such as Nexus)
    to forward an opaque end-to-end sealed session envelope (`:sealed-envelope`) to `:target-pubkey`
@@ -340,9 +346,8 @@
         norm-target (common/normalize-pubkey-hex target-pubkey)
         sub-id (str (or subnet-id (:subnet-id sealed-envelope) "global"))
         sid (str (or session-id ""))
-        canonical-str (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid)
-        sig-bytes (crypto/sign sender-privkey (fressian/utf8->bytes canonical-str))
-        sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+        canonical-str (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
+        sig-hex (:sig (principal/prove sender-privkey (fressian/utf8->bytes canonical-str)))
         payload {:protocol-version common/current-wire-version
                  :wire-format common/current-wire-format
                  :subnet-id sub-id
@@ -1181,8 +1186,7 @@
                    (let [msg-id (compute-broadcast-msg-id sub-id sender next-seq text)
                          dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
                          sig-str (canonical-broadcast-str sub-id sender next-seq msg-id text epoch dac-id)
-                         sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes sig-str))
-                         sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+                         sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
                          ;; N-1 wire invariant: ZERO route metadata inside signed wire payload
                          payload (cond-> {:protocol-version common/current-wire-version
                                           :wire-format common/current-wire-format
@@ -1289,8 +1293,7 @@
    (when privkey-bytes
      (let [seen-vec (vec (sort (or seen-seqs [])))
            ack-sign-bytes (compute-ack-sign-bytes session-id contiguous-ack-seq msg-seq seen-vec rollback-opts)
-           sig (crypto/sign privkey-bytes ack-sign-bytes)
-           sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
+           sig-hex (:sig (principal/prove privkey-bytes ack-sign-bytes))
            sess (get-in state [:sessions session-id])
            p2p-open? (true? (get-in sess [:p2p :connected?]))
            burn-amt (if p2p-open? 0 100)
@@ -1352,10 +1355,7 @@
                        fp (str (or (:fingerprint msg) ""))
                        epoch (long (or (:epoch msg) 0))
                        sig-str (canonical-p2p-signal-str :offer sid (:sender msg) (:recipient msg) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                       sender-pub (try (basalt/hex->bytes (:sender msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                       sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                       sig-valid? (and sender-pub sig-bytes
-                                       (crypto/verify sender-pub (fressian/utf8->bytes sig-str) sig-bytes))]
+                       sig-valid? (boolean (:ok? (principal/verify (:sender msg) (fressian/utf8->bytes sig-str) (:signature msg))))]
                    (if-not sig-valid?
                      (let [diag-evt {"event" "p2p-signaling-rejected"
                                      "type" (name (or (:type msg) :unknown))
@@ -1411,8 +1411,7 @@
                                local-fp (str (or (get-in session [:p2p :local-fingerprint]) (:fingerprint state) ""))
                                ep (effective-session-wire-epoch state session)
                                ans-sig-str (canonical-p2p-signal-str :answer sid (:pubkey state) (:sender msg) tr cands ice-u ice-p local-fp ep answer-seq)
-                               ans-sig-bytes (when effective-sk (crypto/sign effective-sk (fressian/utf8->bytes ans-sig-str)))
-                               ans-sig-hex (when ans-sig-bytes (if (string? ans-sig-bytes) ans-sig-bytes (basalt/bytes->hex ans-sig-bytes)))
+                               ans-sig-hex (when effective-sk (:sig (principal/prove effective-sk (fressian/utf8->bytes ans-sig-str))))
                                answer-payload (when ans-sig-hex
                                                 {:protocol-version common/current-wire-version
                                                  :wire-format common/current-wire-format
@@ -1556,10 +1555,7 @@
                       fp (str (or (:fingerprint msg) ""))
                       epoch (long (or (:epoch msg) 0))
                       sig-str (canonical-p2p-signal-str :answer sid (:sender msg) (:recipient msg) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                      sender-pub (try (basalt/hex->bytes (:sender msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                      sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                      sig-valid? (and sender-pub sig-bytes
-                                      (crypto/verify sender-pub (fressian/utf8->bytes sig-str) sig-bytes))]
+                      sig-valid? (boolean (:ok? (principal/verify (:sender msg) (fressian/utf8->bytes sig-str) (:signature msg))))]
                   (if-not sig-valid?
                     (let [diag-evt {"event" "p2p-signaling-rejected"
                                     "type" (name (or (:type msg) :unknown))
@@ -1756,11 +1752,11 @@
                                  norm-target (common/normalize-pubkey-hex (:target-pubkey m))
                                  sub-id (str (or (:subnet-id m) (:subnet-id state) "global"))
                                  sid (str (or (:session-id m) ""))
-                                 canonical-str (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid)
-                                 sender-pub (try (basalt/hex->bytes norm-sender) (catch #?(:clj Exception :cljs :default) _ nil))
-                                 sig-bytes (try (basalt/hex->bytes (:signature m)) (catch #?(:clj Exception :cljs :default) _ nil))]
-                             (boolean (and sender-pub sig-bytes
-                                           (crypto/verify sender-pub (fressian/utf8->bytes canonical-str) sig-bytes)))))
+                                 canonical-str (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
+                                 canon-payload {:subnet-id sub-id :sender norm-sender :target-pubkey norm-target :session-id sid}]
+                             (boolean (:ok? (principal/verify-dual-wire
+                                             norm-sender canonical-str "bitecho-p2p-hub-relay-v1"
+                                             canon-payload (:signature m))))))
            [st-def decision effs]
            (defense/evaluate-zero-burn-relay-frame
             def-st
@@ -1852,13 +1848,13 @@
    Wave 20B Northstar S2 single-source trust consolidation)."
   [sender-pub sender-priv sid]
   (let [norm-sender (common/normalize-pubkey-hex sender-pub)
-        sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
-        sig-bytes (crypto/sign sender-priv (fressian/utf8->bytes sig-str))]
+        sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
+        sig-hex (:sig (principal/prove sender-priv (fressian/utf8->bytes sig-str)))]
     {:bitecho/type :p2p-link-bind
      :type :p2p-link-bind
      :sender norm-sender
      :session-id sid
-     :signature (fressian/bytes->hex sig-bytes)}))
+     :signature sig-hex}))
 
 (defn verify-p2p-link-bind
   "Canonical `:p2p-link-bind` wire message signature verifier (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
@@ -1875,11 +1871,11 @@
     (try
       (let [norm-sender (common/normalize-pubkey-hex (:sender msg))
             sid (:session-id msg)
-            sig-str (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid)
-            pub-bytes (basalt/hex->bytes norm-sender)
-            sig-bytes (basalt/hex->bytes (:signature msg))]
-        (boolean (and pub-bytes sig-bytes
-                      (crypto/verify pub-bytes (fressian/utf8->bytes sig-str) sig-bytes))))
+            sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
+            canon-payload {:sender norm-sender :session-id sid}]
+        (boolean (:ok? (principal/verify-dual-wire
+                        norm-sender sig-str "bitecho-p2p-link-bind-v1"
+                        canon-payload (:signature msg)))))
       (catch #?(:clj Exception :cljs :default) _ false))))
 
 (defn handle-wire-p2p-link-bind
@@ -1988,11 +1984,17 @@
                dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
                expected-msg-id (compute-broadcast-msg-id sub-id norm-sender seq-num text)
                sig-str (canonical-broadcast-str sub-id norm-sender seq-num msg-id text epoch dac-id)
-               sender-pub (try (basalt/hex->bytes norm-sender) (catch #?(:clj Exception :cljs :default) _ nil))
-               sig-bytes (try (basalt/hex->bytes raw-sig) (catch #?(:clj Exception :cljs :default) _ nil))
+               canon-payload {:subnet-id sub-id
+                              :sender norm-sender
+                              :seq seq-num
+                              :msg-id msg-id
+                              :text text
+                              :epoch epoch
+                              :dac-id (or dac-id "")}
                sig-valid? (and (= msg-id expected-msg-id)
-                               sender-pub sig-bytes
-                               (crypto/verify sender-pub (fressian/utf8->bytes sig-str) sig-bytes))
+                               (boolean (:ok? (principal/verify-dual-wire
+                                               norm-sender sig-str "bitecho-broadcast-v1"
+                                               canon-payload raw-sig))))
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))
                dac-check (when (and sig-valid? (map? wire-dac))

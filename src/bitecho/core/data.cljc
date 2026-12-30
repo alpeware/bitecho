@@ -531,8 +531,7 @@
   [authority-privkey pointer]
   (let [canon (canonical-pointer-map pointer)
         payload (canonical-pointer-signing-payload canon)
-        sig-bytes (crypto/sign-canonical authority-privkey payload)
-        sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))]
+        sig-hex (:sig (principal/prove authority-privkey payload))]
     (assoc canon :pointer/sig (str/lower-case sig-hex))))
 
 (defn create-pop-proof
@@ -552,9 +551,9 @@
                 norm-target
                 norm-agent
                 (or norm-prev "")]
-         pop-sig (basalt/bytes->hex (crypto/sign-canonical agent-privkey tuple))
+         pop-sig (:sig (principal/prove agent-privkey tuple))
          rot-sig (when (and (:prev-privkey opts) norm-prev)
-                   (basalt/bytes->hex (crypto/sign-canonical (:prev-privkey opts) tuple)))]
+                   (:sig (principal/prove (:prev-privkey opts) tuple)))]
      (cond-> {:proof/type :pop
               :agent-pubkey norm-agent
               :pop-sig (str/lower-case pop-sig)}
@@ -595,14 +594,14 @@
          sigs (into (sorted-map)
                     (keep (fn [{:keys [pubkey privkey]}]
                             (when-let [pk (normalize-spki-hex pubkey)]
-                              [pk (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
+                              [pk (:sig (principal/prove privkey tuple))])))
                     signer-maps)
          incoming-pops (when (seq (:incoming-signers opts))
                          (into (sorted-map)
                                (keep (fn [{:keys [pubkey privkey]}]
                                        (when-let [pk (normalize-spki-hex pubkey)]
                                          (let [pt ["bitecho-pointer-incoming-pop-v2" (str subnet) (str path) (long seq-num) pk]]
-                                           [pk (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey pt)))]))))
+                                           [pk (:sig (principal/prove privkey pt))]))))
                                (:incoming-signers opts)))]
      (cond-> {:proof/type :directory-entity
               :owner-threshold (long owner-threshold)
@@ -618,7 +617,7 @@
         sigs (into {}
                    (map (fn [{:keys [pubkey privkey]}]
                           (let [pk (normalize-spki-hex pubkey)
-                                s (basalt/bytes->hex (crypto/sign-canonical privkey tuple))]
+                                s (:sig (principal/prove privkey tuple))]
                             [pk (str/lower-case s)])))
                    signer-maps)]
     {:proof/type :quorum
@@ -628,6 +627,11 @@
   "Matches a Pointer `:pointer/path` against a policy ACL `:pattern` (delegates to `bitecho.core.grant/match-path-pattern`)."
   [pattern path]
   (grant/match-path-pattern pattern path))
+
+(defn canonical-p2p-link-bind-string
+  "Single-source canonical signing string for `:p2p-link-bind` wire envelopes."
+  [norm-sender sid]
+  (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid))
 
 (defn canonical-dac-string
   "Canonical signing string for a `bitecho-dac-v1` delegation/anchor DAC:
@@ -643,7 +647,7 @@
           sorted-scopes (when (sequential? raw-scopes)
                           (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))]
       (when (and anchor-pk agent-pk (seq sorted-scopes))
-        (str "bitecho-dac-v1|" anchor-pk "|" agent-pk "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))))))
+        (grant/format-dac-v1-signing-str anchor-pk agent-pk iss-ep exp-ep max-spend sorted-scopes)))))
 
 (defn canonical-dac-id
   "Canonical `dac_id` for a `bitecho-dac-v1` DAC: lowercase hex SHA-256 of `(canonical-dac-string dac)`."
@@ -920,14 +924,15 @@
               verify-entry (fn [sid t s]
                              (cond
                                (map? s)
-                               (let [ver (principal/verify-principal-proof
-                                          sid (crypto/canonical-signing-bytes t) s
-                                          (pqc/default-mldsa65-provider)
-                                          {:context :pointer :allow-v0? allow-v0?})]
+                               (let [ver (principal/verify
+                                          sid t s
+                                          {:context :pointer
+                                           :allow-v0? allow-v0?
+                                           :dsa-provider (pqc/default-mldsa65-provider)})]
                                  (and (true? (:ok? ver))
                                       (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
                                (and allow-v0? (string? s) (not (str/starts-with? sid "echp1")))
-                               (boolean (crypto/verify-canonical sid t s))
+                               (boolean (:ok? (principal/verify sid t s)))
                                :else false))
               ;; F7: Strictly use ACL-verified prior owners & threshold, never untrusted proof-claimed owners
               allowed (set (keep norm-signer (:signers acl-res)))
@@ -985,11 +990,11 @@
             (or (nil? agent-pub) (str/blank? (str pop-sig)) (nil? target))
             {:ok? false :error :malformed-pop-proof}
 
-            (not (crypto/verify-canonical agent-pub tuple pop-sig))
+            (not (:ok? (principal/verify agent-pub tuple pop-sig)))
             {:ok? false :error :invalid-pop-signature}
 
             (and prev-pub (not (and (string? rot-sig)
-                                    (crypto/verify-canonical prev-pub tuple rot-sig))))
+                                    (:ok? (principal/verify prev-pub tuple rot-sig)))))
             {:ok? false :error :invalid-rotation-signature}
 
             :else
@@ -1004,9 +1009,8 @@
                      (str (:pointer/path pointer))
                      (long (:pointer/seq pointer 0))
                      (or target "tombstone")]
-              msg-bytes (crypto/canonical-signing-bytes tuple)
               res (principal/verify-threshold
-                   (:signers acl-res) msg-bytes sigs threshold
+                   (:signers acl-res) tuple sigs threshold
                    {:context :pointer
                     :allow-v0? allow-v0?
                     :pqc-only? (not allow-v0?)
@@ -1323,12 +1327,13 @@
                               :diagnose {:fx/type :fx/diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
 
                              (and pqc-sig-alg? (map? principal-proof))
-                             (let [ver (principal/verify-principal-proof
+                             (let [ver (principal/verify
                                         auth
-                                        (crypto/canonical-signing-bytes payload)
+                                        payload
                                         principal-proof
-                                        (or (:dsa-provider ctx) (pqc/default-mldsa65-provider))
-                                        {:context :pointer :allow-v0? false})
+                                        {:context :pointer
+                                         :allow-v0? false
+                                         :dsa-provider (or (:dsa-provider ctx) (pqc/default-mldsa65-provider))})
                                    alg-matches? (and (:ok? ver)
                                                      (= sig-alg (:signer-alg ver))
                                                      (principal/pqc-signer-alg? (:signer-alg ver)))
@@ -1373,7 +1378,7 @@
                               :error :pqc-downgrade-rejected
                               :diagnose {:fx/type :fx/diagnose :reason :pqc-downgrade-rejected}}
 
-                             (not (crypto/verify-canonical auth payload sig))
+                             (not (:ok? (principal/verify auth payload sig)))
                              {:ok? false :error :invalid-pointer-signature}
 
                              :else
@@ -1393,9 +1398,9 @@
                                                                      (string? pk-sig-hex)
                                                                      (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
                                                                      (= 128 (count pk-sig-hex))
-                                                                     (boolean (crypto/verify auth
-                                                                                             (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
-                                                                                             pk-sig-hex)))
+                                                                     (boolean (:ok? (principal/verify auth
+                                                                                                      (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
+                                                                                                      pk-sig-hex))))
                                                        dsa-pk-b (when bind-ok?
                                                                   (try (fressian/hex->bytes dsa-pk-hex)
                                                                        (catch #?(:clj Throwable :cljs :default) _ nil)))
@@ -1407,7 +1412,7 @@
                                                        res (when (and dsa-pk-b dsa-sig-b)
                                                              (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
                                                                                  dsa-pk-b
-                                                                                 (crypto/canonical-signing-bytes payload)
+                                                                                 (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
                                                                                  dsa-sig-b))]
                                                    (boolean (:ok? res))))]
                                    (if-not pqc-ok?
@@ -1420,7 +1425,7 @@
                                          (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (schema/normalize-hex (:pointer/mldsa65-pk pointer)))
                                                isig (when ipk (schema/normalize-hex (:pointer/mldsa65-pk-sig pointer)))
                                                ibind? (and ipk isig (= (* 2 pqc/mldsa65-pk-bytes) (count ipk)) (= 128 (count isig))
-                                                           (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig)))]
+                                                           (boolean (:ok? (principal/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig))))]
                                            {:ok? true
                                             :principal-type (:principal-type acl-res)
                                             :pointer (cond-> (assoc canon :pointer/sig (schema/normalize-hex sig))
@@ -1438,7 +1443,7 @@
   (and norm-auth64 (string? dsa-pk-hex) (string? pk-sig-hex)
        (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
        (= 128 (count pk-sig-hex))
-       (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex))))
+       (boolean (:ok? (principal/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex)))))
 
 (defn pointer-inline-mldsa65-binding-valid?
   "Bug B4: Fail-closed verifier proving an unrotated single-authority Ed25519 pointer's inline
@@ -1479,7 +1484,7 @@
         auth-spki (kp/pubkey-hex->spki-hex auth-raw64)
         canon (canonical-pointer-map (assoc pointer :pointer/authority auth-spki))
         payload (canonical-pointer-signing-payload canon)
-        payload-bytes (crypto/canonical-signing-bytes payload)
+        payload-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
         hyb-sig (kp/sign-hybrid hybrid-provider payload-bytes)
         hyb-pk (kp/hybrid-public-key hybrid-provider)
         _ (when-not (:ok? hyb-sig)
@@ -1815,7 +1820,7 @@
            sig (:pointer/sig ptr)
            canon (canonical-pointer-map ptr)
            payload (canonical-pointer-signing-payload canon)]
-       (if-not (and (string? auth) (string? sig) (crypto/verify-canonical auth payload sig))
+       (if-not (and (string? auth) (string? sig) (:ok? (principal/verify auth payload sig)))
          {:ok? false :error :invalid-pointer-signature}
          (let [actual-leaf (merkle-leaf-hash ptr)
                proof-leaf (schema/normalize-hex (:leaf-hash proof))]

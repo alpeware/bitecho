@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
@@ -307,58 +308,13 @@
 (defn bounty-claim-message
   "Constructs the canonical signing payload string for a 3-of-3 bounty settlement claim (`BIP-005` / `D31.5`)."
   [bounty-id bip-cid patch-cid builder-pubkey auditor-pubkey]
-  (str "bitecho-bounty-claim-v1|"
-       bounty-id "|"
-       bip-cid "|"
-       patch-cid "|"
-       builder-pubkey "|"
-       auditor-pubkey))
+  (puzzle-ops/bounty-claim-message bounty-id bip-cid patch-cid builder-pubkey auditor-pubkey))
 
 (def ^{:doc "Canonical ChiaLisp-style SCI puzzle source for 3-of-3 heterogeneous bounty settlement
              (maintainer + builder + auditor distinct signers, 85/15 net-pool split + protocol take,
              and post-timeout maintainer refund) (`BIP-005` / `D31.5`)."}
   canonical-bounty-puzzle-source
-  "(fn [env solution]
-     (let [mode (:mode solution)
-           gross (:amount env)
-           m-pk (or (:maintainer env) (:payer env))]
-       (cond
-         (= mode :settle)
-         (let [b-pk (:builder solution)
-               a-pk (:auditor solution)
-               patch-cid (:patch-cid solution)
-               claim-msg (str \"bitecho-bounty-claim-v1|\"
-                              (:bounty-id env) \"|\"
-                              (:bip-cid env) \"|\"
-                              patch-cid \"|\"
-                              b-pk \"|\"
-                              a-pk)
-               distinct-3? (and (string? m-pk) (string? b-pk) (string? a-pk)
-                                (not= m-pk b-pk)
-                                (not= m-pk a-pk)
-                                (not= b-pk a-pk))
-               sigs-ok? (and distinct-3?
-                             (verify-sig m-pk claim-msg (:maintainer-sig solution))
-                             (verify-sig b-pk claim-msg (:builder-sig solution))
-                             (verify-sig a-pk claim-msg (:auditor-sig solution)))]
-           (if sigs-ok?
-             (let [take-bps (min 10000 (max 0 (:take-bps env 50)))
-                   builder-bps (min 10000 (max 0 (:builder-bps env 8500)))
-                   take-amt (if (pos? gross)
-                              (min gross (max 1 (quot (* gross take-bps) 10000)))
-                              0)
-                   net-pool (- gross take-amt)
-                   b-amt (quot (* net-pool builder-bps) 10000)
-                   a-amt (- net-pool b-amt)]
-               [[:release b-amt b-pk]
-                [:release a-amt a-pk]])
-             false))
-
-         (= mode :refund)
-         [{:type :assert-epoch-gte :epoch (:timeout-epoch env)}
-          {:type :refund :receiver m-pk :amount gross}]
-
-         :else false)))")
+  (str "" puzzle-ops/canonical-bounty-puzzle-source))
 
 (def ^{:doc "Delayed canonical CID calculation for canonical-bounty-puzzle-source."}
   canonical-bounty-puzzle-cid
@@ -421,13 +377,7 @@
                    (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))))
         sig-fn (fn [pubkey-hex msg-data sig-hex]
                  (step! 20)
-                 (try
-                   (let [bs (cond
-                              (fressian/bytes? msg-data) msg-data
-                              (string? msg-data) (fressian/utf8->bytes msg-data)
-                              :else (fressian/encode-canonical msg-data))]
-                     (boolean (crypto/verify pubkey-hex bs sig-hex)))
-                   (catch #?(:clj Throwable :cljs :default) _ false)))
+                 (boolean (:ok? (principal/verify pubkey-hex msg-data sig-hex))))
         sla-verify-fn (fn [oracle-pubkey att]
                         (step! 25)
                         (try
@@ -436,19 +386,19 @@
                                 att-seq (long (or (:vault-seq att) -1))
                                 score-bps (long (or (:score-bps att) -1))
                                 sig (:signature att)
-                                net-uri (str (or (:network-uri norm-env) ""))
-                                gen-cid (str (or (:network-genesis-cid norm-env) ""))
-                                vid (str (or (:vault-id att) (:vault-id norm-env) ""))
+                                net-uri (str (:network-uri norm-env))
+                                gen-cid (str (:network-genesis-cid norm-env))
+                                vid (str (or (:vault-id att) (:vault-id norm-env)))
                                 tuple (if (some? (:metric-id att))
                                         ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep (str (:metric-id att)) score-bps]
                                         ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep score-bps])]
                             (boolean
                              (and (map? att)
-                                  (= vid (str (or (:vault-id norm-env) "")))
+                                  (= vid (str (:vault-id norm-env)))
                                   (= att-seq (long (or (:vault-seq norm-env) -2)))
                                   (<= 0 score-bps 10000)
                                   (string? sig)
-                                  (crypto/verify-canonical pk (fressian/encode-canonical tuple) sig))))
+                                  (:ok? (principal/verify pk (fressian/encode-canonical tuple) sig)))))
                           (catch #?(:clj Throwable :cljs :default) _ false)))
         verdict-verify-fn (fn
                             ([verifier-pubkey sig-hex]
@@ -672,19 +622,10 @@
                       (recur (rest rem) out-conds)))
 
                   :assert-sig
-                  (let [pk (:pubkey c)
-                        sig (:signature c)
-                        raw-msg (or (:message c) (:msg c))
-                        bs (cond
-                             (fressian/bytes? raw-msg) raw-msg
-                             (string? raw-msg) (fressian/utf8->bytes (str raw-msg))
-                             :else (fressian/encode-canonical raw-msg))
-                        valid-sig? (try
-                                     (boolean (and (string? pk) (string? sig) (crypto/verify pk bs sig)))
-                                     (catch #?(:clj Throwable :cljs :default) _ false))]
-                    (if-not valid-sig?
-                      {:valid? false :error :invalid-signature-condition}
-                      (recur (rest rem) out-conds)))
+                  (if-not (and (string? (:pubkey c)) (string? (:signature c))
+                               (:ok? (principal/verify (:pubkey c) (or (:message c) (:msg c)) (:signature c))))
+                    {:valid? false :error :invalid-signature-condition}
+                    (recur (rest rem) out-conds))
 
                   :assert-verdict
                   (let [env-eid (or (:escrow-id env-ctx) (:intent-id env-ctx))

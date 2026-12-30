@@ -165,7 +165,7 @@
     false
     (case key-type
       :ed25519
-      (boolean (crypto/verify-canonical spki-hex assertion-tuple sig-hex))
+      (boolean (:ok? (principal/verify spki-hex assertion-tuple sig-hex)))
 
       :ec2-p256
       (try
@@ -795,7 +795,7 @@
                    att-sig (if chain
                              (let [sb (.sign nc "sha256" (js/Buffer.from signed-data) (:leaf-priv chain))]
                                (js/Uint8Array. (.-buffer sb) (.-byteOffset sb) (.-byteLength sb)))
-                             (crypto/sign hw-privkey signed-data))
+                             (fressian/hex->bytes (:sig (principal/prove hw-privkey signed-data))))
                    x5c-ders [leaf-der root-der]
                    root-fp (cert-sha256-fingerprint root-der)])
         att-obj-bytes (cbor/encode {"fmt" eff-fmt
@@ -804,10 +804,10 @@
                                                "sig" att-sig
                                                "x5c" x5c-ders}})
         assertion-tuple ["bitecho-faucet-assertion-v1" (str network-uri) (str nonce) derived-cred-hash]
-        assertion-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical hw-privkey assertion-tuple)))
+        assertion-sig (:sig (principal/prove hw-privkey assertion-tuple))
         pop-sig (when (and claimant-privkey cl-spki)
                   (let [pop-tuple ["bitecho-faucet-claimant-pop-v1" (str network-uri) (str nonce) cl-spki]]
-                    (str/lower-case (basalt/bytes->hex (crypto/sign-canonical claimant-privkey pop-tuple)))))]
+                    (:sig (principal/prove claimant-privkey pop-tuple))))]
     {:trusted-root-fingerprint root-fp
      :credential-id-hash derived-cred-hash
      :attestation (cond-> {:attestation-object-hex (str/lower-case (basalt/bytes->hex att-obj-bytes))
@@ -825,12 +825,13 @@
                                     (get-in opts [:config :require-pqc-identity?]))))]
     (cond
       (and (map? sig-or-proof) (string? claimant-id))
-      (let [ver (principal/verify-principal-proof
+      (let [ver (principal/verify
                  claimant-id
-                 (crypto/canonical-signing-bytes pop-tuple)
+                 pop-tuple
                  sig-or-proof
-                 (pqc/default-mldsa65-provider)
-                 {:context :tx :allow-v0? allow-v0?})]
+                 {:context :tx
+                  :allow-v0? allow-v0?
+                  :dsa-provider (pqc/default-mldsa65-provider)})]
         (and (true? (:ok? ver))
              (or allow-v0?
                  (principal/pqc-signer-alg? (:signer-alg ver)))))
@@ -840,7 +841,7 @@
            (not (str/blank? sig-or-proof))
            (string? claimant-id)
            (not (str/starts-with? (str/lower-case claimant-id) "echp1")))
-      (boolean (crypto/verify-canonical claimant-id pop-tuple sig-or-proof))
+      (boolean (:ok? (principal/verify claimant-id pop-tuple sig-or-proof)))
 
       :else false)))
 
@@ -1253,7 +1254,7 @@
                 (:commitment base)
                 (:amount base)
                 (:issued-epoch base)]
-         sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical treasury-privkey tuple)))]
+         sig (:sig (principal/prove treasury-privkey tuple))]
      (assoc base :issuer-sig sig))))
 
 (defn redeem-blinded-voucher
@@ -1294,12 +1295,13 @@
                 proof (:issuer-principal-proof voucher)]
             (not (cond
                    (map? proof)
-                   (let [ver (principal/verify-principal-proof
+                   (let [ver (principal/verify
                               issuer
-                              (crypto/canonical-signing-bytes tuple)
+                              tuple
                               proof
-                              (pqc/default-mldsa65-provider)
-                              {:context :tx :allow-v0? allow-v0?})]
+                              {:context :tx
+                               :allow-v0? allow-v0?
+                               :dsa-provider (pqc/default-mldsa65-provider)})]
                      (and (true? (:ok? ver))
                           (or allow-v0?
                               (principal/pqc-signer-alg? (:signer-alg ver)))))
@@ -1307,7 +1309,7 @@
                    (and allow-v0?
                         (string? (:issuer-sig voucher))
                         (not (str/starts-with? issuer "echp1")))
-                   (crypto/verify-canonical issuer tuple (:issuer-sig voucher))
+                   (boolean (:ok? (principal/verify issuer tuple (:issuer-sig voucher))))
 
                    :else false))))
       {:ok? false :error :invalid-voucher-signature :state (fx/record-diag state :invalid-voucher-signature)
@@ -1496,10 +1498,10 @@
 
        (or (not (string? pop-sig))
            (str/blank? pop-sig)
-           (not (crypto/verify-canonical
-                 holder-pk
-                 (hub-sync/holder-spend-dac-pop-tuple net-uri nonce holder-pk)
-                 pop-sig)))
+           (not (:ok? (principal/verify
+                       holder-pk
+                       (hub-sync/holder-spend-dac-pop-tuple net-uri nonce holder-pk)
+                       pop-sig))))
        (fail! (update state :challenges dissoc nonce) :invalid-holder-pop "invalid-holder-pop-signature")
 
        :else
@@ -1629,7 +1631,7 @@
                              :max-per-epoch-bps bps
                              :issued-epoch cur-ep
                              :expires-epoch exp-ep})
-                     sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign-canonical treasury-sk tuple)))
+                     sig-hex (:sig (principal/prove treasury-sk tuple))
                      vault-payload {:type :vault-spend-dac-issue
                                     :dac-id dac-id
                                     :vault-id vault-id

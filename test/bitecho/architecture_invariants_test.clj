@@ -48,7 +48,7 @@
    BIP-068 Wave 2A: legacy-kind-maps 207->0, legacy-effect-shapes 422->215;
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
-  {:max-zero-caller-primitives 2
+  {:max-zero-caller-primitives 0
    :max-mutable-cells 167
    :max-effect-executors-broad 10
    :max-legacy-effect-shapes 31
@@ -65,8 +65,8 @@
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0
    :max-unbounded-wire-decodes 0
-   :max-raw-signing-calls 235
-   :max-pipe-signing-strings 59
+   :max-raw-signing-calls 32
+   :max-pipe-signing-strings 46
    :max-legacy-adapter-bypass 0
    :max-revocation-stores 19
    :max-domain-fns-in-config 0

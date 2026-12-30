@@ -74,8 +74,7 @@
         canon-vec (canonical-audit-record-payload base)
         rec-hash (sha256-hex canon-vec)
         sig-hex (if privkey
-                  (let [s (crypto/sign-canonical privkey canon-vec)]
-                    (str/lower-case (if (string? s) s (basalt/bytes->hex s))))
+                  (:sig (principal/prove privkey canon-vec))
                   (sha256-hex ["system-audit-sig" rec-hash]))]
     (assoc base
            :record-hash rec-hash
@@ -133,10 +132,7 @@
                        (or (= 64 (count signer)) (= 88 (count signer)))
                        (re-matches #"^[0-9a-fA-F]+$" signer))
                   (try
-                    (crypto/verify-canonical
-                     (basalt/hex->bytes signer)
-                     canon-vec
-                     (basalt/hex->bytes sig))
+                    (boolean (:ok? (principal/verify signer canon-vec sig)))
                     (catch #?(:clj Exception :cljs :default) _ false))
 
                   :else
@@ -534,9 +530,7 @@
 (defn sign-code-pointer
   "Signs a code pointer `{:target-cid :ratified-bip-cid :authority-pubkey}` with `authority-privkey`."
   [authority-privkey code-ptr]
-  (let [payload (canonical-code-pointer-signing-payload code-ptr)
-        sig (crypto/sign-canonical authority-privkey payload)]
-    (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))))
+  (:sig (principal/prove authority-privkey (canonical-code-pointer-signing-payload code-ptr))))
 
 (defn verify-and-stage-code-switch
   "Pure function (`P-DEPLOY-2`): verifies content-addressed artifact SHA-256 equals `target-cid`
@@ -564,13 +558,13 @@
                  (when (and norm-target norm-bip norm-auth
                             (string? pointer-sig) (not (str/blank? pointer-sig)))
                    (try
-                     (crypto/verify-canonical
-                      (basalt/hex->bytes norm-auth)
-                      (canonical-code-pointer-signing-payload
-                       {:target-cid norm-target
-                        :ratified-bip-cid norm-bip
-                        :authority-pubkey norm-auth})
-                      (basalt/hex->bytes pointer-sig))
+                     (boolean (:ok? (principal/verify
+                                     norm-auth
+                                     (canonical-code-pointer-signing-payload
+                                      {:target-cid norm-target
+                                       :ratified-bip-cid norm-bip
+                                       :authority-pubkey norm-auth})
+                                     pointer-sig)))
                      (catch #?(:clj Exception :cljs :default) _ false))))]
     (if (and hash-ok? bip-ok? auth-ok? sig-ok?)
       (let [cur-ep (schema/long0 (:epoch state))
@@ -1193,9 +1187,8 @@
   (let [payload (canonical-genesis-reset-payload reset-spec)
         sigs (into (sorted-map)
                    (map (fn [{:keys [pubkey privkey]}]
-                          (let [pk (schema/normalize-hex pubkey)
-                                s (crypto/sign-canonical privkey payload)]
-                            [pk (str/lower-case (if (string? s) s (basalt/bytes->hex s)))])))
+                          [(schema/normalize-hex pubkey)
+                           (:sig (principal/prove privkey payload))]))
                    signer-maps)]
     (assoc reset-spec
            :policy-theta (or (:policy-theta reset-spec) config/ratified-theta-star)
@@ -1217,15 +1210,14 @@
              spec (assoc reset-spec
                          :author-pubkey ms-pid
                          :policy-theta (or (:policy-theta reset-spec) config/ratified-theta-star))
-             payload-bytes (crypto/canonical-signing-bytes (canonical-genesis-reset-payload spec))
+             payload-vec (canonical-genesis-reset-payload spec)
              member-results (mapv (fn [m]
-                                    (principal/sign-principal-proof
+                                    (principal/prove
                                      {:signer-alg :mldsa65
                                       :signer-pk (or (:signer-pk m) (:pk m))
-                                      :signer-sk (or (:signer-sk m) (:sk m))
-                                      :context :pointer}
-                                     payload-bytes
-                                     dsa-provider))
+                                      :signer-sk (or (:signer-sk m) (:sk m))}
+                                     payload-vec
+                                     {:context :pointer :dsa-provider dsa-provider}))
                                   member-signers)
              first-err (first (remove :ok? member-results))]
          (if first-err
@@ -1301,7 +1293,7 @@
         (if has-pqc-proof?
           (let [author (schema/normalize-hex (:author-pubkey reset-pointer))
                 req-thresh (max 2 (state-root/required-deploy-threshold (assoc state :deploy-channel :active)))
-                payload-bytes (crypto/canonical-signing-bytes payload)
+                payload-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
                 r (state-root/verify-deploy-proof-or-sig
                    trusted revoked author payload-bytes
                    {:principal-proof (:principal-proof reset-pointer)

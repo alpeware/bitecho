@@ -549,10 +549,9 @@
      (str (or dac-id ""))]))
 
 (defn sign-encrypted-broadcast-envelope
-  "Signs an outer `:p2p-encrypted-broadcast` envelope via `crypto/sign-canonical` (returns lowercase hex)."
+  "Signs an outer `:p2p-encrypted-broadcast` envelope via `principal/prove` (returns lowercase hex)."
   [privkey envelope]
-  (let [sig (crypto/sign-canonical privkey (canonical-sig-tuple envelope))]
-    (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))))
+  (:sig (principal/prove privkey (canonical-sig-tuple envelope))))
 
 (defn verify-encrypted-broadcast-signature-detailed
   "Fail-closed outer Encrypt-Then-Sign verifier returning `{:ok? true :sig-alg ...}` or `{:ok? false :error ... :diagnose ...}`.
@@ -603,7 +602,7 @@
 
            :else
            (let [tuple (canonical-sig-tuple envelope)
-                 canon-bytes (crypto/canonical-signing-bytes tuple)
+                 canon-bytes (fressian/encode-canonical tuple)
                  allow-v0? (and (not req-pqc?) (not echp-sender?))]
              (cond
                (map? pproof)
@@ -615,9 +614,7 @@
                    (and pinned-mldsa65-pk (= :mldsa65 proof-alg)
                         (let [pin-s (principal/strip-mldsa65-spki pinned-mldsa65-pk)
                               pk-s (principal/strip-mldsa65-spki (safe-get pproof :signer-pk))]
-                          (or (not (:ok? pin-s))
-                              (not (:ok? pk-s))
-                              (not (bytes-equal? (:bytes pin-s) (:bytes pk-s))))))
+                          (or (not (:ok? pin-s)) (not (:ok? pk-s)) (not (bytes-equal? (:bytes pin-s) (:bytes pk-s))))))
                    (fx/fail-diag :pqc-mldsa65-pk-mismatch)
 
                    :else
@@ -631,27 +628,19 @@
                (= :hybrid-ed25519-mldsa65 eff-alg)
                (let [ed-res (principal/strip-ed25519-spki raw-sender)
                      norm-sender64 (when (:ok? ed-res) (str/lower-case (basalt/bytes->hex (:bytes ed-res))))
-                     sig-hex (normalize-hex-id (safe-get envelope :signature))
-                     sig-bytes (when (valid-even-hex? sig-hex) (basalt/hex->bytes sig-hex))
-                     ed-ok? (and (:ok? ed-res) (fressian/bytes? sig-bytes)
-                                 (crypto/verify-canonical (:bytes ed-res) tuple sig-bytes))
+                     ed-ok? (and (:ok? ed-res) (:ok? (principal/verify raw-sender canon-bytes (normalize-hex-id (safe-get envelope :signature)))))
                      raw-dsa-pk (normalize-hex-id (safe-get envelope :mldsa65-pk))
                      dsa-strip (when raw-dsa-pk (principal/strip-mldsa65-spki raw-dsa-pk))
                      pin-strip (when pinned-mldsa65-pk (principal/strip-mldsa65-spki pinned-mldsa65-pk))
                      pin-mismatch? (and pinned-mldsa65-pk
-                                        (or (not (:ok? pin-strip))
-                                            (not (:ok? dsa-strip))
-                                            (not (bytes-equal? (:bytes pin-strip) (:bytes dsa-strip)))))
+                                        (or (not (:ok? pin-strip)) (not (:ok? dsa-strip)) (not (bytes-equal? (:bytes pin-strip) (:bytes dsa-strip)))))
                      pk-sig-hex (normalize-hex-id (safe-get envelope :mldsa65-pk-sig))
                      dsa-sig-hex (normalize-hex-id (safe-get envelope :mldsa65-sig))
-                     dsa-sig-bytes (when (and (valid-even-hex? dsa-sig-hex)
-                                              (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
+                     dsa-sig-bytes (when (and (valid-even-hex? dsa-sig-hex) (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
                                      (basalt/hex->bytes dsa-sig-hex))
                      bind-ok? (and ed-ok? norm-sender64 (:ok? dsa-strip)
                                    (valid-even-hex? pk-sig-hex) (= 128 (count pk-sig-hex))
-                                   (crypto/verify (:bytes ed-res)
-                                                  (pqc/mldsa65-pk-binding-bytes norm-sender64 raw-dsa-pk)
-                                                  (basalt/hex->bytes pk-sig-hex)))
+                                   (:ok? (principal/verify raw-sender (pqc/mldsa65-pk-binding-bytes norm-sender64 raw-dsa-pk) pk-sig-hex)))
                      dsa-res (when (and bind-ok? (not pin-mismatch?) (fressian/bytes? dsa-sig-bytes))
                                (pqc/mldsa65-verify dsa-prov (:bytes dsa-strip) canon-bytes dsa-sig-bytes))]
                  (cond
@@ -660,13 +649,9 @@
                    :else (fx/fail-diag :broadcast-sig-invalid)))
 
                (= :ed25519 eff-alg)
-               (let [ed-res (principal/strip-ed25519-spki raw-sender)
-                     sig-hex (normalize-hex-id (safe-get envelope :signature))
-                     sig-bytes (when (valid-even-hex? sig-hex) (basalt/hex->bytes sig-hex))]
-                 (if (and (:ok? ed-res) (fressian/bytes? sig-bytes)
-                          (crypto/verify-canonical (:bytes ed-res) tuple sig-bytes))
-                   {:ok? true :sig-alg :ed25519}
-                   (fx/fail-diag :broadcast-sig-invalid)))
+               (if (:ok? (principal/verify raw-sender canon-bytes (normalize-hex-id (safe-get envelope :signature))))
+                 {:ok? true :sig-alg :ed25519}
+                 (fx/fail-diag :broadcast-sig-invalid))
 
                :else
                (fx/fail-diag :broadcast-sig-invalid {:detail :missing-principal-proof}))))))
@@ -801,7 +786,7 @@
                                       :sig-alg eff-alg}
                                (map? dac) (assoc :dac dac))
                     tuple (canonical-sig-tuple base-env)
-                    canon-bytes (crypto/canonical-signing-bytes tuple)]
+                    canon-bytes (fressian/encode-canonical tuple)]
                 (cond
                   (map? principal-signer)
                   (let [pr (if (= :multisig-mldsa65 eff-alg)
@@ -884,8 +869,7 @@
                       :else
                       (let [ed-sig-hex (sign-encrypted-broadcast-envelope privkey base-env)
                             bind-hex (or (when mldsa65-pk-sig (normalize-hex-id mldsa65-pk-sig))
-                                         (let [bs (crypto/sign privkey (pqc/mldsa65-pk-binding-bytes norm64 raw-dsa-pk))]
-                                           (str/lower-case (if (string? bs) bs (basalt/bytes->hex bs)))))]
+                                         (:sig (principal/prove privkey (pqc/mldsa65-pk-binding-bytes norm64 raw-dsa-pk))))]
                         {:ok? true
                          :envelope (assoc base-env
                                           :signature ed-sig-hex
@@ -1099,7 +1083,7 @@
 
        :else
        (let [tuple (canonical-keybox-manifest-tuple bundle)
-             canon-bytes (crypto/canonical-signing-bytes tuple)
+             canon-bytes (fressian/encode-canonical tuple)
              dsa-provider (or (safe-get opts :dsa-provider) (pqc/default-mldsa65-provider))
              raw-existing (safe-get bundle :steward-signatures)
              existing (if (map? raw-existing) raw-existing {})
@@ -1133,8 +1117,7 @@
                               (assoc acc norm-id (:proof pr))))
 
                           (some? priv)
-                          (let [sig-b (crypto/sign-canonical priv tuple)]
-                            (assoc acc norm-id (str/lower-case (if (string? sig-b) sig-b (basalt/bytes->hex sig-b)))))
+                          (assoc acc norm-id (:sig (principal/prove priv tuple)))
 
                           :else
                           (reduced [::sign-error (fx/fail-diag :invalid-steward-signer {:signer-id norm-id})])))))
@@ -1259,7 +1242,7 @@
 
           :else
           (let [tuple (canonical-keybox-manifest-tuple bundle)
-                canon-bytes (crypto/canonical-signing-bytes tuple)
+                canon-bytes (fressian/encode-canonical tuple)
                 check-res
                 (reduce
                  (fn [acc [raw-signer sig]]
@@ -1289,13 +1272,9 @@
                            (and (string? sig) (valid-even-hex? sig) (= 128 (count (str/trim sig))))
                            (if-not allow-v0?
                              (assoc acc :saw-classical-rejected? true)
-                             (let [ed-res (principal/strip-ed25519-spki nid)
-                                   sig-b (try (basalt/hex->bytes (str/trim sig))
-                                              (catch #?(:clj Exception :cljs :default) _ nil))]
-                               (if (and (:ok? ed-res) (fressian/bytes? sig-b)
-                                        (crypto/verify-canonical (:bytes ed-res) tuple sig-b))
-                                 (update acc :valid conj nid)
-                                 acc)))
+                             (if (:ok? (principal/verify nid canon-bytes (str/trim sig)))
+                               (update acc :valid conj nid)
+                               acc))
 
                            :else acc)))))
                  {:valid #{} :saw-classical-rejected? false}
@@ -1690,7 +1669,7 @@
   [pk tuple sig require-pqc? dsa-provider]
   (let [pqc? (boolean require-pqc?)]
     (boolean (when-let [norm-pk (norm-archival-pubkey pk)]
-               (:ok? (principal/verify norm-pk (crypto/canonical-signing-bytes tuple) sig
+               (:ok? (principal/verify norm-pk tuple sig
                                        {:pqc-only? pqc? :allow-v0? (not pqc?) :dsa-provider dsa-provider}))))))
 
 (defn- reader-authorized-by-subnet-policy?

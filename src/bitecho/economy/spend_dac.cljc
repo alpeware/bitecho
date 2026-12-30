@@ -137,7 +137,7 @@
         payload (canonical-spend-dac-signing-payload base)]
     {:base base
      :payload payload
-     :signing-bytes (crypto/canonical-signing-bytes payload)}))
+     :signing-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))}))
 
 (defn finalize-spend-dac-with-sig
   "Pure Wave 40 helper: attaches signature `sig` (bytes or hex) to `prepare-spend-dac-unsigned`."
@@ -149,7 +149,7 @@
   "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`."
   [issuer-pubkey issuer-privkey opts]
   (let [prep (prepare-spend-dac-unsigned issuer-pubkey opts)]
-    (finalize-spend-dac-with-sig prep (crypto/sign-canonical issuer-privkey (:payload prep)))))
+    (finalize-spend-dac-with-sig prep (:sig (principal/prove issuer-privkey (:payload prep))))))
 
 (defn verify-spend-dac-signature
   "Verifies the issuer's Ed25519 signature on a `:spend-dac` record."
@@ -165,10 +165,7 @@
           payload (canonical-spend-dac-signing-payload spend-dac)]
       (boolean
        (try
-         (crypto/verify-canonical
-          (basalt/hex->bytes issuer)
-          payload
-          (basalt/hex->bytes sig))
+         (:ok? (principal/verify issuer payload sig))
          (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn canonical-spend-intent-signing-payload
@@ -203,8 +200,7 @@
                             :nonce nonce)
                norm-recip (assoc :recipient norm-recip))
         payload (canonical-spend-intent-signing-payload base)
-        sig (crypto/sign-canonical holder-privkey payload)
-        sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+        sig-hex (:sig (principal/prove holder-privkey payload))]
     (assoc base :sig sig-hex :signature sig-hex)))
 
 (defn verify-spend-dac-intent-signature
@@ -220,10 +216,7 @@
           (string? sig)
           (not (str/blank? sig))
           (try
-            (crypto/verify-canonical
-             (basalt/hex->bytes holder)
-             payload
-             (basalt/hex->bytes sig))
+            (:ok? (principal/verify holder payload sig))
             (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn revoke-spend-dac
@@ -248,8 +241,7 @@
 
       :else
       (let [rev-payload ["bitecho-spend-dac-revoke-v1" (str dac-id) norm-issuer (long (or epoch 0))]
-            s (crypto/sign-canonical issuer-privkey rev-payload)
-            rev-sig (str/lower-case (if (string? s) s (basalt/bytes->hex s)))
+            rev-sig (:sig (principal/prove issuer-privkey rev-payload))
             updated (assoc allowance
                            :revoked? true
                            :revoked-epoch (long (or epoch (:epoch ledger-state) 0))
@@ -403,10 +395,7 @@
           (some? norm-issuer)
           (string? sig)
           (try
-            (crypto/verify-canonical
-             (basalt/hex->bytes norm-issuer)
-             payload
-             (basalt/hex->bytes sig))
+            (:ok? (principal/verify norm-issuer payload sig))
             (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn migrate-a2-allowance-to-a1

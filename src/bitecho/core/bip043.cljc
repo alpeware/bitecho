@@ -12,7 +12,6 @@
    - `Option A` monorepo layout and monotonic `.lkg` rollback planning."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -214,8 +213,7 @@
   "Appends an Ed25519 signature over `(canonical-repo-manifest-signing-str manifest)`
    to `:sigs`, preserving all manifest keys."
   [manifest privkey-bytes pubkey-hex]
-  (let [signing-bytes (fressian/utf8->bytes (canonical-repo-manifest-signing-str manifest))
-        sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign privkey-bytes signing-bytes)))
+  (let [sig-hex (:sig (principal/prove privkey-bytes (canonical-repo-manifest-signing-str manifest)))
         entry {:owner-pubkey (str/lower-case (str/trim (str pubkey-hex)))
                :sig sig-hex}
         existing (vec (or (:sigs manifest) []))]
@@ -371,9 +369,8 @@
                              (= :hybrid-ed25519-mldsa65 sig-alg)
                              (let [norm-dsa (when (string? mldsa65-pk) (str/lower-case (str/trim mldsa65-pk)))
                                    pin-ok? (or (nil? pinned-dsa) (= pinned-dsa norm-dsa))
-                                   bind-ok? (and pin-ok?
-                                                 (string? mldsa65-pk-sig)
-                                                 (boolean (crypto/verify owner-pubkey
+                                   bind-ok? (and pin-ok? (string? mldsa65-pk-sig)
+                                                 (:ok? (principal/verify owner-pubkey
                                                                          (pqc/mldsa65-pk-binding-bytes norm-ed64 norm-dsa)
                                                                          mldsa65-pk-sig)))
                                    dsa-pk-b (when bind-ok?

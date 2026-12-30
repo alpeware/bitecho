@@ -362,14 +362,20 @@
                             msg-bytes])})))
 
 (defn signing-bytes
-  "Canonical P2 domain-separated Fressian encoding of `[domain-tag net-uri value]`.
-   Fails closed with `:invalid-signing-domain` whenever `domain-tag` or `net-uri` is nil/blank."
-  [domain-tag net-uri value]
-  (if (or (not (string? domain-tag)) (str/blank? domain-tag)
-          (not (string? net-uri)) (str/blank? net-uri))
-    (fx/fail-diag :invalid-signing-domain {:domain-tag domain-tag :net-uri net-uri})
-    {:ok? true
-     :bytes (crypto/canonical-signing-bytes [domain-tag net-uri value])}))
+  "Canonical P2 domain-separated Fressian encoding of `[domain-tag value]` (2-arity)
+   or `[domain-tag net-uri value]` (3-arity).
+   Fails closed with `:invalid-signing-domain` whenever `domain-tag` (or `net-uri`) is nil/blank."
+  ([domain-tag value]
+   (if (or (not (string? domain-tag)) (str/blank? domain-tag))
+     (fx/fail-diag :invalid-signing-domain {:domain-tag domain-tag})
+     {:ok? true
+      :bytes (crypto/canonical-signing-bytes [domain-tag value])}))
+  ([domain-tag net-uri value]
+   (if (or (not (string? domain-tag)) (str/blank? domain-tag)
+           (not (string? net-uri)) (str/blank? net-uri))
+     (fx/fail-diag :invalid-signing-domain {:domain-tag domain-tag :net-uri net-uri})
+     {:ok? true
+      :bytes (crypto/canonical-signing-bytes [domain-tag net-uri value])})))
 
 (defn sign-principal-proof
   "Produces a self-certifying proof map `{:principal-id :signer-alg :signer-pk :sig}`
@@ -952,20 +958,34 @@
     :else
     (fx/fail-diag :invalid-principal-spec {:kind (:kind spec)})))
 
+(defn- ->signing-bytes
+  "Coerces `payload` to bytes: raw bytes pass through, UTF-8 strings encode as UTF-8,
+   and structured Clojure values (maps/vectors) encode via `crypto/canonical-signing-bytes`."
+  [payload]
+  (cond
+    (nil? payload) nil
+    (fressian/bytes? payload) payload
+    (string? payload) (fressian/utf8->bytes payload)
+    :else (crypto/canonical-signing-bytes payload)))
+
 (defn prove
-  "Canonical P2 proof producer supporting `:signer-alg` maps (including `:context`) and Ed25519 keys."
-  ([signer payload-bytes]
-   (prove signer payload-bytes {}))
-  ([signer payload-bytes {:keys [context dsa-provider]}]
-   (if (map? signer)
-     (sign-principal-proof (cond-> signer context (assoc :context context))
-                           payload-bytes
-                           (or dsa-provider (pqc/default-mldsa65-provider)))
-     (let [ctx-res (wrap-context-bytes context payload-bytes)]
-       (if-not (:ok? ctx-res)
-         ctx-res
-         {:ok? true
-          :sig (str/lower-case (fressian/bytes->hex (crypto/sign signer (:bytes ctx-res))))})))))
+  "Canonical P2 proof producer supporting `:signer-alg` maps (including `:context`) and Ed25519 keys.
+   Accepts raw bytes, UTF-8 strings, or canonical-Fressian payloads (maps/vectors)."
+  ([signer payload]
+   (prove signer payload {}))
+  ([signer payload {:keys [context dsa-provider]}]
+   (let [payload-bytes (->signing-bytes payload)]
+     (if-not payload-bytes
+       (fx/fail-diag :invalid-signing-payload)
+       (if (map? signer)
+         (sign-principal-proof (cond-> signer context (assoc :context context))
+                               payload-bytes
+                               (or dsa-provider (pqc/default-mldsa65-provider)))
+         (let [ctx-res (wrap-context-bytes context payload-bytes)]
+           (if-not (:ok? ctx-res)
+             ctx-res
+             {:ok? true
+              :sig (str/lower-case (fressian/bytes->hex (crypto/sign signer (:bytes ctx-res))))})))))))
 
 (defn- alias-hits-set?
   [id target-set registry]
@@ -986,12 +1006,13 @@
 
 (defn verify
   "Canonical P2 single-signer or structured proof verifier enforcing context, PQC policy, CRL, and twin rejection."
-  ([expected-id payload-bytes proof]
-   (verify expected-id payload-bytes proof {}))
-  ([expected-id payload-bytes proof
+  ([expected-id payload proof]
+   (verify expected-id payload proof {}))
+  ([expected-id payload proof
     {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap?]
      :or {allow-v0? true pqc-only? false}}]
-   (let [rev-set (normalize-alias-target-set revoked-ids rotation-registry)
+   (let [payload-bytes (->signing-bytes payload)
+         rev-set (normalize-alias-target-set revoked-ids rotation-registry)
          twin-set (normalize-alias-target-set advisory-twins rotation-registry)
          eff-allow-v0? (and allow-v0? (not pqc-only?))
          dsa-prov (or dsa-provider (pqc/default-mldsa65-provider))
@@ -1001,6 +1022,9 @@
                          (canonical-principal-id expected-id {:allow-v0? true}))
          exp-canon (canonical-principal-id (or resolved-id expected-id) {:allow-v0? eff-allow-v0?})]
      (cond
+       (nil? payload-bytes)
+       (fx/fail-diag :invalid-signing-payload {:principal-id expected-id})
+
        (empty? expected-aliases)
        (fx/fail-diag :invalid-principal-id {:principal-id expected-id})
 
@@ -1045,35 +1069,43 @@
                (fx/fail-diag :pqc-signer-required {:signer-alg (:signer-alg ver)})
                ver))))
 
-       (and (not (map? proof)) (mldsa65-raw-or-spki-alias expected-id))
-       (let [{:keys [raw-hex spki-hex]} (mldsa65-raw-or-spki-alias expected-id)
-             ctx-res (if skip-context-wrap? {:ok? true :bytes payload-bytes} (wrap-context-bytes context payload-bytes))
-             sig-bytes (coerce-sig-bytes proof)
-             raw-pk (when (re-matches #"[0-9a-f]+" raw-hex) (fressian/hex->bytes raw-hex))
-             vres (if (and (:ok? ctx-res) raw-pk sig-bytes (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
-                    (pqc/mldsa65-verify dsa-prov raw-pk (:bytes ctx-res) sig-bytes)
-                    (fx/fail-diag :pqc-dsa-invalid-sig {:principal-id spki-hex}))]
-         (if (:ok? vres)
-           {:ok? true :principal-id spki-hex :version :v1 :signer-alg :mldsa65}
-           vres))
-
-       eff-allow-v0?
-       (let [ctx-res (if skip-context-wrap?
-                       {:ok? true :bytes payload-bytes}
-                       (wrap-context-bytes context payload-bytes))
-             sig-bytes (coerce-sig-bytes proof)
-             v0-cands (filter #(and (string? %) (= 88 (count %)) (not (str/starts-with? % "echp1")))
-                              expected-aliases)]
-         (if-let [matched-v0 (when (and (:ok? ctx-res) sig-bytes (seq v0-cands))
-                               (some (fn [pk88]
-                                       (when (crypto/verify (fressian/hex->bytes pk88) (:bytes ctx-res) sig-bytes)
-                                         pk88))
-                                     v0-cands))]
-           {:ok? true :principal-id matched-v0 :version :v0 :signer-alg :ed25519}
-           (fx/fail-diag :ed25519-signature-invalid {:principal-id (or exp-canon expected-id)})))
+       (and (not (map? proof)) (or (mldsa65-raw-or-spki-alias expected-id) eff-allow-v0?))
+       (let [ctx-res (if skip-context-wrap? {:ok? true :bytes payload-bytes} (wrap-context-bytes context payload-bytes))
+             sig-bytes (coerce-sig-bytes proof)]
+         (if-let [{:keys [raw-hex spki-hex]} (mldsa65-raw-or-spki-alias expected-id)]
+           (let [raw-pk (when (re-matches #"[0-9a-f]+" raw-hex) (fressian/hex->bytes raw-hex))
+                 vres (if (and (:ok? ctx-res) raw-pk sig-bytes (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
+                        (pqc/mldsa65-verify dsa-prov raw-pk (:bytes ctx-res) sig-bytes)
+                        (fx/fail-diag :pqc-dsa-invalid-sig {:principal-id spki-hex}))]
+             (if (:ok? vres) {:ok? true :principal-id spki-hex :version :v1 :signer-alg :mldsa65} vres))
+           (let [v0-cands (filter #(and (string? %) (= 88 (count %)) (not (str/starts-with? % "echp1"))) expected-aliases)]
+             (if-let [matched-v0 (when (and (:ok? ctx-res) sig-bytes (seq v0-cands))
+                                   (some #(when (crypto/verify (fressian/hex->bytes %) (:bytes ctx-res) sig-bytes) %) v0-cands))]
+               {:ok? true :principal-id matched-v0 :version :v0 :signer-alg :ed25519}
+               (fx/fail-diag :ed25519-signature-invalid {:principal-id (or exp-canon expected-id)})))))
 
        :else
        (fx/fail-diag :invalid-principal-proof {:principal-id expected-id})))))
+
+(defn verify-dual-wire
+  "BIP-070 Wave 1 N-1 Dual-Verify receiver helper:
+   Verifies `proof` against `expected-id` accepting BOTH legacy wire bytes
+   (`legacy-bytes`, e.g., pipe-delimited UTF-8 string or byte array) AND canonical
+   Fressian `signing-bytes` (`[domain-tag payload-map]`).
+   Returns `{:ok? true :wire-format :legacy|:canonical ...}` or fail-closed `:fx/diagnose`."
+  ([expected-id legacy-bytes domain-tag payload-map proof]
+   (verify-dual-wire expected-id legacy-bytes domain-tag payload-map proof {}))
+  ([expected-id legacy-bytes domain-tag payload-map proof opts]
+   (let [leg-bytes (when (or (fressian/bytes? legacy-bytes) (string? legacy-bytes)) (->signing-bytes legacy-bytes))
+         v1 (when leg-bytes (verify expected-id leg-bytes proof opts))]
+     (if (:ok? v1)
+       (assoc v1 :wire-format :legacy)
+       (let [sb (when (and (string? domain-tag) (not (str/blank? domain-tag)) (some? payload-map))
+                  (signing-bytes domain-tag payload-map))
+             v2 (when (:ok? sb) (verify expected-id (:bytes sb) proof opts))]
+         (if (:ok? v2)
+           (assoc v2 :wire-format :canonical)
+           (or v1 v2 (fx/fail-diag :signature-invalid {:principal-id expected-id}))))))))
 
 (defn verify-equivocation
   "Canonical P2 equivocation proof verifier (`Slice P2-B`):

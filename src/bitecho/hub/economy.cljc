@@ -127,10 +127,9 @@
           max-spend (long (or max-spend-per-epoch 0))
           sorted-scopes (vec (sort (distinct (map (fn [s] (str/lower-case (name s)))
                                                   (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
-          canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
+          canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
           dac-id (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          sig-bytes (crypto/sign anchor-privkey-bytes (fressian/utf8->bytes canonical-str))
-          sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))]
+          sig-hex (:sig (principal/prove anchor-privkey-bytes canonical-str))]
       {:bitecho/type :dac
        :dac-id dac-id
        :anchor-pubkey norm-anchor
@@ -141,55 +140,56 @@
        :scopes sorted-scopes
        :signature sig-hex})))
 
+(defn issue-hub-grant
+  "Pure BIP-070 Wave 1 root `:grant-v1` issuer delegating directly to `bitecho.core.grant/issue-grant`."
+  ([issuer-signer spec]
+   (grant/issue-grant issuer-signer spec))
+  ([issuer-signer spec dsa-provider]
+   (grant/issue-grant issuer-signer spec dsa-provider)))
+
+(defn canonical-dac-revoke-string
+  "Single-source canonical signing string for `bitecho-dac-revoke-v1` DAC revocations."
+  [norm-anchor norm-agent dac-id rev-ep]
+  (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" (long (or rev-ep 0))))
+
+(defn- valid-dac-rev-inputs?
+  [{:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch]}]
+  (and (string? anchor-pubkey) (common/valid-pubkey-hex? anchor-pubkey)
+       (string? agent-pubkey) (common/valid-pubkey-hex? agent-pubkey)
+       (schema/non-blank-str? dac-id)
+       (or (nil? revoked-epoch) (integer? revoked-epoch))))
+
 (defn create-dac-revocation
   "Creates a DAC revocation map signed by an anchor cold key."
-  [anchor-privkey-bytes {:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch]}]
-  (when (and (string? anchor-pubkey)
-             (common/valid-pubkey-hex? anchor-pubkey)
-             (string? agent-pubkey)
-             (common/valid-pubkey-hex? agent-pubkey)
-             (string? dac-id)
-             (not (str/blank? dac-id))
-             (or (nil? revoked-epoch) (integer? revoked-epoch)))
+  [anchor-privkey-bytes {:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch] :as req}]
+  (when (valid-dac-rev-inputs? req)
     (let [norm-anchor (common/normalize-pubkey-hex anchor-pubkey)
           norm-agent (common/normalize-pubkey-hex agent-pubkey)
-          rev-ep (long (or revoked-epoch 0))
-          canonical-str (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" rev-ep)
-          sig-bytes (crypto/sign anchor-privkey-bytes (fressian/utf8->bytes canonical-str))
-          sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))]
+          rev-ep (long (or revoked-epoch 0))]
       {:bitecho/type :dac-revocation
        :dac-id dac-id
        :anchor-pubkey norm-anchor
        :agent-pubkey norm-agent
        :revoked-epoch rev-ep
-       :signature sig-hex})))
+       :signature (:sig (principal/prove anchor-privkey-bytes (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)))})))
 
 (defn verify-dac-revocation
-  "Verifies a DAC revocation map under its anchor public key.
+  "Verifies a DAC revocation map under its anchor public key (N-1 Dual-Verify: legacy pipe + canonical Fressian).
    Strictly fails closed returning false on any malformed or mistyped input."
   [revocation]
   (try
     (let [rev (normalize-wire-map revocation)]
       (boolean
-       (when (and (map? rev)
-                  (string? (:anchor-pubkey rev))
-                  (common/valid-pubkey-hex? (:anchor-pubkey rev))
-                  (string? (:agent-pubkey rev))
-                  (common/valid-pubkey-hex? (:agent-pubkey rev))
-                  (string? (:dac-id rev))
-                  (not (str/blank? (:dac-id rev)))
-                  (string? (:signature rev))
-                  (not (str/blank? (:signature rev)))
-                  (or (nil? (:revoked-epoch rev)) (integer? (:revoked-epoch rev))))
+       (when (and (map? rev) (valid-dac-rev-inputs? rev) (schema/non-blank-str? (:signature rev)))
          (let [norm-anchor (common/normalize-pubkey-hex (:anchor-pubkey rev))
                norm-agent (common/normalize-pubkey-hex (:agent-pubkey rev))
                dac-id (:dac-id rev)
-               rev-ep (long (or (:revoked-epoch rev) 0))
-               canonical-str (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" rev-ep)
-               pub-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
-               sig-bytes (try (basalt/hex->bytes (:signature rev)) (catch #?(:clj Exception :cljs :default) _ nil))]
-           (and pub-bytes sig-bytes
-                (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes))))))
+               rev-ep (long (or (:revoked-epoch rev) 0))]
+           (:ok? (principal/verify-dual-wire
+                  norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
+                  "bitecho-dac-revoke-v1"
+                  {:anchor-pubkey norm-anchor :agent-pubkey norm-agent :dac-id dac-id :revoked-epoch rev-ep}
+                  (:signature rev)))))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
 (defn verify-dac
@@ -280,13 +280,12 @@
         pre-proof (let [p (or (:principal-proof o) (:principal-proof state))]
                     (when (map? p) (norm-pqc-val p)))
         dsa-prov (or (:dsa-provider o) (pqc/default-mldsa65-provider))
-        msg (crypto/canonical-signing-bytes tuple)
         sign-one #(let [s (cond-> %
                             (and (nil? (:signer-alg %)) (:sig-alg %)) (assoc :signer-alg (:sig-alg %))
                             (and (nil? (:signer-pk %)) (:public-key %)) (assoc :signer-pk (:public-key %))
                             (and (nil? (:signer-sk %)) (or (:signing-key %) (:mldsa65-sig-priv %)))
                             (assoc :signer-sk (or (:signing-key %) (:mldsa65-sig-priv %))))
-                        r (principal/sign-principal-proof (assoc s :context :tx) msg dsa-prov)]
+                        r (principal/prove s tuple {:context :tx :dsa-provider dsa-prov})]
                     (when (:ok? r) (:proof r)))
         pid (or (:principal-id state) (:principal-id o))
         mldsa-sk (or (:mldsa65-privkey-bytes o) (:mldsa65-sig-priv o) (:signing-key o))
@@ -334,7 +333,7 @@
                 :amount amount
                 :epoch cur-ep
                 :nonce eff-nonce})
-        sig-hex (basalt/bytes->hex (crypto/sign-canonical holder-priv tuple))
+        sig-hex (:sig (principal/prove holder-priv tuple))
         pqc-proof (build-pqc-vault-proof state tuple (assoc (or opts {}) :holder-priv holder-priv))
         payload (cond-> {:type :vault-spend-dac-spend
                          :dac-id (str dac-id)
@@ -559,7 +558,7 @@
                            signed-ev (if rotated?
                                        (attach-event-principal-proof base-ev opts)
                                        (assoc base-ev :signature
-                                              (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/encode-canonical base-ev)))))
+                                              (:sig (principal/prove privkey-bytes (fressian/encode-canonical base-ev)))))
                            new-state (cond-> (assoc state :intent-seq next-intent-seq :dac-spend (:new-dac-spend dac-auth))
                                        acct (update-in [:account :spendable] - amount))]
                        (ok-reply new-state
@@ -679,9 +678,8 @@
                                          (let [intent-payload (if rotated?
                                                                 (attach-event-principal-proof base-payload opts)
                                                                 (assoc base-payload
-                                                                       :signature (basalt/bytes->hex
-                                                                                   (crypto/sign privkey-bytes
-                                                                                                (fressian/encode-canonical base-payload)))))
+                                                                       :signature (:sig (principal/prove privkey-bytes
+                                                                                                         (fressian/encode-canonical base-payload)))))
                                                active-dac (when-let [d (:dac state)]
                                                             (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                                        :current-epoch curr-ep
@@ -1017,8 +1015,7 @@
       (let [payload (if rot?
                       (attach-event-principal-proof base opts)
                       (assoc base :signature
-                             (basalt/bytes->hex
-                              (crypto/sign privkey-bytes (fressian/encode-canonical base)))))]
+                             (:sig (principal/prove privkey-bytes (fressian/encode-canonical base)))))]
         (ok-reply state resp [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)])))))
 
 (defn- htlc-actor [state opts]
@@ -1133,8 +1130,7 @@
                      :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
              pqc-proof (when rotated? (build-pqc-vault-proof state tuple pqc-opts))
              sig (when (and (not rotated?) (some? privkey-bytes))
-                   (let [raw-sig (crypto/sign-canonical privkey-bytes tuple)]
-                     (if (string? raw-sig) raw-sig (basalt/bytes->hex raw-sig))))]
+                   (:sig (principal/prove privkey-bytes tuple)))]
          (if (and rotated? (nil? pqc-proof))
            (err-reply state "vault-create-pqc-sign-failed" :vault-create-pqc-sign-failed)
            (let [payload (cond-> {:type :vault-create :vault-id (str vault-id) :entity-uri entity-uri
@@ -1179,7 +1175,7 @@
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
                      :dac-id (str dac-id) :vault-id (str vault-id) :holder-pubkey (str holder-pk)
                      :max-per-epoch-bps max-bps :issued-epoch cur-ep :expires-epoch exp-ep})
-             sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
+             sig-hex (:sig (principal/prove privkey-bytes tuple))
              pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
              payload (cond-> {:type :vault-spend-dac-issue :dac-id (str dac-id) :vault-id (str vault-id)
                               :holder-pubkey (str holder-pk) :max-per-epoch-bps max-bps
@@ -1343,7 +1339,7 @@
              pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
              payload (cond-> {:type :vault-spend-dac-revoke :dac-id (str dac-id) :vault-id (str vault-id)
                               :signer-pubkey (:pubkey state)
-                              :signature (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
+                              :signature (:sig (principal/prove privkey-bytes tuple))
                               :receipt-id (str "vdac-revoke:" vault-id ":" dac-id)}
                        pqc-proof (assoc :principal-proof pqc-proof))]
          (ok-reply state {"ok" true "mode" "consensus-vault" "status" "submitted"
@@ -1421,7 +1417,9 @@
                          state fxs)]
         (if ok?
           (let [gid (or (:grant/id revocation) (:grant/id norm-rev))
+                rev-store (grant/revoke-id (grant/hydrate-revocations st-d) :grants gid revocation)
                 st' (cond-> (assoc st-d :grant-revocations rev-st
+                                   :revocations rev-store
                                    :revoked-dacs (conj (set (:revoked-dacs state)) gid))
                       (= aid gid) (assoc :dac nil))]
             (common/hub-ok st' {"ok" true "revoked" true "status" (name status) "grant_id" gid} fxs))
@@ -1437,9 +1435,11 @@
                     (or (empty? anchors) (boolean (some #(principal/principal-equal? anchor-pubkey %) anchors)))))
           (err-reply state "unauthorized-dac-revocation")
           :else
-          (ok-reply (cond-> (assoc state :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
-                      (= aid dac-id) (assoc :dac nil))
-                    {"ok" true "revoked" true "dac_id" dac-id}))))))
+          (let [rev-store (grant/revoke-id (grant/hydrate-revocations state) :grants dac-id raw-rev)]
+            (ok-reply (cond-> (assoc state :revocations rev-store
+                                     :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
+                        (= aid dac-id) (assoc :dac nil))
+                      {"ok" true "revoked" true "dac_id" dac-id})))))))
 
 (defn handle-wire-transfer
   "Verifies and credits an inbound wire transfer, rejecting cross-network replay."
@@ -1467,19 +1467,13 @@
         for-me? (and (map? tf) (not (str/blank? my-pub)) (= (:receiver tf) my-pub))
         valid-sig? (boolean
                     (when (and for-me? (not replay?) (pos? (:amount tf)))
-                      (try
-                        (let [sender-bytes (basalt/hex->bytes (:sender tf))
-                              unsigned-tf (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc tf :signature)))
-                              sig-raw (:signature tf)
-                              sig-bytes (cond
-                                          (fressian/bytes? sig-raw) sig-raw
-                                          (string? sig-raw) (basalt/hex->bytes sig-raw)
-                                          (coll? sig-raw) #?(:clj (byte-array (map byte sig-raw))
-                                                             :cljs (js/Uint8Array. (clj->js sig-raw)))
-                                          :else nil)]
-                          (and sender-bytes sig-bytes
-                               (crypto/verify-canonical sender-bytes unsigned-tf sig-bytes)))
-                        (catch #?(:clj Exception :cljs :default) _ false))))]
+                      (let [unsigned-tf (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc tf :signature)))
+                            sig-raw (:signature tf)
+                            sig-val (if (coll? sig-raw)
+                                      #?(:clj (byte-array (map byte sig-raw))
+                                         :cljs (js/Uint8Array. (clj->js sig-raw)))
+                                      sig-raw)]
+                        (:ok? (principal/verify (:sender tf) unsigned-tf sig-val)))))]
     (cond
       replay?
       [(common/bump-diag state :network-replay-rejected)

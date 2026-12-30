@@ -3,7 +3,7 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]))
 
 (defrecord ^{:doc "Delivery acknowledgment voucher record."} DeliveryAck [callee home-node epoch offer-hash seq cumulative-debit signature])
@@ -26,11 +26,6 @@
    (:offer-hash ack)
    (:seq ack)
    (:cumulative-debit ack)])
-
-(defn- ack-payload-bytes
-  "Extracts canonical payload bytes for DeliveryAck signature."
-  [ack]
-  (crypto/canonical-signing-bytes (ack-payload-data ack)))
 
 (defn register-home-set
   "Registers a home set of nodes for Callee B.
@@ -113,9 +108,9 @@
                            :seq seq-num
                            :cumulative-debit debit
                            :signature nil})
-            payload (ack-payload-bytes unsigned-ack)
+            data (ack-payload-data unsigned-ack)
             privkey (fressian/to-bytes (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx)))
-            sig (basalt/bytes->hex (crypto/sign privkey payload))
+            sig (:sig (principal/prove privkey data))
             signed-ack (assoc unsigned-ack :signature sig)]
         {:status :ok :delivery-ack signed-ack}))))
 
@@ -131,12 +126,12 @@
                        :cumulative-debit cumulative-debit
                        :signature nil})
         data (ack-payload-data unsigned-ack)
-        sig (basalt/bytes->hex (crypto/sign-canonical (fressian/to-bytes privkey) data))]
+        sig (:sig (principal/prove (fressian/to-bytes privkey) data))]
     (assoc unsigned-ack :signature sig)))
 
 (defn verify-delivery-ack
   "Verifies the cryptographic signature of a DeliveryAck.
-   Supports N/N-1 canonical Fressian with legacy pr-str fallback and shell-boundary pre-verification.
+   Supports N/N-1 canonical Fressian and BIP-070 dual-verify (`bitecho-rendezvous-ack-v1`).
    Accepts [ack] (using (:callee ack) as public key) or [ack callee-pubkey]."
   ([ack]
    (verify-delivery-ack ack (:callee ack)))
@@ -146,7 +141,17 @@
            sig-bytes (fressian/to-bytes (:signature ack))
            verify-data (fn [data]
                          (try
-                           (boolean (crypto/verify-canonical pub-bytes data sig-bytes))
+                           (boolean
+                            (or (:ok? (principal/verify pub-bytes data sig-bytes))
+                                (:ok? (principal/verify-dual-wire
+                                       pub-bytes nil "bitecho-rendezvous-ack-v1"
+                                       {:callee (:callee ack)
+                                        :home-node (normalize-home-node (:home-node ack))
+                                        :epoch (:epoch ack)
+                                        :offer-hash (:offer-hash ack)
+                                        :seq (:seq ack)
+                                        :cumulative-debit (:cumulative-debit ack)}
+                                       sig-bytes))))
                            (catch #?(:clj Exception :cljs :default) _ false)))]
        (boolean
         (or (verify-data (ack-payload-data ack))
@@ -241,8 +246,7 @@
                  :wire-format wire-fmt
                  :coordinator-pubkey coord-pub}
         payload (subnet-advertisement-payload base-ad)
-        sig (crypto/sign-canonical coordinator-privkey payload)
-        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+        sig-hex (:sig (principal/prove coordinator-privkey payload))]
     (assoc base-ad :signature sig-hex)))
 
 (defn parse-subnet-advertisement
@@ -268,7 +272,8 @@
                        :wire-format wire-fmt
                        :coordinator-pubkey (str coord-pub)}
               payload (subnet-advertisement-payload base-ad)
-              valid? (crypto/verify-canonical (str coord-pub) payload sig)]
+              valid? (boolean (or (:ok? (principal/verify (str coord-pub) payload sig))
+                                  (:ok? (principal/verify-dual-wire (str coord-pub) nil "bitecho-subnet-ad-v1" base-ad sig))))]
           (if valid?
             {:ok? true :advertisement (assoc base-ad :signature sig)}
             {:ok? false :error "invalid-signature"}))))))

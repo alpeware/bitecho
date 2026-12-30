@@ -329,6 +329,16 @@
                 (every? valid-hex-proof? member-proofs))
            false))))
 
+(defn- ed25519-priv->spki
+  [priv]
+  (let [bs (cond (fressian/bytes? priv) priv
+                 (string? priv) (try (basalt/hex->bytes priv) (catch #?(:clj Exception :cljs :default) _ nil)))
+        n (when bs (fressian/count-bytes bs))
+        seed32 (cond (= n 32) bs
+                     (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96)))]
+    {:bytes bs
+     :spki (when seed32 (str/lower-case (basalt/bytes->hex (:public (crypto/generate-keypair seed32)))))}))
+
 (defn sign-grant
   "Computes canonical `:grant/id` and signs `:bitecho/grant-v1` via P2 `:context :grant`."
   ([signer-or-priv grant-map] (sign-grant signer-or-priv grant-map (pqc/default-mldsa65-provider)))
@@ -345,23 +355,13 @@
          sb-res (principal/signing-bytes "bitecho-grant-v1" (:grant/network-uri base) base)
          proof (if (map? signer-or-priv)
                  (normalize-proof-hex
-                  (:proof (principal/sign-principal-proof (assoc signer-or-priv :context :grant) (:bytes sb-res) dsa-provider)))
+                  (:proof (principal/prove signer-or-priv (:bytes sb-res) {:context :grant :dsa-provider dsa-provider})))
                  (let [derived-spki (when (str/starts-with? (str (:grant/issuer base)) "echp1")
-                                      (let [bs (cond (fressian/bytes? signer-or-priv) signer-or-priv
-                                                     (string? signer-or-priv) (try (basalt/hex->bytes signer-or-priv)
-                                                                                   (catch #?(:clj Exception :cljs :default) _ nil))
-                                                     :else nil)
-                                            n (when bs (fressian/count-bytes bs))
-                                            seed32 (cond
-                                                     (= n 32) bs
-                                                     (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96))
-                                                     :else nil)]
-                                        (when seed32
-                                          (str/lower-case (basalt/bytes->hex (:public (crypto/generate-keypair seed32)))))))]
+                                      (:spki (ed25519-priv->spki signer-or-priv)))]
                    {:principal-id (:grant/issuer base)
                     :signer-alg :ed25519
                     :signer-pk (or derived-spki (:grant/issuer base))
-                    :sig (str/lower-case (basalt/bytes->hex (crypto/sign signer-or-priv (:bytes (principal/wrap-context-bytes :grant (:bytes sb-res))))))
+                    :sig (:sig (principal/prove signer-or-priv (:bytes sb-res) {:context :grant}))
                     :context :grant}))]
      (assoc base :grant/id gid :grant/proof proof))))
 
@@ -858,6 +858,16 @@
                               :request request
                               :policy (dissoc pol :trust-anchors)}))))
 
+(defn format-dac-v1-signing-str
+  "Single-source canonical signing string for a `bitecho-dac-v1` delegation/anchor DAC."
+  [anchor-pk agent-pk issued-epoch expires-epoch max-spend-per-epoch scopes]
+  (let [norm-anchor (schema/normalize-hex anchor-pk)
+        norm-agent (schema/normalize-hex agent-pk)
+        sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) scopes))))]
+    (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|"
+         (long issued-epoch) "|" (long expires-epoch) "|"
+         (long (or max-spend-per-epoch 0)) "|" (str/join "," sorted-scopes))))
+
 (defn- valid-dac-v1-hex?
   [s]
   (when-let [h (schema/normalize-hex s)]
@@ -943,22 +953,30 @@
                         :grant-op-denied "dac-scope-not-permitted"
                         "malformed-dac"))
                  :else
-                 (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
+                 (let [canonical-str (format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
                        expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
-                       anchor-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
-                       sig-bytes (try (basalt/hex->bytes (schema/normalize-hex raw-sig)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                       canon-payload {:anchor-pubkey norm-anchor
+                                      :agent-pubkey norm-agent
+                                      :issued-epoch iss-ep
+                                      :expires-epoch exp-ep
+                                      :max-spend-per-epoch max-spend
+                                      :scopes sorted-scopes}
+                       sig-norm (schema/normalize-hex raw-sig)
+                       ver-res (when (and (string? sig-norm) (seq sig-norm))
+                                 (principal/verify-dual-wire
+                                  norm-anchor
+                                  canonical-str
+                                  "bitecho-dac-v1"
+                                  canon-payload
+                                  sig-norm
+                                  {:allow-v0? true :rotation-registry rotation-registry}))]
                    (cond
                      (not= (schema/normalize-hex raw-id) expected-id) (err "invalid-dac-id" expected-id)
-                     (not (and anchor-bytes sig-bytes
-                               (try (crypto/verify anchor-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
-                                    (catch #?(:clj Exception :cljs :default) _ false))))
-                     (err "invalid-dac-signature")
+                     (not (:ok? ver-res)) (err "invalid-dac-signature")
                      :else
-                     (let [base {:dac-id expected-id :anchor-pubkey norm-anchor :agent-pubkey norm-agent
-                                 :issued-epoch iss-ep :expires-epoch exp-ep
-                                 :max-spend-per-epoch max-spend :scopes sorted-scopes}]
+                     (let [base (assoc canon-payload :dac-id expected-id)]
                        (assoc base :ok? true :valid? true
-                              :dac (assoc base :bitecho/type :dac :signature (schema/normalize-hex raw-sig)))))))))))
+                              :dac (assoc base :bitecho/type :dac :signature sig-norm))))))))))
        (catch #?(:clj Exception :cljs :default) _ (err "malformed-dac"))))))
 
 ;; =============================================================================
@@ -1003,42 +1021,27 @@
             (if (valid-hex-proof? norm-proof)
               {:ok? true :proof norm-proof}
               (fail-grant :grant-malformed-proof nil {:signer-alg (:signer-alg norm-proof)})))))
-      (let [bs (cond (fressian/bytes? signer-or-priv) signer-or-priv
-                     (string? signer-or-priv) (try (basalt/hex->bytes signer-or-priv)
-                                                   (catch #?(:clj Exception :cljs :default) _ nil))
-                     :else nil)
-            n (when bs (fressian/count-bytes bs))
-            seed32 (cond
-                     (= n 32) bs
-                     (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96))
-                     :else nil)
-            derived-spki (when seed32
-                           (str/lower-case (basalt/bytes->hex (:public (crypto/generate-keypair seed32)))))
-            wrapped (principal/wrap-context-bytes :grant msg-bytes)]
+      (let [{bs :bytes derived-spki :spki} (ed25519-priv->spki signer-or-priv)]
         (cond
           (nil? bs) (fail-grant :grant-invalid-signer)
-          (not (:ok? wrapped)) (fail-grant (:error wrapped))
-          (and (str/starts-with? (str issuer-canon) "echp1")
-               (nil? derived-spki))
+          (and (str/starts-with? (str issuer-canon) "echp1") (nil? derived-spki))
           (fail-grant :grant-invalid-signer)
-          (and issuer-canon
-               derived-spki
+          (and issuer-canon derived-spki
                (let [derived-id (if (str/starts-with? (str issuer-canon) "echp1")
-                                  (principal/canonical-principal-id
-                                   (:principal-id (principal/derive-principal-id :ed25519 derived-spki)))
+                                  (principal/canonical-principal-id (:principal-id (principal/derive-principal-id :ed25519 derived-spki)))
                                   (principal/canonical-principal-id derived-spki {:allow-v0? true}))]
                  (not= derived-id issuer-canon)))
-          (fail-grant :grant-issuer-signer-mismatch
-                      nil
-                      {:expected issuer-canon :actual derived-spki})
+          (fail-grant :grant-issuer-signer-mismatch nil {:expected issuer-canon :actual derived-spki})
           :else
-          (let [sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign signer-or-priv (:bytes wrapped))))]
-            {:ok? true
-             :proof {:principal-id (or issuer-canon expected-issuer)
-                     :signer-alg :ed25519
-                     :signer-pk (or derived-spki issuer-canon expected-issuer)
-                     :sig sig-hex
-                     :context :grant}}))))))
+          (let [p-res (principal/prove signer-or-priv msg-bytes {:context :grant})]
+            (if-not (:ok? p-res)
+              (fail-grant (or (:error p-res) :grant-signature-failed))
+              {:ok? true
+               :proof {:principal-id (or issuer-canon expected-issuer)
+                       :signer-alg :ed25519
+                       :signer-pk (or derived-spki issuer-canon expected-issuer)
+                       :sig (:sig p-res)
+                       :context :grant}})))))))
 
 (defn- normalize-revocation-fields
   [rev]
@@ -1392,4 +1395,88 @@
   ([signer-or-priv spec] (issue-read-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
   ([signer-or-priv spec dsa-provider]
    (build-typed-grant signer-or-priv :read {:kind :none} spec dsa-provider)))
+
+;; =============================================================================
+;; BIP-070 Wave 1: Single Canonical Partitioned Revocation Store API
+;; =============================================================================
+
+(def revocation-domains
+  "Partitioned domains managed by the canonical revocation store."
+  #{:grants :principals :deploy-authorities :leases})
+
+(def ^:private principal-alias-domains #{:principals :deploy-authorities})
+
+(defn- normalize-rev-id
+  [domain id]
+  (when-let [s (cond (string? id) (str/lower-case (str/trim id))
+                     (keyword? id) (str/lower-case (name id))
+                     (fressian/bytes? id) (str/lower-case (basalt/bytes->hex id)))]
+    (when-not (str/blank? s)
+      (if (principal-alias-domains domain)
+        (or (principal/canonical-principal-id s {:allow-v0? true}) s)
+        s))))
+
+(defn init-revocation-store
+  "Initializes an empty pure Sans-IO canonical partitioned revocation store."
+  []
+  (zipmap revocation-domains (repeat {:ids #{} :records {}})))
+
+(defn revoke-id
+  "Purely records a revocation for `id` in `domain` with optional `record` metadata."
+  ([store domain id] (revoke-id store domain id nil))
+  ([store domain id record]
+   (let [st (merge (init-revocation-store) (when (map? store) store))
+         nid (normalize-rev-id domain id)]
+     (if (and (revocation-domains domain) nid)
+       (cond-> (update-in st [domain :ids] (fnil conj #{}) nid)
+         (some? record) (assoc-in [domain :records nid] record))
+       st))))
+
+(defn- fold-rev-coll
+  [store domain xs]
+  (cond
+    (map? xs) (reduce-kv #(revoke-id %1 domain %2 (when (map? %3) %3)) store xs)
+    (coll? xs) (reduce #(revoke-id %1 domain %2) store xs)
+    :else store))
+
+(defn hydrate-revocations
+  "Purely hydrates a canonical partitioned revocation store from canonical `:revocations`
+   and/or legacy persisted keys (`:grant-revocations`, `:revoked-dacs`, `:revoked-dac-ids`,
+   `:revoked-principals`, `:revoked-signers`, `:revoked-deploy-authorities`, `:revoked-leases`)."
+  [state]
+  (let [base (init-revocation-store)
+        existing (when (map? state)
+                   (or (when (map? (:revocations state)) (:revocations state))
+                       (when (every? #(map? (get state %)) revocation-domains) state)))
+        st0 (if existing
+              (reduce #(-> %1 (fold-rev-coll %2 (:ids (get existing %2))) (fold-rev-coll %2 (:records (get existing %2))))
+                      base revocation-domains)
+              base)]
+    (if-not (map? state)
+      st0
+      (let [gr (when (map? (:grant-revocations state)) (:grant-revocations state))]
+        (-> st0
+            (fold-rev-coll :grants (:by-grant-id gr))
+            (fold-rev-coll :grants (:revoked-ids gr))
+            (fold-rev-coll :grants (:revoked-dacs state))
+            (fold-rev-coll :grants (:revoked-dac-ids state))
+            (fold-rev-coll :principals (:revoked-principals state))
+            (fold-rev-coll :principals (:revoked-signers state))
+            (fold-rev-coll :deploy-authorities (:revoked-deploy-authorities state))
+            (fold-rev-coll :leases (:revoked-leases state)))))))
+
+(defn revoked?
+  "Purely checks whether `id` is revoked in `domain` of `store-or-state` (alias-aware for principals)."
+  ([store-or-state domain id] (revoked? store-or-state domain id {}))
+  ([store-or-state domain id {:keys [rotation-registry]}]
+   (boolean
+    (when (and (revocation-domains domain) (some? id) (map? store-or-state))
+      (let [store (if (set? (get-in store-or-state [domain :ids])) store-or-state (hydrate-revocations store-or-state))
+            id-set (get-in store [domain :ids] #{})
+            nid (normalize-rev-id domain id)]
+        (when (and (seq id-set) nid)
+          (or (contains? id-set nid)
+              (when (principal-alias-domains domain)
+                (or (some id-set (or (principal/identity-alias-set id rotation-registry) #{nid}))
+                    (some #(principal/principal-equal? id % rotation-registry) id-set))))))))))
 
