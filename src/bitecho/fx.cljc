@@ -61,7 +61,8 @@
 (defn record-diag
   "Single canonical pure diagnostic-counter helper (`BIP-068 Wave 2B`, Rule 5).
    Increments `[:diagnostics k]` by `delta` (default 1) and optionally merges
-   `extra-fields` into `:diagnostics`."
+   `extra-fields` into `:diagnostics`. Strictly for map-backed `:diagnostics`
+   counters (NOT `shell-atom` vector rings, which use `apply-shell-event!`)."
   ([state k]
    (record-diag state k 1 nil))
   ([state k delta]

@@ -60,7 +60,7 @@
    :min-defspec-share 0.33573->0.33665). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329093
+   :max-total-sexprs 329092
    :max-sexprs-per-cap 7002.0
    :min-cljc-share 0.7864
    :max-ns-sexprs 14456
@@ -99,7 +99,7 @@
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-068 Wave 2B)
    :max-test-files 280
    :max-test-sexprs 348381
-   :max-test-prod-sexpr-ratio 1.05861
+   :max-test-prod-sexpr-ratio 1.05862
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50

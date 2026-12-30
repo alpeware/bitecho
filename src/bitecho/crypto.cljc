@@ -520,7 +520,7 @@
               b (modP base)
               e exp]
          (if (js* "(~{} > 0n)" e)
-           (recur (if (js* "((~{} & 1n) !== 0n)" e)
+           (recur (if (js* "Boolean(~{} & 1n)" e)
                     (modP (js* "(~{} * ~{})" res b))
                     res)
                   (modP (js* "(~{} * ~{})" b b))
@@ -554,7 +554,7 @@
               Q pt
               n k]
          (if (js* "(~{} > 0n)" n)
-           (recur (if (js* "((~{} & 1n) !== 0n)" n) (ptAdd R Q) R)
+           (recur (if (js* "Boolean(~{} & 1n)" n) (ptAdd R Q) R)
                   (ptAdd Q Q)
                   (js* "(~{} >> 1n)" n))
            R)))
@@ -596,7 +596,7 @@
                                  x-alt))
                              x-root)]
                (when x-cand2
-                 (if (and (js* "(~{} === 0n)" x-cand2) (= sign 1))
+                 (if (and (js* "(!Boolean(~{}))" x-cand2) (= sign 1))
                    nil
                    (let [x (if (not= (js/Number (js* "(~{} & 1n)" x-cand2)) sign)
                              (js* "(~{} - ~{})" ed-P x-cand2)

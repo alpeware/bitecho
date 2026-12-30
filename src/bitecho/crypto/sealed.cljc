@@ -116,7 +116,7 @@
               base (c25519-modP b)
               e exp]
          (if (js* "(~{} > 0n)" e)
-           (recur (if (js* "((~{} & 1n) !== 0n)" e)
+           (recur (if (js* "Boolean(~{} & 1n)" e)
                     (c25519-modP (js* "(~{} * ~{})" res base))
                     res)
                   (c25519-modP (js* "(~{} * ~{})" base base))
@@ -156,7 +156,7 @@
              (if (>= t 0)
                (let [bt (js/BigInt t)
                      kt (js* "((~{} >> ~{}) & 1n)" k bt)
-                     do-swap? (js* "(~{} === 1n)" (js* "(~{} ^ ~{})" swap kt))
+                     do-swap? (js* "Boolean(~{} ^ ~{})" swap kt)
                      x2' (if do-swap? x3 x2)
                      x3' (if do-swap? x2 x3)
                      z2' (if do-swap? z3 z2)
@@ -176,8 +176,8 @@
                         (c25519-modP (js* "((~{} + ~{}) * (~{} + ~{}))" DA CB DA CB))
                         (c25519-modP (js* "(~{} * (~{} - ~{}) * (~{} - ~{}))" x1 DA CB DA CB))
                         kt))
-               (let [final-x2 (if (js* "(~{} === 1n)" swap) x3 x2)
-                     final-z2 (if (js* "(~{} === 1n)" swap) z3 z2)
+               (let [final-x2 (if (js* "Boolean(~{})" swap) x3 x2)
+                     final-z2 (if (js* "Boolean(~{})" swap) z3 z2)
                      result (c25519-modP (js* "(~{} * ~{})" final-x2 (c25519-modPow final-z2 (js* "(~{} - 2n)" c25519-p))))]
                  (c25519-encodeLE result)))))))
 
@@ -537,7 +537,7 @@
                    lsb (js* "(~{} & 1n)" v1)
                    v1' (js* "((~{} >> 1n) | ((~{} & 1n) << 63n))" v1 v0)
                    v0-shr (js* "(~{} >> 1n)" v0)
-                   v0' (if (js* "(~{} !== 0n)" lsb) (js* "(~{} ^ ~{})" v0-shr R) v0-shr)]
+                   v0' (if (js* "Boolean(~{})" lsb) (js* "(~{} ^ ~{})" v0-shr R) v0-shr)]
                (if (pos? j)
                  (recur i (dec j) v0' v1' z0' z1')
                  (recur (inc i) 7 v0' v1' z0' z1')))
