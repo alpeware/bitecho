@@ -3,22 +3,25 @@
    1. Single-authority multi-peer WebRTC lifecycle & zero-silent-loss diagnostics (Rules 4 & 5).
    2. Browser Light Node Console CLI parity (`BitechoLightNode`) and automated verb inventory (Rule 6)."
   (:require [bitecho.browser-cli :as browser-cli]
-            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.net.relay-pool :as relay-pool]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [clojure.set :as set]
-            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.string :as str])
+            #?@(:cljs [[bitecho.shell.browser-shell :as browser-shell]
+                       [bitecho.browser-main :as browser-main]])))
 
 ;; =============================================================================
 ;; 1. Generators for Multi-Peer WebRTC Lifecycle Model (Rule 1)
@@ -77,7 +80,7 @@
                  and keeps aggregate summary counts strictly equal to per-peer sums."}
   prop-mesh-conns-multi-peer-lifecycle-model 60
   (prop/for-all [cmds (gen/vector gen-mesh-cmd 10 50)]
-                (let [init (browser/initial-mesh-conns-state {:max-events 64})
+                (let [init (relay-pool/initial-mesh-conns-state {:max-events 64})
                       result
                       (reduce
                        (fn [{:keys [mesh seen-peers ts valid?] :as acc} cmd]
@@ -86,7 +89,7 @@
                            (let [ts' (+ ts 100)]
                              (if (= :visibility (:op cmd))
                                (let [[mesh' _effs] (browser/transition-mesh-visibility mesh (:state cmd))
-                                     summary (browser/summarize-mesh-diagnostics mesh')]
+                                     summary (relay-pool/summarize-mesh-diagnostics mesh')]
                                  (if (and (= (:state cmd) (:visibility-state mesh'))
                                           (= seen-peers (set (keys (:peers mesh'))))
                                           (= (count seen-peers) (:total-peers summary)))
@@ -110,14 +113,14 @@
                                      [mesh' effs] (browser/transition-mesh-peer mesh pid event)
                                      seen' (conj seen-peers pid)
                                      peer' (get-in mesh' [:peers pid])
-                                     summary (browser/summarize-mesh-diagnostics mesh')
+                                     summary (relay-pool/summarize-mesh-diagnostics mesh')
                                      sum-of (fn [k] (reduce + 0 (map #(long (or (get-in % [:diagnostics k]) 0)) (vals (:peers mesh')))))
                                      no-peer-lost? (= seen' (set (keys (:peers mesh'))))
                                      gen-monotonic? (>= (long (:generation peer' 0)) curr-gen)
                                      bounded-events? (<= (count (:recent-events mesh')) 64)
                                      stale-ok? (if stale?
-                                                 (and (= (inc (long (or (get-in prev-peer [:diagnostics :ignored-stale]) 0)))
-                                                         (long (get-in peer' [:diagnostics :ignored-stale])))
+                                                 (and (= (inc (long (or (-> prev-peer :diagnostics :ignored-stale) 0)))
+                                                         (long (-> peer' :diagnostics :ignored-stale)))
                                                       (some #(and (= :fx/diagnose (:fx/type %))
                                                                   (= :ignored-stale (:kind %))
                                                                   (= pid (:peer-id %)))
@@ -158,9 +161,9 @@
                    [m2 _] (browser/transition-mesh-peer m1 nid {:type :open :generation gen1 :peer-id nid :channel :mock-dc :timestamp-ms (+ t0 50)})
                    [m3 _] (browser/transition-mesh-peer m2 nid {:type :ice-state-change :generation gen1 :ice-state "connected" :timestamp-ms (+ t0 60)})]
                m3))
-           (browser/initial-mesh-conns-state)
+           (relay-pool/initial-mesh-conns-state)
            validator-peer-ids)
-          s-healthy (browser/summarize-mesh-diagnostics m-all-open)]
+          s-healthy (relay-pool/summarize-mesh-diagnostics m-all-open)]
       (is (= 6 (:total-peers s-healthy)))
       (is (= validator-peer-ids (:open-peers s-healthy)))
       (is (empty? (:closed-peers s-healthy)))
@@ -181,7 +184,7 @@
             [m7 _] (browser/transition-mesh-peer m6 "ns2" {:type :close :generation (g m6 "ns2") :cause "keepalive-detected-closed" :timestamp-ms (+ t0 4100)})
             ;; ns3: datachannel error (dial-failed)
             [m8 _] (browser/transition-mesh-peer m7 "ns3" {:type :dial-failed :generation (g m7 "ns3") :error "datachannel-error:sctp-reset" :timestamp-ms (+ t0 5000)})
-            summary (browser/summarize-mesh-diagnostics m8)
+            summary (relay-pool/summarize-mesh-diagnostics m8)
             event-peers (set (map :peer-id (:recent-events summary)))]
         ;; Zero silent disappearance: all 6 peers are still tracked!
         (is (= 6 (:total-peers summary)))
@@ -232,7 +235,7 @@
                        (if (contains? browser-cli/browser-unsupported-verbs verb)
                          (and (false? (:ok? norm))
                               (= :unsupported-in-browser (:error norm))
-                              (= :fx/diagnose (get-in norm [:diagnose :fx/type]))
+                              (= :fx/diagnose (-> norm :diagnose :fx/type))
                               (= verb (:verb norm)))
                          (and (true? (:ok? norm))
                               (= verb (:verb norm))
@@ -266,7 +269,7 @@
           priv (:private-key kp)
           st0 {:peer-id "browser-cli-test"
                :subnet-id "global"
-               :mesh-conns (browser/initial-mesh-conns-state)
+               :mesh-conns (relay-pool/initial-mesh-conns-state)
                :light-state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "global"})}
           ;; status
           r-status (browser-cli/dispatch-browser-cli st0 "status" {} priv)
@@ -314,7 +317,7 @@
        (let [na (browser-main/init-node {:peer-id "cljs-parity-node"})
              ln (aget js/globalThis "BitechoLightNode")
              bb (aget js/globalThis "BitechoBrowser")
-             st (browser-main/get-status na)]
+             st (browser-shell/get-status na)]
          (is (some? na))
          (is (some? st))
          (is (some? ln) "BitechoLightNode must be exposed on globalThis")
@@ -488,8 +491,8 @@
                        (= true-cid (:cid ok-res))
                        (false? (:ok? bad-res))
                        (= "cid-mismatch" (:error bad-res))
-                       (= :fx/diagnose (get-in bad-res [:diagnose :fx/type]))
-                       (= :cid-mismatch (get-in bad-res [:diagnose :kind]))
+                       (= :fx/diagnose (-> bad-res :diagnose :fx/type))
+                       (= :cid-mismatch (-> bad-res :diagnose :kind))
                        (= true-cid (:expected-cid bad-res))
                        (not= true-cid (:actual-cid bad-res))
                        (true? (:ok? plan))
@@ -509,7 +512,7 @@
           sub-plan (browser-cli/build-artifact-fetch-plan {:subnet "hive" :path "voicepacks/en.bin" :baseUrl "https://custom.bitecho.org/"})]
       (is (false? (:ok? bad-cid)))
       (is (= :invalid-cid (:error bad-cid)))
-      (is (= :fx/diagnose (get-in bad-cid [:diagnose :fx/type])))
+      (is (= :fx/diagnose (-> bad-cid :diagnose :fx/type)))
       (is (false? (:ok? bad-path)))
       (is (= :invalid-artifact-path (:error bad-path)))
       (is (true? (:ok? sub-plan)))
@@ -520,7 +523,7 @@
       (is (contains? browser-cli/browser-cli-verb-inventory v))
       (is (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support]))))
     (doseq [f ["--chunk-size" "--concurrency" "--resume-dir" "--grace-epochs" "--max-bytes"]]
-      (is (some #{f} cli/known-command-flags)))
+      (is (some #{f} schema/known-command-flags)))
     (let [put-cmd (cli/build-cmd-map "artifact-put-chunked"
                                      ["--file" "af_heart.bin" "--chunk-size" "65536"
                                       "--concurrency" "2" "--grace-epochs" "4" "--max-bytes" "523264"])
@@ -573,7 +576,7 @@
          (is (fn? unsub-good))
          ;; Emit a normalized event; throwing listener must not break subsequent listener
          ;; and must emit a counted :diagnose (:event-listener-error)
-         (browser-main/emit-browser-event! na {:type "status" :text "ready" :timestamp-ms 1795200000000})
+         (browser-cli/emit-browser-event! na {:type "status" :text "ready" :timestamp-ms 1795200000000})
          (is (some #(= "status" (aget % "type")) @received)
              "Good listener must receive event even when an earlier listener throws")
          (is (pos? (long (or (get-in @na [:conn :diagnostics :event-listener-errors]) 0)))

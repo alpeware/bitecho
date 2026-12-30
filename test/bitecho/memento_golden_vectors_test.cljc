@@ -9,6 +9,7 @@
             [bitecho.memento.constants :as mc]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
+            [bitecho.schema :as schema]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])))
 
@@ -119,7 +120,7 @@
           expected-flags ["--node-role" "--retention-max-entries" "--retention-max-bytes"
                           "--rotate-every" "--grace-epochs" "--lkg-cid"
                           "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"]
-          flags-set (set cli/known-command-flags)]
+          flags-set (set schema/known-command-flags)]
       (doseq [v expected-verbs]
         (is (contains? cli/all-recognized-cli-verbs-set v))
         (is (contains? browser-cli/browser-cli-verb-inventory v))

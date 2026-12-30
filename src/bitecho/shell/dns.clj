@@ -10,7 +10,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.record :as record]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.string :as str])
   (:import [java.io BufferedInputStream BufferedOutputStream DataInputStream DataOutputStream]
            [java.net InetSocketAddress ServerSocket SocketException StandardSocketOptions]
@@ -56,17 +56,17 @@
   ([config subnet-runtime]
    (start-dns-server! config subnet-runtime {}))
   ([config subnet-runtime opts]
-   (let [dns-root-atom (atom {:shell (infra/init-shell-state :dns-shell)
+   (let [dns-root-atom (atom {:shell (core-infra/init-shell-state :dns-shell)
                               :limiter (dns-proto/init-limiter
                                         {:capacity (double (or (:rrl-capacity opts) 40.0))
                                          :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))})})
-         shell-atom (server-shared/make-atom-cursor dns-root-atom [:shell])
+         shell-atom (rt-adapter/make-atom-cursor dns-root-atom [:shell])
          _ (infra/apply-shell-event! shell-atom {:type :start})
          gen (:generation @shell-atom)
          bind-host (get-in config [:dns :bind-ip] "0.0.0.0")
          bind-port (int (get-in config [:dns :port] 53))
          running? (AtomicBoolean. true)
-         limiter-atom (server-shared/make-atom-cursor dns-root-atom [:limiter])]
+         limiter-atom (rt-adapter/make-atom-cursor dns-root-atom [:limiter])]
      (try
        (let [udp-channel (DatagramChannel/open)
              _ (.setOption udp-channel StandardSocketOptions/SO_REUSEADDR true)
@@ -110,7 +110,7 @@
                                             (str client-addr))
                                 subnet-key (dns-proto/ip->subnet-key client-ip)
                                 now-ms (System/currentTimeMillis)
-                                allowed? (server-shared/step-atom-pair!
+                                allowed? (rt-adapter/step-atom-pair!
                                           limiter-atom
                                           (fn [st]
                                             (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]

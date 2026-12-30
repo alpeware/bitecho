@@ -11,10 +11,10 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.light-node :as light-node]
                :cljs [bitecho.browser-main :as browser-main])
-            #?(:clj [clojure.data.json :as json])
-            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [async deftest is testing]]))
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
+            #?@(:clj [[clojure.data.json :as json]
+                      [clojure.string :as str]]))
   #?(:clj (:import [java.io BufferedReader StringReader StringWriter PrintWriter]
                    [java.net Socket URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]

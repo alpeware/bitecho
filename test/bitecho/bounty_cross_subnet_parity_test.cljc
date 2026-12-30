@@ -20,10 +20,10 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
-            #?(:clj [bitecho.light-node.cli :as cli])
-            #?(:clj [bitecho.light-node.mcp :as mcp])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.light-node.cli :as cli]
+                      [bitecho.light-node.mcp :as mcp]])))
 
 (use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 

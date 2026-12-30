@@ -8,17 +8,17 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.light-node.cli :as cli]
-            [bitecho.shell.light-node-shared :as shared]
-            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.shell.tracker-fold :as tracker-fold]
+                      [clojure.string :as str]])))
 
 (defn- make-bytes
   [n seed-byte]
@@ -176,7 +176,7 @@
                                                nil)}))))
 
          :pointer-put
-         (let [ptr (get-in req [:payload :pointer])
+         (let [ptr (-> req :payload :pointer)
                k [(:pointer/subnet ptr) (:pointer/path ptr)]]
            (swap! pointers assoc k ptr)
            (cb {:ok? true
@@ -200,7 +200,7 @@
           store (make-mock-rpc-store)
           state-atom (atom {:diagnostics {}})
           out (atom nil)]
-      (shared/storage-rpc-put-artifact!
+      (conn-core/storage-rpc-put-artifact!
        state-atom
        {:blob {:blob/cid cid :blob/bytes raw :blob/media-type "application/edn"}
         :pointer ptr
@@ -231,7 +231,7 @@
             store (make-mock-rpc-store)
             state-atom (atom {:diagnostics {}})
             put-out (atom nil)]
-        (shared/storage-rpc-put-artifact!
+        (conn-core/storage-rpc-put-artifact!
          state-atom
          {:blob {:blob/cid orig-cid :blob/bytes raw :blob/media-type "application/edn"}
           :pointer ptr
@@ -260,7 +260,7 @@
           ;; Fetch manifest + reassemble over Storage RPC and verify byte-for-byte identity
           (let [m-out (atom nil)
                 r-out (atom nil)]
-            (shared/storage-rpc-get-blob!
+            (conn-core/storage-rpc-get-blob!
              state-atom
              {:cid manifest-blob-cid :subnet "bitecho.org/dev"}
              (assoc id :relay-url "https://ns1.bitecho.org" :relay-only? true :wire-available? false)
@@ -270,7 +270,7 @@
             (let [mval (chunk-const/try-parse-chunk-manifest-bytes (:bytes @m-out))]
               (is (true? (:ok? mval)))
               (is (= orig-cid (get-in mval [:manifest "total_sha256"])))
-              (shared/storage-rpc-reassemble-chunk-manifest!
+              (conn-core/storage-rpc-reassemble-chunk-manifest!
                state-atom
                mval
                {:subnet "bitecho.org/dev"}
@@ -303,7 +303,7 @@
           chunk-call (atom 0)
           state-atom (atom {:diagnostics {}})
           out (atom nil)]
-      (shared/storage-rpc-put-artifact!
+      (conn-core/storage-rpc-put-artifact!
        state-atom
        {:blob {:blob/cid orig-cid :blob/bytes raw :blob/media-type "application/edn"}
         :pointer ptr
@@ -351,10 +351,10 @@
           store (make-mock-rpc-store)
           rpc-out (atom nil)]
       (is (true? (:ok? prep)))
-      (shared/storage-rpc-put-artifact!
+      (conn-core/storage-rpc-put-artifact!
        nil
-       {:blob (get-in prep [:publish-intent :blob])
-        :pointer (get-in prep [:publish-intent :pointer])
+       {:blob (-> prep :publish-intent :blob)
+        :pointer (-> prep :publish-intent :pointer)
         :subnet "bitecho.org/dev"}
        (assoc id :relay-url "https://ns1.bitecho.org" :relay-only? true :wire-available? false)
        {:send-http-rpc! (:send-http-rpc! store)}
@@ -401,7 +401,7 @@
              log-cid (crypto/sha256-hex log-bytes)
              store (make-mock-rpc-store)
              put-out (atom nil)]
-         (shared/storage-rpc-put-artifact!
+         (conn-core/storage-rpc-put-artifact!
           nil
           {:blob {:blob/cid log-cid :blob/bytes log-bytes :blob/media-type "application/edn"}
            :subnet "bitecho.org/dev"}

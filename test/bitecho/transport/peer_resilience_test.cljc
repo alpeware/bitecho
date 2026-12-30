@@ -22,6 +22,8 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.net.relay-pool :as relay-pool]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.infra :as infra-shell])
             [bitecho.shell.kernel-exec :as kernel-exec]
@@ -95,7 +97,7 @@
 
                     has-http?
                     (and (= [:http] (:order plan))
-                         (= :chain-state-http-fallback (get-in plan [:diagnose :reason])))
+                         (= :chain-state-http-fallback (-> plan :diagnose :reason)))
 
                     :else
                     (and (empty? (:order plan)) (= :no-transport-available (:error plan)))))))
@@ -117,13 +119,13 @@
                     (and (false? (:fresh? res))
                          (= :relay-chain-state-stale-quorum (:reason res))
                          (= :epoch-regression (:detail res))
-                         (= :relay-chain-state-stale-quorum (get-in res [:diagnose :reason])))
+                         (= :relay-chain-state-stale-quorum (-> res :diagnose :reason)))
 
                     (and (pos? local-ep) (= snap-ep local-ep) (>= (inc (long unchanged)) (long max-unchanged)))
                     (and (false? (:fresh? res))
                          (= :relay-chain-state-stale-quorum (:reason res))
                          (= :epoch-pinned (:detail res))
-                         (= :relay-chain-state-stale-quorum (get-in res [:diagnose :reason])))
+                         (= :relay-chain-state-stale-quorum (-> res :diagnose :reason)))
 
                     (and (pos? local-ep) (= snap-ep local-ep))
                     (and (true? (:fresh? res))
@@ -252,7 +254,7 @@
                          (= (long epoch-input) (:poll-epoch f)))
                     (and (false? (:ok? f))
                          (= :poll-epoch-unsynced (:error f))
-                         (= :fx/diagnose (get-in f [:diagnose :fx/type])))))))
+                         (= :fx/diagnose (-> f :diagnose :fx/type)))))))
 
 (deftest relay-ack-v2-epoch-dual-accept-and-replay-test
   (testing ":relay-ack verifies epoch-bound v2 PoP immune to +/-24h wall-clock drift, rejects replay, fails closed 503-equivalent on unsynced cold boot, tags errors auth_v2:true, and dual-accepts N-1 v1"
@@ -416,7 +418,7 @@
           "Late empty-candidates :p2p-answer MUST NOT clobber :connected? back to false")
       (is (= :open (get-in st3 [:sessions sid :p2p :phase])))
       (is (true? (get-in st3 [:sessions sid :p2p :zero-burn?])))
-      (is (pos? (long (or (get-in st3 [:diagnostics :p2p-signal-deduped]) 0))))
+      (is (pos? (long (or (-> st3 :diagnostics :p2p-signal-deduped) 0))))
       ;; 4. Subsequent send MUST route zero-burn direct P2P (not burn 500 mesh+p2p!)
       (let [r-send (hub-dispatch/handle-command st3
                                                 {"cmd" "send" "session_id" sid "text" "hello zero-burn"}
@@ -442,7 +444,7 @@
       (is (true? (get-in st1 [:sessions sid :p2p :connected?])))
       (is (false? (get-in st1 [:sessions sid :p2p :force-redial?])))
       (is (= :open (get-in st1 [:sessions sid :p2p :phase])))
-      (is (pos? (long (or (get-in st1 [:diagnostics :p2p-answer-preserved-open]) 0))))
+      (is (pos? (long (or (-> st1 :diagnostics :p2p-answer-preserved-open) 0))))
       ;; Prism note: valid non-empty renegotiation answer on disconnected leg still dials normally
       (let [st-disc (-> alice
                         (assoc-in [:sessions sid :p2p]
@@ -454,7 +456,7 @@
             ans-valid (build-signed-p2p-answer-wire ctx {:candidates ["udp://198.51.100.10:5012"] :signal-seq 2})
             r2 (hub-dispatch/handle-wire-payload st-disc ans-valid (:private-key alice-kp) {:now-ms 2000})]
         (is (some? (:p2p-dial r2)))
-        (is (= ["udp://198.51.100.10:5012"] (get-in r2 [:p2p-dial :remote-candidates])))))))
+        (is (= ["udp://198.51.100.10:5012"] (-> r2 :p2p-dial :remote-candidates)))))))
 
 (deftest test-stale-generation-channel-state-ignored-and-counted
   (testing "Axiom M1: stale-generation p2p-channel-state never clears :force-redial? or flips :connected? and increments :ignored-stale"
@@ -472,7 +474,7 @@
       (is (true? (get-in r-stale-conn [:response "ignored_stale"])))
       (is (false? (get-in st1 [:sessions sid :p2p :connected?])))
       (is (true? (get-in st1 [:sessions sid :p2p :force-redial?])))
-      (is (= 1 (long (or (get-in st1 [:diagnostics :ignored-stale]) 0))))
+      (is (= 1 (long (or (-> st1 :diagnostics :ignored-stale) 0))))
       ;; Now advance to open gen 4, then send stale disconnect gen 3 -> must NOT emit :p2p-close-peer
       (let [r-open (hub-dispatch/handle-command st1
                                                 (light-rt/build-p2p-channel-state-cmd
@@ -496,8 +498,8 @@
                                                   (:private-key alice-kp))]
           (is (false? (get-in r-disc [:state :sessions sid :p2p :connected?])))
           (is (some? (:p2p-close-peer r-disc)))
-          (is (= sid (get-in r-disc [:p2p-close-peer :session-id])))
-          (is (= 4 (get-in r-disc [:p2p-close-peer :generation]))))))))
+          (is (= sid (-> r-disc :p2p-close-peer :session-id)))
+          (is (= 4 (-> r-disc :p2p-close-peer :generation))))))))
 
 (deftest test-close-p2p-peer-session-and-generation-guards-and-idempotent-teardown
   (testing "Axiom M1 + Lumen L-note + L1: delayed :p2p-close-peer checks session-id + generation; matched teardown is counted and idempotent"
@@ -513,18 +515,18 @@
           state-atom (atom alice)]
       ;; Pure decision checks
       (is (= {:action :ignore-stale :reason :session-id-mismatch}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id other-sid :generation 2})))
+             (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                             {:peer norm-bob :session-id other-sid :generation 2})))
       (is (= {:action :ignore-stale :reason :stale-generation}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id sid :generation 1})))
+             (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                             {:peer norm-bob :session-id sid :generation 1})))
       (is (= {:action :close}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id sid :generation 2})))
+             (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                             {:peer norm-bob :session-id sid :generation 2})))
       (is (= {:action :missing}
-             (ln-shared/decide-p2p-peer-close nil {:peer norm-bob :session-id sid :generation 2})))
+             (light-rt/decide-p2p-peer-close nil {:peer norm-bob :session-id sid :generation 2})))
       ;; Delayed close for OLD session must NOT tear down active peer handle
-      (let [res-old-sid (ln-shared/close-p2p-peer-entry!
+      (let [res-old-sid (light-rt/close-p2p-peer-entry!
                          state-atom p2p-peers ingress-peers
                          {:peer norm-bob :session-id other-sid :generation 2})]
         (is (= :ignore-stale (:action res-old-sid)))
@@ -533,7 +535,7 @@
         (is (= 1 (long (or (get-in @state-atom [:diagnostics :p2p-close-peer-stale-ignored]) 0))))
         (is (= 1 (long (or (get-in @state-atom [:diagnostics :ignored-stale]) 0)))))
       ;; Delayed close for OLD generation on SAME session must NOT tear down fresh handle
-      (let [res-old-gen (ln-shared/close-p2p-peer-entry!
+      (let [res-old-gen (light-rt/close-p2p-peer-entry!
                          state-atom p2p-peers ingress-peers
                          {:peer norm-bob :session-id sid :generation 1})]
         (is (= :ignore-stale (:action res-old-gen)))
@@ -541,7 +543,7 @@
         (is (contains? @p2p-peers norm-bob))
         (is (= 2 (long (or (get-in @state-atom [:diagnostics :p2p-close-peer-stale-ignored]) 0)))))
       ;; Matched close tears down handle, dissocs atom, counts :p2p-peer-closed
-      (let [res-close (ln-shared/close-p2p-peer-entry!
+      (let [res-close (light-rt/close-p2p-peer-entry!
                        state-atom p2p-peers ingress-peers
                        {:peer norm-bob :session-id sid :generation 2})]
         (is (= :close (:action res-close)))
@@ -549,7 +551,7 @@
         (is (not (contains? @p2p-peers norm-bob)))
         (is (= 1 (long (or (get-in @state-atom [:diagnostics :p2p-peer-closed]) 0)))))
       ;; Idempotent second call is a clean no-op
-      (let [res-again (ln-shared/close-p2p-peer-entry!
+      (let [res-again (light-rt/close-p2p-peer-entry!
                        state-atom p2p-peers ingress-peers
                        {:peer norm-bob :session-id sid :generation 2})]
         (is (= :missing (:action res-again)))
@@ -565,8 +567,8 @@
           entry {:channel-close! dc-close-fn
                  :transport-close! pc-close-fn
                  :closed-atom closed-flag}
-          r1 (browser/close-p2p-channel-and-transport! entry)
-          r2 (browser/close-p2p-channel-and-transport! entry)]
+          r1 (relay-pool/close-p2p-channel-and-transport! entry)
+          r2 (relay-pool/close-p2p-channel-and-transport! entry)]
       (is (true? (:dc-closed? r1)))
       (is (true? (:pc-closed? r1)))
       (is (nil? (:error r1)))
@@ -576,7 +578,7 @@
       (is (= 1 @dc-closes) "Idempotent second teardown must not re-invoke dc.close()")
       (is (= 1 @pc-closes) "Idempotent second teardown must not re-invoke pc.close()"))
     ;; Error in pc.close() is surfaced (never swallowed silently)
-    (let [r-err (browser/close-p2p-channel-and-transport!
+    (let [r-err (relay-pool/close-p2p-channel-and-transport!
                  {:channel-close! (fn [] nil)
                   :transport-close! (fn [] (throw (ex-info "pc-close-boom" {})))})]
       (is (true? (:dc-closed? r-err)))
@@ -621,7 +623,7 @@
                  st @state-atom
                  cur-gen (long (or (get-in st [:sessions sid :p2p :generation]) 0))
                  was-open? (true? (get-in st [:sessions sid :p2p :connected?]))
-                 prev-stale (long (or (get-in st [:diagnostics :ignored-stale]) 0))]
+                 prev-stale (long (or (-> st :diagnostics :ignored-stale) 0))]
              (case op
                :offer
                (let [r (hub-dispatch/handle-command st {"cmd" "p2p-offer" "session_id" sid "transport" "webrtc"} (:private-key alice-kp))]
@@ -650,7 +652,7 @@
                    (reset! state-atom st')
                    (recur (rest rem) gen-counter ans-seq
                           (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
-                               (= (inc prev-stale) (long (or (get-in st' [:diagnostics :ignored-stale]) 0)))))))
+                               (= (inc prev-stale) (long (or (-> st' :diagnostics :ignored-stale) 0)))))))
 
                :answer-empty-new-seq
                (let [next-s (inc ans-seq)
@@ -693,7 +695,7 @@
                        st' (:state r)]
                    (reset! state-atom st')
                    (when-let [ci (:p2p-close-peer r)]
-                     (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
+                     (light-rt/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
                    (recur (rest rem) gen-counter ans-seq
                           (and (= was-open? (true? (get-in st' [:sessions sid :p2p :connected?])))
                                (= had-peer? (contains? @p2p-peers norm-bob))
@@ -706,15 +708,15 @@
                      st' (:state r)]
                  (reset! state-atom st')
                  (when-let [ci (:p2p-close-peer r)]
-                   (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
+                   (light-rt/close-p2p-peer-entry! state-atom p2p-peers ingress-peers ci))
                  (recur (rest rem) gen-counter ans-seq
                         (and (false? (get-in st' [:sessions sid :p2p :connected?]))
                              (not (contains? @p2p-peers norm-bob)))))
 
                :delayed-close-old-session
                (let [had-peer? (contains? @p2p-peers norm-bob)
-                     res (ln-shared/close-p2p-peer-entry! state-atom p2p-peers ingress-peers
-                                                          {:peer norm-bob :session-id old-sid :generation (max 1 cur-gen)})]
+                     res (light-rt/close-p2p-peer-entry! state-atom p2p-peers ingress-peers
+                                                         {:peer norm-bob :session-id old-sid :generation (max 1 cur-gen)})]
                  (recur (rest rem) gen-counter ans-seq
                         (and (= had-peer? (contains? @p2p-peers norm-bob))
                              (if had-peer? (= :ignore-stale (:action res)) (= :missing (:action res))))))))))))))
@@ -947,7 +949,7 @@
       ;; Burst cap / cooldown enforced on rapid re-subscribes (Lumen 507 check #1)
       (is (empty? fx4))
       (is (= 0 (get (:payload (first f4)) "keybox_hydration_queued")))
-      (is (= 1 (get-in st4 [:diagnostics :keybox-fetch-rate-limited])))
+      (is (= 1 (-> st4 :diagnostics :keybox-fetch-rate-limited)))
       ;; Status surfacing
       (is (= "missing-key" (get-in st-resp ["subnet_keybox_status" sub "status"])))
       (is (false? (get-in st-resp ["subnet_keybox_status" sub "has_key"])))
@@ -957,7 +959,7 @@
       (is (true? (get-in st-resp ["p2p_legs" 0 "in_ring"])))))
 
   (testing "Rule 6 CLI flag inventory includes --p2p-ring-peers"
-    (is (some #{"--p2p-ring-peers"} cli/known-command-flags))
+    (is (some #{"--p2p-ring-peers"} schema/known-command-flags))
     (is (contains? cli/pre-verb-valued-flags "--p2p-ring-peers")))
 
   (testing "Wave 12C hotfix: wire-effect-handlers + kernel-exec/step-and-exec! invokes :fetch-keybox-bundle! and emits Rule 5 diagnostics when missing or failing"
@@ -971,26 +973,26 @@
       ;; 1. Present handler is invoked cleanly
       (kernel-exec/step-and-exec!
        st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers
+       (light-rt/wire-effect-handlers
         {:fetch-keybox-bundle! (fn [e _id _sa _sf _eo rurl]
                                  (swap! seen conj [(:subnet-id e) (:key-epoch e) rurl]))}
         {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+       (light-rt/wire-effect-exec-opts st-atom))
       (is (= [["chat/simon-nexus-axiom" 2 "https://bitecho.org/relay/v1"]] @seen))
       (is (nil? (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
       ;; 2. Missing handler bumps counted Rule 5 diagnostic (never silent no-op)
       (kernel-exec/step-and-exec!
        st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers {} {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+       (light-rt/wire-effect-handlers {} {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
+       (light-rt/wire-effect-exec-opts st-atom))
       (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
       ;; 3. Throwing handler bumps counted Rule 5 diagnostic (never silent catch)
       (kernel-exec/step-and-exec!
        st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers
+       (light-rt/wire-effect-handlers
         {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] (throw (ex-info "boom" {})))}
         {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+       (light-rt/wire-effect-exec-opts st-atom))
       (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-dispatch-failed]))))))
 
 ;; =============================================================================
@@ -1255,13 +1257,13 @@
   prop-p2p-session-ack-never-triggers-false-asymmetric-stall 80
   (prop/for-all [ack-envs (gen/vector gen-non-ack-expecting-env 1 15)
                  wait-ms (gen/choose 15000 180000)]
-                (let [[st0 _] (browser/transition-p2p-liveness
-                               (browser/initial-p2p-liveness-state)
+                (let [[st0 _] (relay-pool/transition-p2p-liveness
+                               (relay-pool/initial-p2p-liveness-state)
                                {:type :p2p-open :peer-pk "peer-a" :session-id "sid-1" :generation 1 :now-ms 1000})
                       [st1 _] (reduce
                                (fn [[s idx] env]
-                                 (let [expects? (browser/p2p-tx-expects-ack? env)
-                                       [s' _] (browser/transition-p2p-liveness
+                                 (let [expects? (relay-pool/p2p-tx-expects-ack? env)
+                                       [s' _] (relay-pool/transition-p2p-liveness
                                                s
                                                {:type :p2p-tx
                                                 :peer-pk "peer-a"
@@ -1272,10 +1274,10 @@
                                    [s' (inc idx)]))
                                [st0 0]
                                ack-envs)
-                      [st2 effs2] (browser/transition-p2p-liveness
+                      [st2 effs2] (relay-pool/transition-p2p-liveness
                                    st1
                                    {:type :tick :now-ms (+ 20000 wait-ms)})]
-                  (and (every? #(false? (browser/p2p-tx-expects-ack? %)) ack-envs)
+                  (and (every? #(false? (relay-pool/p2p-tx-expects-ack? %)) ack-envs)
                        (= :open (get-in st2 [:peers "peer-a" :phase]))
                        (zero? (long (get-in st2 [:peers "peer-a" :unacked-count] 0)))
                        (nil? (get-in st2 [:peers "peer-a" :unacked-since-ms]))
@@ -1286,11 +1288,11 @@
   prop-p2p-reply-expecting-tx-still-triggers-asymmetric-stall 40
   (prop/for-all [msg-env gen-ack-expecting-env
                  wait-ms (gen/choose 15000 60000)]
-                (let [[st0 _] (browser/transition-p2p-liveness
-                               (browser/initial-p2p-liveness-state)
+                (let [[st0 _] (relay-pool/transition-p2p-liveness
+                               (relay-pool/initial-p2p-liveness-state)
                                {:type :p2p-open :peer-pk "peer-a" :session-id "sid-1" :generation 1 :now-ms 1000})
-                      expects? (browser/p2p-tx-expects-ack? msg-env)
-                      [st1 _] (browser/transition-p2p-liveness
+                      expects? (relay-pool/p2p-tx-expects-ack? msg-env)
+                      [st1 _] (relay-pool/transition-p2p-liveness
                                st0
                                {:type :p2p-tx
                                 :peer-pk "peer-a"
@@ -1298,7 +1300,7 @@
                                 :generation 1
                                 :expects-ack? expects?
                                 :now-ms 2000})
-                      [st2 effs2] (browser/transition-p2p-liveness
+                      [st2 effs2] (relay-pool/transition-p2p-liveness
                                    st1
                                    {:type :tick :now-ms (+ 2000 wait-ms)})]
                   (and (true? expects?)
@@ -1336,7 +1338,7 @@
 (deftest test-normalize-wire-stdout-browser-event-bridge
   (testing "End-to-end bridge: normalize-wire-stdout-browser-event -> browser-cli/normalize-browser-event -> event->js-map preserves type and all chat.js fields"
     (let [pipe-js (fn [raw-ev now-ms]
-                    (when-let [bridged (browser/normalize-wire-stdout-browser-event raw-ev now-ms)]
+                    (when-let [bridged (relay-pool/normalize-wire-stdout-browser-event raw-ev now-ms)]
                       (-> (browser-cli/normalize-browser-event {} bridged)
                           (browser-cli/event->js-map))))
           offer-js (pipe-js {"event" "p2p-offer-received"
@@ -1521,7 +1523,7 @@
                       summary (defense/defense-status-summary st-next {:now-ms 10100})]
                   (and (= :allow (:action dec-next))
                        (= 0 (:active-bans summary))
-                       (= 1 (get-in st-next [:counters :dtls-auth-verified]))))))
+                       (= 1 (-> st-next :counters :dtls-auth-verified))))))
 
 (deftest dtls-connect-fail-closed-at-fresh-table-cap-test
   (testing "When :sources is at :max-tracked-sources and all entries are fresh within :window-ms, evaluate-dtls-ingress-connect fails closed with :dtls-source-table-full and NEVER evicts fresh entries"
@@ -1550,7 +1552,7 @@
       (is (= :drop (:action dec-capped)))
       (is (= :dtls-source-table-full (:reason dec-capped)))
       (is (= fresh-keys (set (keys (:sources st-capped)))))
-      (is (= 1 (get-in st-capped [:diagnostics :dtls-source-table-full])))
+      (is (= 1 (-> st-capped :diagnostics :dtls-source-table-full)))
       (is (some #(= :dtls-source-table-full (:reason %)) effs-capped))
       ;; Once entries are stale past window-ms, new legitimate source is admitted cleanly
       (is (= :allow (:action dec-stale)))
@@ -1559,9 +1561,9 @@
   (testing "HTTP frame traffic uses 60/10s bucket independently from 8/0.25s DTLS connect bucket, and shadow cookie stays OFF by default"
     (let [st0 (defense/init-defense-state)
           summary (defense/defense-status-summary st0 {:now-ms 1000})]
-      (is (= 8 (get-in st0 [:policy :dtls-connect-bucket-capacity])))
-      (is (= 0.25 (get-in st0 [:policy :dtls-connect-refill-per-sec])))
-      (is (false? (get-in st0 [:policy :pre-auth-cookie-enforce?])))
+      (is (= 8 (-> st0 :policy :dtls-connect-bucket-capacity)))
+      (is (= 0.25 (-> st0 :policy :dtls-connect-refill-per-sec)))
+      (is (false? (-> st0 :policy :pre-auth-cookie-enforce?)))
       (is (= 8 (:dtls-connect-bucket-capacity summary)))
       (is (= 0.25 (:dtls-connect-refill-per-sec summary)))))
 
@@ -1630,17 +1632,17 @@
           s5 (core-infra/record-peer-heartbeat-outcome s4 :ns2 false 5000)
           r-fail (core-infra/plan-peer-heartbeat-probe
                   {:pressure-state :nominal
-                   :consecutive-failures (get-in s5 [:ns2 :consecutive-failures])
+                   :consecutive-failures (-> s5 :ns2 :consecutive-failures)
                    :base-interval-ms 5000 :last-probe-ms 5000 :now-ms 34999})
           s-ok (core-infra/record-peer-heartbeat-outcome s5 :ns2 true 35000)
           r-reset (core-infra/plan-peer-heartbeat-probe
                    {:pressure-state :nominal
-                    :consecutive-failures (get-in s-ok [:ns2 :consecutive-failures])
+                    :consecutive-failures (-> s-ok :ns2 :consecutive-failures)
                     :base-interval-ms 5000 :last-probe-ms 35000 :now-ms 40000})]
-      (is (= 5 (get-in s5 [:ns2 :consecutive-failures])))
+      (is (= 5 (-> s5 :ns2 :consecutive-failures)))
       (is (= 30000 (:effective-interval-ms r-fail)))
       (is (false? (:probe? r-fail)))
-      (is (= 0 (get-in s-ok [:ns2 :consecutive-failures])))
+      (is (= 0 (-> s-ok :ns2 :consecutive-failures)))
       (is (= 5000 (:effective-interval-ms r-reset)))
       (is (true? (:probe? r-reset)))))
 
@@ -1847,17 +1849,17 @@
                     :peer-repl-in-flight 0 :peer-repl-shed-max-in-flight 1
                     :peer-repl-last-admitted-ms 0 :now-ms 5000})]
       (is (true? (:admitted? admitted)))
-      (is (= :artifact-http-shed-peer-replication-admitted (get-in admitted [:diagnose :reason])))
+      (is (= :artifact-http-shed-peer-replication-admitted (-> admitted :diagnose :reason)))
       (is (false? (:admitted? paced-inf)))
       (is (= 503 (:status paced-inf)))
-      (is (= :artifact-http-shed-peer-replication-paced (get-in paced-inf [:diagnose :reason])))
+      (is (= :artifact-http-shed-peer-replication-paced (-> paced-inf :diagnose :reason)))
       (is (false? (:admitted? paced-int)))
       (is (= 503 (:status paced-int)))
-      (is (= :artifact-http-shed-peer-replication-paced (get-in paced-int [:diagnose :reason])))
+      (is (= :artifact-http-shed-peer-replication-paced (-> paced-int :diagnose :reason)))
       ;; Fail closed on unverified spoofed replicated? header
       (is (false? (:admitted? spoofed)))
       (is (= 503 (:status spoofed)))
-      (is (= :artifact-http-shed-pressure (get-in spoofed [:diagnose :reason])))))
+      (is (= :artifact-http-shed-pressure (-> spoofed :diagnose :reason)))))
 
   (testing "Prism M1 / Vector L2: atomic slot acquire/release never wedges or goes negative"
     (let [m0 {:peer-repl-in-flight 0 :peer-repl-last-admitted-ms 0}

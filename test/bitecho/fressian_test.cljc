@@ -234,10 +234,14 @@
 ;; Generative Property Tests
 ;; =============================================================================
 
+(def ^:private gen-safe-large-integer
+  #?(:clj gen/large-integer
+     :cljs (gen/large-integer* {:min -9007199254740991 :max 9007199254740991})))
+
 (def ^{:doc "Generator for primitive leaf values."} gen-leaf
   (gen/one-of
    [gen/small-integer
-    gen/large-integer
+    gen-safe-large-integer
     (gen/return nil)
     gen/boolean
     gen/string-alphanumeric
@@ -425,7 +429,7 @@
                   (= :fx/diagnose (:fx/type d-fx))
                   (= :test-code (:code d-fx))
                   (false? (:ok? f-fx))
-                  (= :fx/diagnose (get-in f-fx [:diagnose :fx/type]))))))
+                  (= :fx/diagnose (-> f-fx :diagnose :fx/type))))))
 
 (defspec ^{:doc "Generative invariants for consolidated fressian binary helpers."}
   prop-consolidated-binary-helpers
@@ -458,7 +462,7 @@
 (def ^:private gen-rich-chunked-leaf
   (gen/one-of
    [gen/small-integer
-    gen/large-integer
+    gen-safe-large-integer
     (gen/double* {:infinite? false :NaN? false})
     (gen/return nil)
     gen/boolean

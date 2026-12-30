@@ -12,7 +12,6 @@
    - Live cross-runtime JVM <-> Node AEAD and wire envelope interop."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
@@ -22,6 +21,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -353,7 +353,7 @@
                                                  (:private kp-caller))
           gossip-env (second (:net-envelopes offer-res))
           msg (or (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-                  (fressian/decode-wire (get-in gossip-env [:message :payload])))
+                  (fressian/decode-wire (-> gossip-env :message :payload)))
           sid (:session-id msg)]
       ;; Legitimate offer is accepted into pending-offers
       (let [ok-res (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee))]
@@ -377,7 +377,7 @@
                                                     (:private kp-callee))
             accept-env (first (:net-envelopes accept-res))
             accept-msg (or (fressian/decode-wire (get-in accept-env [:event :message :payload]))
-                           (fressian/decode-wire (get-in accept-env [:message :payload])))
+                           (fressian/decode-wire (-> accept-env :message :payload)))
             caller-offered-state (:state offer-res)]
         ;; Legitimate accept opens caller session with default hybrid suite-v2-x25519-mlkem768-aes256gcm
         (let [caller-open (hub-dispatch/handle-wire-payload caller-offered-state accept-msg (:private kp-caller))]
@@ -408,7 +408,7 @@
                                                 (:private kp-caller))
           gossip-env (first (:net-envelopes rend-res))
           msg (or (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-                  (fressian/decode-wire (get-in gossip-env [:message :payload])))
+                  (fressian/decode-wire (-> gossip-env :message :payload)))
           oh (:offer-hash msg)]
       ;; Legitimate rendezvous offer is buffered in :pending-rendezvous
       (let [ok-res (hub-dispatch/handle-wire-payload callee-state msg (:private kp-callee))]
@@ -431,7 +431,7 @@
                                                  (:private kp-callee))
             ack-env (first (:net-envelopes ack-res))
             ack-msg (or (fressian/decode-wire (get-in ack-env [:event :message :payload]))
-                        (fressian/decode-wire (get-in ack-env [:message :payload])))
+                        (fressian/decode-wire (-> ack-env :message :payload)))
             caller-outbound-state (:state rend-res)]
         ;; Legitimate ack establishes caller session with classical suite-v1-aes256gcm (2-phase rendezvous does not perform ML-KEM-768)
         (let [caller-est (hub-dispatch/handle-wire-payload caller-outbound-state ack-msg (:private kp-caller))
@@ -793,7 +793,7 @@
                                        decoded (fressian/decode-wire wire-bytes)]
                                    (is (fressian/bytes? wire-bytes))
                                    (is (map? decoded))
-                                   (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes))]
+                                   (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wire-bytes))]
                                      (is (some? unwrapped))
                                      unwrapped)))
                                (:net-envelopes tf-res))
@@ -885,7 +885,7 @@
                          :quorum-size 2})
             _ (is (true? (:ok? quorum-res)))
             alice-synced (hub-sync/apply-verified-chain-state-snapshot (:state tf-res) (:snapshot quorum-res))]
-        (is (= 74500 (get-in alice-synced [:account :balance])))
-        (is (= 74500 (get-in alice-synced [:account :spendable])))
-        (is (= 1 (get-in alice-synced [:account :seq])))))))
+        (is (= 74500 (-> alice-synced :account :balance)))
+        (is (= 74500 (-> alice-synced :account :spendable)))
+        (is (= 1 (-> alice-synced :account :seq)))))))
 

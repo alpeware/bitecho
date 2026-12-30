@@ -225,8 +225,8 @@
     (try
       (let [provisioned (runner/provision-experiment! exp-cfg)]
         (try
-          (let [alpha-ctx (get-in provisioned [:nodes :alpha])
-                beta-ctx (get-in provisioned [:nodes :beta])
+          (let [alpha-ctx (-> provisioned :nodes :alpha)
+                beta-ctx (-> provisioned :nodes :beta)
                 bwrap-cmd (sandbox/build-bwrap-command provisioned alpha-ctx ["true"])
                 iso-alpha (sandbox/verify-sandbox-isolation! provisioned alpha-ctx)
                 iso-beta (sandbox/verify-sandbox-isolation! provisioned beta-ctx)]

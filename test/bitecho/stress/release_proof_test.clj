@@ -213,5 +213,5 @@
       (is (true? (get-in proof [:networks "devnet.bitecho.org" :passed?])))
       (is (true? (get-in proof [:networks "testnet.bitecho.org" :passed?])))
       (is (true? (get-in proof [:networks "mainnet.bitecho.org" :passed?])))
-      (is (true? (get-in proof [:cross-network-replay :all-rejected?])))
-      (is (true? (get-in proof [:rolling-upgrade :passed?]))))))
+      (is (true? (-> proof :cross-network-replay :all-rejected?)))
+      (is (true? (-> proof :rolling-upgrade :passed?))))))

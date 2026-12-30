@@ -5,11 +5,7 @@
    - S3: Honest SLA stall persistence across restarts (`observability.core/record-startup-event`)
          and light-node `auto-sync` stall detection (`light_node.core/evaluate-auto-sync-stall` & `exec-status`).
    - Postmortem #2: `INC-2026-11-22-fepoch1.{edn,md}` schema validation and `index.edn` registration."
-  (:require #?(:clj [bitecho.ops.incident :as incident])
-            #?(:clj [clojure.edn :as edn])
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str])
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -20,7 +16,11 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.ops.incident :as incident]
+                      [clojure.edn :as edn]
+                      [clojure.java.io :as io]
+                      [clojure.string :as str]])))
 
 ;; =============================================================================
 ;; S2: Immutable :executed-root-depths & Pruned-Root Depth Invariants
@@ -374,10 +374,10 @@
                        (false? (:ok? r3))
                        (false? (:synced? r3))
                        (true? (:stalled? r3))
-                       (= :fx/diagnose (get-in r3 [:diagnose :fx/type]))
-                       (= :finalized-epoch-stalled (get-in r3 [:diagnose :reason]))
-                       (= frozen-epoch (get-in r3 [:diagnose :finalized-epoch]))
-                       (= (+ threshold-ms extra-stall-ms) (get-in r3 [:diagnose :stall-duration-ms]))
+                       (= :fx/diagnose (-> r3 :diagnose :fx/type))
+                       (= :finalized-epoch-stalled (-> r3 :diagnose :reason))
+                       (= frozen-epoch (-> r3 :diagnose :finalized-epoch))
+                       (= (+ threshold-ms extra-stall-ms) (-> r3 :diagnose :stall-duration-ms))
                        (= 1 (get-in r3 [:state :diagnostics :finalized-epoch-stalled]))
                        (true? (get status-stalled "stalled"))
                        (true? (:ok? r4))
@@ -754,8 +754,8 @@
     (let [nodes (make-timed-streamlet-cluster 3 1500)
           v0 (nth nodes 0)
           v1 (nth nodes 1)
-          b1 (streamlet/sign-block (streamlet/->Block 1 "genesis" [:tx1] (:node-pubkey v1)) (get-in v1 [:keypair :private]))
-          b2 (streamlet/sign-block (streamlet/->Block 1 "genesis" [:tx2] (:node-pubkey v1)) (get-in v1 [:keypair :private]))
+          b1 (streamlet/sign-block (streamlet/->Block 1 "genesis" [:tx1] (:node-pubkey v1)) (-> v1 :keypair :private))
+          b2 (streamlet/sign-block (streamlet/->Block 1 "genesis" [:tx2] (:node-pubkey v1)) (-> v1 :keypair :private))
           ;; v0 ticks early to epoch 1 at t=1000
           s1 (:state (streamlet/handle-streamlet-event v0 {:type :tick :now-ms 1000}))
           ;; First valid leader proposal for epoch 1 arrives at t=1200 -> refreshes dwell once

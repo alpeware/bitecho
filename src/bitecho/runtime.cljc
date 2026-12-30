@@ -58,7 +58,7 @@
     (let [v (get m k)]
       (cond
         (nil? v) {:state :absent :value nil}
-        (and (string? v) (not (str/blank? v))) {:state :valid :value (str/lower-case (str/trim v))}
+        (schema/non-blank-str? v) {:state :valid :value (str/lower-case (str/trim v))}
         :else {:state :malformed :value v}))))
 
 (defn validate-cold-start-keystore-state
@@ -124,12 +124,12 @@
   [role]
   (cond
     (keyword? role) (keyword (str/lower-case (name role)))
-    (and (string? role) (not (str/blank? role))) (keyword (str/lower-case (str/trim role)))
+    (schema/non-blank-str? role) (keyword (str/lower-case (str/trim role)))
     :else nil))
 
 (defn- volatile-tmp-path?
   [dir]
-  (when (and (string? dir) (not (str/blank? dir)))
+  (when (schema/non-blank-str? dir)
     (let [norm (-> (str/trim dir)
                    str/lower-case
                    (str/replace #"\\+" "/")

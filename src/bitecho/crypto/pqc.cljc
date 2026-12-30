@@ -6,8 +6,8 @@
    (Rules 1, 2, 5)."
   (:require [bitecho.fressian :as fressian]
             [clojure.string :as str]
-            #?(:cljs [bitecho.crypto.noble-mlkem768])
-            #?(:cljs [bitecho.crypto.noble-mldsa65]))
+            #?@(:cljs [[bitecho.crypto.noble-mlkem768]
+                       [bitecho.crypto.noble-mldsa65]]))
   #?(:clj (:import [java.security KeyFactory KeyPairGenerator PrivateKey PublicKey SecureRandom Signature]
                    [java.security.spec PKCS8EncodedKeySpec X509EncodedKeySpec]
                    [java.util Arrays]

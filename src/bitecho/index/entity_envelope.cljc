@@ -110,7 +110,7 @@
 (defn- valid-authority?
   [s]
   (boolean
-   (when (and (string? s) (not (str/blank? s)))
+   (when (schema/non-blank-str? s)
      (let [trimmed (str/trim s)
            lc (str/lower-case trimmed)]
        (cond
@@ -127,7 +127,7 @@
 (defn- valid-tag?
   [t]
   (or (keyword? t)
-      (and (string? t) (not (str/blank? t)))))
+      (schema/non-blank-str? t)))
 
 (defn- valid-ref?
   [r]

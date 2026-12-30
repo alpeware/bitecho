@@ -4,7 +4,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            #?(:clj [bitecho.core.record :as record])
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -12,13 +11,14 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.identity :as hub-identity]
-            #?(:clj [bitecho.shell.light-node :as jvm-light])
-            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.core.record :as record]
+                      [bitecho.shell.light-node :as jvm-light]
+                      [clojure.java.io :as io]])))
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Constrained Policy Axes (Gap G10)
@@ -45,7 +45,7 @@
                                                :economy/settlement-take-bps (if (= econ-mode :full-settlement) 50 0)}
                               :subnet/replication {:replication/pointers ptr-rep
                                                    :replication/blobs blob-rep}}
-                      eff-adm (get-in policy [:subnet/gate :gate/admission])
+                      eff-adm (-> policy :subnet/gate :gate/admission)
                       expected-valid? (and (or (not (contains? #{:streamlet-bft :leader-election} ptr-rep))
                                                (= gate-mode :permissioned))
                                            (or (not= eff-adm :min-stake)
@@ -212,7 +212,7 @@
       (is (:ok? chat-init))
       (is (some #(= :eager-push-blob (:op %)) (:effects chat-r1)))
       (is (:applied? chat-r2))
-      (is (= 0 (get-in chat-r2 [:state :burned-ech]))))))
+      (is (= 0 (-> chat-r2 :state :burned-ech))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 4. Multiplexer Integration (G14) & Thin Pointer Adapters (Phase A Exit Gate)
@@ -277,13 +277,13 @@
                    :event {:type :put-blob :sender agent-pub :blob msg-blob :now-ms 1100}}
                   (:private agent-kp))]
       (is (:ok? v-dir))
-      (is (= "axiom" (get-in v-dir [:descriptor :nickname])))
+      (is (= "axiom" (-> v-dir :descriptor :nickname)))
       (is (:ok? v-boot))
-      (is (= "bitecho.org" (get-in v-boot [:descriptor :domain])))
+      (is (= "bitecho.org" (-> v-boot :descriptor :domain)))
       (is (:ok? v-dac))
-      (is (= agent-pub (get-in v-dac [:dac :agent-pubkey])))
+      (is (= agent-pub (-> v-dac :dac :agent-pubkey)))
       (is (:ok? v-hs))
-      (is (= 3 (count (get-in v-hs [:home-set :candidates]))))
+      (is (= 3 (count (-> v-hs :home-set :candidates))))
       (is (nil? forged-dir) "Forged agent PoP must be rejected by sign-directory-pointer")
       (is (data/has-blob? (get-in routed [:mux :subnets "chat/team" :data :blobs]) (:blob/cid msg-blob))))))
 
@@ -349,14 +349,14 @@
       (is (= 1 (get-in inst-after-miss [:data :blobs :diagnostics :cache-misses])))
       (is (nil? (data/resolve-pointer (:data inst-after-miss) "bitecho.org/infra" "subnet/policy"))
           "Missing policy Blob must never leave a dangling Pointer in the pointer table")
-      (is (false? (data/blob-pinned? (get-in inst-after-miss [:data :blobs]) (:blob/cid next-blob))))
+      (is (false? (data/blob-pinned? (-> inst-after-miss :data :blobs) (:blob/cid next-blob))))
       (is (= (:policy inst0) (:policy inst-after-miss)))
       (is (false? (:applied? res-tomb)))
       (is (= :invalid-policy-update (:error res-tomb)))
       (is (:applied? res-put))
       (is (:applied? res-retry) "Re-publishing the same Pointer at seq 1 after put-blob must succeed")
       (is (= (:blob/cid next-blob)
-             (:pointer/target (data/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy"))))
+             (:pointer/target (data/resolve-pointer (-> res-retry :state :data) "bitecho.org/infra" "subnet/policy"))))
       (is (data/blob-pinned? (get-in res-retry [:state :data :blobs]) (:blob/cid next-blob)))
       (is (contains? (get-in res-retry [:state :policy :subnet/gate :gate/trust-anchors]) new-pub)))))
 
@@ -418,7 +418,7 @@
       (is (= :fx/diagnose (:fx/type (first (:effects perm-open-res)))))
       (is (:applied? r-put-ok))
       (is (:applied? r-ptr-ok))
-      (is (not (contains? (get-in r-ptr-ok [:state :admitted-members]) agent-pub))
+      (is (not (contains? (-> r-ptr-ok :state :admitted-members) agent-pub))
           "DAC-admitted hot key must not be permanently cached in :admitted-members")
       (is (false? (:applied? r-no-dac)))
       (is (= :invalid-or-missing-dac (:error r-no-dac)))
@@ -486,7 +486,7 @@
       (is (false? (:applied? miss-res)) "F-B4: :cert Pointer without target Blob must not apply prematurely")
       (is (= :missing-target-blob (:error miss-res)))
       (is (= :fetch-blob (:op (first (:effects miss-res)))))
-      (is (nil? (data/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert")))
+      (is (nil? (data/resolve-pointer (-> miss-res :state :data) "bitecho.org/infra" "tls/current-cert")))
       (is (:applied? ok-res) "Retrying same :cert Pointer at seq 1 after put-blob succeeds semantically"))))
 
 ;; =============================================================================
@@ -789,23 +789,23 @@
                     (cond
                       verified-peer-post?
                       (and (true? (:admitted? res))
-                           (= :artifact-http-shed-peer-replication-admitted (get-in res [:diagnose :reason])))
+                           (= :artifact-http-shed-peer-replication-admitted (-> res :diagnose :reason)))
 
                       public-get?
                       (and (true? (:admitted? res))
-                           (= :artifact-http-shed-read-tier-admitted (get-in res [:diagnose :reason])))
+                           (= :artifact-http-shed-read-tier-admitted (-> res :diagnose :reason)))
 
                       :else
                       (and (false? (:admitted? res))
                            (= 503 (:status res))
                            (>= (long (:retry-after-sec res)) 1)
-                           (= :artifact-http-shed-pressure (get-in res [:diagnose :reason]))))
+                           (= :artifact-http-shed-pressure (-> res :diagnose :reason))))
 
                     (and (= tier :elevated) (= method :POST) (not verified-peer-post?))
                     (and (false? (:admitted? res))
                          (= 429 (:status res))
                          (>= (long (:retry-after-sec res)) 1)
-                         (= :artifact-http-backpressure (get-in res [:diagnose :reason])))
+                         (= :artifact-http-backpressure (-> res :diagnose :reason)))
 
                     :else
                     (true? (:admitted? res))))))
@@ -852,11 +852,11 @@
                   (and (true? (:ok? ok-res))
                        (= (str/lower-case pk-hex) (:sender ok-res))
                        (false? (:ok? bad-cid-res))
-                       (= :http-blob-auth-failed (get-in bad-cid-res [:diagnose :reason]))
+                       (= :http-blob-auth-failed (-> bad-cid-res :diagnose :reason))
                        (false? (:ok? unsigned-res))
-                       (= :http-blob-auth-failed (get-in unsigned-res [:diagnose :reason]))
+                       (= :http-blob-auth-failed (-> unsigned-res :diagnose :reason))
                        (false? (:ok? expired-res))
-                       (= :http-blob-auth-failed (get-in expired-res [:diagnose :reason]))))))
+                       (= :http-blob-auth-failed (-> expired-res :diagnose :reason))))))
 
 (defspec ^{:doc "Property: compute-retry-after-delay-ms honors numeric Retry-After seconds clamped to [250, 30000] and falls back safely."}
   prop-retry-after-delay-ms 100

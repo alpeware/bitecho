@@ -10,21 +10,34 @@
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as core-record]
+            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.defense.core :as defense]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]
@@ -1421,3 +1434,1358 @@
         (when state-file
           (try (save-state-async! state-file @state-atom)
                (catch #?(:clj Exception :cljs :default) _ nil)))))))
+
+;; =============================================================================
+;; Extracted from `bitecho.shell.light-node-shared` (BIP-069 Wave 2)
+;; =============================================================================
+
+(defn resp-ok? "Internal helper." [resp]
+  (if (map? resp)
+    (true? (cond
+             (contains? resp :ok?) (:ok? resp)
+             (contains? resp :ok) (:ok resp)
+             :else (get resp "ok")))
+    (true? resp)))
+
+(defn conn-live? "Internal helper." [io conn-atom state-atom]
+  (and conn-atom ((:connection-live? io) @conn-atom @state-atom)))
+
+(defn sync-conn-diag! "Internal helper." [io state-atom conn-atom]
+  ((:sync-conn-diagnostics! io) state-atom conn-atom))
+
+(defn identity-pubkey "Internal helper." [identity]
+  (schema/kget identity :pubkey-hex :pubkey))
+
+(defn event-channel-id "Internal helper." [evt]
+  (or (schema/kget evt :channel-id :stream-id) (get-in evt [:channel :id]) 0))
+
+(defn unsupported-verb! "Internal helper." [done-one! verb]
+  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+(defn item-envelope-hex "Internal helper." [item]
+  (schema/kget item "envelope_hex" "envelope" :envelope_hex :envelope))
+
+(defn last-relay-seq "Internal helper." [msgs since-mseq]
+  (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq)))
+
+(defn apply-config-pointer-env2-override
+  "Wave 30B (W4) + Wave 32B (`31B L2`) + Wave 33 (`P2`): Extracts `:domains :envelope-v2`
+   from a verified 2-of-3 `W4_MS` config pointer into runtime state
+   `:config-pointer-env2-override` (or dissocs when absent/empty), enforcing a strict
+   monotonic `:seq` replay guard (`:config-pointer-env2-seq`):
+   - Same `:seq` with identical normalized `:domains :envelope-v2` is an idempotent 0-diag
+     no-op (prevents 60s steady-state re-poll false trips on Stop Trigger #2).
+   - Strict regression (`< prev-seq`), missing `:seq` after a sequenced pointer, OR
+     same-`:seq` equivocation (different `:domains :envelope-v2`) is ignored with a counted
+     diagnostic (`:config-pointer-env2-stale-seq`, Rule 5)."
+  [state ptr]
+  (let [st (or state {})
+        prev-seq (:config-pointer-env2-seq st)
+        new-seq (when (map? ptr) (:seq ptr))
+        raw-ov (when (map? ptr) (get-in ptr [:domains :envelope-v2]))
+        norm-ov (when (and (map? raw-ov) (seq raw-ov)) raw-ov)
+        prev-ov (:config-pointer-env2-override st)
+        same-seq-idempotent? (and (number? prev-seq)
+                                  (number? new-seq)
+                                  (= (long new-seq) (long prev-seq))
+                                  (= norm-ov prev-ov))
+        stale? (and (number? prev-seq)
+                    (not same-seq-idempotent?)
+                    (or (not (number? new-seq))
+                        (<= (long new-seq) (long prev-seq))))]
+    (cond
+      same-seq-idempotent?
+      st
+
+      stale?
+      (-> st
+          (fx/record-diag :config-pointer-env2-stale-seq)
+          (assoc-in [:diagnostics :last-config-pointer-env2-stale]
+                    {:prev-seq (long prev-seq)
+                     :seen-seq (when (number? new-seq) (long new-seq))}))
+
+      :else
+      (let [st' (if (number? new-seq)
+                  (assoc st :config-pointer-env2-seq (long new-seq))
+                  st)]
+        (if norm-ov
+          (assoc st' :config-pointer-env2-override norm-ov)
+          (dissoc st' :config-pointer-env2-override))))))
+
+(def env2-peer-probe-cooldown-ms "Internal helper." 60000)
+
+(defn extract-statusz-env2-read?
+  "Wave 34A: Pure extractor returning `true` iff a `/statusz` response map explicitly
+   advertises `security_flags.env2_read == true` (keyword or string keys). Returns `false`
+   for legacy/unknown/false responses so N-1 safety (`M3`) is preserved."
+  [statusz]
+  (if-not (map? statusz)
+    false
+    (let [sf (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags")]
+      (boolean
+       (and (map? sf)
+            (or (true? (get sf :env2_read))
+                (true? (get sf "env2_read"))
+                (true? (get sf :envelope-v2-read?))))))))
+
+(defn resolve-mesh-peer-id
+  "Internal helper."
+  [st conn-res cli-opts explicit-peer-id]
+  (or explicit-peer-id (when (map? conn-res) (or (get-in conn-res [:node :id]) (:relay-url conn-res))) (schema/kget cli-opts :peer-id :relay-url) (:relay-url st)))
+
+(defn assoc-dial-env2-ctx
+  "Internal helper."
+  [dial-info identity opts peer-id]
+  (cond-> dial-info
+    (and (map? dial-info) (map? identity))
+    (assoc :env2-ctx (cond-> {:identity identity} (map? opts) (assoc :opts opts) peer-id (assoc :peer-id peer-id)))))
+
+(def known-external-wire-effects
+  "Allowlisted wire-ingress effect kinds intentionally handled outside `wire-effect-handlers`,
+   mapped to their exact owning executor(s) per shell (Wave 14C, closes Axiom 2962 L3).
+   Every kind added here MUST name its real executor(s) and is checked by the Wave 14C inventory test."
+  {:diagnose {:executors ["passive diagnostic payload folded by shell/kernel telemetry collectors"]
+              :source-markers []}
+   :fx/diagnose {:executors ["bitecho.kernel/fold-diagnostics"]
+                 :source-markers [{:path "src/bitecho/kernel.cljc" :contains "fold-diagnostics"}]}
+   :http/post-directory {:executors ["shell/light_node_shared.cljc execute-planned-effects-async!"
+                                     "browser_main.cljs :http/post-directory handler"]
+                         :source-markers [{:path "src/bitecho/shell/light_node_shared.cljc" :contains ":http/post-directory"}
+                                          {:path "src/bitecho/browser_main.cljs" :contains ":http/post-directory"}]}
+   :http/replicate-pointer {:executors ["shell/light_node_shared.cljc execute-planned-effects-async!"]
+                            :source-markers [{:path "src/bitecho/shell/light_node_shared.cljc" :contains ":http/replicate-pointer"}]}})
+
+(defn wire-effect-handlers
+  "BIP-062 Wave 2: Pure handler-map builder for canonical `kernel-exec/step-and-exec!`
+   over bounded wire-ingress effects (`:http/fetch-keybox-bundle` + allowlisted external effects)."
+  [io identity state-atom state-file event-out relay-url]
+  (let [fetch-fn (:fetch-keybox-bundle! io)]
+    (assoc (zipmap (keys known-external-wire-effects) (repeat (constantly nil)))
+           :http/fetch-keybox-bundle
+           (fn [eff]
+             (if fetch-fn
+               (do (fetch-fn eff identity state-atom state-file event-out relay-url) nil)
+               (do (when state-atom
+                     (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-handler-missing))
+                   nil))))))
+
+(defn wire-effect-exec-opts
+  "BIP-062 Wave 2: Rule 5 `:on-diagnose!` options for canonical `kernel-exec/step-and-exec!`
+   over bounded wire-ingress effects (zero silent drops)."
+  [state-atom]
+  {:on-diagnose!
+   (fn [d]
+     (when state-atom
+       (case (:reason d)
+         :effect-handler-threw (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-dispatch-failed)
+         :unknown-effect-type (swap! state-atom core-infra/bump-diagnostic-counter :wire-effect-unknown)
+         nil)))})
+
+(defn apply-cas-cache!
+  "Internal helper."
+  [io state-file res state-atom]
+  (when-let [f (and state-file (:execute-cache-effects! io))]
+    (when-let [cfx (seq (hub-common/fx-cas-effects (:effects res)))]
+      (f state-file cfx state-atom))))
+
+(defn decide-p2p-peer-close
+  "Pure Rule 4/5 decision helper (`Wave 12A` / Axiom M1 + Lumen L-note):
+   Determines whether a delayed `:p2p-close-peer` effect (`{:peer :session-id :generation}`)
+   matches the currently active peer handle `entry` or is stale and must be ignored.
+   Returns `{:action (:close | :ignore-stale | :missing) :reason <kw-or-nil>}`."
+  [entry close-info]
+  (if-not (map? entry)
+    {:action :missing}
+    (let [entry-sid (:session-id entry)
+          close-sid (:session-id close-info)
+          entry-gen (schema/long0 (:generation entry))
+          raw-close-gen (:generation close-info)
+          close-gen (when (some? raw-close-gen) (long raw-close-gen))]
+      (cond
+        (and (schema/non-blank-str? entry-sid)
+             (schema/non-blank-str? close-sid)
+             (not= entry-sid close-sid))
+        {:action :ignore-stale :reason :session-id-mismatch}
+
+        (and (pos? entry-gen) (some? close-gen) (< close-gen entry-gen))
+        {:action :ignore-stale :reason :stale-generation}
+
+        :else
+        {:action :close}))))
+
+(defn close-p2p-peer-entry!
+  "Boundary-shell executor (`Wave 12A` / `Wave 13C`, Rule 4 & Rule 5):
+   Atomically checks `decide-p2p-peer-close` against `p2p-peers-atom` via `swap-vals!`
+   before removing the entry (so a concurrent peer replacement is never clobbered),
+   and invokes `:close-fn` ONLY on the matched removed handle. Counts `:p2p-peer-closed`,
+   `:p2p-transport-close-failed`, or `:p2p-close-peer-stale-ignored` + `:ignored-stale`."
+  [state-atom p2p-peers-atom _ingress-peers-atom close-info]
+  (let [peer-pk (when (and (map? close-info) (:peer close-info))
+                  (hub-common/normalize-pubkey-hex (:peer close-info)))
+        [old-map _] (if (and p2p-peers-atom peer-pk)
+                      (swap-vals! p2p-peers-atom
+                                  (fn [m]
+                                    (let [entry (get m peer-pk)
+                                          d (decide-p2p-peer-close entry close-info)]
+                                      (if (= :close (:action d))
+                                        (dissoc m peer-pk)
+                                        m))))
+                      [nil nil])
+        entry (when peer-pk (get old-map peer-pk))
+        decision (decide-p2p-peer-close entry close-info)]
+    (case (:action decision)
+      :close
+      (let [close-err (when-let [cf (:close-fn entry)]
+                        (try
+                          (cf)
+                          nil
+                          (catch #?(:clj Throwable :cljs :default) ex
+                            (or (ex-message ex) (str ex)))))]
+        (when state-atom
+          (swap! state-atom
+                 (fn [st]
+                   (cond-> (hub-common/bump-diag st :p2p-peer-closed)
+                     close-err (hub-common/bump-diag :p2p-transport-close-failed)))))
+        (cond-> decision
+          close-err (assoc :error close-err)))
+
+      :ignore-stale
+      (do
+        (when state-atom
+          (swap! state-atom
+                 (fn [st]
+                   (-> st
+                       (hub-common/bump-diag :p2p-close-peer-stale-ignored)
+                       (hub-common/bump-diag :ignored-stale)))))
+        decision)
+
+      decision)))
+
+(defn response->exit-code
+  "Pure helper: returns 1 when `resp` is a map with `\"ok\"` or `:ok` equal to `false`, else 0."
+  [resp]
+  (if (and (map? resp)
+           (or (false? (get resp "ok"))
+               (false? (:ok resp))))
+    1
+    0))
+
+(def mcp-presync-verbs
+  "Internal helper."
+  #{"account" "sync-account" "sync" "transfer" "lock-intent" "release-intent" "refund-intent"
+    "settle-intent" "signaling-burn" "bounty-create" "bounty-settle"
+    "spend-dac-spend" "spend-dac-issue" "spend-dac-revoke"
+    "vault-create" "vault-fund" "vault-status"
+    "htlc-lock" "htlc-claim" "htlc-refund"})
+
+(def mcp-readthrough-verbs
+  "Internal helper."
+  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
+    "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"})
+
+(defn- parse-optional-timeout-ms
+  [raw]
+  (cond
+    (number? raw)
+    #?(:clj (max 0 (long raw))
+       :cljs (when (js/isFinite raw)
+               (max 0 (long raw))))
+
+    (string? raw)
+    (let [s (str/trim raw)]
+      (when-not (str/blank? s)
+        #?(:clj (try
+                  (max 0 (Long/parseLong s))
+                  (catch NumberFormatException _
+                    nil))
+           :cljs (let [n (js/Number s)]
+                   (when (and (not (js/isNaN n)) (js/isFinite n))
+                     (max 0 (long n)))))))
+
+    :else nil))
+
+(defn off-lock-ctl-cmd?
+  "Pure predicate: returns true when `cmd-or-map` targets a long-running chunked
+   artifact verb that must execute off the daemon `cmd-lock`."
+  [cmd-or-map]
+  (contains? #{"artifact-put-chunked" "artifact-get-chunked"}
+             (str (if (map? cmd-or-map) (schema/kget cmd-or-map "cmd" :cmd) cmd-or-map))))
+
+(defn compute-ctl-timeout-ms
+  "Pure timeout calculator for `run-ctl!` requests."
+  [subverb cmd-map]
+  (let [cmd-v (schema/kget cmd-map "cmd" :cmd)
+        wait-set #{"wait" "wait-event"}
+        eff-verb (if (contains? wait-set cmd-v) cmd-v subverb)
+        raw-timeout (schema/kget cmd-map "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        wait? (or (contains? wait-set subverb) (contains? wait-set eff-verb))
+        explicit-ms (when-not wait? (parse-optional-timeout-ms raw-timeout))
+        with-exp (fn [base] (if explicit-ms (max base (+ 1000 explicit-ms)) base))]
+    (cond
+      wait? (if (schema/kget cmd-map "block" :block "until_event" "until-event" :until-event)
+              (* 365 24 3600 1000)
+              (+ 5000 (max 0 (schema/long0 raw-timeout 30000))))
+      (contains? #{"put" "artifact-put" "get" "artifact-get" "artifact-put-chunked" "artifact-get-chunked"} eff-verb)
+      (with-exp (cli/compute-ctl-request-timeout-ms eff-verb cmd-map))
+      (contains? #{"export-state" "import-state"} subverb) (with-exp 30000)
+      :else (if explicit-ms (+ 1000 explicit-ms) 10000))))
+
+(defn compute-ctl-wait-server-timeout-ms
+  "Pure server-side timeout calculator for `/ctl` `wait` / `wait-event` handlers
+   (BUG-CTL-WAIT-BLOCK-DEFAULT-TIMEOUT).
+   - Explicit `timeout_ms` / `timeout-ms` (numeric or numeric string) is always honored (clamped >= 0).
+   - When omitted, `--block` (true / \"true\") or non-blank `--until-event` defaults to 365 days
+     (matching `compute-ctl-timeout-ms`).
+   - Otherwise defaults to 30000ms."
+  [cmd-map]
+  (let [m (when (map? cmd-map) cmd-map)
+        raw-timeout (schema/kget m "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        explicit-ms (parse-optional-timeout-ms raw-timeout)]
+    (if (some? explicit-ms)
+      explicit-ms
+      (let [raw-block (schema/kget m "block" :block)
+            block-flag? (or (true? raw-block)
+                            (= "true" raw-block))
+            raw-until (schema/kget m "until_event" "until-event" :until_event :until-event)
+            until-flag? (if (string? raw-until)
+                          (not (str/blank? raw-until))
+                          (boolean raw-until))]
+        (if (or block-flag? until-flag?)
+          (* 365 24 3600 1000)
+          30000)))))
+
+(defn run-ctl!
+  "Shared cross-platform CPS-capable `ctl` client orchestrator.
+   Supports `--cmd-file <json>` without a positional subverb via `:read-cmd-file-json`."
+  [opts io]
+  (let [eff-opts (if (and (nil? (:ctl-subverb opts))
+                          (nil? (:ctl-cmd-map opts))
+                          (string? (:cmd-file opts))
+                          (fn? (:read-cmd-file-json io)))
+                   (let [m ((:read-cmd-file-json io) (:cmd-file opts))]
+                     (if (map? m) (assoc opts :ctl-cmd-map m) opts))
+                   opts)
+        state-dir (:state-dir eff-opts)
+        emit! (:emit! io)
+        finish! (or (:finish! io) (fn [r _code] r))
+        subverb (:ctl-subverb eff-opts)
+        pre-args (:ctl-pre-args eff-opts)
+        subargs (:ctl-args eff-opts)
+        explicit-cmd-map (:ctl-cmd-map eff-opts)
+        opts eff-opts
+        flag-check (when (and (string? subverb) (not (map? explicit-cmd-map)))
+                     (schema/validate-ctl-flags subverb pre-args subargs))]
+    (cond
+      (and (map? flag-check) (false? (:ok? flag-check)))
+      (let [err {"ok" false
+                 "error" "unknown-cli-flag"
+                 "verb" (:verb flag-check)
+                 "unknown_flags" (:unknown-flags flag-check)
+                 "valid_flags" (:valid-flags flag-check)
+                 "hint" (:hint flag-check)}]
+        (emit! err)
+        (finish! err 1))
+
+      (not ((:control-exists? io) state-dir))
+      (let [err {"ok" false "error" "daemon-not-running" "hint" "start daemon with 'serve' first"}]
+        (emit! err)
+        (finish! err 1))
+
+      :else
+      (let [control-data ((:read-control-json io) state-dir)
+            port (or (:control-port opts) (schema/kget control-data "port" :port))
+            token (schema/kget control-data "token" :token)]
+        (if-not (and port token (or subverb (map? explicit-cmd-map)))
+          (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
+            (emit! err)
+            (finish! err 1))
+          (let [base-cmd (if (map? explicit-cmd-map)
+                           explicit-cmd-map
+                           ((:build-cmd-map io) subverb subargs))
+                cmd-map (cond-> base-cmd
+                          (and (true? (:sync? opts))
+                               (not (contains? base-cmd "sync"))
+                               (not (contains? base-cmd :sync)))
+                          (assoc "sync" true))
+                eff-subverb (or subverb (schema/kget cmd-map "cmd" :cmd) "ctl")
+                timeout-ms (compute-ctl-timeout-ms eff-subverb cmd-map)]
+            ((:http-post-ctl! io)
+             port token cmd-map timeout-ms
+             (fn [{:keys [ok? status body error]}]
+               (if-not ok?
+                 (let [err {"ok" false "error" "control-request-failed" "message" (str error)}]
+                   (emit! err)
+                   (finish! err 1))
+                 (if (= status 200)
+                   (let [parsed ((:parse-json-or-raw io) body)
+                         out-path (when (and (= (get cmd-map "cmd") "export-state")
+                                             (map? parsed)
+                                             (true? (get parsed "ok")))
+                                    (let [p (get cmd-map "out")]
+                                      (when (schema/non-blank-str? p) p)))]
+                     (if (and out-path (:write-utf8! io))
+                       (let [w-res ((:write-utf8! io) out-path body)]
+                         (if (:ok? w-res)
+                           (let [summary (cond-> {"ok" true "out" out-path}
+                                           (some? (get parsed "size_bytes")) (assoc "size_bytes" (get parsed "size_bytes"))
+                                           (some? (get parsed "sha256")) (assoc "sha256" (get parsed "sha256"))
+                                           (some? (get parsed "epoch")) (assoc "epoch" (get parsed "epoch")))]
+                             (emit! summary)
+                             (finish! summary 0))
+                           (let [err {"ok" false
+                                      "error" "export-state-write-failed"
+                                      "out" out-path
+                                      "message" (str (:error w-res))
+                                      "diagnose" {:fx/type :fx/diagnose
+                                                  :reason :export-state-write-failed
+                                                  :out out-path}}]
+                             (emit! err)
+                             (finish! err 1))))
+                       (do
+                         (if (map? parsed)
+                           (emit! parsed)
+                           ((:emit-raw! io) body))
+                         (finish! parsed (if (and (map? parsed) (false? (get parsed "ok"))) 1 0)))))
+                   (let [err {"ok" false "status" status "error" body}]
+                     (emit! err)
+                     (finish! err 1))))))))))))
+
+(defn verify-and-apply-relay-snapshots!
+  "Verifies signed relay chain-state snapshots against `trusted-validators-for-epoch`,
+   enforces Wave 11A (Axiom Binding M1) epoch monotonicity/freshness when `:enforce-freshness?`
+   is true, and applies the verified snapshot to `state-atom`. Returns `{:ok? ...}`."
+  [state-atom bootstrap pubkey nonce opts relay-resp]
+  (let [raw-snaps (or (schema/kget relay-resp "snapshots" :snapshots) [])
+        signed-snaps (filterv #(or (get % "signature") (get % :signature)) raw-snaps)]
+    (if-not (seq signed-snaps)
+      {:ok? false
+       :error (or (when-not (or (true? (get relay-resp "ok")) (true? (get relay-resp :ok)))
+                    (schema/kget relay-resp "error" :error))
+                  "no-verified-relay-snapshots")}
+      (let [cur-st @state-atom
+            snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
+            trusted (hub-sync/trusted-validators-for-epoch
+                     (assoc cur-st :bootstrap (or (:bootstrap cur-st) bootstrap))
+                     snap-ep)
+            verify-opts (assoc opts
+                               :expected-pubkey pubkey
+                               :expected-nonce nonce
+                               :trusted-validators trusted
+                               :min-network-generation (:network-generation cur-st)
+                               :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts)))
+            q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
+        (if-not (:ok? q-res)
+          {:ok? false :error (:error q-res)}
+          (let [snap (:snapshot q-res)
+                verified-ep (long (or (:finalized-epoch snap) snap-ep 0))
+                local-ep (long (or (get-in cur-st [:account :finalized-epoch]) (:finalized-epoch cur-st) 0))
+                unchanged (schema/long0 (get-in cur-st [:runtime-ctx :relay-chain-state-unchanged-ticks]))
+                fresh (if (:enforce-freshness? opts)
+                        (rpc/evaluate-relay-chain-state-freshness
+                         {:snap-finalized-epoch verified-ep
+                          :local-finalized-epoch local-ep
+                          :snap-network-generation (:network-generation snap)
+                          :local-network-generation (:network-generation cur-st)
+                          :consecutive-unchanged unchanged
+                          :max-unchanged-ticks (:max-relay-unchanged-ticks opts)})
+                        {:fresh? true :next-unchanged 0})]
+            (if-not (:fresh? fresh)
+              {:ok? false
+               :stale-quorum? true
+               :error :relay-chain-state-stale-quorum
+               :diagnose (:diagnose fresh)}
+              (do
+                (swap! state-atom
+                       (fn [st]
+                         (-> (hub-sync/apply-verified-chain-state-snapshot st snap)
+                             (assoc-in [:runtime-ctx :relay-chain-state-unchanged-ticks] (:next-unchanged fresh)))))
+                {:ok? true :state @state-atom :quorum-result q-res}))))))))
+
+(defn build-daemon-serve-args
+  "Pure helper computing the `serve` argument vector for `run-daemon!` start/ensure."
+  [raw-args state-dir]
+  (let [filtered (vec (remove #{"--daemon" "daemon" "ensure" "start" "ctl"} (or raw-args [])))
+        serve-args (into ["serve" "--keep-alive-eof"] (remove #(= % "serve") filtered))]
+    (if (some #{"--state-dir"} serve-args)
+      serve-args
+      (into serve-args ["--state-dir" state-dir]))))
+
+(defn make-validator-send-fn
+  "Builds the shared Fressian-encoding `send-fn` for an active validator DataChannel
+   with Rule 5 diagnostic reporting on encode/send failures."
+  [client-node channel-id opts io]
+  (let [cb-opts (cond-> {}
+                  (:diagnostics-atom opts) (assoc :diagnostics-atom (:diagnostics-atom opts))
+                  (:diagnose-fn opts) (assoc :diagnose-fn (:diagnose-fn opts)))]
+    (fn [env]
+      (if-let [cid @channel-id]
+        (let [payload (try
+                        (encode-outbound-v2-wire
+                         env (:bytes-pred io)
+                         (or (:mldsa65-signer opts) (when-let [id (:identity opts)] (let [pqc-opts (identity->pqc-cmd-opts id)] (when (and (:mldsa65-pk-hex pqc-opts) (:mldsa65-privkey-bytes pqc-opts)) {:pk-hex (:mldsa65-pk-hex pqc-opts) :privkey-bytes (:mldsa65-privkey-bytes pqc-opts)}))))
+                         env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts)
+                        (catch #?(:clj Throwable :cljs :default) t
+                          (let [err (str "encode-failed: " (or (ex-message t) (str t)))]
+                            (when-let [ca (:conn-atom opts)]
+                              ((:apply-conn-event! io) ca {:type :encode-failed :error err} cb-opts)
+                              ((:sync-conn-diagnostics! io) (:state-atom opts) ca))
+                            nil)))]
+          (if (nil? payload)
+            false
+            (try
+              ((:api-send! io) client-node payload cid)
+              true
+              (catch #?(:clj Throwable :cljs :default) t
+                (let [err (str "send-failed: " (or (ex-message t) (str t)))]
+                  (when-let [ca (:conn-atom opts)]
+                    ((:apply-conn-event! io) ca {:type :send-failed :error err} cb-opts)
+                    ((:sync-conn-diagnostics! io) (:state-atom opts) ca))
+                  false)))))
+        false))))
+
+(defn run-daemon!
+  "Shared cross-platform CPS-capable process supervisor (`start`, `stop`, `status`, `restart`, `ensure`)."
+  [opts io on-done]
+  (let [state-dir (:state-dir opts)
+        _ (when state-dir ((:ensure-dir! io) state-dir))
+        action (or (:daemon-action opts) "start")
+        emit! (:emit! io)
+        finish! (fn [res] (emit! res) (on-done res))]
+    (case action
+      "status"
+      ((:check-status! io)
+       state-dir
+       (fn [st]
+         (finish! (or st {"ok" false "running" false "error" "daemon-not-running"}))))
+
+      "stop"
+      (let [pid ((:read-daemon-pid io) state-dir)]
+        (if (and pid (pos? (long pid)))
+          ((:kill-pid-and-clean! io)
+           state-dir (long pid)
+           (fn []
+             (finish! {"ok" true "stopped" true "pid" pid})))
+          (finish! {"ok" true "stopped" false "status" "not-running"})))
+
+      ("start" "ensure")
+      ((:check-status! io)
+       state-dir
+       (fn [st]
+         (if st
+           (finish! (assoc st "already_running" true))
+           (let [serve-args (build-daemon-serve-args (:raw-args opts) state-dir)
+                 {:keys [pid alive? exit-code-fn log-tail-fn]} ((:spawn-serve! io) state-dir serve-args)
+                 poll!
+                 (fn poll! [attempts]
+                   ((:check-status! io)
+                    state-dir
+                    (fn [st2]
+                      (cond
+                        st2 (finish! st2)
+                        (and alive? (not (alive?)))
+                        (finish! {"ok" false "error" "daemon-exited-early"
+                                  "exit_code" (when exit-code-fn (exit-code-fn))
+                                  "log" (when log-tail-fn (log-tail-fn))})
+                        (>= attempts 60)
+                        (finish! {"ok" false "error" "daemon-start-timeout" "pid" pid})
+                        :else
+                        ((:delay! io) 500 #(poll! (inc attempts)))))))]
+             (poll! 0)))))
+
+      "restart"
+      (run-daemon!
+       (assoc opts :daemon-action "stop")
+       (assoc io :emit! (fn [_] nil))
+       (fn [_]
+         ((:delay! io) 500 #(run-daemon! (assoc opts :daemon-action "start") io on-done)))))))
+
+(defn migrate-legacy-state-file!
+  "Shared cross-platform crash-safe extract-before-compact migration of legacy
+   bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `index.fressian`."
+  [state-file decoded-state opts io]
+  (let [ex (hub-pers/extract-legacy-inline-blobs decoded-state)]
+    (if-not (:had-inline-blobs? ex)
+      {:ok? true :migrated? false :state (:compacted-state ex) :effects []}
+      (let [state-dir ((:parent-dir io) state-file)
+            compacted (:compacted-state ex)
+            compacted-bytes (hub-pers/encode-light-state compacted)
+            pinned (set (or (:pinned-cids compacted) #{}))
+            active (core-record/collect-state-pinned-cids compacted (:external-pinned-cids opts))
+            host-free (if (contains? opts :host-free-bytes)
+                        (:host-free-bytes opts)
+                        ((:host-free-bytes io) state-dir))
+            min-free (if (contains? opts :min-free-disk-bytes)
+                       (:min-free-disk-bytes opts)
+                       cache/default-min-free-disk-bytes)
+            plan (cache/plan-migration-spill (:unique-blobs ex)
+                                             {:pinned-cids pinned
+                                              :active-pointer-cids active
+                                              :host-free-bytes host-free
+                                              :compacted-core-bytes ((:bytes-length io) compacted-bytes)
+                                              :min-free-disk-bytes min-free
+                                              :legacy-state-bytes ((:file-size io) state-file)})]
+        (if-not (:ok? plan)
+          (do
+            ((:inc-diag! io) :migration-insufficient-disk-space)
+            {:ok? false
+             :error :migration-insufficient-disk-space
+             :state decoded-state
+             :effects (:effects plan)})
+          (try
+            (let [retained-set (set (:retained-cids plan))
+                  idx0 (reduce (fn [idx cid]
+                                 (let [info (get (:unique-blobs ex) cid)
+                                       _ ((:write-cache-blob! io) state-dir cid (:bytes info))
+                                       tier (cache/classify-tier cid pinned active)]
+                                   (cache/record-put idx {:cid cid
+                                                          :size-bytes (:size-bytes info)
+                                                          :media-type (:media-type info)
+                                                          :tier tier})))
+                               (cache/init-cache-index)
+                               (sort retained-set))
+                  _ ((:save-cache-index! io) state-dir idx0)
+                  _ ((:write-state-atomic! io) state-file compacted-bytes)
+                  mig-diag {:fx/type :fx/diagnose
+                            :reason :legacy-blobs-migrated-to-cache
+                            :migrated-count (count retained-set)
+                            :deduplicated-count (:deduplicated-count ex)
+                            :spilled-tier2-count (count (:spilled-cids plan))
+                            :corrupt-skipped-count (:corrupt-skipped-count ex)
+                            :reclaimed-bytes (:reclaimed-bytes ex)}]
+              ((:inc-diag! io) :legacy-blobs-migrated-to-cache)
+              {:ok? true
+               :migrated? true
+               :state compacted
+               :cache-index idx0
+               :effects (conj (vec (:effects plan)) mig-diag)})
+            (catch #?(:clj Exception :cljs :default) e
+              ((:inc-diag! io) :migration-insufficient-disk-space)
+              {:ok? false
+               :error :migration-insufficient-disk-space
+               :detail (or (ex-message e) (str e))
+               :state decoded-state
+               :effects [{:fx/type :fx/diagnose
+                          :reason :migration-insufficient-disk-space
+                          :detail (or (ex-message e) (str e))}]})))))))
+
+(defn ordered-validator-candidates
+  "Builds a deterministic, failover-prioritized list of validator candidate nodes.
+   Prioritizes active home-set candidates, followed by the remaining bootstrap nodes
+   sorted deterministically by name, and rotates the candidate list by validator-cursor."
+  [bootstrap-descriptor home-set validator-cursor]
+  (let [nodes-map (get bootstrap-descriptor :nodes {})
+        norm-node-id (fn norm-id [item]
+                       (cond
+                         (keyword? item) item
+                         (string? item) (keyword item)
+                         (map? item) (norm-id (schema/kget item :node-id :id :node))
+                         :else nil))
+        normalized-home (vec (distinct (keep norm-node-id home-set)))
+        all-node-keys (vec (sort-by name (keys nodes-map)))
+        home-in-desc (filterv #(contains? nodes-map %) normalized-home)
+        remainder-keys (remove (set home-in-desc) all-node-keys)
+        ordered-keys (into (vec home-in-desc) remainder-keys)
+        base-candidates (mapv (fn [k] (assoc (get nodes-map k) :node-id k)) ordered-keys)]
+    (if (empty? base-candidates)
+      []
+      (let [n (count base-candidates)
+            cursor #?(:clj (long (max 0 (or validator-cursor 0)))
+                      :cljs (max 0 (or validator-cursor 0)))
+            rot (mod cursor n)]
+        (into (subvec base-candidates rot)
+              (subvec base-candidates 0 rot))))))
+
+(defn validate-node-fingerprints
+  "Verifies DTLS fingerprints for all nodes in `descriptor`.
+   Returns nil if valid, or `{:ok? false :error \"bad-fingerprint\"}` on mismatch."
+  [descriptor]
+  (let [nodes (vals (get descriptor :nodes {}))]
+    (when (some (fn [node]
+                  (let [raw-fp (:fingerprint node)]
+                    (not (and (string? raw-fp)
+                              (try (boolean (env2/normalize-fingerprint raw-fp))
+                                   (catch #?(:clj Exception :cljs :default) _ false))))))
+                nodes)
+      {:ok? false :error "bad-fingerprint"})))
+
+(defn build-reconnect-recovery-envelopes
+  "Pure helper to build recovery envelopes upon reconnection: re-registers home-set
+   if present and replays unacknowledged session outbox gossip envelopes."
+  [state privkey-bytes]
+  (if-not privkey-bytes
+    []
+    (let [home-set (:home-set state)
+          home-set-envs (if (seq home-set)
+                          (let [price #?(:clj (schema/long0 (get-in state [:rendezvous-policy :price]) 10)
+                                         :cljs (or (get-in state [:rendezvous-policy :price]) 10))
+                                pub (:pubkey state)
+                                curr-epoch (:epoch state)
+                                ice-ufrag (get-in state [:ice-creds :ufrag])
+                                ice-pwd (get-in state [:ice-creds :pwd])
+                                env-curr (hub-session/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
+                                env-nil (hub-session/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
+                            [env-curr env-nil])
+                          [])
+          replay-envs (hub-session/build-unacked-replay-envelopes state privkey-bytes)]
+      (into (vec home-set-envs) replay-envs))))
+
+(defn node-dtls-info
+  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node
+   via optional `dtls-info-fn` (keeping `light_node_shared` free of `datachannel.dtls` so
+   browser bundles never pull in Node-only `node:crypto`)."
+  ([node]
+   (node-dtls-info node nil))
+  ([node dtls-info-fn]
+   (when-let [eng (some-> node :state-atom deref :dtls/engine)]
+     (cond
+       (fn? dtls-info-fn) (dtls-info-fn eng)
+       (map? eng) {:dtls-version (:dtls-version eng)
+                   :dtls-group (:dtls-group eng)}
+       :else nil))))
+
+(defn conn-diagnostics-summary
+  "Constructs diagnostic summary map from a connection state map."
+  ([conn]
+   (conn-diagnostics-summary conn nil))
+  ([conn dtls-info-fn]
+   (let [diag-count (count (or (:diagnostics conn) []))
+         dtls-info (node-dtls-info (:node conn) dtls-info-fn)]
+     (cond-> {:phase (name (or (:phase conn) :down))
+              :generation (:generation conn 0)
+              :last_error (:last-error conn)
+              :dropped (:dropped conn 0)
+              :ignored_stale (:ignored-stale conn 0)
+              :consecutive_send_failures (:consecutive-send-failures conn 0)
+              :validator_id (when-let [vid (:validator-id conn)] (name vid))
+              :validator_cursor (:validator-cursor conn 0)
+              :failover_count (:failover-count conn 0)
+              :diagnostics_buffered #?(:clj (long diag-count) :cljs diag-count)
+              :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+              :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
+       (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn))))))
+
+(defn save-transport-floor!
+  "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
+   (`disco/build-floor-snapshot`) to `transport-floor.edn`."
+  [conn-atom state-dir {:keys [floor-file-path write-utf8!]}]
+  (when (and state-dir floor-file-path write-utf8!)
+    (let [conn @conn-atom
+          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
+          floor-path (floor-file-path state-dir)]
+      (try
+        (write-utf8! floor-path (pr-str snap))
+        {:ok? true :path floor-path}
+        (catch #?(:clj Throwable :cljs :default) e
+          {:ok? false :error #?(:clj (.getMessage ^Throwable e)
+                                :cljs (or (.-message e) (str e)))})))))
+
+(defn fx-diag? "Internal helper." [x] (= :fx/diagnose (:fx/type x)))
+
+(defn init-lc "Internal helper." [m peer-id]
+  (or (:shell-lifecycle m) (rt-adapter/init-shell-lifecycle {:peer-id (or peer-id :default)})))
+
+(defn record-conn-diagnostic!
+  "Records a connection-level diagnostic failure into `state-atom` under `:diagnostics`."
+  [state-atom tag info]
+  (when state-atom
+    (swap! state-atom (fn [st]
+                        (-> st
+                            (fx/record-diag tag)
+                            (assoc-in [:diagnostics :last-diagnostic]
+                                      {:fx/type :fx/diagnose :tag tag :info info}))))))
+
+(defn- deref-if [x]
+  (if #?(:clj (instance? clojure.lang.IDeref x) :cljs (satisfies? IDeref x)) @x x))
+
+(defn connection-live?
+  "Checks if connection is marked ok and open, channel-id is present, and state is connected."
+  [conn state]
+  (and (boolean (:ok? conn))
+       (or (nil? (:phase conn)) (= :open (:phase conn)))
+       (not (false? (:connected? state)))
+       (if-let [cid (:channel-id conn)] (some? (deref-if cid)) true)))
+
+(defn sync-conn-diagnostics!
+  "Synchronizes derived runtime liveness, conn-diagnostics summary, and live `:runtime-ctx`
+   into `state-atom` across Node.js and JVM shells."
+  ([state-atom conn-atom] (sync-conn-diagnostics! state-atom conn-atom nil))
+  ([state-atom conn-atom {:keys [runtime on-telemetry! mesh-summary-fn]}]
+   (when (and state-atom conn-atom)
+     (let [c @conn-atom
+           diag (conn-diagnostics-summary c)
+           ms (when (fn? mesh-summary-fn) (mesh-summary-fn c))
+           node? (= :nodejs runtime)
+           open? (boolean (or (:ok? c) (and node? (#{:open :connected} (:phase c)))))
+           cerr (when-not (and node? open?) (:error c))]
+       (when (fn? on-telemetry!)
+         (on-telemetry! {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
+                         :conn-generation (schema/long0 (:generation c) 1)}))
+       (swap! state-atom
+              #(-> %
+                   (assoc :connected? open? :connection-error cerr :conn-diagnostics diag)
+                   (update :runtime-ctx merge
+                           (cond-> {:conn (assoc c :diagnostics diag) :connected? open?}
+                             runtime (assoc :runtime runtime)
+                             (some? ms) (assoc :mesh-summary ms)))))))))
+
+(defn bootstrap-load-opts
+  "Builds options map for `load-bootstrap-descriptor!` from CLI `opts`, preserving
+   `:require-pqc-identity?` and forwarding `--trusted-directory-pubkeys` as
+   `:expected-authority-pubkey` when explicitly supplied."
+  [opts]
+  (let [tdp (:trusted-directory-pubkeys opts)
+        m (cond-> {}
+            (contains? opts :require-pqc-identity?)
+            (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+            (seq tdp)
+            (assoc :expected-authority-pubkey (set tdp)))]
+    (when (seq m) m)))
+
+(defn reconcile-archival-startup!
+  "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery shared by Node & JVM."
+  [state identity opts]
+  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+
+(defn reconcile-boot-mode-b-floors!
+  "Reconciles durable `:mode-b-floors` at light-node boot (`W2.3`)."
+  [state-file state-dir initial-state active-generation opts
+   {:keys [inspect-marker! file-exists? save-state! unlink-and-fsync-marker!]}]
+  (let [lkg? (boolean (:lkg-recovery? opts))
+        mi (when (and state-dir lkg?) (inspect-marker! state-dir))
+        pf (:mode-b-floors initial-state)
+        qc (or (schema/kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
+        {:keys [ok? error action floors effects consume-marker?]}
+        (state-root/check-floor-release-generation
+         pf active-generation
+         (cond-> {:lkg-recovery? lkg? :chain-state-qc qc}
+           mi (merge (select-keys mi [:marker-mode :marker-fsynced?]))))]
+    (if-not ok?
+      {:ok? false :error error :state initial-state :effects effects}
+      (let [st' (if (some? floors) (assoc initial-state :mode-b-floors floors) initial-state)]
+        (when (and state-file (or (= :lkg-reset action) (not= pf floors)
+                                  (and (= :missing-floors action) (file-exists? (str state-file)))))
+          (when-let [f (:on-save-state! opts)] (f state-file))
+          (save-state! state-file st'))
+        (when (and consume-marker? (:present? mi))
+          (let [mref (schema/kget mi :marker-path :marker-file)]
+            (when-let [f (:on-unlink-marker! opts)] (f mref))
+            (unlink-and-fsync-marker! mref)))
+        {:ok? true :action action :state st' :effects effects}))))
+
+(defn send-all-envelopes!
+  "Transmits all envelopes using `send-fn` and returns true only if all succeeded.
+   3-arity chains sequential async delivery via `(send-fn env cb)`."
+  ([send-fn envelopes]
+   (or (empty? envelopes) (and (fn? send-fn) (every? #(boolean (send-fn %)) envelopes))))
+  ([send-fn envelopes cb]
+   (let [done #(when (fn? cb) (cb %))]
+     (letfn [(step [[e & more]]
+               (cond
+                 (nil? e) (done true)
+                 (fn? send-fn) (send-fn e #(if % (step more) (done false)))
+                 :else (done false)))]
+       (step (seq envelopes))))))
+
+(defn daemon-control-unreachable-error
+  "Canonical fail-closed response when a live serve daemon's `/ctl` endpoint is unreachable."
+  [pid port]
+  {"ok" false
+   "error" "daemon-control-unreachable"
+   "pid" pid
+   "port" port
+   "status" "rejected"})
+
+(defn prepare-daemon-delegation
+  "Extracts daemon connection metadata, `--sync` / `--auto-sync` command enrichment, and
+   verb-aware delegation timeout for `try-delegate-one-shot-to-daemon!`."
+  [control-data cmd-map opts]
+  (let [pid (schema/kget control-data "pid" :pid)
+        port (or (:control-port opts) (schema/kget control-data "port" :port))
+        token (schema/kget control-data "token" :token)
+        verb (get cmd-map "cmd")
+        eff-cmd (if (and (not (contains? cmd-map "sync"))
+                         (not (contains? cmd-map :sync))
+                         (or (true? (:sync? opts))
+                             (and (:auto-sync? opts) (contains? #{"account" "escrows"} verb))))
+                  (assoc cmd-map "sync" true)
+                  cmd-map)
+        timeout-ms (or (:timeout-ms opts)
+                       (if (contains? #{"put" "artifact-put"} verb) 60000 15000))]
+    {:pid pid :port port :token token :eff-cmd eff-cmd :timeout-ms timeout-ms}))
+
+(defn verify-inband-quorum-snaps
+  "Verifies collected validator `:chain-state-snapshot` maps against epoch-scoped trusted
+   validators via `hub-sync/verify-chain-state-quorum`."
+  [snaps bootstrap pubkey opts]
+  (if (empty? snaps)
+    {:ok? false :error "no-inband-snapshots-returned"}
+    (let [snap-ep (reduce max 0
+                          (map #(long (or (:finalized-epoch %)
+                                          (get % "finalized-epoch")
+                                          (get % "finalized_epoch")
+                                          0))
+                               snaps))
+          trusted (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
+      (hub-sync/verify-chain-state-quorum
+       snaps
+       (assoc opts
+              :expected-pubkey pubkey
+              :trusted-validators trusted
+              :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts)))))))
+
+(defn resolve-inband-quorum-from-fetcher
+  "Invokes injectable `:inband-snapshot-fetcher` and verifies returned snapshots via
+   `verify-inband-quorum-snaps`."
+  [fetcher bootstrap pubkey opts]
+  (let [res (fetcher pubkey)]
+    (if (and (map? res) (contains? res :ok?) (false? (:ok? res)))
+      res
+      (let [snaps (if (map? res) (or (:snapshots res) [res]) res)]
+        (verify-inband-quorum-snaps snaps bootstrap pubkey opts)))))
+
+(defn node-transport-ip
+  "Extracts normalized transport IP string from a DataChannel node."
+  [dc-node]
+  (let [raw (or (some-> (:remote-addr dc-node) deref-if) (:routing-key dc-node))
+        addr #?(:clj (if (instance? java.net.InetSocketAddress raw)
+                       (or (some-> ^java.net.InetSocketAddress raw .getAddress .getHostAddress)
+                           (.getHostString ^java.net.InetSocketAddress raw))
+                       raw)
+                :cljs raw)]
+    (defense/extract-transport-ip addr)))
+
+(defn check-daemon-status!
+  "CPS-capable cross-platform daemon status probe via `<state-dir>/control.json`."
+  [state-dir io on-done]
+  (let [ctrl (let [c ((:read-control-json io) state-dir)] (when (map? c) c))
+        port (schema/kget ctrl "port" :port)
+        token (schema/kget ctrl "token" :token)
+        pid (schema/kget ctrl "pid" :pid)]
+    (if-not (and port token)
+      (on-done nil)
+      ((:post-ctl-http! io)
+       port token {"cmd" "get"} 2000
+       (fn [{:keys [ok? status body]}]
+         (let [st (when (and ok? (= 200 status) (string? body)) ((:parse-json io) body))]
+           (on-done (when (and (map? st) (get st "ok"))
+                      (assoc st "running" true "pid" pid "control_port" port)))))))))
+
+(defn try-delegate-one-shot-to-daemon!
+  "CPS-capable cross-platform one-shot delegation to a running serve daemon."
+  [state-dir cmd-map opts io on-done]
+  (if-let [ctrl (let [c (when (and state-dir (map? cmd-map) (contains? cmd-map "cmd"))
+                          ((:read-control-json io) state-dir))]
+                  (when (map? c) c))]
+    (let [{:keys [pid port token eff-cmd timeout-ms]}
+          ((or (:prepare-delegation io) prepare-daemon-delegation) ctrl cmd-map opts)
+          fail! #(on-done (when (and pid ((:pid-alive? io) pid)) (daemon-control-unreachable-error pid port)))]
+      (if-not (and port token)
+        (fail!)
+        ((:post-ctl-http! io)
+         port token eff-cmd timeout-ms
+         (fn [{:keys [ok? status body]}]
+           (let [parsed (when (and ok? (string? body)) ((:parse-json io) body))]
+             (cond
+               (not ok?) (fail!)
+               (map? parsed) (on-done parsed)
+               (= 200 status) (fail!)
+               :else (on-done {"ok" false "status" status "error" body})))))))
+    (on-done nil)))
+
+(defn finalize-devops-plan-result
+  "Redacts and normalizes a raw platform subprocess result map against `plan`."
+  [plan res]
+  (let [op (:op plan)]
+    (cond
+      (:ok? res) {:ok? true :op op :idempotency-key (:idempotency-key plan)
+                  :output (peer-rpc/redact-string-secrets (str (:output res)))}
+      (or (:timeout? res) (:timed-out? res)) {:ok? false :op op :error :devops-admin-exec-timeout}
+      :else (cond-> {:ok? false :op op :error (or (:error res) :devops-admin-exec-failed)
+                     :detail (peer-rpc/sanitize-error-detail
+                              (peer-rpc/redact-string-secrets (str (schema/kget res :detail :output))))}
+              (some? (:exit-code res)) (assoc :exit-code (:exit-code res))))))
+
+(defn execute-structured-devops-plan!
+  "BIP-053 M1 shared structured host-ops executor (Rule 5)."
+  [opts op payload req-id idem-key exec-plan!]
+  (let [plan (peer-rpc/build-structured-devops-plan
+              op payload {:enable-peer-devops-admin? (true? (:enable-peer-devops-admin? opts))
+                          :req-id req-id :idempotency-key idem-key})]
+    (if-not (:ok? plan)
+      plan
+      (try
+        (finalize-devops-plan-result plan (exec-plan! plan))
+        (catch #?(:clj Exception :cljs :default) e
+          (finalize-devops-plan-result plan {:error :devops-admin-exec-failed
+                                             :detail (or #?(:clj (.getMessage e) :cljs (.-message e)) (str e))}))))))
+
+(defn resolve-directory-target
+  "Parses a directory lookup target, supporting qualified `<domain>/<nickname>` strings (`P-SOAK-2`)."
+  [domain nickname]
+  (let [raw (str/trim (str nickname))
+        idx (str/last-index-of raw "/")
+        q? (and idx (pos? idx))]
+    {:domain (if q? (subs raw 0 idx) domain)
+     :nickname (if q? (subs raw (inc idx)) raw)
+     :raw-nickname raw}))
+
+(defn parse-custom-directory-result
+  "Normalizes the return value of an injectable `:directory-fetcher` into a parsed descriptor map or nil."
+  [res]
+  (cond
+    (map? res) res
+    (string? res) (hub-identity/parse-directory-descriptor-text res)
+    :else nil))
+
+(defn build-directory-fallback-urls
+  "Returns canonical ordered HTTPS fallback URLs for directory descriptor lookup."
+  [domain network-uri nickname]
+  (let [dom (if (schema/non-blank-str? domain) (str/trim domain) "bitecho.org")
+        net-uri (or network-uri "bitecho.org")]
+    [(str "https://" dom "/directory/v1/" net-uri "/" nickname)
+     (str "https://" dom "/directory/" nickname ".json")
+     (str "https://" dom "/" nickname)]))
+
+(defn extract-unlocked-kem-member-keys
+  "Returns unlocked `:kem-member-keys` map from `identity`, preferring `:live-kem-keys-atom`."
+  [identity]
+  (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys) (:kem-member-keys identity)))
+
+(defn ok-res? "Internal helper." [r] (and (map? r) (true? (schema/kget r "ok" :ok))))
+
+(defn submit-relay-envelopes-sequential!
+  "CPS-capable sequential relay envelope submitter short-circuiting on first failure."
+  [relay-url envs submit-one! on-done]
+  (letfn [(step [[e & more]]
+            (if-not e
+              (on-done {:ok? true})
+              (submit-one!
+               relay-url e {:timeout-ms 5000}
+               #(if (ok-res? %)
+                  (step more)
+                  (on-done {:ok? false :error (or (when (map? %) (schema/kget % :error "error")) "relay-send-failed")})))))]
+    (step (seq envs))))
+
+(defn trusted-root-boot-error-payload
+  "Canonical JSON diagnostic payload emitted when boot trusted-root verification fails closed."
+  [err-code tr-boot]
+  {"ok" false "event" "diagnose" "reason" (name err-code)
+   "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+   "lkg_available" (boolean (:lkg-available? tr-boot))})
+
+(defn probe-stun-srflx!
+  "CPS-capable cross-platform STUN retry loop. Probes each server in `stun-servers` via
+   `(:probe-one! io)`, returning the first ok result or emitting Rule 5 `:on-all-failed!`."
+  [stun-servers opts io on-done]
+  (let [servers (vec (or stun-servers []))
+        timeout-ms (schema/long0 (:timeout-ms opts) 1500)]
+    (if (empty? servers)
+      (on-done {:ok? false :error :no-stun-servers})
+      (letfn [(step [idx]
+                (if (>= idx (count servers))
+                  (do
+                    (when-let [fail-fn (:on-all-failed! io)]
+                      (fail-fn (count servers)))
+                    (on-done {:ok? false :error :stun-gather-failed}))
+                  ((:probe-one! io)
+                   (nth servers idx)
+                   timeout-ms
+                   (fn [res]
+                     (if (:ok? res)
+                       (on-done res)
+                       (step (inc idx)))))))]
+        (step 0)))))
+
+(defn run-light-node-cli!
+  "Shared cross-platform light-node CLI mode dispatcher across Node.js & JVM."
+  [args handlers]
+  (let [parsed ((:parse-args handlers) args)]
+    (case (:mode parsed)
+      :invalid-cli-flags ((:on-invalid-flags handlers) (:cli-flag-error parsed))
+      :help ((:on-help handlers) (cli/public-help-payload (:help-verb parsed)))
+      :mcp ((:mcp handlers) parsed)
+      :daemon ((:daemon handlers) parsed)
+      :ctl ((:ctl handlers) parsed)
+      :serve ((:serve handlers) parsed)
+      :wait-event ((:wait-event handlers) parsed)
+      :one-shot ((:one-shot handlers) parsed))))
+
+(defn dial-validator-oneshot-dc!
+  "CPS-capable cross-platform one-shot validator DataChannel dialer used by
+   `query-validator-chain-state!` and `query-validator-statusz!` across Node.js & JVM."
+  [identity node opts io on-done]
+  (let [client-node ((:create-node io) ((:build-node-config io) identity node opts))
+        st (volatile! {:settled? false})
+        settle! (fn [val]
+                  (when-not (:settled? @st)
+                    (let [t (:timer @st)]
+                      (vreset! st {:settled? true})
+                      (when (and t (:clear-timeout! io)) ((:clear-timeout! io) t)))
+                    (try ((:close! io) client-node) (catch #?(:clj Exception :cljs :default) _ nil))
+                    (on-done val)))
+        transport (or (:transport opts) :datachannel)
+        remote-sdp ((:build-remote-sdp io) node opts)
+        callbacks ((:make-callbacks io) client-node settle!)]
+    (when-let [sched (:schedule-timeout! io)]
+      (vswap! st assoc :timer (sched (schema/long0 (:timeout-ms opts) 4000) #(settle! nil))))
+    (try
+      (if (or (= transport :tcp) (= transport :connect))
+        ((:start-tcp! io) client-node remote-sdp callbacks)
+        ((:start-udp! io) client-node remote-sdp callbacks))
+      ((:set-max-message-size! io) client-node)
+      (when-let [await-fn (:await-result! io)]
+        (let [v (await-fn (schema/long0 (:timeout-ms opts) 4000))]
+          (settle! v)))
+      (catch #?(:clj Exception :cljs :default) _
+        (settle! nil)))))
+
+(defn read-verified-disk-cache-blob
+  "Reads `<state-dir>/cache/blobs/<2>/<cid>` via `io` and verifies `data/compute-cid == norm-cid`."
+  [state-dir cid io]
+  (if-let [[shard norm-cid] (when (and state-dir (string? cid)) (cache/cid-shard-relpath cid))]
+    (let [dest ((:join-blob-path io) state-dir shard norm-cid)]
+      (if (and dest ((:exists? io) dest))
+        (let [raw (try ((:read-bytes! io) dest) (catch #?(:clj Exception :cljs :default) _ nil))
+              valid? (and raw (= norm-cid (try (data/compute-cid raw) (catch #?(:clj Exception :cljs :default) _ nil))))]
+          (if valid?
+            {:ok? true :cid norm-cid :bytes raw}
+            {:ok? false :cid norm-cid :reason :cache-miss}))
+        {:ok? false :cid norm-cid :reason :cache-miss}))
+    {:ok? false :cid cid :reason :cache-miss}))
+
+(defn build-base-storage-telemetry
+  "Shared builder for canonical `:storage`, `:latency`, `:os`, and `:binary-sha256` runtime-ctx fields."
+  [tm {:keys [cache-summary disk-idx-bytes host-free-bytes os-fd binary-sha256 extra-storage]}]
+  (let [cs (or cache-summary (cache/cache-storage-summary (:cache-index tm)))
+        storage (cond-> (merge cs
+                               {:state-bytes (schema/long0 (:state-bytes tm))
+                                :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
+                                :cache-budget-bytes (schema/long0 (:cache-budget-bytes tm) cache/default-max-cache-bytes)
+                                :events-log-bytes (schema/long0 (:events-log-bytes tm))
+                                :events-log-max-bytes (schema/long0 (:events-log-max-bytes tm) cli/default-max-events-log-bytes)}
+                               extra-storage)
+                  (number? host-free-bytes) (assoc :host-free-disk-bytes (long host-free-bytes)))]
+    (cond-> {:storage storage
+             :latency {:state-save-ms (vec (or (:state-save-ms tm) []))
+                       :ctl-ms (vec (or (:ctl-ms tm) []))
+                       :event-loop-lag-ms (vec (or (:event-loop-lag-ms tm) []))}}
+      os-fd (assoc :os (cond-> os-fd
+                         (map? (get-in tm [:os-threshold-state :active]))
+                         (assoc :thresholds (get-in tm [:os-threshold-state :active]))))
+      binary-sha256 (assoc :binary-sha256 binary-sha256))))
+
+(defn fetch-inband-chain-state-quorum!
+  "CPS-capable cross-platform 2f+1 in-band chain-state quorum query runner across Node.js & JVM."
+  [identity bootstrap pubkey privkey-bytes opts io on-done]
+  (if-let [fetcher (:inband-snapshot-fetcher opts)]
+    (on-done ((or (:resolve-from-fetcher io) resolve-inband-quorum-from-fetcher) fetcher bootstrap pubkey opts))
+    (let [nodes (vec (vals (:nodes bootstrap)))]
+      (if (empty? nodes)
+        (on-done {:ok? false :error "empty-bootstrap-nodes"})
+        (let [nonce ((:gen-nonce! io))
+              q-opts (assoc opts
+                            :timeout-ms (long (or (:timeout-ms opts) (:default-timeout-ms io 4000)))
+                            :nonce nonce)
+              verify-opts (assoc opts :expected-nonce nonce)]
+          ((:query-all-nodes! io)
+           nodes identity pubkey privkey-bytes q-opts
+           (fn [snaps]
+             (on-done (verify-inband-quorum-snaps snaps bootstrap pubkey verify-opts)))))))))
+
+(defn enrich-event-jsonl-record
+  "Ensures `data` carries a `timestamp_ms` field without overwriting an existing one."
+  [data now-ms-val]
+  (if (or (contains? data "timestamp_ms") (contains? data :timestamp-ms))
+    data
+    (assoc data "timestamp_ms" now-ms-val)))
+
+(defn resolve-custom-directory-fetcher
+  "Invokes custom `:directory-fetcher` against `[eff-domain eff-nick]` with raw fallback."
+  [custom-fetcher domain nickname]
+  (let [{eff-domain :domain eff-nick :nickname raw-nick :raw-nickname}
+        (resolve-directory-target domain nickname)]
+    (try
+      (let [res (or (custom-fetcher eff-domain eff-nick)
+                    (when (not= raw-nick eff-nick)
+                      (custom-fetcher domain raw-nick)))]
+        (parse-custom-directory-result res))
+      (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn submit-relay-envelope!
+  "CPS-capable cross-platform HTTP relay envelope submitter via `relay/build-relay-submit-request`."
+  [relay-url envelope opts io on-done]
+  (let [env-hex (cond
+                  (string? envelope) envelope
+                  ((:bytes-pred io) envelope) ((:bytes->hex io) envelope)
+                  (map? envelope) (try (let [signer (or (:mldsa65-signer opts) (when-let [id (:identity opts)] (let [pqc-opts (identity->pqc-cmd-opts id)] (when (and (:mldsa65-pk-hex pqc-opts) (:mldsa65-privkey-bytes pqc-opts)) {:pk-hex (:mldsa65-pk-hex pqc-opts) :privkey-bytes (:mldsa65-privkey-bytes pqc-opts)}))))
+                                             eff-env (if signer
+                                                       (upgrade-outbound-agent-envelope-v2
+                                                        envelope signer env2/wrap-agent-event-detailed opts)
+                                                       envelope)]
+                                         ((:bytes->hex io) ((:encode-map io) eff-env)))
+                                       (catch #?(:clj Exception :cljs :default) _ nil))
+                  :else (str envelope))
+        spec (relay/build-relay-submit-request relay-url env-hex)]
+    ((:post-json! io) spec (or (:timeout-ms opts) 5000) on-done)))
+
+(defn poll-relay-envelopes!
+  "CPS-capable cross-platform HTTP relay poller with Wave 11A v2 PoP auth and N-1 v1 fallback."
+  [relay-url pubkey privkey opts io on-done]
+  (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
+        sub-coll (when-let [s (:subnets opts)] (if (coll? s) (vec s) [(str s)]))
+        sub-hdr (when (seq sub-coll) (str/join "," sub-coll))
+        poll-ep (:poll-epoch opts)
+        spec (relay/build-relay-poll-request
+              relay-url pk-hex privkey
+              (cond-> (assoc opts
+                             :timestamp-ms ((:now-ms io))
+                             :nonce (or (:nonce opts) ((:gen-nonce io))))
+                poll-ep (assoc :poll-epoch poll-ep)
+                (seq sub-coll) (assoc :subnets sub-coll)))
+        headers (cond-> (:headers spec)
+                  sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
+    ((:send-poll! io) spec headers (+ (or (schema/kget opts :timeout-ms :wait-ms) 0) 5000) on-done)))
+
+(defn ack-relay-envelopes!
+  "CPS-capable cross-platform HTTP relay acker with strict v2 PoP auth."
+  [relay-url pubkey privkey up-to-seq opts io on-done]
+  (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
+        poll-ep (:poll-epoch opts)
+        spec (relay/build-relay-ack-request
+              relay-url pk-hex privkey up-to-seq
+              (cond-> (assoc opts
+                             :timestamp-ms ((:now-ms io))
+                             :nonce (or (:nonce opts) ((:gen-nonce io))))
+                poll-ep (assoc :poll-epoch poll-ep)))]
+    ((:send-ack! io) spec (or (:timeout-ms opts) 5000) on-done)))
+
+(defn fetch-relay-chain-state!
+  "CPS-capable cross-platform HTTP relay chain-state fetcher via `relay/build-relay-chain-state-request`."
+  [relay-url opts io on-done]
+  (let [spec (relay/build-relay-chain-state-request relay-url opts)]
+    ((:get-json! io) spec (or (:timeout-ms opts) 12000) on-done)))
+
+(defn validate-ctl-http-request
+  "Validates loopback control HTTP Bearer auth and `POST /ctl` routing."
+  [{:keys [method path auth-hdr expected-token]}]
+  (cond
+    (not= auth-hdr (str "Bearer " expected-token))
+    {:ok? false :status 401 :body {"ok" false "error" "unauthorized"}}
+
+    (and (= method "POST") (= path "/ctl"))
+    {:ok? true}
+
+    :else
+    {:ok? false :status 404 :body {"ok" false "error" "not-found"}}))
+
+(defn build-control-json-info
+  "Builds the canonical `<state-dir>/control.json` payload map."
+  [port token pid canon-events-out]
+  {"port" port
+   "token" token
+   "pid" (or pid 0)
+   "events_out" canon-events-out})
+
+(defn parse-ctl-wait-request
+  "Parses `/ctl` `wait`/`wait-event` command filters and timeout into a normalized map."
+  [cmd-map]
+  (let [peek? (boolean (or (true? (get cmd-map "peek"))
+                           (true? (:peek cmd-map))
+                           (= (get cmd-map "peek") "true")))
+        min-seq (when-let [ms (schema/kget cmd-map "min_seq" "min-seq" :min-seq)]
+                  (long ms))
+        cursor (when-let [c (schema/kget cmd-map "cursor" :cursor)]
+                 (long c))
+        sub-filter (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id :subnet)
+        sid-filter (schema/kget cmd-map "session_id" "session-id" :session-id)
+        min-bseq (when-let [mb (schema/kget cmd-map "min_broadcast_seq" "min-broadcast-seq" :min-broadcast-seq)]
+                   (long mb))
+        after-ts (when-let [at (schema/kget cmd-map "after_ts" "after-ts" :after-ts)]
+                   (long at))
+        until-ev (let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
+                   (when (schema/non-blank-str? ue)
+                     (str/trim ue)))
+        has-filter? (boolean (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev))]
+    {:peek? peek?
+     :timeout-ms (compute-ctl-wait-server-timeout-ms cmd-map)
+     :cursor cursor
+     :has-filter? has-filter?
+     :filter-opts {:enforce-waitable-type? false
+                   :cursor cursor
+                   :session-id sid-filter
+                   :subnet-id sub-filter
+                   :min-seq min-seq
+                   :min-broadcast-seq min-bseq
+                   :after-ts after-ts
+                   :until-event until-ev
+                   :allow-eid-fallback-for-min-seq? (nil? cursor)}}))
+
+(defn ctl-wait-has-matching-event?
+  "Returns true if `state` already contains an event matching parsed `wait-req`."
+  [state {:keys [cursor has-filter? filter-opts]}]
+  (let [q (if (some? cursor)
+            (let [h (:event-history state)]
+              (if (seq h) h (:event-queue state)))
+            (:event-queue state))]
+    (if has-filter?
+      (boolean (some #(hub-ops/event-matches-wait-filter? % filter-opts) q))
+      (boolean (seq q)))))
+
+(defn plan-p2p-dial-targets!
+  "Plans ordered P2P dial candidates via `disco/plan-dial-targets` and executes
+   any emitted connection effects."
+  [disco-st pk runtime-kind cands close-node!]
+  (let [plan (disco/plan-dial-targets disco-st pk runtime-kind cands)]
+    (when (seq (:effects plan))
+      (kernel-exec/exec-conn-effects! (:effects plan) {:close-node! close-node!}))
+    plan))
+
+(defn p2p-https-probe-ok?
+  "Returns true if an HTTPS P2P relay probe response map indicates reachability."
+  [res]
+  (and (map? res)
+       (or (true? (get res "ok")) (true? (:ok res))
+           (vector? (get res "messages")) (vector? (:messages res)))))
+
+(defn p2p-https-loopback-fallback-url
+  "Returns the loopback relay fallback URL when probing a non-loopback P2P HTTPS host fails."
+  [initial-url host]
+  (let [loopback-fb (relay/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")]
+    (when (and (not= initial-url loopback-fb)
+               (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host)))))
+      loopback-fb)))
+
+(defn write-cache-blob-sync!
+  "Synchronous CID-idempotent Tier-2 cache blob writer shared across Node.js & JVM."
+  [state-dir cid bs {:keys [join-blob-path exists? file-size read-bytes! write-atomic!]}]
+  (when-let [[shard norm-cid] (cache/cid-shard-relpath cid)]
+    (let [dest (join-blob-path state-dir shard norm-cid)
+          sz (fressian/count-bytes bs)]
+      (if (and (exists? dest)
+               (= (long (file-size dest)) sz)
+               (try
+                 (= norm-cid (data/compute-cid (read-bytes! dest)))
+                 (catch #?(:clj Exception :cljs :default) _ false)))
+        {:ok? true :cid norm-cid :skipped? true :path dest}
+        (do
+          (write-atomic! dest bs)
+          {:ok? true :cid norm-cid :skipped? false :path dest})))))
+
+(defn save-cache-index-sync!
+  "Synchronous Tier-2 cache index encoder + atomic writer shared across Node.js & JVM."
+  [state-dir cache-index {:keys [join-index-path write-atomic!]}]
+  (let [idx-path (join-index-path state-dir)
+        encoded (fressian/encode-wire-uncompressed cache-index)]
+    (write-atomic! idx-path encoded)
+    {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
+
+(defn delete-cache-blob-sync!
+  "Synchronous Tier-2 cache blob unlinker shared across Node.js & JVM."
+  [state-dir cid {:keys [join-blob-path delete-file! on-error!]}]
+  (when-let [[shard norm-cid] (cache/cid-shard-relpath cid)]
+    (let [dest (join-blob-path state-dir shard norm-cid)]
+      (try
+        {:ok? true :cid norm-cid :deleted? (boolean (delete-file! dest))}
+        (catch #?(:clj Exception :cljs :default) e
+          (when on-error! (on-error! e))
+          {:ok? false :cid norm-cid :deleted? false})))))

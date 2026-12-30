@@ -203,7 +203,7 @@
 (defn- norm-kw-lower [v]
   (cond
     (keyword? v) v
-    (and (string? v) (not (str/blank? v)))
+    (schema/non-blank-str? v)
     (keyword (str/lower-case (str/replace (str/trim v) #"^:+" "")))))
 
 (defn normalize-capability-scope
@@ -228,7 +228,7 @@
   [raw]
   (cond
     (keyword? raw) raw
-    (and (string? raw) (not (str/blank? raw)))
+    (schema/non-blank-str? raw)
     (let [c (str/replace (str/trim raw) #"^:+" "")
           i (str/index-of c "/")]
       (if (and i (pos? i) (< (inc i) (count c)))
@@ -492,7 +492,7 @@
    an 88-char DER SPKI hex string, or a 64-char raw Ed25519 hex string."
   [s]
   (boolean
-   (when (and (string? s) (not (str/blank? s)))
+   (when (schema/non-blank-str? s)
      (let [t (str/trim s)
            tl (str/lower-case t)]
        (cond
@@ -528,7 +528,7 @@
   "Returns true iff `s` is a valid petname (non-pubkey, non-Bech32m, matching `^[a-zA-Z0-9._-]{1,64}$`)."
   [s]
   (boolean
-   (when (and (string? s) (not (str/blank? s)))
+   (when (schema/non-blank-str? s)
      (let [t (str/trim s)
            stripped (if (str/starts-with? t "@") (subs t 1) t)]
        (and (not (str/blank? stripped))
@@ -591,7 +591,7 @@
   "BIP-026 S4.1: Derives parent subnet ID from explicit parent, hierarchical prefix, state subnet, or \"global\"."
   [state sub-id explicit-parent]
   (cond
-    (and (string? explicit-parent) (not (str/blank? explicit-parent)))
+    (schema/non-blank-str? explicit-parent)
     explicit-parent
 
     (and (string? sub-id) (str/includes? sub-id "/"))

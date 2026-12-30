@@ -12,8 +12,8 @@
    - Zero-pollution non-vacuity mutation testing gate (MUT-01..MUT-08 via with-redefs)"
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.sim.vopr :as vopr]
-            [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -143,7 +143,7 @@
 
   (testing "Oracle 2: Subnet pointer linearizability and leader-term fencing"
     (let [kp (crypto/generate-keypair)
-          pub (streamlet/bytes->hex (:public kp))
+          pub (fressian/bytes->hex (:public kp))
           priv (:private kp)
           p1 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "nexus" :pointer/path "dns/txt"

@@ -420,7 +420,7 @@
   ([core-st channel-id current-epoch]
    (resolve-local-channel-meta core-st channel-id current-epoch nil))
   ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder? rotation-registry]}]
-   (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
+   (let [ch-id (when (schema/non-blank-str? channel-id) channel-id)
          cur-ep (long (or current-epoch 0))
          sender-norm (hub-common/svc-canonical-principal sender)
          find-entry #(cond (and ch-id (map? %)) (get % ch-id)

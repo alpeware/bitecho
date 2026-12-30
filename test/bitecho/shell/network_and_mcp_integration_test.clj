@@ -3,8 +3,10 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.lifecycle :as lifecycle]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -12,6 +14,8 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.core.window :as window]
             [bitecho.crypto :as crypto]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -28,9 +32,12 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.main :as main]
+            [bitecho.murmur.core :as murmur]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
@@ -193,7 +200,7 @@
   prop-cli-68-to-12-desugaring-observational-equivalence
   68
   (prop/for-all
-   [verb (gen/elements (vec (concat cli/supported-cli-verbs
+   [verb (gen/elements (vec (concat schema/supported-cli-verbs
                                     cli/canonical-cli-verbs
                                     (keys cli/runner-alias-desugar-table))))]
    (let [parsed (cli/parse-cli-command [verb])
@@ -433,7 +440,7 @@
                       (env2-h/kp->sk axiom-kp))]
           (is (true? (get-in put-res [:response "ok"])))
           (is (= 250 (get-in put-res [:response "burn"])))
-          (is (= 4750 (get-in nexus-st1 [:account :spendable])) "F-U2: put --burn 250 deducts 250 ECH")
+          (is (= 4750 (-> nexus-st1 :account :spendable)) "F-U2: put --burn 250 deducts 250 ECH")
           (is (= "*" (:subnet-id sync-env)) "F-U2: paid pointer write sets outer-subnet = '*'")
           (is (contains? #{:sync-pointer :artifact-replicate} (:bitecho/type sync-env)))
           (is (true? (get-in ax-get [:response "ok"])))
@@ -483,7 +490,7 @@
                                         :artifact-blobs {(get-in put-res [:response "cid"]) (get-in put-res [:response "blob"])}))
                 state-file (io/file tmp-dir "state.fressian")
                 bak-file (io/file tmp-dir "state.fressian.v0238.bak")]
-            (light-shell/save-light-state! state-file legacy-state)
+            (jvm-shell/save-light-state! state-file legacy-state)
             (is (.exists state-file))
             (is (not (.exists bak-file)))
             (let [loaded (light-shell/load-light-state! state-file)]
@@ -620,14 +627,14 @@
           (is (= "*" (:subnet-id (first (:net-envelopes sub-res)))) "F-U2: paid BIP submit sets outer-subnet = '*'")
           (is (true? (get-in c3-res [:response "ratified"])))
           (is (true? (get-in status-res [:response "ratified"])))
-          (is (= 8000 (get-in st4 [:account :spendable])) "4 commands x 500 burn = 2000 ECH deducted"))
+          (is (= 8000 (-> st4 :account :spendable)) "4 commands x 500 burn = 2000 ECH deducted"))
 
         ;; 3. F-D31-BUG-3: `infra/merge-upgraded-policy` merges newly added `:subnet/path-acl` rules
         ;;    and updated `:signers` on `"bip/*"` / `"web/bip/*"` into older persisted `subnet-pointers.fressian` snapshots!
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus
-                      infra/k-axiom-steward-pubkey k-axiom
-                      infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus
+                      core-infra/k-axiom-steward-pubkey k-axiom
+                      core-infra/k-lumen-researcher-pubkey k-lumen]
           (let [full-default (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                           :trust-anchors [k-cold]
                                                           :cold-pubkey k-cold})
@@ -689,8 +696,8 @@
     (is (= 13 (count cli/canonical-cli-verbs)))
     (is (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"]
            cli/canonical-cli-verbs))
-    (is (= 74 (count cli/supported-cli-verbs)))
-    (doseq [v cli/supported-cli-verbs]
+    (is (= 74 (count schema/supported-cli-verbs)))
+    (doseq [v schema/supported-cli-verbs]
       (is (contains? cli/legacy-verb-desugar-table v) (str "Missing legacy verb in desugar table: " v))
       (let [entry (get cli/legacy-verb-desugar-table v)]
         (is (contains? cli/canonical-cli-verbs-set (:canonical entry))
@@ -719,10 +726,10 @@
           st-devnet (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex recv-devnet-kp)}
                                                {:subnet-id "devnet.bitecho.org"})
           res-devnet (hub-dispatch/handle-wire-payload st-devnet bcast-env (env2-h/kp->sk recv-devnet-kp))]
-      (is (empty? (get-in res-global [:state :broadcast-inbox]))
+      (is (empty? (-> res-global :state :broadcast-inbox))
           "F-D31-BUG-2: Unconfigured 'global' node must drop unsubscribed :p2p-broadcast")
       (is (= 1 (get-in res-global [:state :diagnostics :subnet-mismatch-dropped])))
-      (is (empty? (get-in res-devnet [:state :broadcast-inbox]))
+      (is (empty? (-> res-devnet :state :broadcast-inbox))
           "F-D31-BUG-2: Unconfigured 'devnet.bitecho.org' node must drop unsubscribed :p2p-broadcast")
       (is (= 1 (get-in res-devnet [:state :diagnostics :subnet-mismatch-dropped])))))
 
@@ -1061,7 +1068,7 @@
                                         :treasury-privkey treasury-sk
                                         :drip-amount-ech 1000000})
          ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
-         nonce1 (get-in ch1 [:challenge :nonce])
+         nonce1 (-> ch1 :challenge :nonce)
          att1 (faucet/build-test-hardware-attestation
                {:hw-privkey (env2-h/kp->sk hw-kp)
                 :hw-pubkey hw-pk
@@ -1079,7 +1086,7 @@
                         :network-uri net-uri)
                  (+ now-ms 1000))
          ch2 (faucet/issue-faucet-challenge (:state claim1) {:network-uri net-uri} (+ now-ms 2000))
-         nonce2 (get-in ch2 [:challenge :nonce])
+         nonce2 (-> ch2 :challenge :nonce)
          att2 (faucet/build-test-hardware-attestation
                {:hw-privkey (env2-h/kp->sk hw-kp)
                 :hw-pubkey hw-pk
@@ -1098,13 +1105,13 @@
                  (+ now-ms 3000))
          expected-path (str "faucet/" net-uri "/claims/" cred-hash)]
      (and (true? (:ok? claim1))
-          (= 1000000 (get-in claim1 [:transfer-intent :amount]))
-          (= claimant-pk (get-in claim1 [:transfer-intent :to]))
+          (= 1000000 (-> claim1 :transfer-intent :amount))
+          (= claimant-pk (-> claim1 :transfer-intent :to))
           (= expected-path (:receipt-path claim1))
           (data/verify-blob (:receipt-blob claim1))
           (:ok? (data/verify-pointer (:receipt-pointer claim1)))
           (map? (:signed-transfer claim1))
-          (= 1000000 (get-in claim1 [:signed-transfer :amount]))
+          (= 1000000 (-> claim1 :signed-transfer :amount))
           (false? (:ok? claim2))
           (= :faucet-credential-already-claimed (:error claim2))))))
 
@@ -1268,12 +1275,12 @@
 
 (deftest scenario-s-d32-3-bitecho-mcp-stdio-server-e2e-test
   (testing "S-D32-3: End-to-end bitecho-mcp JSON-RPC 2.0 server and --mcp / mcp CLI mode parsing"
-    (let [p1 (light-shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-test"])
-          p2 (light-shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-test"])]
+    (let [p1 (jvm-shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-test"])
+          p2 (jvm-shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-test"])]
       (is (= :mcp (:mode p1)))
       (is (= :mcp (:mode p2)))
-      (is (contains? (set cli/known-command-flags) "--mcp"))
-      (is (contains? (set cli/known-command-flags) "--cid")))
+      (is (contains? (set schema/known-command-flags) "--mcp"))
+      (is (contains? (set schema/known-command-flags) "--cid")))
     ;; Verify all 9 curated MCP tools execute end-to-end through mcp/handle-jsonrpc-request
     (let [kp (crypto/generate-keypair "d32-s3-mcp-agent")
           pk (env2-h/kp->pk-hex kp)
@@ -1853,7 +1860,7 @@
          bob-pk (env2-h/kp->pk-hex bob-kp)
          relay-st0 (relay/init-relay-state {:min-signaling-burn 100})
          env (if (= p2p-type :p2p-link-bind)
-               (assoc (light-shell/build-p2p-link-bind-envelope alice-pk alice-sk sid)
+               (assoc (jvm-shell/build-p2p-link-bind-envelope alice-pk alice-sk sid)
                       :recipient bob-pk)
                (let [inner (case p2p-type
                              :p2p-broadcast
@@ -1950,7 +1957,7 @@
             (and (contains? ev-names "p2p-offer-received")
                  (= :connecting (get-in (:state bob-rx) [:sessions sid :p2p :phase]))))
           (some? (:p2p-dial bob-rx))
-          (contains? (set (get-in bob-rx [:p2p-dial :remote-candidates])) relay-host)))))
+          (contains? (set (-> bob-rx :p2p-dial :remote-candidates)) relay-host)))))
 
 (defspec ^{:doc "BIP-007 Prop 3 (P-NET-2): resolve-session-id deterministically selects the most active open session by (tx-seq + rx-high-seq) when multiple sessions exist for the same peer."}
   prop-d33-unambiguous-most-active-open-session-resolution 50
@@ -2137,7 +2144,7 @@
               snaps-local (get json-local "snapshots")
               ;; 2. Query ns1 full /relay/v1/chain-state -> aggregates local vnode1 + HTTP peer ns2 (local_only=true) without dialing dead UDP 59999!
               udp-dialed? (atom false)
-              _ (with-redefs [light-shell/query-validator-chain-state!
+              _ (with-redefs [jvm-shell/query-validator-chain-state!
                               (fn [& _]
                                 (reset! udp-dialed? true)
                                 nil)]
@@ -2157,7 +2164,7 @@
                     (is (= 2 (count snaps-full)))
                     (is (false? @udp-dialed?) "Must resolve peer snapshot over HTTP local_only=true without dialing UDP :5010")
                     (is (true? (:ok? q-res)))
-                    (is (= 950000 (get-in q-res [:snapshot :balance])))))]
+                    (is (= 950000 (-> q-res :snapshot :balance)))))]
           (is (= 200 (.statusCode resp-local)))
           (is (= 1 (count snaps-local)))
           (is (= val2-pk (or (get (first snaps-local) "validator_pubkey")
@@ -2324,13 +2331,13 @@
           (is (true? (get serve-res "ok")))
           (is (true? (:ok? resolved)) "Canonical `put` must upload blob and pointer to HTTP relay /artifact/v1/*")
           (is (= "# Published via Canonical Put\n"
-                 (String. ^bytes (get-in resolved [:blob :blob/bytes]) StandardCharsets/UTF_8))))
+                 (String. ^bytes (-> resolved :blob :blob/bytes) StandardCharsets/UTF_8))))
         ;; 2. Verify default-infra-policy allows K_nexus to sign web/app/* pointers directly via CLI put,
         ;;    and render-resolved-blob gzip-compresses compressible disk files > 2 MiB up to 16 MiB
         (let [pol (infra/default-infra-policy {:trust-anchors [pk]})
               nexus-rule (some #(when (= (:pattern %) "web/app/*") %) (:subnet/path-acl pol))]
           (is (some? nexus-rule))
-          (is (contains? (get-in nexus-rule [:principal :signers]) infra/K_nexus)
+          (is (contains? (-> nexus-rule :principal :signers) infra/K_nexus)
               "K_nexus must be authorized to publish web/app/* pointers in default-infra-policy"))
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
@@ -2449,7 +2456,7 @@
                   :pointer/expires-epoch 99999
                   :pointer/proof {:proof/type :self}})
         inst0 (assoc (subnet/init-subnet-instance {:subnet-id "devnet.bitecho.org"}) :subnet-id "devnet.bitecho.org")
-        blobs1 (data/pin-blob (:store (data/put-blob (get-in inst0 [:data :blobs]) desc-blob 1000)) (:blob/cid desc-blob))
+        blobs1 (data/pin-blob (:store (data/put-blob (-> inst0 :data :blobs) desc-blob 1000)) (:blob/cid desc-blob))
         inst1 (-> inst0
                   (assoc-in [:data :blobs] blobs1)
                   (assoc-in [:data :pointers ["devnet.bitecho.org" "dir/devnet.bitecho.org/root/protocol"]] dir-ptr))
@@ -2586,10 +2593,10 @@
 (deftest test-bip024-checkpoint-digest-and-multi-rotation-ancestor-catchup
   (testing "compute-checkpoint-state-digest commits :vaults and :validator-set-history"
     (let [base-snap {:ledger {} :escrows {} :validators ["v1" "v2"] :mesh-nodes {}}
-          d0 (sm/compute-checkpoint-state-digest base-snap)
-          d1 (sm/compute-checkpoint-state-digest
+          d0 (deploy/compute-checkpoint-state-digest base-snap)
+          d1 (deploy/compute-checkpoint-state-digest
               (assoc base-snap :vaults {"vault:root" {:balance 5000 :vault-seq 1}}))
-          d2 (sm/compute-checkpoint-state-digest
+          d2 (deploy/compute-checkpoint-state-digest
               (assoc base-snap :validator-set-history {10 {:committee ["v1" "v2" "v3" "v4"] :quorum-threshold 3 :descriptor-cid "abc"}}))]
       (is (not= d0 d1))
       (is (not= d0 d2))
@@ -2721,7 +2728,7 @@
                          :balance 100000
                          :created-epoch 0
                          :funding-source :root-unallocated}
-          r-create-tuple (vault/vault-create-signing-tuple
+          r-create-tuple (account/vault-create-signing-tuple
                           (assoc r-create-base :network-uri net-uri :network-genesis-cid gen-cid))
           r-create (assoc r-create-base
                           :root-signatures {(:spki-hex r1) (basalt/bytes->hex (crypto/sign-canonical (:private r1) r-create-tuple))
@@ -2784,22 +2791,22 @@
           ;; Verify vault race: exactly 1 spend committed (90,000 relocked, vault-seq = 2), 2nd rejected with counted :diagnose
           v-final (cell-shadow/get-vault maj-st "vault:devnet.bitecho.org/root")
           ;; Verify 7-bucket INV-C1 conservation on finalized majority state
-          cons-res (vault/verify-7-bucket-conservation maj-st)
+          cons-res (account/verify-7-bucket-conservation maj-st)
           ;; Partition heal: lagging minority follower catches up using epoch-indexed :validator-set-history
           healed-minority (assoc (get (:nodes e8) minority-pk)
                                  :epoch 9
                                  :validator-set-history (:validator-set-history maj-st))]
       (is (= 2 (:vault-seq v-final)))
       (is (= 90000 (:balance v-final)))
-      (is (= 1 (get-in maj-st [:diagnostics :vault-seq-mismatch])))
+      (is (= 1 (-> maj-st :diagnostics :vault-seq-mismatch)))
       (is (:ok? cons-res) (str "INV-C1 conservation must hold after concurrent vault race: " cons-res))
       (is (= (set rot-vals) (set (get-in maj-st [:validator-set-history 9 :committee]))))
       ;; Lagging minority follower verifies pre-rotation (epoch 2) AND post-rotation (epoch 9) ancestors!
       (is (:valid? (streamlet/verify-ancestor-quorum healed-minority {:block (:block e2) :votes (:votes e2)})))
       (is (:valid? (streamlet/verify-ancestor-quorum healed-minority {:block (:block e9) :votes (:votes e9)})))
       ;; F11: :rotate-validator-set mirrors to "root/validators" with epoch-anchored :supply-merkle-root
-      (is (= "root/validators" (get-in maj-st [:validator-set-mirror :pointer/path])))
-      (is (string? (get-in maj-st [:validator-set-mirror :supply-merkle-root]))))))
+      (is (= "root/validators" (-> maj-st :validator-set-mirror :pointer/path)))
+      (is (string? (-> maj-st :validator-set-mirror :supply-merkle-root))))))
 
 (deftest test-axiom-f3-f4-f5-governance-cold-root-startup-and-reconfigure-gate
   (testing "F3: State-machine executes :register-entity-descriptor, :register-advisory-twin, :initiate-recovery, :cancel-recovery, and :dissolve-circle"
@@ -2897,15 +2904,15 @@
           v1 (gen-kp)
           root-ms {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
           st {:treasury-pubkey (:spki-hex treasury) :root-owner-multisig root-ms}
-          single-key-sig (sm/sign-reconfigure-membership (:private treasury) "rc-1" 10 [(:spki-hex v1)] {(:spki-hex v1) "127.0.0.1:5000"})
+          single-key-sig (contagion/sign-reconfigure-membership (:private treasury) "rc-1" 10 [(:spki-hex v1)] {(:spki-hex v1) "127.0.0.1:5000"})
           rcpt-single {:receipt-id "rc-1" :effective-epoch 10 :validators [(:spki-hex v1)]
                        :mesh-nodes {(:spki-hex v1) "127.0.0.1:5000"} :signature single-key-sig}
-          msg-bs (sm/reconfigure-membership-signing-bytes "rc-1" 10 [(:spki-hex v1)] {(:spki-hex v1) "127.0.0.1:5000"})
+          msg-bs (contagion/reconfigure-membership-signing-bytes "rc-1" 10 [(:spki-hex v1)] {(:spki-hex v1) "127.0.0.1:5000"})
           rcpt-quorum (assoc rcpt-single :root-signatures
                              {(:spki-hex r1) (basalt/bytes->hex (crypto/sign (:private r1) msg-bs))
                               (:spki-hex r2) (basalt/bytes->hex (crypto/sign (:private r2) msg-bs))})]
-      (is (false? (sm/verify-reconfigure-membership? st rcpt-single)))
-      (is (true? (sm/verify-reconfigure-membership? st rcpt-quorum))))))
+      (is (false? (murmur/verify-reconfigure-membership? st rcpt-single)))
+      (is (true? (murmur/verify-reconfigure-membership? st rcpt-quorum))))))
 
 ;; =============================================================================
 ;; Section: track_a_matrix_v3_07_08
@@ -3040,7 +3047,7 @@
                                                             "bitecho.org/infra"
                                                             (:path packed)
                                                             (:pointer packed)
-                                                            (get-in packed [:blob :blob/bytes]))
+                                                            (-> packed :blob :blob/bytes))
           after-list (hub-dispatch/handle-command (:state hyd) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))
           after-resolve-noauth (hub-dispatch/handle-command (:state hyd)
                                                             {"cmd" "capability-resolve"
@@ -3098,7 +3105,7 @@
           after-list (hub-dispatch/handle-command (:state bad-hyd) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))]
       (is (false? (:ok? bad-hyd)))
       (is (= :remote-blob-cid-mismatch (:error bad-hyd)))
-      (is (= :remote-blob-cid-mismatch (get-in bad-hyd [:diagnose :reason])))
+      (is (= :remote-blob-cid-mismatch (-> bad-hyd :diagnose :reason)))
       (is (empty? (get-in (:state bad-hyd) [:capabilities])))
       (is (= 0 (get-in after-list [:response "count"]))))))
 
@@ -3173,7 +3180,7 @@
           cap-path (:path packed)
           cap-cid (:cid packed)
           cap-ptr (:pointer packed)
-          cap-bytes (get-in packed [:blob :blob/bytes])
+          cap-bytes (-> packed :blob :blob/bytes)
           pointers {["bitecho.org/infra" cap-path] cap-ptr}
           blobs {cap-cid cap-bytes}]
       (with-mock-artifact-server {:pointers pointers :blobs blobs}
@@ -3208,7 +3215,7 @@
                 fb-cid (:cid packed-fb)
                 fb-ptr (assoc (:pointer packed-fb) :pointer/path fb-path)
                 fb-ptr-signed (data/sign-pointer (:privkey provider) (dissoc fb-ptr :pointer/sig))
-                fb-bytes (get-in packed-fb [:blob :blob/bytes])]
+                fb-bytes (-> packed-fb :blob :blob/bytes)]
             (with-mock-artifact-server {:pointers {["bitecho.org/infra" fb-path] fb-ptr-signed}
                                         :blobs {fb-cid fb-bytes}}
               (fn [fb-relay-url]
@@ -3262,7 +3269,7 @@
                       fb-cid (:cid packed)
                       fb-ptr (data/sign-pointer (:privkey provider)
                                                 (dissoc (assoc (:pointer packed) :pointer/path fb-path) :pointer/sig))
-                      good-bytes (get-in packed [:blob :blob/bytes])
+                      good-bytes (-> packed :blob :blob/bytes)
                       srv-opts (case mode
                                  :ok-fallback {:pointers {[sub fb-path] fb-ptr}
                                                :blobs {fb-cid good-bytes}}

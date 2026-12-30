@@ -147,7 +147,7 @@
   "Resolves canonical network URI strictly against `(vals config/network-uris)` (BIP-021 §2.1).
    Returns nil if `subnet-id` does not explicitly name a canonical network URI."
   [subnet-id]
-  (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (when (schema/non-blank-str? subnet-id)
     (let [s (str/trim subnet-id)]
       (cond
         (contains? canonical-network-uri-set s) s
@@ -587,7 +587,7 @@
                                                  :now-ms eff-now}
                                           (hub-common/bytes? privkey-bytes)
                                           (assoc :privkey-bytes privkey-bytes)
-                                          (and (string? sub-id-str) (not (str/blank? sub-id-str)))
+                                          (schema/non-blank-str? sub-id-str)
                                           (assoc :subnet-id sub-id-str)
                                           (integer? (:schema-version opts))
                                           (assoc :schema-version (long (:schema-version opts)))))

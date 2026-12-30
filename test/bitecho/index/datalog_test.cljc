@@ -380,7 +380,7 @@
                           :subscribed-subnets #{"global"}}
                          (into {} (map (fn [k] [k sentinel]) secret-keys)))
                         ri (ridx/hydrate-read-index poisoned-state)
-                        datoms (btree/to-vec (get-in ri [:db :eavt]))]
+                        datoms (btree/to-vec (-> ri :db :eavt))]
                     (and (pos? (count datoms))
                          (every? (fn [[_e a v _tx]]
                                    (and (not (contains? secret-keys a))
@@ -574,5 +574,5 @@
                                                           :pointer/authority test-pub-hex})))
                            (ridx/init-read-index)
                            (range 50))]
-      (is (< (get-in ri-final [:db :value-bytes-est]) 2048)
+      (is (< (-> ri-final :db :value-bytes-est) 2048)
           "value-bytes-est MUST stay bounded to a single live entity after 50 overwrite/tombstone cycles"))))

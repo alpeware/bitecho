@@ -188,7 +188,7 @@
                        (true? (:ok? good-unpack))
                        (false? (:ok? spoof-unpack))
                        (= :capability-authority-mismatch (:error spoof-unpack))
-                       (= :capability-authority-mismatch (get-in spoof-unpack [:diagnose :reason]))))))
+                       (= :capability-authority-mismatch (-> spoof-unpack :diagnose :reason))))))
 
 (defspec ^{:doc "BIP-042 §4.1.3 & §4.1.4: Same-seq different-CID equivocation rejected; expiry beyond 120000ms skew rejected."}
   prop-bip042-equivocation-and-expiry-skew 25
@@ -221,10 +221,10 @@
                                  :now-ms now-ms})]
                   (and (false? (:ok? eq-res))
                        (= :capability-equivocation (:error eq-res))
-                       (= :capability-equivocation (get-in eq-res [:diagnose :reason]))
+                       (= :capability-equivocation (-> eq-res :diagnose :reason))
                        (false? (:ok? exp-res))
                        (= :expired-transport-descriptor (:error exp-res))
-                       (= :expired-transport-descriptor (get-in exp-res [:diagnose :reason]))
+                       (= :expired-transport-descriptor (-> exp-res :diagnose :reason))
                        (true? (:ok? skew-res))))))
 
 (defspec ^{:doc "BIP-042 §4.1.5 & §4.1.6: Corrupt/stale floor fails closed; cold boot requires >= 2 agreeing seeds; browser filters strictly to #{:webrtc :http-relay}."}
@@ -297,7 +297,7 @@
                   (and (map? (:disco c0))
                        (= 1 (:ignored-stale c2))
                        (some #(= :ignore-stale (:op %)) stale-effs)
-                       (<= (count (get-in c-final [:disco :hwm])) 4)))))
+                       (<= (count (-> c-final :disco :hwm)) 4)))))
 
 (defspec ^{:doc "BIP-042 Stage 1 dial-path: plan-dial-targets prioritizes discovered transports, deduplicates fallbacks, and strictly filters :tcp/:udp on :browser with counted :diagnose."}
   prop-bip042-plan-dial-targets-precedence-and-browser-filter 25

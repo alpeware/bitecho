@@ -101,8 +101,6 @@
   "Default maximum epoch lag allowed for fresh SLA oracle attestations (BIP-026 §1.4 P4.1)."
   10)
 
-(def init-vaults-state "Re-export of `bitecho.economy.account/init-vaults-state`." account/init-vaults-state)
-
 (defn- resolve-vault-network-uri
   "Resolves canonical `:network-uri` for vault signing tuples, falling back to
    `config/resolve-network-uri` on `:config` / `state` (e.g., persisted validators
@@ -123,14 +121,6 @@
 (defn- vault-allow-v0?
   [state]
   (not (or (:require-pqc-identity? state) (get-in state [:config :require-pqc-identity?]))))
-
-(def vault-create-signing-tuple "Re-export of `bitecho.economy.account/vault-create-signing-tuple`." account/vault-create-signing-tuple)
-
-(def dac-issue-signing-tuple "Re-export of `bitecho.economy.account/dac-issue-signing-tuple`." account/dac-issue-signing-tuple)
-
-(def dac-revoke-signing-tuple "Re-export of `bitecho.economy.account/dac-revoke-signing-tuple`." account/dac-revoke-signing-tuple)
-
-(def dac-spend-signing-tuple "Re-export of `bitecho.economy.account/dac-spend-signing-tuple`." account/dac-spend-signing-tuple)
 
 (defn- verify-vault-sig
   "Verifies either a ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` map
@@ -299,7 +289,7 @@
         norm-payer (circle/normalize-spki-pubkey payer)
         root-funding? (or (= :root-unallocated funding-source)
                           (and (nil? payer) (or (map? principal-proof) (seq root-signatures) (seq signatures) (seq owner-signatures))))
-        tuple (vault-create-signing-tuple
+        tuple (account/vault-create-signing-tuple
                {:network-uri (resolve-vault-network-uri state) :network-genesis-cid (vault-gen-cid state)
                 :vault-id vault-id :entity-uri entity-uri :custody-bucket custody-bucket :puzzle-hash puzzle-hash
                 :payer (when-not root-funding? (or norm-payer payer)) :balance bal :created-epoch created-epoch})
@@ -586,7 +576,7 @@
         exp-ep (long (or expires-epoch 0))
         norm-holder (circle/normalize-spki-pubkey holder-pubkey)
         twin-set (or (:advisory-twin-pubkeys state) #{})
-        tuple (dac-issue-signing-tuple
+        tuple (account/dac-issue-signing-tuple
                {:network-uri (resolve-vault-network-uri state)
                 :network-genesis-cid (vault-gen-cid state)
                 :dac-id dac-id
@@ -633,7 +623,7 @@
          (nil? dac) (diag-fail state :vault-dac-not-found {:dac-id dac-id})
          (nil? v) (diag-fail state :vault-not-found {:vault-id (:vault-id dac)})
          :else
-         (let [tuple (dac-revoke-signing-tuple
+         (let [tuple (account/dac-revoke-signing-tuple
                       {:network-uri (resolve-vault-network-uri state)
                        :network-genesis-cid (vault-gen-cid state)
                        :dac-id dac-id
@@ -695,7 +685,7 @@
                     (when valid-str-nonce? nonce)
                     (when (and (some? nonce) (not (str/blank? (str nonce)))) (str nonce)))
         tuple (when dac
-                (dac-spend-signing-tuple
+                (account/dac-spend-signing-tuple
                  (cond-> {:network-uri (resolve-vault-network-uri state)
                           :network-genesis-cid (vault-gen-cid state)
                           :dac-id dac-id
@@ -799,4 +789,3 @@
        {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs :live-supply live-supply :buckets buckets}
        :else {:ok? true :total-supply rhs :live-supply live-supply :buckets buckets}))))
 
-(def verify-7-bucket-conservation "Re-export of `bitecho.economy.account/verify-7-bucket-conservation`." account/verify-7-bucket-conservation)

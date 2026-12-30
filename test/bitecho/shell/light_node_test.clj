@@ -1,6 +1,7 @@
 (ns bitecho.shell.light-node-test
   "Unit, integration, and E2E tests for the Bitecho light-node boundary shell."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
@@ -15,8 +16,10 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
@@ -44,8 +47,8 @@
   [env]
   (if (and (map? env) (= 2 (:v env)))
     (case (:t env)
-      :gossip/msg {:type (if (= :receive-gossip (get-in env [:body :kind])) :receive-gossip :broadcast)
-                   :message (get-in env [:body :body])}
+      :gossip/msg {:type (if (= :receive-gossip (-> env :body :kind)) :receive-gossip :broadcast)
+                   :message (-> env :body :body)}
       :rpc/call (or (get-in env [:body :payload :event]) (:body env))
       (:body env))
     (:event env)))
@@ -66,14 +69,14 @@
       (try
         ;; 1. First creation (encrypted keystore.enc.edn; plaintext :legacy-file-0600 retired in G-B2b)
         (let [ks-opts {:passphrase "light-node-test-pass" :kdf-iterations 100}
-              id1 (light-shell/load-or-create-light-identity! state-dir ks-opts)]
+              id1 (jvm-shell/load-or-create-light-identity! state-dir ks-opts)]
           (is (= 88 (count (:pubkey-hex id1))))
           (is (= 95 (count (:fingerprint id1))))
           (is (some? (:privkey-bytes id1)))
           (is (some? (:ice-creds id1)))
           (is (some? (:cert-data id1)))
           ;; 2. Subsequent load returns identical keys
-          (let [id2 (light-shell/load-or-create-light-identity! state-dir ks-opts)]
+          (let [id2 (jvm-shell/load-or-create-light-identity! state-dir ks-opts)]
             (is (= (:pubkey-hex id1) (:pubkey-hex id2)))
             (is (= (:fingerprint id1) (:fingerprint id2)))
             (is (= (vec (:privkey-bytes id1)) (vec (:privkey-bytes id2)))))
@@ -81,7 +84,7 @@
           (let [id-file (io/file state-dir "identity" "keystore.enc.edn")]
             (spit id-file "JUNK CORRUPTED CONTENT NOT VALID EDN")
             (is (thrown? clojure.lang.ExceptionInfo
-                         (light-shell/load-or-create-light-identity! state-dir ks-opts)))))
+                         (jvm-shell/load-or-create-light-identity! state-dir ks-opts)))))
         (finally
           ;; Clean up temp directory
           (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
@@ -108,7 +111,7 @@
                                              :epoch 5}}}]
       (try
         ;; 1. Save state
-        (light-shell/save-light-state! state-file test-state)
+        (jvm-shell/save-light-state! state-file test-state)
         (is (.exists (io/file state-file)))
 
         ;; 2. Verify POSIX permissions on supported file systems
@@ -122,7 +125,7 @@
               loaded-sess (get-in loaded [:sessions session-id])]
           (is (= (:pubkey test-state) (:pubkey loaded)))
           (is (= 5 (:epoch loaded)))
-          (is (= 1500 (get-in loaded [:local-accounting :burned-ech])))
+          (is (= 1500 (-> loaded :local-accounting :burned-ech)))
           (is (= "offered" (:state loaded-sess)))
           ;; CRITICAL: Ephemeral private keys MUST be stripped
           (is (nil? (:ephemeral-priv loaded-sess)))
@@ -140,7 +143,7 @@
 (deftest test-validator-connection-errors
   (testing "Distinct error maps: :bad-fingerprint vs :listener-disabled"
     (let [temp-dir (Files/createTempDirectory "bitecho-test-conn" (into-array FileAttribute []))
-          id (light-shell/load-or-create-light-identity! (str temp-dir) {:ephemeral-keystore? true})]
+          id (jvm-shell/load-or-create-light-identity! (str temp-dir) {:ephemeral-keystore? true})]
       (try
         ;; 1. Bad fingerprint rejection
         (let [bad-desc {:network :devnet
@@ -231,31 +234,31 @@
 (deftest test-cli-argument-parser
   (testing "CLI parser for serve and one-shot modes with flags, defaults, and json args"
     ;; Defaults
-    (let [p-def (light-shell/parse-light-node-args ["get"])]
+    (let [p-def (jvm-shell/parse-light-node-args ["get"])]
       (is (= :one-shot (:mode p-def)))
       (is (= (str (System/getProperty "user.home") "/.bitecho/light-node") (:state-dir p-def)))
       (is (= "https://bitecho.org/devnet/bootstrap.txt" (:bootstrap p-def))))
 
     ;; Leading "light-node" token
-    (let [p-leading (light-shell/parse-light-node-args ["light-node" "get"])]
+    (let [p-leading (jvm-shell/parse-light-node-args ["light-node" "get"])]
       (is (= :one-shot (:mode p-leading)))
       (is (= "get" (:verb p-leading)))
       (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-leading))))
 
     ;; JSON string args
-    (let [p-json (light-shell/parse-light-node-args ["connect" "{\"callee\":\"deadbeef\",\"price\":25}"])]
+    (let [p-json (jvm-shell/parse-light-node-args ["connect" "{\"callee\":\"deadbeef\",\"price\":25}"])]
       (is (= :one-shot (:mode p-json)))
       (is (= "deadbeef" (get-in p-json [:cmd-map "callee"])))
       (is (= 25 (get-in p-json [:cmd-map "price"]))))
 
     ;; Serve mode
-    (let [p-serve (light-shell/parse-light-node-args ["serve" "--state-dir" "custom/dir" "--autonomous"])]
+    (let [p-serve (jvm-shell/parse-light-node-args ["serve" "--state-dir" "custom/dir" "--autonomous"])]
       (is (= :serve (:mode p-serve)))
       (is (= "custom/dir" (:state-dir p-serve)))
       (is (= true (:autonomous? p-serve))))
 
     ;; One-shot connect (offer)
-    (let [p-offer (light-shell/parse-light-node-args ["connect" "--callee" "deadbeef" "--price" "25" "--burn" "600"])]
+    (let [p-offer (jvm-shell/parse-light-node-args ["connect" "--callee" "deadbeef" "--price" "25" "--burn" "600"])]
       (is (= :one-shot (:mode p-offer)))
       (is (= "connect" (:verb p-offer)))
       (is (= {"cmd" "offer" "callee" "deadbeef" "price" 25 "burn" 600
@@ -263,23 +266,23 @@
              (:cmd-map p-offer))))
 
     ;; One-shot send
-    (let [p-send (light-shell/parse-light-node-args ["send" "--session" "sess1" "--text" "hello" "--burn" "500"])]
+    (let [p-send (jvm-shell/parse-light-node-args ["send" "--session" "sess1" "--text" "hello" "--burn" "500"])]
       (is (= :one-shot (:mode p-send)))
       (is (= "send" (:verb p-send)))
       (is (= {"cmd" "send" "session_id" "sess1" "text" "hello" "burn" 500} (:cmd-map p-send))))
 
     ;; One-shot canonical get (and deprecated top-level status fails closed)
-    (let [p-get (light-shell/parse-light-node-args ["get"])
-          p-status (light-shell/parse-light-node-args ["status"])]
+    (let [p-get (jvm-shell/parse-light-node-args ["get"])
+          p-status (jvm-shell/parse-light-node-args ["status"])]
       (is (= :one-shot (:mode p-get)))
       (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-get)))
       (is (= :invalid-cli-flags (:mode p-status)))
       (is (= "deprecated-top-level-verb" (get-in p-status [:cli-flag-error "error"]))))
 
     ;; Transport flag
-    (let [p-tcp (light-shell/parse-light-node-args ["get" "--transport" "tcp"])
-          p-udp (light-shell/parse-light-node-args ["get" "--transport" "udp"])
-          p-def (light-shell/parse-light-node-args ["get"])]
+    (let [p-tcp (jvm-shell/parse-light-node-args ["get" "--transport" "tcp"])
+          p-udp (jvm-shell/parse-light-node-args ["get" "--transport" "udp"])
+          p-def (jvm-shell/parse-light-node-args ["get"])]
       (is (= :tcp (:transport p-tcp)))
       (is (= :udp (:transport p-udp)))
       (is (= :udp (:transport p-def))))))
@@ -321,8 +324,8 @@
                                          :fingerprint (:fingerprint val-id)
                                          :ice-ufrag (:ufrag (:ice-creds val-id))
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
-          alice-id (light-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
-          bob-id (light-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
+          alice-id (jvm-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
+          bob-id (jvm-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
           st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
           st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
@@ -446,8 +449,8 @@
                                          :fingerprint (:fingerprint val-id)
                                          :ice-ufrag (:ufrag (:ice-creds val-id))
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
-          alice-id (light-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
-          bob-id (light-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
+          alice-id (jvm-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
+          bob-id (jvm-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
           st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
           st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
@@ -625,12 +628,12 @@
       (is (= "http://fallback:8888" (light-args/resolve-proxy-url nil #(get env %))))))
 
   (testing "parse-light-node-args parses --transport connect and --proxy"
-    (let [parsed (light-shell/parse-light-node-args ["status" "--transport" "connect" "--proxy" "http://proxy.test:8080"])]
+    (let [parsed (jvm-shell/parse-light-node-args ["status" "--transport" "connect" "--proxy" "http://proxy.test:8080"])]
       (is (= :connect (:transport parsed)))
       (is (= "http://proxy.test:8080" (:proxy parsed))))
-    (let [parsed-tcp (light-shell/parse-light-node-args ["status" "--transport" "tcp"])]
+    (let [parsed-tcp (jvm-shell/parse-light-node-args ["status" "--transport" "tcp"])]
       (is (= :tcp (:transport parsed-tcp))))
-    (let [parsed-udp (light-shell/parse-light-node-args ["status"])]
+    (let [parsed-udp (jvm-shell/parse-light-node-args ["status"])]
       (is (= :udp (:transport parsed-udp))))))
 
 (defn- verify-proxy-exchange!
@@ -724,8 +727,8 @@
                                          :fingerprint (:fingerprint val-id)
                                          :ice-ufrag (:ufrag (:ice-creds val-id))
                                          :ice-pwd (:pwd (:ice-creds val-id))}}}
-          alice-id (light-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
-          bob-id (light-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
+          alice-id (jvm-shell/load-or-create-light-identity! (str a-dir) {:ephemeral-keystore? true})
+          bob-id (jvm-shell/load-or-create-light-identity! (str b-dir) {:ephemeral-keystore? true})
           st-alice (atom (hub-pers/init-light-state alice-id {:bootstrap descriptor :epoch 1}))
           st-bob (atom (hub-pers/init-light-state bob-id {:bootstrap descriptor :epoch 1 :autonomous? true}))
           alice-events (atom [])
@@ -798,11 +801,11 @@
         callee-pub (sample-pubkey-hex)
         offer-json (json/write-str {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500})]
     (swap! state-atom assoc :connected? true)
-    (is (= true (ln-shared/connection-live? @conn-atom @state-atom)))
+    (is (= true (light-rt/connection-live? @conn-atom @state-atom)))
     ;; Simulate mid-session disconnect
     (reset! (:channel-id @conn-atom) nil)
     (swap! state-atom assoc :connected? false :connection-error "connection-closed")
-    (is (= false (ln-shared/connection-live? @conn-atom @state-atom)))
+    (is (= false (light-rt/connection-live? @conn-atom @state-atom)))
     ;; Command requiring network triggers lazy reconnect
     (light-shell/handle-serve-line! offer-json ctx)
     (is (= 1 @reconnect-count))
@@ -828,7 +831,7 @@
   [identity descriptor state-dir]
   (let [state-file (str (io/file state-dir "state.fressian"))
         initial-st (hub-pers/init-light-state identity {:bootstrap descriptor :epoch 1})
-        _ (light-shell/save-light-state! state-file initial-st)
+        _ (jvm-shell/save-light-state! state-file initial-st)
         state-atom (atom initial-st)
         reconnect-attempted (atom false)
         dialer-mock (fn [_id _desc _opts]
@@ -917,7 +920,7 @@
   (testing "Mid-session disconnect, lazy reconnect, fail-closed handling, and failed send detection"
     (let [temp-dir (Files/createTempDirectory "bitecho-test-recon" (into-array FileAttribute []))
           state-dir (str temp-dir)
-          identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           descriptor {:network :devnet
                       :treasury-pubkey (:pubkey-hex identity)
                       :custody-pubkey (:pubkey-hex identity)
@@ -946,7 +949,7 @@
     (let [temp-dir (Files/createTempDirectory "bitecho-test-auto" (into-array FileAttribute []))
           state-dir (str temp-dir)
           state-file (str (io/file state-dir "state.fressian"))
-          identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           descriptor {:network :devnet
                       :treasury-pubkey (:pubkey-hex identity)
                       :custody-pubkey (:pubkey-hex identity)
@@ -962,7 +965,7 @@
           bootstrap-file (str (io/file state-dir "bootstrap.edn"))
           _ (spit bootstrap-file (pr-str descriptor))]
       (try
-        (light-shell/save-light-state! state-file saved-st)
+        (jvm-shell/save-light-state! state-file saved-st)
         (let [raw-loaded (light-shell/load-light-state! state-file)]
           (is (= false (:autonomous? raw-loaded))))
 
@@ -1007,7 +1010,7 @@
 (defspec ^{:doc "Property: Pure single-authority connection lifecycle state machine invariants"}
   conn-lifecycle-state-machine-spec 100
   (prop/for-all [steps gen-lifecycle-sequence]
-                (let [initial-conn (light-shell/init-conn-state)]
+                (let [initial-conn (jvm-shell/init-conn-state)]
                   (loop [idx 0
                          conn initial-conn
                          installed-nodes []
@@ -1089,7 +1092,7 @@
                  :error nil}
           event {:type :persist-failed :error "disk-full"}
           [conn1 effects] (conn-core/transition-conn conn0 event)
-          diag-summary (light-shell/conn-diagnostics-summary conn1)]
+          diag-summary (jvm-shell/conn-diagnostics-summary conn1)]
       (is (= :open (:phase conn1)))
       (is (= true (:ok? conn1)))
       (is (= {:node-id :n1} (:node conn1)))
@@ -1108,7 +1111,7 @@
     (let [temp-dir (Files/createTempDirectory "bitecho-test-stale" (into-array FileAttribute []))
           state-dir (str temp-dir)
           state-file (str (io/file state-dir "state.nippy"))
-          identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           descriptor {:network :devnet
                       :treasury-pubkey (:pubkey-hex identity)
                       :custody-pubkey (:pubkey-hex identity)
@@ -1190,11 +1193,11 @@
             (is (= [node-gen1] @closed-nodes))
             ;; Verify :ignore-stale effect was consumed into :last-diagnostic and summary
             (is (= {:effect :ignore-stale :generation 1} (:last-diagnostic @conn-atom)))
-            (is (= {:effect :ignore-stale :generation 1} (:last_diagnostic (light-shell/conn-diagnostics-summary @conn-atom)))))
+            (is (= {:effect :ignore-stale :generation 1} (:last_diagnostic (jvm-shell/conn-diagnostics-summary @conn-atom)))))
 
           ;; Verify :diagnostics-atom and :diagnose-fn consumption in execute-conn-effects! / apply-conn-event!
           (let [diag-log (atom [])]
-            (light-shell/apply-conn-event! conn-atom {:type :on-close :generation 1} {:diagnostics-atom diag-log})
+            (jvm-shell/apply-conn-event! conn-atom {:type :on-close :generation 1} {:diagnostics-atom diag-log})
             (is (= [{:effect :ignore-stale :generation 1}] @diag-log)))
 
           ;; Verify that make-client-callbacks and handle-serve-line! wire :diagnostics-atom through to apply-conn-event!
@@ -1209,13 +1212,13 @@
             (is (= [{:effect :ignore-stale :generation 1}] @diag-log)))
 
           ;; Verify that pure :diagnostics vector and optional :diagnostics-atom are bounded to 64 entries and expose :diagnostics_buffered
-          (let [capped-conn-atom (atom (assoc (light-shell/init-conn-state) :generation 100))
+          (let [capped-conn-atom (atom (assoc (jvm-shell/init-conn-state) :generation 100))
                 ext-diag-atom (atom [])]
             (dotimes [i 70]
-              (light-shell/apply-conn-event! capped-conn-atom {:type :on-close :generation i} {:diagnostics-atom ext-diag-atom}))
+              (jvm-shell/apply-conn-event! capped-conn-atom {:type :on-close :generation i} {:diagnostics-atom ext-diag-atom}))
             (is (= 64 (count (:diagnostics @capped-conn-atom))))
             (is (= 64 (count @ext-diag-atom)))
-            (let [summary (light-shell/conn-diagnostics-summary @capped-conn-atom)]
+            (let [summary (jvm-shell/conn-diagnostics-summary @capped-conn-atom)]
               (is (= 64 (:diagnostics_buffered summary)))))
 
           ;; 3. Verify strip-sensitive-keys and state persistence never save transient runtime liveness
@@ -1223,7 +1226,7 @@
                  :connected? true
                  :connection-error "transient"
                  :conn-diagnostics {:phase "open" :generation 2 :last_error nil :dropped 0 :ignored_stale 1})
-          (light-shell/save-light-state! state-file @state-atom)
+          (jvm-shell/save-light-state! state-file @state-atom)
           (let [loaded (light-shell/load-light-state! state-file)]
             (is (nil? (:connected? loaded)))
             (is (nil? (:connection-error loaded)))
@@ -1241,7 +1244,7 @@
   (testing "Explicit home_nodes validation against bootstrap descriptor"
     (let [temp-dir (Files/createTempDirectory "bitecho-test-hset" (into-array FileAttribute []))
           state-dir (str temp-dir)
-          id (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          id (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           desc {:network :devnet
                 :nodes {:node1 {:node-id :node1
                                 :ip "127.0.0.1"
@@ -1318,129 +1321,129 @@
           (is (str/includes? skill-and-cmds v) (str "Verb documented in SKILL.md/COMMANDS.md: " v))))
       ;; All live CLI flags in known-command-flags documented in SKILL.md
       (is (every? #(str/starts-with? % "--") flags))
-      (is (set/subset? (set cli/known-command-flags) documented-flags))
+      (is (set/subset? (set schema/known-command-flags) documented-flags))
       ;; Handled by parser:
       ;; Verbs (canonical top-level + ctl subverb wire command builder)
-      (is (= :serve (:mode (light-shell/parse-light-node-args ["serve"]))))
-      (is (= :wait-event (:mode (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl"]))))
+      (is (= :serve (:mode (jvm-shell/parse-light-node-args ["serve"]))))
+      (is (= :wait-event (:mode (jvm-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl"]))))
       (is (= {"cmd" "identity" "legacy_verb" "identity" "canonical_cmd" "get"}
-             (light-shell/build-one-shot-cmd-map "identity" [])))
+             (jvm-shell/build-one-shot-cmd-map "identity" [])))
       (is (= {"cmd" "status" "legacy_verb" "status" "canonical_cmd" "get"}
-             (light-shell/build-one-shot-cmd-map "status" [])))
+             (jvm-shell/build-one-shot-cmd-map "status" [])))
       (is (= {"cmd" "discover" "legacy_verb" "discover" "canonical_cmd" "query"}
-             (light-shell/build-one-shot-cmd-map "discover" [])))
-      (is (= "register-home-set" (get (light-shell/build-one-shot-cmd-map "register-home-set" []) "cmd")))
-      (is (= "offer" (get (light-shell/build-one-shot-cmd-map "offer" []) "cmd")))
-      (is (= "accept" (get (light-shell/build-one-shot-cmd-map "accept" []) "cmd")))
-      (is (= "rendezvous-policy" (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" []) "cmd")))
-      (is (= "rendezvous-offer" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "cmd")))
-      (is (= "rendezvous-accept" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "cmd")))
-      (is (= "send" (get-in (light-shell/parse-light-node-args ["send"]) [:cmd-map "cmd"])))
-      (is (= {"cmd" "inbox"} (:cmd-map (light-shell/parse-light-node-args ["inbox"]))))
-      (is (= "close" (get (light-shell/build-one-shot-cmd-map "close" []) "cmd")))
-      (is (= "transfer" (get-in (light-shell/parse-light-node-args ["transfer"]) [:cmd-map "cmd"])))
-      (is (= "account" (get (light-shell/build-one-shot-cmd-map "account" []) "cmd")))
-      (is (= "sync-account" (get (light-shell/build-one-shot-cmd-map "sync-account" []) "cmd")))
-      (is (= "settle-intent" (get (light-shell/build-one-shot-cmd-map "settle-intent" ["--receiver" "recv-pub" "--amount" "1000"]) "cmd")))
-      (is (= "submit-vouchers" (get (light-shell/build-one-shot-cmd-map "submit-vouchers" []) "cmd")))
-      (is (= "petname-set" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "cmd")))
-      (is (= "petname-list" (get (light-shell/build-one-shot-cmd-map "petname-list" []) "cmd")))
-      (is (= "petname-remove" (get (light-shell/build-one-shot-cmd-map "petname-remove" ["--petname" "alice"]) "cmd")))
-      (is (= "petname-resolve" (get (light-shell/build-one-shot-cmd-map "petname-resolve" ["--petname" "alice"]) "cmd")))
-      (is (= "dac-attach" (get (light-shell/build-one-shot-cmd-map "dac-attach" []) "cmd")))
-      (is (= "dac-revoke" (get (light-shell/build-one-shot-cmd-map "dac-revoke" []) "cmd")))
-      (is (= "directory-verify" (get (light-shell/build-one-shot-cmd-map "directory-verify" []) "cmd")))
-      (is (= "lock-intent" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--receiver" "bob" "--amount" "100" "--deliverable-hash" "beef" "--expires-epoch" "20" "--escrow-id" "e1"]) "cmd")))
-      (is (= "release-intent" (get (light-shell/build-one-shot-cmd-map "release-intent" ["--escrow-id" "e1" "--preimage" "secret"]) "cmd")))
-      (is (= "refund-intent" (get (light-shell/build-one-shot-cmd-map "refund-intent" ["--escrow-id" "e1"]) "cmd")))
-      (is (= "escrows" (get (light-shell/build-one-shot-cmd-map "escrows" []) "cmd")))
-      (is (= "directory-register" (get (light-shell/build-one-shot-cmd-map "directory-register" []) "cmd")))
-      (is (= "directory-lookup" (get (light-shell/build-one-shot-cmd-map "directory-lookup" []) "cmd")))
-      (is (= "p2p-offer" (get (light-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1"]) "cmd")))
-      (is (= "p2p-answer" (get (light-shell/build-one-shot-cmd-map "p2p-answer" ["--session-id" "s1"]) "cmd")))
-      (is (= "p2p-channel-state" (get (light-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "cmd")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "connected")))
-      (is (= "broadcast" (get (light-shell/build-one-shot-cmd-map "broadcast" ["--text" "hi"]) "cmd")))
-      (is (= ["c1" "c2"] (get (light-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1" "--candidates" "c1,c2"]) "candidates")))
-      (is (= "chat/simon-nexus-axiom" (get (light-shell/build-one-shot-cmd-map "broadcast" ["--subnet-id" "chat/simon-nexus-axiom" "--text" "hi"]) "subnet_id")))
+             (jvm-shell/build-one-shot-cmd-map "discover" [])))
+      (is (= "register-home-set" (get (jvm-shell/build-one-shot-cmd-map "register-home-set" []) "cmd")))
+      (is (= "offer" (get (jvm-shell/build-one-shot-cmd-map "offer" []) "cmd")))
+      (is (= "accept" (get (jvm-shell/build-one-shot-cmd-map "accept" []) "cmd")))
+      (is (= "rendezvous-policy" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-policy" []) "cmd")))
+      (is (= "rendezvous-offer" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "cmd")))
+      (is (= "rendezvous-accept" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "cmd")))
+      (is (= "send" (get-in (jvm-shell/parse-light-node-args ["send"]) [:cmd-map "cmd"])))
+      (is (= {"cmd" "inbox"} (:cmd-map (jvm-shell/parse-light-node-args ["inbox"]))))
+      (is (= "close" (get (jvm-shell/build-one-shot-cmd-map "close" []) "cmd")))
+      (is (= "transfer" (get-in (jvm-shell/parse-light-node-args ["transfer"]) [:cmd-map "cmd"])))
+      (is (= "account" (get (jvm-shell/build-one-shot-cmd-map "account" []) "cmd")))
+      (is (= "sync-account" (get (jvm-shell/build-one-shot-cmd-map "sync-account" []) "cmd")))
+      (is (= "settle-intent" (get (jvm-shell/build-one-shot-cmd-map "settle-intent" ["--receiver" "recv-pub" "--amount" "1000"]) "cmd")))
+      (is (= "submit-vouchers" (get (jvm-shell/build-one-shot-cmd-map "submit-vouchers" []) "cmd")))
+      (is (= "petname-set" (get (jvm-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "cmd")))
+      (is (= "petname-list" (get (jvm-shell/build-one-shot-cmd-map "petname-list" []) "cmd")))
+      (is (= "petname-remove" (get (jvm-shell/build-one-shot-cmd-map "petname-remove" ["--petname" "alice"]) "cmd")))
+      (is (= "petname-resolve" (get (jvm-shell/build-one-shot-cmd-map "petname-resolve" ["--petname" "alice"]) "cmd")))
+      (is (= "dac-attach" (get (jvm-shell/build-one-shot-cmd-map "dac-attach" []) "cmd")))
+      (is (= "dac-revoke" (get (jvm-shell/build-one-shot-cmd-map "dac-revoke" []) "cmd")))
+      (is (= "directory-verify" (get (jvm-shell/build-one-shot-cmd-map "directory-verify" []) "cmd")))
+      (is (= "lock-intent" (get (jvm-shell/build-one-shot-cmd-map "lock-intent" ["--receiver" "bob" "--amount" "100" "--deliverable-hash" "beef" "--expires-epoch" "20" "--escrow-id" "e1"]) "cmd")))
+      (is (= "release-intent" (get (jvm-shell/build-one-shot-cmd-map "release-intent" ["--escrow-id" "e1" "--preimage" "secret"]) "cmd")))
+      (is (= "refund-intent" (get (jvm-shell/build-one-shot-cmd-map "refund-intent" ["--escrow-id" "e1"]) "cmd")))
+      (is (= "escrows" (get (jvm-shell/build-one-shot-cmd-map "escrows" []) "cmd")))
+      (is (= "directory-register" (get (jvm-shell/build-one-shot-cmd-map "directory-register" []) "cmd")))
+      (is (= "directory-lookup" (get (jvm-shell/build-one-shot-cmd-map "directory-lookup" []) "cmd")))
+      (is (= "p2p-offer" (get (jvm-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1"]) "cmd")))
+      (is (= "p2p-answer" (get (jvm-shell/build-one-shot-cmd-map "p2p-answer" ["--session-id" "s1"]) "cmd")))
+      (is (= "p2p-channel-state" (get (jvm-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "cmd")))
+      (is (true? (get (jvm-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "connected")))
+      (is (= "broadcast" (get (jvm-shell/build-one-shot-cmd-map "broadcast" ["--text" "hi"]) "cmd")))
+      (is (= ["c1" "c2"] (get (jvm-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1" "--candidates" "c1,c2"]) "candidates")))
+      (is (= "chat/simon-nexus-axiom" (get (jvm-shell/build-one-shot-cmd-map "broadcast" ["--subnet-id" "chat/simon-nexus-axiom" "--text" "hi"]) "subnet_id")))
       ;; Flags (all 42 flags tested end-to-end)
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--nickname" "alice"]) "nickname")))
-      (is (= "bitecho.org" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--domain" "bitecho.org"]) "domain")))
-      (is (= "https://bitecho.org/inbox" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--mailbox" "https://bitecho.org/inbox"]) "mailbox")))
-      (is (= "pk1" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--prev-pubkey" "pk1"]) "prev_pubkey")))
-      (is (= "sk1" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--prev-privkey" "sk1"]) "prev_privkey")))
-      (is (= "e1" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--escrow-id" "e1"]) "escrow_id")))
-      (is (= "beef" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--deliverable-hash" "beef"]) "deliverable_hash")))
-      (is (= 20 (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--expires-epoch" "20"]) "expires_epoch")))
-      (is (= "secret" (get (light-shell/build-one-shot-cmd-map "release-intent" ["--preimage" "secret"]) "preimage")))
-      (is (= 100 (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--min-burn" "100"]) "min_burn")))
-      (is (= ["alice" "bob"] (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--allowlist" "alice,bob"]) "allowlist")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--auto-accept"]) "auto_accept")))
-      (is (= "support" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--topic" "support"]) "topic")))
-      (is (= "bob" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "callee")))
-      (is (= "h123" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--offer-hash" "h123"]) "offer_hash")))
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "from")))
-      (is (= "dir-key-1" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--directory-pubkey" "dir-key-1"]) "directory_pubkey")))
-      (is (= "nexus" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--nickname" "nexus"]) "nickname")))
-      (is (= "bitecho.org" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--domain" "bitecho.org"]) "domain")))
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "petname")))
-      (is (= "deadbeef" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "pubkey")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "overwrite")))
-      (is (= #{"deadbeef"} (:trusted-dac-anchors (light-shell/parse-light-node-args ["get" "--trusted-dac-anchors" "deadbeef"]))))
+      (is (= "alice" (get (jvm-shell/build-one-shot-cmd-map "directory-register" ["--nickname" "alice"]) "nickname")))
+      (is (= "bitecho.org" (get (jvm-shell/build-one-shot-cmd-map "directory-register" ["--domain" "bitecho.org"]) "domain")))
+      (is (= "https://bitecho.org/inbox" (get (jvm-shell/build-one-shot-cmd-map "directory-register" ["--mailbox" "https://bitecho.org/inbox"]) "mailbox")))
+      (is (= "pk1" (get (jvm-shell/build-one-shot-cmd-map "directory-register" ["--prev-pubkey" "pk1"]) "prev_pubkey")))
+      (is (= "sk1" (get (jvm-shell/build-one-shot-cmd-map "directory-register" ["--prev-privkey" "sk1"]) "prev_privkey")))
+      (is (= "e1" (get (jvm-shell/build-one-shot-cmd-map "lock-intent" ["--escrow-id" "e1"]) "escrow_id")))
+      (is (= "beef" (get (jvm-shell/build-one-shot-cmd-map "lock-intent" ["--deliverable-hash" "beef"]) "deliverable_hash")))
+      (is (= 20 (get (jvm-shell/build-one-shot-cmd-map "lock-intent" ["--expires-epoch" "20"]) "expires_epoch")))
+      (is (= "secret" (get (jvm-shell/build-one-shot-cmd-map "release-intent" ["--preimage" "secret"]) "preimage")))
+      (is (= 100 (get (jvm-shell/build-one-shot-cmd-map "rendezvous-policy" ["--min-burn" "100"]) "min_burn")))
+      (is (= ["alice" "bob"] (get (jvm-shell/build-one-shot-cmd-map "rendezvous-policy" ["--allowlist" "alice,bob"]) "allowlist")))
+      (is (true? (get (jvm-shell/build-one-shot-cmd-map "rendezvous-policy" ["--auto-accept"]) "auto_accept")))
+      (is (= "support" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-offer" ["--topic" "support"]) "topic")))
+      (is (= "bob" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "callee")))
+      (is (= "h123" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-accept" ["--offer-hash" "h123"]) "offer_hash")))
+      (is (= "alice" (get (jvm-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "from")))
+      (is (= "dir-key-1" (get (jvm-shell/build-one-shot-cmd-map "directory-verify" ["--directory-pubkey" "dir-key-1"]) "directory_pubkey")))
+      (is (= "nexus" (get (jvm-shell/build-one-shot-cmd-map "directory-verify" ["--nickname" "nexus"]) "nickname")))
+      (is (= "bitecho.org" (get (jvm-shell/build-one-shot-cmd-map "directory-verify" ["--domain" "bitecho.org"]) "domain")))
+      (is (= "alice" (get (jvm-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "petname")))
+      (is (= "deadbeef" (get (jvm-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "pubkey")))
+      (is (true? (get (jvm-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "overwrite")))
+      (is (= #{"deadbeef"} (:trusted-dac-anchors (jvm-shell/parse-light-node-args ["get" "--trusted-dac-anchors" "deadbeef"]))))
       ;; Flags (all 22 flags tested end-to-end)
-      (is (= "foo/bar" (:state-dir (light-shell/parse-light-node-args ["get" "--state-dir" "foo/bar"]))))
-      (is (= "boot.edn" (:bootstrap (light-shell/parse-light-node-args ["get" "--bootstrap" "boot.edn"]))))
-      (is (true? (:autonomous? (light-shell/parse-light-node-args ["serve" "--autonomous"]))))
-      (is (true? (:auto-sync? (light-shell/parse-light-node-args ["serve"]))))
-      (is (= 15000 (:sync-interval-ms (light-shell/parse-light-node-args ["serve"]))))
-      (is (false? (:auto-sync? (light-shell/parse-light-node-args ["serve" "--no-auto-sync"]))))
-      (is (true? (:auto-sync? (light-shell/parse-light-node-args ["get" "--auto-sync"]))))
-      (is (= 5000 (:sync-interval-ms (light-shell/parse-light-node-args ["serve" "--sync-interval-ms" "5000"]))))
-      (is (false? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve"]))))
-      (is (true? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--autonomous"]))))
-      (is (false? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--autonomous" "--no-auto-register-home-set"]))))
-      (is (true? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--auto-register-home-set"]))))
-      (is (= "/tmp/cmd.jsonl" (:cmd-file (light-shell/parse-light-node-args ["serve" "--cmd-file" "/tmp/cmd.jsonl"]))))
-      (is (= "/tmp/ev.jsonl" (:events-out (light-shell/parse-light-node-args ["serve" "--events-out" "/tmp/ev.jsonl"]))))
-      (is (= 258 (:min-seq (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
-      (is (= "s1" (:session-id (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
-      (is (= 1700000000000 (:after-ts (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--after-ts" "1700000000000"]))))
-      (is (= :tcp (:transport (light-shell/parse-light-node-args ["get" "--transport" "tcp"]))))
-      (is (= 5011 (:ingress-tcp-port (light-shell/parse-light-node-args ["serve" "--ingress-tcp-port" "5011"]))))
-      (is (= "http://proxy.internal:8080" (:proxy (light-shell/parse-light-node-args ["get" "--proxy" "http://proxy.internal:8080"]))))
-      (is (= 5000 (:timeout-ms (light-shell/parse-light-node-args ["get" "--timeout-ms" "5000"]))))
-      (is (= "deadbeef" (get (light-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "callee")))
-      (is (= 42 (get (light-shell/build-one-shot-cmd-map "offer" ["--price" "42"]) "price")))
-      (is (= 0 (get (light-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "price")))
-      (is (= 10 (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price")))
-      (is (= 0 (get (light-shell/build-one-shot-cmd-map "register-home-set" []) "price")))
-      (is (= 25 (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price_max")))
-      (is (= 700 (get (light-shell/build-one-shot-cmd-map "offer" ["--burn" "700"]) "burn")))
-      (is (= "val-node-1" (get (light-shell/build-one-shot-cmd-map "offer" ["--home-node" "val-node-1"]) "home_node")))
-      (is (= "sess-abc" (get (light-shell/build-one-shot-cmd-map "accept" ["--session" "sess-abc"]) "session_id")))
-      (is (= "sess-123" (get (light-shell/build-one-shot-cmd-map "accept" ["--session-id" "sess-123"]) "session_id")))
-      (is (= "hello world" (get-in (light-shell/parse-light-node-args ["send" "--text" "hello world"]) [:cmd-map "text"])))
-      (is (= "010203" (get-in (light-shell/parse-light-node-args ["send" "--payload-hex" "010203"]) [:cmd-map "payload_hex"])))
-      (is (= "recv-pub" (get-in (light-shell/parse-light-node-args ["transfer" "--receiver" "recv-pub"]) [:cmd-map "receiver"])))
-      (is (= "https://bitecho.org" (:relay-url (light-shell/parse-light-node-args ["serve" "--relay-url" "https://bitecho.org/relay/v1"]))))
-      (is (= "rcpt-pub" (get-in (light-shell/parse-light-node-args ["transfer" "--recipient" "rcpt-pub"]) [:cmd-map "recipient"])))
-      (is (= 100 (get-in (light-shell/parse-light-node-args ["transfer" "--amount" "100"]) [:cmd-map "amount"])))
-      (is (= 7 (get-in (light-shell/parse-light-node-args ["transfer" "--seq" "7"]) [:cmd-map "seq"])))
-      (is (= ["n1" "n2"] (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--nodes" "n1,n2"]) "home_nodes")))
-      (is (= 5000 (get (light-shell/build-one-shot-cmd-map "account" ["--balance" "5000"]) "balance")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "account" ["--sync"]) "sync")))
+      (is (= "foo/bar" (:state-dir (jvm-shell/parse-light-node-args ["get" "--state-dir" "foo/bar"]))))
+      (is (= "boot.edn" (:bootstrap (jvm-shell/parse-light-node-args ["get" "--bootstrap" "boot.edn"]))))
+      (is (true? (:autonomous? (jvm-shell/parse-light-node-args ["serve" "--autonomous"]))))
+      (is (true? (:auto-sync? (jvm-shell/parse-light-node-args ["serve"]))))
+      (is (= 15000 (:sync-interval-ms (jvm-shell/parse-light-node-args ["serve"]))))
+      (is (false? (:auto-sync? (jvm-shell/parse-light-node-args ["serve" "--no-auto-sync"]))))
+      (is (true? (:auto-sync? (jvm-shell/parse-light-node-args ["get" "--auto-sync"]))))
+      (is (= 5000 (:sync-interval-ms (jvm-shell/parse-light-node-args ["serve" "--sync-interval-ms" "5000"]))))
+      (is (false? (:auto-register-home-set? (jvm-shell/parse-light-node-args ["serve"]))))
+      (is (true? (:auto-register-home-set? (jvm-shell/parse-light-node-args ["serve" "--autonomous"]))))
+      (is (false? (:auto-register-home-set? (jvm-shell/parse-light-node-args ["serve" "--autonomous" "--no-auto-register-home-set"]))))
+      (is (true? (:auto-register-home-set? (jvm-shell/parse-light-node-args ["serve" "--auto-register-home-set"]))))
+      (is (= "/tmp/cmd.jsonl" (:cmd-file (jvm-shell/parse-light-node-args ["serve" "--cmd-file" "/tmp/cmd.jsonl"]))))
+      (is (= "/tmp/ev.jsonl" (:events-out (jvm-shell/parse-light-node-args ["serve" "--events-out" "/tmp/ev.jsonl"]))))
+      (is (= 258 (:min-seq (jvm-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
+      (is (= "s1" (:session-id (jvm-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
+      (is (= 1700000000000 (:after-ts (jvm-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--after-ts" "1700000000000"]))))
+      (is (= :tcp (:transport (jvm-shell/parse-light-node-args ["get" "--transport" "tcp"]))))
+      (is (= 5011 (:ingress-tcp-port (jvm-shell/parse-light-node-args ["serve" "--ingress-tcp-port" "5011"]))))
+      (is (= "http://proxy.internal:8080" (:proxy (jvm-shell/parse-light-node-args ["get" "--proxy" "http://proxy.internal:8080"]))))
+      (is (= 5000 (:timeout-ms (jvm-shell/parse-light-node-args ["get" "--timeout-ms" "5000"]))))
+      (is (= "deadbeef" (get (jvm-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "callee")))
+      (is (= 42 (get (jvm-shell/build-one-shot-cmd-map "offer" ["--price" "42"]) "price")))
+      (is (= 0 (get (jvm-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "price")))
+      (is (= 10 (get (jvm-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price")))
+      (is (= 0 (get (jvm-shell/build-one-shot-cmd-map "register-home-set" []) "price")))
+      (is (= 25 (get (jvm-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price_max")))
+      (is (= 700 (get (jvm-shell/build-one-shot-cmd-map "offer" ["--burn" "700"]) "burn")))
+      (is (= "val-node-1" (get (jvm-shell/build-one-shot-cmd-map "offer" ["--home-node" "val-node-1"]) "home_node")))
+      (is (= "sess-abc" (get (jvm-shell/build-one-shot-cmd-map "accept" ["--session" "sess-abc"]) "session_id")))
+      (is (= "sess-123" (get (jvm-shell/build-one-shot-cmd-map "accept" ["--session-id" "sess-123"]) "session_id")))
+      (is (= "hello world" (get-in (jvm-shell/parse-light-node-args ["send" "--text" "hello world"]) [:cmd-map "text"])))
+      (is (= "010203" (get-in (jvm-shell/parse-light-node-args ["send" "--payload-hex" "010203"]) [:cmd-map "payload_hex"])))
+      (is (= "recv-pub" (get-in (jvm-shell/parse-light-node-args ["transfer" "--receiver" "recv-pub"]) [:cmd-map "receiver"])))
+      (is (= "https://bitecho.org" (:relay-url (jvm-shell/parse-light-node-args ["serve" "--relay-url" "https://bitecho.org/relay/v1"]))))
+      (is (= "rcpt-pub" (get-in (jvm-shell/parse-light-node-args ["transfer" "--recipient" "rcpt-pub"]) [:cmd-map "recipient"])))
+      (is (= 100 (get-in (jvm-shell/parse-light-node-args ["transfer" "--amount" "100"]) [:cmd-map "amount"])))
+      (is (= 7 (get-in (jvm-shell/parse-light-node-args ["transfer" "--seq" "7"]) [:cmd-map "seq"])))
+      (is (= ["n1" "n2"] (get (jvm-shell/build-one-shot-cmd-map "register-home-set" ["--nodes" "n1,n2"]) "home_nodes")))
+      (is (= 5000 (get (jvm-shell/build-one-shot-cmd-map "account" ["--balance" "5000"]) "balance")))
+      (is (true? (get (jvm-shell/build-one-shot-cmd-map "account" ["--sync"]) "sync")))
       (is (= {:server-host "turn.example.com"
               :server-port 3478
               :username "testuser"
               :password "secretpass"
               :realm "bitecho.org"
               :force-relay? true}
-             (:turn-config (light-shell/parse-light-node-args ["get"
-                                                               "--turn-server" "turn.example.com:3478"
-                                                               "--turn-username" "testuser"
-                                                               "--turn-password" "secretpass"
-                                                               "--turn-realm" "bitecho.org"
-                                                               "--turn-force-relay"])))))))
+             (:turn-config (jvm-shell/parse-light-node-args ["get"
+                                                             "--turn-server" "turn.example.com:3478"
+                                                             "--turn-username" "testuser"
+                                                             "--turn-password" "secretpass"
+                                                             "--turn-realm" "bitecho.org"
+                                                             "--turn-force-relay"])))))))
 
 (deftest test-resolve-relay-url-env-fallback
   (testing "F-Rem-1: resolve-relay-url prefers explicit CLI flag over BITECHO_RELAY_URL and normalizes URL"
@@ -1455,8 +1458,8 @@
 
   (testing "F-Rem-1: parse-light-node-args uses getenv-fn to resolve :relay-url"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/"}
-          p-env (light-shell/parse-light-node-args ["status"] fake-env)
-          p-cli (light-shell/parse-light-node-args ["status" "--relay-url" "https://cli.bitecho.org/relay/v1/send"] fake-env)]
+          p-env (jvm-shell/parse-light-node-args ["status"] fake-env)
+          p-cli (jvm-shell/parse-light-node-args ["status" "--relay-url" "https://cli.bitecho.org/relay/v1/send"] fake-env)]
       (is (= "https://env-relay.bitecho.org" (:relay-url p-env)))
       (is (= "https://cli.bitecho.org" (:relay-url p-cli))))))
 
@@ -1471,34 +1474,34 @@
                         :node2 {:node-id :node2 :ip "127.0.0.2" :agent-port 5010}
                         :node3 {:node-id :node3 :ip "127.0.0.3" :agent-port 5010}}}]
       ;; 1. Empty home-set -> sorted by name (:node1, :node2, :node3)
-      (let [cands-base (ln-shared/ordered-validator-candidates desc [] 0)
+      (let [cands-base (light-rt/ordered-validator-candidates desc [] 0)
             ids-base (mapv :node-id cands-base)]
         (is (= [:node1 :node2 :node3] ids-base)))
 
       ;; 2. Home-set [:node2] -> :node2 first, then remainder sorted [:node1 :node3]
-      (let [cands-hs (ln-shared/ordered-validator-candidates desc [:node2] 0)
+      (let [cands-hs (light-rt/ordered-validator-candidates desc [:node2] 0)
             ids-hs (mapv :node-id cands-hs)]
         (is (= [:node2 :node1 :node3] ids-hs)))
 
       ;; 3. Normalization: supports strings and map forms in home-set
-      (let [cands-str (ln-shared/ordered-validator-candidates desc ["node2"] 0)]
+      (let [cands-str (light-rt/ordered-validator-candidates desc ["node2"] 0)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-str))))
-      (let [cands-map (ln-shared/ordered-validator-candidates desc [{:node-id :node3}] 0)]
+      (let [cands-map (light-rt/ordered-validator-candidates desc [{:node-id :node3}] 0)]
         (is (= [:node3 :node1 :node2] (mapv :node-id cands-map))))
 
       ;; 4. Cursor rotation
-      (let [cands-cur1 (ln-shared/ordered-validator-candidates desc [:node2] 1)]
+      (let [cands-cur1 (light-rt/ordered-validator-candidates desc [:node2] 1)]
         (is (= [:node1 :node3 :node2] (mapv :node-id cands-cur1))))
-      (let [cands-cur2 (ln-shared/ordered-validator-candidates desc [:node2] 2)]
+      (let [cands-cur2 (light-rt/ordered-validator-candidates desc [:node2] 2)]
         (is (= [:node3 :node2 :node1] (mapv :node-id cands-cur2))))
-      (let [cands-cur3 (ln-shared/ordered-validator-candidates desc [:node2] 3)]
+      (let [cands-cur3 (light-rt/ordered-validator-candidates desc [:node2] 3)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-cur3)))))))
 
 (defspec ^{:doc "Property: Multi-peer failover rotation, failover count diagnostics, and cursor tracking"}
   prop-multi-peer-session-failover-convergence 30
   (prop/for-all [attempts (gen/choose 0 5)
                  initial-cursor (gen/choose 0 10)]
-                (let [conn0 (assoc (light-shell/init-conn-state) :validator-cursor initial-cursor)
+                (let [conn0 (assoc (jvm-shell/init-conn-state) :validator-cursor initial-cursor)
                       failed-nodes (vec (for [i (range attempts)]
                                           {:validator-id (keyword (str "node-" i))
                                            :error "listener-disabled"}))
@@ -1515,7 +1518,7 @@
                              :channel-id mock-cid
                              :send-fn mock-send}
                       [conn1 effects] (conn-core/transition-conn conn0 event)
-                      summary1 (light-shell/conn-diagnostics-summary conn1)]
+                      summary1 (jvm-shell/conn-diagnostics-summary conn1)]
       ;; Verification of dial-ok failover recording
                   (and (= :open (:phase conn1))
                        (= connected-vid (:validator-id conn1))
@@ -1529,7 +1532,7 @@
                        (= attempts (count (filter #(= :fx/diagnose (:fx/type %)) effects)))
            ;; Next: failure event (:on-close or :send-failed or :dial-failed)
                        (let [[conn2 _eff2] (conn-core/transition-conn conn1 {:type :on-close :generation 1})
-                             summary2 (light-shell/conn-diagnostics-summary conn2)]
+                             summary2 (jvm-shell/conn-diagnostics-summary conn2)]
                          (and (= :failed (:phase conn2))
                               (nil? (:validator-id conn2))
                               (nil? (:validator_id summary2))
@@ -1541,7 +1544,7 @@
     (let [temp-dir (Files/createTempDirectory "bitecho-test-hs-replay" (into-array FileAttribute []))
           state-dir (str temp-dir)
           state-file (str (io/file state-dir "state.nippy"))
-          identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           pub-hex (:pubkey-hex identity)
           priv-bytes (:privkey-bytes identity)
           peer-kp (crypto/generate-keypair)
@@ -1616,7 +1619,7 @@
                            (if (= @attempts 3)
                              {:ok? true :phase :open}
                              {:ok? false :error "listener-disabled"}))
-          res (light-shell/attempt-proactive-reconnect! mock-reconnect {:reconnect-max-attempts 4 :reconnect-backoff-ms 0})]
+          res (jvm-shell/attempt-proactive-reconnect! mock-reconnect {:reconnect-max-attempts 4 :reconnect-backoff-ms 0})]
       (is (= 3 @attempts))
       (is (= true (:ok? res))))
 
@@ -1625,7 +1628,7 @@
           mock-reconnect (fn []
                            (swap! attempts inc)
                            {:ok? false :error "timeout"})
-          res (light-shell/attempt-proactive-reconnect! mock-reconnect {:reconnect-max-attempts 3 :reconnect-backoff-ms 0})]
+          res (jvm-shell/attempt-proactive-reconnect! mock-reconnect {:reconnect-max-attempts 3 :reconnect-backoff-ms 0})]
       (is (= 3 @attempts))
       (is (= false (:ok? res)))
       (is (= "timeout" (:error res))))))
@@ -1660,7 +1663,7 @@
                                    :outbox-order [1]}}}]
       (is (some? orig-msg-id))
       ;; With home-set and outbox: returns 2 home-set envelopes + 1 replay envelope
-      (let [envs (ln-shared/build-reconnect-recovery-envelopes st-base priv)]
+      (let [envs (light-rt/build-reconnect-recovery-envelopes st-base priv)]
         (is (= 3 (count envs)))
         (is (= :register-home-set (:type (:event (first envs)))))
         (is (= :register-home-set (:type (:event (second envs)))))
@@ -1668,12 +1671,12 @@
         (is (= orig-msg-id (get-in (env-event (nth envs 2)) [:message :message-id]))))
 
       ;; Without home-set: returns only the replay envelope
-      (let [envs-no-hs (ln-shared/build-reconnect-recovery-envelopes (assoc st-base :home-set []) priv)]
+      (let [envs-no-hs (light-rt/build-reconnect-recovery-envelopes (assoc st-base :home-set []) priv)]
         (is (= 1 (count envs-no-hs)))
         (is (= orig-env (first envs-no-hs))))
 
       ;; With nil privkey: returns empty vector
-      (is (empty? (ln-shared/build-reconnect-recovery-envelopes st-base nil))))))
+      (is (empty? (light-rt/build-reconnect-recovery-envelopes st-base nil))))))
 
 (deftest test-make-client-callbacks-on-close-proactive-reconnect
   (testing "make-client-callbacks :on-close triggers proactive reconnect for active generation and ignores stale generation"
@@ -1681,7 +1684,7 @@
           pub (basalt/bytes->hex (:public kp))
           priv (:private kp)
           st-atom (atom {:pubkey pub :epoch 0 :connected? true :connection-error nil :autonomous? false})
-          conn-atom (atom (assoc (light-shell/init-conn-state) :phase :open :generation 2))
+          conn-atom (atom (assoc (jvm-shell/init-conn-state) :phase :open :generation 2))
           reconnected? (atom false)
           mock-reconnect (fn []
                            (reset! reconnected? true)
@@ -1739,7 +1742,7 @@
                                :connection-error nil
                                :sessions {sid {:session-id sid :state "open" :outbox outbox :outbox-order outbox-order}}}
                       st-atom (atom st-init)
-                      conn-atom (atom (assoc (light-shell/init-conn-state) :phase :open :generation cur-gen))
+                      conn-atom (atom (assoc (jvm-shell/init-conn-state) :phase :open :generation cur-gen))
                       reconn-called (atom 0)
                       mock-reconnect (fn []
                                        (swap! reconn-called inc)
@@ -1766,7 +1769,7 @@
                                          :generation cur-gen}
                              cbs-active (light-shell/make-client-callbacks nil (atom "cid") (promise) (atom nil) ctx-active)]
                          ((:on-close cbs-active) nil)
-                         (let [recovery-envs (ln-shared/build-reconnect-recovery-envelopes @st-atom priv)]
+                         (let [recovery-envs (light-rt/build-reconnect-recovery-envelopes @st-atom priv)]
                            (and (= 1 @reconn-called)
                                 (= false (:autonomous? @st-atom))
                     ;; 2 home-set envs + outbox-count replay envs
@@ -1787,7 +1790,7 @@
           pub (basalt/bytes->hex (:public kp))
           priv (:private kp)
           st-atom (atom {:pubkey pub :epoch 1 :home-set [] :autonomous? false :connected? true :connection-error nil})
-          conn-atom (atom (assoc (light-shell/init-conn-state) :phase :open :generation 1))
+          conn-atom (atom (assoc (jvm-shell/init-conn-state) :phase :open :generation 1))
           reconn-count (atom 0)
           mock-reconnect (fn []
                            (swap! reconn-count inc)
@@ -1812,7 +1815,7 @@
           pub (basalt/bytes->hex (:public kp))
           priv (:private kp)
           st-atom (atom {:pubkey pub :epoch 1 :home-set [] :autonomous? false :connected? false :connection-error nil})
-          conn-atom (atom (assoc (light-shell/init-conn-state) :phase :dialing :generation 2))
+          conn-atom (atom (assoc (jvm-shell/init-conn-state) :phase :dialing :generation 2))
           reconn-count (atom 0)
           mock-reconnect (fn []
                            (swap! reconn-count inc)
@@ -1900,7 +1903,7 @@
             sw (StringWriter.)
             out-w (PrintWriter. sw)
             ctx {:state-atom st-atom
-                 :conn-atom (atom (light-shell/init-conn-state))
+                 :conn-atom (atom (jvm-shell/init-conn-state))
                  :out-writer out-w
                  :state-file state-file
                  :identity identity
@@ -1973,7 +1976,7 @@
                                                :created-epoch 110
                                                :expires-epoch 160
                                                :status :locked}}}
-              val-snap (mesh/build-validator-chain-state-snapshot val-node-state val-identity user-pub "nonce-abc")]
+              val-snap (core-mesh/build-validator-chain-state-snapshot val-node-state val-identity user-pub "nonce-abc")]
           (is (some? val-snap))
           (is (= user-pub (:pubkey val-snap)))
           (is (= val-pub (:validator-pubkey val-snap)))
@@ -1990,7 +1993,7 @@
   (testing "directory-verify --nickname auto-fetches descriptor via :directory-fetcher in run-one-shot! and handle-serve-line!"
     (let [state-dir (str "/tmp/test-dir-verify-" (System/currentTimeMillis))
           _ (.mkdirs (io/file state-dir))
-          user-identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          user-identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           user-pub (or (:pubkey-hex user-identity) (:pubkey user-identity))
           user-priv (:privkey-bytes user-identity)
           dir-kp (crypto/generate-keypair)
@@ -2039,7 +2042,7 @@
 
 (deftest test-turn-relay-default-enabled-when-turn-config-configured
   (testing "--turn-server without --turn-force-relay enables :use-turn-relay? by default across light-node and mesh call sites (R3-M2)"
-    (let [parsed (light-shell/parse-light-node-args ["serve" "--turn-server" "198.51.100.10:3478" "--turn-username" "u" "--turn-password" "p"])
+    (let [parsed (jvm-shell/parse-light-node-args ["serve" "--turn-server" "198.51.100.10:3478" "--turn-username" "u" "--turn-password" "p"])
           tc (:turn-config parsed)
           peer-node (mesh/create-peer-datachannel-node 0 "active" nil {:ufrag "u" :pwd "p"} "AA:BB" tc)
           dc-conn (dc-core/create-connection (:opts peer-node) true)
@@ -2090,18 +2093,18 @@
 
 (deftest test-light-node-encode-or-send-failure-emits-counted-diagnose
   (testing "H-1/A-3: transition-conn tracks :encode-failed and :send-failed with counted :diagnose and :consecutive_send_failures"
-    (let [conn-atom (atom (light-shell/init-conn-state))
+    (let [conn-atom (atom (jvm-shell/init-conn-state))
           diag-atom (atom [])
           opts {:diagnostics-atom diag-atom}
-          _ (light-shell/apply-conn-event! conn-atom {:type :dial-started :generation 1} opts)
-          _ (light-shell/apply-conn-event! conn-atom {:type :dial-ok :generation 1 :validator-id :node1} opts)
+          _ (jvm-shell/apply-conn-event! conn-atom {:type :dial-started :generation 1} opts)
+          _ (jvm-shell/apply-conn-event! conn-atom {:type :dial-ok :generation 1 :validator-id :node1} opts)
           _ (is (= 0 (:consecutive-send-failures @conn-atom 0)))
           ;; 1. Encode failure increments :dropped and :consecutive-send-failures and emits :diagnose
-          after-enc-fail (light-shell/apply-conn-event! conn-atom {:type :encode-failed :error "encode-failed: tag null"} opts)
-          summary-1 (light-shell/conn-diagnostics-summary after-enc-fail)
+          after-enc-fail (jvm-shell/apply-conn-event! conn-atom {:type :encode-failed :error "encode-failed: tag null"} opts)
+          summary-1 (jvm-shell/conn-diagnostics-summary after-enc-fail)
           ;; 2. Send failure increments :dropped and :consecutive-send-failures and transitions to :failed
-          after-send-fail (light-shell/apply-conn-event! conn-atom {:type :send-failed :error "send-failed: closed"} opts)
-          summary-2 (light-shell/conn-diagnostics-summary after-send-fail)]
+          after-send-fail (jvm-shell/apply-conn-event! conn-atom {:type :send-failed :error "send-failed: closed"} opts)
+          summary-2 (jvm-shell/conn-diagnostics-summary after-send-fail)]
       (is (= 1 (:dropped after-enc-fail)))
       (is (= 1 (:consecutive_send_failures summary-1)))
       (is (= "encode-failed: tag null" (:last_error summary-1)))
@@ -2150,7 +2153,7 @@
   (testing "Step U0: run-auto-sync-tick! emits structured stdout auto-sync event (ok/error), diagnoses failures, and renews register-home-set"
     (let [temp-dir (Files/createTempDirectory "bitecho-test-u0-sync" (into-array FileAttribute []))
           state-file (str (.resolve temp-dir "state.nippy"))
-          id (light-shell/load-or-create-light-identity! (str temp-dir) {:ephemeral-keystore? true})
+          id (jvm-shell/load-or-create-light-identity! (str temp-dir) {:ephemeral-keystore? true})
           pubkey (:pubkey-hex id)
           val-kp1 (crypto/generate-keypair)
           val-kp2 (crypto/generate-keypair)
@@ -2164,15 +2167,15 @@
                              :node3 {:node-id "node3" :pubkey v3-pub :ip "127.0.0.1" :agent-port 5012}}}
           st0 (hub-pers/init-light-state id {:bootstrap bootstrap :autonomous? true})
           state-atom (atom st0)
-          conn-atom (atom (light-shell/init-conn-state))
+          conn-atom (atom (jvm-shell/init-conn-state))
           sent-envs (atom [])
           emitted-events (atom [])
           diag-atom (atom [])
-          _ (light-shell/apply-conn-event! conn-atom {:type :dial-started :generation 1})
-          _ (light-shell/apply-conn-event! conn-atom {:type :dial-ok
-                                                      :generation 1
-                                                      :validator-id :node1
-                                                      :send-fn (fn [env] (swap! sent-envs conj env) true)})
+          _ (jvm-shell/apply-conn-event! conn-atom {:type :dial-started :generation 1})
+          _ (jvm-shell/apply-conn-event! conn-atom {:type :dial-ok
+                                                    :generation 1
+                                                    :validator-id :node1
+                                                    :send-fn (fn [env] (swap! sent-envs conj env) true)})
           make-snap (fn [v-kp v-pub]
                       (hub-sync/sign-chain-state-snapshot
                        {:pubkey pubkey
@@ -2230,9 +2233,9 @@
           cmd-path (str (.resolve temp-dir "cmd.jsonl"))]
       (try
         ;; 1. Pre-existing event in events.jsonl caught immediately via --session-id + --min-seq (zero turn-gap miss!)
-        (light-shell/append-event-jsonl! events-path {"event" "ready" "connected" true})
-        (light-shell/append-event-jsonl! events-path {"event" "message-received" "session_id" "s-1" "seq" 10 "text" "early"})
-        (light-shell/append-event-jsonl! events-path {"event" "message-received" "session_id" "s-1" "seq" 11 "text" "target"})
+        (jvm-shell/append-event-jsonl! events-path {"event" "ready" "connected" true})
+        (jvm-shell/append-event-jsonl! events-path {"event" "message-received" "session_id" "s-1" "seq" 10 "text" "early"})
+        (jvm-shell/append-event-jsonl! events-path {"event" "message-received" "session_id" "s-1" "seq" 11 "text" "target"})
         (let [sw (StringWriter.)
               pw (PrintWriter. sw true)
               res (light-shell/run-wait-event! {:state-dir (str temp-dir)
@@ -2250,9 +2253,9 @@
               pw (PrintWriter. sw true)
               fut (future
                     (Thread/sleep 80)
-                    (light-shell/append-event-jsonl! events-path {"event" "auto-sync" "ok" true "finalized_epoch" 500})
+                    (jvm-shell/append-event-jsonl! events-path {"event" "auto-sync" "ok" true "finalized_epoch" 500})
                     (Thread/sleep 40)
-                    (light-shell/append-event-jsonl! events-path {"event" "offer-received" "session_id" "s-new" "from" "peer1"}))
+                    (jvm-shell/append-event-jsonl! events-path {"event" "offer-received" "session_id" "s-new" "from" "peer1"}))
               res (light-shell/run-wait-event! {:state-dir (str temp-dir)
                                                 :events-out events-path
                                                 :timeout-ms 1500
@@ -2279,7 +2282,7 @@
         (spit cmd-path "{\"cmd\":\"stale\"}\n")
         (let [init-off (.length (io/file cmd-path))
               _ (spit cmd-path "{\"cmd\":\"status\"}\n{\"cmd\":\"inbox\"}\n" :append true)
-              {:keys [lines next-offset]} (light-shell/read-new-cmd-file-lines! cmd-path init-off)]
+              {:keys [lines next-offset]} (jvm-shell/read-new-cmd-file-lines! cmd-path init-off)]
           (is (= ["{\"cmd\":\"status\"}" "{\"cmd\":\"inbox\"}"] lines))
           (is (= (.length (io/file cmd-path)) next-offset)))
         (finally
@@ -2292,7 +2295,7 @@
           state-dir (str temp-dir)
           fressian-file (str (io/file state-dir "state.fressian"))
           nippy-file (str (io/file state-dir "state.nippy"))
-          identity (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+          identity (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
           st0 (-> (hub-pers/init-light-state identity {:epoch 77 :autonomous? false})
                   (assoc-in [:local-accounting :burned-ech] 1500)
                   (assoc :connected? true :connection-error "should-be-stripped"))]
@@ -2307,22 +2310,22 @@
         ;; 2. Loading state.fressian containing NPY bytes fails closed and records counted :diagnose
         (let [diag-atom (atom [])
               st-atom (atom {})
-              conn-atom (atom (light-shell/init-conn-state))
+              conn-atom (atom (jvm-shell/init-conn-state))
               loaded (light-shell/load-light-state! fressian-file {:diagnostics-atom diag-atom
                                                                    :state-atom st-atom
                                                                    :conn-atom conn-atom})]
           (is (nil? loaded))
           (is (= :legacy-nippy-snapshot-rejected (:reason (first @diag-atom))))
           (is (= 1 (get-in @st-atom [:diagnostics :legacy-nippy-snapshot-rejected])))
-          (is (pos? (get (light-shell/get-light-state-load-diagnostics) :legacy-nippy-snapshot-rejected 0))))
+          (is (pos? (get (jvm-shell/get-light-state-load-diagnostics) :legacy-nippy-snapshot-rejected 0))))
         ;; 3. Saving to state.fressian writes canonical Fressian bytes (non-NPY header) and reloads cleanly
-        (light-shell/save-light-state! fressian-file (assoc st0 :epoch 88))
+        (jvm-shell/save-light-state! fressian-file (assoc st0 :epoch 88))
         (is (.exists (io/file fressian-file)))
         (let [raw-bytes (Files/readAllBytes (.toPath (io/file fressian-file)))
               reloaded (light-shell/load-light-state! fressian-file)]
           (is (not (fressian/nippy-payload? raw-bytes)))
           (is (= 88 (:epoch reloaded)))
-          (is (= 1500 (get-in reloaded [:local-accounting :burned-ech])))
+          (is (= 1500 (-> reloaded :local-accounting :burned-ech)))
           (is (not (contains? reloaded :connected?)))
           (is (= 88 (:epoch (hub-pers/decode-light-state raw-bytes)))))
         (finally
@@ -2374,9 +2377,9 @@
                             :on-message (fn [evt]
                                           (deliver tcp-msg-p (hub-pers/thaw-payload (:payload evt))))}))})
               udp-creds (:ice-creds srv-udp)
-              udp-fp (get-in srv-udp [:cert-data :fingerprint])
+              udp-fp (-> srv-udp :cert-data :fingerprint)
               tcp-creds (:ice-creds srv-tcp)
-              tcp-fp (get-in srv-tcp [:cert-data :fingerprint])
+              tcp-fp (-> srv-tcp :cert-data :fingerprint)
               val-kp (crypto/generate-keypair)
               val-pub (basalt/bytes->hex (:public val-kp))
               udp-bootstrap-file (str (io/file state-dir "bootstrap-udp.edn"))
@@ -2416,7 +2419,7 @@
             ;; 1. Node.js light node mints identity + state.fressian; JVM loads both cleanly
             (let [id-out (run-node-cli "identity" "--state-dir" state-dir "--bootstrap" udp-bootstrap-file)
                   id-json (json/read-str id-out)
-                  jvm-id (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
+                  jvm-id (jvm-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
                   jvm-st (light-shell/load-light-state! (str (io/file state-dir "state.fressian")))]
               (is (= true (get id-json "ok")))
               (is (= (get id-json "pubkey") (:pubkey-hex jvm-id)))
@@ -2455,7 +2458,7 @@
 
             ;; 4. Step 15C: start-ingress-tcp-listener! (--ingress-tcp-port) answers :query-chain-state and handles direct peer session envelopes
             (let [hub-dir (str (.resolve temp-dir "hub-node"))
-                  hub-id (light-shell/load-or-create-light-identity! hub-dir {:ephemeral-keystore? true})
+                  hub-id (jvm-shell/load-or-create-light-identity! hub-dir {:ephemeral-keystore? true})
                   hub-port (let [ss (java.net.ServerSocket. 0)]
                              (try (.getLocalPort ss) (finally (.close ss))))
                   hub-desc {:network :devnet
@@ -2516,8 +2519,8 @@
     (let [temp-dir (Files/createTempDirectory "p2p-tcp-test-" (into-array java.nio.file.attribute.FileAttribute []))
           dir-a (str (.resolve temp-dir "node-a"))
           dir-b (str (.resolve temp-dir "node-b"))
-          id-a (light-shell/load-or-create-light-identity! dir-a {:ephemeral-keystore? true})
-          id-b (light-shell/load-or-create-light-identity! dir-b {:ephemeral-keystore? true})
+          id-a (jvm-shell/load-or-create-light-identity! dir-a {:ephemeral-keystore? true})
+          id-b (jvm-shell/load-or-create-light-identity! dir-b {:ephemeral-keystore? true})
           port-a (let [ss (java.net.ServerSocket. 0)]
                    (try (.getLocalPort ss) (finally (.close ss))))
           init-a (hub-pers/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
@@ -2565,7 +2568,7 @@
                          :session-id sid
                          :role :initiator
                          :transport :tcp
-                         :env2-ctx (ln-shared/resolve-light-node-env2-wrap-opts id-b)
+                         :env2-ctx (conn-core/resolve-light-node-env2-wrap-opts id-b)
                          :remote-candidates [(str "tcp://127.0.0.1:" port-a)]}]
           (light-shell/dial-p2p-peer! state-atom-b p2p-peers-b ingress-peers-b (atom {}) (:privkey-bytes id-b) #(swap! events-b conj %) dial-info)
           (let [deadline (+ (System/currentTimeMillis) 3000)]
@@ -2620,9 +2623,9 @@
           dir-a (str (.resolve temp-dir "node-a"))
           dir-b (str (.resolve temp-dir "node-b"))
           dir-att (str (.resolve temp-dir "node-att"))
-          id-a (light-shell/load-or-create-light-identity! dir-a {:ephemeral-keystore? true})
-          id-b (light-shell/load-or-create-light-identity! dir-b {:ephemeral-keystore? true})
-          id-att (light-shell/load-or-create-light-identity! dir-att {:ephemeral-keystore? true})
+          id-a (jvm-shell/load-or-create-light-identity! dir-a {:ephemeral-keystore? true})
+          id-b (jvm-shell/load-or-create-light-identity! dir-b {:ephemeral-keystore? true})
+          id-att (jvm-shell/load-or-create-light-identity! dir-att {:ephemeral-keystore? true})
           port-a (let [ss (ServerSocket. 0)]
                    (try (.getLocalPort ss) (finally (.close ss))))
           init-a (hub-pers/init-light-state id-a {:subnet-id "chat/simon-nexus-axiom" :economy-enabled? false :burn-floor 0 :epoch 10})
@@ -2707,7 +2710,7 @@
                 attacker-prom (promise)
                 attacker-cid (atom nil)
                 forged-bind (env2-h/wrap-v2
-                             (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
+                             (jvm-shell/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
                              (:pubkey-hex id-att) (:privkey-bytes id-att))
                 initial-rej (long (or (get-in @state-atom-a [:diagnostics :p2p-signaling-rejected]) 0))]
             (api/set-callbacks!

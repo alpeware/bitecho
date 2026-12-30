@@ -8,10 +8,8 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
-            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.config :as config]
             [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -25,7 +23,10 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.artifact-browser :as ab]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.net.relay-pool :as relay-pool]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as bc]
@@ -35,18 +36,20 @@
             [bitecho.state-machine :as state-machine]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
-            #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
             [bitecho.transport.rpc :as transport-rpc]
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[clojure.java.io :as io]
+                      [clojure.java.shell :as sh]])
+            #?@(:cljs [[bitecho.browser-main :as browser-main]
+                       [bitecho.shell.browser-shell :as browser-shell]
+                       [bitecho.test-envelope-helpers :as env2-h]])))
 
 ;; =============================================================================
 ;; Generative Command Generator for Lifecycle State Machine (Rule 1)
@@ -196,7 +199,7 @@
       (is (= 2000 (:total-burned-ech res)))
       (is (= 2 (:background-throttled-events res)))
       (is (= 1 (:stale-generation-ignored res)))
-      (is (= :open (get-in res [:diagnostics :phase]))))))
+      (is (= :open (-> res :diagnostics :phase))))))
 
 ;; =============================================================================
 ;; Pure Browser Crypto Primitives Golden Vectors
@@ -295,7 +298,7 @@
       (is (nil? (:cold-privkey sanitized)))
       (is (nil? (:conn sanitized)))
       (is (nil? (:active-channels sanitized)))
-      (is (nil? (get-in sanitized [:light-state :private-key])))
+      (is (nil? (-> sanitized :light-state :private-key)))
       (is (= :open (get-in sanitized [:light-state :sessions "sess-1" :status])))
       (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :ephemeral-priv])))
       (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :tx-key])))
@@ -787,7 +790,7 @@
         (is (= :mldsa65 (:sig-alg pqc-sanitized)))
         (is (true? (:require-pqc? pqc-sanitized)))
         (is (true? (:require-pqc-identity? pqc-sanitized)))
-        (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
+        (is (= 2 (-> pqc-sanitized :diagnostics :pqc-suite-required-rejected)))
         (is (not (contains? pqc-sanitized :privkey-bytes)))
         ;; All 59 top-level init-light-state keys (58 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
         (is (= 59 (count (keys base-light))))
@@ -979,10 +982,10 @@
      (testing "H-5 & A-5: Browser refresh preserves public identity (pubkey & ech1 address) without Frankenstein keypair state and never persists private keys"
        (reset! browser/*in-memory-idb-store* {})
        (let [node1 (browser-main/init-node {:peer-id "refresh-node-1" :persist? true})
-             _dash1 (browser-main/init-anchor {:pubkey (get-in @node1 [:light-state :pubkey])})
-             status1 (js->clj (browser-main/get-status node1) :keywordize-keys true)
+             _dash1 (browser-cli/init-anchor {:pubkey (get-in @node1 [:light-state :pubkey])})
+             status1 (js->clj (browser-shell/get-status node1) :keywordize-keys true)
              orig-pub (:pubkey status1)
-             orig-addr (get-in (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)
+             orig-addr (get-in (js->clj (browser-shell/get-anchor-dashboard) :keywordize-keys true)
                                [:identity :address])
              ;; Verify A-5: raw persisted state in IDB has zero private keys
              raw-stored-bytes (get @browser/*in-memory-idb-store* "light-node-state")
@@ -991,18 +994,18 @@
          (is (str/starts-with? (str orig-addr) "ech1"))
          (is (nil? (:keypair decoded-stored)))
          (is (nil? (:x25519 decoded-stored)))
-         (is (nil? (get-in decoded-stored [:light-state :private-key])))
+         (is (nil? (-> decoded-stored :light-state :private-key)))
          ;; Simulate browser refresh: a new page load calls init-node + init-anchor, then restores from IndexedDB
          (let [node2 (browser-main/init-node {:peer-id "refresh-node-2"})
-               _dash2 (browser-main/init-anchor)
+               _dash2 (browser-cli/init-anchor)
                _ (browser-main/restore-from-indexed-db! node2)
-               status2 (js->clj (browser-main/get-status node2) :keywordize-keys true)
-               dash2-after (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)]
+               status2 (js->clj (browser-shell/get-status node2) :keywordize-keys true)
+               dash2-after (js->clj (browser-shell/get-anchor-dashboard) :keywordize-keys true)]
            ;; Public identity (pubkey + ech1 address) must match original identity across refresh
            (is (= orig-pub (:pubkey status2)))
            (is (= orig-pub (get-in @node2 [:light-state :pubkey])))
-           (is (= orig-pub (get-in dash2-after [:identity :anchor-pubkey])))
-           (is (= orig-addr (get-in dash2-after [:identity :address])))
+           (is (= orig-pub (-> dash2-after :identity :anchor-pubkey)))
+           (is (= orig-addr (-> dash2-after :identity :address)))
            ;; No Frankenstein state: private-key is nil until hardware recovery
            (is (nil? (get-in @node2 [:keypair :private-key])))
            (is (true? (:hardwareLocked status2)))
@@ -1018,15 +1021,15 @@
                  hw-addr (:address rec-res)
                  ;; Simulate another browser refresh after hardware enrollment
                  node3 (browser-main/init-node {:peer-id "refresh-node-3"})
-                 _ (browser-main/init-anchor)
+                 _ (browser-cli/init-anchor)
                  restored-cb-val (atom nil)
                  _ (browser-main/restore-from-indexed-db! node3 (fn [_err r] (reset! restored-cb-val r)))
-                 status3 (js->clj (browser-main/get-status node3) :keywordize-keys true)
-                 dash3 (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)
+                 status3 (js->clj (browser-shell/get-status node3) :keywordize-keys true)
+                 dash3 (js->clj (browser-shell/get-anchor-dashboard) :keywordize-keys true)
                  stored-after-hw (fressian/decode-wire (get @browser/*in-memory-idb-store* "light-node-state"))]
              (is (true? (:ok rec-res)))
              (is (= hw-pub (:pubkey status3)))
-             (is (= hw-addr (get-in dash3 [:identity :address])))
+             (is (= hw-addr (-> dash3 :identity :address)))
              (is (= hw-pub (:pubkey @restored-cb-val)))
              (is (= hw-addr (:address @restored-cb-val)))
              (is (true? (:hardwareLocked @restored-cb-val)))
@@ -1040,7 +1043,7 @@
      (testing "Live testing fixes: dashboard balance sync, ghost session pruning on reload, multi-session resolution in send-message, incoming chat peer label, and max-epoch-skew"
        (reset! browser/*in-memory-idb-store* {})
        (let [node (browser-main/init-node {:peer-id "browser-test"})
-             _ (browser-main/init-anchor {:pubkey (get-in @node [:light-state :pubkey])})
+             _ (browser-cli/init-anchor {:pubkey (get-in @node [:light-state :pubkey])})
              peer-kp (crypto/generate-keypair)
              peer-pub (fressian/bytes->hex (:public-key peer-kp))
              peer-priv (:private-key peer-kp)
@@ -1053,9 +1056,9 @@
                           (assoc-in [:light-state :account :balance] 99000)
                           (assoc-in [:light-state :account :spendable] 99000)
                           (assoc-in [:light-state :local-accounting :burned-ech] 1500)))
-         (let [dash (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)]
-           (is (= 99000 (get-in dash [:accounting :balance])))
-           (is (= 1500 (get-in dash [:accounting :burned-ech]))))
+         (let [dash (js->clj (browser-shell/get-anchor-dashboard) :keywordize-keys true)]
+           (is (= 99000 (-> dash :accounting :balance)))
+           (is (= 1500 (-> dash :accounting :burned-ech))))
          ;; 3. Register peer petname "nexus", create an unaccepted "offered" session AND an "open" session
          (swap! node assoc-in [:light-state :petnames "nexus"] peer-pub)
          (swap! node assoc-in [:petnames "nexus"] peer-pub)
@@ -1125,7 +1128,7 @@
              (let [sanitized (browser/sanitize-state-for-persistence @node)
                    node-reloaded (browser-main/init-node {:peer-id "browser-test"})]
                ;; Before apply-restored-state!, sanitized still has session records without :tx-key
-               (is (contains? (get-in sanitized [:light-state :sessions]) sid-open))
+               (is (contains? (-> sanitized :light-state :sessions) sid-open))
                (is (nil? (get-in sanitized [:light-state :sessions sid-open :tx-key])))
                (browser-main/apply-restored-state! node-reloaded sanitized)
                (is (empty? (get-in @node-reloaded [:light-state :sessions])))
@@ -1142,8 +1145,8 @@
                (is (vector? (get-in @node-reloaded [:light-state :inbox])))
                (is (= ["first" "second"] (mapv :text (:chat-history @node-reloaded))))
                ;; 8. get-anchor-dashboard syncs live :pending-offers from active-node-atom even if anchor-state-atom was re-initialized
-               (browser-main/init-anchor {:pubkey my-pub})
-               (let [dash-synced (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)
+               (browser-cli/init-anchor {:pubkey my-pub})
+               (let [dash-synced (js->clj (browser-shell/get-anchor-dashboard) :keywordize-keys true)
                      pending-ids (set (map :offer-id (:pending-offers dash-synced)))]
                  (is (contains? pending-ids sid-open))))
              ;; 9. send-message with explicit session-id resolves :peer from the session's actual counterparty petname
@@ -1161,7 +1164,7 @@
                  :light-state {:inbox (map identity [{:text "i1"} {:text "i2"}])}}
           sanitized (browser/sanitize-state-for-persistence input)]
       (is (vector? (:chat-history sanitized)))
-      (is (vector? (get-in sanitized [:light-state :inbox])))
+      (is (vector? (-> sanitized :light-state :inbox)))
       (is (= ["m1" "m2" "m3"]
              (mapv :text (conj (:chat-history sanitized) {:text "m3"})))))))
 
@@ -1312,7 +1315,7 @@
                       ek2 (str "b-" k2)
                       sm (sorted-map ek1 v1 ek2 v2)
                       got (schema/kget sm :nonexistent-kw ek1)
-                      pname (browser/resolve-petname-for-pubkey sm v1)]
+                      pname (relay-pool/resolve-petname-for-pubkey sm v1)]
                   (and (= v1 got)
                        (string? pname)))))
 
@@ -1324,8 +1327,8 @@
                  sender gen/string-alphanumeric]
                 (let [petnames (sorted-map "alice" sender)
                       msg {:session-id (str "s-" sid) :seq seq-n :sender sender :text txt :encrypted true}
-                      h1 (browser/project-inbound-wire-chat-history [] [msg] petnames "2026-01-01T00:00:00Z")
-                      h2 (browser/project-inbound-wire-chat-history h1 [msg] petnames "2026-01-01T00:00:01Z")]
+                      h1 (relay-pool/project-inbound-wire-chat-history [] [msg] petnames "2026-01-01T00:00:00Z")
+                      h2 (relay-pool/project-inbound-wire-chat-history h1 [msg] petnames "2026-01-01T00:00:01Z")]
                   (and (= 1 (count h1))
                        (= h1 h2)
                        (= "alice" (:peer (first h1)))
@@ -1334,11 +1337,11 @@
 (defspec ^{:doc "G-D2: classify-directory-post-response commits on 2xx and non-retryable 4xx, retries on 408/429/5xx."}
   prop-g-d2-classify-directory-post-response 50
   (prop/for-all [status (gen/elements [200 201 204 400 403 404 408 429 500 502 503])]
-                (let [res (browser/classify-directory-post-response status "{}" {"descriptor" {:ok true} "error" "err"})]
+                (let [res (relay-pool/classify-directory-post-response status "{}" {"descriptor" {:ok true} "error" "err"})]
                   (cond
-                    (<= 200 status 299) (and (= :commit (:action res)) (true? (get-in res [:outcome :ok?])))
+                    (<= 200 status 299) (and (= :commit (:action res)) (true? (-> res :outcome :ok?)))
                     (contains? #{408 429} status) (= :retry (:action res))
-                    (<= 400 status 499) (and (= :commit (:action res)) (false? (get-in res [:outcome :ok?])))
+                    (<= 400 status 499) (and (= :commit (:action res)) (false? (-> res :outcome :ok?)))
                     :else (= :retry (:action res))))))
 
 (defspec ^{:doc "G-D2: parse-chunked-artifact-opts validates 64-hex manifest CIDs and normalizes case."}
@@ -1346,8 +1349,8 @@
   (prop/for-all [hex-ch (gen/elements ["0" "a" "f" "A" "F"])
                  bad-str (gen/elements ["" "abc" "zzzz" nil])]
                 (let [good-cid (apply str (repeat 64 hex-ch))
-                      ok-r (browser/parse-chunked-artifact-opts good-cid {:concurrency 4} ["https://ns1.bitecho.org"])
-                      bad-r (browser/parse-chunked-artifact-opts bad-str {} ["https://ns1.bitecho.org"])]
+                      ok-r (relay-pool/parse-chunked-artifact-opts good-cid {:concurrency 4} ["https://ns1.bitecho.org"])
+                      bad-r (relay-pool/parse-chunked-artifact-opts bad-str {} ["https://ns1.bitecho.org"])]
                   (and (true? (:valid-cid? ok-r))
                        (= (str/lower-case good-cid) (:raw-cid ok-r))
                        (= 4 (:concurrency ok-r))
@@ -1356,16 +1359,16 @@
 (deftest test-g-d2-lifted-browser-wire-http-backup-and-tracker-helpers
   (testing "keybox URL/pointer/commit and inbound wire event/decode projection"
     (is (= "https://bitecho.org"
-           (browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil
-                                                     #(str/replace (str %) #"/relay/v1$" ""))))
-    (is (false? (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))))
-    (let [bcast (browser/build-broadcast-received-event {"from" "pk1" "text" "hi" "encrypted" true} "s1" 1000)]
+           (relay-pool/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil
+                                                        #(str/replace (str %) #"/relay/v1$" ""))))
+    (is (false? (:ok? (relay-pool/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))))
+    (let [bcast (relay-pool/build-broadcast-received-event {"from" "pk1" "text" "hi" "encrypted" true} "s1" 1000)]
       (is (= "broadcast-received" (:type bcast)))
       (is (= "s1" (:subnet-id bcast)))
       (is (true? (:encrypted bcast))))
-    (let [n1 (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid})]
+    (let [n1 (relay-pool/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid})]
       (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rejected-count]))))
-    (let [ev (browser/project-inbound-wire-events
+    (let [ev (relay-pool/project-inbound-wire-events
               {:prev-st {:pending-offers {} :sessions {} :inbox [] :broadcast-inbox []}
                :new-st {:pending-offers {"o1" {:caller "bob" :price 5 :burn 50 :epoch 2}}
                         :sessions {"s1" {:peer "bob" :state :open}}
@@ -1379,67 +1382,67 @@
       (is (= 1 (count (:sci-eval-requests ev))))))
 
   (testing "chain-state verification fail-closed, statusz base URL, chunked manifest/emit formatters"
-    (let [r (browser/verify-and-apply-chain-state-response {:node {} :pk "aa" :nonce "n" :resp {:snapshots []} :transport-kw :http})]
+    (let [r (relay-pool/verify-and-apply-chain-state-response {:node {} :pk "aa" :nonce "n" :resp {:snapshots []} :transport-kw :http})]
       (is (false? (:updated? r)))
-      (is (= "no-verified-relay-snapshots" (get-in r [:result :error]))))
-    (is (= "https://ns2.bitecho.org" (browser/resolve-statusz-base-url nil "ns2")))
-    (is (false? (:ok? (browser/validate-chunked-artifact-manifest
+      (is (= "no-verified-relay-snapshots" (-> r :result :error))))
+    (is (= "https://ns2.bitecho.org" (relay-pool/resolve-statusz-base-url nil "ns2")))
+    (is (false? (:ok? (relay-pool/validate-chunked-artifact-manifest
                        {:raw-cid (apply str (repeat 64 "a")) :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))))
-    (is (true? (get (browser/format-chunked-artifact-emit-result
+    (is (true? (get (relay-pool/format-chunked-artifact-emit-result
                      {:event :chunked-artifact-complete}
                      {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []}
                      {:diagnostics {}} nil)
                     "ok")))
-    (is (false? (get (browser/format-chunked-artifact-emit-result
+    (is (false? (get (relay-pool/format-chunked-artifact-emit-result
                       {:event :chunked-artifact-failed :reason :timeout}
                       {:manifest-cid "m1" :diagnostics []}
                       {:diagnostics {}} nil)
                      "ok"))))
 
   (testing "backup validation, upload headers, payment error, restore planner"
-    (is (false? (:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))))
-    (is (true? (:ok? (browser/validate-backup-blob-sig (fressian/utf8->bytes "sig")))))
-    (let [hdrs (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil (fressian/utf8->bytes "sig"))]
+    (is (false? (:ok? (relay-pool/validate-backup-blob-sig {:ok? false :error :user-cancelled}))))
+    (is (true? (:ok? (relay-pool/validate-backup-blob-sig (fressian/utf8->bytes "sig")))))
+    (let [hdrs (relay-pool/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil (fressian/utf8->bytes "sig"))]
       (is (= "cid1" (get hdrs "X-Bitecho-Blob-Cid"))))
-    (let [pe (browser/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402)]
+    (let [pe (relay-pool/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402)]
       (is (= "insufficient-balance" (get-in pe [:wire "rpc_error"]))))
-    (is (= :inline (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))))
-    (is (= :hardware-unlock-required (:mode (browser/plan-backup-restore-request {} {} nil))))
-    (is (= :remote (:mode (browser/plan-backup-restore-request {} {} "pk1")))))
+    (is (= :inline (:mode (relay-pool/plan-backup-restore-request {} {:blob {} :pointer {}} nil))))
+    (is (= :hardware-unlock-required (:mode (relay-pool/plan-backup-restore-request {} {} nil))))
+    (is (= :remote (:mode (relay-pool/plan-backup-restore-request {} {} "pk1")))))
 
   (testing "artifact RPC context, remote fallback planner/formatter, hardware faucet planner, tracker live-fold"
     (let [node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
           plan {:cid (apply str (repeat 64 "a")) :urls ["https://bitecho.org/artifact/v1/blob/a"]}
-          ctx (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan)
-          ctx-disabled (browser/resolve-artifact-rpc-context
+          ctx (relay-pool/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan)
+          ctx-disabled (relay-pool/resolve-artifact-rpc-context
                         node
                         {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}}
                         plan)
-          ctx-sorted-disabled (browser/resolve-artifact-rpc-context
+          ctx-sorted-disabled (relay-pool/resolve-artifact-rpc-context
                                (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")})
                                (sorted-map "preferStorageRpc" false)
                                plan)]
       (is (true? (:prefer-rpc? ctx)))
       (is (false? (:prefer-rpc? ctx-disabled)))
       (is (false? (:prefer-rpc? ctx-sorted-disabled))))
-    (is (= :conflict (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a")) "path" "x"} "https://bitecho.org"))))
-    (is (= :untrusted-base (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))))
-    (is (= :by-cid (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a"))} "https://bitecho.org"))))
-    (is (= :by-pointer (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))))
-    (let [fmt (browser/format-remote-artifact-fallback-response
+    (is (= :conflict (:action (relay-pool/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a")) "path" "x"} "https://bitecho.org"))))
+    (is (= :untrusted-base (:action (relay-pool/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))))
+    (is (= :by-cid (:action (relay-pool/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a"))} "https://bitecho.org"))))
+    (is (= :by-pointer (:action (relay-pool/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))))
+    (let [fmt (relay-pool/format-remote-artifact-fallback-response
                {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
       (is (true? (get-in fmt [:response "ok"])))
       (is (false? (:sig-verified? fmt))))
-    (is (false? (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))))
-    (is (true? (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))))
-    (is (= :invalid-query (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)))
-    (let [tf (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})]
+    (is (false? (:ok? (relay-pool/plan-hardware-faucet-claim {} {} nil {}))))
+    (is (true? (:ok? (relay-pool/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))))
+    (is (= :invalid-query (relay-pool/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)))
+    (let [tf (relay-pool/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})]
       (is (map? (:response tf))))))
 
 (deftest default-bootstrap-descriptor-verifies-under-pqc-gen2-test
   (testing "Browser fallback default-bootstrap-descriptor and repo devnet/bootstrap.{edn,txt} verify under 2-of-3 W4_MS PQC at Gen-2 epochs"
     #?(:cljs
-       (let [desc browser-main/default-bootstrap-descriptor
+       (let [desc browser-cli/default-bootstrap-descriptor
              res-ep0 (hub-fed/verify-bootstrap-descriptor
                       config/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
              res-ep900 (hub-fed/verify-bootstrap-descriptor
@@ -1554,14 +1557,14 @@
 (deftest test-select-effective-browser-transport-disconnected
   (testing "user-disconnected? returns disconnected even when relay-url is configured"
     (is (= "disconnected"
-           (browser/select-effective-browser-transport
+           (relay-pool/select-effective-browser-transport
             {:open-peer-count 0
              :relay-fallback-active? true
              :conn-transport "webrtc"
              :relay-url "https://ns1.bitecho.org/relay/v1"
              :user-disconnected? true})))
     (is (= "webrtc"
-           (browser/select-effective-browser-transport
+           (relay-pool/select-effective-browser-transport
             {:open-peer-count 2
              :relay-fallback-active? false
              :conn-transport "webrtc"
@@ -1641,7 +1644,7 @@
              :op :pointer-get
              :payload {:seq n}
              :ts-ms 1797992800000}
-        det-v2 (core-mesh/wrap-agent-event-detailed
+        det-v2 (env2/wrap-agent-event-detailed
                 req pub-hex priv-bytes nil
                 {:envelope-v2-emit? true
                  :peer-id "ns1"
@@ -1657,7 +1660,7 @@
                  n (gen/choose 1 50000)]
                 (let [{:keys [env-v2 wire-v2]} (make-signed-browser-wire-envelopes req-id n)
                       canon-v2 (env2/canonical-envelope-v2-bytes env-v2)
-                      good-v2 (core-mesh/encode-agent-envelope-wire env-v2)
+                      good-v2 (env2/encode-agent-envelope-wire env-v2)
                       dec-v2 (env2/decode-envelope-v2-wire good-v2 {:net-uri env2/default-net-uri})]
                   (and (= :v2 wire-v2)
                        (= (vec canon-v2) (vec good-v2))
@@ -1730,34 +1733,34 @@
 (deftest bounded-browser-decode-and-strict-v2-bounds-test
   (testing "Valid encoded :v 2 map preserves :v and classifies :env2-kind :v2"
     (let [wire-bytes (fressian/encode-canonical {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true})
-          res (browser/decode-browser-wire-bounded wire-bytes)]
+          res (relay-pool/decode-browser-wire-bounded wire-bytes)]
       (is (true? (:ok? res)))
-      (is (= 2 (get-in res [:value :v])))
+      (is (= 2 (-> res :value :v)))
       (is (= :v2 (:env2-kind res)))
-      (is (= :rpc-res (get-in res [:value :type]))))
-    (let [res (browser/decode-browser-wire-bounded {:v 2 :type :dm})]
+      (is (= :rpc-res (-> res :value :type))))
+    (let [res (relay-pool/decode-browser-wire-bounded {:v 2 :type :dm})]
       (is (true? (:ok? res)))
       (is (= :v2 (:env2-kind res)))))
 
   (testing "Oversized, empty, corrupted, large-collection, symbol, and backref frames fail closed with counted :diagnose"
     (let [oversized (make-test-bytes (+ 262144 64) 1)
-          res (browser/decode-browser-wire-bounded oversized)]
+          res (relay-pool/decode-browser-wire-bounded oversized)]
       (is (false? (:ok? res)))
       (is (= :rejected (:env2-kind res)))
       (is (= :wire-size-exceeded (:error res)))
-      (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter (:error res))))
+      (is (= :wire-bounds-exceeded (relay-pool/env2-rejection-detail-counter (:error res))))
       (is (map? (:diagnose res))))
-    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 0 0))]
+    (let [res (relay-pool/decode-browser-wire-bounded (make-test-bytes 0 0))]
       (is (false? (:ok? res)))
       (is (= :wire-empty (:error res)))
       (is (map? (:diagnose res))))
-    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 16 (unchecked-byte 0xFF)))]
+    (let [res (relay-pool/decode-browser-wire-bounded (make-test-bytes 16 (unchecked-byte 0xFF)))]
       (is (false? (:ok? res)))
       (is (some? (:error res)))
       (is (map? (:diagnose res))))
     (let [wire-large (fressian/encode-wire {:v 2 :type :env2-frame :entries (vec (range 1200))})
-          res-large (browser/decode-browser-wire-bounded wire-large)
-          res-override (browser/decode-browser-wire-bounded
+          res-large (relay-pool/decode-browser-wire-bounded wire-large)
+          res-override (relay-pool/decode-browser-wire-bounded
                         wire-large
                         {:strict-v2? true :allow-backrefs? true :max-collection-len 65536 :max-nodes 131072})]
       (is (false? (:ok? res-large)))
@@ -1765,16 +1768,16 @@
       (is (false? (:ok? res-override)))
       (is (= :rejected (:env2-kind res-override))))
     (let [wire-sym (fressian/encode-wire {:v 2 :type :env2-frame :sym 'bitecho/alpha})
-          res-sym (browser/decode-browser-wire-bounded wire-sym {:strict-v2? true :forbidden-tags #{}})]
+          res-sym (relay-pool/decode-browser-wire-bounded wire-sym {:strict-v2? true :forbidden-tags #{}})]
       (is (false? (:ok? res-sym)))
       (is (= :rejected (:env2-kind res-sym))))
     (let [wire-small (fressian/encode-canonical {:v 2 :t :ping :id "small-1"})
-          res-small (browser/decode-browser-wire-bounded wire-small)]
+          res-small (relay-pool/decode-browser-wire-bounded wire-small)]
       (is (true? (:ok? res-small)))
       (is (= :v2 (:env2-kind res-small))))
-    (is (= :env2-forbidden-wire-backref (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)))
-    (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter :wire-depth-exceeded)))
-    (is (nil? (browser/env2-rejection-detail-counter :wire-empty)))))
+    (is (= :env2-forbidden-wire-backref (relay-pool/env2-rejection-detail-counter :env2-forbidden-wire-backref)))
+    (is (= :wire-bounds-exceeded (relay-pool/env2-rejection-detail-counter :wire-depth-exceeded)))
+    (is (nil? (relay-pool/env2-rejection-detail-counter :wire-empty)))))
 
 (defspec ^{:doc "apply-browser-env2-opts handles camelCase/kebab-case and defaults unconditionally to enforcing at t=0."}
   prop-browser-env2-boot-opts-roundtrip 50
@@ -1791,11 +1794,11 @@
                                  :config-pointer-env2-override {:envelope-v2-emit? true
                                                                 :envelope-v2-pin-persist? true
                                                                 :envelope-v2-pin-enforce? true}}
-                      n-applied (browser/apply-browser-env2-opts base-node opts)
-                      pol (browser/resolve-browser-env2-policy n-applied)
-                      n-unchanged (browser/apply-browser-env2-opts n-applied {})
-                      pol-unchanged (browser/resolve-browser-env2-policy n-unchanged)
-                      pol-default (browser/resolve-browser-env2-policy {:light-state {}})]
+                      n-applied (relay-pool/apply-browser-env2-opts base-node opts)
+                      pol (relay-pool/resolve-browser-env2-policy n-applied)
+                      n-unchanged (relay-pool/apply-browser-env2-opts n-applied {})
+                      pol-unchanged (relay-pool/resolve-browser-env2-policy n-unchanged)
+                      pol-default (relay-pool/resolve-browser-env2-policy {:light-state {}})]
                   (and (= emit? (boolean (:envelope-v2-emit? pol)))
                        (= eff-enforce? (boolean (:envelope-v2-pin-enforce? pol)))
                        (= pol pol-unchanged)
@@ -1805,7 +1808,7 @@
 
 (deftest browser-env2-policy-restore-and-v1-retired-test
   (testing "Pin-enforce fails closed without emit, authenticated :v 1 frames reject unconditionally, and restores preserve explicit boot flags"
-    (let [pol-enf-no-emit (browser/resolve-browser-env2-policy
+    (let [pol-enf-no-emit (relay-pool/resolve-browser-env2-policy
                            {:config-pointer-env2-override {:envelope-v2-emit? false
                                                            :envelope-v2-pin-enforce? true}
                             :light-state {}})]
@@ -1814,39 +1817,39 @@
     (let [pinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "a")))
           unpinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "b")))
           base-node {:light-state {:finalized-epoch 365500}}
-          n1 (browser/record-browser-inbound-env2-event
+          n1 (relay-pool/record-browser-inbound-env2-event
               base-node {:from pinned-pk :type :sealed-message} :v2 nil {:authenticated? true})
-          n2 (browser/record-browser-inbound-env2-event
+          n2 (relay-pool/record-browser-inbound-env2-event
               n1 {:sender pinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})
-          n3 (browser/record-browser-inbound-env2-event
+          n3 (relay-pool/record-browser-inbound-env2-event
               n2 {:sender unpinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})]
       (is (false? (:last-env2-downgrade-rejected? n1)))
       (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rx-count])))
       (is (true? (:last-env2-downgrade-rejected? n2)))
       (is (= :env2-v1-wire-retired (:last-env2-downgrade-reason n2)))
       (is (= 2 (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired]))))
-    (let [boot-on (browser/apply-browser-env2-opts
+    (let [boot-on (relay-pool/apply-browser-env2-opts
                    {:light-state {:pubkey "old"}}
                    {:envelopeV2Emit true :envelopeV2PinEnforce true})
-          restored-on (browser/preserve-restored-env2-light-state boot-on {:pubkey "saved" :finalized-epoch 365500})
-          boot-off (browser/apply-browser-env2-opts
+          restored-on (relay-pool/preserve-restored-env2-light-state boot-on {:pubkey "saved" :finalized-epoch 365500})
+          boot-off (relay-pool/apply-browser-env2-opts
                     {:light-state {:config-pointer-env2-override {:envelope-v2-emit? true
                                                                   :envelope-v2-pin-enforce? true}}}
                     {:envelopeV2Emit false :envelopeV2PinEnforce false})
-          restored-off (browser/preserve-restored-env2-light-state
+          restored-off (relay-pool/preserve-restored-env2-light-state
                         boot-off
                         {:pubkey "saved"
                          :config-pointer-env2-override {:envelope-v2-emit? true
                                                         :envelope-v2-pin-enforce? true}})
-          n0 (browser/apply-browser-env2-opts
+          n0 (relay-pool/apply-browser-env2-opts
               {:light-state {:env2-state {:tier-a-pins {"p1" {:first-v2-epoch 10}}}}}
               {:envelopeV2Emit true :envelopeV2PinPersist nil})
-          out (browser/build-browser-env2-opts n0)]
+          out (relay-pool/build-browser-env2-opts n0)]
       (is (true? (:envelope-v2-emit? restored-on)))
       (is (true? (:envelope-v2-pin-enforce? restored-on)))
-      (is (= "enforcing" (get (browser/build-browser-env2-counters restored-on) "env2_pin_status")))
+      (is (= "enforcing" (get (relay-pool/build-browser-env2-counters restored-on) "env2_pin_status")))
       (is (false? (:envelope-v2-emit? restored-off)))
-      (is (= "disabled" (get (browser/build-browser-env2-counters restored-off) "env2_pin_status")))
+      (is (= "disabled" (get (relay-pool/build-browser-env2-counters restored-off) "env2_pin_status")))
       (is (= {:tier-a-pins {"p1" {:first-v2-epoch 10}}} (:env2-state out)))
       (is (not (contains? (:explicit-env2-keys n0) :envelope-v2-pin-persist?))))))
 
@@ -1976,10 +1979,10 @@
                            :op op
                            :subnet-id sub
                            :payload {:subnet sub :cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str req-n))))}}
-                      ok-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {:mldsa65-signer fixed-mldsa-signer})
-                      fail-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {})
-                      wire-bytes (when (:ok? ok-res) (core-mesh/encode-agent-envelope-wire (:envelope ok-res)))
-                      unwrapped (when wire-bytes (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes)))]
+                      ok-res (env2/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {:mldsa65-signer fixed-mldsa-signer})
+                      fail-res (env2/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {})
+                      wire-bytes (when (:ok? ok-res) (env2/encode-agent-envelope-wire (:envelope ok-res)))
+                      unwrapped (when wire-bytes (:event (env2/unwrap-authenticated-agent-event-detailed wire-bytes)))]
                   (and (true? (:ok? ok-res))
                        (= :v2 (:wire-version ok-res))
                        (= 2 (:envelope-version unwrapped))
@@ -2053,7 +2056,7 @@
                                      (swap! http-calls inc)
                                      (cb {:ok? true
                                           :rpc-res {:type :rpc-res :req-id req-id :ok? true :data {:ok true}}}))]
-                  (ln-shared/execute-storage-rpc-wire-first!
+                  (conn-core/execute-storage-rpc-wire-first!
                    st-atom
                    rpc-req
                    {:pubkey-hex fixed-pub-hex
@@ -2080,7 +2083,7 @@
                                 (= :wire (:transport res))
                                 (= 1 @wire-calls)
                                 (= 0 @http-calls)
-                                (ln-shared/storage-rpc-payment-or-enforce-error? res))
+                                (conn-core/storage-rpc-payment-or-enforce-error? res))
 
                            :else
                            (and (:ok? res) (= :http (:transport res)) (= 0 @wire-calls) (= 1 @http-calls))))))))
@@ -2093,11 +2096,11 @@
                  rx-cnt (gen/choose 0 50)]
                 (let [node0 {:light-state {:diagnostics {:env2-rx-count rx-cnt}}}
                       statusz {:ok true :security_flags {:env2_read env2-read?}}
-                      node1 (browser/record-browser-peer-env2-cap-from-statusz node0 peer-id statusz)
-                      counters (browser/build-browser-env2-counters (:light-state node1))
-                      norm-k (ln-shared/normalize-env2-peer-key peer-id)
+                      node1 (relay-pool/record-browser-peer-env2-cap-from-statusz node0 peer-id statusz)
+                      counters (relay-pool/build-browser-env2-counters (:light-state node1))
+                      norm-k (conn-core/normalize-env2-peer-key peer-id)
                       cap (get-in node1 [:light-state :env2-state :peer-caps norm-k])
-                      pol (browser/resolve-browser-env2-policy node1)]
+                      pol (relay-pool/resolve-browser-env2-policy node1)]
                   (and (= rx-cnt (get counters "env2_rx_count"))
                        (= "enforcing" (get counters "env2_pin_status"))
                        (true? (:envelope-v2-emit? pol))
@@ -2116,7 +2119,7 @@
                              :subnet "bitecho.org/infra"
                              :offset 0
                              :length 1024}}]
-      (ln-shared/execute-storage-rpc-wire-first!
+      (conn-core/execute-storage-rpc-wire-first!
        st-atom rpc-req
        {:pubkey-hex fixed-pub-hex :privkey-bytes nil :relay-url "https://ns1.bitecho.org/relay/v1"}
        {:send-http-rpc! (fn [_ _ _ cb] (cb {:ok? true}))}
@@ -2151,14 +2154,14 @@
                              (swap! chunks-uploaded inc)
                              (cb {:ok? true
                                   :rpc-res {:type :rpc-res :req-id (:req-id rpc-req) :ok? true
-                                            :data {:cid (get-in rpc-req [:payload :cid])}}}))
+                                            :data {:cid (-> rpc-req :payload :cid)}}}))
                            :pointer-put
                            (do
-                             (reset! published-ptr (get-in rpc-req [:payload :pointer]))
+                             (reset! published-ptr (-> rpc-req :payload :pointer))
                              (cb {:ok? true
                                   :rpc-res {:type :rpc-res :req-id (:req-id rpc-req) :ok? true
                                             :data {:seq 1}}}))))]
-      (ln-shared/storage-rpc-put-artifact!
+      (conn-core/storage-rpc-put-artifact!
        (atom {:diagnostics {}})
        {:blob blob :pointer orig-ptr :subnet "bitecho.org/infra"}
        {:pubkey-hex fixed-pub-hex
@@ -2230,7 +2233,7 @@
                                                :cid cid
                                                :bytes raw
                                                :media-type "application/octet-stream"})
-              built (ln-shared/build-signed-storage-rpc-envelope
+              built (conn-core/build-signed-storage-rpc-envelope
                      req {:pubkey-hex pubkey-hex :privkey-bytes privkey-bytes :mldsa65-signer signer})
               wb (:wire-bytes built)
               auth (relay/extract-authenticated-relay-send-source wb "198.51.100.77" {:verify-v2-fn v2-verifier})]
@@ -2323,15 +2326,15 @@
 
 (deftest d1c-429-and-async-sign-failed-never-fallback-to-legacy-http-test
   (testing "storage-rpc-payment-or-enforce-error? returns true for 429, :rate-limited, and :storage-rpc-async-sign-failed"
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
+    (is (true? (conn-core/storage-rpc-payment-or-enforce-error?
                 {:ok? false :status 429 :error :rate-limited})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
+    (is (true? (conn-core/storage-rpc-payment-or-enforce-error?
                 {:ok? false :status 429 :error :http-error})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
+    (is (true? (conn-core/storage-rpc-payment-or-enforce-error?
                 {:ok? false :error :rate-limited})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
+    (is (true? (conn-core/storage-rpc-payment-or-enforce-error?
                 {:ok? false :error :storage-rpc-async-sign-failed})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error?
+    (is (false? (conn-core/storage-rpc-payment-or-enforce-error?
                  {:ok? false :status 503 :error :service-unavailable}))))
 
   (testing "post-artifact-to-relay! fails closed on 429 rate-limited without invoking :legacy-upload!"
@@ -2352,7 +2355,7 @@
        {:require-resp-ok? true
         :require-blob-on-put? true
         :send-http-rpc! (fn [_url _wb _req cb]
-                          (cb (ln-shared/decode-http-rpc-response
+                          (cb (conn-core/decode-http-rpc-response
                                {:status 429
                                 :body-map {"ok" false "error" "rate-limited" "action" "ban"}})))
         :format-rpc-error (fn [base-url rpc-res _r]
@@ -2379,20 +2382,20 @@
                                :env2-state {:tier-a-pins {}
                                             :tier-b-pins {pinned-pk {:version :v2 :first-v2-epoch 360000 :last-v2-epoch 360050}}}}}
           ;; Authenticated v1 frames unconditionally reject with :env2-v1-wire-retired
-          node1 (browser/record-browser-inbound-env2-event node0 {:sender unpinned-pk :type :broadcast} nil nil {:authenticated? true})
-          node2 (browser/record-browser-inbound-env2-event node1 {:sender pinned-pk :type :sealed-message} nil nil {:authenticated? true})
+          node1 (relay-pool/record-browser-inbound-env2-event node0 {:sender unpinned-pk :type :broadcast} nil nil {:authenticated? true})
+          node2 (relay-pool/record-browser-inbound-env2-event node1 {:sender pinned-pk :type :sealed-message} nil nil {:authenticated? true})
           ;; Native v2 -> bumps :env2-rx-count
-          node3 (browser/record-browser-inbound-env2-event node2 {:from pinned-pk :v 2} :v2 nil {:authenticated? true})
+          node3 (relay-pool/record-browser-inbound-env2-event node2 {:from pinned-pk :v 2} :v2 nil {:authenticated? true})
           ;; Rejected -> bumps :env2-rejected-count
-          node4 (browser/record-browser-inbound-env2-event node3 {:error :env2-invalid-sig} :rejected)
-          counters (browser/build-browser-env2-counters (:light-state node4))]
+          node4 (relay-pool/record-browser-inbound-env2-event node3 {:error :env2-invalid-sig} :rejected)
+          counters (relay-pool/build-browser-env2-counters (:light-state node4))]
       (is (= 2 (get counters "env2_v1_wire_retired_count")))
       (is (= 1 (get counters "env2_rx_count")))
       (is (= 3 (get counters "env2_rejected_count")))
       (is (= "enforcing" (get counters "env2_pin_status")))))
 
   (testing "Lumen 711 L3: format-backup-restore-payment-error surfaces 401 + storage-rpc-async-sign-failed cleanly"
-    (let [pe (browser/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
+    (let [pe (relay-pool/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
       (is (= 401 (:status pe)))
       (is (= "storage-rpc-async-sign-failed" (:error-name pe)))
       (is (= "storage-rpc-async-sign-failed" (get (:wire pe) "rpc_error")))
@@ -2417,7 +2420,7 @@
                                                        :cid cid
                                                        :bytes raw
                                                        :media-type "application/octet-stream"})
-                      built (ln-shared/build-signed-storage-rpc-envelope
+                      built (conn-core/build-signed-storage-rpc-envelope
                              req {:pubkey-hex pubkey-hex
                                   :privkey-bytes privkey-bytes
                                   :mldsa65-signer ml-signer})
@@ -2441,8 +2444,8 @@
                                                {:ok? false :status 502 :error :bad-gateway}
                                                {:ok? false :status 503 :error :service-unavailable}
                                                {:ok? false :error :wire-rpc-timeout}])]
-                (and (true? (ln-shared/storage-rpc-payment-or-enforce-error? err-case))
-                     (false? (ln-shared/storage-rpc-payment-or-enforce-error? transient-case)))))
+                (and (true? (conn-core/storage-rpc-payment-or-enforce-error? err-case))
+                     (false? (conn-core/storage-rpc-payment-or-enforce-error? transient-case)))))
 
 ;; Graduated from test/bitecho/wave42_hardening_and_ci_hygiene_test.cljc (Wave 9B)
 
@@ -2453,8 +2456,8 @@
                 (let [rpc-res (cond-> {:ok? false}
                                 explicit-status (assoc :status explicit-status)
                                 err-kw (assoc :error err-kw))
-                      got (browser/storage-rpc-error->http-status rpc-res)
-                      pe (browser/format-backup-restore-payment-error rpc-res)
+                      got (relay-pool/storage-rpc-error->http-status rpc-res)
+                      pe (relay-pool/format-backup-restore-payment-error rpc-res)
                       expected (cond
                                  explicit-status explicit-status
                                  (= :rate-limited err-kw) 429
@@ -2481,12 +2484,12 @@
                                  :env2-state {:tier-a-pins {} :tier-b-pins {}}}}]
 
     (testing "Fail-closed Authenticate-Before-Count: unauthenticated :v2 NEVER bumps :env2-rx-count"
-      (let [n-unauth (browser/record-browser-inbound-env2-event
+      (let [n-unauth (relay-pool/record-browser-inbound-env2-event
                       base-node {:from spki-hex :v 2} :v2 nil)
-            n-spoofed-key (browser/record-browser-inbound-env2-event
+            n-spoofed-key (relay-pool/record-browser-inbound-env2-event
                            base-node {:from spki-hex :v 2 :authenticated? true :env2-authenticated? true}
                            :v2 nil)
-            n-explicit-false (browser/record-browser-inbound-env2-event
+            n-explicit-false (relay-pool/record-browser-inbound-env2-event
                               base-node {:from spki-hex :v 2} :v2 nil
                               {:authenticated? false})]
         (is (zero? (long (get-in n-unauth [:light-state :diagnostics :env2-rx-count] 0))))
@@ -2495,13 +2498,13 @@
         (is (= 1 (long (get-in n-explicit-false [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))))
 
     (testing "Gate G-A: authenticated :v2 counts :env2-rx-count; unauthenticated :v1 is ignored; authenticated :v1 unconditionally rejects with :env2-v1-wire-retired"
-      (let [n1 (browser/record-browser-inbound-env2-event
+      (let [n1 (relay-pool/record-browser-inbound-env2-event
                 base-node {:from spki-hex :v 2} :v2 nil {:authenticated? true})
-            n2 (browser/record-browser-inbound-env2-event
+            n2 (relay-pool/record-browser-inbound-env2-event
                 n1 {:sender spki-hex :type :sealed-message} nil nil {:authenticated? false})
-            n3 (browser/record-browser-inbound-env2-event
+            n3 (relay-pool/record-browser-inbound-env2-event
                 n2 {:sender raw-hex :type :sealed-message} nil nil {:authenticated? true})
-            n4 (browser/record-browser-inbound-env2-event
+            n4 (relay-pool/record-browser-inbound-env2-event
                 n3 {:sender rotated-spki :type :sealed-message} nil nil {:authenticated? true})]
         (is (= 1 (long (get-in n1 [:light-state :diagnostics :env2-rx-count] 0))))
         (is (zero? (long (get-in n2 [:light-state :diagnostics :env2-v1-wire-retired] 0))))
@@ -2534,7 +2537,7 @@
                                   ev-kind (case kind :v2 :v2 :rejected :rejected nil)
                                   prev-rx (long (get-in node [:light-state :diagnostics :env2-rx-count] 0))
                                   prev-ret (long (get-in node [:light-state :diagnostics :env2-v1-wire-retired] 0))
-                                  nxt (browser/record-browser-inbound-env2-event
+                                  nxt (relay-pool/record-browser-inbound-env2-event
                                        node env ev-kind nil {:authenticated? auth?})
                                   nxt-rx (long (get-in nxt [:light-state :diagnostics :env2-rx-count] 0))
                                   nxt-ret (long (get-in nxt [:light-state :diagnostics :env2-v1-wire-retired] 0))]
@@ -2786,7 +2789,7 @@
       (is (not (contains? (:in-flight st2) "ns3")))
       (is (> (get-in st2 [:peers "ns3" :generation]) g1))
       (is (> (get-in st2 [:peers "ns3" :backoff-ms]) 2000))
-      (is (= 1 (get-in st2 [:diagnostics :dial-timeouts])))
+      (is (= 1 (-> st2 :diagnostics :dial-timeouts)))
       (is (some #(= :close-peer-transport (:type %)) effs2))
       (is (some #(= :redial-dial-timeout (:kind %)) effs2)))))
 
@@ -3099,8 +3102,8 @@
 
 (deftest test-known-external-wire-effects-documented
   (testing "Every allowlisted wire effect kind names its owning executor(s)"
-    (is (seq ln-shared/known-external-wire-effects))
-    (doseq [[k meta-map] ln-shared/known-external-wire-effects]
+    (is (seq light-rt/known-external-wire-effects))
+    (doseq [[k meta-map] light-rt/known-external-wire-effects]
       (is (keyword? k))
       (is (seq (:executors meta-map))
           (str "Allowlisted wire effect " k " must document owning executors")))))
@@ -3123,7 +3126,7 @@
   prop-p2p-liveness-single-authority-and-stale-gen-model 50
   (prop/for-all
    [cmds (gen/vector gen-p2p-cmd 1 30)]
-   (let [init (browser/initial-p2p-liveness-state)
+   (let [init (relay-pool/initial-p2p-liveness-state)
          final
          (reduce
           (fn [{:keys [st now-ms ok?]} cmd]
@@ -3131,7 +3134,7 @@
               (case op
                 :tick
                 (let [next-now (+ now-ms (second cmd))
-                      [st' effs] (browser/transition-p2p-liveness st {:type :tick :now-ms next-now})]
+                      [st' effs] (relay-pool/transition-p2p-liveness st {:type :tick :now-ms next-now})]
                   {:st st'
                    :now-ms next-now
                    :ok? (and ok?
@@ -3139,7 +3142,7 @@
 
                 :reconnect-teardown
                 (let [open-before (count (filter #(= :open (:phase %)) (vals (:peers st))))
-                      [st' effs] (browser/transition-p2p-liveness st {:type :reconnect-teardown :now-ms now-ms})
+                      [st' effs] (relay-pool/transition-p2p-liveness st {:type :reconnect-teardown :now-ms now-ms})
                       open-after (count (filter #(= :open (:phase %)) (vals (:peers st'))))
                       close-effs (count (filter #(= :close-p2p-peer (:op %)) effs))
                       down-effs (count (filter #(= :downgrade-to-mesh (:op %)) effs))]
@@ -3158,7 +3161,7 @@
                                   :generation gen-n
                                   :now-ms now-ms}
                            (= op :p2p-ice-state) (assoc :state extra))
-                      [st' effs] (browser/transition-p2p-liveness st ev)
+                      [st' effs] (relay-pool/transition-p2p-liveness st ev)
                       stale? (< (long gen-n) prev-gen)
                       stale-diag? (some #(and (= :fx/diagnose (:fx/type %))
                                               (= :ignored-stale (:reason %)))
@@ -3177,79 +3180,79 @@
 
 (deftest test-asymmetric-unacked-tx-stall-triggers-failover-to-mesh
   (testing "Half-open P2P datachannel (readyState open, unacked TX >= stall-timeout-ms) fails over cleanly to mesh with counted :diagnose"
-    (let [s0 (browser/initial-p2p-liveness-state)
-          [s1 _] (browser/transition-p2p-liveness s0 {:type :p2p-open
-                                                      :peer-pk "peer-vector"
-                                                      :session-id "sess-1"
-                                                      :generation 1
-                                                      :now-ms 10000})
+    (let [s0 (relay-pool/initial-p2p-liveness-state)
+          [s1 _] (relay-pool/transition-p2p-liveness s0 {:type :p2p-open
+                                                         :peer-pk "peer-vector"
+                                                         :session-id "sess-1"
+                                                         :generation 1
+                                                         :now-ms 10000})
           ;; Outbound message sent over half-open P2P channel
-          [s2 _] (browser/transition-p2p-liveness s1 {:type :p2p-tx
-                                                      :peer-pk "peer-vector"
-                                                      :session-id "sess-1"
-                                                      :generation 1
-                                                      :now-ms 11000})
+          [s2 _] (relay-pool/transition-p2p-liveness s1 {:type :p2p-tx
+                                                         :peer-pk "peer-vector"
+                                                         :session-id "sess-1"
+                                                         :generation 1
+                                                         :now-ms 11000})
           ;; Before threshold (5s elapsed): stays :open
-          [s3 effs3] (browser/transition-p2p-liveness s2 {:type :tick :now-ms 16000})
+          [s3 effs3] (relay-pool/transition-p2p-liveness s2 {:type :tick :now-ms 16000})
           ;; Past 15s stall threshold (16s elapsed): fails over to mesh!
-          [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 27000})]
+          [s4 effs4] (relay-pool/transition-p2p-liveness s3 {:type :tick :now-ms 27000})]
       (is (= :open (get-in s3 [:peers "peer-vector" :phase])))
       (is (empty? effs3))
       (is (= :closed (get-in s4 [:peers "peer-vector" :phase])))
-      (is (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers])))
+      (is (= 1 (-> s4 :diagnostics :asymmetric-stall-failovers)))
       (is (some #(= :close-p2p-peer (:op %)) effs4))
       (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-1" (:session-id %))) effs4))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
 
   (testing "Inbound :p2p-rx clears unacked stall timer so healthy traffic never false-triggers failover"
-    (let [s0 (browser/initial-p2p-liveness-state)
-          [s1 _] (browser/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 10000})
-          [s2 _] (browser/transition-p2p-liveness s1 {:type :p2p-tx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 11000})
-          [s3 _] (browser/transition-p2p-liveness s2 {:type :p2p-rx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 12000})
-          [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 600000})]
+    (let [s0 (relay-pool/initial-p2p-liveness-state)
+          [s1 _] (relay-pool/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 10000})
+          [s2 _] (relay-pool/transition-p2p-liveness s1 {:type :p2p-tx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 11000})
+          [s3 _] (relay-pool/transition-p2p-liveness s2 {:type :p2p-rx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 12000})
+          [s4 effs4] (relay-pool/transition-p2p-liveness s3 {:type :tick :now-ms 600000})]
       (is (= :open (get-in s4 [:peers "peer-v" :phase])))
       (is (zero? (get-in s4 [:peers "peer-v" :unacked-count])))
       (is (empty? effs4)))))
 
 (deftest test-ice-disconnect-grace-and-immediate-failed-failover
   (testing "ICE 'failed' immediately fails over; ICE 'disconnected' fails over after grace timeout"
-    (let [s0 (browser/initial-p2p-liveness-state)
-          [s1 _] (browser/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "p1" :session-id "s1" :generation 1 :now-ms 1000})
-          [s2 _] (browser/transition-p2p-liveness s1 {:type :p2p-ice-state :peer-pk "p1" :session-id "s1" :generation 1 :state "disconnected" :now-ms 2000})
-          [s3 effs3] (browser/transition-p2p-liveness s2 {:type :tick :now-ms 4000})
-          [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 8000})]
+    (let [s0 (relay-pool/initial-p2p-liveness-state)
+          [s1 _] (relay-pool/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "p1" :session-id "s1" :generation 1 :now-ms 1000})
+          [s2 _] (relay-pool/transition-p2p-liveness s1 {:type :p2p-ice-state :peer-pk "p1" :session-id "s1" :generation 1 :state "disconnected" :now-ms 2000})
+          [s3 effs3] (relay-pool/transition-p2p-liveness s2 {:type :tick :now-ms 4000})
+          [s4 effs4] (relay-pool/transition-p2p-liveness s3 {:type :tick :now-ms 8000})]
       (is (= :open (get-in s3 [:peers "p1" :phase])))
       (is (empty? effs3))
       (is (= :closed (get-in s4 [:peers "p1" :phase])))
-      (is (= 1 (get-in s4 [:diagnostics :ice-failovers])))
+      (is (= 1 (-> s4 :diagnostics :ice-failovers)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-ice-failover (:reason %))) effs4)))))
 
 (deftest test-post-teardown-redial-preserves-monotonic-generation-and-failover
   (testing "H1 regression: open -> reconnect-teardown (channel dissoc) -> next-p2p-peer-generation -> re-dial stays tracked and rejects stale pre-teardown callbacks"
-    (let [s0 (browser/initial-p2p-liveness-state)
+    (let [s0 (relay-pool/initial-p2p-liveness-state)
           ch0 {}
-          gen1 (browser/next-p2p-peer-generation ch0 s0 "peer-x")
-          [s1 _] (browser/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "peer-x" :session-id "sess-1" :generation gen1 :now-ms 1000})
+          gen1 (relay-pool/next-p2p-peer-generation ch0 s0 "peer-x")
+          [s1 _] (relay-pool/transition-p2p-liveness s0 {:type :p2p-open :peer-pk "peer-x" :session-id "sess-1" :generation gen1 :now-ms 1000})
           ;; Reconnect teardown bumps liveness generation (1 -> 2) and closes/dissocs :p2p-channels entry
-          [s2 td-effs] (browser/transition-p2p-liveness s1 {:type :reconnect-teardown :now-ms 2000})
+          [s2 td-effs] (relay-pool/transition-p2p-liveness s1 {:type :reconnect-teardown :now-ms 2000})
           ch-after-teardown {}
           ;; Re-dial computes generation from BOTH :p2p-channels (empty) and :p2p-liveness (gen 2) -> gen 3!
-          gen-redial (browser/next-p2p-peer-generation ch-after-teardown s2 "peer-x")
-          [s3 open-effs] (browser/transition-p2p-liveness s2 {:type :p2p-open :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 3000})
+          gen-redial (relay-pool/next-p2p-peer-generation ch-after-teardown s2 "peer-x")
+          [s3 open-effs] (relay-pool/transition-p2p-liveness s2 {:type :p2p-open :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 3000})
           ;; Stale callback from pre-teardown gen 1 MUST still be rejected with :ignored-stale
-          [s4 stale-effs] (browser/transition-p2p-liveness s3 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-1" :generation gen1 :now-ms 3500})
+          [s4 stale-effs] (relay-pool/transition-p2p-liveness s3 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-1" :generation gen1 :now-ms 3500})
           ;; Active post-redial TX at gen 3 MUST be tracked and trigger asymmetric stall failover on tick!
-          [s5 _] (browser/transition-p2p-liveness s4 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 4000})
-          [s6 stall-effs] (browser/transition-p2p-liveness s5 {:type :tick :now-ms 20000})]
+          [s5 _] (relay-pool/transition-p2p-liveness s4 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 4000})
+          [s6 stall-effs] (relay-pool/transition-p2p-liveness s5 {:type :tick :now-ms 20000})]
       (is (= 1 gen1))
       (is (some #(= :close-p2p-peer (:op %)) td-effs))
       (is (= 3 gen-redial) "Post-teardown re-dial must advance past bumped liveness generation (2 -> 3)")
       (is (empty? open-effs))
       (is (= :open (get-in s3 [:peers "peer-x" :phase])))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :ignored-stale (:reason %))) stale-effs))
-      (is (= 1 (get-in s4 [:diagnostics :ignored-stale])))
+      (is (= 1 (-> s4 :diagnostics :ignored-stale)))
       (is (= :closed (get-in s6 [:peers "peer-x" :phase])))
-      (is (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers])))
+      (is (= 1 (-> s6 :diagnostics :asymmetric-stall-failovers)))
       (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-2" (:session-id %))) stall-effs)))))
 
 ;; Graduated from bip055_pr2_artifact_browser_assets_test.cljc (Wave 9B)

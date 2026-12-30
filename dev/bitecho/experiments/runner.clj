@@ -7,6 +7,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.discovery :as discovery]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -355,7 +356,7 @@ if __name__ == '__main__':
                                                 (io/file data-dir "identity.fressian")
                                                 (io/file data-dir "state.fressian")]]
                         (when (.exists lf) (.delete lf)))
-                      (let [light-id (light-shell/load-or-create-light-identity! data-dir)
+                      (let [light-id (jvm-shell/load-or-create-light-identity! data-dir)
                             pub-hex (:pubkey-hex light-id)
                             address (str "ech1" (subs pub-hex (max 0 (- (count pub-hex) 32))))
                             dns-srv (sandbox/start-dns-allowlist-server!
@@ -430,7 +431,7 @@ if __name__ == '__main__':
                                                        :seq 0
                                                        :deps []}))
                           state-file (io/file (:data-dir n) "state.fressian")
-                          _ (light-shell/save-light-state! state-file init-st)
+                          _ (jvm-shell/save-light-state! state-file init-st)
                           daemon (light-shell/run-serve!
                                   {:state-dir (:data-dir n)
                                    :bootstrap bootstrap-path

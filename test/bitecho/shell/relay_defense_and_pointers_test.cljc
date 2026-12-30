@@ -12,6 +12,7 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
+            [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -21,11 +22,10 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
+            [bitecho.schema :as schema]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status]
             [bitecho.test-envelope-helpers :as env2-h]
-            #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
@@ -33,7 +33,9 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.shell.mesh :as shell-mesh]
+                      [clojure.data.json :as json]])))
 
 ;; =============================================================================
 ;; Graduated from d61_bip030_relay_defense_test.cljc
@@ -304,12 +306,12 @@
           summary (defense/defense-status-summary st2 {:relay-legs-active 3})
           wire (status/normalize-defense-summary-wire summary)]
       (is (= 2 (:policy-generation st1)))
-      (is (= 2048 (get-in st1 [:policy :max-tracked-sources])))
+      (is (= 2048 (-> st1 :policy :max-tracked-sources)))
       (is (empty? effs1))
       (is (= 2 (:policy-generation st2)) "Stale generation MUST NOT overwrite policy")
-      (is (= 2048 (get-in st2 [:policy :max-tracked-sources])))
+      (is (= 2048 (-> st2 :policy :max-tracked-sources)))
       (is (some #(= :stale-defense-policy-ignored (:reason %)) effs2))
-      (is (= 1 (get-in st2 [:diagnostics :stale-defense-policy-ignored])))
+      (is (= 1 (-> st2 :diagnostics :stale-defense-policy-ignored)))
       (is (true? (get wire "enabled")))
       (is (= 2048 (get wire "max_tracked_sources")))
       (is (= 3 (get wire "relay_legs_active")))
@@ -448,7 +450,7 @@
       (is (= 1 (count (:net-envelopes res-auth))) "Open-session peer >16 KiB frame MUST be allowed & forwarded")
       (is (= 1 (:hop-count (first (:net-envelopes res-auth)))))
       (is (empty? (:net-envelopes res-hop1-fwd)) "hop-count=1 MUST NOT be forwarded a 2nd hop (Axiom F2)")
-      (is (= :relay-loop-or-ttl (get-in res-hop1-fwd [:defense-decision :reason])))))
+      (is (= :relay-loop-or-ttl (-> res-hop1-fwd :defense-decision :reason)))))
 
   (testing "Axiom F3: handle-wire-p2p-link-bind enforces defense strikes & ban on forged link-bind frames"
     (let [self-kp (crypto/generate-keypair "bip030-f3-self")
@@ -466,14 +468,14 @@
           r1 (hub-dispatch/handle-wire-p2p-link-bind ln0 forged)
           r2 (hub-dispatch/handle-wire-p2p-link-bind (:state r1) forged)]
       (is (= 2 (get-in r2 [:state :diagnostics :p2p-link-bind-rejected])))
-      (is (= :ban (get-in r2 [:defense-decision :action])))))
+      (is (= :ban (-> r2 :defense-decision :action)))))
 
   (testing "Axiom F6: :defense/sources is registered in bitecho.state.root passing BIP-028 3-question contract"
     (let [root (state-root/init-state-root)
-          spec (get-in root [:shell/registries :defense/sources])]
+          spec (-> root :shell/registries :defense/sources)]
       (is (some? spec))
       (is (true? (state-root/valid-registry-spec? spec)))
-      (is (= 4096 (get-in spec [:registry/bound :max-entries])))
+      (is (= 4096 (-> spec :registry/bound :max-entries)))
       (is (true? (:ok? (state-root/audit-state-root root))))))
 
   (testing "Regression (Full-Network Sim catch + Axiom N3): attacker oversize on IP A MUST NOT throttle legit peer on nil-opts dispatch, and hop-count=1 to self delivers locally"
@@ -499,7 +501,7 @@
           r-self (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-legit) hop1-self-msg (:private hub-kp) nil)]
       (is (empty? (:net-envelopes r-atk)))
       (is (= 1 (count (:net-envelopes r-legit))) "Legit peer MUST NOT be throttled by attacker's oversize frame")
-      (is (= :allow (get-in r-self [:defense-decision :action])) "hop-count=1 to self MUST be allowed for local delivery"))))
+      (is (= :allow (-> r-self :defense-decision :action)) "hop-count=1 to self MUST be allowed for local delivery"))))
 
 ;; =============================================================================
 ;; Graduated from d63_bip030_shell_wiring_test.cljc
@@ -573,8 +575,8 @@
                                           {:transport-ip real-ip
                                            :now-ms (+ 10000 (* idx 10))})]
                                  {:st (:state res)
-                                  :actions (conj actions (get-in res [:defense-decision :action]))
-                                  :hashes (conj hashes (get-in res [:defense-decision :source-hash]))}))
+                                  :actions (conj actions (-> res :defense-decision :action))
+                                  :hashes (conj hashes (-> res :defense-decision :source-hash))}))
                              {:st st0 :actions [] :hashes #{}}
                              (map-indexed vector spoof-ips))]
                   (and
@@ -684,8 +686,8 @@
                                                node-priv
                                                {:transport-ip real-ip :now-ms 5010})
           def-st (:defense (:state r2))]
-      (is (= (get-in r1 [:defense-decision :source-hash])
-             (get-in r2 [:defense-decision :source-hash])))
+      (is (= (-> r1 :defense-decision :source-hash)
+             (-> r2 :defense-decision :source-hash)))
       (is (= 1 (count (:sources def-st)))))))
 
 (deftest f3-dtls-oversize-and-malformed-escalates-to-connect-ban-test
@@ -796,7 +798,7 @@
                                                       :swap_used_bytes 0})
                                          fp-eff (first (filter #(= :fd-pressure-high (:reason %)) effs))
                                          ok? (and (= should-fire? (boolean fp-eff))
-                                                  (= next-active? (boolean (get-in st' [:active :fd_pressure_high])))
+                                                  (= next-active? (boolean (-> st' :active :fd_pressure_high)))
                                                   (if should-fire?
                                                     (and (= :fx/diagnose (:fx/type fp-eff))
                                                          (= fds (:open-fds fp-eff))
@@ -810,7 +812,7 @@
                                  {:state t0 :prev-active? false :expected-episodes 0 :all-ok? true}
                                  ratios)]
                      (and all-ok?
-                          (= expected-episodes (get-in state [:counts :fd_pressure_high]))))))
+                          (= expected-episodes (-> state :counts :fd_pressure_high))))))
     (testing "explicit 75.1 -> 74.9 -> 60.0 -> 59.9 -> 75.0 hysteresis cycle does not flap and counts 2 episodes"
       (let [t0 (status/init-os-threshold-state)
             [t1 e1] (status/evaluate-os-thresholds t0 {:open_fds 751 :fd_limit_soft 1000})
@@ -819,22 +821,22 @@
             [t4 e4] (status/evaluate-os-thresholds t3 {:open_fds 599 :fd_limit_soft 1000})
             [t5 e5] (status/evaluate-os-thresholds t4 {:open_fds 750 :fd_limit_soft 1000})]
         (is (some #(= :fd-pressure-high (:reason %)) e1))
-        (is (true? (get-in t1 [:active :fd_pressure_high])))
+        (is (true? (-> t1 :active :fd_pressure_high)))
         (is (empty? (filter #(= :fd-pressure-high (:reason %)) e2)))
-        (is (true? (get-in t2 [:active :fd_pressure_high])))
+        (is (true? (-> t2 :active :fd_pressure_high)))
         (is (empty? (filter #(= :fd-pressure-high (:reason %)) e3)))
-        (is (true? (get-in t3 [:active :fd_pressure_high])))
+        (is (true? (-> t3 :active :fd_pressure_high)))
         (is (empty? (filter #(= :fd-pressure-high (:reason %)) e4)))
-        (is (false? (get-in t4 [:active :fd_pressure_high])))
+        (is (false? (-> t4 :active :fd_pressure_high)))
         (is (some #(= :fd-pressure-high (:reason %)) e5))
-        (is (true? (get-in t5 [:active :fd_pressure_high])))
-        (is (= 2 (get-in t5 [:counts :fd_pressure_high])))))
+        (is (true? (-> t5 :active :fd_pressure_high)))
+        (is (= 2 (-> t5 :counts :fd_pressure_high)))))
     (testing "missing fd_limit_soft does not spuriously fire :fd-pressure-high"
       (let [t0 (status/init-os-threshold-state)
             [t1 effs] (status/evaluate-os-thresholds t0 {:open_fds 900})]
         (is (not (some #(= :fd-pressure-high (:reason %)) effs)))
-        (is (= 0 (get-in t1 [:counts :fd_pressure_high])))
-        (is (false? (get-in t1 [:active :fd_pressure_high])))))))
+        (is (= 0 (-> t1 :counts :fd_pressure_high)))
+        (is (false? (-> t1 :active :fd_pressure_high)))))))
 
 (deftest prop-status-contracts-surface-fd-telemetry-and-pressure
   (testing "full-node merge-full-node-statusz-contract and light-node render-status surface uniform os FD fields and diagnostics.fd_pressure_high"
@@ -860,7 +862,7 @@
       (is (= 4096 (get-in full-st [:os "fd_limit_soft"])))
       (is (= 78.13 (get-in full-st [:os "fd_utilization_pct"])))
       (is (true? (get-in full-st [:os "fd_pressure"])))
-      (is (= 1 (get-in full-st [:diagnostics :fd_pressure_high])))
+      (is (= 1 (-> full-st :diagnostics :fd_pressure_high)))
 
       (is (= 3200 (get-in light-st ["os" "open_fds"])))
       (is (= 4096 (get-in light-st ["os" "fd_limit_soft"])))
@@ -1057,15 +1059,15 @@
           root-pk (env2-h/kp->pk-hex root-kp)
           root-ms {:threshold 1 :pubkeys [root-pk]}
           p-hash (puzzle/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [root-pk]))
-          vst0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                                :network-genesis-cid "gen-d65"
-                                                :genesis-custody-supply 42000000000
-                                                :root-unallocated 42000000000
-                                                :chartered-vaults #{"vault:state-root/ecosystem"}})
+          vst0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                                  :network-genesis-cid "gen-d65"
+                                                  :genesis-custody-supply 42000000000
+                                                  :root-unallocated 42000000000
+                                                  :chartered-vaults #{"vault:state-root/ecosystem"}})
                       :root-owner-multisig root-ms)
           sig-raw (crypto/sign (:private root-kp)
                                (fressian/encode-canonical
-                                (vault/vault-create-signing-tuple
+                                (account/vault-create-signing-tuple
                                  {:network-uri "devnet.bitecho.org"
                                   :network-genesis-cid "gen-d65"
                                   :vault-id "vault:state-root/ecosystem"
@@ -1178,10 +1180,10 @@
                             (= parent-sid (:subnet plan0))
                             (= (str "anchor/" child-sid) (:path plan0))
                             (false? (:ok? bad-hyd))
-                            (= :fx/diagnose (get-in bad-hyd [:diagnose :fx/type]))
+                            (= :fx/diagnose (-> bad-hyd :diagnose :fx/type))
                             (= st-bob0 (:state bad-hyd))
                             (false? (:ok? bad-sub-hyd))
-                            (= :fx/diagnose (get-in bad-sub-hyd [:diagnose :fx/type]))
+                            (= :fx/diagnose (-> bad-sub-hyd :diagnose :fx/type))
                             (true? (:ok? ok-hyd))
                             (false? (:needed? plan1))
                             (true? (get-in verify-res [:response "ok"]))
@@ -1239,7 +1241,7 @@
                             (= (:path plan-prov) (:path plan-pet))
                             (= (:path pub-art) (:path plan-prov))
                             (false? (:ok? bad-hyd))
-                            (= :fx/diagnose (get-in bad-hyd [:diagnose :fx/type]))
+                            (= :fx/diagnose (-> bad-hyd :diagnose :fx/type))
                             (= st-bob0 (:state bad-hyd))
                             (true? (:ok? ok-hyd))
                             (false? (:needed? plan1))
@@ -1381,7 +1383,7 @@
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :connect})))
     (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {})))
     (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
-    (is (some #{"--relay-only"} cli/known-command-flags))
+    (is (some #{"--relay-only"} schema/known-command-flags))
     ;; Backup relay fallback chain: primary + backup ns1->ns2->ns3 deduplicated in order
     (let [devnet-boot {:nodes {:n1 {:ip "35.212.172.159"}}}
           urls (hub-pers/bootstrap-relay-urls devnet-boot {})]
@@ -1723,7 +1725,7 @@
 
 (deftest gate6-light-node-storage-delta-e2e-cli-and-persistence-test
   (testing "CLI parses --mode, light-node runs reset -> swap -> storage-get -> sanitize -> cold cache hydrate"
-    (is (some #{"--mode"} cli/known-command-flags))
+    (is (some #{"--mode"} schema/known-command-flags))
     (let [parsed (:cmd-map (cli/parse-cli-command ["put" "--slot" "s1" "--mode" "swap" "--data" "{:a 1}"]))]
       (is (= "storage-put" (get parsed "cmd")))
       (is (= "swap" (get parsed "mode"))))
@@ -1739,7 +1741,7 @@
           doc2 (assoc big-doc :count 2)
           prep1 (hub-dispatch/prepare-storage-put st1 {"cmd" "storage-put" "slot" "cfg" "mode" "swap" "data" doc2 "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep1)))
-          _ (is (= :delta (get-in prep1 [:publish-intent :mode])))
+          _ (is (= :delta (-> prep1 :publish-intent :mode)))
           com1 (hub-dispatch/commit-storage-put-compat st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
           _ (is (true? (:ok? com1)))
           st2 (:state com1)

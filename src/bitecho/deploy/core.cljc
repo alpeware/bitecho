@@ -11,7 +11,6 @@
    - `P-DEPLOY-7`: Control-Plane Transport Redundancy (`route-control-plane-envelope`)
    - `P-DEPLOY-8`: Six-Nines SLA & Release Velocity Instrumentation (`compute-sla-and-velocity-report`)
    - `P-DEPLOY-9`: Monte Carlo Tokenomics v2.1 `theta*` & Balance-Preserving Genesis Reset (`execute-balance-preserving-genesis-reset`)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.config :as config]
@@ -29,15 +28,9 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
-(def ^:private bytes? fressian/bytes?)
-
 ;; =============================================================================
 ;; 0. Shared Pure Helpers & Ratified Monte Carlo v2.1 Theta* (P-DEPLOY-9)
 ;; =============================================================================
-
-(def ratified-theta-star
-  "Selected Monte Carlo Tokenomics v2.1 Pareto-optimal parameter vector (`BIP-009` / `P-DEPLOY-9`)."
-  config/ratified-theta-star)
 
 (def genesis-prev-hash
   "Canonical 64-zero hex prev-hash for the first record in a hash-chained audit trail."
@@ -250,9 +243,6 @@
 ;; 2. P-DEPLOY-1: Config-as-Pointers with Atomic Epoch-Boundary Activation
 ;; =============================================================================
 
-(def canonical-config-pointer-map "Re-export of `bitecho.state.root/canonical-config-pointer-map`." state-root/canonical-config-pointer-map)
-(def canonical-config-pointer-signing-payload "Re-export of `bitecho.state.root/canonical-config-pointer-signing-payload`." state-root/canonical-config-pointer-signing-payload)
-(def verify-config-pointer "Re-export of `bitecho.state.root/verify-config-pointer`." state-root/verify-config-pointer)
 (def bip058-devnet-cutover-economy-keys
   "Exact ratified BIP-058 §3-§5 equilibrium parameter keys promoted on zero-reset devnet cutover
    (Wave 16A). Never includes genesis supply caps, custody allocations, or S5/defense hard holds."
@@ -324,7 +314,7 @@
                                                        0)]
                           (max cur-ep fin-ep)))
          ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
-         v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
+         v (state-root/verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
      (if-not (:ok? v)
        (let [diag {:fx/type :fx/diagnose
                    :reason :config-pointer-rejected
@@ -430,7 +420,7 @@
 (defn- activate-staged-config-pointer
   [st due-ptr ep target-ep extra-payload effects]
   (let [new-cfg (merge-config-pointer-into-config (:config st) due-ptr)
-        cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
+        cfg-hash (or (:config-hash due-ptr) (sha256-hex (state-root/canonical-config-pointer-map due-ptr)))
         audit-res (append-audit-record
                    st
                    {:epoch ep
@@ -555,7 +545,7 @@
   (let [norm-target (schema/normalize-hex target-cid)
         norm-auth (schema/normalize-hex authority-pubkey)
         norm-bip (schema/normalize-hex ratified-bip-cid)
-        actual-cid (when (and artifact-bytes (bytes? artifact-bytes))
+        actual-cid (when (and artifact-bytes (fressian/bytes? artifact-bytes))
                      (sha256-hex artifact-bytes))
         hash-ok? (and (some? norm-target)
                       (some? actual-cid)
@@ -1188,7 +1178,7 @@
            (or (schema/normalize-hex preserved-accounts-cid) "")
            (into (sorted-map)
                  (map (fn [[k v]] [k (if (and (float? v) (== v (long v))) (long v) v)]))
-                 (or policy-theta ratified-theta-star))
+                 (or policy-theta config/ratified-theta-star))
            (or (schema/normalize-hex ratified-bip-cid) "")]
     (some? network-genesis-cid)
     (conj (or (schema/normalize-hex network-genesis-cid) ""))
@@ -1206,7 +1196,7 @@
                             [pk (str/lower-case (if (string? s) s (basalt/bytes->hex s)))])))
                    signer-maps)]
     (assoc reset-spec
-           :policy-theta (or (:policy-theta reset-spec) ratified-theta-star)
+           :policy-theta (or (:policy-theta reset-spec) config/ratified-theta-star)
            :signatures sigs)))
 
 (defn sign-genesis-reset-pointer-w4-ms
@@ -1224,7 +1214,7 @@
        (let [ms-pid (:principal-id ms-res)
              spec (assoc reset-spec
                          :author-pubkey ms-pid
-                         :policy-theta (or (:policy-theta reset-spec) ratified-theta-star))
+                         :policy-theta (or (:policy-theta reset-spec) config/ratified-theta-star))
              payload-bytes (crypto/canonical-signing-bytes (canonical-genesis-reset-payload spec))
              member-results (mapv (fn [m]
                                     (principal/sign-principal-proof
@@ -1289,7 +1279,7 @@
       `preserved-accounts-blob`, `:to-generation > cur-gen`, and optional `:network-genesis-cid`
       is a valid 64-hex digest.
    3. Resets `:epoch` to `0`, increments `:network-generation` (`from -> to`), applies `:policy-theta`
-      (`ratified-theta-star`), restores exact account balances (`:seq 0 :deps []`), cleanly zeroes
+      (`config/ratified-theta-star`), restores exact account balances (`:seq 0 :deps []`), cleanly zeroes
       all Gen-1 locked ledgers (`:escrows`, `:bounty-escrows`, `:vaults`, `:vault-spend-dacs`,
       `:chartered-vaults`, `:rollup-ledger`, `:settled-escrow-ids`, `:cells`, `:cell-nullifiers`,
       `:rev-by-origin`, `[:durable :bridge/htlc]`), resets `:cell-shadow` and BFT consensus caches,
@@ -1322,7 +1312,7 @@
         quorum-ok? (true? (:ok? auth-res))
         blob-bytes (:bytes preserved-accounts-blob)
         actual-cid (cond
-                     (bytes? blob-bytes) (sha256-hex blob-bytes)
+                     (fressian/bytes? blob-bytes) (sha256-hex blob-bytes)
                      (string? (:cid preserved-accounts-blob)) (schema/normalize-hex (:cid preserved-accounts-blob))
                      :else nil)
         expected-cid (schema/normalize-hex (:preserved-accounts-cid reset-pointer))
@@ -1349,7 +1339,7 @@
          :state st'
          :effects [diag]})
       (let [accounts-map (or (:accounts preserved-accounts-blob)
-                             (when (bytes? blob-bytes)
+                             (when (fressian/bytes? blob-bytes)
                                (:preserved-accounts (:value (fressian/decode-wire-bounded blob-bytes :large))))
                              {})
             restored-ledger (into {}
@@ -1360,7 +1350,7 @@
                                             :seq 0
                                             :deps []})]))
                                   accounts-map)
-            theta (or (:policy-theta reset-pointer) ratified-theta-star)
+            theta (or (:policy-theta reset-pointer) config/ratified-theta-star)
             new-cfg (cond-> (merge (:config state)
                                    theta
                                    {:policy-theta theta
@@ -1936,7 +1926,7 @@
          :reverted-to-last-known-good? true
          :state st'
          :effects [diag (deploy-audit-fx audit-res)]})
-      (let [actual-cid (when (and artifact-bytes (bytes? artifact-bytes))
+      (let [actual-cid (when (and artifact-bytes (fressian/bytes? artifact-bytes))
                          (sha256-hex artifact-bytes))
             hash-ok? (or (nil? artifact-bytes)
                          (and (some? target-cid) (= target-cid actual-cid)))]
@@ -1980,10 +1970,3 @@
 ;; 11. P-UPD-1 (BIP-013): Light-Node Pointer Auto-Update Pure State Machine
 ;; =============================================================================
 
-(def compute-mesh-fetch-ceiling-ms "Re-export of `bitecho.state.root/compute-mesh-fetch-ceiling-ms`." state-root/compute-mesh-fetch-ceiling-ms)
-(def build-mesh-chunk-request "Re-export of `bitecho.state.root/build-mesh-chunk-request`." state-root/build-mesh-chunk-request)
-(def serve-mesh-blob-chunk "Re-export of `bitecho.state.root/serve-mesh-blob-chunk`." state-root/serve-mesh-blob-chunk)
-(def init-mesh-chunk-assembly "Re-export of `bitecho.state.root/init-mesh-chunk-assembly`." state-root/init-mesh-chunk-assembly)
-(def reduce-mesh-chunk-response "Re-export of `bitecho.state.root/reduce-mesh-chunk-response`." state-root/reduce-mesh-chunk-response)
-(def init-light-updater-state "Re-export of `bitecho.state.root/init-light-updater-state`." state-root/init-light-updater-state)
-(def reduce-light-update-tick "Re-export of `bitecho.state.root/reduce-light-update-tick`." state-root/reduce-light-update-tick)

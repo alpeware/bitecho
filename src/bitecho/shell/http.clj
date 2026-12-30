@@ -26,12 +26,16 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.ops.incident :as incident]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-node]
-            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -68,7 +72,7 @@
 
 (defn- resolve-http-rot-reg
   [rt relay-atom inst cfg]
-  (server-shared/resolve-rotation-registry
+  (incident/resolve-rotation-registry
    (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
    (when-let [ra (or relay-atom (:relay-atom rt))] @ra)
    (or inst (when-let [sa (:subnet-atom rt)] @sa))
@@ -317,12 +321,12 @@
         bundle (if (and disk-bundle (> (:expires-at disk-bundle) now))
                  disk-bundle
                  (generate-self-signed-cert domain 30))
-        tls-root-atom (server-shared/init-atom-cursor!
+        tls-root-atom (rt-adapter/init-atom-cursor!
                        default-http-runtime-atom
                        [:tls-managers (java.util.UUID/randomUUID)]
                        {:bundle bundle :ssl-context nil})
-        bundle-atom (server-shared/make-atom-cursor tls-root-atom [:bundle])
-        ssl-ctx-atom (server-shared/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
+        bundle-atom (rt-adapter/make-atom-cursor tls-root-atom [:bundle])
+        ssl-ctx-atom (rt-adapter/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
         mgr-base {:ssl-context-atom ssl-ctx-atom
                   :bundle-atom bundle-atom
                   :state-dir state-dir
@@ -784,7 +788,7 @@
                :else (dist-404-response)))))))))
 
 (defn- plain-text-response
-  ([status] (plain-text-response status (server-shared/http-status-text status)))
+  ([status] (plain-text-response status (incident/http-status-text status)))
   ([status body]
    {:response/status status
     :response/headers {"Content-Type" "text/plain; charset=utf-8"}
@@ -864,7 +868,7 @@
                 {:response/status 403
                  :response/headers {"Content-Type" "text/plain; charset=utf-8"}
                  :response/body "Forbidden\n"})
-              (if-let [redir (server-shared/build-app-redirect-response raw-path (get-in req [:request/uri :query]))]
+              (if-let [redir (incident/build-app-redirect-response raw-path (get-in req [:request/uri :query]))]
                 (descriptor->jvm-response redir method)
                 (cond
                   (= subpath "bip")
@@ -913,7 +917,7 @@
 
                   ;; BIP-055 PR 2/PR 3: Static opaque-origin HTML artifact host outside /app/* CSP boundary (strict GET/HEAD)
                   (= raw-path "/sandbox-frame")
-                  (descriptor->jvm-response (server-shared/build-sandbox-frame-response method) method)
+                  (descriptor->jvm-response (incident/build-sandbox-frame-response method) method)
 
                   (or (= subpath "app") (str/starts-with? subpath "app/"))
                   (let [rel-res (infra/resolve-app-release-asset! rt raw-path now-ms)]
@@ -1031,7 +1035,7 @@
       (let [secret-bytes (resolve-relay-shared-secret config)
             auth-hmac (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
                         (compute-relay-auth-hmac secret-bytes endpoint body-bytes))
-            client (light-node/default-http-client)
+            client (jvm-shell/default-http-client)
             eligible-peers (for [[nid pinfo] peers
                                  :let [ip (or (:ip4 pinfo) (:ip pinfo) (:host pinfo))
                                        port (or (:http-port pinfo)
@@ -1058,16 +1062,16 @@
                           eligible-peers)]
           res)))))
 
-(def ^:private default-payment-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger]))
-(def ^:private default-storage-metering-atom (server-shared/make-atom-cursor default-http-runtime-atom [:storage-metering]))
-(def ^:private default-faucet-atom (server-shared/make-atom-cursor default-http-runtime-atom [:default-faucet]))
+(def ^:private default-payment-ledger-atom (rt-adapter/make-atom-cursor default-http-runtime-atom [:payment-ledger]))
+(def ^:private default-storage-metering-atom (rt-adapter/make-atom-cursor default-http-runtime-atom [:storage-metering]))
+(def ^:private default-faucet-atom (rt-adapter/make-atom-cursor default-http-runtime-atom [:default-faucet]))
 
 (defn- swap-state-result!
   "Atomically swaps `a` with pure state-plus-result step function `(f st) -> {:state st' ...}`
    and returns the winning step map. Under JVM `swap!` CAS retries, `f` MUST be strictly pure
    and side-effect-free."
   [a f]
-  (server-shared/step-atom-pair! a (fn [st] (let [r (f st)] [(:state r) r]))))
+  (rt-adapter/step-atom-pair! a (fn [st] (let [r (f st)] [(:state r) r]))))
 
 (defn- read-jvm-config-blob-utf8
   "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
@@ -1079,7 +1083,7 @@
 (defn- hydrate-jvm-pointer-target!
   [rt ptr now-ms include-witness?]
   (infra/resolve-cid-blob! rt (:pointer/target ptr) now-ms)
-  (when-let [prev-target (server-shared/resolve-anchor-prev-target
+  (when-let [prev-target (incident/resolve-anchor-prev-target
                           (when (:subnet-atom rt) @(:subnet-atom rt)) ptr include-witness?)]
     (infra/resolve-cid-blob! rt prev-target now-ms)))
 
@@ -1111,18 +1115,18 @@
                     default-payment-ledger-atom)
         def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
         dl-atom (or (:datalog-conn-atom config) relay-atom)
-        eff-config (server-shared/build-effective-rpc-config config subnet-runtime nil false)]
+        eff-config (incident/build-effective-rpc-config config subnet-runtime nil false)]
     (rpc-server-ctx/build-server-rpc-ctx
      (merge
       {:runtime-name "jvm"
        :config eff-config
-       :node-role (server-shared/resolve-server-node-role subnet-runtime config)
+       :node-role (incident/resolve-server-node-role subnet-runtime config)
        :trusted-socket-addr-default (:trusted-socket-addr config)
        :subnet-read-fn subnet-st-fn
        :rotation-registry-fn #(resolve-http-rot-reg subnet-runtime relay-atom nil config)
        :current-epoch-fn cur-ep-fn
        :now-ms-fn #(System/currentTimeMillis)
-       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+       :meter-step-fn #(rt-adapter/step-atom-pair! meter-atom %)
        :meter-read-fn #(deref meter-atom)
        :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
        :gw-sign-fn (or (:service-gateway-sign-fn config) (:service-gateway-sign-fn subnet-runtime))
@@ -1184,13 +1188,13 @@
        :hydrate-pointer-fn (when subnet-runtime
                              #(hydrate-jvm-pointer-target! subnet-runtime %1 %2 true))
        :public-blob-cids-fn (fn [inst meter-policy]
-                              (server-shared/effective-public-blob-cids
+                              (incident/effective-public-blob-cids
                                inst
                                (or (:public-blob-cids config) (:public-blob-cids meter-policy))
                                (:subnet-atom subnet-runtime)
                                #(read-jvm-config-blob-utf8 subnet-runtime %)))
        :directory-lookup-fn (fn [p _now-ms]
-                              (let [{:keys [candidates]} (server-shared/resolve-directory-lookup-candidates
+                              (let [{:keys [candidates]} (incident/resolve-directory-lookup-candidates
                                                           {:name (or (:name p) (get p "name"))
                                                            :domain (:domain p)
                                                            :nickname (:nickname p)
@@ -1205,13 +1209,13 @@
                                 (if desc
                                   {:ok? true :data {:descriptor desc}}
                                   {:ok? false :error :not-found})))
-       :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! config relay-atom)
+       :hmac-salt-fn #(incident/resolve-or-init-hmac-salt! config relay-atom)
        :dl-run-fn (fn [dl-req _cfg]
                     (locking dl-atom
-                      (server-shared/run-mode-b-datalog-step!
+                      (incident/run-mode-b-datalog-step!
                        dl-atom def-atom dl-req {:dl-key :datalog-conn})))
        :extra-ctx {:voucher-ledger-atom pl-atom}}
-      (server-shared/payment-ledger-ctx-opts pl-atom)))))
+      (incident/payment-ledger-ctx-opts pl-atom)))))
 
 (defonce ^:private upstream-validator-http-client
   (delay
@@ -1324,7 +1328,7 @@
 (defn- record-http-env2-metric!
   "Atomically applies a server Envelope v2 metric event to `relay-atom`, returning detailed outcome."
   [relay-atom ev pol]
-  (server-shared/step-atom-pair!
+  (rt-adapter/step-atom-pair!
    relay-atom
    (fn [st]
      (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics st) ev pol)]
@@ -1343,7 +1347,7 @@
            (let [replicated? (:replicated? rep-auth)
                  remote-ip (or (:request/remote-ip req) (:request/socket-remote-ip req) "127.0.0.1")
                  {:keys [envelope async-rpc?]}
-                 (server-shared/extract-relay-send-envelope
+                 (incident/extract-relay-send-envelope
                   {:content-type (first (get (:request/headers req) :header/content-type ""))
                    :body-bytes body-bytes
                    :first-byte (when (and body-bytes (pos? (alength ^bytes body-bytes))) (aget ^bytes body-bytes 0))
@@ -1414,11 +1418,11 @@
               (let [wait-ms (long (or parsed-wait 0))
                     now-ms (System/currentTimeMillis)
                     server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
-                    poll-event (assoc (server-shared/build-relay-poll-event parsed server-ep now-ms)
+                    poll-event (assoc (incident/build-relay-poll-event parsed server-ep now-ms)
                                       :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
-                  (send-http-json! exchange (server-shared/relay-auth-error-status (:error r)) (:response r))
+                  (send-http-json! exchange (incident/relay-auth-error-status (:error r)) (:response r))
                   (let [msgs (get-in r [:response "messages"] [])
                         bcasts (get-in r [:response "broadcasts"] [])
                         norm-pk (get-in r [:response "pubkey"] pubkey)]
@@ -1466,10 +1470,10 @@
             (if (:missing-query-pop? parsed)
               (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
               (let [server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
-                    ack-event (server-shared/build-relay-ack-event parsed server-ep (System/currentTimeMillis))
+                    ack-event (incident/build-relay-ack-event parsed server-ep (System/currentTimeMillis))
                     r (swap-state-result! relay-atom #(relay/reduce-relay % ack-event))]
                 (if-not (:ok? r)
-                  (send-http-json! exchange (server-shared/relay-auth-error-status (:error r)) (:response r))
+                  (send-http-json! exchange (incident/relay-auth-error-status (:error r)) (:response r))
                   (do
                     (when-not (:replicated? rep-auth) (replicate-relay-request! config "/relay/v1/ack" body-bytes))
                     (send-http-json! exchange 200 (:response r))))))))))))
@@ -1490,7 +1494,7 @@
              {:body-json (parse-http-json-bytes body-bytes)
               :query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
               :header-fn (make-http-header-lookup req)})
-            auth-ev (server-shared/evaluate-chain-state-auth!
+            auth-ev (incident/evaluate-chain-state-auth!
                      {:req-map {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
                       :def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
                       :config config
@@ -1538,7 +1542,7 @@
                                                    effective-pk
                                                    (or nonce (str (System/currentTimeMillis))))
                                                   (catch Exception _ []))
-                                        merged-snaps (server-shared/merge-cached-chain-state-snapshots v-snaps cached now-ms)]
+                                        merged-snaps (incident/merge-cached-chain-state-snapshots v-snaps cached now-ms)]
                                     (when (and chain-cache (seq v-snaps))
                                       (swap! chain-cache (fn [c]
                                                            (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
@@ -1552,7 +1556,7 @@
                               :else [])
                   burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
                   st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
-                  resp (server-shared/build-relay-chain-state-response
+                  resp (incident/build-relay-chain-state-response
                         {:pubkey (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
                          :snapshots snapshots
                          :min-signaling-burn burn-fl
@@ -1655,7 +1659,7 @@
         method (:request/method req)
         clean-path (str/replace path #"/+$" "")
         now-ms (System/currentTimeMillis)
-        {:keys [net-uri dir-path]} (server-shared/parse-directory-route clean-path (:network-uri config))]
+        {:keys [net-uri dir-path]} (incident/parse-directory-route clean-path (:network-uri config))]
     (cond
       (= method :POST)
       (if-not (and target-rt dir-path (hub-identity/valid-directory-path? dir-path))
@@ -1684,7 +1688,7 @@
                   (send-http-json! exchange (:status res) (:body res))))))))
 
       (or (= method :GET) (= method :HEAD))
-      (server-shared/execute-directory-get!
+      (incident/execute-directory-get!
        {:net-uri net-uri :dir-path dir-path
         :resolve-path! #(when target-rt (infra/resolve-path-blob! target-rt % now-ms))
         :extract-bytes-fn (fn [resolved]
@@ -1703,7 +1707,7 @@
 
 (defn- send-http-artifact-gate-rejected!
   [exchange target-rt kind gate]
-  (let [{:keys [status headers body diagnose]} (server-shared/build-artifact-gate-rejection kind gate)]
+  (let [{:keys [status headers body diagnose]} (incident/build-artifact-gate-rejection kind gate)]
     (when (and (:diagnostics-atom target-rt) diagnose)
       (swap! (:diagnostics-atom target-rt) update (:reason diagnose) inc0))
     (send-http-json! exchange status headers body)))
@@ -1766,7 +1770,7 @@
                     (if-not (:applied? sub-res)
                       (let [err-kw (or (:error sub-res) :put-blob-rejected)]
                         (when-let [da (:diagnostics-atom target-rt)] (swap! da update :http-blob-rejected inc0))
-                        (send-http-json! exchange (server-shared/classify-blob-put-error-status err-kw)
+                        (send-http-json! exchange (incident/classify-blob-put-error-status err-kw)
                                          {"ok" false "error" (name err-kw)}))
                       (send-http-json! exchange 200 {"ok" true "cid" (:blob/cid blob) "size_bytes" blob-len}))))})))
 
@@ -1799,7 +1803,7 @@
                                   :current-epoch 0 :enforce-read-acl? true}))
                   admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
                                     (:subnet kb-read-acl))
-                  pub-blob-cids (server-shared/effective-public-blob-cids
+                  pub-blob-cids (incident/effective-public-blob-cids
                                  inst (or (:public-blob-cids config) (:public-blob-cids meter-policy))
                                  (:subnet-atom target-rt) #(read-jvm-config-blob-utf8 target-rt %))
                   pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
@@ -1811,7 +1815,7 @@
                                  :rotation-registry rot-reg
                                  :public-blob-cids pub-blob-cids :current-epoch srv-ep :enforce-read-acl? true})
                   {:keys [enf-gate public-read-tier?]}
-                  (server-shared/evaluate-blob-get-enforcement
+                  (incident/evaluate-blob-get-enforcement
                    {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
                     :pub-blob-cids pub-blob-cids :pub-web-target? pub-web-target?
                     :matching-ptrs matching-ptrs :admitted-subnet admitted-kb-sub
@@ -1962,7 +1966,7 @@
                   q-str (str (or (get-in req [:request/uri :query]) ""))
                   wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))
                   env2-m (when relay-atom (:env2-metrics @relay-atom))
-                  env2-sz (server-shared/server-env2-metrics->statusz-map env2-m)
+                  env2-sz (incident/server-env2-metrics->statusz-map env2-m)
                   vst (when-let [sa (or (get-in subnet-runtime [:validator-node :state-atom])
                                         (:state-atom subnet-runtime)
                                         (get-in config [:validator-node :state-atom])
@@ -2179,7 +2183,7 @@
                 (let [backend-sock (Socket. ^String (:host backend-target) (int (:port backend-target)))
                       client-out (.getOutputStream client-sock)
                       backend-out (.getOutputStream backend-sock)
-                      hdr-end (or (server-shared/find-header-end-idx buf n) n)]
+                      hdr-end (or (incident/find-header-end-idx buf n) n)]
                   (.setTcpNoDelay client-sock true)
                   (.setTcpNoDelay backend-sock true)
                   (.write client-out (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" StandardCharsets/UTF_8))
@@ -2233,10 +2237,10 @@
                          merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
                      (cond-> base
                        (seq merged-pols) (assoc :subnet-policies merged-pols)))
-        server-root-atom (server-shared/init-atom-cursor!
+        server-root-atom (rt-adapter/init-atom-cursor!
                           default-http-runtime-atom
                           [:servers (java.util.UUID/randomUUID)]
-                          {:shell (infra/init-shell-state :http-shell)
+                          {:shell (core-infra/init-shell-state :http-shell)
                            :forwarded-ips {}
                            :relay (when-not (:relay-atom config) (relay/init-relay-state relay-opts))
                            :relay-waiters {}
@@ -2249,18 +2253,18 @@
                                      {:capacity 100.0
                                       :refill-per-sec 20.0
                                       :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)})})
-        shell-atom (server-shared/make-atom-cursor server-root-atom [:shell])
+        shell-atom (rt-adapter/make-atom-cursor server-root-atom [:shell])
         _ (infra/apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         bind-ip (get-in config [:http :bind-ip] "0.0.0.0")
         http-port (int (get-in config [:http :http-port] 80))
         https-port (int (get-in config [:http :https-port] 443))
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)
-        forwarded-ips-atom (server-shared/make-atom-cursor server-root-atom [:forwarded-ips])
-        relay-atom (or (:relay-atom config) (server-shared/make-atom-cursor server-root-atom [:relay]))
-        relay-waiters-atom (or (:relay-waiters-atom config) (server-shared/make-atom-cursor server-root-atom [:relay-waiters]))
-        cas-retry-atom (server-shared/make-atom-cursor server-root-atom [:cas-retry])
-        state-root-atom (server-shared/init-atom-cursor!
+        forwarded-ips-atom (rt-adapter/make-atom-cursor server-root-atom [:forwarded-ips])
+        relay-atom (or (:relay-atom config) (rt-adapter/make-atom-cursor server-root-atom [:relay]))
+        relay-waiters-atom (or (:relay-waiters-atom config) (rt-adapter/make-atom-cursor server-root-atom [:relay-waiters]))
+        cas-retry-atom (rt-adapter/make-atom-cursor server-root-atom [:cas-retry])
+        state-root-atom (rt-adapter/init-atom-cursor!
                          server-root-atom
                          [:state-root]
                          (reduce (fn [r spec]
@@ -2281,7 +2285,7 @@
                                    :registry/reaper {:on-shutdown true}
                                    :registry/destroy! (fn [_] nil)}]))
         val-bootstrap (infra/resolve-validator-bootstrap (or (:validator-bootstrap config) (when subnet-runtime (:validator-bootstrap subnet-runtime))))
-        bridge-conn-atom (server-shared/make-atom-cursor server-root-atom [:bridge-conn])
+        bridge-conn-atom (rt-adapter/make-atom-cursor server-root-atom [:bridge-conn])
         on-bridge-msg (fn [payload]
                         (server-shared/handle-colocated-bridge-msg!
                          {:payload payload
@@ -2309,7 +2313,7 @@
                               (swap! relay-atom update :env2-metrics server-shared/record-server-env2-metric me))
                             (when-let [d (:diagnose w-res)]
                               (infra/apply-shell-event! shell-atom d))
-                            (core-mesh/encode-agent-envelope-wire (:envelope w-res))))
+                            (env2/encode-agent-envelope-wire (:envelope w-res))))
         connect-bridge! (fn []
                           (when-let [colocated-val (:validator-node subnet-runtime)]
                             (when-let [acs (:agent-conns colocated-val)]
@@ -2335,7 +2339,7 @@
                                                                  :candidates [{:node-id "node1" :price 100}]
                                                                  :price 100 :price-max 100 :epoch cur-ep}
                                                                 cur-ep)]
-                                      (ln-shared/send-all-envelopes! (:send-fn c) [wire]))
+                                      (light-rt/send-all-envelopes! (:send-fn c) [wire]))
                                     (catch Exception _ nil))
                                   c))
                               (catch Exception _ nil))))
@@ -2378,10 +2382,10 @@
                                                                      (when (:ok? c) c))
                                                                    (connect-bridge!)))]
                                              (when active-conn
-                                               (let [sent-res (ln-shared/send-all-envelopes! (:send-fn active-conn) [payload-to-send])]
+                                               (let [sent-res (light-rt/send-all-envelopes! (:send-fn active-conn) [payload-to-send])]
                                                  (when-not (pos? (long (or (:sent sent-res) 0)))
                                                    (when-let [reconn (connect-bridge!)]
-                                                     (ln-shared/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
+                                                     (light-rt/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
                                            (catch Exception _ nil))))))
         default-agent-forwarder (when (and (nil? (:on-agent-forward config))
                                            (:validator-node subnet-runtime))
@@ -2393,8 +2397,8 @@
                                                  (try
                                                    (mesh/forward-relay-agent-effect! acs eff)
                                                    (catch Exception _ nil)))))))
-        relay-chain-state-cache (or (:relay-chain-state-cache config) (server-shared/make-atom-cursor server-root-atom [:relay-chain-state-cache]))
-        faucet-atom (or (:faucet-atom config) (server-shared/make-atom-cursor server-root-atom [:faucet]))
+        relay-chain-state-cache (or (:relay-chain-state-cache config) (rt-adapter/make-atom-cursor server-root-atom [:relay-chain-state-cache]))
+        faucet-atom (or (:faucet-atom config) (rt-adapter/make-atom-cursor server-root-atom [:faucet]))
         effective-config (cond-> (assoc config :relay-chain-state-cache relay-chain-state-cache :faucet-atom faucet-atom)
                            default-forwarder (assoc :on-relay-forward default-forwarder)
                            default-agent-forwarder (assoc :on-agent-forward default-agent-forwarder))
@@ -2406,7 +2410,7 @@
                      ^Runnable
                      (fn []
                        (connect-bridge!))))
-        limiter-atom (server-shared/make-atom-cursor server-root-atom [:limiter])]
+        limiter-atom (rt-adapter/make-atom-cursor server-root-atom [:limiter])]
     (try
       (let [https-server (HttpsServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
             _ (.setHttpsConfigurator https-server (make-https-configurator (:ssl-context-atom tls-manager)))
@@ -2515,7 +2519,7 @@
    `0600` (`rw-------`) `<state-dir>/rpc-receipts.wal.edn` and calls `FileChannel/.force(true)`
    (`fsync`) before returning. Fails closed loudly if `state-dir` is blank (Axiom M1)."
   [state-dir effects]
-  (when-let [payload (server-shared/format-service-gateway-wal-payload state-dir effects)]
+  (when-let [payload (incident/format-service-gateway-wal-payload state-dir effects)]
     (let [dir (io/file state-dir)
           _ (.mkdirs dir)
           f (io/file dir "rpc-receipts.wal.edn")

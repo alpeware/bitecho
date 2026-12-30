@@ -1,21 +1,22 @@
 (ns bitecho.mcp-bridge-test
   "Strict TDD generative, fail-closed, and CLJS integration tests for Browser Narrow
    Capability-Gated MCP App Bridge (`FEAT-BROWSER-MCP-APP-BRIDGE`, Rules 1-6)."
-  (:require #?(:clj [clojure.java.io :as io])
-            #?(:cljs [bitecho.basalt.core :as basalt])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.core.data :as data])
-            #?(:cljs [bitecho.crypto :as crypto])
-            #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [goog.object :as gobj])
-            [bitecho.light-node.mcp-bridge :as bridge]
+  (:require [bitecho.light-node.mcp-bridge :as bridge]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing] #?@(:cljs [:include-macros true])]
             [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.java.io :as io])
+            #?@(:cljs [[bitecho.basalt.core :as basalt]
+                       [bitecho.browser-cli :as browser-cli]
+                       [bitecho.browser-main :as browser-main]
+                       [bitecho.core.data :as data]
+                       [bitecho.crypto :as crypto]
+                       [bitecho.fressian :as fressian]
+                       [goog.object :as gobj]]))
   #?(:cljs (:require-macros [cljs.test :refer [async]])))
 
 (deftest prop-bridge-origin-fail-closed-test
@@ -415,7 +416,7 @@
                                              :pointer/target cid
                                              :pointer/seq 1}})
              orig-fetch (gobj/get js/globalThis "fetch")
-             orig-node @browser-main/active-node-atom
+             orig-node @browser-cli/active-node-atom
              fetched-urls (atom [])
              posted-bc (atom [])
              bc-instances (atom [])
@@ -447,11 +448,11 @@
                                                            i))
                              "selfOrigin" "https://bitecho.org"
                              "ignoreActiveNodeCheck" true})]
-         (reset! browser-main/active-node-atom (atom {:light-state {:subnet-id "bitecho.org/dev"
-                                                                    :blobs {}
-                                                                    :pointers {}
-                                                                    :diagnostics {}}
-                                                      :relay-url "https://bitecho.org"}))
+         (reset! browser-cli/active-node-atom (atom {:light-state {:subnet-id "bitecho.org/dev"
+                                                                   :blobs {}
+                                                                   :pointers {}
+                                                                   :diagnostics {}}
+                                                     :relay-url "https://bitecho.org"}))
          (gobj/set js/globalThis "fetch"
                    (fn [url & _]
                      (let [u (str url)]
@@ -541,7 +542,7 @@
                          ((gobj/get leak-ctrl "close"))
                          ((gobj/get bc-ctrl "close"))
                          (gobj/set js/globalThis "fetch" orig-fetch)
-                         (reset! browser-main/active-node-atom orig-node)
+                         (reset! browser-cli/active-node-atom orig-node)
                          (done))))
                    120)))))))
 
@@ -653,7 +654,7 @@
    (deftest test-cljs-bridge-loopback-and-scoped-bc-reply
      (testing "CLJS bridge isolates replies on reply_channel (0 shared-bus leakage) and blocks loopback base_url from non-loopback selfOrigin"
        (let [orig-fetch (gobj/get js/globalThis "fetch")
-             orig-node @browser-main/active-node-atom
+             orig-node @browser-cli/active-node-atom
              fetched-urls (atom [])
              posted-by-ch (atom {})
              closed-chs (atom [])
@@ -705,11 +706,11 @@
                       #js {"broadcastChannelFactory" lb-factory
                            "selfOrigin" "https://bitecho.org"})
              lb-bc (get @lb-instances "bitecho-mcp-v1")]
-         (reset! browser-main/active-node-atom (atom {:light-state {:subnet-id "bitecho.org/dev"
-                                                                    :blobs {}
-                                                                    :pointers {}
-                                                                    :diagnostics {}}
-                                                      :relay-url "https://bitecho.org"}))
+         (reset! browser-cli/active-node-atom (atom {:light-state {:subnet-id "bitecho.org/dev"
+                                                                   :blobs {}
+                                                                   :pointers {}
+                                                                   :diagnostics {}}
+                                                     :relay-url "https://bitecho.org"}))
          (gobj/set js/globalThis "fetch"
                    (fn [url & _]
                      (swap! fetched-urls conj (str url))
@@ -769,7 +770,7 @@
                        ((gobj/get strict-ctrl "close"))
                        ((gobj/get bc-ctrl "close"))
                        (gobj/set js/globalThis "fetch" orig-fetch)
-                       (reset! browser-main/active-node-atom orig-node)
+                       (reset! browser-cli/active-node-atom orig-node)
                        (done))))
                  100))))))
 
@@ -885,7 +886,7 @@
       (is (= :artifact-cid-mismatch (:error bad-launch)))
       (is (true? (:ok? ok-launch)))
       (let [ms (bridge/build-artifact-app-mount-spec {:allowed-peers ["p1"]} (:art-chk ok-launch) "nonce-1")]
-        (is (= "nonce-1" (get-in ms [:mount-opts :mountNonce])))
+        (is (= "nonce-1" (-> ms :mount-opts :mountNonce)))
         (is (= "allow-scripts" (get-in ms [:result-extras "sandbox"]))))
       (is (str/includes? (:title-text (bridge/grant-modal-spec :paid-mutation "details")) "ONE-SHOT"))
       (is (str/includes? (:title-text (bridge/grant-modal-spec :mutation "details")) "MUTATION"))

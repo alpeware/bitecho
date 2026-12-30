@@ -9,22 +9,23 @@
         (`SHA-256 == total_sha256`) via both CID and path fetches and `artifact-get`.
      3. Missing or corrupt chunks fail closed with counted `:diagnose` and NEVER return the
         raw 548 B JSON manifest."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [async deftest is testing]])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.core.data :as data])
-            #?(:cljs [bitecho.crypto :as crypto])
-            #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [bitecho.hub.persistence :as hub-pers])
-            #?(:cljs [bitecho.storage.chunk-constants :as chunk-const])
-            #?(:cljs [goog.object :as gobj])
-            [bitecho.browser-cli :as browser-cli]
+  (:require [bitecho.browser-cli :as browser-cli]
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
             [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:cljs [[bitecho.browser-main :as browser-main]
+                       [bitecho.core.data :as data]
+                       [bitecho.crypto :as crypto]
+                       [bitecho.fressian :as fressian]
+                       [bitecho.hub.persistence :as hub-pers]
+                       [bitecho.shell.browser-shell :as browser-shell]
+                       [bitecho.storage.chunk-constants :as chunk-const]
+                       [goog.object :as gobj]])))
 
 (def ^:private gen-hex64
   (gen/fmap #(apply str %)
@@ -251,10 +252,10 @@
                                 (make-mock-bytes-response (get (:blob-store fixture) matched-cid) "application/octet-stream")
                                 (js/Promise.resolve #js {:ok false :status 404})))))))
                 (-> ;; Step 1: Single-chunk blob (<= 192 KiB) is unaffected
-                 (browser-main/get-artifact-v1 {"cid" small-cid
-                                                "baseUrl" base-url
-                                                "preferStorageRpc" false
-                                                "nodeAtom" na})
+                 (browser-shell/get-artifact-v1 {"cid" small-cid
+                                                 "baseUrl" base-url
+                                                 "preferStorageRpc" false
+                                                 "nodeAtom" na})
                  (.then (fn [res-small]
                           (is (true? (gobj/get res-small "ok")))
                           (is (= small-cid (gobj/get res-small "cid")))
@@ -263,11 +264,11 @@
                             (is (= 4096 (.-length bs)))
                             (is (= small-cid (crypto/sha256-hex bs))))
                         ;; Step 2: 220 KiB BIP-017a chunked manifest by CID
-                          (browser-main/get-artifact-v1 {"cid" manifest-blob-cid
-                                                         "subnet" subnet
-                                                         "baseUrl" base-url
-                                                         "preferStorageRpc" false
-                                                         "nodeAtom" na})))
+                          (browser-shell/get-artifact-v1 {"cid" manifest-blob-cid
+                                                          "subnet" subnet
+                                                          "baseUrl" base-url
+                                                          "preferStorageRpc" false
+                                                          "nodeAtom" na})))
                  (.then (fn [res-big]
                           (is (true? (gobj/get res-big "ok")) (js/JSON.stringify res-big))
                           (is (true? (gobj/get res-big "chunked")))
@@ -281,11 +282,11 @@
                             (is (= big-size (.-length bs)))
                             (is (= (:total-sha fixture) (crypto/sha256-hex bs))))
                         ;; Step 3: 220 KiB BIP-017a chunked manifest by path
-                          (browser-main/get-artifact-v1 {"subnet" subnet
-                                                         "path" artifact-path
-                                                         "baseUrl" base-url
-                                                         "preferStorageRpc" false
-                                                         "nodeAtom" na})))
+                          (browser-shell/get-artifact-v1 {"subnet" subnet
+                                                          "path" artifact-path
+                                                          "baseUrl" base-url
+                                                          "preferStorageRpc" false
+                                                          "nodeAtom" na})))
                  (.then (fn [res-path]
                           (is (true? (gobj/get res-path "ok")) (js/JSON.stringify res-path))
                           (is (true? (gobj/get res-path "chunked")))
@@ -304,11 +305,11 @@
                           (is (str/starts-with? (str (gobj/get res-ctl "text")) "{:actor :axiom"))
                         ;; Step 5: Missing chunk fails closed (NEVER returns raw manifest JSON)
                           (reset! chunk1-mode :missing)
-                          (browser-main/get-artifact-v1 {"cid" manifest-blob-cid
-                                                         "subnet" subnet
-                                                         "baseUrl" base-url
-                                                         "preferStorageRpc" false
-                                                         "nodeAtom" na})))
+                          (browser-shell/get-artifact-v1 {"cid" manifest-blob-cid
+                                                          "subnet" subnet
+                                                          "baseUrl" base-url
+                                                          "preferStorageRpc" false
+                                                          "nodeAtom" na})))
                  (.then (fn [res-missing]
                           (is (false? (gobj/get res-missing "ok")))
                           (is (nil? (gobj/get res-missing "bytes")))
@@ -317,11 +318,11 @@
                           (is (pos? (long (get-in @na [:conn :diagnostics :chunk-fetch-failed] 0))))
                         ;; Step 6: Corrupt chunk fails closed (NEVER returns raw manifest JSON)
                           (reset! chunk1-mode :corrupt)
-                          (browser-main/get-artifact-v1 {"cid" manifest-blob-cid
-                                                         "subnet" subnet
-                                                         "baseUrl" base-url
-                                                         "preferStorageRpc" false
-                                                         "nodeAtom" na})))
+                          (browser-shell/get-artifact-v1 {"cid" manifest-blob-cid
+                                                          "subnet" subnet
+                                                          "baseUrl" base-url
+                                                          "preferStorageRpc" false
+                                                          "nodeAtom" na})))
                  (.then (fn [res-corrupt]
                           (is (false? (gobj/get res-corrupt "ok")))
                           (is (nil? (gobj/get res-corrupt "bytes")))

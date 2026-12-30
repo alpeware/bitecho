@@ -101,7 +101,7 @@
 
 (defn- non-blank?
   [s]
-  (and (string? s) (not (str/blank? s))))
+  (schema/non-blank-str? s))
 
 (defn- assoc-some
   [m & kvs]

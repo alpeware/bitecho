@@ -6,7 +6,6 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -15,11 +14,9 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
@@ -27,31 +24,36 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.http :as http])
-            #?(:clj [bitecho.shell.identity :as jvm-id])
-            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:clj [bitecho.shell.updater :as jvm-updater])
             [bitecho.state.root :as sroot]
-            #?(:clj [bitecho.state.root-manifest :as root-manifest])
             [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.data.json :as json])
-            #?(:clj [clojure.edn :as edn])
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
+                      [bitecho.shell.http :as http]
+                      [bitecho.shell.identity :as jvm-id]
+                      [bitecho.shell.light-node :as jvm-ln]
+                      [bitecho.shell.updater :as jvm-updater]
+                      [bitecho.state.root-manifest :as root-manifest]
+                      [clojure.data.json :as json]
+                      [clojure.edn :as edn]
+                      [clojure.java.io :as io]
+                      [clojure.java.shell :as sh]])
+            #?(:cljs [bitecho.full-node-main :as full-node-main]))
   #?(:clj (:import [com.sun.net.httpserver HttpHandler HttpServer]
                    [java.net InetSocketAddress]
                    [java.nio.charset StandardCharsets]
@@ -160,7 +162,7 @@
     (testing "Valid Mode B response passes all 8 invariants and advances durable floors"
       (let [res (cap-dl/verify-mode-b-response query response ctx)]
         (is (true? (:ok? res)) (pr-str res))
-        (is (= 100 (get-in res [:mode-b-floors :pointer-floor])))
+        (is (= 100 (-> res :mode-b-floors :pointer-floor)))
         (is (= {:leader-term 1 :seq 5 :floor-epoch 100 :pointer-cid blob-cid}
                (get-in res [:mode-b-floors :known-head-floors [subnet-id path]])))))
 
@@ -270,8 +272,8 @@
                   (fn [st cmd]
                     (let [cur-gen (:generation st)
                           now-ms (:now-ms st)
-                          running-sids (vec (keep (fn [[sid s]] (when (= :running (:status s)) sid)) (get-in st [:datalog :in-flight])))
-                          reaping-sids (vec (keep (fn [[sid s]] (when (= :reaping (:status s)) sid)) (get-in st [:datalog :in-flight])))
+                          running-sids (vec (keep (fn [[sid s]] (when (= :running (:status s)) sid)) (-> st :datalog :in-flight)))
+                          reaping-sids (vec (keep (fn [[sid s]] (when (= :reaping (:status s)) sid)) (-> st :datalog :in-flight)))
                           ev (case cmd
                                :start {:type :start-session :session-id (str "s-" (:next-id st)) :proof-bytes 1024 :unsealed-bytes 2048 :now-ms now-ms}
                                :tick {:type :logical-tick :generation cur-gen :now-ms (+ now-ms 100)}
@@ -286,13 +288,13 @@
                       st'))
                   init-st
                   cmds)
-                 in-flight (get-in final-st [:datalog :in-flight])
+                 in-flight (-> final-st :datalog :in-flight)
                  expected-slots (count in-flight)
                  expected-proof (reduce + 0 (map :proof-bytes (vals in-flight)))
                  expected-unsealed (reduce + 0 (map :unsealed-bytes (vals in-flight)))]
-             (and (= expected-slots (get-in final-st [:datalog :active-slots]))
-                  (= expected-proof (get-in final-st [:datalog :used-proof-bytes]))
-                  (= expected-unsealed (get-in final-st [:datalog :used-unsealed-bytes]))
+             (and (= expected-slots (-> final-st :datalog :active-slots))
+                  (= expected-proof (-> final-st :datalog :used-proof-bytes))
+                  (= expected-unsealed (-> final-st :datalog :used-unsealed-bytes))
                   (<= expected-slots 4)
                   (>= (:generation final-st) 1))))
           res (tc/quick-check 50 prop-fn)]
@@ -309,12 +311,12 @@
         (is (some #(and (= :fx/exec (:fx/type %))
                         (= :cancel-datalog-session (:op %)))
                   fx-bump))
-        (is (= 1 (get-in st2 [:datalog :active-slots])) "Slot MUST remain pinned while :reaping")
+        (is (= 1 (-> st2 :datalog :active-slots)) "Slot MUST remain pinned while :reaping")
         (is (some #(= :datalog-reaper-wedged (:code %)) fx-wedge))
-        (is (= 1 (get-in st3 [:datalog :active-slots])) "Slot MUST remain pinned even when :datalog-reaper-wedged")
-        (is (= 0 (get-in st4 [:datalog :active-slots])) "Slot released ONLY on :datalog-worker-halted")
+        (is (= 1 (-> st3 :datalog :active-slots)) "Slot MUST remain pinned even when :datalog-reaper-wedged")
+        (is (= 0 (-> st4 :datalog :active-slots)) "Slot released ONLY on :datalog-worker-halted")
         (is (some #(and (= :rpc-eval-timeout (:code %)) (= 0 (:charged-ech %))) fx-to))
-        (is (= 0 (get-in st6 [:datalog :active-slots])))))))
+        (is (= 0 (-> st6 :datalog :active-slots)))))))
 
 (deftest s-bip050-r4-validator-isolation-and-limit-ceilings-test
   (testing "Validators fail closed on :protocol/datalog mount and limit ceilings cannot be relaxed without re-consent"
@@ -451,10 +453,10 @@
           [st4 fx-w2] (cap-dl/transition st3 {:type :logical-tick :generation (:generation st3) :now-ms 8000})]
       (is (= :stale-logical-tick-ignored (get-in fx-fut [0 :code])))
       (is (= :stale-datalog-worker-callback-ignored (get-in fx-stale-to [0 :code])))
-      (is (= 1 (get-in st-stale-to [:datalog :active-slots])))
+      (is (= 1 (-> st-stale-to :datalog :active-slots)))
       (is (= 1 (count (filter #(= :datalog-reaper-wedged (:code %)) fx-w1))))
       (is (= 0 (count (filter #(= :datalog-reaper-wedged (:code %)) fx-w2))))
-      (is (= 1 (get-in st4 [:datalog :active-slots])))
+      (is (= 1 (-> st4 :datalog :active-slots)))
       (is (= (:generation st0) (:generation st-fut))))))
 
 ;; =============================================================================
@@ -1217,7 +1219,7 @@
                :target-epoch 313206}
           kp1 (get-in fx [:entries 1 :kp])
           shared-sybil (make-candidate-entry kp1 "op-sybil-1" "ctrl-sybil-1"
-                                             (get-in c0 [:bond-proof :escrow-cid])
+                                             (-> c0 :bond-proof :escrow-cid)
                                              313200 313360)
           pool-sybil-res (witness/build-verified-candidate-pool [c0 shared-sybil] ctx)
           comm-kp (make-ed-kp "comm-1")
@@ -1233,14 +1235,14 @@
                                                 :pubkey (:pub-hex comm-kp)
                                                 :roles #{:relay}
                                                 :epoch 313206}]})
-          low-bond-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :amount 500)
-          bad-sink-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :receiver (:pub-hex (get-in fx [:entries 0 :kp])))
-          bad-puzzle-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :puzzle-hash (apply str (repeat 64 "f")))
-          short-expiry-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :expires-epoch 313300)]
+          low-bond-esc (assoc (first (vals (-> fx :chain-snapshot :escrows))) :amount 500)
+          bad-sink-esc (assoc (first (vals (-> fx :chain-snapshot :escrows))) :receiver (:pub-hex (get-in fx [:entries 0 :kp])))
+          bad-puzzle-esc (assoc (first (vals (-> fx :chain-snapshot :escrows))) :puzzle-hash (apply str (repeat 64 "f")))
+          short-expiry-esc (assoc (first (vals (-> fx :chain-snapshot :escrows))) :expires-epoch 313300)]
       (is (= :witness-escrow-already-bound (:error pool-sybil-res)))
       (is (= :witness-commercial-conflict (:error comm-res)))
       (doseq [bad-esc [low-bond-esc bad-sink-esc bad-puzzle-esc short-expiry-esc]]
-        (let [ecid (get-in c0 [:bond-proof :escrow-cid])
+        (let [ecid (-> c0 :bond-proof :escrow-cid)
               r (witness/verify-witness-candidate
                  c0
                  {:chain-snapshot {:escrows {ecid bad-esc}}
@@ -1336,7 +1338,7 @@
                      :committee-epoch 1
                      :prev-descriptor-cid nil
                      :epoch-finalized 313200
-                     :qc-hash (get-in fx [:final-qc :qc-hash])
+                     :qc-hash (-> fx :final-qc :qc-hash)
                      :candidate-pool-cid (:candidate-pool-cid elected)
                      :not-before-epoch 313203
                      :epoch-effective 313206
@@ -1426,7 +1428,7 @@
                        :committee-epoch 2
                        :prev-descriptor-cid (:descriptor-cid d1)
                        :epoch-finalized 313221
-                       :qc-hash (get-in fx [:final-qc :qc-hash])
+                       :qc-hash (-> fx :final-qc :qc-hash)
                        :candidate-pool-cid (:candidate-pool-cid d1)
                        :not-before-epoch 313222
                        :epoch-effective 313222
@@ -1472,7 +1474,7 @@
                                    :committee-epoch 2
                                    :prev-descriptor-cid (:descriptor-cid d1)
                                    :epoch-finalized 313221
-                                   :qc-hash (get-in fx [:final-qc :qc-hash])
+                                   :qc-hash (-> fx :final-qc :qc-hash)
                                    :candidate-pool-cid (:candidate-pool-cid elected)
                                    :not-before-epoch 313224
                                    :epoch-effective 313225
@@ -1494,11 +1496,11 @@
                                  (:descriptor-cid d2-sched)
                                  (:descriptor-cid d2-sched-alt))]
           (is (true? (:ok? fork-ej-wins)) (pr-str fork-ej-wins))
-          (is (= (:descriptor-cid d2-eject) (get-in fork-ej-wins [:winner :descriptor-cid])))
+          (is (= (:descriptor-cid d2-eject) (-> fork-ej-wins :winner :descriptor-cid)))
           (is (>= (count (:equivocation-proofs fork-ej-wins)) 3) "2*t - K overlapping signers exposed automatically")
           (is (every? #(true? (:ok? (witness/verify-equivocation-proof % {:committee (:committee d1)})))
                       (:equivocation-proofs fork-ej-wins)))
-          (is (= expected-min-cid (get-in fork-same-kind [:winner :descriptor-cid]))))))))
+          (is (= expected-min-cid (-> fork-same-kind :winner :descriptor-cid))))))))
 
 (deftest s-bip050-r3-governance-activation-sunset-and-pqc-budget-test
   (testing "Axiom L2 + L1: params/witness-election governance validation, sunset trigger, & <= 4.5 ms 4-of-5 ML-DSA-65 batch gate"
@@ -1554,7 +1556,7 @@
                :committee-epoch 1
                :prev-descriptor-cid nil
                :epoch-finalized 313200
-               :qc-hash (get-in fx-pqc [:final-qc :qc-hash])
+               :qc-hash (-> fx-pqc :final-qc :qc-hash)
                :candidate-pool-cid (:candidate-pool-cid elected)
                :not-before-epoch 313203
                :epoch-effective 313206
@@ -1614,7 +1616,7 @@
           eligible (:pool pool-res)
           unverified-sigs-qc {:source :validator
                               :epoch 313200
-                              :qc-hash (get-in fx [:final-qc :qc-hash])
+                              :qc-hash (-> fx :final-qc :qc-hash)
                               :signatures [{:pubkey "aa" :sig "bb"}]}
           false-sigs-qc (assoc unverified-sigs-qc :verified? false)
           elect-unverified (witness/derive-elected-witness-committee
@@ -1853,10 +1855,10 @@
           [c-after-settle _] (cap-dl/transition c-p1-3 {:type :datalog-settle :session-id "a1-1" :generation 1})]
       (is (= :datalog-principal-session-limit (:code (first fx-dup))))
       (is (= :datalog-anon-budget-exhausted (:code (first fx-anon5))))
-      (is (= 4 (get-in c-anon5 [:datalog :anon-active-slots])))
-      (is (= 6 (get-in c6 [:datalog :active-slots])))
+      (is (= 4 (-> c-anon5 :datalog :anon-active-slots)))
+      (is (= 6 (-> c6 :datalog :active-slots)))
       (is (= :datalog-principal-session-limit (:code (first fx-p1-3))))
-      (is (= 3 (get-in c-after-settle [:datalog :anon-active-slots])))
+      (is (= 3 (-> c-after-settle :datalog :anon-active-slots)))
       (is (nil? (get-in c-after-settle [:datalog :principal-counts a1-key])))))
 
   (testing "Axiom 2678 L1: :eval-timeout enforces cooldown & debits actual fuel"
@@ -1868,9 +1870,9 @@
       (is (= 144 (:charged-ech (first fx-to))))
       (is (= 400 (:actual-fuel-used (first fx-to))))
       (is (= :datalog-principal-cooldown (:code (first fx-cool))))
-      (is (= 0 (get-in c3 [:datalog :active-slots])))
+      (is (= 0 (-> c3 :datalog :active-slots)))
       (is (empty? fx-ok))
-      (is (= 1 (get-in c4 [:datalog :active-slots]))))))
+      (is (= 1 (-> c4 :datalog :active-slots))))))
 
 (deftest mode-b-configurable-100-ech-fee-and-require-paid-test
   (testing "Generative invariant: datalog-scan-ech-cost flat-fee mode vs default free tier"
@@ -1995,7 +1997,7 @@
       (is (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))
 
       (is (true? (:ok? r-paid-empty)) (pr-str r-paid-empty))
-      (is (= 0 (get-in r-paid-empty [:data :fuel-used])))
+      (is (= 0 (-> r-paid-empty :data :fuel-used)))
       (is (= 100 (:charged-ech r-paid-empty)))))
 
   #?(:clj
@@ -2023,8 +2025,8 @@
              r-unpaid (rpc/try-dispatch-relay-rpc-envelope raw-env paid-ctx)]
          (is (true? (:handled? r-unpaid)))
          (is (= 402 (:status r-unpaid)))
-         (is (false? (get-in r-unpaid [:rpc-res :ok?])) (pr-str r-unpaid))
-         (is (= :storage-voucher-insufficient (get-in r-unpaid [:rpc-res :error])))))))
+         (is (false? (-> r-unpaid :rpc-res :ok?)) (pr-str r-unpaid))
+         (is (= :storage-voucher-insufficient (-> r-unpaid :rpc-res :error)))))))
 
 (deftest w2-2-measured-scan-step-abort-at-256-and-server-mode-b-test
   (testing "Unpaid public scan aborts strictly at 256 scanned tuples regardless of sparse match count"
@@ -2070,7 +2072,7 @@
                q (:data r-paid)
                {:trusted-root-anchors (:anchors fix)
                 :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
-                :chain-state-qc (get-in r-paid [:data :chain-state-qc])
+                :chain-state-qc (-> r-paid :data :chain-state-qc)
                 :generation 1
                 :local-clock-ms 1797700001000})]
       (is (false? (:ok? r-val)))
@@ -2112,7 +2114,7 @@
              r-ok (rpc/try-dispatch-relay-rpc-envelope raw-env rel-ctx)
              ver (cap-dl/verify-mode-b-response
                   {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}
-                  (get-in r-ok [:rpc-res :data])
+                  (-> r-ok :rpc-res :data)
                   {:trusted-root-anchors (:anchors fix)
                    :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
                    :chain-state-qc (:qc fix)
@@ -2120,10 +2122,10 @@
                    :local-clock-ms 1797700001000})]
          (is (true? (:handled? r-val)))
          (is (= 403 (:status r-val)))
-         (is (= :validator-forbidden-capability (get-in r-val [:rpc-res :error])))
+         (is (= :validator-forbidden-capability (-> r-val :rpc-res :error)))
          (is (true? (:handled? r-ok)))
          (is (= 200 (:status r-ok)))
-         (is (true? (get-in r-ok [:rpc-res :ok?])))
+         (is (true? (-> r-ok :rpc-res :ok?)))
          (is (true? (:ok? ver)) (pr-str ver)))))
 
   #?(:clj
@@ -2257,8 +2259,8 @@
                             {:release-generation 5 :pointer-floor 200 :known-head-floors {}}
                             3
                             {:lkg-recovery? false})
-          [_ deploy-fx] (deploy/reduce-light-update-tick
-                         (-> (deploy/init-light-updater-state {:node-id "n1" :current-version "0.23.16"})
+          [_ deploy-fx] (sroot/reduce-light-update-tick
+                         (-> (sroot/init-light-updater-state {:node-id "n1" :current-version "0.23.16"})
                              (assoc :phase :health-checking
                                     :generation 1
                                     :persisted-floor-generation 5
@@ -2267,7 +2269,7 @@
                          {:type :health-check-result :healthy? false :generation 1})]
       (is (true? (:ok? seeded)))
       (is (= :missing-floors (:action seeded)))
-      (is (= 5 (get-in seeded [:floors :release-generation])))
+      (is (= 5 (-> seeded :floors :release-generation)))
       (is (false? (:ok? rollback-blocked)))
       (is (true? (:halt-crash-loop? rollback-blocked)))
       (is (= :mode-b-lkg-rollback-blocked (get-in rollback-blocked [:effects 0 :code])))
@@ -2282,14 +2284,14 @@
           rpc-out (atom nil)
           st-atom (atom (assoc (:state hyd) :pubkey-hex (:pub-hex kp-client) :privkey-bytes (:private kp-client)))]
       (is (true? (:ok? hyd)))
-      (is (nil? (get-in hyd [:state :mode-b-floors])))
-      (ln-shared/storage-rpc-datalog-query!
+      (is (nil? (-> hyd :state :mode-b-floors)))
+      (conn-core/storage-rpc-datalog-query!
        st-atom
        {:datalog {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}}
        (merge id {:transport :wire})
        {:send-wire-rpc! (fn [wire-bytes _req cb]
                           (let [env (fressian/decode-wire wire-bytes)
-                                unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
+                                unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed env))]
                             (cb {:ok? true
                                  :rpc-res (rpc/make-rpc-res (:req-id unwrapped)
                                                             true
@@ -2314,7 +2316,7 @@
                                                                   :floor-epoch 180
                                                                   :pointer-floor 180
                                                                   :known-head-floors {}})
-             _ (jvm-ln/save-light-state! state-file high-gen-state)
+             _ (jvm-shell/save-light-state! state-file high-gen-state)
              _ (spit marker-file "lkg-recovery\n")
              ;; 0644 unhygienic marker must fail closed and leave both state and marker intact
              _ (Files/setPosixFilePermissions (.toPath marker-file)
@@ -2341,8 +2343,8 @@
          (is (true? (:ok? r-ok)) (pr-str r-ok))
          (is (= [:write-state-fsync :unlink-marker] @op-log))
          (is (not (.exists marker-file)))
-         (is (= 4 (get-in reloaded [:mode-b-floors :release-generation])))
-         (is (= 112 (get-in reloaded [:mode-b-floors :pointer-floor])))))))
+         (is (= 4 (-> reloaded :mode-b-floors :release-generation)))
+         (is (= 112 (-> reloaded :mode-b-floors :pointer-floor)))))))
 
 (deftest datalog-rpc-malformed-query-never-crashes-test
   (testing "BUG-DATALOG-RPC-NON-COLL-QUERY-CRASH: generative malformed/non-coll wire queries fail closed without throwing"
@@ -2390,8 +2392,8 @@
              out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
          (is (true? (:handled? out)))
          (is (= 400 (:status out)))
-         (is (false? (get-in out [:rpc-res :ok?])))
-         (is (= :invalid-datalog-query (get-in out [:rpc-res :error]))))))
+         (is (false? (-> out :rpc-res :ok?)))
+         (is (= :invalid-datalog-query (-> out :rpc-res :error))))))
 
   #?(:cljs
      (testing "Node full_node_main.cljs :datalog-query rejects \"NOT_A_VALID_QUERY(\" with HTTP 400 :invalid-datalog-query"
@@ -2412,8 +2414,8 @@
              out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
          (is (true? (:handled? out)))
          (is (= 400 (:status out)))
-         (is (false? (get-in out [:rpc-res :ok?])))
-         (is (= :invalid-datalog-query (get-in out [:rpc-res :error])))))))
+         (is (false? (-> out :rpc-res :ok?)))
+         (is (= :invalid-datalog-query (-> out :rpc-res :error)))))))
 
 (deftest cli-mode-b-datalog-unwired-e2e-test
   (testing "CLI parsing & flag validation for query --datalog --sync / --local-only / --relay-url / --spend-dac / --timeout-ms"
@@ -2434,7 +2436,7 @@
                       "--local-only"]
           parsed-local (cli/parse-cli-command local-argv)
           cm-local (:cmd-map parsed-local)
-          flag-chk (cli/validate-ctl-flags "query" (rest sync-argv))]
+          flag-chk (schema/validate-ctl-flags "query" (rest sync-argv))]
       (is (true? (:ok? flag-chk)) (pr-str flag-chk))
       (is (= :one-shot (:mode args-sync)))
       (is (= "datalog-query" (get-in args-sync [:cmd-map "cmd"])))
@@ -2633,7 +2635,7 @@
              sd (.getAbsolutePath tmp-dir)]
          (try
            (let [ks-opts {:passphrase "w2b-cli-e2e-pass" :kdf-iterations 100}
-                 id-auth (jvm-ln/load-or-create-light-identity! sd ks-opts)
+                 id-auth (jvm-shell/load-or-create-light-identity! sd ks-opts)
                  bs-file (io/file tmp-dir "bootstrap.edn")
                  _ (spit bs-file (pr-str {:network :devnet
                                           :treasury-pubkey (:pub-hex (make-kp))
@@ -2652,7 +2654,7 @@
                             :trusted-root-anchors (:anchors fix)
                             :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
                             :chain-state-qc (:qc fix))
-                 _ (jvm-ln/save-light-state! state-file st0)
+                 _ (jvm-shell/save-light-state! state-file st0)
                  q-str (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}")
                  run-cli! (fn [argv extra-opts]
                             (let [parsed (light-args/parse-light-node-args argv {})]
@@ -2674,7 +2676,7 @@
              (is (= "mode-b" (get ok-res "mode")))
              (is (= "c1" (get-in ok-res ["results" 0 "cap/id"])))
              (is (= 100 (get-in ok-res ["mode_b_floors" "pointer-floor"])))
-             (is (= 100 (get-in st-after [:mode-b-floors :pointer-floor])))
+             (is (= 100 (-> st-after :mode-b-floors :pointer-floor)))
              (is (pos? @indexer-hits))
              (is (false? (get val-res "ok")) (pr-str val-res))
              (is (= 403 (get val-res "status")))
@@ -2852,7 +2854,7 @@
          ;; M1: unpaid >256 datoms legacy string query MUST fail 402 (never bypassed by :mode-b-datoms [])
          (is (true? (:handled? res-unpaid)))
          (is (= 402 (:status res-unpaid)))
-         (is (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error])))
+         (is (= :datalog-fuel-exceeded (-> res-unpaid :rpc-res :error)))
          ;; M1: paid succeeds and caps results at 10 with :truncated? true
          (is (= 200 (:status res-paid)) (pr-str res-paid))
          (is (= 10 (count (get-in res-paid [:rpc-res :data :results]))))
@@ -2918,7 +2920,7 @@
              map-env (env2-h/wrap-v2 map-req (:pub-hex caller) (:private caller))
              res-map (rpc/try-dispatch-relay-rpc-envelope map-env ctx-b)]
          (is (= 402 (:status res-unpaid)))
-         (is (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error])))
+         (is (= :datalog-fuel-exceeded (-> res-unpaid :rpc-res :error)))
          (is (= 200 (:status res-paid)) (pr-str res-paid))
          (is (= 10 (count (get-in res-paid [:rpc-res :data :results]))))
          (is (true? (get-in res-paid [:rpc-res :data :truncated?])))
@@ -3084,8 +3086,8 @@
       (is (= 403 (:status r-stranger)))
       (is (true? (:ok? r-ok)) (pr-str r-ok))
       (is (true? (:devnet? stamped)))
-      (is (= "devnet.bitecho.org" (get-in stamped [:policy :subnet/id])))
-      (is (= 313200 (get-in stamped [:chain-snapshot :epoch])))
+      (is (= "devnet.bitecho.org" (-> stamped :policy :subnet/id)))
+      (is (= 313200 (-> stamped :chain-snapshot :epoch)))
       (is (= {:b 2} (:trusted-root-anchors stamped))))))
 
 (deftest w2-5-isolated-archival-keybox-recovery-and-telemetry-reconstruct-test
@@ -3182,7 +3184,7 @@
       (is (= 32 (get cmd-cli "max_snapshots")))
       (is (= :one-shot (:mode parsed-args)))
       (is (= "telemetry-reconstruct" (get-in parsed-args [:cmd-map "cmd"])))
-      (is (contains? (set cli/known-command-flags) "--max-snapshots"))
+      (is (contains? (set schema/known-command-flags) "--max-snapshots"))
       (is (contains? (set (map :flag flags/flag-registry)) "--max-snapshots"))))
 
   #?(:clj
@@ -3208,14 +3210,14 @@
                                               (swap! op-log conj :state-fressian)
                                               (let [st0 (-> (hub-pers/init-light-state id0 {:epoch 100})
                                                             (assoc-in [:archival-entitlement-receipts subnet-id 1] rcpt))]
-                                                (jvm-ln/save-light-state! state-file st0)))})
+                                                (jvm-shell/save-light-state! state-file st0)))})
              reloaded-id (jvm-id/load-key-provider-identity! (.getAbsolutePath tmp-dir) :node-w2c {:keystore-passphrase-file (.getAbsolutePath pw-file)})
              reloaded-st (jvm-ln/load-light-state! state-file {})
-             crash-missing-kb (ln-shared/reconcile-archival-startup!
+             crash-missing-kb (light-rt/reconcile-archival-startup!
                                (assoc reloaded-st :archival-entitlement-receipts {subnet-id {9 {:bundle-cid "abc" :settled-epoch 9}}})
                                (dissoc reloaded-id :archival-keyboxes)
                                {})
-             crash-missing-rcpt (ln-shared/reconcile-archival-startup!
+             crash-missing-rcpt (light-rt/reconcile-archival-startup!
                                  (dissoc reloaded-st :archival-entitlement-receipts)
                                  reloaded-id
                                  {:chain-receipts {[subnet-id 1] {:settled? true}}})]
@@ -3225,7 +3227,7 @@
          (is (nil? (:archival-keyboxes reloaded-st)))
          (is (false? (:blocks-startup? crash-missing-kb)))
          (is (= 0 (:additional-charges crash-missing-kb)))
-         (is (= [[subnet-id 9]] (mapv (juxt :subnet-id :key-epoch) (get-in crash-missing-kb [:state :pending-archival-keybox-refetches]))))
+         (is (= [[subnet-id 9]] (mapv (juxt :subnet-id :key-epoch) (-> crash-missing-kb :state :pending-archival-keybox-refetches))))
          (is (false? (:blocks-startup? crash-missing-rcpt)))
          (is (= 0 (:additional-charges crash-missing-rcpt)))
          (is (some? (get-in crash-missing-rcpt [:state :archival-entitlement-receipts subnet-id 1]))))))
@@ -3233,14 +3235,14 @@
   #?(:cljs
      (testing "Node.js reconcile-archival-startup! non-blocking missing-keybox recovery (0 additional charges)"
        (let [subnet-id "bitecho.org/observability"
-             rec (ln-shared/reconcile-archival-startup!
+             rec (light-rt/reconcile-archival-startup!
                   {:archival-entitlement-receipts {subnet-id {9 {:bundle-cid "abc" :settled-epoch 9}}}}
                   {}
                   {})]
          (is (false? (:blocks-startup? rec)))
          (is (= 0 (:additional-charges rec)))
          (is (= [[subnet-id 9]]
-                (mapv (juxt :subnet-id :key-epoch) (get-in rec [:state :pending-archival-keybox-refetches]))))))))
+                (mapv (juxt :subnet-id :key-epoch) (-> rec :state :pending-archival-keybox-refetches))))))))
 
 (deftest w2-6-browser-allowlist-250k-stress-and-canary-script-test
   (testing "Browser IndexedDB allowlist persists :mode-b-floors & :archival-entitlement-receipts while stripping :archival-keyboxes"
@@ -3254,10 +3256,10 @@
                   :archival-keyboxes {"bitecho.org/obs" {1 {:epoch-master-key "SECRET"}}}
                   :epoch-master-key "SECRET"}
           sanitized (browser/sanitize-state-for-persistence sample)]
-      (is (= 5 (get-in sanitized [:mode-b-floors :release-generation])))
-      (is (= 313192 (get-in sanitized [:mode-b-floors :pointer-floor])))
-      (is (= 313200 (get-in sanitized [:mode-b-floors :floor-epoch])))
-      (is (= 4 (get-in sanitized [:mode-b-floors :recovered-from-gen])))
+      (is (= 5 (-> sanitized :mode-b-floors :release-generation)))
+      (is (= 313192 (-> sanitized :mode-b-floors :pointer-floor)))
+      (is (= 313200 (-> sanitized :mode-b-floors :floor-epoch)))
+      (is (= 4 (-> sanitized :mode-b-floors :recovered-from-gen)))
       (is (some? (get-in sanitized [:mode-b-floors :known-head-floors "bitecho.org/obs"])))
       (is (some? (get-in sanitized [:archival-entitlement-receipts "bitecho.org/obs" 1])))
       (is (nil? (:archival-keyboxes sanitized)))

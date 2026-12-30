@@ -14,24 +14,26 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
-            [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.light-node :as jvm-shell]
                :cljs [bitecho.node-main :as node-main])
             [bitecho.state.root :as root]
             [bitecho.transport.rpc :as rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
-            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.java.io :as io])
+            #?@(:cljs [[bitecho.light-node.args :as light-args]
+                       [bitecho.transport.mealy-rpc :as mealy-rpc]]))
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
 
@@ -131,8 +133,8 @@
      :config-cid config-cid :rollback-target-cid rollback-target-cid :receipt-id receipt-id}))
 
 (defn- diagnose-conserved? [s]
-  (and (= (:dropped s) (get-in s [:diagnostics :total]))
-       (= (:dropped s) (reduce + 0 (vals (get-in s [:diagnostics :by-code]))))))
+  (and (= (:dropped s) (-> s :diagnostics :total))
+       (= (:dropped s) (reduce + 0 (vals (-> s :diagnostics :by-code))))))
 
 (defn- make-mem-fs [{:keys [free-bytes fail-enospc-on-path]}]
   (let [log (atom {:dirs [] :files {} :modes {}})]
@@ -230,7 +232,7 @@
                   [s' fx] (circle/gate-step state ev)
                   step-ok? (and (diagnose-conserved? s')
                                 (<= (:consecutive-unratified-rollbacks s') 1)
-                                (if (not= :synced (:phase state)) (empty? (get-in s' [:record-table :records])) true)
+                                (if (not= :synced (:phase state)) (empty? (-> s' :record-table :records)) true)
                                 (if (#{:stale-gen :future-gen} cmd)
                                   (and (= (:record-table state) (:record-table s')) (= :fx/diagnose (:fx/type (first fx))))
                                   true))]
@@ -361,9 +363,9 @@
                   "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"]]
       (is (contains? schema/value-taking-cli-flags flag))
       (is (some #(= flag (:flag %)) flags/flag-registry))
-      (is (contains? (set cli/known-command-flags) flag))
-      (is (contains? cli/ctl-allowed-flags-set flag))
-      (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "--- a/x.txt"] cli/ctl-allowed-flags-set)))))
+      (is (contains? (set schema/known-command-flags) flag))
+      (is (contains? schema/ctl-allowed-flags-set flag))
+      (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "--- a/x.txt"] schema/ctl-allowed-flags-set)))))
     (is (contains? cli/all-recognized-cli-verbs-set "vcs"))
     (let [cid-a (apply str (repeat 64 "a"))
           cid-b (apply str (repeat 64 "b"))
@@ -570,12 +572,12 @@
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-c %))
         (is (= ["vcs-checkout-too-large" true false [(vcs-patch/blob-cid fb) (- cap-with-a tree-sz (fressian/count-bytes fa))]]
                [(get-in @out-c [:response "error"]) (contains? @dc (vcs-patch/blob-cid fa)) (contains? @dc (vcs-patch/blob-cid fb)) (last @bounds)]))
-        (ln-shared/storage-rpc-get-blob! sa {:cid (vcs-patch/blob-cid (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")) :subnet "bitecho.org/dev" :max-bytes 64}
+        (conn-core/storage-rpc-get-blob! sa {:cid (vcs-patch/blob-cid (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")) :subnet "bitecho.org/dev" :max-bytes 64}
                                          {:pubkey-hex (:pubkey-hex ident) :privkey-bytes (:privkey-bytes ident) :relay-url "https://relay.example/relay/v1" :relay-only? true :wire-available? false}
                                          {:send-http-rpc! (fn [_ _ req cb] (swap! slices inc) (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id req) true {:bytes (fressian/utf8->bytes "0123456789abcdef") :total-bytes 4096} nil)}))}
                                          #(reset! rpc-res %))
         (is (= [false :vcs-checkout-too-large 1] [(:ok? @rpc-res) (:error @rpc-res) @slices]))
-        (ln-shared/storage-rpc-get-blob! st-neg {:cid (apply str (repeat 64 "a")) :subnet "bitecho.org/dev" :max-bytes -1} {:wire-available? false :relay-url "https://relay.example/relay/v1"}
+        (conn-core/storage-rpc-get-blob! st-neg {:cid (apply str (repeat 64 "a")) :subnet "bitecho.org/dev" :max-bytes -1} {:wire-available? false :relay-url "https://relay.example/relay/v1"}
                                          {:send-http-rpc! (fn [_ _ _ _] (swap! neg-rpcs inc)) :emit-diagnose! #(swap! neg-diags conj %)} #(reset! neg-res %))
         (is (= [false :vcs-invalid-checkout-cap 0 1 :vcs-invalid-checkout-cap] [(:ok? @neg-res) (:error @neg-res) @neg-rpcs (get-in @st-neg [:diagnostics :vcs-invalid-checkout-cap]) (:reason (first @neg-diags))]))
         (let [prep (hub-dispatch/prepare-vcs-write (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
@@ -645,7 +647,7 @@
              (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" patch-file "--local-only"]) sa ident state-file nil #(reset! app %))
              (let [t1-cid (get-in @app [:response "candidate_tree_cid"])]
                (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" checkout-dir "--local-only"]) sa ident state-file nil #(reset! chk %))
-               (let [mat (node-main/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" checkout-dir} (:response @chk) sa)
+               (let [mat (mealy-rpc/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" checkout-dir} (:response @chk) sa)
                      sym-dir (.join npath tmp-root "sym-src")
                      sym-patch (.join npath tmp-root "sym.patch")
                      sym-res (atom nil) sym-app (atom nil)]
@@ -659,7 +661,7 @@
                  (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" sym-patch "--local-only"]) sa ident state-file nil #(reset! sym-app %))
                  (is (= "vcs-symlink-not-supported" (get-in @sym-res [:response "error"]) (get-in @sym-app [:response "error"])))
                  ;; nofollow zero fallback
-                 (is (= :vcs-symlink-not-supported (:error (node-main/read-node-regular-nofollow-bounded (.join npath sym-dir "link.txt") "link.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))
-                 (is (= true (:ok? (node-main/read-node-regular-nofollow-bounded (.join npath src-dir "README.md") "README.md" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))))))
+                 (is (= :vcs-symlink-not-supported (:error (light-args/read-node-regular-nofollow-bounded (.join npath sym-dir "link.txt") "link.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))
+                 (is (= true (:ok? (light-args/read-node-regular-nofollow-bounded (.join npath src-dir "README.md") "README.md" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))))))
          (finally
            (try (.rmSync fs tmp-root #js {:recursive true :force true}) (catch :default _ nil)))))))

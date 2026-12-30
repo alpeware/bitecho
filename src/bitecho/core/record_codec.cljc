@@ -39,7 +39,7 @@
   [x]
   (if (nil? x)
     {:ok? true :value nil}
-    (if (and (string? x) (not (str/blank? x)))
+    (if (schema/non-blank-str? x)
       (if-let [canon (principal/canonical-principal-id x {:allow-v0? true})]
         {:ok? true :value canon}
         {:ok? false :value x})

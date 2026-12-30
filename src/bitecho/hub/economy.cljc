@@ -398,7 +398,7 @@
   (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
         tier (cond
                (keyword? raw-tier) raw-tier
-               (and (string? raw-tier) (not (str/blank? raw-tier))) (keyword (str/trim raw-tier))
+               (schema/non-blank-str? raw-tier) (keyword (str/trim raw-tier))
                :else :keystore-locked)
         tier-str (name tier)
         hint (case tier
@@ -462,7 +462,7 @@
                            res (build-transfer-gossip-envelope
                                 (:pubkey state) privkey-bytes
                                 (cond-> {:receiver receiver :amount amount :seq seq-num :deps deps}
-                                  (and (string? net-uri) (not (str/blank? net-uri))) (assoc :network-uri net-uri))
+                                  (schema/non-blank-str? net-uri) (assoc :network-uri net-uri))
                                 burn-amt pqc-opts)
                            deliver-env (common/wrap-agent-event
                                         {:type :on-deliver
@@ -592,8 +592,8 @@
            raw-expires (cmd-get cmd-map "timeout_epoch" "timeout-epoch" :timeout_epoch :timeout-epoch
                                 "expires_epoch" "expires-epoch" :expires_epoch :expires-epoch)
            expires-epoch (if (some? raw-expires) (common/parse-long-safe raw-expires :invalid) (+ curr-ep 10))
-           has-ph? (and (string? raw-ph) (not (str/blank? raw-ph)))
-           has-psrc? (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+           has-ph? (schema/non-blank-str? raw-ph)
+           has-psrc? (schema/non-blank-str? raw-psrc)
            sci-missing? (and has-psrc? (not (puzzle/sci-loaded?)))
            ph-cid (when (and has-psrc? (not sci-missing?)) (puzzle/puzzle-cid (str raw-psrc)))
            norm-ph (when has-ph? (escrow/normalize-hex (str raw-ph)))
@@ -618,7 +618,7 @@
              (err-reply state "invalid-puzzle-hash")
              (let [deliverable-hash (cond
                                       (and (string? raw-dh) (escrow/valid-deliverable-hash? raw-dh)) (escrow/normalize-hex raw-dh)
-                                      (and (string? raw-deliv) (not (str/blank? raw-deliv))) (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes raw-deliv)))
+                                      (schema/non-blank-str? raw-deliv) (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes raw-deliv)))
                                       puzzle-hash puzzle-hash
                                       :else nil)]
                (cond
@@ -641,7 +641,7 @@
                                  (err-reply state "insufficient-balance")
                                  (let [raw-eid (cmd-get cmd-map "intent_id" "intent-id" :intent_id :intent-id "escrow_id" "escrow-id" :escrow_id :escrow-id)
                                        nonce (str (inc (long (count (:escrows state {})))))
-                                       escrow-id (or (when (and (string? raw-eid) (not (str/blank? raw-eid))) raw-eid)
+                                       escrow-id (or (when (schema/non-blank-str? raw-eid) raw-eid)
                                                      (escrow/compute-escrow-id payer-id receiver-pub amount deliverable-hash curr-ep expires-epoch nonce))
                                        raw-bid (cmd-get cmd-map "bounty_id" "bounty-id" :bounty_id :bounty-id)
                                        has-bid? (boolean (some #(contains? cmd-map %) ["bounty_id" "bounty-id" :bounty_id :bounty-id]))
@@ -694,7 +694,7 @@
                                                               puzzle-hash (assoc :puzzle-hash puzzle-hash)
                                                               has-bid? (assoc :bounty-id bid)
                                                               has-tb? (assoc :take-bps (long tb-val))
-                                                              (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+                                                              (schema/non-blank-str? raw-psrc)
                                                               (assoc :puzzle-source raw-psrc))
                                                new-state (cond-> (-> state
                                                                      (assoc-in [:escrows escrow-id] local-escrow)
@@ -759,7 +759,7 @@
                                                (escrow/normalize-hex (str escrow-id)))))
                d-hash (or (when local-escrow (:deliverable-hash local-escrow))
                           (cmd-get cmd-map "deliverable_hash" "deliverable-hash" :deliverable_hash :deliverable-hash))
-               p-src? (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+               p-src? (schema/non-blank-str? raw-psrc)
                sci-missing? (and p-src? (not (puzzle/sci-loaded?)))
                p-hash (or (when local-escrow (:puzzle-hash local-escrow))
                           (cmd-get cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash)
@@ -953,7 +953,7 @@
                         (keep (fn [x]
                                 (cond
                                   (keyword? x) x
-                                  (and (string? x) (not (str/blank? x)))
+                                  (schema/non-blank-str? x)
                                   (keyword (str/replace (str/trim x) #"^:+" ""))
                                   :else nil)))
                         parsed)]
@@ -1034,7 +1034,7 @@
      (let [payer-id (htlc-actor state opts)
            hid (cmd-get cmd-map "htlc_id" "htlc-id" :htlc_id :htlc-id)
            raw-r (cmd-get cmd-map "receiver" "recipient" "to" :receiver :recipient :to)
-           recv (when (and (string? raw-r) (not (str/blank? raw-r)))
+           recv (when (schema/non-blank-str? raw-r)
                   (:pubkey (common/resolve-counterparty state raw-r)))
            amt (common/parse-long-safe (cmd-get cmd-map "amount" :amount) 0)
            hl (some-> (cmd-get cmd-map "hashlock" :hashlock) str str/trim str/lower-case)
@@ -1173,7 +1173,7 @@
        (or (nil? dac-id) (str/blank? (str dac-id))) (err-reply state "missing-dac-id")
        (or (nil? holder-pk) (str/blank? (str holder-pk))) (err-reply state "missing-holder")
 
-       (and (string? vault-id) (not (str/blank? vault-id)))
+       (schema/non-blank-str? vault-id)
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
              tuple (account/dac-issue-signing-tuple
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
@@ -1262,7 +1262,7 @@
          faucet-rec (when (and (some? dac-id) (not (str/blank? (str dac-id))))
                       (get-in state [:faucet-spend-dacs (str dac-id)]))
          explicit-vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
-         has-explicit-vault? (and (string? explicit-vault-id) (not (str/blank? explicit-vault-id)))
+         has-explicit-vault? (schema/non-blank-str? explicit-vault-id)
          vault-mismatch? (and faucet-rec has-explicit-vault?
                               (string? (:vault-id faucet-rec)) (not (str/blank? (:vault-id faucet-rec)))
                               (not= explicit-vault-id (:vault-id faucet-rec)))
@@ -1273,10 +1273,10 @@
          recip-pk (if (and (map? resolved) (:pubkey resolved)) (:pubkey resolved) (str raw-recip))
          amount (cmd-long cmd-map 0 "amount" :amount)
          holder-priv-hex (cmd-get cmd-map "holder_privkey_hex" "holder-privkey-hex" :holder_privkey_hex :holder-privkey-hex)
-         holder-priv (if (and (string? holder-priv-hex) (not (str/blank? holder-priv-hex)))
+         holder-priv (if (schema/non-blank-str? holder-priv-hex)
                        (basalt/hex->bytes holder-priv-hex) privkey-bytes)
          faucet-rem-cap (faucet-spend-dac-remaining-cap faucet-rec)]
-     (if (and (string? vault-id) (not (str/blank? vault-id)))
+     (if (schema/non-blank-str? vault-id)
        (cond
          (or (nil? dac-id) (str/blank? (str dac-id))) (err-reply state "missing-dac-id")
          vault-mismatch?
@@ -1336,7 +1336,7 @@
          cur-ep (common/effective-chain-epoch state)]
      (cond
        (or (nil? dac-id) (str/blank? (str dac-id))) (err-reply state "missing-dac-id")
-       (and (string? vault-id) (not (str/blank? vault-id)))
+       (schema/non-blank-str? vault-id)
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
              tuple (account/dac-revoke-signing-tuple {:network-uri network-uri :network-genesis-cid network-genesis-cid
                                                       :dac-id (str dac-id) :vault-id (str vault-id)})
@@ -1363,7 +1363,7 @@
   [raw]
   (cond
     (map? raw) raw
-    (and (string? raw) (not (str/blank? raw)))
+    (schema/non-blank-str? raw)
     (let [s (str/trim raw)
           try-p #(try (let [p (% s)] (when (map? p) p)) (catch #?(:clj Exception :cljs :default) _ nil))]
       (or (try-p #?(:clj json/read-str :cljs #(js->clj (js/JSON.parse %))))
@@ -1453,7 +1453,7 @@
                       :seq (long0 raw-tf :seq)
                       :deps (vec (or (:deps raw-tf) []))
                       :signature (:signature raw-tf)}
-               (and (string? tf-net-uri) (not (str/blank? tf-net-uri)))
+               (schema/non-blank-str? tf-net-uri)
                (assoc :network-uri (str/trim tf-net-uri))))
         expected-net-uri (:network-uri (effective-network-domain state))
         strict-net? (or (= expected-net-uri "mainnet.bitecho.org")

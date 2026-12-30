@@ -17,9 +17,12 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.memento.constants :as mc]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
+            [bitecho.schema :as schema]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mcrypto]
@@ -412,7 +415,7 @@
                                                           "text" "{:anchor 2}"}
                                                          (:privkey holder)
                                                          "bitecho.org/infra")
-          prep-anchor-ptr (get-in prep-anchor [:publish-intent :pointer])
+          prep-anchor-ptr (-> prep-anchor :publish-intent :pointer)
           commit-anchor (hub-dispatch/commit-artifact-put-compat (:state prep-anchor)
                                                                  (:publish-intent prep-anchor)
                                                                  {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
@@ -424,20 +427,20 @@
                                                          "text" "hello"}
                                                         (:privkey holder)
                                                         "bitecho.org/dev")
-          prep-other-ptr (get-in prep-other [:publish-intent :pointer])]
+          prep-other-ptr (-> prep-other :publish-intent :pointer)]
       (is (true? (get-in att-res [:response "ok"])))
       (is (true? (get-in put-anchor [:response "ok"])))
-      (is (some? (get-in anchor-ptr [:pointer/proof :dac])))
+      (is (some? (-> anchor-ptr :pointer/proof :dac)))
       (is (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id])))
-      (is (nil? (get-in other-ptr [:pointer/proof :dac])))
+      (is (nil? (-> other-ptr :pointer/proof :dac)))
       ;; 2-phase networked assertions (Axiom H1)
       (is (true? (:ok? prep-anchor)))
-      (is (some? (get-in prep-anchor-ptr [:pointer/proof :dac])))
+      (is (some? (-> prep-anchor-ptr :pointer/proof :dac)))
       (is (= dac-id (get-in prep-anchor-ptr [:pointer/proof :dac :dac-id])))
       (is (true? (get-in commit-anchor [:response "ok"])))
       (is (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id])))
       (is (true? (:ok? prep-other)))
-      (is (nil? (get-in prep-other-ptr [:pointer/proof :dac]))))))
+      (is (nil? (-> prep-other-ptr :pointer/proof :dac))))))
 
 ;; ---------------------------------------------------------------------------
 ;; #15 M1 (Axiom seq 1475 / Lumen seq 184): Canonical `dac_id` Parity & Error Separation
@@ -697,7 +700,7 @@
                                :transport :quic
                                :last-seq 1
                                :opened-at-ms 1795200000000})
-                      seq-before (get-in s1 [:head :seq])
+                      seq-before (-> s1 :head :seq)
                       bytes-before (:total-bytes-at-rest s1)
                       ;; Register N ephemeral transient poller sockets
                       [s2 all-effs]
@@ -735,7 +738,7 @@
                                  s2
                                  (range poller-count))]
                   (and (empty? all-effs)
-                       (= seq-before (get-in s2 [:head :seq]))
+                       (= seq-before (-> s2 :head :seq))
                        (= bytes-before (:total-bytes-at-rest s2))
                        (= 1 (count (:open-sessions s2)))
                        (= poller-count (count (:ephemeral-sockets s2)))
@@ -859,9 +862,9 @@
         folded (rolodex/fold-entries {} {} (vals (:entries s-live)))
         walk-res (loop [ws (memory-chain/init-walk-back {:head-cid (:cid mem-head)
                                                          :depth-cap mc/default-walk-back-depth-cap
-                                                         :generation (get-in s-live [:head :gen])
+                                                         :generation (-> s-live :head :gen)
                                                          :pubkey-raw32 pub32})
-                        effs [{:type :fetch-blob :gen (get-in s-live [:head :gen]) :cid (:cid mem-head)}]]
+                        effs [{:type :fetch-blob :gen (-> s-live :head :gen) :cid (:cid mem-head)}]]
                    (let [fetch-eff (first (filter #(= :fetch-blob (:type %)) effs))]
                      (if (or (nil? fetch-eff) (not= :walking (:phase ws)))
                        ws
@@ -1019,7 +1022,7 @@
                        [["validator-1" :validator]
                         ["validator-2" :validator]
                         ["federation-hub-1" :federation]])
-        head-seq-before (get-in s-pers [:head :seq])
+        head-seq-before (-> s-pers :head :seq)
         bytes-before (:total-bytes-at-rest s-pers)
         t0 (System/nanoTime)
         ;; Flood 5,000 transient light-node pollers (> max-open-sessions 4096!)
@@ -1053,7 +1056,7 @@
                    (> peak-ephemeral mc/max-open-sessions)
                    (= 3 peak-persistent)
                    (= 0 cas-writes-during-flood)
-                   (= head-seq-before (get-in s-flood [:head :seq]))
+                   (= head-seq-before (-> s-flood :head :seq))
                    (= bytes-before (:total-bytes-at-rest s-flood))
                    (= 3 (count (:open-sessions snap)))
                    (not (contains? snap :ephemeral-sockets))
@@ -1064,7 +1067,7 @@
      :peak-ephemeral-sockets peak-ephemeral
      :persistent-sessions-count peak-persistent
      :cas-head-writes-during-flood cas-writes-during-flood
-     :head-seq-unchanged? (= head-seq-before (get-in s-flood [:head :seq]))
+     :head-seq-unchanged? (= head-seq-before (-> s-flood :head :seq))
      :snapshot-ephemeral-leak? (contains? snap :ephemeral-sockets)
      :elapsed-ms (Double/parseDouble (format "%.3f" elapsed-ms))}))
 
@@ -1208,8 +1211,8 @@
                 (let [exp-map (cli/build-cmd-map "export-state" ["--out" out-path])
                       imp-map (cli/build-cmd-map "import-state" ["--in" in-path "--sha256" sha])
                       imp-in-only (cli/build-cmd-map "import-state" ["--in" in-path])]
-                  (and (contains? (set cli/known-command-flags) "--out")
-                       (contains? (set cli/known-command-flags) "--in")
+                  (and (contains? (set schema/known-command-flags) "--out")
+                       (contains? (set schema/known-command-flags) "--in")
                        (= {"cmd" "export-state" "out" out-path} exp-map)
                        (= {"cmd" "import-state" "in" in-path "sha256" sha} imp-map)
                        (= {"cmd" "import-state" "in" in-path} imp-in-only)))))
@@ -1245,7 +1248,7 @@
           big-hex (apply str (repeat 2000 "ab"))
           resp-body (str "{\"ok\":true,\"state_hex\":\"" big-hex "\",\"size_bytes\":2000,\"sha256\":\"deadbeef\",\"epoch\":42}")
           parsed-resp {"ok" true "state_hex" big-hex "size_bytes" 2000 "sha256" "deadbeef" "epoch" 42}]
-      (ln-shared/run-ctl!
+      (light-rt/run-ctl!
        {:state-dir "/tmp/fake"
         :ctl-subverb "export-state"
         :ctl-args ["--out" "/tmp/out-m21.json"]}
@@ -1271,7 +1274,7 @@
     (let [emitted (atom [])
           exit-code (atom nil)
           parsed-resp {"ok" true "state_hex" "aabb" "size_bytes" 2 "sha256" "deadbeef" "epoch" 42}]
-      (ln-shared/run-ctl!
+      (light-rt/run-ctl!
        {:state-dir "/tmp/fake"
         :ctl-subverb "export-state"
         :ctl-args ["--out" "/nonexistent/dir/out.json"]}
@@ -1331,8 +1334,8 @@
           ptr (get-in res [:state :artifact-tombstones ["bitecho.org/dev" "anchor/test-child"]])]
       (is (true? (get-in res [:response "ok"])))
       (is (map? ptr))
-      (is (= :self (get-in ptr [:pointer/proof :proof/type])))
-      (is (= mock-dac (get-in ptr [:pointer/proof :dac]))
+      (is (= :self (-> ptr :pointer/proof :proof/type)))
+      (is (= mock-dac (-> ptr :pointer/proof :dac))
           "exec-artifact-revoke MUST embed :dac on anchor/* paths symmetrically with exec-artifact-put"))))
 
 ;; =============================================================================
@@ -1354,7 +1357,7 @@
                        (>= (:finalized-epoch res) cur-ep)
                        (false? (:ok? empty-res))
                        (= cur-ep (:finalized-epoch empty-res))
-                       (= :faucet-upstream-epoch-sync-failed (get-in empty-res [:diagnose :reason]))))))
+                       (= :faucet-upstream-epoch-sync-failed (-> empty-res :diagnose :reason))))))
 
 ;; =============================================================================
 ;; 3. BIP-038 Gap 2 — Signed Relay Envelope Verified End-to-End by relay/reduce-relay (H1)
@@ -1397,9 +1400,9 @@
                        (true? (:ok? relay-res))
                        (boolean (some #(= :forward-to-validators (:op %)) (:effects relay-res)))
                        (false? (:ok? empty-res))
-                       (= :faucet-validator-forward-unconfigured (get-in empty-res [:diagnose :reason]))
+                       (= :faucet-validator-forward-unconfigured (-> empty-res :diagnose :reason))
                        (false? (:ok? no-signer-res))
-                       (= :faucet-validator-forward-missing-signer (get-in no-signer-res [:diagnose :reason]))))))
+                       (= :faucet-validator-forward-missing-signer (-> no-signer-res :diagnose :reason))))))
 
 ;; =============================================================================
 ;; 4. Wave C L2 Operational-Params Reader + Shell Wiring & Build Script Guards
@@ -1436,7 +1439,7 @@
                 (let [opts (cond-> {:reserved-udp-ports #{reserved-port}}
                              (some? tcp-in) (assoc :ingress-tcp-port tcp-in)
                              (some? udp-in) (assoc :p2p-udp-port udp-in))
-                      res (light-shell/resolve-p2p-ingress-ports opts)
+                      res (jvm-shell/resolve-p2p-ingress-ports opts)
                       tp (:tcp-port res)
                       up (:udp-port res)
                       diags (:diagnostics res)
@@ -1475,7 +1478,7 @@
                  port (gen/choose 1024 65535)
                  err-kw (gen/elements [:stun-gather-failed :stun-timeout :stun-socket-error :udp-listen-failed])]
                 (let [raw-ip (str "198.51.100." octet)
-                      info (light-shell/sanitize-p2p-diagnostic-info
+                      info (jvm-shell/sanitize-p2p-diagnostic-info
                             {:host raw-ip :port port :servers 3 :error (str "connect " raw-ip ":" port " failed")})
                       serialized (pr-str {:reason err-kw :info info})]
                   (and (not (str/includes? serialized raw-ip))
@@ -1492,7 +1495,7 @@
 
 (defn- make-temp-identity []
   (let [dir (.toString (Files/createTempDirectory "bitecho-w14a-" (make-array FileAttribute 0)))]
-    (light-shell/load-or-create-light-identity! dir {:ephemeral-keystore? true})))
+    (jvm-shell/load-or-create-light-identity! dir {:ephemeral-keystore? true})))
 
 (deftest test-jvm-decoupled-udp-only-listener-and-zero-burn-p2p-dm
   (testing "start-ingress-tcp-listener! binds UDP-only when :ingress-tcp-port 0 and :p2p-udp-port > 0, and dial-p2p-peer! completes direct UDP zero-burn DM with :transport \"udp\""
@@ -1601,8 +1604,8 @@
                                   resp-pkt (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) (.getPort pkt))]
                               (.send srv resp-pkt))))))
             st-atom (atom (hub-pers/init-light-state (make-temp-identity) {}))
-            res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port stun-port}]
-                                               {:state-atom st-atom :timeout-ms 1500})]
+            res (jvm-shell/probe-stun-srflx! [{:host "127.0.0.1" :port stun-port}]
+                                             {:state-atom st-atom :timeout-ms 1500})]
         @srv-fut
         (is (true? (:ok? res)))
         (is (= "198.51.100.42" (:ip res)))
@@ -1612,8 +1615,8 @@
   (testing "probe-stun-srflx! fails closed with counted :stun-gather-failed and ZERO raw IPs on timeout"
     (let [dead-port (alloc-free-udp-port)
           st-atom (atom (hub-pers/init-light-state (make-temp-identity) {}))
-          res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port dead-port}]
-                                             {:state-atom st-atom :timeout-ms 150})
+          res (jvm-shell/probe-stun-srflx! [{:host "127.0.0.1" :port dead-port}]
+                                           {:state-atom st-atom :timeout-ms 150})
           diag-str (pr-str (:diagnostics @st-atom))]
       (is (false? (:ok? res)))
       (is (= :stun-gather-failed (:error res)))

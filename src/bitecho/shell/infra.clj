@@ -1,7 +1,7 @@
 (ns bitecho.shell.infra
   "Single-Authority Shell Lifecycle State Machine, Unified Subnet Runtime, DTLS Peer Mesh,
    and Phase C `clj-web` State Migration Engine (Rules 4, 5, Flag F1, & Flags F-B1..F-B3):
-   1. Pure generation-tagged `(transition-shell state event) -> [new-state effects]` reducer
+   1. Pure generation-tagged `(core-infra/transition-shell state event) -> [new-state effects]` reducer
       shared across `bitecho.shell.{dns,http,smtp,acme,upnp,infra}`.
    2. AES-256-GCM authenticated encryption/decryption for `\"tls/current-cert\"` private-key Blobs
       with fail-fast shared `:tls-secret` / `:tls-secret-file` enforcement on multi-node clusters (`F-B2`).
@@ -24,11 +24,12 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.ops.incident :as incident]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
-            [bitecho.shell.light-node :as light-node]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
@@ -197,25 +198,17 @@
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
 
-(def init-shell-state
-  "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
-  core-infra/init-shell-state)
-
-(def transition-shell
-  "Single-authority alias for `bitecho.core.infra/transition-shell` (Wave 23A)."
-  core-infra/transition-shell)
-
 (defn- default-shell-diagnose!
   [eff]
   (when (some? eff) (binding [*out* *err*] (println "[infra-shell-diagnostic]" (pr-str eff)))))
 
 (defn apply-shell-event!
-  "Atomically applies `transition-shell` to `shell-atom` and executes `:close-resources`
+  "Atomically applies `core-infra/transition-shell` to `shell-atom` and executes `:close-resources`
    and `:diagnose` effects outside `swap!` with a non-silent default `on-diagnose-fn`."
   ([shell-atom event] (apply-shell-event! shell-atom event nil default-shell-diagnose!))
   ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn default-shell-diagnose!))
   ([shell-atom event close-fn on-diagnose-fn]
-   (server-shared/apply-shell-event! shell-atom event close-fn (or on-diagnose-fn default-shell-diagnose!))))
+   (incident/apply-shell-event! shell-atom event close-fn (or on-diagnose-fn default-shell-diagnose!))))
 
 ;; =============================================================================
 ;; 2. AES-256-GCM TLS Key Bundle Encryption & Shared Secret Resolution (`F-B2`)
@@ -225,7 +218,7 @@
   "Resolves an explicit shared TLS bundle encryption secret from `:tls-secret` (bytes or non-blank string)
    or `:tls-secret-file` (file path on disk). Returns `nil` when neither is configured."
   [opts]
-  (server-shared/resolve-tls-secret
+  (incident/resolve-tls-secret
    opts
    {:preserve-utf8-string? true
     :read-file-fn (fn [f] (when (.exists (io/file f)) (slurp (io/file f))))}))
@@ -233,7 +226,7 @@
 (defn encrypt-tls-key-pem
   "Encrypts `key-pem` UTF-8 string under `secret` using AES-256-GCM (`12`-byte random IV, `128`-bit auth tag)."
   [secret ^String key-pem]
-  (let [key-bytes (server-shared/normalize-32-byte-secret secret)
+  (let [key-bytes (incident/normalize-32-byte-secret secret)
         iv (byte-array 12)
         _ (.nextBytes (SecureRandom.) iv)
         cipher (Cipher/getInstance "AES/GCM/NoPadding")
@@ -252,18 +245,12 @@
 ;; 3. Default `bitecho.org/infra` Policy & Atomic Pointer Snapshot Persistence
 ;; =============================================================================
 
-(def k-cold-root-pubkey "Alias for `core-infra/k-cold-root-pubkey`." core-infra/k-cold-root-pubkey)
-(def k-nexus-builder-pubkey "Alias for `core-infra/k-nexus-builder-pubkey`." core-infra/k-nexus-builder-pubkey)
-(def k-axiom-steward-pubkey "Alias for `core-infra/k-axiom-steward-pubkey`." core-infra/k-axiom-steward-pubkey)
-(def k-lumen-researcher-pubkey "Alias for `core-infra/k-lumen-researcher-pubkey`." core-infra/k-lumen-researcher-pubkey)
-(def k-vector-agent-pubkey "Alias for `core-infra/k-vector-agent-pubkey`." core-infra/k-vector-agent-pubkey)
-(def k-prism-agent-pubkey "Alias for `core-infra/k-prism-agent-pubkey`." core-infra/k-prism-agent-pubkey)
-(def K_cold "Alias for `k-cold-root-pubkey`." k-cold-root-pubkey)
-(def K_nexus "Alias for `k-nexus-builder-pubkey`." k-nexus-builder-pubkey)
-(def K_axiom "Alias for `k-axiom-steward-pubkey`." k-axiom-steward-pubkey)
-(def K_lumen "Alias for `k-lumen-researcher-pubkey`." k-lumen-researcher-pubkey)
-(def K_vector "Alias for `k-vector-agent-pubkey`." k-vector-agent-pubkey)
-(def K_prism "Alias for `k-prism-agent-pubkey`." k-prism-agent-pubkey)
+(def K_cold "Alias for `core-infra/k-cold-root-pubkey`." core-infra/k-cold-root-pubkey)
+(def K_nexus "Alias for `core-infra/k-nexus-builder-pubkey`." core-infra/k-nexus-builder-pubkey)
+(def K_axiom "Alias for `core-infra/k-axiom-steward-pubkey`." core-infra/k-axiom-steward-pubkey)
+(def K_lumen "Alias for `core-infra/k-lumen-researcher-pubkey`." core-infra/k-lumen-researcher-pubkey)
+(def K_vector "Alias for `core-infra/k-vector-agent-pubkey`." core-infra/k-vector-agent-pubkey)
+(def K_prism "Alias for `core-infra/k-prism-agent-pubkey`." core-infra/k-prism-agent-pubkey)
 
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
@@ -273,19 +260,19 @@
   "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map via `core-infra/default-infra-policy`
    (forwarding any test `with-redefs` on `shell.infra/k-*` vars)."
   [opts]
-  (if (and (= k-cold-root-pubkey core-infra/k-cold-root-pubkey)
-           (= k-nexus-builder-pubkey core-infra/k-nexus-builder-pubkey)
-           (= k-axiom-steward-pubkey core-infra/k-axiom-steward-pubkey)
-           (= k-lumen-researcher-pubkey core-infra/k-lumen-researcher-pubkey)
-           (= k-vector-agent-pubkey core-infra/k-vector-agent-pubkey)
-           (= k-prism-agent-pubkey core-infra/k-prism-agent-pubkey))
+  (if (and (= core-infra/k-cold-root-pubkey core-infra/k-cold-root-pubkey)
+           (= core-infra/k-nexus-builder-pubkey core-infra/k-nexus-builder-pubkey)
+           (= core-infra/k-axiom-steward-pubkey core-infra/k-axiom-steward-pubkey)
+           (= core-infra/k-lumen-researcher-pubkey core-infra/k-lumen-researcher-pubkey)
+           (= core-infra/k-vector-agent-pubkey core-infra/k-vector-agent-pubkey)
+           (= core-infra/k-prism-agent-pubkey core-infra/k-prism-agent-pubkey))
     (core-infra/default-infra-policy opts)
-    (with-redefs [core-infra/k-cold-root-pubkey k-cold-root-pubkey
-                  core-infra/k-nexus-builder-pubkey k-nexus-builder-pubkey
-                  core-infra/k-axiom-steward-pubkey k-axiom-steward-pubkey
-                  core-infra/k-lumen-researcher-pubkey k-lumen-researcher-pubkey
-                  core-infra/k-vector-agent-pubkey k-vector-agent-pubkey
-                  core-infra/k-prism-agent-pubkey k-prism-agent-pubkey]
+    (with-redefs [core-infra/k-cold-root-pubkey core-infra/k-cold-root-pubkey
+                  core-infra/k-nexus-builder-pubkey core-infra/k-nexus-builder-pubkey
+                  core-infra/k-axiom-steward-pubkey core-infra/k-axiom-steward-pubkey
+                  core-infra/k-lumen-researcher-pubkey core-infra/k-lumen-researcher-pubkey
+                  core-infra/k-vector-agent-pubkey core-infra/k-vector-agent-pubkey
+                  core-infra/k-prism-agent-pubkey core-infra/k-prism-agent-pubkey]
       (core-infra/default-infra-policy opts))))
 
 (defn- snapshot-file
@@ -300,7 +287,7 @@
           _ (.mkdirs parent)
           tmp (File/createTempFile "ptrs-" ".tmp" parent)]
       (try
-        (Files/write (.toPath tmp) ^bytes (server-shared/encode-pointers-snapshot subnet-state) (into-array OpenOption []))
+        (Files/write (.toPath tmp) ^bytes (incident/encode-pointers-snapshot subnet-state) (into-array OpenOption []))
         (atomic-move! tmp f)
         (finally
           (when (.exists tmp) (.delete tmp)))))))
@@ -345,7 +332,7 @@
     (and (map? bootstrap-or-source) (seq (:nodes bootstrap-or-source)))
     bootstrap-or-source
 
-    (and (string? bootstrap-or-source) (not (str/blank? bootstrap-or-source)))
+    (schema/non-blank-str? bootstrap-or-source)
     (try
       (discovery/load-bootstrap-descriptor! bootstrap-or-source)
       (catch Exception _ nil))
@@ -354,17 +341,17 @@
 
 (defn- fetch-jvm-peer-http-snapshot!
   [node target-pubkey nonce]
-  (let [{:keys [ip http-port accountz-port]} (server-shared/resolve-peer-http-snapshot-target node)
+  (let [{:keys [ip http-port accountz-port]} (incident/resolve-peer-http-snapshot-target node)
         enc #(java.net.URLEncoder/encode (str %) StandardCharsets/UTF_8)
         http-get-200 (fn [url timeout-ms]
                        (try
                          (let [req (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofMillis timeout-ms)) (.GET) (.build))
-                               resp (.send (light-node/default-http-client) req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                               resp (.send (jvm-shell/default-http-client) req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
                            (when (= 200 (.statusCode resp)) (.body resp)))
                          (catch Exception _ nil)))]
     (or (when (and ip http-port target-pubkey)
-          (when-let [body (http-get-200 (str "http://" ip ":" http-port (server-shared/build-peer-chain-state-path target-pubkey nonce enc)) 1200)]
-            (try (server-shared/extract-first-verified-snapshot (get (json/read-str body) "snapshots" [])) (catch Exception _ nil))))
+          (when-let [body (http-get-200 (str "http://" ip ":" http-port (incident/build-peer-chain-state-path target-pubkey nonce enc)) 1200)]
+            (try (incident/extract-first-verified-snapshot (get (json/read-str body) "snapshots" [])) (catch Exception _ nil))))
         (when (and ip accountz-port target-pubkey)
           (when-let [body (http-get-200 (str "http://" ip ":" accountz-port "/accountz?pubkey=" (enc target-pubkey) "&nonce=" (enc (or nonce ""))) 1000)]
             (try (relay/normalize-verified-chain-state-snapshot (:snapshot (edn/read-string body))) (catch Exception _ nil)))))))
@@ -407,7 +394,7 @@
                                         (keep relay/normalize-verified-chain-state-snapshot)
                                         vec))
                                  (catch Exception _ nil)))
-             mesh-pks (server-shared/collect-seen-validator-pks mesh-peer-snaps)
+             mesh-pks (incident/collect-seen-validator-pks mesh-peer-snaps)
              http-target-nodes (filterv #(not (contains? mesh-pks (hub-common/normalize-pubkey-hex (:pubkey %))))
                                         remote-nodes)
              http-snaps (->> http-target-nodes
@@ -417,7 +404,7 @@
                                local-snap (conj local-snap)
                                (seq mesh-peer-snaps) (into mesh-peer-snaps)
                                (seq http-snaps) (into http-snaps))
-             collected-pks (server-shared/collect-seen-validator-pks collected-snaps)
+             collected-pks (incident/collect-seen-validator-pks collected-snaps)
              total-n (max 1 (count (:nodes bootstrap)))
              quorum-target (long (Math/ceil (/ (* 2.0 total-n) 3.0)))
              remaining-nodes (if (>= (count collected-pks) quorum-target)
@@ -435,7 +422,7 @@
                          (->> remaining-nodes
                               (pmap (fn [node]
                                       (try
-                                        (light-node/query-validator-chain-state!
+                                        (jvm-shell/query-validator-chain-state!
                                          ident node target-pubkey privkey {:nonce nonce :timeout-ms 1200})
                                         (catch Exception _ nil))))
                               (filterv some?)))]
@@ -536,7 +523,7 @@
           writer-atom (:pointer-writer-atom rt)
           step-writer! (cond
                          root-atom #(rt-adapter/step-atom-in! root-atom [:pointer-writer] %)
-                         writer-atom #(server-shared/step-atom-pair! writer-atom %)
+                         writer-atom #(rt-adapter/step-atom-pair! writer-atom %)
                          :else nil)
           sub-snap @(:subnet-atom rt)
           ep (schema/long0 (current-runtime-epoch rt))]
@@ -616,7 +603,7 @@
        (let [ptr (:pointer eff)]
          (schedule-async-pointers-save! rt)
          (when (:tls-manager rt)
-           (server-shared/maybe-hot-reload-tls!
+           (incident/maybe-hot-reload-tls!
             rt ptr
             {:load-cert-key! (fn [r]
                                (let [res (resolve-path-blob! r "tls/current-cert" (System/currentTimeMillis))]
@@ -673,7 +660,7 @@
    and live `:rotation-registry` when present and not overridden) and executes all resulting effects."
   [rt event]
   (let [rt-ep (current-runtime-epoch rt)
-        rot-reg (server-shared/resolve-rotation-registry
+        rot-reg (incident/resolve-rotation-registry
                  (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
                  (when-let [ra (:relay-atom rt)] @ra)
                  (when-let [sa (:subnet-atom rt)] @sa)
@@ -683,7 +670,7 @@
              (assoc :epoch rt-ep)
              (map? rot-reg)
              (assoc :rotation-registry rot-reg))
-        res (server-shared/step-atom-pair!
+        res (rt-adapter/step-atom-pair!
              (:subnet-atom rt)
              (fn [inst]
                (let [r (subnet/reduce-subnet inst ev)]
@@ -775,7 +762,7 @@
    (counting staged-but-unhashed bytes). Records counted `:diagnose` effects on `rt`."
   [rt config incoming-bytes]
   (let [{:keys [committed-bytes staged-unhashed-bytes]} (chunk-store-usage rt)
-        q-res (server-shared/evaluate-chunk-store-quota
+        q-res (incident/evaluate-chunk-store-quota
                {:committed-bytes committed-bytes
                 :staged-unhashed-bytes staged-unhashed-bytes
                 :incoming-bytes incoming-bytes
@@ -836,7 +823,7 @@
    (server-shared/resolve-cid-blob!
     rt cid now-ms
     {:get-hot-fn (fn [r ncid sid t]
-                   (let [res (server-shared/step-atom-pair!
+                   (let [res (rt-adapter/step-atom-pair!
                               (:subnet-atom r)
                               (fn [cur]
                                 (let [g (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms t})]
@@ -885,7 +872,7 @@
   [opts]
   (let [state-dir (:state-dir opts)
         _ (when state-dir (.mkdirs (io/file state-dir)))
-        runtime-root-atom (atom {:shell (init-shell-state :subnet-runtime)
+        runtime-root-atom (atom {:shell (core-infra/init-shell-state :subnet-runtime)
                                  :subnet nil
                                  :last-poll 0
                                  :pointer-writer (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")})
@@ -894,7 +881,7 @@
                                  :epoch (:initial-epoch opts)
                                  :send-to-peers! nil
                                  :on-fetch-blob nil})
-        shell-atom (server-shared/make-atom-cursor runtime-root-atom [:shell])
+        shell-atom (rt-adapter/make-atom-cursor runtime-root-atom [:shell])
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         resolved-secret (resolve-tls-secret opts)
@@ -905,7 +892,7 @@
         (apply-shell-event! shell-atom {:type :failed :generation gen :error :missing-shared-tls-secret})
         (throw (ex-info "Multi-node infra runtime requires explicit shared :tls-secret or :tls-secret-file"
                         {:error :missing-shared-tls-secret})))
-      (let [snap (server-shared/load-pointers-snapshot
+      (let [snap (incident/load-pointers-snapshot
                   state-dir
                   {:read-bytes! (fn [sd]
                                   (let [f (snapshot-file sd)]
@@ -947,7 +934,7 @@
                         (cond-> (assoc base-inst
                                        :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
                           (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))
-                subnet-atom (server-shared/init-atom-cursor! runtime-root-atom [:subnet] inst0)
+                subnet-atom (rt-adapter/init-atom-cursor! runtime-root-atom [:subnet] inst0)
                 default-sender (or (:default-sender opts)
                                    (when (string? (:node-id opts)) (:node-id opts))
                                    (first (get-in (:policy opts) [:subnet/gate :gate/trust-anchors])))
@@ -962,7 +949,7 @@
                                  (doto (Thread. ^Runnable r)
                                    (.setName "bitecho-infra-async-io")
                                    (.setDaemon true)))))
-                app-release-atom (server-shared/init-atom-cursor!
+                app-release-atom (rt-adapter/init-atom-cursor!
                                   runtime-root-atom
                                   [:app-release]
                                   (app-release/init-release-state
@@ -977,8 +964,8 @@
                     :shell-atom shell-atom
                     :subnet-atom subnet-atom
                     :app-release-atom app-release-atom
-                    :compressed-cache-atom (server-shared/make-atom-cursor runtime-root-atom [:compressed-cache])
-                    :epoch-atom (server-shared/make-atom-cursor runtime-root-atom [:epoch])
+                    :compressed-cache-atom (rt-adapter/make-atom-cursor runtime-root-atom [:compressed-cache])
+                    :epoch-atom (rt-adapter/make-atom-cursor runtime-root-atom [:epoch])
                     :epoch-fn (:epoch-fn opts)
                     :peer-identity (:peer-identity opts)
                     :validator-node val-node
@@ -1157,10 +1144,10 @@
   "Starts mutual-DTLS-authenticated `clj-datachannel` UDP peer connections across `[:cluster :nodes]`
    and wires `rt` to broadcast heartbeats, Blobs, Pointers, and `:fetch-blob` peer pulls."
   [config rt]
-  (let [mesh-root-atom (atom {:shell (init-shell-state :infra-peer-mesh)
+  (let [mesh-root-atom (atom {:shell (core-infra/init-shell-state :infra-peer-mesh)
                               :peer-conns {}
                               :peer-channels {}})
-        shell-atom (server-shared/make-atom-cursor mesh-root-atom [:shell])
+        shell-atom (rt-adapter/make-atom-cursor mesh-root-atom [:shell])
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         node-id (or (:node/id config) (:node-id rt))
@@ -1172,7 +1159,7 @@
         hb-timeout (long (get cluster-cfg :heartbeat-timeout-ms 6000))
         running? (AtomicBoolean. true)
         scheduler (Executors/newSingleThreadScheduledExecutor)
-        peer-conns-atom (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
+        peer-conns-atom (rt-adapter/make-atom-cursor mesh-root-atom [:peer-conns])
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
         local-fp (identity/normalize-fingerprint (:fingerprint local-ident))
         send-to-conn! (fn [pid conn msg]

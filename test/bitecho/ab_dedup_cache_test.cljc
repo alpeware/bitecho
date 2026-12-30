@@ -18,8 +18,8 @@
           res-pre-boot (status-core/resolve-ab-dedup-cache st1 100500)]
       (is (= false (:hit? res-pre-boot)))
       (is (= :first-boot-baseline (:reason res-pre-boot)))
-      (is (= 1 (get-in st1 [:ab-dedup-cache :misses])))
-      (is (= 1 (get-in st1 [:diagnostics :ab-dedup-cache-misses])))))
+      (is (= 1 (-> st1 :ab-dedup-cache :misses)))
+      (is (= 1 (-> st1 :diagnostics :ab-dedup-cache-misses)))))
 
   (testing "Once runtime-baseline-ab is initialized, fresh lookups hit and exact TTL boundary expires"
     (let [st0 (-> (status-core/init-full-node-runtime-metrics {})
@@ -47,8 +47,8 @@
       (is (= false (:hit? res-backwards)))
       (is (= :clock-backwards (:reason res-backwards)))
       (is (= {:hit? false :reason :bypassed} res-bypass))
-      (is (= 1 (get-in st2 [:ab-dedup-cache :hits])))
-      (is (= 1 (get-in st2 [:diagnostics :ab-dedup-cache-hits])))))
+      (is (= 1 (-> st2 :ab-dedup-cache :hits)))
+      (is (= 1 (-> st2 :diagnostics :ab-dedup-cache-hits)))))
 
   (testing "Negative byte measurements clamp safely to 0"
     (let [st (-> (status-core/init-full-node-runtime-metrics {})
@@ -107,10 +107,10 @@
                          exp-hits 0
                          exp-misses 0]
                     (if (empty? rem-ops)
-                      (and (= exp-hits (get-in st [:ab-dedup-cache :hits]))
-                           (= exp-hits (get-in st [:diagnostics :ab-dedup-cache-hits]))
-                           (= exp-misses (get-in st [:ab-dedup-cache :misses]))
-                           (= exp-misses (get-in st [:diagnostics :ab-dedup-cache-misses])))
+                      (and (= exp-hits (-> st :ab-dedup-cache :hits))
+                           (= exp-hits (-> st :diagnostics :ab-dedup-cache-hits))
+                           (= exp-misses (-> st :ab-dedup-cache :misses))
+                           (= exp-misses (-> st :diagnostics :ab-dedup-cache-misses)))
                       (let [op (first rem-ops)]
                         (case (first op)
                           :init-baseline

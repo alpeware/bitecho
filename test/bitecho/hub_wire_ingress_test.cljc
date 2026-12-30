@@ -226,7 +226,7 @@
          bcast-ev (last (get-in (hub-dispatch/handle-wire-payload
                                  st0 (:event (first (:net-envelopes bcast-out))) (:private alice-kp) opts)
                                 [:state :event-queue]))]
-     (and (= wall-ts (:timestamp-ms (last (get-in r-wire [:state :event-queue]))))
+     (and (= wall-ts (:timestamp-ms (last (-> r-wire :state :event-queue))))
           (= wall-ts (put-ts {"cmd" "storage-put" "key" "k-put" "data" "hello" "subnet_id" "devnet.bitecho.org" "local_only" true}))
           (= wall-ts (put-ts {"cmd" "artifact-put" "path" "docs/ts.txt" "data" "hello" "subnet_id" "devnet.bitecho.org" "local_only" true}))
           (= "broadcast-received" (get bcast-ev "event"))

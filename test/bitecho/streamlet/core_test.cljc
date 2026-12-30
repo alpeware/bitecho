@@ -56,7 +56,7 @@
 
   (testing "propose-block signs block when private key is present in state"
     (let [keypair (crypto/generate-keypair)
-          pub-hex (core/bytes->hex (:public keypair))
+          pub-hex (fressian/bytes->hex (:public keypair))
           state {:node-pubkey pub-hex
                  :keypair keypair
                  :mempool ["tx1"]
@@ -79,7 +79,7 @@
           state {:voted-epochs #{} :keypair keypair}
           block (core/->Block 8 "genesis" [] "proposer2")
           vote (core/cast-vote state block)]
-      (is (not (nil? vote)))
+      (is (some? vote))
       (is (= 8 (:epoch vote)))
       (is (string? (:block-hash vote)))
       (is (string? (:voter-signature vote)))
@@ -107,7 +107,7 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks {} :notarized-blocks #{}}
             block (core/->Block 1 "genesis" [] "p")
             vote (core/cast-vote state block)]
-        (is (not (nil? vote)))
+        (is (some? vote))
         (is (= 1 (:epoch vote)))
         (is (true? (core/longest-notarized-parent? state "genesis")))))
 
@@ -136,7 +136,7 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks blocks :notarized-blocks #{h1 h2}}
             block (core/->Block 3 h2 [] "p")
             vote (core/cast-vote state block)]
-        (is (not (nil? vote)))
+        (is (some? vote))
         (is (= 3 (:epoch vote)))
         (is (true? (core/longest-notarized-parent? state h2)))))
 
@@ -148,8 +148,8 @@
             vote-b (core/cast-vote state block-b)]
         (is (true? (core/longest-notarized-parent? state h1)))
         (is (true? (core/longest-notarized-parent? state h1-alt)))
-        (is (not (nil? vote-a)))
-        (is (not (nil? vote-b)))))))
+        (is (some? vote-a))
+        (is (some? vote-b))))))
 
 (deftest test-quorum-threshold
   (testing "quorum-threshold calculates 2n/3 properly"
@@ -174,15 +174,15 @@
 
         ;; valid vote from pub1
         sig1 (crypto/sign priv1 (fressian/utf8->bytes block-hash))
-        vote1 (core/->Vote block-hash 1 (core/bytes->hex sig1))
+        vote1 (core/->Vote block-hash 1 (fressian/bytes->hex sig1))
 
         ;; valid vote from pub2
         sig2 (crypto/sign priv2 (fressian/utf8->bytes block-hash))
-        vote2 (core/->Vote block-hash 1 (core/bytes->hex sig2))
+        vote2 (core/->Vote block-hash 1 (fressian/bytes->hex sig2))
 
         ;; invalid vote (wrong signature)
         invalid-sig (crypto/sign priv2 (fressian/utf8->bytes "wrong-hash"))
-        invalid-vote (core/->Vote block-hash 1 (core/bytes->hex invalid-sig))]
+        invalid-vote (core/->Vote block-hash 1 (fressian/bytes->hex invalid-sig))]
 
     (testing "accumulate-vote rejects invalid signatures"
       (let [state {:block-votes {} :notarized-blocks #{}}
@@ -192,15 +192,15 @@
     (testing "accumulate-vote accepts valid signature but no notarization below threshold"
       (let [state {:block-votes {} :notarized-blocks #{}}
             new-state (core/accumulate-vote state vote1 pub1 3)]
-        (is (= #{(core/bytes->hex pub1)} (get-in new-state [:block-votes block-hash])))
+        (is (= #{(fressian/bytes->hex pub1)} (get-in new-state [:block-votes block-hash])))
         (is (= #{} (:notarized-blocks new-state)))))
 
     (testing "accumulate-vote notarizes block when threshold is reached"
-      (let [state {:block-votes {block-hash #{(core/bytes->hex pub1)}}
+      (let [state {:block-votes {block-hash #{(fressian/bytes->hex pub1)}}
                    :notarized-blocks #{}}
             ;; threshold for n=3 is 2
             new-state (core/accumulate-vote state vote2 pub2 3)]
-        (is (= #{(core/bytes->hex pub1) (core/bytes->hex pub2)} (get-in new-state [:block-votes block-hash])))
+        (is (= #{(fressian/bytes->hex pub1) (fressian/bytes->hex pub2)} (get-in new-state [:block-votes block-hash])))
         (is (= #{block-hash} (:notarized-blocks new-state)))))))
 
 (defn- build-test-chain
@@ -296,7 +296,7 @@
                               shorter-block (core/->Block (+ chain-len 3) shorter-hash [] "proposer")]
                           (nil? (core/cast-vote state shorter-block)))
                         true)]
-                  (and (not (nil? valid-vote))
+                  (and (some? valid-vote)
                        (= (+ chain-len 1) (:epoch valid-vote))
                        (nil? stale-genesis-vote)
                        shorter-ancestor-ok?))))
@@ -439,7 +439,7 @@
         (is (empty? (:commands result)))))
 
     (testing "proposal with corrupted signature is rejected fail-closed"
-      (let [corrupted (assoc block :signature (core/bytes->hex #?(:clj (byte-array 64) :cljs (js/Uint8Array. 64))))
+      (let [corrupted (assoc block :signature (fressian/bytes->hex #?(:clj (byte-array 64) :cljs (js/Uint8Array. 64))))
             event {:type :receive-propose :block corrupted :sender hex1}
             result (core/handle-streamlet-event state event)]
         (is (= state (:state result)))
@@ -461,7 +461,7 @@
 
     (testing "proposal from Sybil peer outside peers-map is rejected fail-closed"
       (let [sybil-kp (crypto/generate-keypair)
-            sybil-hex (core/bytes->hex (:public sybil-kp))
+            sybil-hex (fressian/bytes->hex (:public sybil-kp))
             sybil-raw (core/->Block 1 "genesis" ["tx1"] sybil-hex)
             sybil-block (core/sign-block sybil-raw (:private sybil-kp))
             event {:type :receive-propose :block sybil-block :sender sybil-hex}
@@ -490,7 +490,7 @@
                :voted-epochs #{1}}]
 
     (testing "receiving valid vote accumulates and notarizes at quorum (2 of 3)"
-      (let [sig1 (core/bytes->hex (crypto/sign (:private kp1) (fressian/utf8->bytes b-hash)))
+      (let [sig1 (fressian/bytes->hex (crypto/sign (:private kp1) (fressian/utf8->bytes b-hash)))
             vote1 (core/->Vote b-hash 1 sig1)
             event {:type :receive-vote :vote vote1 :sender hex1}
             result (core/handle-streamlet-event state event)
@@ -500,7 +500,7 @@
 
     (testing "receiving vote for unknown block buffers into future-votes"
       (let [unknown-hash "some-unseen-block-hash"
-            sig2 (core/bytes->hex (crypto/sign (:private kp2) (fressian/utf8->bytes unknown-hash)))
+            sig2 (fressian/bytes->hex (crypto/sign (:private kp2) (fressian/utf8->bytes unknown-hash)))
             vote2 (core/->Vote unknown-hash 1 sig2)
             event {:type :receive-vote :vote vote2 :sender hex2}
             result (core/handle-streamlet-event state event)
@@ -510,8 +510,8 @@
 
     (testing "receiving Sybil vote for known block is rejected fail-closed without modifying state"
       (let [sybil-kp (crypto/generate-keypair)
-            sybil-hex (core/bytes->hex (:public sybil-kp))
-            sybil-sig (core/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes b-hash)))
+            sybil-hex (fressian/bytes->hex (:public sybil-kp))
+            sybil-sig (fressian/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes b-hash)))
             sybil-vote (core/->Vote b-hash 1 sybil-sig)
             event {:type :receive-vote
                    :vote sybil-vote
@@ -523,9 +523,9 @@
 
     (testing "receiving Sybil vote for unknown block is rejected fail-closed without buffering"
       (let [sybil-kp (crypto/generate-keypair)
-            sybil-hex (core/bytes->hex (:public sybil-kp))
+            sybil-hex (fressian/bytes->hex (:public sybil-kp))
             unknown-hash "unknown-hash-xyz"
-            sybil-sig (core/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes unknown-hash)))
+            sybil-sig (fressian/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes unknown-hash)))
             sybil-vote (core/->Vote unknown-hash 1 sybil-sig)
             event {:type :receive-vote :vote sybil-vote :sender sybil-hex}
             result (core/handle-streamlet-event state event)]
@@ -622,8 +622,8 @@
                                                       dup-res (core/handle-streamlet-event st {:type :receive-propose :block dup-block :sender proposer-hex})]
                                                   (empty? (:commands dup-res))))
                                               final-nodes)]
-                  (and (not (nil? prop-cmd))
-                       (not (nil? proposer-vote))
+                  (and (some? prop-cmd)
+                       (some? proposer-vote)
                        (= 1 (:epoch proposed-block))
                        all-notarized?
                        single-vote?
@@ -641,7 +641,7 @@
                       non-leader-hex (nth peer-hexes non-leader-idx)
                       non-leader-kp (nth pairs non-leader-idx)
                       sybil-kp (crypto/generate-keypair)
-                      sybil-hex (core/bytes->hex (:public sybil-kp))
+                      sybil-hex (fressian/bytes->hex (:public sybil-kp))
                       state {:epoch epoch
                              :node-pubkey (first peer-hexes)
                              :keypair (first pairs)
@@ -680,7 +680,7 @@
                       honest-hex (nth peer-hexes honest-idx)
                       honest-kp (nth pairs honest-idx)
                       sybil-kp (crypto/generate-keypair)
-                      sybil-hex (core/bytes->hex (:public sybil-kp))
+                      sybil-hex (fressian/bytes->hex (:public sybil-kp))
                       block (core/->Block epoch "genesis" [] (first peer-hexes))
                       b-hash (if unknown-block? "unseen-block-hash" (core/hash-block block))
                       base-state {:epoch epoch
@@ -692,10 +692,10 @@
                                   :block-votes (if unknown-block? {} {b-hash #{(first peer-hexes)}})
                                   :notarized-blocks #{}
                                   :voted-epochs #{epoch}}
-                      honest-sig (core/bytes->hex (crypto/sign (:private honest-kp) (fressian/utf8->bytes b-hash)))
+                      honest-sig (fressian/bytes->hex (crypto/sign (:private honest-kp) (fressian/utf8->bytes b-hash)))
                       honest-vote (core/->Vote b-hash epoch honest-sig)
                       honest-res (core/handle-streamlet-event base-state {:type :receive-vote :vote honest-vote :sender honest-hex})
-                      sybil-sig (core/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes b-hash)))
+                      sybil-sig (fressian/bytes->hex (crypto/sign (:private sybil-kp) (fressian/utf8->bytes b-hash)))
                       sybil-vote (core/->Vote b-hash epoch sybil-sig)
                       sybil-res (core/handle-streamlet-event base-state {:type :receive-vote :vote sybil-vote :sender sybil-hex})]
                   (and (not= base-state (:state honest-res))
@@ -947,7 +947,7 @@
         votes (into {}
                     (map (fn [[kp hex]]
                            (let [sig-bytes (crypto/sign (:private kp) (fressian/utf8->bytes b-hash))
-                                 vote (core/->Vote b-hash epoch (core/bytes->hex sig-bytes))]
+                                 vote (core/->Vote b-hash epoch (fressian/bytes->hex sig-bytes))]
                              [hex vote]))
                          voters))]
     {:voter-set (set (keys votes))
@@ -1140,7 +1140,7 @@
                       voter-kp (nth pairs voter-idx)
                       b-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                       sig-bytes (crypto/sign (:private voter-kp) (fressian/utf8->bytes b-hash))
-                      vote (core/->Vote b-hash future-epoch (core/bytes->hex sig-bytes))
+                      vote (core/->Vote b-hash future-epoch (fressian/bytes->hex sig-bytes))
                       state {:epoch curr-epoch
                              :node-pubkey (first peer-hexes)
                              :keypair (first pairs)
@@ -1162,7 +1162,7 @@
           voter-kp (second pairs)
           voter-hex (second peer-hexes)
           sig (crypto/sign (:private voter-kp) (fressian/utf8->bytes b-hash))
-          vote (core/->Vote b-hash 1 (core/bytes->hex sig))
+          vote (core/->Vote b-hash 1 (fressian/bytes->hex sig))
           init-state {:epoch 1
                       :node-pubkey (first peer-hexes)
                       :peers-map peers-map
@@ -1236,9 +1236,9 @@
 
     (testing "ancestor with quorum count but Sybil voter outside peers-map is rejected fail-closed"
       (let [sybil-kp (crypto/generate-keypair)
-            sybil-hex (core/bytes->hex (:public sybil-kp))
+            sybil-hex (fressian/bytes->hex (:public sybil-kp))
             sybil-sig (crypto/sign (:private sybil-kp) (fressian/utf8->bytes h1))
-            sybil-vote (core/->Vote h1 1 (core/bytes->hex sybil-sig))
+            sybil-vote (core/->Vote h1 1 (fressian/bytes->hex sybil-sig))
             sybil-votes {hex1 (get (:vote-proofs q-votes1) hex1)
                          sybil-hex sybil-vote}
             res (core/handle-streamlet-event state {:type :receive-propose
@@ -1470,8 +1470,8 @@
                       make-realistic-receipt
                       (fn [ep idx]
                         (let [rk (crypto/generate-keypair)
-                              r-hex (core/bytes->hex (:public rk))
-                              sig-hex (core/bytes->hex (:private rk))
+                              r-hex (fressian/bytes->hex (:public rk))
+                              sig-hex (fressian/bytes->hex (:private rk))
                               payload-str (str "{:transfer {:sender \"" r-hex "\" :sig \"" sig-hex "\" :epoch " ep " :seq " idx "}}")]
                           {:receipt-id (str "transfer:" r-hex ":" ep ":" idx)
                            :type :transfer
@@ -1790,7 +1790,7 @@
                  (reset! verify-calls 0)
                  (let [again (core/ingest-verified-ancestors warm entries 2000)]
                    (is (zero? @verify-calls))
-                   (is (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized])))))
+                   (is (= 3 (-> again :diagnostics :ancestor-ingest-skipped-notarized)))))
                (testing "Short-circuit still advances :epoch and :epoch-started-at-ms when local epoch trails"
                  (reset! verify-calls 0)
                  (let [lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
@@ -1798,14 +1798,14 @@
                    (is (zero? @verify-calls))
                    (is (= 12 (:epoch advanced)))
                    (is (= 9999 (:epoch-started-at-ms advanced)))
-                   (is (= 3 (get-in advanced [:diagnostics :ancestor-ingest-skipped-notarized])))))))))
+                   (is (= 3 (-> advanced :diagnostics :ancestor-ingest-skipped-notarized)))))))))
        :cljs
        (let [warm (core/ingest-verified-ancestors cold-state entries 1000)
              again (core/ingest-verified-ancestors warm entries 2000)
              lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
              advanced (core/ingest-verified-ancestors lagged entries 9999)]
          (is (zero? (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
-         (is (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized])))
+         (is (= 3 (-> again :diagnostics :ancestor-ingest-skipped-notarized)))
          (is (= 12 (:epoch advanced)))
          (is (= 9999 (:epoch-started-at-ms advanced)))))))
 
@@ -1826,7 +1826,7 @@
                        [{:block block :votes extra-forged-votes}]
                        2000)
           extracted (core/extract-notarized-ancestors re-ingested b-hash 4)]
-      (is (= 1 (get-in re-ingested [:diagnostics :ancestor-ingest-skipped-notarized])))
+      (is (= 1 (-> re-ingested :diagnostics :ancestor-ingest-skipped-notarized)))
       (is (= (get-in warm [:block-votes b-hash])
              (get-in re-ingested [:block-votes b-hash])))
       (is (= (get-in warm [:block-vote-proofs b-hash])

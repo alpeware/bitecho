@@ -191,8 +191,8 @@
                                    roll-diags (filter #(= :fleet-roll-pointers-unavailable (:reason %)) (:diagnostics out))
                                    elapsed-diags (filter #(= :soak-elapsed-awaiting-disposition (:reason %)) (:diagnostics out))]
                                (and (true? (:ok? out))
-                                    (= expected-roll-status (get-in out [:fleet-roll :roll-status]))
-                                    (= expected-canary-in-flight? (get-in out [:fleet-roll :canary-in-flight?]))
+                                    (= expected-roll-status (-> out :fleet-roll :roll-status))
+                                    (= expected-canary-in-flight? (-> out :fleet-roll :canary-in-flight?))
                                     (= (if (= :unavailable expected-roll-status) 1 0) (count roll-diags))
                                     (= (count elapsed-soaks) (count elapsed-diags))
                                     (= (:active-soak-count out) (count active-soaks))
@@ -203,7 +203,7 @@
                                              (map :item-id elapsed-soaks)))
                                     (empty? (set/intersection (set (map :item-id active-soaks))
                                                               (set (map :item-id elapsed-soaks))))
-                                    (= rel-seq (get-in out [:web-release :seq]))
+                                    (= rel-seq (-> out :web-release :seq))
                                     (every? (fn [s]
                                               (let [orig (get by-id (:item-id s))]
                                                 (and (some? orig)

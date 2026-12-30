@@ -5,6 +5,7 @@
    Conforms to AGENTS.md Rules 1, 2, 5, and 6."
   (:require [bitecho.browser-cli :as browser-cli]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -153,7 +154,7 @@
   [skill-md]
   (let [text (or skill-md "")
         found-flags (extract-markdown-flags text)
-        missing-flags (->> cli/known-command-flags
+        missing-flags (->> schema/known-command-flags
                            (remove #(contains? found-flags %))
                            vec)
         missing-canonical (->> cli/canonical-cli-verbs
@@ -179,8 +180,8 @@
         diags (mapv #(diag :skill-inventory-drift %) errors)]
     {:ok? (empty? errors)
      :live-canonical-verb-count (count cli/canonical-cli-verbs)
-     :live-legacy-verb-count (count cli/supported-cli-verbs)
-     :live-flag-count (count cli/known-command-flags)
+     :live-legacy-verb-count (count schema/supported-cli-verbs)
+     :live-flag-count (count schema/known-command-flags)
      :missing-canonical-verbs missing-canonical
      :missing-flags missing-flags
      :missing-browser-unsupported missing-browser-unsup

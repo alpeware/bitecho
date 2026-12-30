@@ -2,18 +2,14 @@
   "Cross-platform generative and invariant test suite for HTTP Gateway Relay (`bitecho.core.protocol.relay`).
    Covers Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            #?(:clj [bitecho.core.data :as core-data])
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            #?(:clj [bitecho.economy.spend-dac :as spend-dac])
             [bitecho.fressian :as fressian]
+            [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
-            #?(:clj [bitecho.shell.http :as jvm-http])
-            [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -22,7 +18,11 @@
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             #?(:clj [clojure.test.check.properties :as prop :refer [for-all]]
-               :cljs [clojure.test.check.properties :as prop :refer-macros [for-all]]))
+               :cljs [clojure.test.check.properties :as prop :refer-macros [for-all]])
+            #?@(:clj [[bitecho.core.data :as core-data]
+                      [bitecho.economy.spend-dac :as spend-dac]
+                      [bitecho.shell.http :as jvm-http]
+                      [clojure.data.json :as json]]))
   #?(:clj (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
                    [java.net InetSocketAddress URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
@@ -95,7 +95,7 @@
                   (true? (:ok? r2))
                   (true? (:duplicate? r2))
                   (= 1 (count (get-in st2 [:inboxes recip-pub])))
-                  (= 1 (get-in st2 [:diagnostics :duplicates]))))))
+                  (= 1 (-> st2 :diagnostics :duplicates))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. Generative Property: Proof-of-Possession Poll & Replay Rejection
@@ -212,7 +212,7 @@
     (let [st0 (relay/init-relay-state)
           kp (crypto/generate-keypair)
           env0 (make-signed-envelope kp (basalt/bytes->hex (:public kp)) "tampered")
-          orig-hex (get-in env0 [:proof :sig])
+          orig-hex (-> env0 :proof :sig)
           bad-sig (str (if (= \0 (first orig-hex)) "1" "0") (subs orig-hex 1))
           env (assoc-in env0 [:proof :sig] bad-sig)
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
@@ -397,7 +397,7 @@
       (is (= 1 (count (:broadcasts st1))))
 
       ;; Re-submit same gossip message wrapped in another agent envelope (e.g. forwarded by validator)
-      (let [gossip-msg (get-in env1 [:body :body])
+      (let [gossip-msg (-> env1 :body :body)
             env2 (sign-v2-gossip kp2 gossip-msg)
             r2 (relay/reduce-relay st1 {:type :relay-submit :envelope env2 :from-validator? true :now-ms 2000})]
         (is (true? (:ok? r2)))
@@ -886,13 +886,13 @@
                  o4 (gen/choose 1 254)]
                 (let [real-ip (str o1 "." o2 "." o3 "." o4)
                       fwd {port (str "::ffff:" real-ip)}]
-                  (and (= real-ip (server-shared/resolve-passthrough-client-ip "127.0.0.1" port fwd))
-                       (= real-ip (server-shared/resolve-passthrough-client-ip "::ffff:127.0.0.1" port fwd))
-                       (= real-ip (server-shared/resolve-passthrough-client-ip "::1" port fwd))
-                       (= "127.0.0.1" (server-shared/resolve-passthrough-client-ip "127.0.0.1" (inc port) fwd))
-                       (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "198.51.100.9" port fwd))
-                       (= "198.51.100.9" (server-shared/resolve-passthrough-client-ip "::ffff:198.51.100.9" port fwd))
-                       (= "unknown" (server-shared/resolve-passthrough-client-ip nil port fwd))))))
+                  (and (= real-ip (incident/resolve-passthrough-client-ip "127.0.0.1" port fwd))
+                       (= real-ip (incident/resolve-passthrough-client-ip "::ffff:127.0.0.1" port fwd))
+                       (= real-ip (incident/resolve-passthrough-client-ip "::1" port fwd))
+                       (= "127.0.0.1" (incident/resolve-passthrough-client-ip "127.0.0.1" (inc port) fwd))
+                       (= "198.51.100.9" (incident/resolve-passthrough-client-ip "198.51.100.9" port fwd))
+                       (= "198.51.100.9" (incident/resolve-passthrough-client-ip "::ffff:198.51.100.9" port fwd))
+                       (= "unknown" (incident/resolve-passthrough-client-ip nil port fwd))))))
 
 ;; Graduated from d82_bip039_wave_e_rpc_over_relay_test.cljc (Wave 9B)
 ;; =============================================================================
@@ -950,7 +950,7 @@
                        (false? (:allowed? r-legacy))
                        (= 410 (:status r-legacy))
                        (= :legacy-http-sunset (:error r-legacy))
-                       (= :fx/diagnose (get-in r-legacy [:diagnose :fx/type]))))))]
+                       (= :fx/diagnose (-> r-legacy :diagnose :fx/type))))))]
       (is (:pass? res) (pr-str res))))
 
   (testing "select-transport-route targets /relay/v1/send (not /rpc/v1) for HTTP fallback"
@@ -984,8 +984,8 @@
                        (false? (:replicate? out))
                        (= (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) (:sender out))
                        (= 200 (:status out))
-                       (true? (get-in out [:rpc-res :ok?]))
-                       (= (str "r-" req-n) (get-in out [:rpc-res :req-id]))
+                       (true? (-> out :rpc-res :ok?))
+                       (= (str "r-" req-n) (-> out :rpc-res :req-id))
                        ;; Strict inline XOR async /poll
                        (if async?
                          (and (false? (:inline? out))
@@ -1071,13 +1071,13 @@
                                               (fn [st]
                                                 (:state (relay/enqueue-rpc-res-item
                                                          st (:sender r) (:rpc-res-bytes r)
-                                                         (get-in r [:rpc-res :req-id]) 10000)))))
+                                                         (-> r :rpc-res :req-id) 10000)))))
                                      (let [payload (if (:handled? r)
-                                                     (cond-> {"ok" (boolean (get-in r [:rpc-res :ok?]))
-                                                              "req_id" (get-in r [:rpc-res :req-id])}
+                                                     (cond-> {"ok" (boolean (-> r :rpc-res :ok?))
+                                                              "req_id" (-> r :rpc-res :req-id)}
                                                        (:inline? r) (assoc "rpc_res_hex" (:rpc-res-hex r))
                                                        (:enqueue-poll? r) (assoc "queued" true "async" true)
-                                                       (get-in r [:rpc-res :error]) (assoc "error" (name (get-in r [:rpc-res :error]))))
+                                                       (-> r :rpc-res :error) (assoc "error" (name (-> r :rpc-res :error))))
                                                      {"ok" true})
                                            out (.getBytes (json/write-str payload) StandardCharsets/UTF_8)]
                                        (.sendResponseHeaders ex (int (or (:status r) 200)) (alength out))
@@ -1105,7 +1105,7 @@
                  resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))]
              (is (= 200 (:status resp-put)))
              (is (true? (:ok? dec-put)))
-             (is (= rpc/max-blob-chunk-bytes (get-in dec-put [:data :size_bytes])))
+             (is (= rpc/max-blob-chunk-bytes (-> dec-put :data :size_bytes)))
              (is (= 413 (:status resp-413))))
 
            ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
@@ -1120,7 +1120,7 @@
              (is (= 402 (:status resp-402)))
              (is (= 200 (:status resp-200)))
              (is (true? (:ok? dec-200)))
-             (is (= rpc/max-blob-chunk-bytes (alength ^bytes (get-in dec-200 [:data :bytes])))))
+             (is (= rpc/max-blob-chunk-bytes (alength ^bytes (-> dec-200 :data :bytes)))))
 
            ;; 4. M2: async? true enqueues canonical relay inbox item readable via relay/reduce-relay :relay-poll
            (let [req-async (rpc/make-rpc-req "cs-async-1" :chain-state {})
@@ -1145,7 +1145,7 @@
                               (rpc/decode-rpc-res-wire (basalt/hex->bytes (or (:envelope item) (get item "envelope")))))]
              (is (= [200 true nil true 1 "cs-async-1" 50]
                     [(:status resp-async) (get-in resp-async [:body "async"]) (get-in resp-async [:body "rpc_res_hex"])
-                     (:ok? poll-res) (count polled-items) (:req-id polled-res) (get-in polled-res [:data :epoch])])))
+                     (:ok? poll-res) (count polled-items) (:req-id polled-res) (-> polled-res :data :epoch)])))
 
            ;; 5. POST /rpc/v1 is retired (404)
            (let [resp-404 (post-json! "/rpc/v1" {"op" "chain-state"})]
@@ -1217,14 +1217,14 @@
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-1" :chain-state {}))]
              (is (= 200 status))
              (is (true? (:ok? res)))
-             (is (= 777 (get-in res [:data :epoch])))
-             (is (= "jvm" (get-in res [:data :runtime]))))
+             (is (= 777 (-> res :data :epoch)))
+             (is (= "jvm" (-> res :data :runtime))))
 
            ;; 2. :blob-get-chunk via infra/resolve-cid-blob!
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}))]
              (is (= 200 status))
              (is (true? (:ok? res)))
-             (is (= "hello-wave-e-jvm-blob" (String. ^bytes (get-in res [:data :bytes]) StandardCharsets/UTF_8))))
+             (is (= "hello-wave-e-jvm-blob" (String. ^bytes (-> res :data :bytes) StandardCharsets/UTF_8))))
 
            ;; 3. :pointer-get & :pointer-list via [:data :pointers [sid path]]
            (let [{s-get :status r-get :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"}))
@@ -1232,7 +1232,7 @@
              (is (= 200 s-get))
              (is (= sample-cid (get-in r-get [:data :pointer :pointer/target])))
              (is (= 200 s-list))
-             (is (= 1 (get-in r-list [:data :count]))))
+             (is (= 1 (-> r-list :data :count))))
 
            ;; 4. :directory-lookup via dir/<domain>/<nick> + infra/resolve-path-blob!
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-5" :directory-lookup {:name "bitecho.org/nexus"}))]

@@ -7,10 +7,7 @@
    3. Generative `test.check` property on `command-requires-sci?` across SCI and non-SCI verbs.
    4. Structural static-dependency isolation: browser base bundle sources never statically
       require `bitecho.economy.puzzle`, `sci.core`, or `edamame.core`."
-  (:require #?(:clj [bitecho.governance.integrity :as integrity])
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str])
-            #?(:clj [clojure.test :refer [deftest is testing]]
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.cap.witness :as witness]
             [bitecho.core.executor :as executor]
@@ -22,7 +19,10 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.governance.integrity :as integrity]
+                      [clojure.java.io :as io]
+                      [clojure.string :as str]])))
 
 (deftest precomputed-puzzle-cids-match-edamame-ast-test
   (testing "Precomputed standard HTLC & bounty CIDs in puzzle-ops match Edamame AST-canonical puzzle-cid"

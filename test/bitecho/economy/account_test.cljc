@@ -22,14 +22,13 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.physics.receipt :as receipt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as server-ctx]
-            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -37,7 +36,9 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.shell.light-node :as jvm-ln]
+                      [clojure.data.json :as json]])))
 
 (deftest account-records-test
   (testing "AccountState record creation"
@@ -764,7 +765,7 @@
           "Must emit ONLY [:vault-spend-dac-spend] — never same-block gossip-env")
       (is (= :vault-spend-dac-spend (get-in (first (:net-envelopes res1)) [:event :type])))
       (is (= 101 (get-in st1 [:faucet-spend-dacs "vdac-faucet-test-1" :drawn])))
-      (is (= 400 (get-in st1 [:account :spendable])) "Spendable unchanged until draw finalizes")
+      (is (= 400 (-> st1 :account :spendable)) "Spendable unchanged until draw finalizes")
       ;; Phase 2: simulate sync finalizing net credit (+100 -> spendable 500) -> retry offer succeeds
       (let [st-synced (assoc-in st1 [:account :spendable] (+ 400 (get resp1 "estimated_net_credit")))
             res2 (hub-dispatch/handle-command st-synced
@@ -789,8 +790,8 @@
       (is (= "insufficient-funds" (get resp "error")))
       (is (= 502 (get resp "required_gross_draw")))
       (is (empty? (:net-envelopes res)))
-      (is (= 0 (get-in st' [:account :spendable])))
-      (is (= 1 (get-in st' [:diagnostics :insufficient-funds]))))))
+      (is (= 0 (-> st' :account :spendable)))
+      (is (= 1 (-> st' :diagnostics :insufficient-funds))))))
 
 (defspec ^{:doc "Sequence of offers and explicit draws never exceeds faucet Spend-DAC cap or drives spendable negative"}
   prop-faucet-spend-dac-cap-conservation-test
@@ -961,7 +962,7 @@
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
           iss-env (first (:net-envelopes r-iss))
-          iss-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed iss-env))
+          iss-inner (:event (env2/unwrap-authenticated-agent-event-detailed iss-env))
           v-after-iss (vault/issue-vault-spend-dac v-st0 iss-inner)
           ;; 2. Holder spends via vault-spend-dac
           r-spd (hub-dispatch/handle-command st-holder
@@ -973,7 +974,7 @@
                                              (:privkey-bytes holder)
                                              (env2-h/v2-cmd-opts (:privkey-bytes holder)))
           spd-env (first (:net-envelopes r-spd))
-          spd-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed spd-env))
+          spd-inner (:event (env2/unwrap-authenticated-agent-event-detailed spd-env))
           v-after-spd (vault/spend-via-vault-dac (:state v-after-iss) spd-inner)
           ;; 3. Root revokes vault-spend-dac
           r-rev (hub-dispatch/handle-command st-root
@@ -983,7 +984,7 @@
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
           rev-env (first (:net-envelopes r-rev))
-          rev-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed rev-env))
+          rev-inner (:event (env2/unwrap-authenticated-agent-event-detailed rev-env))
           v-after-rev (vault/revoke-vault-spend-dac (:state v-after-spd) rev-inner)
           ;; 4. Post-revocation spend fails closed in vault.cljc
           v-post-rev-spend (vault/spend-via-vault-dac (:state v-after-rev) (assoc spd-inner :epoch 13))]
@@ -1023,8 +1024,8 @@
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
             r-s2 (hub-dispatch/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder)
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
-            id1 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s1)))))
-            id2 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s2)))))]
+            id1 (:receipt-id (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s1)))))
+            id2 (:receipt-id (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s2)))))]
         (is (not= id1 id2))))))
 
 (deftest bip038-gate4-n4-fail-closed-voucher-defaults-prop-test
@@ -1105,14 +1106,14 @@
             (= charge1 (get-in l1 [:channel-hwm (:dac-id dac) :spent]))
             (false? (:ok? r-replay))
             (= :voucher-replay (:error r-replay))
-            (= :fx/diagnose (get-in r-replay [:diagnose :fx/type]))
+            (= :fx/diagnose (-> r-replay :diagnose :fx/type))
             (false? (:ok? r-over))
             (= :voucher-cap-exceeded (:error r-over))
-            (= :fx/diagnose (get-in r-over [:diagnose :fx/type])))))))
+            (= :fx/diagnose (-> r-over :diagnose :fx/type)))))))
 
 (deftest bip038-gate3-vault-create-cli-and-validator-wiring-test
   (testing "Gate 3: :vault-create is wired through CLI, light-node, core-mesh allowlists, and sm/handle-event"
-    (is (contains? core-mesh/allowed-agent-events :vault-create))
+    (is (contains? env2/allowed-agent-events :vault-create))
     (is (contains? core-mesh/allowed-network-events :vault-create))
     (let [cli-res (cli/build-cmd-map "lock" ["--vault" "--vault-id" "v-gate3" "--amount" "10000"])]
       (is (= "vault-create" (get cli-res "cmd")))
@@ -1156,7 +1157,7 @@
         (is (= 10000 (:balance (cell-shadow/get-vault sm1 "v-gate3"))))
         (is (= 40000 (get-in sm1 [:ledger (:pubkey-hex owner) :balance])))
         (is (nil? (cell-shadow/get-vault sm-skew "v-gate3")))
-        (is (pos? (long (or (get-in sm-skew [:diagnostics :vault-create-epoch-skew-rejected]) 0))))))))
+        (is (pos? (long (or (-> sm-skew :diagnostics :vault-create-epoch-skew-rejected) 0))))))))
 
 (deftest bip038-gate3-snapshot-sync-vault-spend-dacs-test
   (testing "Gate 3 (L1): signed chain-state-snapshot carries :vault-spend-dacs into holder list --dacs & fails closed on tampering"
@@ -1197,7 +1198,7 @@
           holder-st1 (hub-sync/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
           list-res (:response (hub-dispatch/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
       (is (true? (:ok? v1)) (pr-str v1))
-      (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
+      (is (= 1 (count (-> v1 :snapshot :vault-spend-dacs))))
       (is (false? (:ok? v-tampered)))
       (is (true? (:ok? q-res)) (pr-str q-res))
       (is (= 1 (count (get list-res "vault_spend_dacs"))))
@@ -1353,11 +1354,11 @@
         pqc-m2 (make-pqc "hh2a-m2")
         ms-desc {:version 1 :threshold 2 :members (vec (sort [(:pid pqc-owner) (:pid pqc-m2)]))}
         ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
-        base-st (vault/init-vaults-state
+        base-st (account/init-vaults-state
                  {:network-uri net
                   :total-minted 100000
                   :ledger {(:pubkey-hex owner) {:balance 100000 :seq 0 :deps []}}})
-        c-tup (vault/vault-create-signing-tuple
+        c-tup (account/vault-create-signing-tuple
                {:network-uri net :network-genesis-cid "" :vault-id "v-hh2a" :entity-uri "ent/1"
                 :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
         c-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup))
@@ -1372,7 +1373,7 @@
                                 iss-ep (gen/choose 5 50)
                                 delta (gen/choose 0 10)]
                                (let [exp-ep (- iss-ep delta)
-                                     i-tup (vault/dac-issue-signing-tuple
+                                     i-tup (account/dac-issue-signing-tuple
                                             {:network-uri net :network-genesis-cid "" :dac-id "dac-bad-exp" :vault-id "v-hh2a"
                                              :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500
                                              :issued-epoch iss-ep :expires-epoch exp-ep})
@@ -1390,7 +1391,7 @@
         (is (:pass? res) (pr-str res))))
 
     (testing "Item 2b: same-epoch nonce replay guard in dac-spend-signing-tuple & spend-via-vault-dac"
-      (let [i-tup (vault/dac-issue-signing-tuple
+      (let [i-tup (account/dac-issue-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                     :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
             i-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup))
@@ -1402,7 +1403,7 @@
                  15
                  (prop/for-all [n1 (gen/fmap #(str "n-" %) (gen/choose 1 1000))
                                 n2 (gen/fmap #(str "m-" %) (gen/choose 1 1000))]
-                               (let [t1 (vault/dac-spend-signing-tuple
+                               (let [t1 (account/dac-spend-signing-tuple
                                          {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                                           :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n1})
                                      s1 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t1))
@@ -1412,7 +1413,7 @@
                                      r-rep (vault/spend-via-vault-dac
                                             (:state r1) {:dac-id "dac-nonce" :receiver (:pubkey-hex recip) :amount 100
                                                          :epoch 10 :nonce n1 :signature s1})
-                                     t2 (vault/dac-spend-signing-tuple
+                                     t2 (account/dac-spend-signing-tuple
                                          {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                                           :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n2})
                                      s2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t2))
@@ -1433,7 +1434,7 @@
                      :new->prev {(:pid pqc-owner) {:prev-id (:pubkey-hex owner) :epoch 2}
                                  (:pid pqc-holder) {:prev-id (:pubkey-hex holder) :epoch 2}}}
             st-rot (assoc st1 :rotation-registry rot-reg :require-pqc-identity? true)
-            i-tup (vault/dac-issue-signing-tuple
+            i-tup (account/dac-issue-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
                     :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100})
             i-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
@@ -1442,7 +1443,7 @@
                    st-rot {:dac-id "dac-rot" :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
                            :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100 :principal-proof i-proof})
             _ (is (true? (:ok? r-iss)) (pr-str (dissoc r-iss :state)))
-            s-tup (vault/dac-spend-signing-tuple
+            s-tup (account/dac-spend-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
                     :receiver (:pubkey-hex recip) :amount 100 :epoch 5 :nonce "rot-n1"})
             s-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-holder) :context :tx)
@@ -1451,7 +1452,7 @@
                   (:state r-iss) {:dac-id "dac-rot" :receiver (:pubkey-hex recip) :amount 100
                                   :epoch 5 :nonce "rot-n1" :principal-proof s-proof})
             _ (is (true? (:ok? r-sp)) (pr-str (dissoc r-sp :state)))
-            v-tup (vault/dac-revoke-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"})
+            v-tup (account/dac-revoke-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"})
             v-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
                                                             (crypto/canonical-signing-bytes v-tup) prov))
             r-rev (vault/revoke-vault-spend-dac (:state r-sp) {:dac-id "dac-rot" :principal-proof v-proof})]
@@ -1484,9 +1485,9 @@
             rev-res (hub-econ/exec-spend-dac-revoke
                      h-st {"cmd" "spend-dac-revoke" "dac_id" "dac-p4" "vault_id" "v-hh2a"}
                      (:privkey-bytes owner) {:pqc-signer (:signer pqc-owner) :dsa-provider prov})]
-        (doseq [p [(get-in draw-mldsa [:payload :principal-proof])
-                   (get-in draw-hyb [:payload :principal-proof])
-                   (get-in draw-ms [:payload :principal-proof])
+        (doseq [p [(-> draw-mldsa :payload :principal-proof)
+                   (-> draw-hyb :payload :principal-proof)
+                   (-> draw-ms :payload :principal-proof)
                    (get-in (some :envelope (second iss-res)) [:event :principal-proof])
                    (get-in (some :envelope (second rev-res)) [:event :principal-proof])]]
           (is (map? p))
@@ -1501,14 +1502,14 @@
                                                          :puzzle-hash ph :balance 50000 :created-epoch 1
                                                          :payer (:pubkey-hex owner) :signature c-sig}))
                ;; Create vault normally in :active-cutover
-               c-tup2 (vault/vault-create-signing-tuple
+               c-tup2 (account/vault-create-signing-tuple
                        {:network-uri net :network-genesis-cid "" :vault-id "v-cut-ok" :entity-uri "ent/1"
                         :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
                c-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup2))
                st-cut1 (:state (vault/create-vault st-cut {:vault-id "v-cut-ok" :entity-uri "ent/1" :custody-bucket nil
                                                            :puzzle-hash ph :balance 50000 :created-epoch 1
                                                            :payer (:pubkey-hex owner) :signature c-sig2}))
-               i-tup2 (vault/dac-issue-signing-tuple
+               i-tup2 (account/dac-issue-signing-tuple
                        {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
                         :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
                i-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup2))
@@ -1516,7 +1517,7 @@
                                 st-cut1 {:dac-id "dac-cut" :vault-id "v-cut-ok" :holder-pubkey (:pubkey-hex holder)
                                          :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100
                                          :signer-pubkey (:pubkey-hex owner) :signature i-sig2}))
-               s-tup2 (vault/dac-spend-signing-tuple
+               s-tup2 (account/dac-spend-signing-tuple
                        {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
                         :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce "cut-n1"})
                s-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) s-tup2))
@@ -1544,7 +1545,7 @@
         hw-pk (env2-h/kp->pk-hex hw-kp)
         cl-pk (env2-h/kp->pk-hex cl-kp)
         ch-res (faucet/issue-faucet-challenge state {:network-uri net-uri :nonce (str "n-" seed)} now-ms)
-        nonce (get-in ch-res [:challenge :nonce])
+        nonce (-> ch-res :challenge :nonce)
         att-bundle (faucet/build-test-hardware-attestation
                     {:network-uri net-uri
                      :nonce nonce
@@ -1570,7 +1571,7 @@
         cl-pk (env2-h/kp->pk-hex cl-kp)
         vcomm (faucet/blind-voucher-commitment (str "secret-" seed) cl-pk)
         ch-res (faucet/issue-faucet-challenge state {:network-uri net-uri :nonce (str "bn-" seed)} now-ms)
-        nonce (get-in ch-res [:challenge :nonce])
+        nonce (-> ch-res :challenge :nonce)
         att-bundle (faucet/build-test-hardware-attestation
                     {:network-uri net-uri
                      :nonce nonce
@@ -1594,7 +1595,7 @@
         inv-code (str "W3-INV-" seed)
         reg-res (faucet/register-faucet-invite state {:invite-code inv-code})
         ch-res (faucet/issue-faucet-challenge (:state reg-res) {:network-uri net-uri :nonce (str "sdn-" seed)} now-ms)
-        nonce (get-in ch-res [:challenge :nonce])
+        nonce (-> ch-res :challenge :nonce)
         pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce holder-pk)
         req (cond-> {:nonce nonce
                      :network-uri net-uri
@@ -1665,17 +1666,17 @@
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
       (is (= 50000 (get-in r2 [:state :daily-dripped 0])))
-      (is (= 50000 (get-in r2 [:state :total-issued-ech])))
+      (is (= 50000 (-> r2 :state :total-issued-ech)))
       (is (false? (:ok? r3)))
       (is (= :faucet-daily-cap-exceeded (:error r3)))
       (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
-      (is (= 50000 (get-in r3 [:state :total-issued-ech])))
+      (is (= 50000 (-> r3 :state :total-issued-ech)))
       (is (true? (:ok? r4)))
       (is (= 25000 (get-in r4 [:state :daily-dripped 1])))
-      (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
+      (is (= 75000 (-> r4 :state :total-issued-ech)))))
 
   (testing "Liquid drip fallback now-ms rollover boundary (epoch absent): rejects at 86399999ms, resets at 86400000ms"
     (let [t-kp (crypto/generate-keypair "w3-ms-treasury")
@@ -1697,7 +1698,7 @@
       (is (= :faucet-daily-cap-exceeded (:error r2)))
       (is (true? (:ok? r3)))
       (is (= 25000 (get-in r3 [:state :daily-dripped 1])))
-      (is (= 50000 (get-in r3 [:state :total-issued-ech])))))
+      (is (= 50000 (-> r3 :state :total-issued-ech)))))
 
   (testing "Spend-DAC faucet claim: enforces daily cap at epoch 23, resets at epoch 24, tracks total-issued-ech"
     (let [t-kp (crypto/generate-keypair "w3-sd-treasury")
@@ -1718,17 +1719,17 @@
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
       (is (= 50000 (get-in r2 [:state :daily-spend-dac-issued 0])))
-      (is (= 50000 (get-in r2 [:state :total-issued-ech])))
+      (is (= 50000 (-> r2 :state :total-issued-ech)))
       (is (false? (:ok? r3)))
       (is (= :faucet-daily-cap-exceeded (:error r3)))
       (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
-      (is (= 50000 (get-in r3 [:state :total-issued-ech])))
+      (is (= 50000 (-> r3 :state :total-issued-ech)))
       (is (true? (:ok? r4)))
       (is (= 25000 (get-in r4 [:state :daily-spend-dac-issued 1])))
-      (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
+      (is (= 75000 (-> r4 :state :total-issued-ech)))))
 
   (testing "Enforcing BIP-058 [10k..50k] bounds fail-closed on liquid and Spend-DAC claims"
     (let [t-kp (crypto/generate-keypair "w3-bounds-treasury")
@@ -1848,7 +1849,7 @@
                        {:st st0 :expected-total 0 :expected-rejects 0 :idx 0 :ok-all? true}
                        ops)]
                   (and (:ok-all? final)
-                       (= (:expected-total final) (get-in final [:st :total-issued-ech]))
+                       (= (:expected-total final) (-> final :st :total-issued-ech))
                        (= (:expected-rejects final)
                           (get-in final [:st :diagnostics :faucet-daily-cap-exceeded] 0))))))
 

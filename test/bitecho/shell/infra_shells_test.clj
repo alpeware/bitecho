@@ -97,7 +97,7 @@
 (defspec ^{:doc "Property: Single-authority generation-tagged shell reducer ignores stale callbacks with counted :diagnose and records every drop/failure"}
   prop-shell-lifecycle-single-authority-and-stale-generation 60
   (prop/for-all [cmds (gen/vector gen-shell-cmd 5 30)]
-                (let [s0 (infra/init-shell-state :test-shell)
+                (let [s0 (core-infra/init-shell-state :test-shell)
                       final (reduce
                              (fn [{:keys [st ok?]} cmd]
                                (let [cur-gen (:generation st)
@@ -115,7 +115,7 @@
                                                    :error (:error cmd)}
                                           :stop {:type :stop}
                                           :drop {:type :drop :reason (:reason cmd)})
-                                     [st' effects] (infra/transition-shell st ev)
+                                     [st' effects] (core-infra/transition-shell st ev)
                                      stale-ev? (and (contains? #{:started :failed} (:type ev))
                                                     (< (long (:generation ev)) (long cur-gen)))
                                      step-ok? (cond
@@ -165,8 +165,8 @@
           (is (.exists f1))
           (is (= (subs (:blob/cid b1) 0 2) (.getName (.getParentFile f1))))
           (is (:ok? r1))
-          (is (= "text/plain; charset=utf-8" (get-in r1 [:blob :blob/media-type])))
-          (is (= "hello-cas-world" (fressian/bytes->utf8 (get-in r1 [:blob :blob/bytes]))))
+          (is (= "text/plain; charset=utf-8" (-> r1 :blob :blob/media-type)))
+          (is (= "hello-cas-world" (fressian/bytes->utf8 (-> r1 :blob :blob/bytes))))
           (is (= 1 (:deleted-count gc-res)))
           (is (false? (:ok? r2-after-gc)))
           ;; Corrupt f1 on disk -> read-blob! MUST fail closed with counted :diagnose!
@@ -245,9 +245,9 @@
                 replicated-on-ns2 (infra/resolve-path-blob! rt2 "web/index.html" 1500)]
             (is (:applied? pub1))
             (is (:ok? hydrated) ":fetch-blob hydrated cold pinned Blob from blob-fs on disk")
-            (is (= (apply str (repeat 40 "A")) (fressian/bytes->utf8 (get-in hydrated [:blob :blob/bytes]))))
+            (is (= (apply str (repeat 40 "A")) (fressian/bytes->utf8 (-> hydrated :blob :blob/bytes))))
             (is (:ok? replicated-on-ns2) ":eager-push-blob + :replicate-pointer replicated to ns2")
-            (is (= (:blob/cid b1) (get-in replicated-on-ns2 [:blob :blob/cid]))))
+            (is (= (:blob/cid b1) (-> replicated-on-ns2 :blob :blob/cid))))
           ;; 3. :policy-updated via Cold Root Key
           (let [next-pol (-> base-policy
                              (dissoc :subnet/genesis-policy-cid)
@@ -660,7 +660,7 @@
               st (smtp-shell/smtp-status smtp-srv)]
           (is (some? mail-key) "mail/simon@bitecho.org/... Pointer replicated to ns2")
           (is (:ok? resolved))
-          (is (str/includes? (fressian/bytes->utf8 (get-in resolved [:blob :blob/bytes])) "Hello over unified SMTP!"))
+          (is (str/includes? (fressian/bytes->utf8 (-> resolved :blob :blob/bytes)) "Hello over unified SMTP!"))
           (is (pos? (:dropped st)) "Relay denial counted in SMTP shell diagnostics"))
         (finally
           (smtp-shell/stop-smtp-server! smtp-srv)
@@ -827,7 +827,7 @@
               active-chall (data/resolve-pointer leader-data "bitecho.org/infra" "acme/challenge/tok-g7" (System/currentTimeMillis))
               cert-ptr (data/resolve-pointer leader-data "bitecho.org/infra" "tls/current-cert" (System/currentTimeMillis))
               cert-blob-res (infra/resolve-path-blob! leader-rt "tls/current-cert" (System/currentTimeMillis))
-              raw-cert-blob-str (fressian/bytes->utf8 (get-in cert-blob-res [:blob :blob/bytes]))]
+              raw-cert-blob-str (fressian/bytes->utf8 (-> cert-blob-res :blob :blob/bytes))]
           (is (some? (:cert-pem res)))
           (is (str/starts-with? (or @challenge-fetched-body "") "tok-g7.") "HTTP-01 challenge served live from Subnet Pointer")
           (is (some? raw-chall-ptr) "Tombstone Pointer recorded in pointer table")
@@ -1024,9 +1024,9 @@
           main-src (slurp "src/bitecho/main.clj")]
       (try
         (is (= :running (:phase (infra/runtime-status (:runtime stack)))))
-        (is (pos? (get-in stack [:dns :udp-port])))
-        (is (pos? (get-in stack [:http :https-port])))
-        (is (pos? (get-in stack [:smtp :port])))
+        (is (pos? (-> stack :dns :udp-port)))
+        (is (pos? (-> stack :http :https-port)))
+        (is (pos? (-> stack :smtp :port)))
         (doseq [subcmd main/cli-subcommands]
           (is (str/includes? main-src (str "bitecho " subcmd))
               (str "print-usage must document CLI subcommand: " subcmd)))

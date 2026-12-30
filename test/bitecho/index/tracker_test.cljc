@@ -326,8 +326,8 @@
       (is (= "bitecho/tracker-v1" (:schema snap)))
       (is (= :axiom (:steward snap)))
       (is (= {:nexus "cid-n" :vector "cid-v"} (:actor-log-cids snap)))
-      (is (= ["BIP-041"] (get-in snap [:next-queue :actionable])))
-      (is (true? (get-in built [:open-bips-result :ok?])))
+      (is (= ["BIP-041"] (-> snap :next-queue :actionable)))
+      (is (true? (-> built :open-bips-result :ok?)))
       (is (str/includes? md "## All Items"))
       (is (str/includes? md "f4-doc"))
       (is (str/includes? md "By kind:"))
@@ -363,7 +363,7 @@
                       spiked (assoc-in snap [:diagnostics :event_loop_lag_high] (inc lag))
                       p2 (tracker/step-telemetry-watcher (:watcher-state p1) [spiked] {:items []} {:now-ms 3000 :actor :axiom})]
                   (and (empty? (:events p0))
-                       (true? (get-in p0 [:watcher-state :seeded?]))
+                       (true? (-> p0 :watcher-state :seeded?))
                        (some #(= :telemetry-baseline-seeded (:reason %)) (:diagnostics p0))
                        (empty? (:events p1))
                        (= ["AUTO-EVENT-LOOP-LAG-NS1"] (mapv :item-id (:events p2)))))))
@@ -420,7 +420,7 @@
                                                                     :hive [40 15]
                                                                     :mealy [14 3]}}}}]}]
           built (tracker/build-steward-snapshot logs {:lumen "cid-l"} {:steward :axiom :now-ms 1000})
-          sc (get-in built [:snapshot :sweep-counter])
+          sc (-> built :snapshot :sweep-counter)
           md (:markdown built)]
       (is (= 43 (:feature-commits sc)))
       (is (= 166 (:total-commits sc)))

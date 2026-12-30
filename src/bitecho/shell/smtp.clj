@@ -14,7 +14,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.string :as str])
   (:import [java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter]
            [java.net InetSocketAddress ServerSocket Socket SocketException SocketTimeoutException]
@@ -151,9 +151,9 @@
 (defn start-smtp-server!
   "Starts Virtual-Thread TCP SMTP server (`:25` or ephemeral `0`) backed by `subnet-runtime`."
   [config tls-manager subnet-runtime]
-  (let [smtp-root-atom (atom {:shell (infra/init-shell-state :smtp-shell)
+  (let [smtp-root-atom (atom {:shell (core-infra/init-shell-state :smtp-shell)
                               :limiter (dns-proto/init-limiter {:capacity 20.0 :refill-per-sec 5.0})})
-        shell-atom (server-shared/make-atom-cursor smtp-root-atom [:shell])
+        shell-atom (rt-adapter/make-atom-cursor smtp-root-atom [:shell])
         _ (infra/apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         smtp-cfg (get config :smtp {})
@@ -163,7 +163,7 @@
         running? (AtomicBoolean. true)
         seq-counter (AtomicLong. 0)
         semaphore (Semaphore. 10)
-        limiter-atom (server-shared/make-atom-cursor smtp-root-atom [:limiter])
+        limiter-atom (rt-adapter/make-atom-cursor smtp-root-atom [:limiter])
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)]
     (try
       (let [server-socket (doto (ServerSocket.)
@@ -195,7 +195,7 @@
                                           (let [rip (or (some-> (.getInetAddress client) (.getHostAddress)) "127.0.0.1")
                                                 skey (dns-proto/ip->subnet-key rip)
                                                 now-ms (System/currentTimeMillis)
-                                                allowed? (server-shared/step-atom-pair!
+                                                allowed? (rt-adapter/step-atom-pair!
                                                           limiter-atom
                                                           (fn [st]
                                                             (let [r (dns-proto/check-and-consume st skey 1.0 now-ms)]

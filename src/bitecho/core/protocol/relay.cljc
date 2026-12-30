@@ -7,7 +7,6 @@
      - `:relay-poll`: Verifies poll PoP, bounds nonces, and returns unexpired messages & broadcasts.
      - `:relay-ack`: Verifies PoP and prunes recipient inbox up to ack-seq.
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cap.witness :as witness]
@@ -24,7 +23,6 @@
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
 
-(def ^:private bytes? fressian/bytes?)
 (def ^:private inc0 (fnil inc 0))
 
 (defn- bump-relay-diag
@@ -566,7 +564,7 @@
   [subnet-policies wire-bytes-or-msg]
   (let [decoded (cond
                   (map? wire-bytes-or-msg) wire-bytes-or-msg
-                  (bytes? wire-bytes-or-msg)
+                  (fressian/bytes? wire-bytes-or-msg)
                   (:value (fressian/decode-wire-bounded wire-bytes-or-msg :cas-chunk))
                   :else nil)
         raw-inner (when (map? decoded)
@@ -575,7 +573,7 @@
                         (when (= 2 (:v decoded)) (get-in decoded [:body :body :payload]))
                         (:payload decoded)))
         inner-msg (cond
-                    (bytes? raw-inner)
+                    (fressian/bytes? raw-inner)
                     (let [m (:value (fressian/decode-wire-bounded raw-inner :cas-chunk))]
                       (when (map? m) m))
                     (map? raw-inner) raw-inner
@@ -1359,7 +1357,7 @@
 
                        (or (contains? env :payload) (contains? env "payload"))
                        (let [p (or (:payload env) (get env "payload"))
-                             p-bytes (if (bytes? p) p (fressian/utf8->bytes (str p)))
+                             p-bytes (if (fressian/bytes? p) p (fressian/utf8->bytes (str p)))
                              burn (or (:burn-amount env) (get env "burn-amount"))
                              payload (if burn
                                        (fressian/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn)))
@@ -1399,7 +1397,7 @@
             max-payload (long (get state :max-payload-bytes 65536))
             max-total (long (get state :max-total-queued-bytes 16777216))
             wire-bytes (cond
-                         (bytes? raw-env) raw-env
+                         (fressian/bytes? raw-env) raw-env
                          (string? raw-env) (try (basalt/hex->bytes raw-env) (catch #?(:clj Exception :cljs :default) _ nil))
                          (map? raw-env) (try (fressian/encode-canonical raw-env) (catch #?(:clj Exception :cljs :default) _ nil))
                          :else nil)
@@ -1467,7 +1465,7 @@
                     raw-inner-payload (or (get-in v2-ev [:message :payload])
                                           (get-in decoded [:event :message :payload])
                                           (get-in decoded [:message :payload]))
-                    inner-res (when (bytes? raw-inner-payload)
+                    inner-res (when (fressian/bytes? raw-inner-payload)
                                 (fressian/decode-wire-bounded raw-inner-payload fressian/default-bounded-decode-opts))
                     inner-b-err (when (and (map? inner-res) (not (:ok? inner-res)))
                                   (bounds-err? (:error inner-res)))
@@ -1541,7 +1539,7 @@
                                     (or (:message-id gossip-msg)
                                         (get gossip-msg "message-id")
                                         (when-let [p (or (:payload gossip-msg) (get gossip-msg "payload"))]
-                                          (when (bytes? p)
+                                          (when (fressian/bytes? p)
                                             (basalt/bytes->hex (crypto/sha256 p))))))
                         envelope-id (basalt/bytes->hex (crypto/sha256 wire-bytes))
                         wire-hex (basalt/bytes->hex wire-bytes)
@@ -2405,7 +2403,7 @@
                              (get fressian/wire-class-max-bytes (:class decode-opts))
                              (:cas-chunk fressian/wire-class-max-bytes)))
          wire-bytes (try (cond
-                           (bytes? raw-env) raw-env
+                           (fressian/bytes? raw-env) raw-env
                            (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes))) (basalt/hex->bytes raw-env)
                            (map? raw-env) (fressian/encode-canonical raw-env))
                          (catch #?(:clj Exception :cljs :default) _ nil))

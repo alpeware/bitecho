@@ -136,7 +136,7 @@
                        (= (count rollups) (count (:daily-rollups digest)))
                        (<= (:byte-size pub) obs/default-network-digest-max-bytes)
                        (not (str/includes? (:edn-str pub) "198.51.100.7"))
-                       (nil? (get-in digest [:runtime-summary :client-ip]))))))
+                       (nil? (-> digest :runtime-summary :client-ip))))))
 
 (defspec ^{:doc "Wave 11B: compute-multi-window-sla reports honest observed-ms & coverage-ratio in [0,1] for 24h/7d/30d and never invents unobserved history."}
   prop-multi-window-sla-honest-coverage 50
@@ -162,9 +162,9 @@
                                                           :finalized-epoch 336000
                                                           :daily-rollups rollups})
                       mw (obs/compute-multi-window-sla [digest] {:now-ms t-now})
-                      w24 (get-in mw [:windows :24h])
-                      w7 (get-in mw [:windows :7d])
-                      w30 (get-in mw [:windows :30d])]
+                      w24 (-> mw :windows :24h)
+                      w7 (-> mw :windows :7d)
+                      w30 (-> mw :windows :30d)]
                   (and (<= 0.0 (:coverage-ratio w24) 1.0)
                        (<= 0.0 (:coverage-ratio w7) 1.0)
                        (<= 0.0 (:coverage-ratio w30) 1.0)
@@ -200,8 +200,8 @@
       (is (= "telemetry/index.edn" (:path idx-pub)))
       (is (= "bitecho.org/infra" (:subnet idx-pub)))
       (is (<= (:byte-size idx-pub) obs/default-network-digest-max-bytes))
-      (is (= ["node1" "ns1"] (mapv :node-id (get-in idx-pub [:index :nodes]))))
-      (is (= "telemetry/node1/digest.edn" (:digest-path (first (get-in idx-pub [:index :nodes])))))
+      (is (= ["node1" "ns1"] (mapv :node-id (-> idx-pub :index :nodes))))
+      (is (= "telemetry/node1/digest.edn" (:digest-path (first (-> idx-pub :index :nodes)))))
       ;; sla/latest.edn keeps backwards-compatible keys AND adds :windows {:24h :7d :30d}
       (is (= "sla/latest.edn" (:path sla-pub)))
       (is (map? (get-in sla-pub [:sla :windows :24h])))
@@ -697,7 +697,7 @@
                      :digest digest}])
           sla (read-index/query-telemetry-sla (:read-index rec-st)
                                               {:node-id "ns1" :window-ms day-ms})
-          ri-str (pr-str (read-index/db->mode-b-datoms (get-in rec-st [:read-index :db]) 512))]
+          ri-str (pr-str (read-index/db->mode-b-datoms (-> rec-st :read-index :db) 512))]
       (is (true? (get rec-resp "ok")) (pr-str rec-resp))
       (is (= 3 (get rec-resp "indexed_telemetry_count")))
       (is (true? (get dl-resp "ok")) (pr-str dl-resp))

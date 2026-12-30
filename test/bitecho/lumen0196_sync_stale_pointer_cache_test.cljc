@@ -9,9 +9,7 @@
    4. `S-STORAGE-SYNC` end-to-end `handle-serve-line!`, `execute-hydrated-command-async!`, and `run-ctl!`
       scenario: warm daemon cache at `seq N` (hot blobs evicted via Tier-2 `prune-inline-hot-blobs`)
       refreshes to `seq N+1` on `--sync` and resists lagging `seq N-1` downgrade."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.cache.core :as cache]
+  (:require [bitecho.cache.core :as cache]
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
@@ -22,7 +20,11 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -99,7 +101,7 @@
                                 ["bip-status" (with-sync ["--subnet-id" sub "--bip-id" bip]) "bip-status"]
                                 ["verify-subnet-anchor" (with-sync ["--subnet-id" sub "--parent-subnet" "bitecho.org"]) "verify-subnet-anchor"]]]
                      (every? (fn [[verb toks expected-cmd]]
-                               (let [v-res (cli/validate-ctl-flags verb [] toks)
+                               (let [v-res (schema/validate-ctl-flags verb [] toks)
                                      m (cli/build-cmd-map verb toks)]
                                  (and (true? (:ok? v-res))
                                       (= expected-cmd (get m "cmd"))
@@ -343,10 +345,10 @@
                     :finish! (fn [r _] r)}
             parsed-pre (args/parse-light-node-args ["--state-dir" "/tmp/s-sync-test" "--sync" "ctl" "get" "--subnet-id" sub "--path" path]
                                                    {:default-state-dir "/tmp/s-sync-test"})
-            _ (ln-shared/run-ctl! parsed-pre ctl-io)
+            _ (light-rt/run-ctl! parsed-pre ctl-io)
             parsed-post (args/parse-light-node-args ["--state-dir" "/tmp/s-sync-test" "ctl" "list" "--sync" "--subnet-id" sub "--prefix" "plans/"]
                                                     {:default-state-dir "/tmp/s-sync-test"})
-            _ (ln-shared/run-ctl! parsed-post ctl-io)]
+            _ (light-rt/run-ctl! parsed-post ctl-io)]
         (is (= 2 (count @sent-maps)))
         (is (true? (get (first @sent-maps) "sync")))
         (is (= "artifact-get" (get (first @sent-maps) "cmd")))
@@ -414,7 +416,7 @@
             parsed-override (args/parse-light-node-args ["--state-dir" "/tmp/s-m1-test" "--sync" "ctl" "get" "--sync=false" "--subnet-id" sub "--path" path]
                                                         {:default-state-dir "/tmp/s-m1-test"})]
         (is (false? (:sync? parsed-override)))
-        (ln-shared/run-ctl! parsed-override ctl-io)
+        (light-rt/run-ctl! parsed-override ctl-io)
         (is (false? (get (first @sent-maps) "sync"))))
 
       (let [st-warm (assoc-in base-st [:artifact-pointers [sub path]]
@@ -456,7 +458,7 @@
         (is (false? (:ok? r)) label)
         (is (true? (:equivocation? r)) label)
         (is (= :remote-pointer-equivocation (:error r)) label)
-        (is (= :remote-pointer-equivocation (get-in r [:diagnose :reason])) label)
+        (is (= :remote-pointer-equivocation (-> r :diagnose :reason)) label)
         (is (= expected-cid (:pointer/target (record/state-resolve-pointer (:state r) sub path))) label)
         (is (= 1 (get-in r [:state :diagnostics :remote-pointer-equivocation])) label)
         (is (= 0 (get-in r [:state :diagnostics :stale-remote-pointer-ignored] 0)) label)

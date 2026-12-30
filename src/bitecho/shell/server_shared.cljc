@@ -3,7 +3,6 @@
    atom/cursor adapters unified from `bitecho.full-node-main` (Node.js) and
    `bitecho.shell.http` (JVM)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.datalog :as cap-dl]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -14,7 +13,6 @@
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
-            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
@@ -22,11 +20,10 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.index.artifact-browser :as artifact-browser]
+            [bitecho.murmur.core :as murmur]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -35,13 +32,11 @@
             [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
-            #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.api :as api])
@@ -53,31 +48,9 @@
 ;; 1. Single-Authority Atom Cursors & Pure State-Pair Stepper
 ;; =============================================================================
 
-(defn- map-get [m sk kk] (or (get m sk) (kk m)))
-
-(def ^:private inc0 (fnil inc 0))
-(def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
-(def init-atom-cursor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/init-atom-cursor!)
-(def step-atom-pair! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-pair!)
-
 ;; =============================================================================
 ;; 2. Pure HTTP Header Scanner & Relay Replication Auth
 ;; =============================================================================
-
-(defn find-header-end-idx
-  "Finds the byte offset immediately after `\\r\\n\\r\\n` in `buf[0..len)`, or `nil`."
-  ([buf]
-   (find-header-end-idx buf #?(:clj (alength ^bytes buf)
-                               :cljs (.-length buf))))
-  ([#?(:clj ^bytes buf :cljs buf) #?(:clj ^long len :cljs len)]
-   (loop [i 0]
-     (when (<= (+ i 4) len)
-       (if (and (= 13 (aget buf i))
-                (= 10 (aget buf (+ i 1)))
-                (= 13 (aget buf (+ i 2)))
-                (= 10 (aget buf (+ i 3))))
-         (+ i 4)
-         (recur (inc i)))))))
 
 (defn verify-relay-replication-auth
   "Pure fail-closed validator for `X-Bitecho-Relay-Replicated` + `X-Bitecho-Relay-Auth`
@@ -114,22 +87,6 @@
 ;; 3. Public Config Asset CID Resolution & Artifact Ingest Planning
 ;; =============================================================================
 
-(defn effective-public-blob-cids
-  "Unions configured `base-cids` with deploy asset and BIP-017a chunk-manifest CIDs
-   referenced by public `config/*` and `bitecho.org/infra` pointers. Caches parsed
-   manifest CIDs under `:config-manifest-cids-cache` inside `cache-atom` (0 extra atoms)."
-  [inst base-cids cache-atom read-blob-utf8-fn]
-  (let [prev-cache (when cache-atom (:config-manifest-cids-cache @cache-atom))
-        {:keys [cids cache]} (core-infra/resolve-public-config-asset-cids-cached
-                              inst
-                              prev-cache
-                              read-blob-utf8-fn)]
-    (when (and cache-atom (not= cache prev-cache))
-      (swap! cache-atom assoc :config-manifest-cids-cache cache))
-    (if (seq cids)
-      (into (set (or base-cids #{})) cids)
-      base-cids)))
-
 (defn parse-artifact-ingest-plan
   "Pure Sans-IO decoder/planner for replicated artifact envelopes (`:sync-pointer`,
    `:artifact-replicate`, `:replicate-pointer`). Returns `nil` for non-artifact
@@ -152,7 +109,7 @@
             (let [ptr (core-infra/normalize-artifact-pointer
                        (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
                   blob-res (core-infra/normalize-artifact-blob
-                            (map-get unwrapped "blob" :blob))
+                            (incident/map-get unwrapped "blob" :blob))
                   sender (or (:pointer/authority ptr)
                              (:sender unwrapped)
                              (get unwrapped "sender")
@@ -180,21 +137,6 @@
 ;; =============================================================================
 ;; 4. BIP-057 Native Datalog Service-Gateway Init & WAL Payload Formatting
 ;; =============================================================================
-
-(defn format-service-gateway-wal-payload
-  "Pure helper extracting `:wal-append-fsync` records from `effects` and formatting
-   EDN lines. Returns `nil` when no WAL effects exist; fails closed on blank `state-dir`."
-  [state-dir effects]
-  (let [wal-recs (keep #(when (and (= :fx/persist (:fx/type %))
-                                   (= :wal-append-fsync (:op %)))
-                          (:record %))
-                       effects)]
-    (when (seq wal-recs)
-      (when-not (schema/non-blank-str? state-dir)
-        (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
-                        {:error :service-gateway-wal-invalid-state-dir
-                         :state-dir state-dir})))
-      (apply str (map #(str (pr-str (pipeline/hex-normalize-proof %)) "\n") wal-recs)))))
 
 (defn validate-and-init-native-datalog-gateway
   "Pure/Sans-IO BIP-057 Phase 3 + Slice P7-B gateway policy & key validation + pipeline state
@@ -289,41 +231,13 @@
 ;; 6. Shell Lifecycle Event Applier, TLS Secret/Decrypt & BIP-017b Helpers (Wave 23A)
 ;; =============================================================================
 
-(defn apply-shell-event!
-  "Atomically applies `core-infra/transition-shell` to `shell-atom` and executes
-   `:close-resources` and optional `:diagnose` effects outside `swap!`."
-  ([shell-atom event]
-   (apply-shell-event! shell-atom event nil nil))
-  ([shell-atom event close-fn]
-   (apply-shell-event! shell-atom event close-fn nil))
-  ([shell-atom event close-fn on-diagnose-fn]
-   (let [effs (step-atom-pair! shell-atom #(core-infra/transition-shell % event))]
-     (kernel-exec/exec-effects!
-      effs
-      (cond-> {}
-        close-fn (assoc :close-resources
-                        (fn [eff]
-                          (try (close-fn (:resources eff))
-                               (catch #?(:clj Exception :cljs :default) _ nil))))
-        on-diagnose-fn (assoc :fx/diagnose on-diagnose-fn
-                              :diagnose on-diagnose-fn))
-      (when on-diagnose-fn {:on-diagnose! on-diagnose-fn}))
-     @shell-atom)))
-
-(defn make-shell-event-applier
-  "Returns a 2/3-arity `(fn [shell-atom event & [close-fn]])` bound to `on-diagnose-fn`."
-  [on-diagnose-fn]
-  (fn
-    ([shell-atom event] (apply-shell-event! shell-atom event nil on-diagnose-fn))
-    ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn on-diagnose-fn))))
-
 (defn cache-disk-blob-in-subnet!
   "BIP-067 Wave 2B (ns1 hotfix + Lumen 1072 L1): Atomically caches a disk-read `blob`
    into `subnet-atom` via a single `data/put-data-blob` call and forwards any
    `:fx/diagnose` effects to `shell-atom` via `apply-shell-event!` (preserving
    `shell-atom`'s vector `:diagnostics` log and `:diagnostics-counts` map)."
   [subnet-atom shell-atom blob now-ms on-diagnose-fn]
-  (let [effs (step-atom-pair!
+  (let [effs (rt-adapter/step-atom-pair!
               subnet-atom
               (fn [cur]
                 (let [r (data/put-data-blob (:data cur) blob now-ms)]
@@ -331,52 +245,8 @@
         diag-effs (filterv fx/diagnose? effs)]
     (when shell-atom
       (doseq [eff diag-effs]
-        (apply-shell-event! shell-atom eff nil on-diagnose-fn)))
+        (incident/apply-shell-event! shell-atom eff nil on-diagnose-fn)))
     diag-effs))
-
-(defn- decode-secret-string
-  [raw-s preserve-utf8-string?]
-  (let [s (str/trim (str raw-s))]
-    (when-not (str/blank? s)
-      (cond
-        (re-matches #"[0-9a-fA-F]{64}" s) (basalt/hex->bytes (str/lower-case s))
-        preserve-utf8-string? s
-        :else (fressian/utf8->bytes s)))))
-
-(defn resolve-tls-secret
-  "Resolves an explicit shared TLS bundle encryption secret from `:tls-secret` (bytes or
-   non-blank string) or `:tls-secret-file` (via optional `:read-file-fn`). Browser-safe."
-  ([cfg]
-   (resolve-tls-secret cfg nil))
-  ([{:keys [tls-secret tls-secret-file]} {:keys [read-file-fn preserve-utf8-string?]}]
-   (cond
-     (and (some? tls-secret) (fressian/bytes? tls-secret) (pos? (fressian/count-bytes tls-secret)))
-     tls-secret
-
-     (schema/non-blank-str? tls-secret)
-     (decode-secret-string tls-secret preserve-utf8-string?)
-
-     (and (some? tls-secret-file) read-file-fn)
-     (when-let [content (read-file-fn tls-secret-file)]
-       (decode-secret-string content preserve-utf8-string?))
-
-     :else nil)))
-
-(defn normalize-32-byte-secret
-  "Normalizes a shared TLS secret (bytes or non-blank string) to an exact 32-byte key."
-  [secret]
-  (cond
-    (and (some? secret) (fressian/bytes? secret) (= 32 (fressian/count-bytes secret)))
-    secret
-
-    (and (some? secret) (fressian/bytes? secret) (pos? (fressian/count-bytes secret)))
-    (crypto/sha256 secret)
-
-    (schema/non-blank-str? secret)
-    (crypto/sha256 (fressian/utf8->bytes secret))
-
-    :else
-    (throw (ex-info "Invalid 32-byte TLS cluster secret" {}))))
 
 (defn decrypt-tls-key-pem
   "Decrypts `{:iv <bytes> :ciphertext <bytes-with-16B-gcm-tag>}` under `secret` into UTF-8 PEM.
@@ -385,7 +255,7 @@
   ([secret enc]
    (decrypt-tls-key-pem secret enc nil))
   ([secret {:keys [iv ciphertext]} aes-gcm-decrypt-fn]
-   (let [key-bytes (normalize-32-byte-secret secret)
+   (let [key-bytes (incident/normalize-32-byte-secret secret)
          ct-len (if (and (some? ciphertext) (fressian/bytes? ciphertext))
                   (fressian/count-bytes ciphertext)
                   0)]
@@ -435,27 +305,12 @@
             {:ok? false :error :not-found}
             (assoc (resolve-cid-fn rt (:pointer/target ptr) now-ms) :pointer ptr)))))))
 
-(defn parse-release-pointer-payload
-  "Parses a `web/app/release` blob (JSON or EDN) into `{:release ... :envelope ...}`."
-  [bs]
-  (let [s (fressian/bytes->utf8 bs)
-        parsed (or (try #?(:clj (json/read-str s)
-                           :cljs (js->clj (js/JSON.parse s)))
-                        (catch #?(:clj Exception :cljs :default) _ nil))
-                   (try (edn/read-string s)
-                        (catch #?(:clj Exception :cljs :default) _ nil)))]
-    (when (map? parsed)
-      (let [rel (map-get parsed "release" :release)
-            env (map-get parsed "envelope" :envelope)]
-        (when (and (map? rel) (map? env))
-          {:release rel :envelope env})))))
-
 (defn hydrate-release-blobs!
   "Hydrates all distinct header-config and asset blobs for `release` via `resolve-cid-fn`."
   [rt release now-ms resolve-cid-fn]
   (let [hdr-cid (or (:headers-config-cid release) (get release "headers_config_cid") (get release "headers-config-cid"))
         assets (or (:assets release) (get release "assets") {})
-        asset-cids (keep (fn [[_ v]] (when (map? v) (map-get v "cid" :cid))) assets)
+        asset-cids (keep (fn [[_ v]] (when (map? v) (incident/map-get v "cid" :cid))) assets)
         all-cids (distinct (remove nil? (cons hdr-cid asset-cids)))]
     (reduce (fn [acc cid]
               (let [res (resolve-cid-fn rt cid now-ms)]
@@ -491,12 +346,12 @@
       :else
       (do
         (when (:ok? ptr-res)
-          (when-let [{:keys [release envelope]} (parse-release-pointer-payload (get-in ptr-res [:blob :blob/bytes]))]
+          (when-let [{:keys [release envelope]} (incident/parse-release-pointer-payload (get-in ptr-res [:blob :blob/bytes]))]
             (let [cur-cid (get-in @ar-atom [:active-release :release-cid])
                   cand-cid (app-release/release-cid release)]
               (when (not= cand-cid cur-cid)
                 (let [blobs (hydrate-release-blobs! rt release now-ms resolve-cid-fn)
-                      effs (step-atom-pair!
+                      effs (rt-adapter/step-atom-pair!
                             ar-atom
                             (fn [st]
                               (app-release/transition st {:type :apply-release
@@ -525,29 +380,6 @@
 ;; 7. Wave 24A: SIGTERM Pointer-Snapshot Flush & Mesh/HTTP/Infra Shared Helpers
 ;; =============================================================================
 
-(defn plan-pointer-snapshot-shutdown-flush
-  "Pure `23A L1` planner for flushing any pending debounced pointer snapshot on SIGTERM/shutdown.
-   Returns `{:flush? bool :clear-timer-id tid :state st :state-dir dir :shell-atom sa :effects [...]}`."
-  [debounce-state live-subnet-state]
-  (let [tid (:timer-id debounce-state)
-        pending-st (:pending-state debounce-state)
-        state-dir (:pending-state-dir debounce-state)
-        shell-atom (:pending-shell-atom debounce-state)
-        chosen-st (or live-subnet-state pending-st)
-        flush? (boolean (and (or (some? tid) (some? pending-st))
-                             (some? state-dir)
-                             (some? chosen-st)))]
-    {:flush? flush?
-     :clear-timer-id tid
-     :state (when flush? chosen-st)
-     :state-dir (when flush? state-dir)
-     :shell-atom (when flush? shell-atom)
-     :effects (if flush?
-                [{:fx/type :fx/diagnose
-                  :reason :pointer-snapshot-shutdown-flushed
-                  :had-timer? (some? tid)}]
-                [])}))
-
 (defn resolve-cid-blob!
   "Cross-platform immutable CID blob resolver (fail-closed `:subnet/denied-cids`, hot RAM, cold disk hydration)."
   [rt cid now-ms {:keys [get-hot-fn fetch-cold-fn file-entry-fn]}]
@@ -568,15 +400,6 @@
                 (merge {:ok? true :cid ncid :blob (:blob cold)}
                        (dissoc cold :ok? :cid :blob))
                 {:ok? false :error :missing-blob :cid ncid}))))))))
-
-(defn payment-ledger-ctx-opts
-  "Builds single-authority `:payment-ledger-step-fn` / `:payment-ledger-read-fn` adapter map
-   for `build-server-rpc-ctx` backed by ONE unified `rpc/pipeline` atom."
-  ([pl-atom] (payment-ledger-ctx-opts pl-atom nil))
-  ([pl-atom wrap-step-fn]
-   (let [step (or wrap-step-fn (fn [a] #(step-atom-pair! a %)))]
-     {:payment-ledger-step-fn (step pl-atom)
-      :payment-ledger-read-fn #(deref pl-atom)})))
 
 (defn maybe-init-native-datalog-service-gateway!
   "Cross-platform BIP-057 Phase 3 opt-in native `:datalog-query` service gateway initializer.
@@ -602,36 +425,6 @@
 ;; 8. Wave 25A: Pointer Snapshots, TLS Reload, STUN, Peer Chain-State, & Agent DC
 ;; =============================================================================
 
-(defn build-pointers-snapshot-payload
-  "Builds canonical `subnet-pointers.fressian` snapshot payload map from `subnet-state`."
-  [subnet-state]
-  (cond-> {:subnet-id (:subnet-id subnet-state)
-           :policy (:policy subnet-state)
-           :pointers (record/state-all-pointers (:data subnet-state))}
-    (some? (:policy-seq-floor subnet-state)) (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
-    (map? (:operational-params subnet-state)) (assoc :operational-params (:operational-params subnet-state))))
-
-(defn encode-pointers-snapshot
-  "Canonically Fressian-encodes `subnet-state` pointer snapshot payload."
-  [subnet-state]
-  (fressian/encode-canonical (build-pointers-snapshot-payload subnet-state)))
-
-(defn load-pointers-snapshot
-  "Cross-platform loader for `subnet-pointers.fressian`; returns decoded map or `nil` on missing/corrupt."
-  [state-dir {:keys [read-bytes! on-error!]}]
-  (when state-dir
-    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-local-persistence-wire bs))
-         (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e)) nil))))
-
-(defn maybe-hot-reload-tls!
-  "Cross-platform hot-reload hook for `tls/current-cert` pointers with Rule 5 error reporting."
-  [rt ptr {:keys [load-cert-key! apply-cert-key! on-error!]}]
-  (when (and (= "tls/current-cert" (:pointer/path ptr)) (some? (:pointer/target ptr)) (:tls-secret rt))
-    (try
-      (when-let [{:keys [cert-pem key-pem]} (load-cert-key! rt)]
-        (when (and cert-pem key-pem apply-cert-key!) (apply-cert-key! cert-pem key-pem)))
-      (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e))))))
-
 (defn handle-stun-datagram!
   "Cross-platform RFC 5389 UDP STUN Binding datagram handler with per-subnet rate limiting and Rule 5 callbacks."
   [limiter-target req-bytes peer-ip peer-port now-ms {:keys [send-response! on-rate-limited! on-invalid! on-send-error!]}]
@@ -641,7 +434,7 @@
                     [(:state r) (:allowed? r)]))
         allowed? (if (fn? limiter-target)
                    (limiter-target step-fn)
-                   (step-atom-pair! limiter-target step-fn))]
+                   (rt-adapter/step-atom-pair! limiter-target step-fn))]
     (if-not allowed?
       (when on-rate-limited! (on-rate-limited! subnet-key))
       (let [res (stun-proto/handle-stun-binding-request req-bytes {:ip peer-ip :port peer-port})]
@@ -650,103 +443,12 @@
                (catch #?(:clj Exception :cljs :default) e (when on-send-error! (on-send-error! e))))
           (when on-invalid! (on-invalid! res)))))))
 
-(defn resolve-peer-http-snapshot-target
-  "Resolves `{:ip :http-port :accountz-port}` for a peer node's local chain-state HTTP query."
-  [node]
-  (let [ip (or (:ip4 node) (:ip node) (:host node))
-        http-port (or (:http-port node)
-                      (when (or (contains? #{:ns1 :ns2 :ns3 "ns1" "ns2" "ns3"} (:node-id node))
-                                (contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} ip)
-                                (and (string? (:ingress-host node)) (not (str/includes? (:ingress-host node) ".ingress."))))
-                        80))]
-    {:ip ip :http-port http-port :accountz-port (:accountz-port node)}))
-
-(defn build-peer-chain-state-path
-  "Builds the URL path for `/relay/v1/chain-state?pubkey=...&nonce=...&local_only=true`."
-  [target-pubkey nonce encode-uri-fn]
-  (str "/relay/v1/chain-state?pubkey=" (encode-uri-fn (str target-pubkey))
-       "&nonce=" (encode-uri-fn (str (or nonce ""))) "&local_only=true"))
-
-(defn extract-first-verified-snapshot
-  "Returns the first normalized verified chain-state snapshot from `raw-snaps`."
-  [raw-snaps]
-  (first (keep relay/normalize-verified-chain-state-snapshot raw-snaps)))
-
-(defn collect-seen-validator-pks
-  "Collects normalized hex validator pubkeys from a collection of chain-state snapshots."
-  [snaps]
-  (set (keep #(hub-common/normalize-pubkey-hex (:validator-pubkey %)) snaps)))
-
-(defn collect-remaining-snapshot-peers
-  "Returns peer node configs from `nodes-map` whose normalized `:pubkey` is not in `seen-pks`."
-  [nodes-map seen-pks]
-  (into [] (comp (map (fn [[nid ncfg]] (assoc ncfg :node-id (or (:node-id ncfg) nid))))
-                 (filter (fn [ncfg] (when-let [pk (hub-common/normalize-pubkey-hex (:pubkey ncfg))]
-                                      (not (contains? seen-pks pk))))))
-        nodes-map))
-
-(defn build-peer-datachannel-opts
-  "Builds canonical peer DataChannel node options map with `:use-turn-relay?` precedence."
-  [local-port setup turn-config]
-  (cond-> {:port local-port :setup setup}
-    turn-config (assoc :turn-config turn-config)
-    (and turn-config (some? (:use-turn-relay? turn-config))) (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-config)))
-    (and turn-config (nil? (:use-turn-relay? turn-config)) (true? (:force-relay? turn-config))) (assoc :use-turn-relay? true)))
-
-(defn apply-ledger-sync-response!
-  "Steps `ls-atom` via `core-mesh/transition-ledger-sync` for an incoming response and emits `:diagnose` effects."
-  [ls-atom msg on-diagnose!]
-  (let [cur-gen (:generation @ls-atom)
-        effs (step-atom-pair! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
-    (when on-diagnose! (doseq [ef effs :when (fx/diagnose? ef)] (on-diagnose! ef)))
-    effs))
-
-(defn open-peer-conns-for-query
-  "Returns open peer connection entries (`:phase :open` with non-nil `:node`) from `pconns-atom`."
-  [pconns-atom]
-  (when (and pconns-atom #?(:clj (instance? clojure.lang.IDeref pconns-atom) :cljs (satisfies? IDeref pconns-atom)))
-    (filterv #(and (= :open (:phase %)) (:node %)) (vals @pconns-atom))))
-
-(defn encode-peer-mesh-frame
-  "Encodes an outbound validator DTLS peer-mesh frame in canonical Envelope v2 (`:chain/consensus`)."
-  ([msg] (env2/encode-dtls-consensus-v2 msg {}))
-  ([msg opts]
-   (let [net (or (:net-uri opts) (get-in opts [:config :network-uri]))]
-     (env2/encode-dtls-consensus-v2 msg (if net {:net-uri net} {})))))
-
 (defn encode-peer-chain-state-query
   "Encodes a `:peer-chain-state-query` canonical Envelope v2 DTLS peer-mesh wire payload."
   ([target-pubkey nonce]
-   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
+   (incident/encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
   ([target-pubkey nonce net-uri]
-   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))} {:net-uri net-uri})))
-
-(defn send-peer-chain-state-queries!
-  "Broadcasts encoded `:peer-chain-state-query` `payload` across `open-conns`, isolating per-peer send errors."
-  [open-conns payload send-fn channel-id-fn]
-  (doseq [c open-conns]
-    (try (send-fn (:node c) payload (or (channel-id-fn c) 0)) (catch #?(:clj Exception :cljs :default) _ nil))))
-
-(defn extract-dc-channel-id
-  "Extracts numeric DataChannel stream/channel ID from an incoming callback event (default 0)."
-  [evt]
-  (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
-
-(defn has-dc-channel-id?
-  "Returns true when `evt` explicitly carries a channel/stream ID."
-  [evt]
-  (boolean (or (contains? evt :channel-id) (contains? evt :stream-id) (some? (get-in evt [:channel :id])))))
-
-(defn next-agent-conn-generation
-  "Computes the next strictly monotonic generation number (`>= 1`) above all entries in `conns-map`."
-  [conns-map]
-  (inc (long (reduce max 0 (map #(schema/long0 (:generation %)) (vals (or conns-map {})))))))
-
-(defn build-agent-unwrap-opts
-  "Builds canonical options map for `unwrap-authenticated-agent-event` from node config `cfg`."
-  [cfg]
-  (cond-> {:envelope-v2-read? (if (contains? cfg :envelope-v2-read?) (boolean (:envelope-v2-read? cfg)) true)}
-    (:network-uri cfg) (assoc :net-uri (:network-uri cfg))))
+   (incident/encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))} {:net-uri net-uri})))
 
 (defn make-agent-open-callbacks
   "Builds shared `:on-open` and `:on-data-channel` callbacks for incoming agent DataChannels."
@@ -755,8 +457,8 @@
                   (let [ck (conn-key-fn)
                         updated (when agent-conns
                                   (apply-event! agent-conns ck {:type ev-type :generation (node-gen-fn)
-                                                                :node agent-node :channel-id (extract-dc-channel-id evt)}))]
-                    (when (and (or (not require-cid?) (has-dc-channel-id? evt))
+                                                                :node agent-node :channel-id (incident/extract-dc-channel-id evt)}))]
+                    (when (and (or (not require-cid?) (incident/has-dc-channel-id? evt))
                                (or (nil? agent-conns) (= agent-node (:node updated)))
                                (not (core-mesh/anon-conn-key? ck)))
                       (replay-gossip! ck))))]
@@ -779,9 +481,9 @@
                               (or (nil? owner) (= owner sender)))))]
       (when can-set?
         (when pwds-atom?
-          (let [effs (step-atom-pair! peer-ice-pwds
-                                      #(core-infra/put-bounded-peer-ice-pwd
-                                        % ufrag pwd sender (or max-pwds core-infra/default-max-peer-ice-pwds)))]
+          (let [effs (rt-adapter/step-atom-pair! peer-ice-pwds
+                                                 #(core-infra/put-bounded-peer-ice-pwd
+                                                   % ufrag pwd sender (or max-pwds core-infra/default-max-peer-ice-pwds)))]
             (when on-evict-diag! (doseq [d effs] (on-evict-diag! d)))))
         (try (set-remote-ice! agent-node ufrag pwd)
              (catch #?(:clj Exception :cljs :default) _
@@ -807,40 +509,9 @@
               :when (and (core-mesh/bridge-agent-conn-key? bkey) (some? (:on-message bconn)))]
         (try ((:on-message bconn) dm-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))))
 
-(defn build-disk-blob-chunk-res
-  "Builds canonical `:artifact-blob-chunk-res` wire map from a disk blob slice read result."
-  [req-cid req-id disk-res]
-  (if (:ok? disk-res)
-    (cond-> {:type :artifact-blob-chunk-res :ok? true :cid req-cid
-             :offset (:offset disk-res) :length (:length disk-res)
-             :total-bytes (:total-bytes disk-res) :eof? (:eof? disk-res) :bytes (:bytes disk-res)}
-      req-id (assoc :req-id req-id))
-    (cond-> {:type :artifact-blob-chunk-res :ok? false :error (or (:error disk-res) :not-found) :cid req-cid}
-      (:total-bytes disk-res) (assoc :total-bytes (:total-bytes disk-res))
-      req-id (assoc :req-id req-id))))
-
 ;; =============================================================================
 ;; Wave 26A: Pure Telemetry & /artifact/v1/* Shared Helpers
 ;; =============================================================================
-
-(defn compute-counter-rate-deltas
-  "Computes non-negative counter deltas between `prev-rates` (or `nil`) and `cur-rates`."
-  [prev-rates cur-rates]
-  (let [next-rates (into {} (map (fn [[k v]] [k (schema/long0 v)])) cur-rates)
-        deltas (into {} (map (fn [[k v]]
-                               [k (if prev-rates
-                                    (max 0 (- v (schema/long0 (get prev-rates k))))
-                                    0)]))
-                     next-rates)]
-    {:deltas deltas :next-rates next-rates}))
-
-(defn next-monotonic-telemetry-seq
-  "Computes next strictly monotonic telemetry pointer sequence above `prev-seq`, `prev-on-chain`, and epoch seconds."
-  ([prev-seq now-ms] (next-monotonic-telemetry-seq prev-seq now-ms 0))
-  ([prev-seq now-ms prev-on-chain]
-   (max (inc (schema/long0 prev-seq))
-        (inc (schema/long0 prev-on-chain))
-        (quot (schema/long0 now-ms) 1000))))
 
 (defn build-node-telemetry-runtime-summary
   "Builds canonical runtime-summary telemetry map from sampled memory, event-loop lag, and snapshot metrics."
@@ -862,96 +533,6 @@
      :snapshot-encode-cpu-wall-ratio (:ratio ratio-eval)
      :cpu-throttle-suspected? (boolean (:cpu-throttle-suspected? ratio-eval))
      :runtime (or runtime "nodejs")}))
-
-(defn record-telemetry-stall-step
-  "Pure `[next-ledger transition?]` step recording a stall sample and detecting stall active-state transitions."
-  [ledger {:keys [node-id now-ms head-epoch finalized-epoch max-frozen-ms]}]
-  (let [prev-active? (some? (:active-stall-started-ms ledger))
-        next-ledger (obs/record-stall-sample
-                     ledger
-                     {:node-id node-id
-                      :now-ms now-ms
-                      :head-epoch head-epoch
-                      :finalized-epoch finalized-epoch
-                      :max-frozen-ms (or max-frozen-ms obs/default-max-frozen-ms)})]
-    [next-ledger (not= prev-active? (some? (:active-stall-started-ms next-ledger)))]))
-
-(defn prepare-node-telemetry-publication
-  "Builds canonical privacy-preserving node telemetry publication via `obs/prepare-telemetry-publication`."
-  [{:keys [node-id version bundle-sha256 started-ms now-ms ledger head-epoch finalized-epoch
-           runtime-summary service-counters defense-counters]}]
-  (obs/prepare-telemetry-publication
-   {:node-id node-id
-    :version version
-    :bundle-sha256 bundle-sha256
-    :uptime-ms (max 0 (- (long now-ms) (long started-ms)))
-    :restart-count (:restart-count ledger)
-    :restart-causes (:restart-causes ledger)
-    :downtime-events (obs/effective-downtime-events ledger now-ms)
-    :daily-rollups (:daily-rollups ledger)
-    :head-epoch head-epoch
-    :finalized-epoch finalized-epoch
-    :runtime-summary runtime-summary
-    :service-counters service-counters
-    :defense-counters defense-counters}))
-
-(defn evaluate-artifact-blob-pre-enforcement
-  "Evaluates pre-body enforcement and peer-pressure deferral for `POST /artifact/v1/blob`."
-  [{:keys [method path metering-mode replicated? peer-auth-hdr]}]
-  (let [defer? (boolean (and replicated? (not (str/blank? (str peer-auth-hdr)))))
-        gate (if (and (= :enforce metering-mode) defer?)
-               {:admitted? true :mode :enforce}
-               (core-infra/evaluate-http-artifact-enforcement
-                {:method method
-                 :path path
-                 :metering-mode metering-mode
-                 :replicated? (boolean replicated?)
-                 :peer-auth-verified? false}))]
-    {:gate gate :defer-peer-pressure? defer?}))
-
-(defn classify-blob-put-error-status
-  "Maps `/artifact/v1/blob` write rejection keywords to canonical HTTP status codes."
-  ([err-kw] (classify-blob-put-error-status err-kw nil))
-  ([err-kw {:keys [default-status]}]
-   (cond
-     (= :payload-too-large err-kw) 413
-     (= :self-path-owner-blob-rate-limited err-kw) 429
-     (= :chunk-store-quota-exceeded err-kw) 507
-     (contains? #{:not-in-allowlist :unauthorized-pointer-authority
-                  :invalid-or-missing-dac :mtls-admission-denied
-                  :insufficient-stake :invalid-blob-cid}
-                err-kw) 403
-     :else (or default-status 503))))
-
-(defn evaluate-artifact-blob-post-auth
-  "Evaluates peer HMAC replication auth or signed HTTP blob auth for `POST /artifact/v1/blob`."
-  [{:keys [replicated? expected-hmac got-hmac pubkey default-sender sig-hex ts-str epoch-str cid now-ms server-epoch]}]
-  (if replicated?
-    (if (core-infra/verify-peer-artifact-hmac expected-hmac got-hmac)
-      {:ok? true :sender (or pubkey default-sender)}
-      {:ok? false
-       :error :invalid-peer-artifact-auth
-       :diagnose {:fx/type :fx/diagnose
-                  :reason :http-blob-auth-failed
-                  :error :invalid-peer-artifact-auth}})
-    (core-infra/verify-http-blob-auth
-     {:pubkey pubkey :sig-hex sig-hex :ts-str ts-str :epoch-str epoch-str
-      :cid cid :now-ms now-ms :server-epoch server-epoch})))
-
-(defn build-artifact-gate-rejection
-  "Builds canonical `{:status :headers :body :diagnose}` response descriptors for artifact gate rejections."
-  [kind gate]
-  (case kind
-    :enforcement
-    {:status (:status gate)
-     :headers {}
-     :body {"ok" false "error" (name (:error gate)) "mode" (name (:mode gate))}
-     :diagnose (:diagnose gate)}
-    :pressure
-    {:status (:status gate)
-     :headers {"Retry-After" (str (:retry-after-sec gate))}
-     :body {"ok" false "error" (:error gate) "retry_after_ms" (:retry-after-ms gate)}
-     :diagnose (:diagnose gate)}))
 
 (defn build-pointer-get-response
   "Builds canonical `GET/HEAD /artifact/v1/pointer` response descriptor for found or missing pointers."
@@ -1052,66 +633,10 @@
 ;; Wave 27A: Pure /relay/v1/*, /directory/v1/* & /faucet/v1/* Shared Helpers
 ;; =============================================================================
 
-(defn- parse-long-strict
-  [v]
-  (when (some? v)
-    (let [s (str/trim (str v))]
-      (if (re-matches #"-?\d+" s)
-        (schema/parse-long-safe s :invalid)
-        :invalid))))
-
-(defn- first-present-key
-  [body-json query-params header-fn ks hdr-name]
-  (let [b-hit (some (fn [k] (when (and (map? body-json) (contains? body-json k))
-                              [:found (get body-json k)])) ks)]
-    (if b-hit
-      (second b-hit)
-      (let [q-hit (some (fn [k] (when (and (map? query-params) (contains? query-params k))
-                                  [:found (get query-params k)])) ks)]
-        (if q-hit
-          (second q-hit)
-          (when (and header-fn hdr-name) (header-fn hdr-name)))))))
-
-(defn classify-relay-send-error-status
-  "Maps `/relay/v1/send` reducer rejection keywords to canonical HTTP status codes."
-  [err-kw]
-  (case err-kw
-    (:payload-too-large :lobby-payload-too-large) 413
-    :insufficient-balance-at-relay 402
-    :unsolicited-p2p-rate-limited 429
-    (:invalid-signature
-     :subnet-speak-denied
-     :cleartext-rejected-on-encrypted-subnet
-     :encrypted-broadcast-epoch-revoked) 403
-    400))
-
-(defn build-relay-rpc-dispatch-opts
-  "Builds canonical options map for `transport-rpc/try-dispatch-relay-rpc-envelope`."
-  [cfg async?]
-  (cond-> {:async? (boolean async?)
-           :envelope-v2-read? (if (contains? cfg :envelope-v2-read?)
-                                (boolean (:envelope-v2-read? cfg))
-                                true)}
-    (:network-uri cfg) (assoc :net-uri (:network-uri cfg))))
-
-(defn build-relay-rpc-inline-response
-  "Builds canonical `{:status :body}` response descriptor for inline `/relay/v1/send` RPC responses."
-  [rpc-out]
-  (let [rpc-res (:rpc-res rpc-out)]
-    {:status (int (:status rpc-out))
-     :body (cond-> {"ok" (boolean (:ok? rpc-res))
-                    "req_id" (:req-id rpc-res)
-                    "rpc_res_hex" (:rpc-res-hex rpc-out)}
-             (:error rpc-res) (assoc "error" (name (:error rpc-res))))}))
-
-(defn- bq-get
-  ([body query k] (or (get body k) (get query k)))
-  ([body query hdr k hk] (or (get body k) (get query k) (hdr hk))))
-
 (defn- parse-relay-pop-inputs
   [body-json query-params hdr]
-  (let [pubkey (bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
-        raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
+  (let [pubkey (incident/bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
+        raw-poll-epoch (incident/first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
         nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
         sig (or (schema/kget body-json "signature" "sig") (hdr "x-bitecho-signature"))
         query-pop? (boolean (and (map? query-params)
@@ -1130,12 +655,12 @@
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))
         pop (parse-relay-pop-inputs body-json query-params hdr)
-        fp #(first-present-key body-json query-params hdr %1 %2)
+        fp #(incident/first-present-key body-json query-params hdr %1 %2)
         since-seq (schema/parse-long-safe (fp ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
         since-bseq (schema/parse-long-safe (fp ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
         raw-wait (fp ["wait_ms" "wait-ms" "timeout_ms" "timeout-ms"] "x-bitecho-wait-ms")
-        parsed-wait (parse-long-strict raw-wait)
-        raw-subs (bq-get body-json query-params hdr "subnets" "x-bitecho-subnets")
+        parsed-wait (incident/parse-long-strict raw-wait)
+        raw-subs (incident/bq-get body-json query-params hdr "subnets" "x-bitecho-subnets")
         subs (let [v (cond
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
                        (schema/non-blank-str? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
@@ -1179,35 +704,24 @@
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))]
     (assoc (parse-relay-pop-inputs body-json query-params hdr)
-           :ack-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["ack_seq" "ack-seq" "up_to_seq" "up-to-seq"] "x-bitecho-ack-seq") 0)
-           :ack-broadcast-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["ack_broadcast_seq" "ack-broadcast-seq"] "x-bitecho-ack-broadcast-seq") 0))))
+           :ack-seq (schema/parse-long-safe (incident/first-present-key body-json query-params hdr ["ack_seq" "ack-seq" "up_to_seq" "up-to-seq"] "x-bitecho-ack-seq") 0)
+           :ack-broadcast-seq (schema/parse-long-safe (incident/first-present-key body-json query-params hdr ["ack_broadcast_seq" "ack-broadcast-seq"] "x-bitecho-ack-broadcast-seq") 0))))
 
 (defn parse-relay-chain-state-inputs
   "Pure cross-platform parser for `/relay/v1/chain-state` body, query params, and HTTP headers."
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))
-        ep-raw (bq-get body-json query-params "epoch")]
-    {:pubkey (bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
-     :nonce (bq-get body-json query-params "nonce")
-     :op (bq-get body-json query-params "op")
-     :signer (bq-get body-json query-params hdr "signer" "x-bitecho-signer")
+        ep-raw (incident/bq-get body-json query-params "epoch")]
+    {:pubkey (incident/bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
+     :nonce (incident/bq-get body-json query-params "nonce")
+     :op (incident/bq-get body-json query-params "op")
+     :signer (incident/bq-get body-json query-params hdr "signer" "x-bitecho-signer")
      :sig (or (schema/kget body-json "sig" "signature") (get query-params "sig") (hdr "x-bitecho-signature"))
      :epoch (when (some? ep-raw) (schema/parse-long-safe ep-raw 0))
      :local-only? (contains? #{"true" "1"}
                              (str/lower-case (str (or (schema/kget body-json "local_only" "local-only")
                                                       (schema/kget query-params "local_only" "local-only")
                                                       ""))))}))
-
-(defn parse-directory-route
-  "Parses `/directory/v1/<net-uri>/<path...>` or `/directory/v1/<nickname>` into `{:net-uri :dir-path}`."
-  [clean-path default-net-uri]
-  (let [subpath (subs clean-path (count "/directory/v1/"))
-        segs (remove str/blank? (str/split subpath #"/"))
-        [raw-net dir-path] (if (>= (count segs) 2)
-                             [(first segs) (str/join "/" (rest segs))]
-                             [(or default-net-uri "bitecho.org") (first segs)])]
-    {:net-uri (str/lower-case (str/trim (str raw-net)))
-     :dir-path dir-path}))
 
 (defn build-directory-signed-blob-and-pointer
   "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
@@ -1265,26 +779,15 @@
          :auth-pub auth-pub
          :blob blob
          :desc-wire desc-wire
-         :pubkey (map-get pop-map "pubkey" :pubkey)
+         :pubkey (incident/map-get pop-map "pubkey" :pubkey)
          :ptr-res ptr-res
          :pointer (when (:ok? ptr-res) (assoc (:pointer ptr-res) :pointer/timestamp now-ms))}))))
-
-(defn normalize-faucet-attestation
-  "Normalizes WebAuthn/hardware attestation JSON map for `/faucet/v1/{claim,spend-dac}`."
-  [raw-att]
-  (when (map? raw-att)
-    {:attestation-object-hex (schema/kget raw-att "attestation_object_hex" "attestation-object-hex" "attestationObject")
-     :client-data-hash-hex (schema/kget raw-att "client_data_hash_hex" "client-data-hash-hex" "clientDataHash")
-     :hw-pubkey (schema/kget raw-att "hw_pubkey" "hw-pubkey")
-     :assertion-sig (schema/kget raw-att "assertion_sig" "assertion-sig")
-     :claimant-pop-sig (schema/kget raw-att "claimant_pop_sig" "claimant-pop-sig")
-     :cred-hash-bound? (boolean (schema/kget raw-att "cred_hash_bound?" "cred-hash-bound?"))}))
 
 (defn build-faucet-claim-req
   "Builds fail-closed `/faucet/v1/claim` request map (always forces `:authenticator-verified? false`)."
   [body-json {:keys [default-net-uri epoch]}]
   (let [voucher-comm (schema/kget body-json "voucher_commitment" "voucher-commitment")
-        attestation (normalize-faucet-attestation (get body-json "attestation"))]
+        attestation (incident/normalize-faucet-attestation (get body-json "attestation"))]
     (cond-> {:nonce (get body-json "nonce")
              :credential-id-hash (schema/kget body-json "credential_id_hash" "credential_hash")
              :claimant-pubkey (schema/kget body-json "claimant_pubkey" "pubkey")
@@ -1314,7 +817,7 @@
 (defn build-faucet-spend-dac-req
   "Builds canonical `/faucet/v1/spend-dac` request map."
   [body-json {:keys [default-net-uri epoch]}]
-  (let [attestation (normalize-faucet-attestation (get body-json "attestation"))]
+  (let [attestation (incident/normalize-faucet-attestation (get body-json "attestation"))]
     (cond-> (reduce (fn [m [sk k]] (if-some [v (get body-json sk)] (assoc m k v) m))
                     {:nonce (get body-json "nonce")
                      :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
@@ -1405,52 +908,6 @@
       (and (not sha-req?) (:ok? direct-res)) {:action :serve-blob :resolved direct-res}
       :else {:action :disk-fallback})))
 
-(defn resolve-directory-lookup-candidates
-  "Resolves `{:net-uri :path :candidates}` for RPC directory lookup."
-  [{:keys [name domain nickname default-domain]}]
-  (let [raw (or nickname name)
-        d0 (or default-domain "bitecho.org")
-        [net p] (if (and (string? raw) (str/includes? raw "/"))
-                  (let [[d seg] (str/split raw #"/" 2)] [(or domain d d0) seg])
-                  [(or domain d0) raw])]
-    {:net-uri net :path p
-     :candidates (when (schema/non-blank-str? p)
-                   [(str "dir/" net "/" p) (str "dir/" p) (str "directory/" p ".json")])}))
-
-(defn rpc-pointer-get
-  "Pure RPC `pointer/get` lookup against subnet instance `inst`."
-  [req inst sid-default]
-  (let [subnet-id (or (:subnet-id req) (:subnet_id req))
-        path (:path req)
-        sid (or subnet-id sid-default)]
-    (if-let [ptr (core-infra/lookup-hosted-pointer inst sid path)]
-      {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
-      {:ok? false :error :not-found})))
-
-(defn rpc-pointer-list
-  "Pure RPC `pointer/list` prefix scan against subnet instance `inst`."
-  [req inst sid-default]
-  (let [sid (or (:subnet-id req) (:subnet_id req) sid-default)
-        prefix (:prefix req)]
-    {:ok? true
-     :data {:subnet_id sid
-            :pointers (into []
-                            (keep (fn [[[s p] ptr]]
-                                    (when (and (= s sid) (or (nil? prefix) (str/starts-with? (str p) (str prefix))))
-                                      {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
-                            (record/state-all-pointers (:data inst)))}}))
-
-(defn rpc-capability-invoke
-  "Pure RPC `capability/invoke` pointer lookup against subnet instance `inst`."
-  [req inst sid-default]
-  (let [cap-id (or (:capability-id req) (:capability_id req))
-        sid (or (:subnet-id req) (:subnet_id req) sid-default)]
-    (if (or (nil? cap-id) (str/blank? (str cap-id)))
-      {:ok? false :error :missing-capability-id}
-      (if-let [ptr (record/state-resolve-pointer (:data inst) sid (str "capabilities/" cap-id))]
-        {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
-        {:ok? false :error :capability-not-found}))))
-
 (defn build-rpc-relay-event
   "Builds canonical relay reducer event for `:relay-send`, `:relay-poll`, and `:relay-ack`."
   [op p {:keys [current-epoch now-ms]}]
@@ -1471,21 +928,12 @@
                            (some? raw-ep) (assoc :poll-epoch raw-ep))})
     {:ok? false :error :unsupported-relay-op}))
 
-(defn resolve-or-init-hmac-salt!
-  "Resolves configured or atom-cached `:datalog-hmac-salt`, generating 16 random bytes on first call."
-  [config state-atom]
-  (or (:hmac-salt config)
-      (:datalog-hmac-salt @state-atom)
-      (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
-        (swap! state-atom update :datalog-hmac-salt #(or % fresh))
-        (:datalog-hmac-salt @state-atom))))
-
 (defn prepare-rpc-directory-register
   "Validates RPC directory register request and builds signed fressian blob + record pointer."
   [{:keys [rt inst pop domain rotation-record rotation-registry current-epoch now-ms resolve-existing-fn]}]
-  (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (map-get pop "domain" :domain))
+  (let [net-uri (str/lower-case (str/trim (str (or domain (when (map? pop) (incident/map-get pop "domain" :domain))
                                                    (get-in rt [:config :domain]) "bitecho.org"))))
-        raw-p (when (map? pop) (map-get pop "nickname" :nickname))
+        raw-p (when (map? pop) (incident/map-get pop "nickname" :nickname))
         norm-p (when (and (string? raw-p) (hub-identity/valid-directory-path? raw-p))
                  (hub-identity/normalize-directory-path raw-p))
         ptr-path (when norm-p (str "dir/" net-uri "/" norm-p))
@@ -1515,7 +963,7 @@
       raw
       (if-not nonce-atom
         raw
-        (let [nr (step-atom-pair!
+        (let [nr (rt-adapter/step-atom-pair!
                   nonce-atom
                   (fn [st]
                     (let [r (core-infra/check-and-record-http-read-nonce
@@ -1529,38 +977,6 @@
             (do
               (when (and (:diagnose nr) on-diagnose-fn) (on-diagnose-fn (:diagnose nr)))
               {:ok? false :error (:error nr) :diagnose (:diagnose nr)})))))))
-
-(defn http-status-text
-  "Canonical plain-text body for 403/503/404 web responses."
-  [status]
-  (case (int (or status 404))
-    403 "Forbidden\n"
-    503 "Service Unavailable\n"
-    "Not Found\n"))
-
-(defn build-sandbox-frame-response
-  "Canonical `/sandbox-frame` response descriptor (strict GET/HEAD `200`, else `405`)."
-  [method]
-  (let [m (str/upper-case (name method))]
-    (if-not (or (= m "GET") (= m "HEAD"))
-      {:status 405 :headers {"Allow" "GET, HEAD" "Content-Type" "text/plain; charset=utf-8"} :body "Method Not Allowed\n"}
-      {:status 200 :headers artifact-browser/sandbox-frame-headers
-       :body (when (not= m "HEAD") artifact-browser/sandbox-frame-html)})))
-
-(def ^:private app-alias-paths
-  #{"/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"})
-
-(defn build-app-redirect-response
-  "Canonical `/app` (301) and `/onboard`/`/onboarding`/`/chat` (302) redirect descriptor preserving `?query`."
-  [raw-path query-str]
-  (let [loc (if (schema/non-blank-str? query-str) (str "/app/?" query-str) "/app/")]
-    (cond
-      (= raw-path "/app")
-      {:status 301 :headers {"Location" loc "Cache-Control" "public, max-age=86400" "Content-Type" "text/plain; charset=utf-8"}
-       :body (str "Moved Permanently: " loc "\n")}
-      (contains? app-alias-paths raw-path)
-      {:status 302 :headers {"Location" loc "Cache-Control" "public, max-age=300" "Content-Type" "text/plain; charset=utf-8"}
-       :body (str "Found: " loc "\n")})))
 
 (defn resolve-incident-request
   "Validates `/incidents/*` and `/infra/incidents/*` paths, resolves pointer target CID and Content-Type."
@@ -1580,17 +996,6 @@
         (if-let [cid (:pointer/target ptr)]
           {:ok? true :cid cid :content-type ct}
           {:ok? false :status 404 :body "Not Found"})))))
-
-(defn check-legacy-http-sunset
-  "Evaluates `transport-rpc/legacy-http-route-allowed?` from unified runtime/config/env inputs."
-  [clean-path {:keys [rt env-enforced? env-epoch current-epoch]}]
-  (let [opt #(or (get rt %) (get-in rt [:config %]))]
-    (transport-rpc/legacy-http-route-allowed?
-     clean-path
-     {:paid-reads-enabled? (boolean (opt :paid-reads-enabled?))
-      :legacy-http-sunset-enforced? (boolean (or (opt :legacy-http-sunset-enforced?) env-enforced?))
-      :legacy-http-sunset-epoch (or (opt :legacy-http-sunset-epoch) env-epoch)
-      :current-epoch current-epoch})))
 
 ;; =============================================================================
 ;; 12. Wave 29A: /artifact/v1/*, /directory/v1/*, Chain-State & Quorum Planners
@@ -1613,38 +1018,6 @@
       (core-infra/normalize-artifact-blob {:bytes (or body-bytes empty-bytes)
                                            :media-type (if (str/blank? ct) "application/octet-stream" ct)
                                            :cid header-cid}))))
-
-(defn parse-artifact-pointer-payload
-  "Parses `/artifact/v1/pointer` POST body (JSON -> EDN -> Fressian) into normalized pointer map or nil."
-  [{:keys [body-bytes body-str parse-json-fn]}]
-  (let [try-or (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
-        parsed (or (when (and body-str parse-json-fn) (try-or #(parse-json-fn body-str)))
-                   (when body-str (try-or #(edn/read-string body-str)))
-                   (when (and body-bytes (pos? (fressian/count-bytes body-bytes)))
-                     (:value (fressian/decode-wire-bounded body-bytes))))
-        raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))]
-    (core-infra/normalize-artifact-pointer raw-ptr)))
-
-(defn resolve-anchor-prev-target
-  "Returns prior `:pointer/target` CID if `ptr` updates an `anchor/*` (or optional `witness/*`) pointer to a new CID."
-  [inst ptr include-witness?]
-  (let [pstr (str (:pointer/path ptr))]
-    (when (or (str/starts-with? pstr "anchor/") (and include-witness? (str/starts-with? pstr "witness/")))
-      (let [sid (or (:subnet-id inst) (:pointer/subnet ptr))
-            prev-target (:pointer/target (or (record/state-resolve-pointer (:data inst) (str sid) (:pointer/path ptr))
-                                             (record/state-resolve-pointer (:data inst) (:pointer/subnet ptr) (:pointer/path ptr))))]
-        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr))) prev-target)))))
-
-(defn evaluate-chunk-store-quota
-  "Resolves effective `:max-chunk-store-bytes` from config maps and runs `chunk-const/evaluate-chunk-quota`."
-  [{:keys [committed-bytes staged-unhashed-bytes incoming-bytes config rt-config]}]
-  (chunk-const/evaluate-chunk-quota
-   {:committed-bytes (schema/long0 committed-bytes)
-    :staged-unhashed-bytes (schema/long0 staged-unhashed-bytes)
-    :incoming-bytes (schema/long0 incoming-bytes)
-    :max-quota-bytes (or (get-in config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes config)
-                         (get-in rt-config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes rt-config)
-                         chunk-const/default-infra-chunk-quota-bytes)}))
 
 (defn plan-artifact-blob-post-gates
   "Evaluates post-auth enforcement, deferred peer pressure, staged-atom presence, chunk quota,
@@ -1687,17 +1060,6 @@
         {:status 416 :length 0 :headers (hdrs {:content-length 0 :content-range (str "bytes */" sz)})})
       {:status 200 :start 0 :end (dec sz) :length sz :headers (hdrs {:content-length sz})})))
 
-(defn evaluate-blob-get-enforcement
-  "Evaluates `GET/HEAD /artifact/v1/blob/<cid>` enforcement gate & public-read-tier flag."
-  [{:keys [method path metering-mode pub-blob-cids pub-web-target? matching-ptrs admitted-subnet
-           read-auth-ok? config meter-policy ncid policy]}]
-  {:enf-gate (core-infra/evaluate-http-artifact-enforcement
-              {:method method :path path :metering-mode metering-mode :replicated? false :peer-auth-verified? false
-               :public-blob-cids pub-blob-cids :public-web-pointer-target? (boolean pub-web-target?)
-               :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target? matching-ptrs admitted-subnet (boolean read-auth-ok?))
-               :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config) (:allow-unauthenticated-blob-get? meter-policy))})
-   :public-read-tier? (boolean (or pub-web-target? (= :public policy) (contains? (set pub-blob-cids) ncid)))})
-
 (defn plan-resolved-blob-response
   "Pure cross-platform response planner for resolved web/dist blobs (`render-resolved-blob` in JVM
    and `send-resolved-blob!` in Node.js): resolves Content-Type, pointer auth headers, 304, 206/416, or 200."
@@ -1738,19 +1100,6 @@
       {:action :full :status 200 :cid cid :content-type ct :etag etag :total-size sz
        :auth-headers (assoc auth-hdrs "ETag" etag "X-Checksum-SHA256" (or cid ""))})))
 
-(defn evaluate-chain-state-auth!
-  "Cross-platform `/relay/v1/chain-state` auth evaluator & defense-state updater."
-  [{:keys [req-map def-atom config inst socket-ip now-ms]}]
-  (let [cur-def (or (when def-atom (:defense-state @def-atom)) (defense/init-defense-state))
-        auth-ev (relay/evaluate-chain-state-request
-                 req-map cur-def
-                 {:trusted-socket-addr socket-ip :trusted-cosign-pubkeys (:trusted-cosign-pubkeys config)
-                  :validator-committee (or (:validator-committee config) (get-in inst [:streamlet :validators]))
-                  :allowed-peer-pubkeys (:allowed-peer-pubkeys config)
-                  :require-chain-state-auth? (:require-chain-state-auth? config) :now-ms now-ms})]
-    (when (and def-atom (:defense-state auth-ev)) (swap! def-atom assoc :defense-state (:defense-state auth-ev)))
-    auth-ev))
-
 (defn evaluate-validator-epoch-quorum
   "Pure `2f+1` validator chain-state quorum & monotonic finalized-epoch evaluator for `sync-runtime-epoch-from-validators!`."
   [{:keys [bootstrap rt-mirror snaps pubkey nonce trusted cur-ep]}]
@@ -1765,8 +1114,8 @@
        :diagnose {:fx/type :fx/diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}
       (let [q-thresh (max 1 (long (Math/ceil (/ (* 2.0 (count t-ep)) 3.0))))
             agreed-set (set (:validators q-res))
-            sorted-eps (->> snaps (filter #(contains? agreed-set (map-get % "validator_pubkey" :validator-pubkey)))
-                            (keep #(map-get % "finalized_epoch" :finalized-epoch)) (map long) sort vec)
+            sorted-eps (->> snaps (filter #(contains? agreed-set (incident/map-get % "validator_pubkey" :validator-pubkey)))
+                            (keep #(incident/map-get % "finalized_epoch" :finalized-epoch)) (map long) sort vec)
             agreed (if (seq sorted-eps) (nth sorted-eps (max 0 (- (count sorted-eps) q-thresh)))
                        (schema/long0 (get-in q-res [:snapshot :finalized-epoch])))]
         (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
@@ -1782,8 +1131,8 @@
                       (:value (fressian/decode-wire-bounded body-bytes))
                       (parse-json-fn body-bytes))
                     (catch #?(:clj Exception :cljs :default) _ nil))
-        pop-map (if (and (map? parsed) (map? (map-get parsed "pop" :pop)))
-                  (map-get parsed "pop" :pop)
+        pop-map (if (and (map? parsed) (map? (incident/map-get parsed "pop" :pop)))
+                  (incident/map-get parsed "pop" :pop)
                   parsed)]
     {:fressian? fressian?
      :pop-map pop-map
@@ -1807,45 +1156,19 @@
 ;; 12. Wave 30A: Server Envelope v2 Outbound/Inbound Wiring & /statusz Counters
 ;; =============================================================================
 
-(def ^:private max-server-env2-peer-caps 4096)
-
-(defn init-server-env2-metrics
-  "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map."
-  []
-  {:env2-tx-count 0
-   :env2-rx-count 0
-   :env2-rejected-count 0
-   :env2-v1-wire-retired-count 0
-   :env2-forbidden-wire-backref 0
-   :env2-sign-failed 0
-   :wire-bounds-exceeded 0
-   :env2-peer-caps {}})
-
-(defn- classify-env2-wire-error
-  [err-kw]
-  (let [nm (when (keyword? err-kw) (name err-kw))]
-    (cond
-      (= err-kw :env2-v1-wire-retired) :env2-v1-wire-retired-count
-      (= err-kw :env2-forbidden-wire-backref) :env2-forbidden-wire-backref
-      (or (contains? #{:wire-bounds-exceeded :wire-depth-exceeded :wire-nodes-exceeded :wire-collection-len-exceeded} err-kw)
-          (and nm (str/starts-with? nm "wire-max-"))) :wire-bounds-exceeded
-      (contains? #{:env2-sign-failed :env2-missing-signer :env2-pqc-signer-required :env2-invalid-signer-principal} err-kw)
-      :env2-sign-failed
-      :else nil)))
-
 (defn record-server-env2-metric-detailed
   "Pure Gate G-A (Wave 49b) reducer applying a metric event (`:tx-v2`, `:rx-v2`, `:rx-v1`,
    `:rejected-v2`) to `metrics-map`, returning `{:metrics :downgrade-rejected? :downgrade-diag}`.
    Unconditionally rejects `:rx-v1` with `:env2-v1-wire-retired` and counted Rule 5 diagnostic."
   ([metrics-map evt] (record-server-env2-metric-detailed metrics-map evt nil))
   ([metrics-map evt _policy]
-   (let [base (if (map? metrics-map) metrics-map (init-server-env2-metrics))
+   (let [base (if (map? metrics-map) metrics-map (incident/init-server-env2-metrics))
          pass #(hash-map :metrics % :downgrade-rejected? false :downgrade-diag nil)]
      (if-not (map? evt)
        (pass base)
        (case (:type evt)
          :tx-v2
-         (pass (update base :env2-tx-count inc0))
+         (pass (update base :env2-tx-count incident/inc0))
 
          :rx-v2
          (let [pid (:peer-id evt)
@@ -1855,11 +1178,11 @@
                caps' (cond
                        (nil? root) caps
                        (contains? caps root) caps
-                       (>= (count caps) max-server-env2-peer-caps)
+                       (>= (count caps) incident/max-server-env2-peer-caps)
                        (assoc (dissoc caps (first (keys caps))) root {:min-v 1 :max-v 2})
                        :else (assoc caps root {:min-v 1 :max-v 2}))]
            (pass (-> base
-                     (update :env2-rx-count inc0)
+                     (update :env2-rx-count incident/inc0)
                      (assoc :env2-peer-caps caps'))))
 
          :rx-v1
@@ -1871,14 +1194,14 @@
                       ph (assoc :peer-hash ph)
                       (keyword? (:event-type evt)) (assoc :event-type (:event-type evt)))
                next-m (-> base
-                          (update :env2-rejected-count inc0)
-                          (update :env2-v1-wire-retired-count inc0))]
+                          (update :env2-rejected-count incident/inc0)
+                          (update :env2-v1-wire-retired-count incident/inc0))]
            {:metrics next-m :downgrade-rejected? true :downgrade-diag diag})
 
          :rejected-v2
-         (let [spec (classify-env2-wire-error (:error evt))]
-           (pass (cond-> (update base :env2-rejected-count inc0)
-                   spec (update spec inc0))))
+         (let [spec (incident/classify-env2-wire-error (:error evt))]
+           (pass (cond-> (update base :env2-rejected-count incident/inc0)
+                   spec (update spec incident/inc0))))
 
          (pass base))))))
 
@@ -1887,17 +1210,6 @@
   ([metrics-map evt] (record-server-env2-metric metrics-map evt nil))
   ([metrics-map evt policy]
    (:metrics (record-server-env2-metric-detailed metrics-map evt policy))))
-
-(defn resolve-rotation-registry
-  "Pure Wave 45c (Finding D) single-authority `:rotation-registry` resolver across
-   validator state, relay state, subnet state, and static config (including standalone
-   infra relays where `:validator-node` is nil)."
-  [live-st relay-st subnet-st cfg]
-  (let [non-empty-map (fn [m] (when (and (map? m) (seq m)) m))]
-    (or (non-empty-map (:rotation-registry live-st))
-        (non-empty-map (:rotation-registry relay-st))
-        (non-empty-map (:rotation-registry subnet-st))
-        (non-empty-map (:rotation-registry cfg)))))
 
 (defn parse-window1-pqc-cli-flags
   "Pure cross-platform helper extracting Ceremony Window 1 PQC & Envelope v2 CLI flags from `argv`."
@@ -1941,37 +1253,6 @@
              ["--enable-plugin-rpc" :enable-plugin-rpc?]
              ["--plugin-allow-describe" :plugin-allow-describe?]])))
 
-(defn should-bypass-agent-pre-auth-cookie?
-  "Wave 47 (Gate 4): Returns true when an incoming agent connection has already proved
-   return-routability via TCP 3-way handshake (`:transport :tcp` / `:return-routable? true`)
-   or was already evaluated by the pre-allocation UDP gate (`:pre-auth-verified? true` or
-   `:pre-auth-checked? true` in shadow/nominal mode, preventing shadow double-counting)."
-  [agent-node]
-  (boolean (and (map? agent-node)
-                (or (= :tcp (:transport agent-node))
-                    (true? (:return-routable? agent-node))
-                    (true? (:pre-auth-verified? agent-node))
-                    (true? (:pre-auth-checked? agent-node))))))
-
-(defn resolve-server-pre-auth-cookie-policy
-  "Wave 47 (Gate 4): Resolves effective full-node pre-auth cookie policy from `config`
-   (`CLI > :domains :defense / :defense > default-OFF`) against `cookie-secret`."
-  [config cookie-secret]
-  (let [cfg (if (map? config) config {})]
-    (flags/resolve-effective-pre-auth-cookie-policy
-     (select-keys cfg [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
-     {:explicit-cli-keys (:explicit-cli-keys cfg)
-      :config-pointer-override (merge (when-let [d (:defense cfg)] (when (map? d) d))
-                                      (when-let [d (get-in cfg [:domains :defense])] (when (map? d) d)))
-      :cookie-secret cookie-secret})))
-
-(defn apply-pre-auth-cookie-policy-to-defense-state
-  "Merges resolved `:pre-auth-cookie-enforce?` and `:pre-auth-cookie-force?` into `defense-state`."
-  [defense-state policy]
-  (-> (or defense-state (defense/init-defense-state))
-      (assoc-in [:policy :pre-auth-cookie-enforce?] (boolean (:pre-auth-cookie-enforce? policy)))
-      (assoc-in [:policy :pre-auth-cookie-force?] (boolean (:pre-auth-cookie-force? policy)))))
-
 (defn make-pre-auth-cookie-callback
   "Wave 47 (Gate 4): Returns a stateless `:pre-auth-cookie-fn` callback for `api/listen!`
    that updates adaptive pressure and evaluates `defense/evaluate-dtls-pre-auth-cookie`
@@ -1996,22 +1277,10 @@
         (doseq [eff effs] (on-diagnose! eff)))
       dec)))
 
-(defn server-env2-metrics->statusz-map
-  "Formats server Envelope v2 counters into the canonical Gate G-A (Wave 49b) wire JSON keys."
-  [metrics-map]
-  (let [m (if (map? metrics-map) metrics-map {})]
-    {"env2_tx_count" (schema/long0 (:env2-tx-count m))
-     "env2_rx_count" (schema/long0 (:env2-rx-count m))
-     "env2_rejected_count" (schema/long0 (:env2-rejected-count m))
-     "env2_v1_wire_retired_count" (schema/long0 (:env2-v1-wire-retired-count m))
-     "env2_forbidden_wire_backref" (schema/long0 (:env2-forbidden-wire-backref m))
-     "env2_sign_failed" (schema/long0 (:env2-sign-failed m))
-     "wire_bounds_exceeded" (schema/long0 (:wire-bounds-exceeded m))}))
-
 (defn format-validator-env2-statusz-suffix
   "Formats canonical key=value counter tokens for validator text `/statusz`."
   [metrics-map]
-  (let [sz (server-env2-metrics->statusz-map metrics-map)]
+  (let [sz (incident/server-env2-metrics->statusz-map metrics-map)]
     (str " env2_tx_count=" (get sz "env2_tx_count")
          " env2_rx_count=" (get sz "env2_rx_count")
          " env2_rejected_count=" (get sz "env2_rejected_count")
@@ -2020,40 +1289,22 @@
          " env2_sign_failed=" (get sz "env2_sign_failed")
          " wire_bounds_exceeded=" (get sz "wire_bounds_exceeded"))))
 
-(defn- normalize-peer-host
-  [raw]
-  (when (schema/non-blank-str? raw)
-    (-> (str/lower-case (str/trim raw))
-        (str/replace #"^https?://" "")
-        (str/split #"/" 2)
-        first
-        (str/split #":" 2)
-        first)))
-
-(defn- strip-ed25519-spki-prefix
-  [pk]
-  (when (schema/non-blank-str? pk)
-    (let [s (str/lower-case (str/trim pk))]
-      (if (and (= 88 (count s)) (str/starts-with? s principal/ed25519-spki-prefix-hex))
-        (subs s 24)
-        s))))
-
 (defn- extract-entry-principal-id
   [entry val-keys-maps]
   (let [direct (cond
                  (string? entry) entry
-                 (map? entry) (map-get entry "principal_id" :principal-id)
+                 (map? entry) (incident/map-get entry "principal_id" :principal-id)
                  :else nil)]
     (if (schema/non-blank-str? direct)
       (str/trim direct)
       (when (map? entry)
         (when-let [pk (or (:pubkey entry) (:pubkey-hex entry) (get entry "pubkey"))]
           (let [pk-lc (str/lower-case (str/trim (str pk)))
-                raw64 (strip-ed25519-spki-prefix pk-lc)]
+                raw64 (incident/strip-ed25519-spki-prefix pk-lc)]
             (some (fn [vm]
                     (when (map? vm)
                       (when-let [ve (or (get vm pk-lc) (get vm raw64))]
-                        (let [pid (if (string? ve) ve (map-get ve "principal_id" :principal-id))]
+                        (let [pid (if (string? ve) ve (incident/map-get ve "principal_id" :principal-id))]
                           (when (schema/non-blank-str? pid)
                             (str/trim pid))))))
                   val-keys-maps)))))))
@@ -2070,7 +1321,7 @@
           caps (or (:env2-peer-caps env2-metrics) {})]
       (if (contains? caps raw-norm)
         raw-norm
-        (let [host (normalize-peer-host raw-peer-id)
+        (let [host (incident/normalize-peer-host raw-peer-id)
               short-id (when (string? host) (first (str/split host #"\." 2)))
               candidates (into #{} (remove str/blank?) [raw-norm host short-id])
               val-keys-maps (filter map?
@@ -2086,7 +1337,7 @@
                                                 (string? k) (str/lower-case (str/trim k))
                                                 :else nil)
                                            vh (when (map? v)
-                                                (keep normalize-peer-host
+                                                (keep incident/normalize-peer-host
                                                       [(:host v) (:domain v) (:url v) (:http-url v)
                                                        (get v "host") (get v "domain")]))]
                                        (when (or (contains? candidates kn)
@@ -2128,14 +1379,14 @@
       (true? skip-wire-bytes?) (assoc :skip-wire-bytes? true))))
 
 (defn wrap-server-agent-event-and-track
-  "Wraps an outbound server agent event via `core-mesh/wrap-agent-event-detailed` (strictly `:v 2`),
+  "Wraps an outbound server agent event via `env2/wrap-agent-event-detailed` (strictly `:v 2`),
    encodes canonical wire bytes (unless `:skip-wire-bytes? true`), and fails closed if PQC signer
    is missing or signing fails (NEVER falls back to `:v 1`)."
   [event auth-pub auth-priv dac wrap-opts]
-  (let [res (core-mesh/wrap-agent-event-detailed event auth-pub auth-priv dac wrap-opts)]
+  (let [res (env2/wrap-agent-event-detailed event auth-pub auth-priv dac wrap-opts)]
     (if (and (:ok? res) (= :v2 (:wire-version res)) (map? (:envelope res)))
       (let [wire-bytes (when-not (true? (:skip-wire-bytes? wrap-opts))
-                         (core-mesh/encode-agent-envelope-wire (:envelope res)))]
+                         (env2/encode-agent-envelope-wire (:envelope res)))]
         (cond-> {:ok? true
                  :envelope (:envelope res)
                  :wire-version :v2
@@ -2150,18 +1401,6 @@
          :error err
          :metric-event {:type :rejected-v2 :error err}
          :diagnose diag}))))
-
-(defn- env2-rejection-error?
-  [err-kw]
-  (boolean (and (keyword? err-kw) (not= err-kw :wire-malformed))))
-
-(defn agent-envelope-candidate?
-  "True iff `env` is a retired v1 agent envelope map (`:event {:type kw}`) or a v2 Envelope candidate map."
-  [env]
-  (boolean
-   (and (map? env)
-        (or (and (map? (:event env)) (keyword? (get-in env [:event :type])))
-            (env2/envelope-v2-candidate-map? env)))))
 
 (defn project-relay-forward-envelope
   "Projects a decoded relay envelope (`:v 2` or internal map) into `{:v2-ev :ev-type :gossip-msg :sub-id}`
@@ -2199,7 +1438,7 @@
        :metric-event {:type :rx-v2 :peer-id (:sender u) :authenticated? (boolean (schema/non-blank-str? (:sender u)))}}
       (let [err-kw (:error r)
             retired? (= :env2-v1-wire-retired err-kw)
-            eff-err (cond retired? :env2-v1-wire-retired (env2-rejection-error? err-kw) err-kw :else :wire-malformed)]
+            eff-err (cond retired? :env2-v1-wire-retired (incident/env2-rejection-error? err-kw) err-kw :else :wire-malformed)]
         {:unwrapped nil :wire-version (if retired? :v1 :v2) :error eff-err
          :metric-event {:type :rejected-v2 :error eff-err}
          :diagnose (:diagnose r) :effects (:effects r)}))))
@@ -2208,7 +1447,7 @@
   "Shared JVM/Node Wave 39 H2 `:verify-v2-fn` builder for `relay/extract-authenticated-relay-send-source`:
    unwraps `:v 2` frames over `:http`, invokes `on-metric!` / `on-diag!`, and returns verified sender."
   [cfg on-metric! on-diag!]
-  (let [unwrap-opts (assoc (build-agent-unwrap-opts cfg) :channel :http)]
+  (let [unwrap-opts (assoc (incident/build-agent-unwrap-opts cfg) :channel :http)]
     (fn [raw-v2]
       (let [u-res (unwrap-server-agent-event-and-track raw-v2 unwrap-opts)
             _ (when (and on-metric! (:metric-event u-res)) (on-metric! (:metric-event u-res)))
@@ -2216,25 +1455,6 @@
             u (:unwrapped u-res)]
         (when (and (map? u) (= 2 (:envelope-version u)))
           {:ok? true :wire-version 2 :verified-sender (or (:sender u) (:agent-pubkey u) (:from u))})))))
-
-(defn resolve-passthrough-client-ip
-  "Pure Wave 46b helper: resolves the real external client IP behind an in-process loopback TLS
-   passthrough proxy using the kernel ephemeral port map (`{local-port -> client-ip}`).
-   - Only consults `forwarded-ips` when `socket-ip` is loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`).
-   - Strips IPv4-mapped `::ffff:` prefix; never trusts spoofable HTTP headers."
-  [socket-ip socket-port forwarded-ips]
-  (let [norm (fn [s]
-               (when (string? s)
-                 (let [t (str/trim s)]
-                   (when-not (str/blank? t)
-                     (if (str/starts-with? (str/lower-case t) "::ffff:")
-                       (subs t 7)
-                       t)))))
-        sock (norm socket-ip)
-        loopback? (contains? #{"127.0.0.1" "::1"} sock)
-        fwd (when (and loopback? (some? socket-port) (map? forwarded-ips))
-              (norm (get forwarded-ips socket-port)))]
-    (or fwd sock "unknown")))
 
 (defn run-genesis-reset-cli!
   "Shared GATE-C2A offline `genesis-reset` CLI runner."
@@ -2285,63 +1505,6 @@
 ;; 13. Gate G-D3: Mechanical Shell Collapse (Statusz, Relay, Artifact, Faucet, RPC & Telemetry)
 ;; =============================================================================
 
-(defn build-https-redirect-location
-  "Pure 308 HTTPS redirect URL builder from `Host` header, default domain, port, and raw URL."
-  [host-hdr default-domain bound-https-port raw-url]
-  (let [raw-host (if (schema/non-blank-str? host-hdr) host-hdr (or default-domain "localhost"))
-        host (first (str/split (str raw-host) #":"))
-        port-suf (if (and bound-https-port (not= (long bound-https-port) 443))
-                   (str ":" bound-https-port)
-                   "")]
-    (str "https://" host port-suf raw-url)))
-
-(defn parse-config-pointer-body
-  "Parses `/config/v1/stage` EDN or JSON request body into a pointer map, or `nil`."
-  [raw-str parse-json-fn]
-  (try
-    (let [trimmed (str/trim (str (or raw-str "")))]
-      (when-not (str/blank? trimmed)
-        (if (str/starts-with? trimmed "{:")
-          (edn/read-string {:readers {}} trimmed)
-          (when parse-json-fn
-            (let [parsed (parse-json-fn trimmed)]
-              (if (map? (:pointer parsed)) (:pointer parsed) parsed))))))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
-
-(defn build-config-stage-response
-  "Formats `deploy/stage-config-pointer` outcome into `{:status :body}`."
-  [chk]
-  (if-not (:ok? chk)
-    {:status 403
-     :body {:ok false :error (name (or (:error chk) :config-pointer-rejected))}}
-    (let [p (:pointer chk)]
-      {:status 200
-       :body {:ok true
-              :staged true
-              :idempotent (boolean (:idempotent? chk))
-              :config_hash (:config-hash p)
-              :seq (:seq p)
-              :activate_at_epoch (:activate-at-epoch p)}})))
-
-(defn build-public-status-snapshot
-  "Pure builder for `/status` public status snapshot via `incident/build-status-snapshot`."
-  [sub config fin-ep now-ms]
-  (let [le (:leader-election sub)
-        peers (get-in config [:cluster :nodes] {})
-        healthy (or (:healthy-nodes le) #{})
-        relays (mapv (fn [[nid cfg]]
-                       {:url (or (:http-url cfg) (str "https://" (name nid) ".bitecho.org"))
-                        :status (if (contains? healthy nid) :healthy :degraded)
-                        :ewma-rtt-ms 0.0
-                        :finalized-epoch fin-ep})
-                     peers)
-        rel-seq (record/state-min-seq (:data sub) "bitecho.org/infra" "web/app/release")]
-    (incident/build-status-snapshot
-     {:finalized-epoch fin-ep
-      :release-seq rel-seq
-      :relays relays
-      :updated-at-ms now-ms})))
-
 (defn build-full-node-statusz-payload
   "Pure full-node `/statusz` contract builder consolidating security_flags, cell_shadow,
    envelope_v2, config_pointer, diagnostics, off-heap attribution, storage, defense, and latency."
@@ -2358,7 +1521,7 @@
         dac-anchors (opt :trusted-dac-anchors)
         env2-pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)
         cs-mode (cell-shadow/resolve-cell-mode (or live-st cfg))
-        env2-sz (server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
+        env2-sz (incident/server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
         dm (:diagnostics rt-metrics)
         dg #(long (get dm % 0))
         kdiag (or kernel-diagnostics
@@ -2488,75 +1651,6 @@
       :latency {:event-loop-lag-ms (:loop-lag-samples rt-metrics)
                 :snapshot-encode-ms (:snapshot-encode-samples rt-metrics)}})))
 
-(defn extract-relay-send-envelope
-  "Extracts `{:parsed-json :envelope :async-rpc?}` from a `/relay/v1/send` body."
-  [{:keys [content-type body-bytes first-byte parse-json-fn]}]
-  (let [ct (str (or content-type ""))
-        json-hint? (or (str/includes? (str/lower-case ct) "application/json")
-                       (= 0x7B first-byte))
-        parsed-json (when (and json-hint? parse-json-fn)
-                      (parse-json-fn body-bytes))
-        env (if (map? parsed-json)
-              (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
-              body-bytes)]
-    {:parsed-json parsed-json
-     :envelope env
-     :async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))}))
-
-(defn relay-auth-error-status
-  "Maps relay poll/ack auth rejection error to HTTP 503 (`:poll-epoch-unsynced`) or 403."
-  [err]
-  (if (= :poll-epoch-unsynced err) 503 403))
-
-(defn- build-relay-auth-event
-  [ev-type m ks current-epoch now-ms]
-  (cond-> (assoc (select-keys m (into [:pubkey :nonce :signature] ks))
-                 :type ev-type :now-ms now-ms)
-    (some? (:raw-poll-epoch m)) (assoc :poll-epoch (:raw-poll-epoch m))
-    (integer? current-epoch) (assoc :current-epoch current-epoch)))
-
-(defn build-relay-poll-event
-  "Builds canonical `:relay-poll` reducer event from `parse-relay-poll-inputs` result."
-  [m current-epoch now-ms]
-  (cond-> (build-relay-auth-event :relay-poll m [:since-seq :since-broadcast-seq] current-epoch now-ms)
-    (seq (:subnets m)) (assoc :subnets (:subnets m))))
-
-(defn build-relay-ack-event
-  "Builds canonical `:relay-ack` reducer event from `parse-relay-ack-inputs` result."
-  [m current-epoch now-ms]
-  (cond-> (build-relay-auth-event :relay-ack m [:ack-seq] current-epoch now-ms)
-    (pos? (schema/long0 (:ack-broadcast-seq m))) (assoc :ack-broadcast-seq (:ack-broadcast-seq m))))
-
-(defn merge-cached-chain-state-snapshots
-  "Merges freshly fetched validator snapshots with non-stale (<60s) cached snapshots, fresh-wins."
-  [v-snaps cached now-ms]
-  (if (and (< (count v-snaps) 4)
-           cached
-           (< (- (long now-ms) (schema/long0 (:cached-at-ms cached))) 60000))
-    (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
-          cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
-      (vec (vals (merge cached-by-val fresh-by-val))))
-    v-snaps))
-
-(defn build-relay-chain-state-response
-  "Formats `/relay/v1/chain-state` JSON response map (keyword keys for Node, string keys for JVM)."
-  [{:keys [pubkey snapshots epoch min-signaling-burn bootstrap include-runtime-tip? tip-seq root string-keys?]}]
-  (if string-keys?
-    (cond-> {"ok" true
-             "pubkey" pubkey
-             "snapshots" (vec (or snapshots []))
-             "min_signaling_burn" (schema/long0 min-signaling-burn)
-             "bootstrap" bootstrap}
-      include-runtime-tip? (assoc "epoch" (or epoch 1)
-                                  "tip_seq" (or tip-seq 0)
-                                  "root" (or root "")))
-    {:ok true
-     :pubkey pubkey
-     :snapshots (vec (or snapshots []))
-     :epoch (long (or epoch 1))
-     :min_signaling_burn (schema/long0 min-signaling-burn)
-     :bootstrap bootstrap}))
-
 (defn execute-relay-send-body!
   "Cross-platform `POST /relay/v1/send` body processor shared by JVM `shell/http.clj` and
    Node.js `full_node_main.cljs`: v1 downgrade check, RPC inline/async dispatch,
@@ -2568,7 +1662,7 @@
   (if (:downgrade-rejected? v1-res)
     (send-err! 403 (name (or (:reason (:downgrade-diag v1-res)) :env2-v1-wire-retired)))
     (let [rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope
-                   env rpc-ctx (build-relay-rpc-dispatch-opts config async-rpc?))]
+                   env rpc-ctx (incident/build-relay-rpc-dispatch-opts config async-rpc?))]
       (if (:handled? rpc-out)
         (if (:enqueue-poll? rpc-out)
           (let [rpc-res (:rpc-res rpc-out)
@@ -2578,7 +1672,7 @@
                      (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
             (on-wake-waiters! norm-sender false)
             (send-json! 200 {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)}))
-          (let [{:keys [status body]} (build-relay-rpc-inline-response rpc-out)]
+          (let [{:keys [status body]} (incident/build-relay-rpc-inline-response rpc-out)]
             (send-json! status body)))
         (let [sub-ev (cond-> {:type :relay-submit :envelope env :now-ms now-ms}
                        (integer? current-epoch) (assoc :current-epoch current-epoch)
@@ -2600,14 +1694,7 @@
                    (some #(when (= :forward-to-validators (:op %)) (:recipient %)) (:effects r)))
                (boolean (get-in r [:response "broadcast"])))
               (send-json! 200 (:response r)))
-            (send-json! (classify-relay-send-error-status (:error r)) (:response r))))))))
-
-(defn resolve-max-artifact-blob-bytes
-  "Resolves clamped max artifact blob upload size from `config` against `chunk-const/max-chunk-bytes`."
-  [config]
-  (let [req-max (long (or (get-in config [:http :max-artifact-blob-bytes])
-                          chunk-const/max-chunk-bytes))]
-    (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))))
+            (send-json! (incident/classify-relay-send-error-status (:error r)) (:response r))))))))
 
 (defn execute-artifact-pointer-get!
   "Cross-platform `GET/HEAD /artifact/v1/pointer` responder."
@@ -2675,66 +1762,6 @@
 
     :else (send-404!)))
 
-(defn resolve-server-node-role
-  "Resolves canonical server RPC role (`:validator` or `:relay`)."
-  [rt config]
-  (if (or (:validator-node rt)
-          (= :validator (:role rt))
-          (= :validator (:role config)))
-    :validator
-    :relay))
-
-(defn build-effective-rpc-config
-  "Normalizes effective RPC config inheriting runtime datalog/paid-read options and default DAC anchors."
-  [base-cfg rt subnet-st include-default-validators?]
-  (let [cfg (or base-cfg {})]
-    (cond-> cfg
-      (and include-default-validators? (empty? (:trusted-dac-anchors cfg)))
-      (assoc :trusted-dac-anchors
-             (into (transport-rpc/resolve-trusted-dac-anchors cfg subnet-st)
-                   [core-infra/k-node1-validator-pubkey
-                    core-infra/k-node2-validator-pubkey
-                    core-infra/k-node3-validator-pubkey]))
-      (some? (:paid-reads-enabled? rt))
-      (assoc :paid-reads-enabled? (boolean (:paid-reads-enabled? rt)))
-      (and (nil? (:datalog-ech-cost-opts cfg)) (:datalog-ech-cost-opts rt))
-      (assoc :datalog-ech-cost-opts (:datalog-ech-cost-opts rt))
-      (and (nil? (:datalog-require-paid? cfg)) (:datalog-require-paid? rt))
-      (assoc :datalog-require-paid? (:datalog-require-paid? rt)))))
-
-(defn run-mode-b-datalog-step!
-  "Runs `cap-dl/run-mode-b-server-query` against `dl-atom` & `def-atom` and commits updated states."
-  [dl-atom def-atom dl-req {:keys [dl-key datalog-limits]}]
-  (let [cur-raw (if dl-key (get @dl-atom dl-key) @dl-atom)
-        cur-conn (if (and (map? cur-raw) (map? (:datalog cur-raw)) (map? (:limits cur-raw)))
-                   cur-raw
-                   (if datalog-limits
-                     (cap-dl/init-datalog-conn {:limits datalog-limits})
-                     (cap-dl/init-datalog-conn)))
-        cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-        res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
-    (if dl-key
-      (swap! dl-atom assoc dl-key (:conn-state res))
-      (reset! dl-atom (:conn-state res)))
-    (swap! def-atom assoc :defense-state (:defense-state res))
-    res))
-
-(defn sign-telemetry-artifact-blob-and-pointer
-  "Builds an EDN telemetry blob and self-signed record pointer for `path` at `seq`."
-  [{:keys [auth-pub auth-priv subnet-id path edn-bytes seq]}]
-  (let [blob (data/make-blob edn-bytes "application/edn")
-        ptr-res (rc/sign-record-pointer
-                 auth-priv
-                 {:pointer/authority auth-pub
-                  :pointer/subnet (str subnet-id)
-                  :pointer/path path
-                  :pointer/seq seq
-                  :pointer/target (:blob/cid blob)
-                  :pointer/proof {:proof/type :self}})]
-    (if (:ok? ptr-res)
-      {:ok? true :blob blob :pointer (:pointer ptr-res)}
-      {:ok? false :blob blob :error (:error ptr-res)})))
-
 (defn build-validator-telemetry-metrics
   "Pure validator telemetry digest metric-map builder for `start-validator-telemetry-publisher!`."
   [st rtm peers-up conn-diag]
@@ -2782,29 +1809,6 @@
       :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}
      :extra {:inst inst :sid (or (:subnet-id inst) "bitecho.org/infra")}}))
 
-(defn check-artifact-blob-gate-admission
-  "Runs `subnet/check-gate-admission` for `:put-blob` with optional `:rotation-registry`."
-  [inst blob sender rot-reg]
-  (subnet/check-gate-admission
-   (:policy inst) inst
-   (cond-> {:type :put-blob :blob blob :sender sender}
-     rot-reg (assoc :rotation-registry rot-reg))))
-
-(defn execute-directory-get!
-  "Cross-platform `GET/HEAD /directory/v1/*` resolver shared by JVM `shell/http.clj` and Node.js `full_node_main.cljs`."
-  [{:keys [net-uri dir-path resolve-path! extract-bytes-fn send-ok! send-not-found!]}]
-  (let [r (when dir-path
-            (let [r1 (resolve-path! (str "dir/" net-uri "/" dir-path))]
-              (if (:ok? r1) r1 (resolve-path! (str "dir/" dir-path)))))]
-    (if (and r (:ok? r))
-      (let [blob (:blob r)
-            bs (if extract-bytes-fn (extract-bytes-fn r) (:blob/bytes blob))
-            ct (if (= "application/fressian" (:blob/media-type blob))
-                 "application/fressian"
-                 "application/json; charset=utf-8")]
-        (send-ok! ct bs))
-      (send-not-found!))))
-
 (defn execute-artifact-blob-post!
   "Cross-platform `POST /artifact/v1/blob` orchestrator shared by JVM `shell/http.clj` and Node.js `full_node_main.cljs`."
   [{:keys [method clean-path metering-mode replicated? peer-auth-hdr config now-ms
@@ -2813,7 +1817,7 @@
            default-sender server-epoch staged-missing? on-admitted-pressure-diag!
            on-gate-fail-extra! persist-and-submit! send-json! send-err!]}]
   (let [{:keys [gate defer-peer-pressure?]}
-        (evaluate-artifact-blob-pre-enforcement
+        (incident/evaluate-artifact-blob-pre-enforcement
          {:method method :path clean-path :metering-mode metering-mode
           :replicated? replicated? :peer-auth-hdr peer-auth-hdr})]
     (if-not (:admitted? gate)
@@ -2821,7 +1825,7 @@
       (let [p-gate (if defer-peer-pressure? {:admitted? true} (check-pressure! false))]
         (if-not (:admitted? p-gate)
           (send-gate-rejected! :pressure p-gate)
-          (let [max-blob (resolve-max-artifact-blob-bytes config)]
+          (let [max-blob (incident/resolve-max-artifact-blob-bytes config)]
             (read-body!
              max-blob
              (fn [body-bytes exceeded?]
@@ -2838,7 +1842,7 @@
                      (let [blob (:blob blob-res)
                            blob-len (fressian/count-bytes (:blob/bytes blob))
                            quota-res (read-quota-res! blob-len)
-                           auth-res (evaluate-artifact-blob-post-auth
+                           auth-res (incident/evaluate-artifact-blob-post-auth
                                      {:replicated? replicated?
                                       :expected-hmac (when replicated? (expected-hmac-fn body-bytes))
                                       :got-hmac peer-auth-hdr
@@ -2868,7 +1872,7 @@
 (defn execute-artifact-pointer-post!
   "Cross-platform `POST /artifact/v1/pointer` body parser, optional hydration hook, and response builder."
   [{:keys [body-bytes body-str parse-json-fn hydrate-and-submit! send-err! send-json!]}]
-  (let [ptr (parse-artifact-pointer-payload
+  (let [ptr (incident/parse-artifact-pointer-payload
              {:body-bytes body-bytes :body-str body-str :parse-json-fn parse-json-fn})]
     (if-not ptr
       (send-err! 400 "invalid-pointer")
@@ -2895,11 +1899,11 @@
         (when forward-gossip!
           (forward-gossip!
            (if (and (map? env) (= 2 (:v env)))
-             (core-mesh/encode-agent-envelope-wire env)
+             (env2/encode-agent-envelope-wire env)
              (fressian/encode-wire {:type :receive-gossip :subnet-id sub-id :message gossip-msg})))))
 
-      (agent-envelope-candidate? env)
-      (let [u-res (unwrap-server-agent-event-and-track env (build-agent-unwrap-opts config))
+      (incident/agent-envelope-candidate? env)
+      (let [u-res (unwrap-server-agent-event-and-track env (incident/build-agent-unwrap-opts config))
             m-res (when (and record-env2-metric! (:metric-event u-res))
                     (record-env2-metric! (:metric-event u-res)))
             _ (when on-diag!
@@ -2926,26 +1930,16 @@
               broadcast? (boolean (get-in res [:response "broadcast"]))]
           (when (and on-replicate-hex! (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true}))
             (try
-              (let [bs (if (fressian/bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))]
+              (let [bs (if (fressian/bytes? payload) payload (env2/encode-agent-envelope-wire payload))]
                 (on-replicate-hex! (basalt/bytes->hex bs)))
               (catch #?(:clj Exception :cljs :default) _ nil)))
           (when (and on-wake-waiters! (or recip broadcast?))
             (on-wake-waiters! recip broadcast?)))))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
-#?(:cljs
-   (do
-     (def attach-node-http-byte-response-handlers! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/attach-node-http-byte-response-handlers!)
-     (def sample-v8-heap-spaces "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/sample-v8-heap-spaces)
-     (def refresh-post-gc-anchor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/refresh-post-gc-anchor!)
-     (def measure-ab-bytes-dedup "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/measure-ab-bytes-dedup)))
-
 ;; =============================================================================
 ;; Shared DataChannel Mesh Boundary Helpers (Merged from bitecho.shell.mesh-shared in BIP-060 W8-B)
 ;; =============================================================================
-
-(defn- wall-ms []
-  #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
 
 (defn apply-mesh-conn-event!
   "Atomically transitions `k` in `conns-atom` via `core-mesh/transition-mesh-conn`,
@@ -2954,9 +1948,9 @@
   ([conns-atom k event execute-effects!]
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
-   (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (wall-ms)))
+   (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (incident/wall-ms)))
          max-tomb (long (or (:max-tombstones opts) 64))
-         effects (step-atom-pair!
+         effects (rt-adapter/step-atom-pair!
                   conns-atom
                   (fn [conns]
                     (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) ev)]
@@ -2966,28 +1960,6 @@
        (execute-effects! effects opts))
      (get @conns-atom k))))
 
-(defn apply-agent-sender-rebind!
-  "Atomically moves an agent connection from `anon-key` to `sender-hex` via
-   `core-mesh/rebind-agent-conn-sender`, executing resulting effects outside `swap!`."
-  ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
-   (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
-  ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
-   (let [max-tomb (long (or (:max-tombstones opts) 64))
-         effects (step-atom-pair!
-                  agent-conns
-                  (fn [conns]
-                    (let [[new-conns fx] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
-                      [(core-mesh/prune-closed-conn-tombstones new-conns max-tomb)
-                       fx])))]
-     (when execute-effects!
-       (execute-effects! effects opts))
-     (get @agent-conns sender-hex))))
-
-(defn- derefable-ref?
-  [x]
-  #?(:clj (instance? clojure.lang.IDeref x)
-     :cljs (satisfies? IDeref x)))
-
 (defn reap-idle-anon-agent-conns!
   "Reaps idle unauthenticated anonymous and stale authenticated agent connections via
    `core-infra/plan-idle-agent-reap`, forwarding counted `:agent-conn-idle-reaped` effects
@@ -2996,27 +1968,16 @@
   (when agent-conns
     (let [{:keys [reap-keys effects diagnostics]}
           (core-infra/plan-idle-agent-reap
-           (if (derefable-ref? agent-conns) @agent-conns agent-conns) now-ms
+           (if (incident/derefable-ref? agent-conns) @agent-conns agent-conns) now-ms
            {:anon-idle-ms (long (or anon-max-age-ms core-infra/default-anon-agent-idle-ms))
             :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})]
       (doseq [k reap-keys]
         (apply-event! agent-conns k {:type :reap :now-ms now-ms}))
-      (when (and (derefable-ref? agent-conns) (integer? max-tombstones))
+      (when (and (incident/derefable-ref? agent-conns) (integer? max-tombstones))
         (swap! agent-conns core-mesh/prune-closed-conn-tombstones (max 1 (long max-tombstones))))
       (when-let [reap-diags (and on-diagnostics! (or (seq effects) (seq diagnostics)))]
         (on-diagnostics! (vec reap-diags)))
       (count reap-keys))))
-
-(defn- ex-msg-or
-  [e fallback]
-  (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e)) fallback))
-
-(defn- mark-sent-msg!
-  [conn agent-conns conn-key msg-id apply-event!]
-  (when msg-id
-    (if (derefable-ref? (:sent-msg-ids conn))
-      (swap! (:sent-msg-ids conn) conj msg-id)
-      (apply-event! agent-conns conn-key {:type :record-sent-msg :msg-id msg-id}))))
 
 (defn forward-gossip-to-agents!
   "Forwards a frozen gossip event across authenticated active agent DataChannels,
@@ -3055,10 +2016,10 @@
                         (if-let [on-msg (:on-message conn)]
                           (try
                             (on-msg wire-bytes)
-                            (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                            (incident/mark-sent-msg! conn agent-conns pk msg-id apply-event!)
                             (catch #?(:clj Exception :cljs :default) e
                               (apply-event! agent-conns pk
-                                            {:type :send-failed :error (ex-msg-or e "send-failed")})
+                                            {:type :send-failed :error (incident/ex-msg-or e "send-failed")})
                               nil))
                           (when-let [node (:node conn)]
                             (let [dc-st (when require-established?
@@ -3066,10 +2027,10 @@
                               (if (or (not require-established?) (= :established dc-st))
                                 (try
                                   (api/send! node wire-bytes cid)
-                                  (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                                  (incident/mark-sent-msg! conn agent-conns pk msg-id apply-event!)
                                   (catch #?(:clj Exception :cljs :default) e
                                     (apply-event! agent-conns pk
-                                                  {:type :send-failed :error (ex-msg-or e "send-failed")})
+                                                  {:type :send-failed :error (incident/ex-msg-or e "send-failed")})
                                     nil))
                                 (apply-event! agent-conns pk
                                               {:type :send-failed
@@ -3106,18 +2067,18 @@
                         frozen (fressian/encode-wire {:type :receive-gossip :message message})]
                     (try
                       (api/send! node frozen cid)
-                      (mark-sent-msg! conn agent-conns conn-key mid apply-event!)
+                      (incident/mark-sent-msg! conn agent-conns conn-key mid apply-event!)
                       (catch #?(:clj Exception :cljs :default) e
                         (when agent-conns
                           (apply-event! agent-conns conn-key
-                                        {:type :send-failed :error (ex-msg-or e "send-failed")}))
+                                        {:type :send-failed :error (incident/ex-msg-or e "send-failed")}))
                         nil))))))))))))
 
 (defn send-peer-keepalives!
   "Sends a canonical Envelope v2 `:keepalive` frame to each connected peer DataChannel."
   [peer-conns {:keys [apply-event! on-send-error! net-uri]}]
   (when peer-conns
-    (let [keepalive-bytes (encode-peer-mesh-frame {:type :keepalive} {:net-uri net-uri})]
+    (let [keepalive-bytes (incident/encode-peer-mesh-frame {:type :keepalive} {:net-uri net-uri})]
       (doseq [[peer-hex conn] @peer-conns
               :let [cid (core-mesh/conn-channel-id conn)]
               :when (some? cid)]
@@ -3126,7 +2087,7 @@
             (api/send! node keepalive-bytes cid))
           (catch #?(:clj Exception :cljs :default) e
             (apply-event! peer-conns peer-hex
-                          {:type :send-failed :peer peer-hex :error (ex-msg-or e "send-failed")})
+                          {:type :send-failed :peer peer-hex :error (incident/ex-msg-or e "send-failed")})
             (when on-send-error!
               (on-send-error! peer-hex e))))))))
 
@@ -3162,28 +2123,6 @@
             (when on-reconnect-error!
               (on-reconnect-error! pid e))))))))
 
-(defn decode-peer-mesh-frame
-  "BIP-062 Wave 2: Strictly decodes an inbound DTLS peer-mesh frame via canonical `env2/admit-wire-frame`."
-  [payload {:keys [envelope-v2-read? net-uri dtls-attestation]}]
-  (let [r (env2/admit-wire-frame
-           payload
-           {:mode :envelope-v2 :envelope-v2-read? (not (false? envelope-v2-read?))
-            :net-uri (or net-uri env2/default-net-uri)
-            :enforce-dtls-attestation? true :dtls-attestation dtls-attestation})
-        v2? (and (:ok? r) (= 2 (:wire-version r)))]
-    (cond-> {:v2? v2? :msg (when v2? (:envelope r)) :dec-res r}
-      (:diagnose r) (assoc :diagnose (:diagnose r)))))
-
-(defn resolve-forwarded-gossip-wire-bytes
-  "Gap3 C5: Preserves original signed Envelope v2 wire bytes when forwarding gossip to `agent-conns`."
-  [envelope-type raw-bytes ev]
-  (let [raw-ok? (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))]
-    (cond
-      (and (= :gossip/msg envelope-type) raw-ok?) raw-bytes
-      (and (map? (:message ev)) (= 2 (:v (:message ev)))) (core-mesh/encode-agent-envelope-wire (:message ev))
-      raw-ok? raw-bytes
-      :else (fressian/encode-wire ev))))
-
 (defn deliver-net-out-targets!
   "Delivers an outbound network event across DataChannel `peer-conns` (wrapped in canonical
    `:v 2 :t :chain/consensus` with 0 extra PQC CPU) and `agent-conns` (raw Fressian)."
@@ -3201,7 +2140,7 @@
               (let [tconns (if pconn peer-conns agent-conns)]
                 (when tconns
                   (apply-event! tconns target
-                                {:type :send-failed :peer target :error (ex-msg-or e "send-failed")}))))))))))
+                                {:type :send-failed :peer target :error (incident/ex-msg-or e "send-failed")}))))))))))
 
 (defn init-datachannel-peer!
   "Shared DataChannel peer dialer using single-authority lifecycle transitions and platform `io` hooks."
@@ -3282,7 +2221,7 @@
                                      {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
                                       :term (get-in (get-state-map) [:consensus :view] 0)})
                            {:keys [v2? msg dec-res diagnose]}
-                           (decode-peer-mesh-frame
+                           (incident/decode-peer-mesh-frame
                             (:payload evt)
                             {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
                              :net-uri net-uri
@@ -3306,7 +2245,7 @@
                                            (dispatch-peer-event! peer-hex (stamp-wire ev))
                                            (when (= :receive-gossip (:type ev))
                                              (forward-gossip! agent-conns
-                                                              (resolve-forwarded-gossip-wire-bytes :gossip/msg (:payload evt) ev)
+                                                              (incident/resolve-forwarded-gossip-wire-bytes :gossip/msg (:payload evt) ev)
                                                               nil)))
                              :chain/consensus
                              (let [ev (if (map? (:payload body))
@@ -3325,7 +2264,7 @@
                                          cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
                                      (when (and (map? snap) (string? (:signature snap)))
                                        (api/send! node
-                                                  (encode-peer-mesh-frame
+                                                  (incident/encode-peer-mesh-frame
                                                    {:type :peer-chain-state-response
                                                     :target-pubkey tpk
                                                     :nonce (or n "")
@@ -3355,10 +2294,10 @@
                                    (let [st (get-state-map)
                                          n (or (:nonce ev) "")
                                          resp (when (and (map? st) (seq st))
-                                                (sm/build-signed-ledger-sync-response st identity n))
+                                                (murmur/build-signed-ledger-sync-response st identity n))
                                          cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
                                      (when (and (map? resp) (string? (:signature resp)))
-                                       (api/send! node (encode-peer-mesh-frame resp {:net-uri net-uri}) cid)))
+                                       (api/send! node (incident/encode-peer-mesh-frame resp {:net-uri net-uri}) cid)))
                                    (catch #?(:clj Exception :cljs :default) _ nil))
 
                                  :peer-ledger-sync-response
@@ -3373,7 +2312,7 @@
                                        hot-bytes (get-in st [:data :blob-store :entries (str (:cid ev)) :bytes])]
                                    (if (fressian/bytes? hot-bytes)
                                      (try
-                                       (api/send! node (encode-peer-mesh-frame (deploy/serve-mesh-blob-chunk hot-bytes ev) {:net-uri net-uri}) ch-id)
+                                       (api/send! node (incident/encode-peer-mesh-frame (state-root/serve-mesh-blob-chunk hot-bytes ev) {:net-uri net-uri}) ch-id)
                                        (catch #?(:clj Exception :cljs :default) e
                                          (when on-init-error!
                                            (on-init-error! :peer-mesh-chunk-send-failed pid e))))
@@ -3392,7 +2331,7 @@
                                        (assoc :dtls-attestation (:dtls-attestation msg)))))
                                    (when (= :receive-gossip (:type ev))
                                      (forward-gossip! agent-conns
-                                                      (resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
+                                                      (incident/resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
                                                       nil)))))
                              :rpc/call (dispatch-peer-event!
                                         peer-hex
@@ -3413,7 +2352,7 @@
             (api/set-max-message-size! node)
             (catch #?(:clj Exception :cljs :default) e
               (apply-event! peer-conns peer-hex
-                            {:type :dial-failed :generation next-gen :node node :peer pid :error (ex-msg-or e "start-failed")})
+                            {:type :dial-failed :generation next-gen :node node :peer pid :error (incident/ex-msg-or e "start-failed")})
               (throw e))))))
     (catch #?(:clj Exception :cljs :default) e
       (when on-init-error!
@@ -3432,12 +2371,12 @@
            subnet-policies-fn on-gossip-rejected! on-gossip-admitted! on-other-event!
            channel-id-fn on-close-extra! now-ms-fn]}]
   (let [cap (long (or max-agent-conns state-root/default-max-agent-conns))
-        now! (or now-ms-fn wall-ms)]
+        now! (or now-ms-fn incident/wall-ms)]
     (fn [agent-node]
       (when prepare-agent-node! (prepare-agent-node! agent-node))
       (let [remote-ip (defense/extract-transport-ip
                        (or (when-let [ra (:remote-addr agent-node)]
-                             (if (derefable-ref? ra) @ra ra))
+                             (if (incident/derefable-ref? ra) @ra ra))
                            (:routing-key agent-node)))
             active-cnt (if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
             adm (if admit-connect!
@@ -3454,7 +2393,7 @@
 
           :else
           (let [init-key (alloc-anon-key! agent-node)
-                init-gen (next-agent-conn-generation (when agent-conns @agent-conns))
+                init-gen (incident/next-agent-conn-generation (when agent-conns @agent-conns))
                 find-entry (fn []
                              (when agent-conns
                                (some (fn [[k v]]
@@ -3486,7 +2425,7 @@
                       :replay-gossip! replay-gossip!})
                     :on-message
                     (fn [evt]
-                      (let [cid (extract-dc-channel-id evt)
+                      (let [cid (incident/extract-dc-channel-id evt)
                             entry (find-entry)
                             cur-key (or (first entry) (:conn-key @fallback-cell))
                             active? (or (nil? agent-conns) (some? entry))]

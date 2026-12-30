@@ -55,15 +55,15 @@
                                                {:settlement-take-per-epoch 12000
                                                 :verify-signatures? false})
           st1 (:state step1)]
-      (is (= 48 (get-in st1 [:config :treasury-trailing-epochs])))
+      (is (= 48 (-> st1 :config :treasury-trailing-epochs)))
       (is (= 48000 (get-in st1 [:epoch-burns 0])))
       (is (= 12000 (get-in st1 [:epoch-settlement-takes 0])))
       ;; Trailing average over 48 epochs for epoch 1: (48000 + 12000) / 48 = 1250
       ;; k = 3000 bps (30%): 1250 * 3000 / 10000 = 375
-      (is (= 375 (get-in step1 [:treasury-res :epoch-mint])))
+      (is (= 375 (-> step1 :treasury-res :epoch-mint)))
       ;; 30% streamlet = 112, 70% mesh = 263
-      (is (= 112 (get-in step1 [:treasury-res :m-streamlet])))
-      (is (= 263 (get-in step1 [:treasury-res :m-mesh]))))))
+      (is (= 112 (-> step1 :treasury-res :m-streamlet)))
+      (is (= 263 (-> step1 :treasury-res :m-mesh))))))
 
 ;; =============================================================================
 ;; 2. Generative Properties: Common Random Numbers & Supply Conservation

@@ -124,7 +124,7 @@
                                 cas-eff (first effs1)
                                 only-cas? (and (= 1 (count effs1))
                                                (= :cas-head (:type cas-eff)))
-                                claimed-seq (get-in cas-eff [:claimed-head :seq])
+                                claimed-seq (-> cas-eff :claimed-head :seq)
                                 claimed-gen (:gen cas-eff)
                                 [s2 effs2] (rolodex/transition s1 {:type :cas-head-result
                                                                    :gen claimed-gen
@@ -163,7 +163,7 @@
                                                                       :petname petname
                                                                       :allowed-actions allowed-actions})
                                 cas-eff (first effs1)
-                                claimed-seq (get-in cas-eff [:claimed-head :seq])
+                                claimed-seq (-> cas-eff :claimed-head :seq)
                                 claimed-gen (:gen cas-eff)
                                 [s2 effs2] (rolodex/transition s1 {:type :cas-head-result
                                                                    :gen claimed-gen
@@ -411,8 +411,8 @@
                       actions-with-rev (conj initial-actions revoked-action)
                       ;; Commit entry 1 (upsert with actions-with-rev)
                       apply-entry (fn [st op-map]
-                                    (let [s (inc (get-in st [:head :seq]))
-                                          entry (merge {:seq s :prev-cid (get-in st [:head :head-cid])} op-map)
+                                    (let [s (inc (-> st :head :seq))
+                                          entry (merge {:seq s :prev-cid (-> st :head :head-cid)} op-map)
                                           sig (mcrypto/sign-rolodex-entry (:private kp) entry)
                                           signed (assoc entry :signature sig)
                                           cid (rolodex/entry-cid signed)
@@ -438,7 +438,7 @@
                                                                 :snapshot-cid (:snapshot-cid lkg-snap)})
                       cas-eff (first effs3)
                       restore-gen (:gen cas-eff)
-                      restore-seq (get-in cas-eff [:claimed-head :seq])
+                      restore-seq (-> cas-eff :claimed-head :seq)
                       [s4 effs4] (rolodex/transition s3 {:type :cas-head-result :gen restore-gen :ok? true})
                       sig (mcrypto/sign-rolodex-entry (:private kp) (:entry (first effs4)))
                       [s5 effs5] (rolodex/transition s4 {:type :sign-result :gen restore-gen :seq restore-seq :ok? true :signature sig})
@@ -583,18 +583,18 @@
                       keyloss-run (run-walk blobs nil mc/default-walk-back-depth-cap)
                       cap-run (run-walk blobs priv 1)
                       stale-run (run-walk blobs priv mc/default-walk-back-depth-cap :inject-stale-gen? true)]
-                  (and (= :complete (get-in ok-run [:state :phase]))
-                       (= head-seq (get-in ok-run [:state :walked-count]))
-                       (true? (get-in ok-run [:state :genesis-verified?]))
-                       (= :halted (get-in missing-run [:state :phase]))
+                  (and (= :complete (-> ok-run :state :phase))
+                       (= head-seq (-> ok-run :state :walked-count))
+                       (true? (-> ok-run :state :genesis-verified?))
+                       (= :halted (-> missing-run :state :phase))
                        (some #(= :missing-blob (:code %)) (:effects missing-run))
-                       (= :halted (get-in tamper-run [:state :phase]))
+                       (= :halted (-> tamper-run :state :phase))
                        (some #(= :aead-tag-failure (:code %)) (:effects tamper-run))
-                       (= :halted (get-in keyloss-run [:state :phase]))
+                       (= :halted (-> keyloss-run :state :phase))
                        (some #(= :key-loss (:code %)) (:effects keyloss-run))
-                       (= :halted (get-in cap-run [:state :phase]))
+                       (= :halted (-> cap-run :state :phase))
                        (some #(= :depth-cap-exceeded (:code %)) (:effects cap-run))
-                       (pos? (get-in stale-run [:state :dropped]))
+                       (pos? (-> stale-run :state :dropped))
                        (some #(= :stale-generation (:code %)) (:effects stale-run))))))
 
 ;; =============================================================================
@@ -951,7 +951,7 @@
       [s1 effs1]
       (let [cas-eff (first effs1)
             claimed-gen (:gen cas-eff)
-            claimed-seq (get-in cas-eff [:claimed-head :seq])
+            claimed-seq (-> cas-eff :claimed-head :seq)
             [s2 effs2] (rolodex/transition s1 {:type :cas-head-result :gen claimed-gen :ok? true})
             sig (mcrypto/sign-rolodex-entry priv (:entry (first effs2)))
             [s3 effs3] (rolodex/transition s2 {:type :sign-result :gen claimed-gen :seq claimed-seq :ok? true :signature sig})
@@ -1139,11 +1139,11 @@
                        (true? (:encrypted? good-ptr))
                        (true? (:ok? res-good))
                        (false? (:ok? res-unenc))
-                       (= :unencrypted-memory-rejected (get-in res-unenc [:diagnose :code]))
+                       (= :unencrypted-memory-rejected (-> res-unenc :diagnose :code))
                        (false? (:ok? res-no-owner))
-                       (= :missing-state-owner (get-in res-no-owner [:diagnose :code]))
+                       (= :missing-state-owner (-> res-no-owner :diagnose :code))
                        (false? (:ok? res-no-ret))
-                       (= :missing-retention-policy (get-in res-no-ret [:diagnose :code]))))))
+                       (= :missing-retention-policy (-> res-no-ret :diagnose :code))))))
 
 (defn- run-unified-node-cold-wake
   "Runs unified BIP-016 cold-wake recovery for either :light or :infra node role,
@@ -1206,7 +1206,7 @@
         memento-ptr (memory-chain/make-memento-pointer
                      {:head-cid (:cid mem-head)
                       :seq (:seq-num mem-head)
-                      :gen (get-in s-live [:head :gen])
+                      :gen (-> s-live :head :gen)
                       :owner-pubkeys [owner-hex]
                       :retention-policy {:max-entries 1024 :max-bytes 1048576
                                          :rotate-every-entries 256 :ttl-epochs 30}

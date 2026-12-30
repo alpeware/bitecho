@@ -5,11 +5,11 @@
    embedded HTTP /healthz & /statusz diagnostics, and node lifecycle management."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -17,6 +17,8 @@
             [bitecho.kernel :as kernel]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
+            [bitecho.murmur.core :as murmur]
+            [bitecho.ops.incident :as incident]
             [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.identity :as identity]
@@ -26,7 +28,6 @@
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
-            [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
             [clojure.core.async :as async]
             [clojure.edn :as edn]
@@ -213,7 +214,7 @@
 
 (defn fetch-mesh-chunks-from-peers!
   "Queries connected open DataChannel peers in `mesh-node` with real `:artifact-blob-chunk-req`
-   frames using `deploy/init-mesh-chunk-assembly` -> `deploy/reduce-mesh-chunk-response`,
+   frames using `state-root/init-mesh-chunk-assembly` -> `state-root/reduce-mesh-chunk-response`,
    scoped strictly by `:req-id`, with 1 per-chunk retry and peer failover (BIP-022 Stage D.1 F1)."
   [mesh-node cid eff]
   (let [pc (:peer-conns mesh-node)
@@ -228,7 +229,7 @@
             chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
             probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
             chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
-            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
+            total-ms (schema/long0 (:total-timeout-ms eff) (state-root/compute-mesh-fetch-ceiling-ms 0))
             deadline-ms (+ (System/currentTimeMillis) total-ms)]
         (loop [rem-peers open-peers
                last-err :not-found]
@@ -242,7 +243,7 @@
               (swap! jvm-mesh-runtime-atom assoc-in [:peer-mesh-chunk-handlers req-id] q)
               (let [peer-res
                     (try
-                      (loop [asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
+                      (loop [asm (state-root/init-mesh-chunk-assembly cid chunk-bytes)
                              offset 0
                              length chunk-bytes
                              wait-ms probe-ms
@@ -250,9 +251,9 @@
                         (let [remaining (- deadline-ms (System/currentTimeMillis))]
                           (if (<= remaining 0)
                             {:ok? false :reason :mesh-total-timeout}
-                            (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
+                            (let [req (state-root/build-mesh-chunk-request cid offset length req-id)
                                   sent-ok? (try
-                                             (api/send! peer-node (server-shared/encode-peer-mesh-frame req) ch-id)
+                                             (api/send! peer-node (incident/encode-peer-mesh-frame req) ch-id)
                                              true
                                              (catch Exception _ false))]
                               (if-not sent-ok?
@@ -262,7 +263,7 @@
                                     (if-not retried?
                                       (recur asm offset length chunk-ms true)
                                       {:ok? false :reason :mesh-chunk-timeout})
-                                    (let [step (deploy/reduce-mesh-chunk-response asm resp)]
+                                    (let [step (state-root/reduce-mesh-chunk-response asm resp)]
                                       (cond
                                         (not (:ok? step))
                                         {:ok? false :reason (or (:error step) :mesh-chunk-error)}
@@ -327,15 +328,13 @@
 (defn- serve-disk-blob-chunk-req
   [state-dir unwrapped]
   (let [req-cid (str (:cid unwrapped))]
-    (server-shared/build-disk-blob-chunk-res
+    (incident/build-disk-blob-chunk-res
      req-cid (:req-id unwrapped)
      (read-disk-blob-chunk-positional state-dir req-cid (:offset unwrapped) (:length unwrapped)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Mesh Protocol, Connection SM & Initialization Aliases (-> core/mesh.cljc)
 ;; ---------------------------------------------------------------------------
-
-(def rebind-restored-state "Alias for `core-mesh/rebind-restored-state`." core-mesh/rebind-restored-state)
 
 (defn record-ignored-stale-rpc!
   "Records a counted `:ignored-stale` diagnostic on the connection entry in `agent-conns`
@@ -465,7 +464,7 @@
   ([agent-conns anon-key sender-hex cid now-ms]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms nil))
   ([agent-conns anon-key sender-hex cid now-ms opts]
-   (server-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects! opts)))
+   (incident/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects! opts)))
 
 (defn- node-dtls-info
   "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
@@ -660,8 +659,6 @@
                (let [[val _] (async/alts!! [reply-ch (async/timeout timeout-ms)])]
                  val)))))))))
 
-(declare build-validator-chain-state-snapshot)
-
 (defn make-http-handler
   "Creates an HttpHandler for healthz, statusz, connz, burnsz, and accountz endpoints."
   [ctx total-peers fallback-state]
@@ -686,7 +683,7 @@
                             " jvm_direct_buf_bytes=" direct-buffer-bytes
                             " jvm_direct_buf_count=" direct-buffer-count "\n")])
                 "/connz" [200 (str (pr-str (cur-diag)) "\n")]
-                "/burnsz" [200 (str (pr-str (sm/extract-burn-window (cur-st))) "\n")]
+                "/burnsz" [200 (str (pr-str (contagion/extract-burn-window (cur-st))) "\n")]
                 "/accountz"
                 (let [st (cur-st)
                       q (.getQuery uri)
@@ -694,11 +691,11 @@
                       nonce (when q (second (re-find #"(?:^|&)nonce=([^&]+)" q)))
                       fin-ep (schema/long0 (:last-executed-finalized-epoch st))
                       snap (when (and pubkey nonce identity (map? st))
-                             (try (build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _ nil)))
+                             (try (core-mesh/build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _ nil)))
                       resp (cond
                              pubkey
                              (cond-> {:pubkey pubkey :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
-                                      :spendable (sm/spendable-balance st pubkey) :finalized-epoch fin-ep}
+                                      :spendable (murmur/spendable-balance st pubkey) :finalized-epoch fin-ep}
                                snap (assoc :snapshot snap))
                              (and q (str/includes? q "include-escrows=true"))
                              {:accounts (into-maps (:ledger st)) :escrows (into-maps (cell-shadow/all-escrows st))
@@ -733,7 +730,6 @@
 ;; ---------------------------------------------------------------------------
 
 (declare init-datachannel-peer!)
-(declare build-validator-chain-state-snapshot)
 
 (defn create-peer-datachannel-node
   "Constructs a DataChannel node map using persistent DTLS cert-data and deterministic ICE credentials,
@@ -741,14 +737,14 @@
   ([local-port setup cert-data local-ice local-fp]
    (create-peer-datachannel-node local-port setup cert-data local-ice local-fp nil))
   ([local-port setup cert-data local-ice local-fp turn-config]
-   (let [opts (server-shared/build-peer-datachannel-opts local-port setup turn-config)
+   (let [opts (incident/build-peer-datachannel-opts local-port setup turn-config)
          local-sdp-params {:port local-port
                            :ice-ufrag (:ufrag local-ice)
                            :ice-pwd (:pwd local-ice)
                            :fingerprint local-fp
                            :setup setup}
          dc-keys [:running :state-atom :channel :selector :loop-future :remote-addr :callbacks]
-         dc-root-atom (server-shared/init-atom-cursor!
+         dc-root-atom (rt-adapter/init-atom-cursor!
                        jvm-mesh-runtime-atom
                        [:dc-instances (java.util.UUID/randomUUID)]
                        (assoc (zipmap dc-keys (repeat nil)) :running false))]
@@ -757,7 +753,7 @@
             :ice-creds local-ice
             :local-sdp-params local-sdp-params
             :shared-channel? false}
-           (map (fn [k] [k (server-shared/make-atom-cursor dc-root-atom [k])]))
+           (map (fn [k] [k (rt-adapter/make-atom-cursor dc-root-atom [k])]))
            dc-keys))))
 
 (defn send-peer-keepalives!
@@ -913,13 +909,13 @@
                           (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e)
                           (log-mesh-error (format "Failed to connect to peer %s" p) e)))
       :on-ledger-sync-response! (fn [ls-atom msg]
-                                  (server-shared/apply-ledger-sync-response! ls-atom msg nil))
+                                  (incident/apply-ledger-sync-response! ls-atom msg nil))
       :handle-chunk-req! (fn [node ch-id msg]
                            (try
-                             (api/send! node (server-shared/encode-peer-mesh-frame
+                             (api/send! node (incident/encode-peer-mesh-frame
                                               (if-let [sdir (or (:state-dir shell-node) (get-in shell-node [:config :state-dir]))]
                                                 (serve-disk-blob-chunk-req sdir msg)
-                                                (deploy/serve-mesh-blob-chunk nil msg))
+                                                (state-root/serve-mesh-blob-chunk nil msg))
                                               ctx)
                                         ch-id)
                              (catch Exception e
@@ -946,8 +942,6 @@
    {:apply-event! apply-mesh-conn-event!
     :subnet-policies (:active-subnet-policies @jvm-mesh-runtime-atom)}))
 
-(def build-validator-chain-state-snapshot "Alias for `core-mesh/build-validator-chain-state-snapshot`." core-mesh/build-validator-chain-state-snapshot)
-
 (defn query-peer-validators-chain-state!
   "Queries connected validator peers over the persistent in-band `peer-conns` mesh
    for signed chain-state snapshots of `target-pubkey` with `nonce` (`P-NET-1`).
@@ -957,7 +951,7 @@
   ([vnode target-pubkey nonce timeout-ms]
    (let [pconns-atom (:peer-conns vnode)
          w-atom (:peer-snapshot-waiters vnode)
-         open-conns (server-shared/open-peer-conns-for-query pconns-atom)]
+         open-conns (incident/open-peer-conns-for-query pconns-atom)]
      (if-not (and target-pubkey (instance? clojure.lang.IAtom w-atom) (seq open-conns))
        []
        (let [n-str (str (or nonce ""))
@@ -971,7 +965,7 @@
                                 :done-promise done-prom
                                 :target-count (count open-conns)})
          (try
-           (server-shared/send-peer-chain-state-queries! open-conns payload api/send! core-mesh/conn-channel-id)
+           (incident/send-peer-chain-state-queries! open-conns payload api/send! core-mesh/conn-channel-id)
            (deref done-prom (schema/long0 timeout-ms 800) false)
            (or (get-in @w-atom [k :snapshots]) [])
            (finally
@@ -997,7 +991,7 @@
                                        (instance? clojure.lang.IAtom (:selector agent-node)))
                               (reset! (:selector agent-node) nil)))
      :admit-connect! (fn [agent-node remote-ip active-cnt _now-ms]
-                       (let [ck-blocked? (and (not (server-shared/should-bypass-agent-pre-auth-cookie? agent-node))
+                       (let [ck-blocked? (and (not (incident/should-bypass-agent-pre-auth-cookie? agent-node))
                                               (some? (:defense-state @jvm-mesh-runtime-atom))
                                               (let [ck-cb (server-shared/make-pre-auth-cookie-callback
                                                            {:defense-atom jvm-mesh-runtime-atom
@@ -1015,7 +1009,7 @@
      :replay-gossip! #(replay-cached-gossip-to-agent! shell-node agent-conns %)
      :unwrap-event! (fn [payload]
                       (let [r (server-shared/unwrap-server-agent-event-and-track
-                               payload (server-shared/build-agent-unwrap-opts (:config shell-node)))]
+                               payload (incident/build-agent-unwrap-opts (:config shell-node)))]
                         (or (:unwrapped r)
                             (do (default-mesh-conn-diagnose! (:diagnose r)) nil))))
      :on-ice-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)
@@ -1028,11 +1022,11 @@
                                        (when shell-node (query-node-state shell-node 500)))
                                 blob-bs (get-in st [:data :blob-store :entries req-cid :bytes])
                                 res-map (if (fressian/bytes? blob-bs)
-                                          (deploy/serve-mesh-blob-chunk blob-bs unwrapped)
+                                          (state-root/serve-mesh-blob-chunk blob-bs unwrapped)
                                           (if-let [sdir (or (:state-dir shell-node)
                                                             (get-in shell-node [:config :state-dir]))]
                                             (serve-disk-blob-chunk-req sdir unwrapped)
-                                            (deploy/serve-mesh-blob-chunk nil unwrapped)))]
+                                            (state-root/serve-mesh-blob-chunk nil unwrapped)))]
                             (try (api/send! agent-node (fressian/encode-wire res-map) cid)
                                  (catch Exception e (log-mesh-error "Failed to send artifact-blob-chunk-res to agent" e)))))
      :handle-query-chain-state! (fn [agent-node unwrapped cid conn-key node-gen]
@@ -1040,7 +1034,7 @@
                                                (when shell-node (query-node-state shell-node 500)))
                                         v-id (or validator-identity (:identity shell-node))
                                         snapshot (when (and (map? st) (seq st))
-                                                   (build-validator-chain-state-snapshot st v-id (:pubkey unwrapped) (:nonce unwrapped)))]
+                                                   (core-mesh/build-validator-chain-state-snapshot st v-id (:pubkey unwrapped) (:nonce unwrapped)))]
                                     (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
                                       (try (api/send! agent-node (fressian/encode-wire snapshot) cid)
                                            (catch Exception e (log-mesh-error "Failed to send chain-state-snapshot to agent" e))))
@@ -1070,12 +1064,12 @@
                    (let [bs (byte-array 32)]
                      (.nextBytes (SecureRandom.) bs)
                      (fressian/bytes->hex bs)))
-        pol (server-shared/resolve-server-pre-auth-cookie-policy cfg secret)]
+        pol (incident/resolve-server-pre-auth-cookie-policy cfg secret)]
     (when-not (:ok? pol)
       (throw (ex-info (str "Invalid pre-auth cookie policy: " (name (or (:error pol) :invalid-pre-auth-cookie-policy))) pol)))
     (swap! jvm-mesh-runtime-atom update :defense-state
            #(-> (or % (defense/init-defense-state {:cookie-secret secret}))
-                (server-shared/apply-pre-auth-cookie-policy-to-defense-state pol)))
+                (incident/apply-pre-auth-cookie-policy-to-defense-state pol)))
     pol))
 
 (defn- init-agent-listener!
@@ -1324,7 +1318,7 @@
          loaded-state (or (when-let [f (:snapshot-file opts)] (load-state-from-disk f))
                           (load-latest-epoch-snapshot state-subdir node-id legacy-snap-name))
          initial-state (cond-> (if loaded-state
-                                 (rebind-restored-state loaded-state config identity)
+                                 (core-mesh/rebind-restored-state loaded-state config identity)
                                  (core-mesh/build-initial-node-state config identity))
                          loaded-floor (bip048-rt/merge-voted-floor-into-state loaded-floor))
          shell-node (start-node initial-state (str (io/file state-subdir legacy-snap-name))
@@ -1333,7 +1327,7 @@
                                  :state-dir state-subdir
                                  :keep-epochs (or (:snapshot-keep-epochs config) snap/default-keep-epochs)
                                  :min-keep (or (:snapshot-min-keep config) snap/default-min-keep)})
-         mesh-root-atom (server-shared/init-atom-cursor!
+         mesh-root-atom (rt-adapter/init-atom-cursor!
                          jvm-mesh-runtime-atom
                          [:mesh-instances (java.util.UUID/randomUUID)]
                          {:peer-conns {}
@@ -1343,7 +1337,7 @@
                           :ledger-sync (core-mesh/init-ledger-sync-state)
                           :cas-retry (state-root/init-cas-retry-window)
                           :state-root nil})
-         cur #(server-shared/make-atom-cursor mesh-root-atom [%])
+         cur #(rt-adapter/make-atom-cursor mesh-root-atom [%])
          [peer-conns agent-conns peer-ice-pwds peer-snapshot-waiters ledger-sync-atom cas-retry-atom state-root-atom]
          (mapv cur [:peer-conns :agent-conns :peer-ice-pwds :peer-snapshot-waiters :ledger-sync :cas-retry :state-root])
          _ (reset! state-root-atom

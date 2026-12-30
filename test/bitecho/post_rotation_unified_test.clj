@@ -8,6 +8,7 @@
    5. Fail-closed DTLS fingerprint pinning in `connect-validators!` + truthful `:transport` in `build-serve-ready-event`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -16,10 +17,11 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.murmur.core :as murmur]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as agent-sim]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
@@ -59,8 +61,8 @@
                          (:rotation-record id)
                          stub-dsa))
          st0 {:ledger base-ledger :rotation-registry reg}
-         st1 (sm/migrate-rotated-ledger-accounts st0)
-         st2 (sm/migrate-rotated-ledger-accounts st1)
+         st1 (contagion/migrate-rotated-ledger-accounts st0)
+         st2 (contagion/migrate-rotated-ledger-accounts st1)
          total-after (reduce + 0 (map (comp :balance val) (:ledger st1)))
          migrated-acct (get-in st1 [:ledger (:principal-id id)])
          expected-seq (if has-existing-new? (max prev-seq new-seq) prev-seq)]
@@ -82,7 +84,7 @@
                                        custody-pk (account/map->AccountState {:balance 900000 :seq 0 :deps []})}
                               :custody-pubkey custody-pk))]
     (testing "apply-principal-rotation migrates [:ledger prev] -> [:ledger new] atomically"
-      (let [rot-res (sm/apply-principal-rotation base-state (:rotation-record id) stub-dsa)
+      (let [rot-res (murmur/apply-principal-rotation base-state (:rotation-record id) stub-dsa)
             st1 (:state rot-res)]
         (is (:ok? rot-res))
         (is (not (contains? (:ledger st1) (:ed-pub-hex id))))
@@ -102,8 +104,8 @@
             ident {:pubkey-hex node-pk :keypair node-kp}
             rebound-core-1 (core-mesh/rebind-restored-state pre-fix-snap cfg ident)
             rebound-core-2 (core-mesh/rebind-restored-state rebound-core-1 cfg ident)
-            rebound-shell-1 (shell-mesh/rebind-restored-state pre-fix-snap cfg ident)
-            rebound-shell-2 (shell-mesh/rebind-restored-state rebound-shell-1 cfg ident)]
+            rebound-shell-1 (core-mesh/rebind-restored-state pre-fix-snap cfg ident)
+            rebound-shell-2 (core-mesh/rebind-restored-state rebound-shell-1 cfg ident)]
         (doseq [st [rebound-core-1 rebound-core-2 rebound-shell-1 rebound-shell-2]]
           (is (not (contains? (:ledger st) (:ed-pub-hex id))))
           (is (= 100000 (get-in st [:ledger (:principal-id id) :balance])))
@@ -122,17 +124,17 @@
         st0 (-> (sm/init-state [] val-pk (merge (config/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
                 (assoc :ledger {(:ed-pub-hex alice) (account/map->AccountState {:balance 50000 :seq 0 :deps []})
                                 (:ed-pub-hex bob) (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
-                (sm/apply-principal-rotation (:rotation-record alice) stub-dsa)
+                (murmur/apply-principal-rotation (:rotation-record alice) stub-dsa)
                 :state
-                (sm/apply-principal-rotation (:rotation-record bob) stub-dsa)
+                (murmur/apply-principal-rotation (:rotation-record bob) stub-dsa)
                 :state)]
     (testing "spendable-balance resolves both legacy prev-id and authoritative echp1..."
-      (is (= 50000 (sm/spendable-balance st0 (:ed-pub-hex alice))))
-      (is (= 50000 (sm/spendable-balance st0 (:principal-id alice)))))
+      (is (= 50000 (murmur/spendable-balance st0 (:ed-pub-hex alice))))
+      (is (= 50000 (murmur/spendable-balance st0 (:principal-id alice)))))
 
     (testing "build-validator-chain-state-snapshot resolves rotated account when queried by legacy Ed25519 pubkey"
       (let [snap-core (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")
-            snap-shell (shell-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")]
+            snap-shell (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")]
         (doseq [snap [snap-core snap-shell]]
           (is (some? snap))
           (is (= (:ed-pub-hex alice) (:pubkey snap)))
@@ -140,7 +142,7 @@
           (is (= 50000 (:spendable snap))))))
 
     (testing "retired Ed25519 transfer sender is REJECTED; ML-DSA-65 transfer to bob's legacy pubkey credits bob's echp1..."
-      (let [opts (assoc (sm/transfer-validation-opts st0) :dsa-provider stub-dsa)
+      (let [opts (assoc (contagion/transfer-validation-opts st0) :dsa-provider stub-dsa)
             retired-tx (account/create-transfer
                         (:private (:ed-kp alice))
                         {:sender (:ed-pub-hex alice)
@@ -231,7 +233,7 @@
                                                  :burn-floor 100}))
                 (assoc :peers-map {"p1" {:pubkey val-pk}}
                        :ledger {(:ed-pub-hex alice) (account/map->AccountState {:balance 50000 :seq 0 :deps []})})
-                (sm/apply-principal-rotation (:rotation-record alice) stub-dsa)
+                (murmur/apply-principal-rotation (:rotation-record alice) stub-dsa)
                 :state)
         gossip-env (:envelope (agent-sim/build-transfer-gossip-envelope
                                (:ed-pub-hex alice)
@@ -242,7 +244,7 @@
                                 :deps []
                                 :network-uri "devnet.bitecho.org"}
                                500))
-        gossip-msg (:message (:event (core-mesh/unwrap-authenticated-agent-event-detailed gossip-env)))
+        gossip-msg (:message (:event (env2/unwrap-authenticated-agent-event-detailed gossip-env)))
         res (sm/handle-event st0 {:type :receive-gossip
                                   :message gossip-msg
                                   :sender (:ed-pub-hex alice)
@@ -260,7 +262,7 @@
   (let [desc {:relay-url "https://ns1.bitecho.org"
               :nodes {:ns1 {:node-id :ns1 :ip "1.2.3.4" :port 5010 :fingerprint "AA:BB"}}}
         result (atom nil)]
-    (ln-shared/connect-validators!
+    (conn-core/connect-validators!
      {:pubkey-hex "00"}
      desc
      {:auto-relay-fallback? true}
@@ -295,9 +297,9 @@
                 (assoc :dsa-provider stub-dsa
                        :ledger {(:ed-pub-hex alice) (account/map->AccountState {:balance 50000 :seq 0 :deps []})
                                 (:ed-pub-hex bob) (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
-                (sm/apply-principal-rotation (:rotation-record alice) stub-dsa)
+                (murmur/apply-principal-rotation (:rotation-record alice) stub-dsa)
                 :state
-                (sm/apply-principal-rotation (:rotation-record bob) stub-dsa)
+                (murmur/apply-principal-rotation (:rotation-record bob) stub-dsa)
                 :state)
         ln-state (-> (hub-pers/init-light-state
                       {:pubkey (:ed-pub-hex alice)
@@ -442,7 +444,7 @@
                                  :epoch 10
                                  :price 0
                                  :candidates ["udp://1.2.3.4:5011"]}
-                           sig (basalt/bytes->hex (crypto/sign (:private (:ed-kp alice)) (sm/receipt-signing-bytes base)))]
+                           sig (basalt/bytes->hex (crypto/sign (:private (:ed-kp alice)) (contagion/receipt-signing-bytes base)))]
                        (assoc base :signature sig))
             ;; 2. lock-intent -> release-intent (payer-authorized ML-DSA-65 proof) in consensus mode
             ln-lock1 (hub-dispatch/handle-command
@@ -581,17 +583,17 @@
                      :dsa-provider stub-dsa})
             deliver-env (first (filter #(= :on-deliver (get-in % [:event :type])) (:net-envelopes ln-res)))
             decoded (when deliver-env
-                      (fressian/decode (byte-array (map unchecked-byte (get-in deliver-env [:event :payload])))))]
+                      (fressian/decode (byte-array (map unchecked-byte (-> deliver-env :event :payload)))))]
         (is (true? (get-in ln-res [:response "ok"])))
         (is (some? deliver-env))
-        (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
+        (is (= (:principal-id alice) (-> decoded :transfer :sender)))
         (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))
         (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))
         (let [alice-signer {:signer-alg :mldsa65
                             :signer-pk (:public-key (:mldsa-kp alice))
                             :signer-sk (:private-key (:mldsa-kp alice))
                             :principal-id (:principal-id alice)}
-              unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+              unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed
                                  (fressian/encode
                                   (core-mesh/wrap-agent-event
                                    (:event deliver-env)
@@ -612,7 +614,7 @@
                             nil
                             {:mldsa65-signer alice-signer
                              :dsa-provider stub-dsa})
-              unwrapped-tampered (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+              unwrapped-tampered (:event (env2/unwrap-authenticated-agent-event-detailed
                                           (fressian/encode tampered-env)
                                           {:dsa-provider stub-dsa}))]
           (is (some? unwrapped) "core-mesh/unwrap-authenticated-agent-event must accept valid ML-DSA-65 :on-deliver transfer")

@@ -11,14 +11,14 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
-            [bitecho.schema :as schema]))
+            [bitecho.schema :as schema]
+            [bitecho.state.root :as state-root]))
 
 (declare native->compat)
 
@@ -93,9 +93,9 @@
   [& ids]
   (reduce (fn [acc id]
             (let [pk (or (:pubkey-hex id) (:pubkey id) (:pub-hex id) (:pub id)
-                         (get-in id [:identity :pubkey-hex]) (get-in id [:identity :pubkey]))
+                         (-> id :identity :pubkey-hex) (-> id :identity :pubkey))
                   sk (or (:privkey-bytes id) (:private-key id) (:private id) (:priv id)
-                         (get-in id [:identity :privkey-bytes]))]
+                         (-> id :identity :privkey-bytes))]
               (if (and (string? pk) sk)
                 (let [norm (principal/normalize-principal pk {:allow-v0? true})
                       canon-pk (or (:principal-id norm) pk)
@@ -315,8 +315,8 @@
   ([auth ptr] (sign-pqc-config-pointer auth ptr false))
   ([{:keys [prov s1 s2 ms-desc ms-pid]} ptr merge-full?]
    (let [full-ptr (assoc ptr :author-pubkey ms-pid)
-         canon (deploy/canonical-config-pointer-map full-ptr)
-         pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+         canon (state-root/canonical-config-pointer-map full-ptr)
+         pbytes (crypto/canonical-signing-bytes (state-root/canonical-config-pointer-signing-payload canon))
          sign-m (fn [s]
                   (:proof (principal/sign-principal-proof
                            {:signer-alg :mldsa65

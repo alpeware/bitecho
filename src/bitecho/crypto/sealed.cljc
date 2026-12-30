@@ -1104,7 +1104,7 @@
         suites-str (when (seq suites)
                      (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
         net-uri (or (:network-uri offer-map) (get offer-map "network_uri") (get offer-map "network-uri"))
-        net-str (when (and (string? net-uri) (not (str/blank? net-uri)))
+        net-str (when (schema/non-blank-str? net-uri)
                   (str/trim net-uri))
         base-str (str "bitecho-sealed-offer-v1|" sid "|" caller "|" callee "|" eph "|" epoch "|" price "|" hn-str)
         with-suites (if (seq suites-str)

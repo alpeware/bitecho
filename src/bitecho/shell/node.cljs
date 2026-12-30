@@ -214,7 +214,7 @@
     (let [st @node-atom
           state-file (:state-file st)
           allow-mem? (boolean (:allow-memory-only? st))
-          has-path? (and (string? state-file) (not (str/blank? state-file)))
+          has-path? (schema/non-blank-str? state-file)
           san (runtime/sanitize-persist-durable (:durable fx))
           fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
       (cond

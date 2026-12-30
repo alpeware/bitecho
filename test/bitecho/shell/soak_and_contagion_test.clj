@@ -3,12 +3,14 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
@@ -19,9 +21,11 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
+            [bitecho.murmur.core :as murmur]
             [bitecho.shell.acme :as acme]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.upnp :as upnp]
@@ -71,7 +75,7 @@
         root-kp (gen-kp)
         attacker (gen-kp)
         ph (puzzle/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [(:spki root-kp)]))
-        s0 (vault/init-vaults-state
+        s0 (account/init-vaults-state
             {:network-uri "devnet.bitecho.org"
              :network-genesis-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
              :genesis-custody-supply 1010000
@@ -86,7 +90,7 @@
                                     :status :active}}
              :chartered-vaults #{"vault:root"}})]
     (testing "Baseline sanity: 7-bucket conservation holds before trigger"
-      (is (:ok? (vault/verify-7-bucket-conservation s0))))
+      (is (:ok? (account/verify-7-bucket-conservation s0))))
 
     (testing "B1-a: Unsigned :vault-create minting 1B ECH out of thin air MUST fail closed"
       (let [res (vault/create-vault s0 {:vault-id "vault:attacker/mint"
@@ -98,7 +102,7 @@
                                         :created-epoch 1})]
         (is (not (:ok? res)) "Unsigned/unfunded :vault-create must be rejected")
         (is (nil? (get-in (:state res) [:vaults "vault:attacker/mint"])))
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))
 
     (testing "B1-b: Signed :vault-create exceeding payer ledger balance MUST fail closed"
       (let [r-unfunded {:vault-id "vault:payer/overdraft"
@@ -122,7 +126,7 @@
             r-signed (assoc r-unfunded :signature (basalt/bytes->hex (crypto/sign (:private payer) sig-bytes)))
             res (vault/create-vault s0 r-signed)]
         (is (not (:ok? res)) "Unfunded :vault-create must fail with :insufficient-funds")
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))
 
     (testing "B1-c: Unsigned :vault-spend-dac-issue against vault:root MUST fail closed"
       (let [res (vault/issue-vault-spend-dac s0 {:dac-id "dac-forged-1"
@@ -166,7 +170,7 @@
         (is (:ok? res))
         (is (= 9000 (get-in (:state res) [:ledger (:spki payer) :balance])))
         (is (= 1000 (get-in (:state res) [:vaults "vault:payer/legit" :balance])))
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))))
 
 ;; =============================================================================
 ;; SCEN-B2: Custody-Vault Burns Isolated from R_trailing + Checkpoint Compatibility
@@ -182,7 +186,7 @@
         s0 (merge (sm/init-state [] {:network-uri net-uri
                                      :network-genesis-cid gen-cid
                                      :treasury-pubkey (:spki owner)})
-                  (vault/init-vaults-state
+                  (account/init-vaults-state
                    {:network-uri net-uri
                     :network-genesis-cid gen-cid
                     :genesis-custody-supply 2100100000
@@ -203,7 +207,7 @@
                                       :created-epoch 0
                                       :status :active}}}))]
     (testing "Baseline sanity: 7-bucket conservation holds"
-      (is (:ok? (vault/verify-7-bucket-conservation s0))))
+      (is (:ok? (account/verify-7-bucket-conservation s0))))
 
     (testing "B2-a: Custody vault :release burn goes to :total-burned ONLY, NEVER :epoch-settlement-takes; organic goes to BOTH"
       (let [boot-outs [{:type :release :receiver (:spki recv) :amount 2100000000}]
@@ -247,16 +251,16 @@
         (is (= 10500050 (:total-burned s2)))
         (is (= 50 (long (get-in s2 [:epoch-settlement-takes 10] 0)))
             "Organic non-custody vault take MUST feed :epoch-settlement-takes")
-        (is (:ok? (vault/verify-7-bucket-conservation s2)))))
+        (is (:ok? (account/verify-7-bucket-conservation s2)))))
 
     (testing "B2-b: Checkpoint snapshot preserves :vaults, :bounty-escrows, :total-burned, :validator-set-history & digest is backward-compatible at 0"
       (let [s-zero (sm/init-state [] {:ledger {} :validators ["v1"]})
-            d-zero (sm/compute-checkpoint-state-digest s-zero)
-            d-zero-explicit (sm/compute-checkpoint-state-digest (assoc s-zero :total-burned 0))
+            d-zero (deploy/compute-checkpoint-state-digest s-zero)
+            d-zero-explicit (deploy/compute-checkpoint-state-digest (assoc s-zero :total-burned 0))
             s-burned (assoc s-zero :total-burned 100 :vaults {"v1" {:balance 1000}} :bounty-escrows {"b1" {:status :locked :gross-amount 500}})
-            snap (sm/build-checkpoint-snapshot s-burned)]
+            snap (murmur/build-checkpoint-snapshot s-burned)]
         (is (= d-zero d-zero-explicit) "Zero :total-burned must not change v0.23.22 checkpoint digest")
-        (is (not= d-zero (sm/compute-checkpoint-state-digest (assoc s-zero :total-burned 100)))
+        (is (not= d-zero (deploy/compute-checkpoint-state-digest (assoc s-zero :total-burned 100)))
             "Positive :total-burned must be committed into checkpoint digest")
         (is (= 100 (:total-burned snap)))
         (is (contains? snap :vaults))
@@ -288,7 +292,7 @@
                                          :status :active}})
                (dissoc :bootstrap-sunset-epoch))]
     (testing "Baseline sanity: 7-bucket conservation holds before trigger"
-      (is (:ok? (vault/verify-7-bucket-conservation s0))))
+      (is (:ok? (account/verify-7-bucket-conservation s0))))
 
     (testing "B3-a: :bounty-create preserves 7-bucket conservation and rejects invalid gross/bps"
       (let [b-rcpt {:type :bounty-create
@@ -303,18 +307,18 @@
             s1 (finalize-single-block s0 5 [b-rcpt])
             s-bad (finalize-single-block s0 5 [(assoc b-rcpt :receipt-id "rcpt-bounty-bad" :bounty-id "b-bad" :gross-amount 0)])]
         (is (= :locked (get-in s1 [:bounty-escrows "bounty-026-1" :status])))
-        (is (:ok? (vault/verify-7-bucket-conservation s1))
+        (is (:ok? (account/verify-7-bucket-conservation s1))
             "verify-7-bucket-conservation MUST count :locked :gross-amount bounty-escrows")
         (is (nil? (get-in s-bad [:bounty-escrows "b-bad"]))
             "gross-amount <= 0 must be rejected fail-closed")
         (is (pos? (long (or (:failed-receipts-count s-bad) 0))))))
 
     (testing "B3-b: apply-epoch-treasury-boundary runs bootstrap sunset BEFORE :minted-epochs early return using [:config :bootstrap-sunset-epoch]"
-      (let [s-sun (sm/apply-epoch-treasury-boundary s0 26280)]
+      (let [s-sun (murmur/apply-epoch-treasury-boundary s0 26280)]
         (is (= 0 (get-in s-sun [:vaults "v-boot" :balance])))
         (is (= :sunset-burned (get-in s-sun [:vaults "v-boot" :status])))
         (is (= 100000 (:sunset-custody-burned s-sun)))
-        (is (:ok? (vault/verify-7-bucket-conservation s-sun)))))
+        (is (:ok? (account/verify-7-bucket-conservation s-sun)))))
 
     (testing "B3-c: Unknown receipt type increments :failed-receipts-count and [:diagnostics :unknown-receipt-type]"
       (let [s-unk (finalize-single-block s0 6 [{:type :bogus-unknown-op-026 :receipt-id "rcpt-unk-1"}])]
@@ -331,7 +335,7 @@
         ph (puzzle/puzzle-cid p-src)
         net-uri "devnet.bitecho.org"
         gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        s0 (vault/init-vaults-state
+        s0 (account/init-vaults-state
             {:network-uri net-uri
              :network-genesis-cid gen-cid
              :genesis-custody-supply 52000
@@ -345,7 +349,7 @@
                                 :puzzle-hash ph :balance 50000 :vault-seq 1 :created-epoch 0 :status :active}}
              :chartered-vaults #{"p-dev" "p-nil" "p-closed" "c-boot"}})]
     (testing "Baseline sanity: 7-bucket conservation holds"
-      (is (:ok? (vault/verify-7-bucket-conservation s0))))
+      (is (:ok? (account/verify-7-bucket-conservation s0))))
 
     (testing "B7-a: vault/spend-vault :allocate from :bootstrap -> :development MUST fail closed"
       (let [outs [{:type :allocate :target-vault-id "p-dev" :amount 50000}]
@@ -358,7 +362,7 @@
                                        :epoch 10})]
         (is (not (:ok? res)) "Cross-bucket :allocate (:bootstrap -> :development) MUST fail closed")
         (is (= 50000 (get-in (:state res) [:vaults "c-boot" :balance])))
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))
 
     (testing "B7-b & B7-c: dissolve-circle rejects cross-bucket (:development / nil) and :closed parent"
       (let [s-with-desc (assoc-in s0 [:entity-descriptors "root/boot-child"]
@@ -504,7 +508,7 @@
                          (= :locked (get-in st1 [:escrows "esc-1" :status]))
                          (pos? (long (get-in st1 [:diagnostics :escrow-vault-condition-forbidden] 0)))
                          (pos? (long (or (:failed-receipts-count st1) 0)))
-                         (:ok? (vault/verify-7-bucket-conservation st1))))
+                         (:ok? (account/verify-7-bucket-conservation st1))))
                   false)))
 
 (defspec ^{:doc "P1.3 (B2): Custody-vault :release takes go to :total-burned ONLY and NEVER inflate [:epoch-settlement-takes ep]; organic (nil bucket) vault takes feed BOTH."}
@@ -520,7 +524,7 @@
                       ph (puzzle/puzzle-cid p-src)
                       net-uri "devnet.bitecho.org"
                       gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                      s0 (vault/init-vaults-state
+                      s0 (account/init-vaults-state
                           {:network-uri net-uri
                            :network-genesis-cid gen-cid
                            :genesis-custody-supply (+ custody-amt organic-amt)
@@ -556,7 +560,7 @@
                        (:ok? r2)
                        (= (+ c-take o-take) (:total-burned s2))
                        (= o-take (long (get-in s2 [:epoch-settlement-takes ep] 0)))
-                       (:ok? (vault/verify-7-bucket-conservation s2))))))
+                       (:ok? (account/verify-7-bucket-conservation s2))))))
 
 (defspec ^{:doc "P1.3 (B2): Checkpoint digest is identical to v0.23.22 when :total-burned == 0 and commits :total-burned when positive."}
   prop-checkpoint-digest-rolling-upgrade-compat
@@ -566,14 +570,14 @@
                 (let [s-base (assoc (sm/init-state [] "v1")
                                     :validators ["v1"]
                                     :ledger {"acct1" {:balance bal :seq 0 :deps []}})
-                      d-omitted (sm/compute-checkpoint-state-digest (dissoc s-base :total-burned))
-                      d-zero (sm/compute-checkpoint-state-digest (assoc s-base :total-burned 0))
-                      d-pos (sm/compute-checkpoint-state-digest (assoc s-base :total-burned burned))
-                      snap (sm/build-checkpoint-snapshot (assoc s-base
-                                                                :total-burned burned
-                                                                :vaults {"v1" {:balance 1000}}
-                                                                :bounty-escrows {"b1" {:status :locked :gross-amount 500}}
-                                                                :validator-set-history {0 {:committee ["v1"] :quorum-threshold 1}}))]
+                      d-omitted (deploy/compute-checkpoint-state-digest (dissoc s-base :total-burned))
+                      d-zero (deploy/compute-checkpoint-state-digest (assoc s-base :total-burned 0))
+                      d-pos (deploy/compute-checkpoint-state-digest (assoc s-base :total-burned burned))
+                      snap (murmur/build-checkpoint-snapshot (assoc s-base
+                                                                    :total-burned burned
+                                                                    :vaults {"v1" {:balance 1000}}
+                                                                    :bounty-escrows {"b1" {:status :locked :gross-amount 500}}
+                                                                    :validator-set-history {0 {:committee ["v1"] :quorum-threshold 1}}))]
                   (and (= d-omitted d-zero)
                        (not= d-zero d-pos)
                        (= burned (:total-burned snap))
@@ -635,14 +639,14 @@
                              v-rcpt
                              {:type :bogus-unknown-prop :receipt-id "rcpt-unk-prop"}]
                       s1 (finalize-single-block s0 5 rcpts)
-                      s2 (sm/apply-epoch-treasury-boundary s1 26280)]
-                  (and (:ok? (vault/verify-7-bucket-conservation s0))
-                       (:ok? (vault/verify-7-bucket-conservation s1))
+                      s2 (murmur/apply-epoch-treasury-boundary s1 26280)]
+                  (and (:ok? (account/verify-7-bucket-conservation s0))
+                       (:ok? (account/verify-7-bucket-conservation s1))
                        (= 1 (long (get-in s1 [:diagnostics :unknown-receipt-type] 0)))
                        (= 0 (get-in s2 [:vaults "v-boot" :balance]))
                        (= :sunset-burned (get-in s2 [:vaults "v-boot" :status]))
                        (= boot-amt (:sunset-custody-burned s2))
-                       (:ok? (vault/verify-7-bucket-conservation s2))))))
+                       (:ok? (account/verify-7-bucket-conservation s2))))))
 
 (defspec ^{:doc "P5.1 & P5.2 (B7): Cross-bucket :allocate / dissolve-circle, :closed parents, unsigned consent ballots, and non-blinded encrypted envelope paths always fail closed."}
   prop-dissolve-circle-forbids-custody-bucket-laundering
@@ -656,7 +660,7 @@
                       net-uri "devnet.bitecho.org"
                       gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       prop-cid "1111111111111111111111111111111111111111111111111111111111111111"
-                      s0 (assoc (vault/init-vaults-state
+                      s0 (assoc (account/init-vaults-state
                                  {:network-uri net-uri
                                   :network-genesis-cid gen-cid
                                   :genesis-custody-supply (+ principal 1000)
@@ -698,7 +702,7 @@
                        (false? (:ok? res-unsigned))
                        (if (= child-bucket parent-bucket)
                          (and (:ok? res-signed)
-                              (:ok? (vault/verify-7-bucket-conservation (:state res-signed))))
+                              (:ok? (account/verify-7-bucket-conservation (:state res-signed))))
                          (and (false? (:ok? res-signed))
                               (= :custody-bucket-mismatch (:error res-signed))))
                        (not (contains? (:storage-accounting enc-ok) :payer-pubkey))
@@ -755,7 +759,7 @@
                             "       {:type :relock :amount 9000 :next-puzzle-hash (or (:forced-relock-ph sol) (:puzzle-hash env))}]"
                             "      false)))")
         ph (puzzle/puzzle-cid sla-puzzle-src)
-        s0 (vault/init-vaults-state
+        s0 (account/init-vaults-state
             {:network-uri net-uri
              :network-genesis-cid gen-cid
              :genesis-custody-supply 10000
@@ -776,7 +780,7 @@
         att-twin (make-sla-attestation twin {:network-uri net-uri :network-genesis-cid gen-cid
                                              :vault-id "v-sla" :vault-seq 1 :epoch 50 :score-bps 9900})]
     (testing "Baseline sanity: 7-bucket conservation holds before trigger"
-      (is (:ok? (vault/verify-7-bucket-conservation s0))))
+      (is (:ok? (account/verify-7-bucket-conservation s0))))
 
     (testing "B6-a: Advisory twin pubkey in :oracle-attestations MUST fail closed with :advisory-twin-signing-forbidden"
       (let [res (vault/spend-vault s0 {:vault-id "v-sla"
@@ -882,7 +886,7 @@
         (is (:ok? res) "Valid 2-of-2 SLA oracle attestations must unlock tranche")
         (is (= 9000 (get-in (:state res) [:vaults "v-sla" :balance])))
         (is (= 2 (get-in (:state res) [:vaults "v-sla" :vault-seq])))
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))))
 
 ;; =============================================================================
 ;; SCEN-B4: Streamlet Validator-Rotation Deadlock, lead >= 3, & Light-Node Trust
@@ -1103,7 +1107,7 @@
                                                    (:private agent-kp))]
           (is (seq (:validator-set-history snap0))
               "build-validator-chain-state-snapshot must include :validator-set-history")
-          (is (= v1-fin-ep (get-in l0-synced [:account :finalized-epoch]))
+          (is (= v1-fin-ep (-> l0-synced :account :finalized-epoch))
               "handle-wire-chain-state-snapshot must trust rotated V1 committee")
           (is (true? (get-in cmd-res [:response "ok"]))
               "exec-sync-account must trust rotated V1 committee"))))))
@@ -1145,7 +1149,7 @@
                                    "       {:type :relock :amount " relock-amt " :next-puzzle-hash (or (:forced-ph sol) (:puzzle-hash env))}]"
                                    "      false)))")
                       ph (puzzle/puzzle-cid sla-src)
-                      s0 (vault/init-vaults-state
+                      s0 (account/init-vaults-state
                           {:network-uri net-uri
                            :network-genesis-cid gen-cid
                            :genesis-custody-supply total-bal
@@ -1203,7 +1207,7 @@
                        (= :relock-puzzle-hash-mismatch (:error r-hijack))
                        (:ok? r-ok)
                        (= relock-amt (get-in (:state r-ok) [:vaults "v-sla-prop" :balance]))
-                       (:ok? (vault/verify-7-bucket-conservation (:state r-ok)))))))
+                       (:ok? (account/verify-7-bucket-conservation (:state r-ok)))))))
 
 (defspec ^{:doc "P2.1–P2.3 (B4): Deterministic 6-node Streamlet cluster rotating 4/6 validators across ep-eff (with lead >= 3) promotes active committee without deadlock, finalizes past ep-eff + 12, and light-node verifies rotated snapshots."}
   vopr-6-node-validator-rotation-no-deadlock
@@ -1272,7 +1276,7 @@
                   (and (>= v1-fin-ep (+ ep-eff 12))
                        (pos? (long (get-in v1-node [:diagnostics :validator-set-promoted] 0)))
                        (seq (:validator-set-history (first v1-snaps)))
-                       (= v1-fin-ep (get-in l0-synced [:account :finalized-epoch]))))))
+                       (= v1-fin-ep (-> l0-synced :account :finalized-epoch))))))
 
 ;; =============================================================================
 ;; Section: d34_bip008_contagion_and_soak
@@ -1376,7 +1380,7 @@
     t-ratio (gen/choose 1 100)
     v (gen/choose 0 60)]
    (let [t-hat (max 1 (min s (long (Math/ceil (* (/ (double t-ratio) 100.0) (double s))))))
-         eff (sm/effective-sample-threshold s t-hat v)]
+         eff (contagion/effective-sample-threshold s t-hat v)]
      (and (integer? eff)
           (>= eff 1)
           (cond
@@ -1411,7 +1415,7 @@
                                                               [:murmur-k :echo-sample-size :echo-threshold
                                                                :ready-sample-size :ready-threshold
                                                                :delivery-sample-size :delivery-threshold])))
-         rebound (mesh/rebind-restored-state legacy-st cfg ident)
+         rebound (core-mesh/rebind-restored-state legacy-st cfg ident)
          rcfg (:config rebound)]
      (if use-6-nodes?
        (and (= 5 (:murmur-k pcfg))
@@ -1484,9 +1488,9 @@
                                                      :signature (:signature signed)}))))
                      st2
                      peer-entries)
-         clamped-d (sm/effective-sample-threshold (:delivery-sample-size m-cfg)
-                                                  (:delivery-threshold m-cfg)
-                                                  v)]
+         clamped-d (contagion/effective-sample-threshold (:delivery-sample-size m-cfg)
+                                                         (:delivery-threshold m-cfg)
+                                                         v)]
      (and (<= clamped-d v)
           (contains? (:delivered-set st3) mid)
           (map? val-check)
@@ -1501,7 +1505,7 @@
    [batch-size (gen/choose 2 4)]
    (let [c1 (upnp/default-http-client)
          c2 (upnp/default-http-client)
-         c3 (light-shell/default-http-client)
+         c3 (jvm-shell/default-http-client)
          c4 (acme/create-http-client)
          c5 (acme/create-http-client)
          before-threads (count-selector-manager-threads)
@@ -1573,21 +1577,21 @@
          send-before (hub-dispatch/handle-command alice-connecting {"cmd" "send" "session_id" real-sid "text" "while-connecting"} alice-sk)
          ;; 2. Forged/invalid :p2p-link-bind must be rejected with counted :p2p-link-bind-rejected diagnostic
          bad-bind (case forged-type
-                    :wrong-signer (light-shell/build-p2p-link-bind-envelope mallory-pk mallory-sk real-sid)
-                    :corrupt-sig (assoc (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
+                    :wrong-signer (jvm-shell/build-p2p-link-bind-envelope mallory-pk mallory-sk real-sid)
+                    :corrupt-sig (assoc (jvm-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
                                         :signature (apply str (repeat 128 "0")))
-                    :wrong-session (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk (str real-sid "-wrong")))
+                    :wrong-session (jvm-shell/build-p2p-link-bind-envelope bob-pk bob-sk (str real-sid "-wrong")))
          rx-bad (hub-dispatch/handle-wire-payload (:state send-before) (fressian/encode-wire bad-bind) alice-sk)
          st-after-bad (:state rx-bad)
          ;; 3. Valid :p2p-link-bind from Bob transitions session P2P state to :open / connected? true / zero-burn? true
-         good-bind (light-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
+         good-bind (jvm-shell/build-p2p-link-bind-envelope bob-pk bob-sk real-sid)
          rx-good (hub-dispatch/handle-wire-payload st-after-bad (fressian/encode-wire good-bind) alice-sk)
          st-after-good (:state rx-good)
          send-after (hub-dispatch/handle-command st-after-good {"cmd" "send" "session_id" real-sid "text" "after-verified-bind"} alice-sk)]
      (and (= 500 (get-in send-before [:response "burn"]))
           (false? (get-in send-before [:response "p2p"]))
           (false? (get-in st-after-bad [:sessions real-sid :p2p :connected?]))
-          (= 1 (get-in st-after-bad [:diagnostics :p2p-link-bind-rejected]))
+          (= 1 (-> st-after-bad :diagnostics :p2p-link-bind-rejected))
           (some #(= "p2p-link-bind-rejected" (get % "reason")) (:stdout-events rx-bad))
           (true? (get-in st-after-good [:sessions real-sid :p2p :connected?]))
           (= :open (get-in st-after-good [:sessions real-sid :p2p :phase]))
@@ -1688,8 +1692,8 @@
               bip-rule (some #(when (= (:pattern %) "bip/*") %) (:subnet/path-acl pol))]
           (is (= "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
                  infra/K_vector))
-          (is (contains? (get-in blog-rule [:principal :signers]) infra/K_vector))
-          (is (contains? (get-in bip-rule [:principal :signers]) infra/K_vector))
+          (is (contains? (-> blog-rule :principal :signers) infra/K_vector))
+          (is (contains? (-> bip-rule :principal :signers) infra/K_vector))
           (is (contains? infra/default-dev-signers infra/K_vector)))
         ;; 2. Verify handle-serve-line! falls back to bootstrap :relay-url when conn-opts has no :relay-url
         (let [st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "bitecho.org/infra" :epoch 10})
@@ -1710,7 +1714,7 @@
           (is (true? (get serve-res "ok")))
           (is (true? (:ok? resolved)) "handle-serve-line! must auto-push artifact to bootstrap relay-url even when conn-opts omits :relay-url")
           (is (= "# Vector Soak Report\n"
-                 (String. ^bytes (get-in resolved [:blob :blob/bytes]) StandardCharsets/UTF_8))))
+                 (String. ^bytes (-> resolved :blob :blob/bytes) StandardCharsets/UTF_8))))
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
@@ -1719,7 +1723,7 @@
 (deftest scenario-s-d34-4-udp-socket-receive-buffer-4mb-test
   (testing "S-D34-4 (P-SOAK-4 / DIAG-SOAK-03): Light-node and DNS UDP sockets configure 4 MB SO_RCVBUF helper cleanly"
     (with-open [ch (java.nio.channels.DatagramChannel/open)]
-      (is (true? (light-shell/configure-udp-receive-buffer! ch 4194304)))
+      (is (true? (jvm-shell/configure-udp-receive-buffer! ch 4194304)))
       (let [actual (.getOption ch java.net.StandardSocketOptions/SO_RCVBUF)]
         (is (pos? actual))))))
 

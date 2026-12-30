@@ -8,6 +8,7 @@
      core/data pointers, subnet pointer-verify-ctx, Streamlet BFT blocks/votes/checkpoint QCs,
      key-substitution & pinned anti-downgrade guards, and DTLS 1.3 + X25519MLKEM768 diagnostics."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.bip043 :as bip043]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -19,13 +20,12 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
+            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.light-node :as light-shell])
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -35,7 +35,9 @@
             [clojure.test.check.properties :as prop]
             [datachannel.buffer :as b]
             [datachannel.dtls :as dtls]
-            [datachannel.dtls13 :as dtls13]))
+            [datachannel.dtls13 :as dtls13]
+            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
+                      [bitecho.shell.mesh :as shell-mesh]])))
 
 ;; =============================================================================
 ;; Shared PQC Helpers & Deterministic FIPS 203 / 204 KAT Vectors
@@ -87,7 +89,7 @@
 (defn- extract-gossip-payload [envelopes]
   (some (fn [env]
           (when-let [raw (or (get-in env [:event :message :payload])
-                             (get-in env [:message :payload])
+                             (-> env :message :payload)
                              (:payload env))]
             (fressian/decode-wire raw)))
         envelopes))
@@ -158,21 +160,21 @@
          r-hyb (crypto/resolve-signature-suite :hybrid-ed25519-mldsa65)
          r-bad-sig (crypto/resolve-signature-suite unknown-sig)]
      (and (true? (:ok? r-v1))
-          (false? (get-in r-v1 [:suite :pqc?]))
+          (false? (-> r-v1 :suite :pqc?))
           (true? (:ok? r-v2))
-          (true? (get-in r-v2 [:suite :pqc?]))
-          (= :ml-kem-768 (get-in r-v2 [:suite :kem]))
+          (true? (-> r-v2 :suite :pqc?))
+          (= :ml-kem-768 (-> r-v2 :suite :kem))
           (false? (:ok? r-bad-sealed))
           (= :unknown-crypto-suite (:error r-bad-sealed))
-          (= :fx/diagnose (get-in r-bad-sealed [:diagnose :fx/type]))
-          (= :unknown-crypto-suite (get-in r-bad-sealed [:diagnose :reason]))
+          (= :fx/diagnose (-> r-bad-sealed :diagnose :fx/type))
+          (= :unknown-crypto-suite (-> r-bad-sealed :diagnose :reason))
           (false? (:ok? r-nil-sealed))
           (true? (:ok? r-ed))
           (true? (:ok? r-hyb))
-          (true? (get-in r-hyb [:suite :pqc?]))
+          (true? (-> r-hyb :suite :pqc?))
           (false? (:ok? r-bad-sig))
           (= :unknown-signature-suite (:error r-bad-sig))
-          (= :fx/diagnose (get-in r-bad-sig [:diagnose :fx/type]))))))
+          (= :fx/diagnose (-> r-bad-sig :diagnose :fx/type))))))
 
 (defspec ^{:doc "Hybrid peers negotiate suite-v2-x25519-mlkem768-*; legacy v1 peers cleanly fall back to suite-v1-*."}
   prop-pqc-hybrid-negotiation-and-n-plus-1-fallback 30
@@ -226,7 +228,7 @@
           (not (bytes= (:shared-secret r1) (:shared-secret r-diff-sid)))
           (false? (:ok? r-bad-len))
           (= :pqc-combiner-invalid-input (:error r-bad-len))
-          (= :fx/diagnose (get-in r-bad-len [:diagnose :fx/type]))
+          (= :fx/diagnose (-> r-bad-len :diagnose :fx/type))
           (false? (:ok? r-bad-zero))
           (= :pqc-combiner-invalid-input (:error r-bad-zero))
           (false? (:ok? r-bad-nil-sid))
@@ -273,12 +275,12 @@
           (= :ed25519 (:suite-id v-legacy))
           (true? (:defaulted? v-legacy))
           (true? (:ok? tagged))
-          (= :ed25519 (get-in tagged [:envelope :suite-id]))
+          (= :ed25519 (-> tagged :envelope :suite-id))
           (true? (:ok? v-tagged))
           (false? (:defaulted? v-tagged))
           (false? (:ok? v-bad))
           (= :unknown-signature-suite (:error v-bad))
-          (= :fx/diagnose (get-in v-bad [:diagnose :fx/type]))
+          (= :fx/diagnose (-> v-bad :diagnose :fx/type))
           (false? (:ok? bad-tag-res))))))
 
 (defspec ^{:doc "v2 <-> v2 light nodes negotiate suite-v2-x25519-mlkem768-aes256gcm and exchange sealed messages."}
@@ -338,9 +340,9 @@
           (= :hybrid-ed25519-mldsa65 (:sig-alg sig))
           (true? (:ok? ver-ok))
           (false? (:ok? ver-bad-ed))
-          (= :fx/diagnose (get-in ver-bad-ed [:diagnose :fx/type]))
+          (= :fx/diagnose (-> ver-bad-ed :diagnose :fx/type))
           (false? (:ok? ver-bad-dsa))
-          (= :fx/diagnose (get-in ver-bad-dsa [:diagnose :fx/type]))
+          (= :fx/diagnose (-> ver-bad-dsa :diagnose :fx/type))
           (string? acct-id)
           (= 64 (count acct-id))))))
 
@@ -388,7 +390,7 @@
          ver-bad-ed (data/verify-pointer (update hyb-ptr :pointer/sig flip-first-hex))
          ver-bad-alg (data/verify-pointer (assoc hyb-ptr :pointer/sig-alg :unknown-future-alg))]
      (and (true? (:ok? ver-ok))
-          (= :hybrid-ed25519-mldsa65 (get-in ver-ok [:pointer :pointer/sig-alg]))
+          (= :hybrid-ed25519-mldsa65 (-> ver-ok :pointer :pointer/sig-alg))
           (true? (:ok? ver-legacy))
           (false? (:ok? ver-bad-dsa))
           (= :invalid-pointer-pqc-signature (:error ver-bad-dsa))
@@ -404,7 +406,7 @@
     payload-str gen/string-alphanumeric]
    (let [v (make-hybrid-identity)
          raw-block (streamlet/->Block epoch "genesis" [payload-str] (:spki-pub v))
-         v1-block (streamlet/sign-block raw-block (get-in v [:ed :private]))
+         v1-block (streamlet/sign-block raw-block (-> v :ed :private))
          hyb-block (streamlet/sign-block-hybrid raw-block (:provider v))
          pin-opts {:trusted-mldsa65-pubkeys {(:spki-pub v) (:dsa-pk-hex v)}}]
      (and (true? (streamlet/verify-block-signature v1-block (:pub-bytes v)))
@@ -529,7 +531,7 @@
           res (sealed/derive-hybrid-session-keys "not-valid-hex" "also-bad" mlkem-ss "sess-x" :initiator)]
       (is (false? (:ok? res)))
       (is (= :pqc-x25519-failed (:error res)))
-      (is (= :fx/diagnose (get-in res [:diagnose :fx/type])))))
+      (is (= :fx/diagnose (-> res :diagnose :fx/type)))))
 
   (testing "Default ML-KEM-768 provider roundtrip & deterministic FIPS 203 KAT"
     (let [prov (pqc/default-mlkem768-provider)
@@ -638,14 +640,14 @@
              (is (bytes= pt opened))
              (is (false? (:ok? bad-ek)))
              (is (= :pqc-kem-invalid-key (:error bad-ek)))
-             (is (= :fx/diagnose (get-in bad-ek [:diagnose :fx/type])))
+             (is (= :fx/diagnose (-> bad-ek :diagnose :fx/type)))
              (is (false? (:ok? bad-ct)))
              (is (= :pqc-kem-invalid-ciphertext (:error bad-ct)))
-             (is (= :fx/diagnose (get-in bad-ct [:diagnose :fx/type]))))
+             (is (= :fx/diagnose (-> bad-ct :diagnose :fx/type))))
            (let [unavail (pqc/mlkem768-keygen jdk-kem)]
              (is (false? (:ok? unavail)))
              (is (= :pqc-provider-unavailable (:error unavail)))
-             (is (= :fx/diagnose (get-in unavail [:diagnose :fx/type])))))
+             (is (= :fx/diagnose (-> unavail :diagnose :fx/type)))))
          (when (pqc/jdk-mldsa65-available?)
            (let [jdk-dsa (pqc/make-jdk-mldsa65-provider)
                  jdk-dsa-kp (pqc/mldsa65-keygen jdk-dsa)
@@ -810,7 +812,7 @@
       (is (<= (:total-bytes qc4) auth-cap))
       (is (false? (:ok? chk-unanch-over)))
       (is (= :pqc-frame-exceeds-budget (:error chk-unanch-over)))
-      (is (= :fx/diagnose (get-in chk-unanch-over [:diagnose :fx/type])))
+      (is (= :fx/diagnose (-> chk-unanch-over :diagnose :fx/type)))
       (is (= 262144 pqc/default-sctp-max-message-size))
       (is (true? (:ok? ok-4of6)))
       (is (= 65536 (:effective-cap-bytes ok-4of6)))
@@ -828,7 +830,7 @@
                     :pointer/target "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                     :pointer/timestamp 1796875000000
                     :pointer/proof {:proof/type :self}}
-          alice-v1-ptr (data/sign-pointer (get-in alice [:ed :private]) (assoc base-ptr :pointer/authority (:spki-pub alice)))
+          alice-v1-ptr (data/sign-pointer (-> alice :ed :private) (assoc base-ptr :pointer/authority (:spki-pub alice)))
           payload-bytes (crypto/canonical-signing-bytes (data/canonical-pointer-signing-payload alice-v1-ptr))
           eve-ptr-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) payload-bytes))
           eve-bind-sig (kp/sign (:provider eve) (pqc/mldsa65-pk-binding-bytes (:raw-pub alice) (:dsa-pk-hex eve)))
@@ -841,7 +843,7 @@
           crqc-ptr (assoc mitm-ptr :pointer/mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
           alice-hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
           m0 (sample-manifest)
-          alice-v1-m (bip043/sign-repo-manifest m0 (get-in alice [:ed :private]) (:raw-pub alice))
+          alice-v1-m (bip043/sign-repo-manifest m0 (-> alice :ed :private) (:raw-pub alice))
           m-bytes (fressian/utf8->bytes (bip043/canonical-repo-manifest-signing-str m0))
           eve-m-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) m-bytes))
           mitm-m (assoc-in alice-v1-m [:sigs 0]
@@ -860,7 +862,7 @@
           tip-cid (data/compute-cid tip-bytes)
           parent-m0 (assoc m0 :bundle-cid parent-cid :base-bundle-cid nil)
           parent-hyb (bip043/sign-repo-manifest-hybrid parent-m0 (:provider alice))
-          parent-v1 (bip043/sign-repo-manifest parent-m0 (get-in alice [:ed :private]) (:raw-pub alice))
+          parent-v1 (bip043/sign-repo-manifest parent-m0 (-> alice :ed :private) (:raw-pub alice))
           tip-hyb (bip043/sign-repo-manifest-hybrid (assoc m0 :bundle-cid tip-cid :base-bundle-cid parent-cid) (:provider alice))
           subnet-instance {:policy {:subnet/id "bitecho.org/dev"
                                     :subnet/gate {:gate/type :allowlist
@@ -878,14 +880,14 @@
                                                       :path "plans/repl-test.edn"
                                                       :blob {:cid tip-cid :bytes tip-bytes :media-type "text/plain"}
                                                       :pointer repl-ptr}
-                                                     (get-in alice [:ed :private]))
+                                                     (-> alice :ed :private))
           stored-ptr (record/state-resolve-pointer (:state repl-res) "bitecho.org/dev" "plans/repl-test.edn")]
       (is (false? (:ok? (data/verify-pointer mitm-ptr))))
       (is (= :invalid-pointer-pqc-signature (:error (data/verify-pointer mitm-ptr))))
       (is (false? (:ok? (bip043/verify-repo-manifest-quorum mitm-m [(:raw-pub alice)] 1))))
       (let [ok-ptr (data/verify-pointer alice-hyb-ptr pin-ctx)]
         (is (true? (:ok? ok-ptr)))
-        (is (= (:pointer/mldsa65-pk-sig alice-hyb-ptr) (get-in ok-ptr [:pointer :pointer/mldsa65-pk-sig]))))
+        (is (= (:pointer/mldsa65-pk-sig alice-hyb-ptr) (-> ok-ptr :pointer :pointer/mldsa65-pk-sig))))
       (is (true? (:ok? (bip043/verify-repo-manifest-quorum alice-hyb-m [(:raw-pub alice)] 1 pin-ctx))))
       (is (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer crqc-ptr pin-ctx))))
       (is (false? (:ok? (bip043/verify-repo-manifest-quorum crqc-m [(:raw-pub alice)] 1 pin-ctx))))
@@ -914,7 +916,7 @@
           eve (make-hybrid-identity)
           vals-vec [(:spki-pub v1) (:spki-pub v2) (:spki-pub v3)]
           raw-block (streamlet/->Block 7 "genesis" ["tx"] (:spki-pub v1))
-          v1-block (streamlet/sign-block raw-block (get-in v1 [:ed :private]))
+          v1-block (streamlet/sign-block raw-block (-> v1 :ed :private))
           hyb-block (streamlet/sign-block-hybrid raw-block (:provider v1))
           b-hash-v1 (streamlet/hash-block v1-block)
           b-hash-hyb (streamlet/hash-block hyb-block)
@@ -936,10 +938,10 @@
                      :total-burned 0 :sunset-custody-burned 0 :epoch-burns {} :epoch-settlement-takes {}
                      :epoch-mint-dust {} :epoch-unclaimed-mint {} :minted-epochs #{} :last-pruned-mint-epoch -1
                      :validators vals-vec :mesh-nodes {}}
-          digest (sm/compute-checkpoint-state-digest base-snap)
-          att1-hyb (sm/sign-checkpoint-attestation-hybrid (:provider v1) (:spki-pub v1) 7 b-hash-hyb digest)
-          att2-hyb (sm/sign-checkpoint-attestation-hybrid (:provider v2) (:spki-pub v2) 7 b-hash-hyb digest)
-          att2-v1 (sm/sign-checkpoint-attestation (get-in v2 [:ed :private]) (:spki-pub v2) 7 b-hash-hyb digest)
+          digest (deploy/compute-checkpoint-state-digest base-snap)
+          att1-hyb (contagion/sign-checkpoint-attestation-hybrid (:provider v1) (:spki-pub v1) 7 b-hash-hyb digest)
+          att2-hyb (contagion/sign-checkpoint-attestation-hybrid (:provider v2) (:spki-pub v2) 7 b-hash-hyb digest)
+          att2-v1 (contagion/sign-checkpoint-attestation (-> v2 :ed :private) (:spki-pub v2) 7 b-hash-hyb digest)
           vote1-hyb (assoc hyb-vote :voter (:spki-pub v1))
           vote2-hyb (assoc (streamlet/cast-vote-hybrid vote-base hyb-block (:provider v2)) :voter (:spki-pub v2))
           vote2-v1 (assoc (streamlet/cast-vote (assoc vote-base :keypair (:ed v2)) hyb-block) :voter (:spki-pub v2))
@@ -995,7 +997,7 @@
       (is (nil? (dtls13/sign-certificate-verify ed-priv true (b/sha256-bytes (b/utf8->bytes "ed25519-negative-probe")))))
       #?(:clj
          (let [fake-node {:state-atom (atom {:dtls/engine c-eng})}
-               light-diag (light-shell/conn-diagnostics-summary {:phase :open :generation 1 :node fake-node})
+               light-diag (jvm-shell/conn-diagnostics-summary {:phase :open :generation 1 :node fake-node})
                mesh-diag (shell-mesh/mesh-conn-diagnostics-summary {"peer-a" {:phase :open :generation 1 :ok? true :node fake-node}} {})]
            (is (= "1.3" (:dtls_version light-diag)))
            (is (= expected-group (:dtls_group light-diag)))

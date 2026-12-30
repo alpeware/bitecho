@@ -4,7 +4,7 @@
    - Fail-closed validation with counted `:diagnose` effects (Rule 5)
    - CLI parsing, desugaring (`ctl`), and flag inventory registration (`--faucet-url`, `--invite-code`) (Rule 6)
    - Pure `hub-sync/prepare-faucet-claim` and `hub-sync/commit-faucet-claim-outcome`
-   - Live JVM HTTP E2E `light-node/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
+   - Live JVM HTTP E2E `jvm-shell/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
   (:require [bitecho.config.flags :as config-flags]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
@@ -12,8 +12,9 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.http :as http-shell]
-            [bitecho.shell.light-node :as light-node]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -49,13 +50,13 @@
                       r1a (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
                       r1b (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
                       r2 (faucet/issue-faucet-challenge (:state r1a) {:network-uri net-uri} now-ms)
-                      n1 (get-in r1a [:challenge :nonce])
-                      n2 (get-in r2 [:challenge :nonce])]
+                      n1 (-> r1a :challenge :nonce)
+                      n2 (-> r2 :challenge :nonce)]
                   (and (= r1a r1b)
                        (string? n1)
                        (re-matches #"[0-9a-f]{32}" n1)
-                       (= (inc init-seq) (get-in r1a [:state :challenge-seq]))
-                       (= (+ init-seq 2) (get-in r2 [:state :challenge-seq]))
+                       (= (inc init-seq) (-> r1a :state :challenge-seq))
+                       (= (+ init-seq 2) (-> r2 :state :challenge-seq))
                        (not= n1 n2)))))
 
 (defspec ^{:doc "Pure Sans-IO `faucet/build-spend-dac-claim-request` signs canonical v2 Fressian PoP accepted by `faucet/reduce-faucet-spend-dac-issue`."}
@@ -78,7 +79,7 @@
                               :treasury-privkey (:private faucet-kp)})
                       f-st1 (:state (faucet/register-faucet-invite f-st0 {:invite-code invite-code :expires-epoch 1000}))
                       ch-res (faucet/issue-faucet-challenge f-st1 {:network-uri net-uri} 1000)
-                      nonce (hub-sync/extract-challenge-nonce {"challenge" {"nonce" (or (get-in ch-res [:challenge :nonce]) (:nonce ch-res))}})
+                      nonce (hub-sync/extract-challenge-nonce {"challenge" {"nonce" (or (-> ch-res :challenge :nonce) (:nonce ch-res))}})
                       req-res (hub-sync/build-spend-dac-claim-request
                                {:holder-privkey (:private holder-kp)
                                 :holder-pubkey holder-pk
@@ -128,7 +129,7 @@
                   "faucet-claim --invite-code TRIAL-999 --faucet-url https://faucet.ingress.bitecho.org --subnet-id devnet.bitecho.org")
           cmd-map (:cmd-map parsed)
           desugared (cli/desugar-cli-cmd-map cmd-map)
-          known-flags (set cli/known-command-flags)
+          known-flags (set schema/known-command-flags)
           reg-flags (set (map :flag config-flags/flag-registry))
           cls (light-rt/classify-command-execution "faucet-claim" cmd-map {} nil)]
       (is (true? (:ok? parsed)))
@@ -211,8 +212,8 @@
                        "faucet_url" base-url
                        "invite_code" "E2E-INVITE-42"
                        "subnet_id" "devnet.bitecho.org"}
-              res1 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)
-              res2 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)]
+              res1 (jvm-shell/handle-jvm-faucet-claim! cmd-map state-atom identity)
+              res2 (jvm-shell/handle-jvm-faucet-claim! cmd-map state-atom identity)]
           (is (true? (get-in res1 [:response "ok"])))
           (is (true? (get-in res1 [:response "claimed"])))
           (is (= holder-pk (get-in res1 [:response "holder_pubkey"])))

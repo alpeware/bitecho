@@ -9,6 +9,7 @@
             [bitecho.cap.witness :as witness]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
@@ -27,10 +28,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.federation :as hub-fed]
-            #?(:clj [bitecho.hub.wire-ingress :as hub-wire])
             [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.http :as http])
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -42,7 +40,10 @@
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.hub.wire-ingress :as hub-wire]
+                      [bitecho.shell.http :as http]
+                      [bitecho.shell.mesh :as shell-mesh]])))
 
 (defn- bytes-from-seq
   [xs]
@@ -98,11 +99,11 @@
             bad-dsa (principal/derive-principal-id :mldsa65 (flip-byte dsa-spki 0))
             short-ed (principal/derive-principal-id :ed25519 (bytes-from-seq (range 31)))]
         (is (false? (:ok? bad-ed)))
-        (is (= :fx/diagnose (get-in bad-ed [:diagnose :fx/type])))
+        (is (= :fx/diagnose (-> bad-ed :diagnose :fx/type)))
         (is (false? (:ok? bad-dsa)))
-        (is (= :fx/diagnose (get-in bad-dsa [:diagnose :fx/type])))
+        (is (= :fx/diagnose (-> bad-dsa :diagnose :fx/type)))
         (is (false? (:ok? short-ed)))
-        (is (= :fx/diagnose (get-in short-ed [:diagnose :fx/type])))))))
+        (is (= :fx/diagnose (-> short-ed :diagnose :fx/type)))))))
 
 (deftest algorithm-tag-kat-vectors-test
   (testing "Exact domain-separated SHA-256 KATs for 0x01, 0x02, 0x03, and 0x04 (Axiom M1)"
@@ -176,7 +177,7 @@
                               ["nil" nil]]]
         (let [r (bech32m/bech32m->principal bad-in)]
           (is (false? (:ok? r)) (str "Must reject: " label))
-          (is (= :fx/diagnose (get-in r [:diagnose :fx/type])) (str "Must emit :diagnose: " label)))))))
+          (is (= :fx/diagnose (-> r :diagnose :fx/type)) (str "Must emit :diagnose: " label)))))))
 
 (defspec ^{:doc "0x04 multisig PID is permutation-invariant and rejects invalid thresholds/duplicates"}
   prop-multisig-order-independence-and-validation
@@ -199,7 +200,7 @@
                          (= (:principal-id r1) (:principal-id r2))
                          (= 63 (count (:principal-id r1)))
                          (false? (:ok? r-dup))
-                         (= :fx/diagnose (get-in r-dup [:diagnose :fx/type]))
+                         (= :fx/diagnose (-> r-dup :diagnose :fx/type))
                          (false? (:ok? r-bad-k))
                          (false? (:ok? r-zero-k)))))))
 
@@ -219,9 +220,9 @@
             rej-ech1 (principal/normalize-id v0-ech1 {:allow-v0? false})
             rej-hex64 (principal/normalize-id (fressian/bytes->hex raw32) {:allow-v0? false})]
         (is (false? (:ok? rej-spki)))
-        (is (= :legacy-v0-identity-rejected (get-in rej-spki [:diagnose :reason])))
+        (is (= :legacy-v0-identity-rejected (-> rej-spki :diagnose :reason)))
         (is (false? (:ok? rej-ech1)))
-        (is (= :legacy-v0-identity-rejected (get-in rej-ech1 [:diagnose :reason])))
+        (is (= :legacy-v0-identity-rejected (-> rej-ech1 :diagnose :reason)))
         (is (false? (:ok? rej-hex64)))))))
 
 (deftest self-certifying-proof-and-rotation-continuity-test
@@ -279,7 +280,7 @@
               dup-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1) (:proof p-dsa1)]))
               low-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1)]))]
           (is (false? (:ok? wrong-id)))
-          (is (= :principal-id-binding-mismatch (get-in wrong-id [:diagnose :reason])))
+          (is (= :principal-id-binding-mismatch (-> wrong-id :diagnose :reason)))
           (is (false? (:ok? dup-ms)))
           (is (false? (:ok? low-ms))))
           ;; 5. Rotation-continuity record (v0 Ed25519 -> v1 ML-DSA-65 AND v1 -> v1)
@@ -303,7 +304,7 @@
             ;; Tampered epoch fails closed
           (let [tampered (principal/verify-rotation-record (update (:record rot-v1->v1) :epoch inc))]
             (is (false? (:ok? tampered)))
-            (is (= :fx/diagnose (get-in tampered [:diagnose :fx/type])))))))))
+            (is (= :fx/diagnose (-> tampered :diagnose :fx/type)))))))))
 
 (deftest wave1b-twin-hardening-invariants-test
   (testing "Twin Catch #1: bech32m->pubkey MUST reject echp1... and non-ech HRPs (never emit fake :spki-hex)"
@@ -318,7 +319,7 @@
                                    dec-v0 (bech32m/bech32m->pubkey ech1)]
                                (and (nil? dec-v1)
                                     (false? (:ok? dec-strict))
-                                    (= :wrong-hrp (get-in dec-strict [:diagnose :reason]))
+                                    (= :wrong-hrp (-> dec-strict :diagnose :reason))
                                     (some? dec-v0)
                                     (= "ech" (:hrp dec-v0))
                                     (= 88 (count (:spki-hex dec-v0)))))))]
@@ -374,9 +375,9 @@
                                                           :multisig-descriptor (:descriptor built)
                                                           :member-proofs [p-dsa1 p-dsa2]}))))
       (is (false? (:ok? ver-ed-in-ms)))
-      (is (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason])))
+      (is (= :non-pqc-multisig-member (-> ver-ed-in-ms :diagnose :reason)))
       (is (false? (:ok? ver-nested)))
-      (is (= :non-pqc-multisig-member (get-in ver-nested [:diagnose :reason])))))
+      (is (= :non-pqc-multisig-member (-> ver-nested :diagnose :reason)))))
 
   (testing "Twin Catch #4: Context domain separation prevents cross-context proof replay"
     (let [msg (fressian/utf8->bytes "shared-payload-bytes")
@@ -399,9 +400,9 @@
       (is (true? (:ok? signed-tx)))
       (is (true? (:ok? ok-tx)))
       (is (false? (:ok? bad-ptr)))
-      (is (= :fx/diagnose (get-in bad-ptr [:diagnose :fx/type])))
+      (is (= :fx/diagnose (-> bad-ptr :diagnose :fx/type)))
       (is (false? (:ok? bad-ctx)))
-      (is (= :invalid-proof-context (get-in bad-ctx [:diagnose :reason]))))))
+      (is (= :invalid-proof-context (-> bad-ctx :diagnose :reason))))))
 
 (defspec ^{:doc "Twin Catch #5: Model-based command-sequence test — no reachable state has writes under both v0 and v1"}
   prop-single-authoritative-account-after-rotation
@@ -433,7 +434,7 @@
                           (let [r (principal/apply-rotation-binding reg rot-rec prov)]
                             (if rotated?
                               (recur (rest rem-cmds) reg acct-writes rotated? (and (false? (:ok? r))
-                                                                                   (= :dual-identity-conflict (get-in r [:diagnose :reason]))))
+                                                                                   (= :dual-identity-conflict (-> r :diagnose :reason))))
                               (recur (rest rem-cmds) (:registry r)
                                      {v0-id 0 v1-id (+ (get acct-writes v0-id) (get acct-writes v1-id))}
                                      true
@@ -444,7 +445,7 @@
                             (if rotated?
                               (recur (rest rem-cmds) reg acct-writes rotated?
                                      (and (false? (:ok? chk))
-                                          (= :dual-identity-conflict (get-in chk [:diagnose :reason]))
+                                          (= :dual-identity-conflict (-> chk :diagnose :reason))
                                           (zero? (get acct-writes v0-id))))
                               (recur (rest rem-cmds) reg (update acct-writes v0-id inc) rotated? (true? (:ok? chk)))))
 
@@ -547,8 +548,8 @@
               ms-rt (edn-roundtrip (hexify-proof-bytes p-ms uppercase?))]
           (is (string? (:sig ed-rt)))
           (is (string? (:sig dsa-rt)))
-          (is (string? (get-in hyb-rt [:sig :ed25519-sig])))
-          (is (string? (get-in hyb-rt [:sig :mldsa65-sig])))
+          (is (string? (-> hyb-rt :sig :ed25519-sig)))
+          (is (string? (-> hyb-rt :sig :mldsa65-sig)))
           (is (true? (:ok? (principal/verify-principal-proof pid-ed msg ed-rt prov {:context :pointer}))))
           (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg hyb-rt prov {:context :pointer}))))
           (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg dsa-rt prov {:context :pointer}))))
@@ -567,18 +568,18 @@
                   r-hyb-top (principal/verify-principal-proof pid-hyb msg (assoc hyb-base :sig bad) prov {:context :pointer})]
               (is (false? (:ok? r-ed)) (str "ed25519 must fail closed for: " (pr-str bad)))
               (is (= :ed25519-signature-invalid (:error r-ed)))
-              (is (= :fx/diagnose (get-in r-ed [:diagnose :fx/type])))
+              (is (= :fx/diagnose (-> r-ed :diagnose :fx/type)))
               (is (false? (:ok? r-dsa)) (str "mldsa65 must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-dsa)))
-              (is (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type])))
+              (is (= :fx/diagnose (-> r-dsa :diagnose :fx/type)))
               (is (false? (:ok? r-hyb-ed)) (str "hybrid ed25519-sig must fail closed for: " (pr-str bad)))
-              (is (= :fx/diagnose (get-in r-hyb-ed [:diagnose :fx/type])))
+              (is (= :fx/diagnose (-> r-hyb-ed :diagnose :fx/type)))
               (is (false? (:ok? r-hyb-dsa)) (str "hybrid mldsa65-sig must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-hyb-dsa)))
-              (is (= :fx/diagnose (get-in r-hyb-dsa [:diagnose :fx/type])))
+              (is (= :fx/diagnose (-> r-hyb-dsa :diagnose :fx/type)))
               (is (false? (:ok? r-hyb-top)) (str "hybrid top-level :sig must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-hyb-top)))
-              (is (= :fx/diagnose (get-in r-hyb-top [:diagnose :fx/type]))))))))))
+              (is (= :fx/diagnose (-> r-hyb-top :diagnose :fx/type))))))))))
 
 (defspec ^{:doc "Generative test.check: valid hex round-trips verify and arbitrary malformed :sig values fail closed without throwing"}
   prop-principal-proof-hex-sig-roundtrip-and-malformed-fail-closed
@@ -629,11 +630,11 @@
                          (true? ok-dsa)
                          (true? ok-hyb)
                          (false? (:ok? r-ed))
-                         (= :fx/diagnose (get-in r-ed [:diagnose :fx/type]))
+                         (= :fx/diagnose (-> r-ed :diagnose :fx/type))
                          (false? (:ok? r-dsa))
-                         (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type]))
+                         (= :fx/diagnose (-> r-dsa :diagnose :fx/type))
                          (false? (:ok? r-hyb))
-                         (= :fx/diagnose (get-in r-hyb [:diagnose :fx/type])))))))
+                         (= :fx/diagnose (-> r-hyb :diagnose :fx/type)))))))
 
 (deftest window2-pqc-deploy-authority-dual-anchor-defaults-test
   (testing "Post-grace W4_MS is sole default deploy authority; historical W2_MS and Ed25519 constants remain valid for audit/override"
@@ -896,7 +897,7 @@
                              :amount 10000 :asset-id :ECHO :epoch 1
                              :meta {:entity-uri "bitecho.org/dev"}}))
         sign-spend (fn [{:keys [amount epoch nonce] :or {amount 500 epoch 10 nonce "n1"}}]
-                     (let [tuple (vault/dac-spend-signing-tuple
+                     (let [tuple (account/dac-spend-signing-tuple
                                   {:network-uri net-uri :network-genesis-cid gen-cid
                                    :dac-id "vd1" :vault-id "v1" :receiver (:spki-hex recip)
                                    :amount amount :epoch epoch :nonce nonce})
@@ -1299,7 +1300,7 @@
       (let [res (pqc/mldsa65-keygen-deterministic bad)]
         (is (false? (:ok? res)))
         (is (= :pqc-dsa-invalid-seed (:error res)))
-        (is (= :pqc-dsa-invalid-seed (get-in res [:diagnose :reason])))))))
+        (is (= :pqc-dsa-invalid-seed (-> res :diagnose :reason)))))))
 
 (defspec ^{:doc "WebAuthn PRF ML-DSA-65 derivation is deterministic, domain-separated, and signs verifiable 0x03 proofs."}
   prop-webauthn-derive-mldsa65-from-prf-deterministic-and-multisig-ready 8
@@ -1349,7 +1350,7 @@
           res (webauthn/derive-mldsa65-from-prf {:response {:userHandle fake-uh}})]
       (is (false? (:ok? res)))
       (is (= :prf-output-missing (:error res)))
-      (is (= :prf-output-missing (get-in res [:diagnose :reason])))))
+      (is (= :prf-output-missing (-> res :diagnose :reason)))))
   (testing "Fail-closed: nil, empty, and short (<32B) PRF outputs are rejected"
     (doseq [bad [nil
                  {}
@@ -1359,7 +1360,7 @@
       (let [res (webauthn/derive-mldsa65-from-prf bad)]
         (is (false? (:ok? res)))
         (is (= :prf-output-missing (:error res)))
-        (is (= :prf-output-missing (get-in res [:diagnose :reason])))))))
+        (is (= :prf-output-missing (-> res :diagnose :reason)))))))
 
 (deftest test-default-devnet-bootstrap-authorities-includes-w3-and-legacy
   (testing "Post-grace default-devnet-bootstrap-authorities pins strictly W4_MS and rejects revoked anchors"
@@ -1442,7 +1443,7 @@
       (is (false? (hub-common/valid-pubkey-hex? bad-pid)))
       (is (= good-pid (hub-common/normalize-pubkey-hex (str/upper-case good-pid))))
       (is (false? (:ok? default-res)))
-      (is (= :legacy-v0-identity-rejected (get-in default-res [:diagnose :reason])))
+      (is (= :legacy-v0-identity-rejected (-> default-res :diagnose :reason)))
       (is (true? (:ok? optin-res)))
       #?(:clj
          (do
@@ -1491,11 +1492,11 @@
                :network-uri "devnet.bitecho.org"}
           step-res (sm/handle-event st0 {:type :principal-rotate :record rot-rec :dsa-provider prov})
           st1 (:state step-res)
-          opts (sm/transfer-validation-opts st1)
+          opts (contagion/transfer-validation-opts st1)
           tx-v0-unsigned {:sender v0-id :receiver pid2 :amount 100 :seq 1 :deps []}
           tx-v0 (assoc tx-v0-unsigned :signature (crypto/sign-canonical (:private ed) (into (sorted-map) tx-v0-unsigned)))
-          strict-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? true))
-          n1-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? false))]
+          strict-opts (contagion/transfer-validation-opts (assoc st0 :require-pqc-identity? true))
+          n1-opts (contagion/transfer-validation-opts (assoc st0 :require-pqc-identity? false))]
       (is (= 750000 (get-in ledger1 [ms-pid :balance])))
       (is (= 250000 (get-in ledger1 [pid2 :balance])))
       (is (= ledger0 (account/apply-transfer ledger0 tx-bad-quorum)))

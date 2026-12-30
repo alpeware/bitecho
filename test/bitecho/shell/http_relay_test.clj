@@ -9,6 +9,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http-shell]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-node]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
@@ -316,7 +317,7 @@
                 bob-pk (basalt/bytes->hex (:public-key bob-kp))
                 node-state-dir (doto (java.io.File. tmp-dir "node-state") (.mkdirs))
                 ks-opts {:passphrase "http-relay-test-pass" :kdf-iterations 100}
-                _ (light-node/load-or-create-light-identity! (str node-state-dir) ks-opts)
+                _ (jvm-shell/load-or-create-light-identity! (str node-state-dir) ks-opts)
                 desc-file (java.io.File. tmp-dir "bootstrap.edn")
                 _ (spit desc-file (pr-str bootstrap))
                 cmd-map {"cmd" "offer" "callee" bob-pk "price" 10 "burn" 100}

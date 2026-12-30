@@ -6,13 +6,13 @@
    - Pure `hub-ops/prepare-statusz-query` & `hub-ops/format-statusz-response`
    - Live JVM `light-node/handle-jvm-statusz!` wire-first -> HTTP `/statusz` fallback with
      counted `:statusz-http-fallback` and explicit `--relay-only` support."
-  (:require [bitecho.core.mesh :as core-mesh]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -202,7 +202,7 @@
       (is (= 7 (:cid @sent)))
       (is (bytes? (:bytes @sent)))
       (let [unwrapped (when (bytes? (:bytes @sent))
-                        (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (:bytes @sent)))))]
+                        (:event (env2/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (:bytes @sent)))))]
         (is (map? unwrapped))
         (is (= :rpc-req (:type unwrapped)))
         (is (= :statusz (:op unwrapped)))

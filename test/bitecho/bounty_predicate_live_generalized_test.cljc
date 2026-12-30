@@ -7,11 +7,8 @@
       burn floor `tau >= configured-bps`, and failing closed on cross-bounty replay).
    2. `light_node/core` generalized `bounty-create` / `bounty-settle`, capability projection
       + `read-index/query-bounties`, CLI (`cli.cljc`/`args.cljc`), and MCP `bitecho_escrow`."
-  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
-               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.contagion.core :as contagion]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -24,12 +21,16 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
             [bitecho.state-machine :as sm]
-            #?(:clj [bitecho.core.mesh :as mesh])
-            #?(:clj [bitecho.light-node.cli :as cli])
-            #?(:clj [bitecho.light-node.mcp :as mcp])
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?@(:clj [[bitecho.light-node.cli :as cli]
+                      [bitecho.light-node.mcp :as mcp]
+                      [bitecho.rpc.envelope-v2 :as env2]])))
 
 (use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
@@ -126,7 +127,7 @@
               tamper-bps (sm/handle-event cons-sm0 (assoc lock-ev :take-bps 50))
               valid-cons-lock (sm/handle-event cons-sm0 lock-ev)
               staged-lock-rcpt (first (:pending-receipts (:state valid-cons-lock)))]
-          (is (true? (sm/consensus-mode? cons-sm0)))
+          (is (true? (contagion/consensus-mode? cons-sm0)))
           (is (empty? (:pending-receipts (:state tamper-bid)))
               "Tampering :bounty-id must fail closed without staging :lock-intent")
           (is (pos? (get-in (:state tamper-bid) [:diagnostics :retired-principal-write-rejected] 0))
@@ -373,8 +374,8 @@
                bad-env (update lock-env :event assoc :take-bps -5)
                wire-ok (fressian/encode-wire lock-env)
                wire-bad (fressian/encode-wire bad-env)]
-           (is (some? (:event (mesh/unwrap-authenticated-agent-event-detailed wire-ok))))
-           (is (nil? (:event (mesh/unwrap-authenticated-agent-event-detailed wire-bad)))))))))
+           (is (some? (:event (env2/unwrap-authenticated-agent-event-detailed wire-ok))))
+           (is (nil? (:event (env2/unwrap-authenticated-agent-event-detailed wire-bad)))))))))
 
 #?(:clj
    (deftest generalized-bounty-cli-and-mcp-parity-test

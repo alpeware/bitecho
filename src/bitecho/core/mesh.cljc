@@ -8,22 +8,21 @@
    - Signed validator `:chain-state-snapshot` construction (`build-validator-chain-state-snapshot`)
    - Single-authority generation-tagged mesh connection lifecycle reducer (`transition-mesh-conn`, Rules 4 & 5)
    - Validator `/statusz` rendering & parsing (`render-statusz`, `parse-statusz-line`, `mesh-conn-diagnostics-summary`)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.murmur.core :as murmur]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (defn- derefable? [x]
   #?(:clj (instance? clojure.lang.IDeref x)
@@ -170,7 +169,7 @@
   (if-not (map? state)
     state
     (let [diet-state (-> state
-                         sm/prune-receipt-tracking
+                         murmur/prune-receipt-tracking
                          streamlet/prune-future-votes
                          streamlet/prune-block-vote-proofs)
           queue-handled (if (get-in diet-state [:murmur-cache :queue])
@@ -379,7 +378,7 @@
         ;; BIP-027 S1.1 Preflight-6 Addendum: stamp epoch-less legacy receipt-order entries
         ;; with finalized-epoch (never 0) so they survive the full replay safety window.
         (or (seq (:known-receipt-order s)) (seq (:executed-receipt-order s)))
-        (sm/stamp-legacy-receipt-epochs)))))
+        (contagion/stamp-legacy-receipt-epochs)))))
 
 (defn encode-snapshot-bytes
   "Pure helper: strips unserializable state, normalizes for wire, and encodes into Fressian bytes."
@@ -391,7 +390,7 @@
   "Pure helper: decodes Fressian snapshot bytes (standard or canonical/wire), rejecting Nippy fail-closed,
    and restores records, sets, and queues."
   [raw-bytes]
-  (when (and (bytes? raw-bytes)
+  (when (and (fressian/bytes? raw-bytes)
              (pos? (fressian/count-bytes raw-bytes))
              (not (fressian/nippy-payload? raw-bytes)))
     (let [try-m (fn [f] (try (let [d (f raw-bytes)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
@@ -430,12 +429,10 @@
                         (map? t) (let [pk (:pubkey t)]
                                    (cond
                                      (string? pk) pk
-                                     (bytes? pk) (basalt/bytes->hex pk)
+                                     (fressian/bytes? pk) (basalt/bytes->hex pk)
                                      :else nil))
                         :else nil))]
     (vec (distinct (keep resolve-hex raw-targets)))))
-
-(def allowed-agent-events "Re-export of `bitecho.rpc.envelope-v2/allowed-agent-events`." env2/allowed-agent-events)
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic
@@ -443,7 +440,7 @@
    and sorting maps and sets deterministically)."
   [x]
   (cond
-    (bytes? x)
+    (fressian/bytes? x)
     [:bytes (basalt/bytes->hex x)]
 
     (map? x)
@@ -509,17 +506,11 @@
       (or (nil? fmt)
           (contains? supported-wire-formats fmt)))))
 
-(def encode-agent-envelope-wire "Re-export of `bitecho.rpc.envelope-v2/encode-agent-envelope-wire`." env2/encode-agent-envelope-wire)
-
-(def wrap-agent-event-detailed "Re-export of `bitecho.rpc.envelope-v2/wrap-agent-event-detailed`." env2/wrap-agent-event-detailed)
-
 (defn wrap-agent-event
-  "Wraps an agent event into a signed Envelope v2 (`:v 2`) via `wrap-agent-event-detailed`.
+  "Wraps an agent event into a signed Envelope v2 (`:v 2`) via `env2/wrap-agent-event-detailed`.
    Returns the signed `:v 2` envelope map or `nil` fail-closed when PQC signer is missing/fails."
   [event agent-pubkey-hex agent-privkey-bytes & [dac opts]]
-  (:envelope (wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac opts)))
-
-(def unwrap-authenticated-agent-event-detailed "Re-export of `bitecho.rpc.envelope-v2/unwrap-authenticated-agent-event-detailed`." env2/unwrap-authenticated-agent-event-detailed)
+  (:envelope (env2/wrap-agent-event-detailed event agent-pubkey-hex agent-privkey-bytes dac opts)))
 
 ;; =============================================================================
 ;; 4. Pure State Initialization & Snapshot Rebinding
@@ -529,7 +520,7 @@
   "Converts a hex string or byte array into a byte array."
   [pk]
   (cond
-    (bytes? pk) pk
+    (fressian/bytes? pk) pk
     (string? pk) (try (basalt/hex->bytes pk) (catch #?(:clj Exception :cljs :default) _ nil))
     :else nil))
 
@@ -542,7 +533,7 @@
         vk (pick :validator-keys)]
     (reduce (fn [m k] (if-let [v (or (get cfg k) (get cluster-cfg k))] (assoc m k v) m))
             (cond-> {:require-pqc-validator-qc? (boolean (pick :require-pqc-validator-qc?))}
-              vk (assoc :validator-keys (sm/normalize-validator-keys vk))
+              vk (assoc :validator-keys (contagion/normalize-validator-keys vk))
               tp (assoc :treasury-privkey (resolve-pubkey-bytes tp))
               cp (assoc :custody-privkey (resolve-pubkey-bytes cp))
               (pick :bootstrap-sunset-epoch) (assoc :bootstrap-sunset-epoch (pick :bootstrap-sunset-epoch)))
@@ -734,7 +725,7 @@
         merged-ledger (if (map? genesis-ledger)
                         (reduce-kv (fn [m pk acct]
                                      (if (or (contains? m pk)
-                                             (contains? m (sm/resolve-ledger-id loaded-state pk)))
+                                             (contains? m (contagion/resolve-ledger-id loaded-state pk)))
                                        m
                                        (let [acct-rec (if (record? acct)
                                                         acct
@@ -826,7 +817,7 @@
                        (identity-pqc-fields identity))]
     (-> rebound
         (dissoc :epoch-started-at-ms :last-proposal-dwell-epoch)
-        sm/migrate-rotated-ledger-accounts
+        contagion/migrate-rotated-ledger-accounts
         streamlet/repair-corrupt-block-depths
         (streamlet/record-executed-root-depths
          (into (or (:executed-finalized-blocks rebound) #{})
@@ -861,7 +852,7 @@
          v (max 0 (dec n))
          d-size (long (or (:delivery-sample-size proto-cfg) 10))
          d-hat (long (or (:delivery-threshold proto-cfg) 8))
-         eff-d (sm/effective-sample-threshold d-size d-hat v)
+         eff-d (contagion/effective-sample-threshold d-size d-hat v)
          clamped? (and (pos? v) (> d-hat v))
          diags (if clamped?
                  [{:fx/type :fx/diagnose
@@ -1307,7 +1298,7 @@
                 ["minted" (l0 (:total-minted state))]
                 ["burns" (long (reduce + 0 (vals (:epoch-burns state))))]
                 ["finalized_epoch" (l0 (:last-executed-finalized-epoch state))]
-                ["burn_digest" (sm/compute-burn-map-digest state)]
+                ["burn_digest" (contagion/compute-burn-map-digest state)]
                 ["pending_receipts" (count (:pending-receipts state))]
                 ["failed_receipts" (l0 (:failed-receipts-count state))]
                 ["conn_dropped" (l0 (:conn_dropped conn-diag-summary))]
@@ -1350,15 +1341,15 @@
 (defn build-validator-chain-state-snapshot
   "Pure helper. Builds and signs a :chain-state-snapshot from validator state."
   [st validator-identity pubkey nonce]
-  (let [auth-pk (sm/resolve-ledger-id st pubkey)
+  (let [auth-pk (contagion/resolve-ledger-id st pubkey)
         acc (or (get (:ledger st) auth-pk) (get (:ledger st) pubkey))
         l0 #(long (or % 0))
         balance (l0 (:balance acc))
-        spendable (l0 (or (:spendable acc) (sm/spendable-balance st auth-pk) balance))
+        spendable (l0 (or (:spendable acc) (murmur/spendable-balance st auth-pk) balance))
         seq-num (l0 (:seq acc))
         deps (vec (:deps acc))
         fin-epoch (l0 (:last-executed-finalized-epoch st))
-        match? #(or (= % pubkey) (= (sm/resolve-ledger-id st %) auth-pk))
+        match? #(or (= % pubkey) (= (contagion/resolve-ledger-id st %) auth-pk))
         escrows-map (cell-shadow/all-escrows st)
         matching-escrows (vec (sort-by :escrow-id (filter #(or (match? (:payer %)) (match? (:receiver %))) (vals escrows-map))))
         matching-vdacs (vec (sort-by :dac-id
@@ -1464,7 +1455,7 @@
   [x]
   (cond
     (map? x) x
-    (bytes? x) (:value (fressian/decode-wire-bounded x :large))
+    (fressian/bytes? x) (:value (fressian/decode-wire-bounded x :large))
     :else nil))
 
 (defn- unwrap-gossip-msg
@@ -1479,16 +1470,16 @@
 (defn extract-gossip-msg-id
   "Extracts or computes a deterministic message ID from a frozen or thawed gossip event/envelope."
   [evt-or-bytes]
-  (let [thawed (if (bytes? evt-or-bytes)
+  (let [thawed (if (fressian/bytes? evt-or-bytes)
                  (:value (fressian/decode-wire-bounded evt-or-bytes :large))
                  (when (map? evt-or-bytes) evt-or-bytes))
         msg (unwrap-gossip-msg thawed false)]
     (or (:message-id msg) (:message_id msg)
         (when-let [p (:payload msg)]
-          (when-let [b (cond (bytes? p) p (string? p) (fressian/utf8->bytes p)
+          (when-let [b (cond (fressian/bytes? p) p (string? p) (fressian/utf8->bytes p)
                              :else (try (fressian/encode-wire p) (catch #?(:clj Exception :cljs :default) _ nil)))]
             (basalt/bytes->hex (crypto/sha256 b))))
-        (when (bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
+        (when (fressian/bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
 
 (defn ensure-fressian-wire-bytes
   "Ensures outbound agent wire payload is valid Fressian-encoded map,
@@ -1498,7 +1489,7 @@
   [evt-or-bytes]
   (cond
     (map? evt-or-bytes) (fressian/encode-wire evt-or-bytes)
-    (bytes? evt-or-bytes) (when (map? (decode-wire-safe evt-or-bytes)) evt-or-bytes)
+    (fressian/bytes? evt-or-bytes) (when (map? (decode-wire-safe evt-or-bytes)) evt-or-bytes)
     :else nil))
 
 (defn bridge-agent-conn-key?

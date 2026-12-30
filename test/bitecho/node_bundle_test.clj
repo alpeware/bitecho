@@ -8,7 +8,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.identity :as identity]
-            [bitecho.shell.light-node :as light-shell]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -24,8 +24,8 @@
     (let [temp-dir (Files/createTempDirectory "node-bundle-test-" (into-array FileAttribute []))
           dir-node (str (.resolve temp-dir "node-daemon"))
           dir-client (str (.resolve temp-dir "client-jvm"))
-          id-node (light-shell/load-or-create-light-identity! dir-node {:ephemeral-keystore? true})
-          id-client (light-shell/load-or-create-light-identity! dir-client {:ephemeral-keystore? true})
+          id-node (jvm-shell/load-or-create-light-identity! dir-node {:ephemeral-keystore? true})
+          id-client (jvm-shell/load-or-create-light-identity! dir-client {:ephemeral-keystore? true})
           events-file (str (.resolve temp-dir "events.jsonl"))
           port (let [ss (ServerSocket. 0)] (try (.getLocalPort ss) (finally (.close ss))))
           st-node (hub-pers/init-light-state id-node {:economy-enabled? false :subnet-id "chat/simon-nexus-axiom"})
@@ -42,7 +42,7 @@
                                                (:privkey-bytes id-node)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-node)))
           node-open (:state acc-res)
-          _ (light-shell/save-light-state! (str (io/file dir-node "state.fressian")) node-open)
+          _ (jvm-shell/save-light-state! (str (io/file dir-node "state.fressian")) node-open)
           node-bin (or (System/getenv "NODE_BIN")
                        (let [local-node (io/file (System/getProperty "user.home") ".local/bin/node")]
                          (if (.canExecute local-node)
@@ -71,8 +71,8 @@
                 (recur)))))
         (let [sdp {:ip "127.0.0.1"
                    :port port
-                   :ufrag (get-in id-node [:ice-creds :ufrag])
-                   :pwd (get-in id-node [:ice-creds :pwd])
+                   :ufrag (-> id-node :ice-creds :ufrag)
+                   :pwd (-> id-node :ice-creds :pwd)
                    :fingerprint (identity/normalize-fingerprint (:fingerprint id-node))}
               callbacks {:on-open (fn [evt]
                                     (let [cid (or (:channel-id evt) (:stream-id evt) 0)]
@@ -84,7 +84,7 @@
           (api/start! client-node sdp callbacks)
           (is (= true (deref open-prom 5000 :timeout)) "Client connected to Node daemon via UDP")
           (let [bind-env (env2-h/wrap-v2
-                          (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)
+                          (jvm-shell/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)
                           (:pubkey-hex id-client) (:privkey-bytes id-client))]
             (api/send! client-node (fressian/encode-wire bind-env) @cid-atom))
           (let [deadline (+ (System/currentTimeMillis) 3000)

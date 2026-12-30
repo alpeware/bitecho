@@ -1,6 +1,7 @@
 (ns bitecho.streamlet.fuzz-test
   "Generative state-machine fuzzer for Streamlet BFT consensus."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.streamlet.core :as core]
             [clojure.set :as set]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -42,7 +43,7 @@
   (let [keypairs (repeatedly n crypto/generate-keypair)
         nodes (into {} (map-indexed
                         (fn [i kp]
-                          [i {:node-pubkey (#'core/bytes->hex (:public kp))
+                          [i {:node-pubkey (#'fressian/bytes->hex (:public kp))
                               :keypair kp
                               :mempool []
                               :head-hash "genesis"

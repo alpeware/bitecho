@@ -56,7 +56,7 @@
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 239
-   :max-re-export-aliases 85
+   :max-re-export-aliases 34
    :max-diag-writes 512
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 0
@@ -77,7 +77,7 @@
    :max-wal-replay-implementations 1
    :max-gateway-reducers 0
    :max-payment-hwm-writers 1
-   :max-unhandled-emitted-fx-ops 55
+   :max-unhandled-emitted-fx-ops 42
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0})
 
@@ -941,7 +941,14 @@
     "src/bitecho/shell/light_node_shared.cljc"
     "src/bitecho/full_node_main.cljs"
     "src/bitecho/node_main.cljs"
-    "src/bitecho/browser_main.cljs"})
+    "src/bitecho/browser_main.cljs"
+    "src/bitecho/browser_cli.cljc"
+    "src/bitecho/host/core.cljc"
+    "src/bitecho/rpc/server_ctx.cljc"
+    "src/bitecho/light_node/conn.cljc"
+    "src/bitecho/light_node/args.cljc"
+    "src/bitecho/light_node/runtime.cljc"
+    "src/bitecho/transport/mealy_rpc.cljc"})
 
 (defn extract-handled-fx-keywords
   "Extracts the set of keyword tokens referenced in shell dispatcher `forms`."
@@ -1477,13 +1484,13 @@
       (is (<= (:legacy-effect-shapes m) (:max-legacy-effect-shapes ratchets-v3))
           (str "Legacy effect shapes exceeded ceiling: " (:legacy-effect-shapes m) " "
                (pr-str (:legacy-effect-shapes-breakdown m))))
-      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-destructures]))
+      (is (zero? (-> m :legacy-effect-shapes-breakdown :effect-destructures))
           "C1 regression guard: {:keys [effect]} destructures MUST remain permanently locked at 0")
-      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-maps-and-assocs]))
+      (is (zero? (-> m :legacy-effect-shapes-breakdown :effect-maps-and-assocs))
           "BIP-061 Wave 3A: {:effect ...} / (assoc ... :effect ...) MUST remain permanently locked at 0")
-      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :legacy-type-diagnose]))
+      (is (zero? (-> m :legacy-effect-shapes-breakdown :legacy-type-diagnose))
           "BIP-061 Wave 3A: {:type :diagnose ...} MUST remain permanently locked at 0")
-      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :legacy-kind-maps]))
+      (is (zero? (-> m :legacy-effect-shapes-breakdown :legacy-kind-maps))
           "BIP-068 Wave 2A: legacy/disguised {:kind ...} effect maps MUST remain permanently locked at 0"))
 
     (testing "§6 :fx/* op vocabulary & unregistered families"
@@ -1570,9 +1577,9 @@
                (pr-str (:payment-hwm-writer-bypasses m)))))
 
     (testing "BIP-067 Wave 1 (Vector 2356): Full Emitter-vs-Consumer Completeness Gate & Light-Node Lifecycle Coverage"
-      (is (empty? (get-in m [:fx-emitter-consumer-coverage :unregistered-types]))
+      (is (empty? (-> m :fx-emitter-consumer-coverage :unregistered-types))
           (str "Emitted :fx/* types missing from fx/effect-families: "
-               (pr-str (get-in m [:fx-emitter-consumer-coverage :unregistered-types]))))
+               (pr-str (-> m :fx-emitter-consumer-coverage :unregistered-types))))
       (is (<= (:unhandled-emitted-fx-ops-count m) (:max-unhandled-emitted-fx-ops ratchets-v3))
           (str "Unhandled emitted (:fx/type, :op) pairs exceeded ceiling (" (:unhandled-emitted-fx-ops-count m) "): "
                (pr-str (:unhandled-emitted-fx-ops m))))

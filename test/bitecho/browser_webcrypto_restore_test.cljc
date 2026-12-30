@@ -1,17 +1,18 @@
 (ns bitecho.browser-webcrypto-restore-test
   (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
-            [clojure.string :as str]
             #?(:cljs [cljs.test :refer [deftest is testing async]])
+            [clojure.string :as str]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:cljs [bitecho.basalt.core :as basalt])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.crypto :as crypto])
-            #?(:cljs [bitecho.crypto.key-provider :as kp])
-            #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [goog.object :as gobj])))
+            #?@(:cljs [[bitecho.basalt.core :as basalt]
+                       [bitecho.browser-cli :as browser-cli]
+                       [bitecho.crypto :as crypto]
+                       [bitecho.crypto.key-provider :as kp]
+                       [bitecho.fressian :as fressian]
+                       [bitecho.shell.browser-shell :as browser-shell]
+                       [goog.object :as gobj]])))
 
 (defspec ^{:doc "Invoking signing verbs with nil privkey-bytes fails closed with keystore-locked + accurate tier & hint (incl. string tier coercion)"}
   prop-nil-privkey-surfaces-accurate-tier-and-hint-test
@@ -117,23 +118,23 @@
                                                                                 :keystore-security-tier :ephemeral-readonly-orphaned}
                                                                                {})})]
                 ;; M1: raw 64-hex normalizes to canonical 88-hex SPKI; malformed non-hex returns nil (L1)
-                (is (= spki-hex (browser-main/normalize-ed25519-spki-hex raw-hex)))
-                (is (= spki-hex (browser-main/normalize-ed25519-spki-hex spki-hex)))
-                (is (nil? (browser-main/normalize-ed25519-spki-hex "not-hex-garbage!")))
+                (is (= spki-hex (browser-cli/normalize-ed25519-spki-hex raw-hex)))
+                (is (= spki-hex (browser-cli/normalize-ed25519-spki-hex spki-hex)))
+                (is (nil? (browser-cli/normalize-ed25519-spki-hex "not-hex-garbage!")))
                 (gobj/set js/globalThis "indexedDB" mock-idb)
                 ;; Production wiring check (Axiom M1): save-state-to-indexed-db wraps active seed into IDB
                 (let [na-live (atom {:pubkey spki-hex
                                      :keypair {:public-key (:public kp-ed) :private-key (:private kp-ed)}
                                      :webcrypto-domain-secret dom-sec
                                      :light-state (hub-pers/init-light-state {:pubkey-hex spki-hex} {})})]
-                  (-> (browser-main/save-identity-v11 {:node-atom na-live})
+                  (-> (browser-cli/save-identity-v11 {:node-atom na-live})
                       (.then (fn [save-res]
                                (is (true? (gobj/get save-res "ok"))
                                    (str "save-identity-v11 failed: " (js/JSON.stringify save-res)))
                                (is (= spki-hex (gobj/get save-res "pubkey")))
                                (is (true? (gobj/get save-res "idb_wrapped"))
                                    (str "save-res was: " (js/JSON.stringify save-res)))
-                               (browser-main/restore-webcrypto-key-provider-from-idb! na-refresh)))
+                               (browser-shell/restore-webcrypto-key-provider-from-idb! na-refresh)))
                       (.then (fn [res]
                                (is (true? (:ok? res)) (pr-str res))
                                (is (= :wrapped-seed (:mode res)))
@@ -155,7 +156,7 @@
                                  (is (true? (get-in tx-res [:response "ok"])) (pr-str (:response tx-res)))
                                  (is (pos? (count (:net-envelopes tx-res)))))
                              ;; Mismatched pubkey fails closed with counted diagnostic
-                               (browser-main/restore-webcrypto-key-provider-from-idb! na-mismatch)))
+                               (browser-shell/restore-webcrypto-key-provider-from-idb! na-mismatch)))
                       (.then (fn [res-mis]
                                (is (false? (:ok? res-mis)))
                                (is (= :webcrypto-idb-pubkey-mismatch (:error res-mis)))

@@ -43,8 +43,8 @@
                       shell-dir (some #(when (= "dir/*" (:pattern %)) %) (:subnet/path-acl shell-pol))]
                   (and (some? core-dir)
                        (some? shell-dir)
-                       (= 1 (get-in core-dir [:principal :threshold]))
-                       (= 1 (get-in shell-dir [:principal :threshold]))
+                       (= 1 (-> core-dir :principal :threshold))
+                       (= 1 (-> shell-dir :principal :threshold))
                        (= core-dir shell-dir)))))
 
 ;; =============================================================================
@@ -198,7 +198,7 @@
   (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and config/default-circle-member-pubkeys"
     (let [expected (:prism config/default-circle-member-pubkeys)]
       (is (= expected core-infra/k-prism-agent-pubkey))
-      (is (= expected shell-infra/k-prism-agent-pubkey))
+      (is (= expected core-infra/k-prism-agent-pubkey))
       (is (= expected core-infra/K_prism))
       (is (= expected shell-infra/K_prism))
       (is (contains? shell-infra/default-dev-signers expected))))
@@ -214,7 +214,7 @@
       (try
         (with-redefs [core-infra/k-prism-agent-pubkey prism-pk
                       core-infra/K_prism prism-pk
-                      shell-infra/k-prism-agent-pubkey prism-pk
+                      core-infra/k-prism-agent-pubkey prism-pk
                       shell-infra/K_prism prism-pk]
           (let [core-pol (core-infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                            :trust-anchors #{anchor-pk}
@@ -254,9 +254,9 @@
                 (let [cr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl core-pol))
                       sr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl shell-pol))
                       mr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl merged-pol))]
-                  (is (contains? (get-in cr [:principal :signers]) prism-pk) (str "core/infra missing prism on " pat))
-                  (is (contains? (get-in sr [:principal :signers]) prism-pk) (str "shell/infra missing prism on " pat))
-                  (is (contains? (get-in mr [:principal :signers]) prism-pk) (str "merge-upgraded-policy missing prism on " pat))))
+                  (is (contains? (-> cr :principal :signers) prism-pk) (str "core/infra missing prism on " pat))
+                  (is (contains? (-> sr :principal :signers) prism-pk) (str "shell/infra missing prism on " pat))
+                  (is (contains? (-> mr :principal :signers) prism-pk) (str "merge-upgraded-policy missing prism on " pat))))
               (doseq [allowed-path ["plans/tracker/actors/prism.edn" "reviews/prism-r1.md" "patches/prism-r1.patch"]]
                 (is (true? (:applied? (attempt-put! allowed-path "ok"))) (str "Prism should be allowed on " allowed-path)))
               (doseq [denied-path ["dist/bitecho-light-node.cjs" "web/app/index.html" "web/index.html"]]

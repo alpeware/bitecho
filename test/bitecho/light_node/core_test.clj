@@ -2,6 +2,7 @@
   "Tests and generative invariants for the pure light-node protocol state machine."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
@@ -20,7 +21,9 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.net.relay-pool :as relay-pool]
             [bitecho.rendezvous.core :as rdv]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -68,7 +71,7 @@
   "Predicate to detect gossip network envelopes."
   [env]
   (or (= :receive-gossip (:type env))
-      (= :receive-gossip (get-in env [:event :type]))
+      (= :receive-gossip (-> env :event :type))
       (and (= 2 (:v env)) (= :gossip/msg (:t env)))))
 
 (defspec ^{:doc "Property: Two-party light-node rendezvous and sealed-channel bidirectional messaging conversation"}
@@ -162,7 +165,7 @@
                           replay-dropped? (= 1 (count (:pending-offers (:state res-replay))))]
                       (and accepted? (if duplicate? replay-dropped? true)))
                     (and (empty? (:pending-offers (:state res-bob)))
-                         (empty? (get-in res-bob [:state :pending-offers]))
+                         (empty? (-> res-bob :state :pending-offers))
                          (pos? (get-in (:state res-bob) [:diagnostics :epoch-skew-dropped] 0)))))))
 
 (defspec ^{:doc "Property: JSONL processor handles arbitrary strings without crashing and never leaks private keys"}
@@ -250,8 +253,8 @@
                                      (= recipient (get % "receiver"))
                                      (= recipient (get % "recipient")))
                                txs)
-                       (= (get-in steps [:state :transfer-seq]) n)
-                       (= (get-in steps [:state :last-transfer-hash]) (get (last txs) "transfer_hash"))))))
+                       (= (-> steps :state :transfer-seq) n)
+                       (= (-> steps :state :last-transfer-hash) (get (last txs) "transfer_hash"))))))
 
 (deftest test-non-vacuous-epoch-skew-and-adoption
   (testing "Light node adopts first epoch when uninitialized and rejects DM offer skew > 120 on non-open session even from epoch 0"
@@ -767,7 +770,7 @@
                                                           (env2-h/v2-cmd-opts alice-priv))
                       st-a2 (:state tf-res)
                       deliver-env (second (:net-envelopes tf-res))
-                      deliver-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed deliver-env))
+                      deliver-ev (:event (env2/unwrap-authenticated-agent-event-detailed deliver-env))
                       val-st2 (:state (sm/handle-event val-st1 deliver-ev))
 
                       ;; 3. settle-intent
@@ -775,7 +778,7 @@
                                                               (env2-h/v2-cmd-opts alice-priv))
                       st-a3 (:state intent-res)
                       intent-env (first (:net-envelopes intent-res))
-                      intent-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed intent-env))
+                      intent-ev (:event (env2/unwrap-authenticated-agent-event-detailed intent-env))
                       val-st3 (:state (sm/handle-event val-st2 intent-ev))
 
                       ;; 4. submit-vouchers
@@ -783,7 +786,7 @@
                       vouchers-res (hub-dispatch/handle-command st-a3 {"cmd" "submit-vouchers" "vouchers" [ack]} alice-priv
                                                                 (env2-h/v2-cmd-opts alice-priv))
                       voucher-env (first (:net-envelopes vouchers-res))
-                      voucher-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed voucher-env))
+                      voucher-ev (:event (env2/unwrap-authenticated-agent-event-detailed voucher-env))
                       val-st4 (:state (sm/handle-event val-st3 voucher-ev))
 
                       ;; 5. Finalize consensus blocks: b1 executes transfers/intents, b2 settles epoch 1 vouchers
@@ -807,7 +810,7 @@
                       net-intent (- intent-amt take-amt)
                       expected-alice-bal (- init-balance transfer-amt intent-amt voucher-debit)
                       expected-bob-bal (+ transfer-amt net-intent)
-                      burn-win (:window (sm/extract-burn-window val-final))
+                      burn-win (:window (contagion/extract-burn-window val-final))
                       win-entry-0 (first (filter #(= 0 (first %)) burn-win))]
                   (and (= 3 (count (:pending-receipts val-st4)))
                        (empty? (:pending-receipts val-final))
@@ -1503,21 +1506,21 @@
               callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
               recv-bad (rx-v2 callee-st tampered-payload callee-priv)]
           (is (empty? (:stdout-events recv-bad)))
-          (is (empty? (get-in recv-bad [:state :pending-offers]))))
+          (is (empty? (-> recv-bad :state :pending-offers))))
 
         ;; Mesh agent event envelope with DAC
         (let [event {:type :settle-intent :payer agent-pub :receiver callee-pub :amount 100 :epoch 10 :dac dac}
               wrapped (env2-h/wrap-v2 event agent-pub agent-priv dac)
-              unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wrapped))]
+              unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wrapped))]
           (is (some? unwrapped))
           (is (= (:principal-id (env2-h/signer-for-key agent-priv)) (:sender unwrapped)))
-          (is (= (:dac-id dac) (get-in unwrapped [:dac :dac-id]))))
+          (is (= (:dac-id dac) (-> unwrapped :dac :dac-id))))
 
         ;; Mesh drops envelope if DAC is expired or invalid
         (let [bad-dac (assoc dac :signature (apply str (repeat 128 "0")))
               bad-event {:type :settle-intent :payer agent-pub :receiver callee-pub :amount 100 :epoch 10 :dac bad-dac}
               bad-wrapped (env2-h/wrap-v2 bad-event agent-pub agent-priv bad-dac)
-              unwrapped-bad (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-wrapped))]
+              unwrapped-bad (:event (env2/unwrap-authenticated-agent-event-detailed bad-wrapped))]
           (is (nil? unwrapped-bad)))))))
 
 (defspec ^{:doc "Property: Directory attestation PoP & authority security, key rotation continuity, and DAC delegation invariants"}
@@ -2084,12 +2087,12 @@
           env-with-dac (env2-h/wrap-v2 (assoc raw-event :dac dac) agent-pub agent-priv)]
 
       ;; 1. Event without DAC unwraps in 1-arity cleanly
-      (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-dac))]
+      (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed env-no-dac))]
         (is (some? unwrapped))
         (is (= agent-pid (:sender unwrapped))))
 
       ;; 2. Event with DAC and valid epoch unwraps in 1-arity cleanly
-      (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-with-dac))]
+      (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed env-with-dac))]
         (is (some? unwrapped))
         (is (= agent-pid (:sender unwrapped))))
 
@@ -2101,22 +2104,22 @@
                          :receipt-id "rec-2"
                          :dac dac}
             env-no-ep (env2-h/wrap-v2 event-no-ep agent-pub agent-priv)]
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep))))
+        (is (nil? (:event (env2/unwrap-authenticated-agent-event-detailed env-no-ep))))
 
         ;; But succeeds in 2-arity when opts supplies :current-epoch 15
-        (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
-                                                                                                :required-scope "settle-intent"}))]
+        (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                           :required-scope "settle-intent"}))]
           (is (some? unwrapped))
           (is (= agent-pid (:sender unwrapped))))
 
         ;; And fails closed in 2-arity when required-scope is not permitted by DAC
-        (let [unwrapped-denied (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
-                                                                                                       :required-scope "admin"}))]
+        (let [unwrapped-denied (:event (env2/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                                  :required-scope "admin"}))]
           (is (nil? unwrapped-denied)))
 
         ;; And fails closed in 2-arity when DAC is revoked
-        (let [unwrapped-revoked (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
-                                                                                                        :revoked-dacs #{(:dac-id dac)}}))]
+        (let [unwrapped-revoked (:event (env2/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                                   :revoked-dacs #{(:dac-id dac)}}))]
           (is (nil? unwrapped-revoked)))))))
 
 ;; -----------------------------------------------------------------------------
@@ -2564,9 +2567,9 @@
         (is (string? eid))
         (is (= "locked" (get-in res1 [:response "status"])))
         (is (= "bob" (get-in res1 [:response "receiver_petname"])))
-        (is (= 4000 (get-in s1 [:account :spendable])))
+        (is (= 4000 (-> s1 :account :spendable)))
         (is (= 1 (count (:net-envelopes res1))))
-        (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res1))))]
+        (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res1))))]
           (is (= :lock-intent (:type unwrapped)))
           (is (= agent-pub (:payer unwrapped)))
           (is (= peer-pub (:receiver unwrapped))))
@@ -2583,7 +2586,7 @@
                                                    (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-rel [:response "ok"])))
           (is (= "release-submitted" (get-in res-rel [:response "status"])))
-          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-rel))))]
+          (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-rel))))]
             (is (= :release-intent (:type unwrapped)))
             (is (string? (:payer-signature unwrapped)))
             (is (escrow/verify-escrow-release-sig agent-pub eid d-hash (:payer-signature unwrapped)))))
@@ -2606,7 +2609,7 @@
                                                        agent-priv
                                                        (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-pre-rel [:response "ok"])))
-          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-pre-rel))))]
+          (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-pre-rel))))]
             (is (= secret (:preimage unwrapped)))))
 
         ;; 5. refund-intent emits refund envelope (after expires_epoch 20)
@@ -2614,7 +2617,7 @@
                                                    (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-ref [:response "ok"])))
           (is (= "refund-submitted" (get-in res-ref [:response "status"])))
-          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-ref))))]
+          (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-ref))))]
             (is (= :refund-intent (:type unwrapped)))
             (is (= eid (:escrow-id unwrapped))))))
 
@@ -2830,9 +2833,9 @@
                       applied (when (:ok? q-res) (hub-sync/apply-verified-chain-state-snapshot init-st (:snapshot q-res)))]
                   (and (:ok? q-res)
                        (= 3 (:quorum-count q-res))
-                       (= bal (get-in applied [:account :balance]))
-                       (= spd (get-in applied [:account :spendable]))
-                       (= seq-num (get-in applied [:account :seq]))
+                       (= bal (-> applied :account :balance))
+                       (= spd (-> applied :account :spendable))
+                       (= seq-num (-> applied :account :seq))
                        (= (max 1 fin-ep) (:epoch applied))
                        (= (count escrows) (count (:escrows applied)))
 
@@ -2895,9 +2898,9 @@
                              stdout (first (:stdout-events wire-res2))]
                          (and (= 1 (count (:chain-state-snapshots st1)))
                               (= 1 (:epoch st1))
-                              (nil? (get-in st1 [:account :finalized-epoch]))
+                              (nil? (-> st1 :account :finalized-epoch))
                               (empty? (:stdout-events wire-res1))
-                              (= 6600 (get-in st2 [:account :finalized-epoch]))
+                              (= 6600 (-> st2 :account :finalized-epoch))
                               (= 6600 (:epoch st2))
                               (some? stdout)
                               (= "chain-state-synced" (get stdout "event"))
@@ -2951,18 +2954,18 @@
       ;; First snapshot buffered, no state mutation
       (is (= 1 (count (:chain-state-snapshots st-1))))
       (is (= 1 (:epoch st-1)))
-      (is (nil? (get-in st-1 [:account :finalized-epoch])))
+      (is (nil? (-> st-1 :account :finalized-epoch)))
       (is (empty? (:stdout-events res-1)))
 
       ;; Second matching snapshot from different validator completes 2/3 quorum
       (let [res-2 (rx-v2 st-1 snap-1 user-priv)
             st-2 (:state res-2)
             sync-event (first (:stdout-events res-2))]
-        (is (= 100 (get-in st-2 [:account :finalized-epoch])))
+        (is (= 100 (-> st-2 :account :finalized-epoch)))
         (is (= 100 (:epoch st-2)))
-        (is (= 50000 (get-in st-2 [:account :balance])))
-        (is (= 45000 (get-in st-2 [:account :spendable])))
-        (is (= 42 (get-in st-2 [:account :seq])))
+        (is (= 50000 (-> st-2 :account :balance)))
+        (is (= 45000 (-> st-2 :account :spendable)))
+        (is (= 42 (-> st-2 :account :seq)))
         (is (= "chain-state-synced" (get sync-event "event")))
         (is (= 100 (get sync-event "finalized_epoch")))
         (is (= 2 (get sync-event "quorum_count")))))
@@ -3115,7 +3118,7 @@
               st-2 (:state res-2)]
           (is (= 6600 (:epoch st-2)))
           (is (true? (:epoch-initialized? st-2)))
-          (is (= 6600 (get-in st-2 [:account :finalized-epoch]))))))))
+          (is (= 6600 (-> st-2 :account :finalized-epoch))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 27. Wire Protocol Versioning & Rolling-Upgrade Compatibility (Milestone 7 / FLAG B)
@@ -3154,7 +3157,7 @@
                       invalid-env? (core-mesh/valid-agent-envelope-version? unsupported-msg)
                       sample-event {:type :refund-intent :escrow-id "escrow-1" :epoch 1 :seq 1}
                       wrapped (env2-h/wrap-v2 sample-event user-pub user-priv)
-                      unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wrapped))]
+                      unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wrapped))]
                   (and
        ;; Helper invariants
                    (false? (:ok? unsupported-chk))
@@ -3168,9 +3171,9 @@
        ;; handle-wire-payload invariants (Rule 5: Zero Silent Failures, counted diagnostics)
                    (= false (get-in rej-res [:response "ok"]))
                    (= "unsupported-wire-version" (get-in rej-res [:response "error"]))
-                   (= 1 (get-in st-rej [:wire-version-diagnostics :unsupported-dropped]))
-                   (= v-unsupported (get-in st-rej [:wire-version-diagnostics :last-unsupported-version]))
-                   (= "unsupported-wire-version" (get-in st-rej [:wire-version-diagnostics :last-error]))
+                   (= 1 (-> st-rej :wire-version-diagnostics :unsupported-dropped))
+                   (= v-unsupported (-> st-rej :wire-version-diagnostics :last-unsupported-version))
+                   (= "unsupported-wire-version" (-> st-rej :wire-version-diagnostics :last-error))
                    (= 1 (count (:stdout-events rej-res)))
                    (= "wire-version-rejected" (get (first (:stdout-events rej-res)) "event"))
 
@@ -3196,7 +3199,7 @@
                                            (:privkey-bytes node))
           st1 (:state res)]
       (is (true? (get-in res [:response "ok"])))
-      (is (= 1850 (get-in st1 [:account :finalized-epoch])))
+      (is (= 1850 (-> st1 :account :finalized-epoch)))
       (is (= 1850 (:epoch st1)))
       (is (true? (:epoch-initialized? st1))))))
 
@@ -3615,8 +3618,8 @@
           events (mapv (fn [i] {"event" "message-received" "session_id" "s1" "text" (str "msg-" i)}) (range 300))
           st-bounded (hub-dispatch/enqueue-actionable-events st0 events)]
       (is (= 256 (count (:event-queue st-bounded))))
-      (is (= 44 (get-in st-bounded [:diagnostics :event-queue-overflow])))
-      (is (= 44 (get-in st-bounded [:diagnostics :dropped])))
+      (is (= 44 (-> st-bounded :diagnostics :event-queue-overflow)))
+      (is (= 44 (-> st-bounded :diagnostics :dropped)))
       (is (= 45 (get (first (:event-queue st-bounded)) "event_id")))
       (is (= 300 (get (last (:event-queue st-bounded)) "event_id"))))))
 
@@ -3818,10 +3821,10 @@
             env (first (:net-envelopes rel-res))]
         (is (true? (get rel-resp "ok")))
         (is (= "release-submitted" (get rel-resp "status")))
-        (is (= src (get-in env [:event :puzzle-source])))
-        (is (= {} (get-in env [:event :solution])))
+        (is (= src (-> env :event :puzzle-source)))
+        (is (= {} (-> env :event :solution)))
         ;; payer-signature must NOT be auto-generated on puzzle release
-        (is (nil? (get-in env [:event :payer-signature]))))))
+        (is (nil? (-> env :event :payer-signature))))))
 
   (testing "lock-intent with mismatched puzzle-hash fails closed"
     (let [alice (test-identity)
@@ -4102,10 +4105,10 @@
         (is (= "homebrew-cafe" (get-in b-res [:response "subnet_id"])))
         (is (= 100 (get-in b-res [:response "burn"])))
         (is (false? (get-in b-res [:response "zero_burn"])))
-        (is (= 900 (get-in st-a1 [:account :spendable])))
-        (is (= 900 (get-in st-a1 [:account :balance])))
-        (is (= 100 (get-in st-a1 [:local-accounting :burned-ech])))
-        (is (= :receive-gossip (get-in env [:event :type])))
+        (is (= 900 (-> st-a1 :account :spendable)))
+        (is (= 900 (-> st-a1 :account :balance)))
+        (is (= 100 (-> st-a1 :local-accounting :burned-ech)))
+        (is (= :receive-gossip (-> env :event :type)))
         (is (= "*" (:subnet-id env)))
         (is (= 100 (get-in env [:event :message :burn-amount])))
         (let [inner (hub-pers/thaw-payload (get-in env [:event :message :payload]))]
@@ -4152,8 +4155,8 @@
             put-env (first (:net-envelopes put-res))]
         (is (true? (get-in put-res [:response "ok"])))
         (is (= 100 (get-in put-res [:response "burn"])))
-        (is (= 900 (get-in st-a1 [:account :spendable])))
-        (is (= :receive-gossip (get-in put-env [:event :type])))
+        (is (= 900 (-> st-a1 :account :spendable)))
+        (is (= :receive-gossip (-> put-env :event :type)))
         (is (= :storage-replicate (:bitecho/type put-env)))
         (is (= "*" (:subnet-id put-env)))
         (is (= 100 (get-in put-env [:event :message :burn-amount])))
@@ -4173,8 +4176,8 @@
               cap-env (first (:net-envelopes cap-res))]
           (is (true? (get-in cap-res [:response "ok"])))
           (is (= 100 (get-in cap-res [:response "burn"])))
-          (is (= 800 (get-in st-a2 [:account :spendable])))
-          (is (= :receive-gossip (get-in cap-env [:event :type])))
+          (is (= 800 (-> st-a2 :account :spendable)))
+          (is (= :receive-gossip (-> cap-env :event :type)))
           (is (= :capability-replicate (:bitecho/type cap-env)))
           (is (= "*" (:subnet-id cap-env)))
           (is (= 100 (get-in cap-env [:event :message :burn-amount])))
@@ -4231,7 +4234,7 @@
             st-e1 (:state sub-res)
             sub-env (first (:net-envelopes sub-res))]
         (is (= {"ok" true "bip_id" "BIP-001" "subnet_id" "bitecho-dev"} (select-keys (:response sub-res) ["ok" "bip_id" "subnet_id"])))
-        (is (= 19900 (get-in st-e1 [:account :spendable])))
+        (is (= 19900 (-> st-e1 :account :spendable)))
         (is (some? sub-env))
         ;; Replicate BIP-001 to Gauss and Noether
         (let [st-g1 (:state (rx-v2 st-g0 sub-env priv-g))
@@ -4282,7 +4285,7 @@
             bcr-envs (:net-envelopes bcr-res)]
         (is (= {"ok" true "bounty_id" "bounty-bip001" "capability_path" "bounty/bounty-bip001"}
                (select-keys (:response bcr-res) ["ok" "bounty_id" "capability_path"])))
-        (is (= 9900 (get-in st-e1 [:account :spendable])))
+        (is (= 9900 (-> st-e1 :account :spendable)))
         (let [clist (e-cmd st-e1 {"cmd" "capability-list" "subnet_id" "bitecho-dev"})
               cres (e-cmd st-e1 {"cmd" "capability-resolve" "subnet_id" "bitecho-dev" "path" "bounty/bounty-bip001"})]
           (is (= 1 (get-in clist [:response "count"])))
@@ -4305,8 +4308,8 @@
           (is (= {"ok" true "builder_net" 8457 "auditor_net" 1493 "protocol_take" 50}
                  (select-keys (:response settle-res) ["ok" "builder_net" "auditor_net" "protocol_take"])))
           ;; Builder Gauss and Auditor Noether receive their on-chain transfers and bounty settlement replication
-          (is (= (+ 5000 8457) (get-in st-g2 [:account :balance])))
-          (is (= (+ 5000 1493) (get-in st-n2 [:account :balance]))))))))
+          (is (= (+ 5000 8457) (-> st-g2 :account :balance)))
+          (is (= (+ 5000 1493) (-> st-n2 :account :balance))))))))
 
 (defspec ^{:doc "Verifies pre-parsed JSON string-keyed maps passed to `puzzle-eval` (e.g. via HTTP `/ctl`) produce identical SCI evaluation results to EDN/JSON string solutions."}
   prop-puzzle-eval-and-release-intent-json-map-solution-parity
@@ -4317,7 +4320,7 @@
     (prop/for-all [secret gen/string-alphanumeric
                    amount (gen/choose 10 10000)]
                   (let [src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
-                        nested-src (str "(fn [env solution] (if (= (get-in solution [:outer :inner]) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
+                        nested-src (str "(fn [env solution] (if (= (-> solution :outer :inner) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
                         ev #(hub-dispatch/handle-command st {"cmd" "puzzle-eval" "puzzle_source" %1 "amount" amount "solution" %2} priv)
                         res-map (ev src {"preimage" secret})
                         res-edn (ev src (pr-str {:preimage secret}))
@@ -4351,12 +4354,12 @@
     (doseq [[in out] [["https://ns1.bitecho.org" "ns1"] ["https://ns2.bitecho.org/" "ns2"]
                       ["http://ns3.bitecho.org:8080/statusz" "ns3"] ["https://node1.bitecho.org" "node1"]
                       ["ns1" "ns1"] [:node3 "node3"] ["https://bitecho.org" nil] ["" nil] [nil nil]]]
-      (is (= out (browser/relay-url->peer-id in)))))
+      (is (= out (relay-pool/relay-url->peer-id in)))))
 
   (testing "generative: any known peer ID wrapped in a URL round-trips to itself"
     (qc-pass! 100
               (prop/for-all [pid gen-peer-id scheme (gen/elements ["https://" "http://"]) suffix (gen/elements ["" "/" "/statusz" ":443/statusz"])]
-                            (= pid (browser/relay-url->peer-id (str scheme pid ".bitecho.org" suffix)))))))
+                            (= pid (relay-pool/relay-url->peer-id (str scheme pid ".bitecho.org" suffix)))))))
 
 (deftest choose-chain-state-transport-generative-test
   (testing "explicit :relay-only? always chooses :http with zero false fallback alarms"
@@ -4386,8 +4389,8 @@
                               (let [d (browser/choose-chain-state-transport
                                        {:open-peers open-peers :relay-only? false :wire-failed? wire-failed? :cause (when wire-failed? :rpc-timeout)})]
                                 (and (= :http (:transport d)) (true? (:fallback? d))
-                                     (= :fx/diagnose (get-in d [:diagnose :fx/type]))
-                                     (= :chain-state-http-fallback (get-in d [:diagnose :reason])))))))))
+                                     (= :fx/diagnose (-> d :diagnose :fx/type))
+                                     (= :chain-state-http-fallback (-> d :diagnose :reason)))))))))
 
 (deftest choose-statusz-transport-generative-test
   (testing "explicit :relay-only? always chooses :http with zero false fallback alarms"
@@ -4407,9 +4410,9 @@
                                 (= {:transport :wire :peer-id target :fallback? false :diagnose nil}
                                    (select-keys d [:transport :peer-id :fallback? :diagnose]))
                                 (and (= :http (:transport d)) (true? (:fallback? d))
-                                     (= :fx/diagnose (get-in d [:diagnose :fx/type]))
-                                     (= :statusz-http-fallback (get-in d [:diagnose :reason]))
-                                     (= target (get-in d [:diagnose :target-peer-id]))))))))
+                                     (= :fx/diagnose (-> d :diagnose :fx/type))
+                                     (= :statusz-http-fallback (-> d :diagnose :reason))
+                                     (= target (-> d :diagnose :target-peer-id))))))))
 
   (testing "when target-peer-id is nil and open-peers is non-empty, picks an open peer over :wire"
     (qc-pass! 100
@@ -4430,7 +4433,7 @@
           priv (:private-key kp)
           cs-req (browser/build-chain-state-rpc-req "cs-1" pub-hex "nonce-42")
           stz-req (browser/build-statusz-rpc-req "stz-1")
-          rt #(:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (fressian/encode-wire %))))
+          rt #(:event (env2/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (fressian/encode-wire %))))
           cs-signed (browser/sign-wire-rpc-envelope cs-req pub-hex priv)
           stz-signed (browser/sign-wire-rpc-envelope stz-req pub-hex priv)
           cs-u (rt cs-signed)
@@ -4460,8 +4463,8 @@
                                   out (browser/record-statusz-fallback-diagnostic {:statusz-http-fallback init-cnt} diag)
                                   expected-cause (if (keyword? cause) (name cause) (str cause))]
                               (and (= (inc init-cnt) (:statusz-http-fallback out))
-                                   (= expected-cause (get-in out [:last_statusz_fallback :cause]))
-                                   (= target (get-in out [:last_statusz_fallback :target_peer_id]))))))))
+                                   (= expected-cause (-> out :last_statusz_fallback :cause))
+                                   (= target (-> out :last_statusz_fallback :target_peer_id))))))))
 
 (deftest format-statusz-result-generative-test
   (testing "wire and explicit relay-only http results omit fallback_cause and set fallback false"

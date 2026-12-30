@@ -150,12 +150,12 @@
       (is (= "packed" (:fmt parsed)))
       (is (= "2fc0579f-8113-47ea-b116-bb5a8db9202a" (:aaguid parsed)))
       (is (= 48 (count (seq (:credential-id parsed)))))
-      (let [flags (get-in parsed [:auth-data :flags])]
+      (let [flags (-> parsed :auth-data :flags)]
         (is (true? (:up? flags)))
         (is (true? (:uv? flags)))
         (is (true? (:at? flags)))
         (is (true? (:ed? flags))))
-      (is (= 1 (get-in parsed [:auth-data :sign-count]))))))
+      (is (= 1 (-> parsed :auth-data :sign-count))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; FIDO MDS v3 & Standing Constraint 6 UNVERIFIED Label Tests
@@ -185,7 +185,7 @@
           parsed (fido/parse-mds-jwt-unverified jwt)]
       (is (= "UNVERIFIED" (:verification-status parsed)))
       (is (= "UNVERIFIED" (:label parsed)))
-      (is (= 12345 (get-in parsed [:payload :nonce]))))))
+      (is (= 12345 (-> parsed :payload :nonce))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Discoverable Credential Seed Recovery & Cold-Certifies-Hot DAC Tests
@@ -198,7 +198,7 @@
           assert-opts (webauthn/build-assertion-options {:seed-bytes seed})
           recovered (webauthn/recover-seed-from-assertion {:user-handle seed})
           recovered-prf (webauthn/recover-seed-from-assertion {:extensions {:prf {:results {:first seed}}}})]
-      (is (= "required" (get-in reg-opts [:authenticatorSelection :residentKey])))
+      (is (= "required" (-> reg-opts :authenticatorSelection :residentKey)))
       (is (= #{-7 -8 -257} (set (map :alg (:pubKeyCredParams reg-opts)))))
       (is (empty? (:allowCredentials assert-opts)))
       (is (= "required" (:userVerification assert-opts)))
@@ -229,8 +229,8 @@
           backup-seed (crypto/random-bytes 32)
           with-backup (webauthn/register-backup-key primary-state {:backup-seed backup-seed})
           recovered (webauthn/recover-from-backup-key backup-seed)]
-      (is (some? (get-in with-backup [:backup-key :public-hex])))
-      (is (= :parked (get-in with-backup [:backup-key :yubico-enrollment])))
+      (is (some? (-> with-backup :backup-key :public-hex)))
+      (is (= :parked (-> with-backup :backup-key :yubico-enrollment)))
       (is (some? (:public-key recovered)))))
 
   (testing "Non-extractable WebCrypto key specification and warning"
@@ -303,6 +303,6 @@
           st1 (hub-fed/create-team-call-subnet st0 {:topic-name "standup-alpha" :peers ["alice" "bob"]})
           dashboard (hub-fed/anchor-dashboard-view st1)]
       (is (some? (:team-call-subnet dashboard)))
-      (is (= "team-call/standup-alpha" (get-in dashboard [:team-call-subnet :subnet-id])))
-      (is (= "UNVERIFIED" (get-in dashboard [:fido-authenticator :label])))
-      (is (str/starts-with? (get-in dashboard [:identity :address]) "ech1")))))
+      (is (= "team-call/standup-alpha" (-> dashboard :team-call-subnet :subnet-id)))
+      (is (= "UNVERIFIED" (-> dashboard :fido-authenticator :label)))
+      (is (str/starts-with? (-> dashboard :identity :address) "ech1")))))

@@ -101,7 +101,7 @@
       (contains? opts :trusted-root-manifest)
       {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
 
-      (and (string? explicit-path) (not (str/blank? explicit-path)))
+      (schema/non-blank-str? explicit-path)
       (let [f (io/file explicit-path)]
         {:source :override :manifest (when (.exists f) (read-edn f)) :has-lkg? has-lkg?})
 
@@ -209,7 +209,7 @@
            trusted-deploy-authorities prefer-manifest-first?
            current-epoch-fn on-event on-verified-pointer stop-node-fn!
            mesh-connected-fn mesh-chunk-fetch-fn] :as opts}]
-  (when (and (string? pointer-url) (not (str/blank? pointer-url)))
+  (when (schema/non-blank-str? pointer-url)
     (let [jar-path (current-jar-path)
           cur-cid (file-sha256-hex jar-path)
           poll-ms (max 5000 (long (or poll-interval-ms 60000)))

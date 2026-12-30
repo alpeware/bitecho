@@ -248,7 +248,7 @@
                             (= :keystore-locked-write-rejected (:reason %)))
                       (:effects res))
                 (str verb " must emit counted :diagnose effect"))
-            (is (= (get-in st [:account :spendable])
+            (is (= (-> st :account :spendable)
                    (get-in res [:state :account :spendable]))
                 (str verb " must not mutate spendable balance"))
             (is (= (get-in st [:escrows escrow-id :status])
@@ -295,7 +295,7 @@
     (prop/for-all [seq-cmds (gen/vector (gen/elements signing-cmds) 1 12)]
                   (let [final (reduce (fn [{:keys [st ok-all?]} cmd]
                                         (let [res (hub-dispatch/handle-command st cmd nil)
-                                              prev-cnt (long (or (get-in st [:diagnostics :keystore-locked-write-rejected]) 0))
+                                              prev-cnt (long (or (-> st :diagnostics :keystore-locked-write-rejected) 0))
                                               next-cnt (long (or (get-in res [:state :diagnostics :keystore-locked-write-rejected]) 0))
                                               diag-ok? (boolean
                                                         (some #(and (= :fx/diagnose (:fx/type %))
@@ -313,7 +313,7 @@
                     (and (:ok-all? final)
                          (= (count seq-cmds)
                             (get-in final [:st :diagnostics :keystore-locked-write-rejected]))
-                         (= (get-in st0 [:account :spendable])
+                         (= (-> st0 :account :spendable)
                             (get-in final [:st :account :spendable])))))))
 
 ;; =============================================================================
