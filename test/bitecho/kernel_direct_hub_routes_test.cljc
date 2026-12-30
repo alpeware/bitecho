@@ -9197,47 +9197,54 @@
                        (= 1 (kernel/current-generation {}))))))
 
 (defn- verify-crypto-sign-cutover
-  "Shared helper verifying `create-runtime` + `step-and-exec!` `:crypto/sign` with `IKeyProvider`."
+  "Shared helper verifying single-root `create-runtime` atom identity (`BIP-074A`),
+   `step-and-exec!` `:crypto/sign` with `IKeyProvider`, and `:conn/close` lifecycle."
   [sh req-suffix gen-n]
-  (let [rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh)
+  (let [live-atom (:state-atom (bip048-rt/create-runtime {} nil {:root-extras {:shell-tag req-suffix}}))
+        rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh {:state-atom live-atom})
         rid (str "cut-" req-suffix)
-        bs #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))
-        res (kernel-exec/step-and-exec!
-             (:state-atom rt) kernel/step-one
-             {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
-              :scope :crypto :generation gen-n :req-id rid :crypto-op :sign-ed25519 :payload bs}
-             (kernel-exec/make-shell-exec-handlers sh))
-        st-end @(:state-atom rt)]
-    (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
-         (empty? (get-in st-end [:ephemeral :crypto-pending]))
-         (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
-         (diag-conserved? (:diagnostics st-end)))))
+        step! #(kernel-exec/step-and-exec! (:state-atom rt) kernel/step-one % (kernel-exec/make-shell-exec-handlers sh))
+        res (step! {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+                    :scope :crypto :generation gen-n :req-id rid :crypto-op :sign-ed25519
+                    :payload #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))})
+        _ (step! {:op :conn/dial :ingress :shell :genesis-cid p1a-genesis-cid
+                  :scope :conn :generation gen-n :peer-id rid})
+        close-res (step! (bip048-rt/conn-close-event @live-atom p1a-genesis-cid rid))
+        st-end @live-atom
+        ep (:ephemeral st-end)]
+    (= [true req-suffix false 2 :closed 0 true true true]
+       [(identical? (:state-atom rt) live-atom) (:shell-tag st-end)
+        (:cap-exceeded? res) (:steps res) (get-in ep [:conns rid :phase])
+        (get-in close-res [:summary :unknown]) (empty? (:crypto-pending ep))
+        (some? (get-in ep [:crypto-results rid :signature])) (diag-conserved? (:diagnostics st-end))])))
+
+(defn- mem-kp [] (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory))
 
 (defn- verify-shell-live-cutover
   "Shared Wave 4A/4B/4C helper exercising `create-runtime` + `step-and-exec!` + `IKeyProvider` + all 5 hooks."
   [make-shell exec-cas-fn req-suffix gen-n extra-fx]
-  (let [kprov (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)
-        hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
-        rec (fn [k] #(swap! hooks update k conj %))
-        sh (make-shell {:allow-memory-only? true :key-provider kprov
-                        :on-cas (fn [fx] (swap! hooks update :cas conj fx) :cas-ok)
+  (let [hooks (atom {})
+        rec #(fn [fx] (swap! hooks update % (fnil conj []) fx))
+        sh (make-shell {:allow-memory-only? true :key-provider (mem-kp)
+                        :on-cas #(do (swap! hooks update :cas (fnil conj []) %) :cas-ok)
                         :on-persist (rec :persist) :on-timer (rec :timer)
                         :on-stream-send (rec :stream) :on-telemetry (rec :telemetry)})
-        b1 #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1]))
-        cas-fx {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix) :bytes b1}
+        cas-fx {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix)
+                :bytes #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1]))}
         sign-ok? (verify-crypto-sign-cutover sh req-suffix gen-n)
-        cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (fx/exec-effects! sh [cas-fx] (fn [_] nil)) :cas-ok))
+        noop (constantly nil)
+        cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (fx/exec-effects! sh [cas-fx] noop) :cas-ok))
         _ (fx/exec-effects!
            sh
            (into [{:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
                   {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
                   {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
                  extra-fx)
-           (fn [_] nil))
+           noop)
         h @hooks]
     (and sign-ok? (= :cas-ok cas-res)
-         (every? #(= 1 (count (get h %))) [:cas :persist :timer :stream])
-         (>= (count (:telemetry h)) 1)
+         (= [1 1 1 3] (mapv #(count (get h %)) [:cas :persist :timer :stream]))
+         (pos? (count (:telemetry h)))
          (nil? (:signer-sk @(:state-atom sh))))))
 
 #?(:clj
@@ -9258,9 +9265,8 @@
                                            (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
                                            (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
                                            (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
-                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid}
-                                                      (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)}))
-                         noop (fn [_] {:follow-up-events []})
+                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} (sim/create-sim-shell {:key-provider (mem-kp)}))
+                         noop (constantly {:follow-up-events []})
                          res (kernel-exec/step-and-exec!
                               (:state-atom rt) kernel/step-one
                               {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
@@ -9276,9 +9282,7 @@
   (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
                  gen-n (gen/choose 1 25)]
                 #?(:clj
-                   (verify-crypto-sign-cutover
-                    (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)})
-                    req-suffix gen-n)
+                   (verify-crypto-sign-cutover (sim/create-sim-shell {:key-provider (mem-kp)}) req-suffix gen-n)
                    :cljs
                    (verify-shell-live-cutover browser-shell/create-browser-shell browser-shell/exec-browser-cas!
                                               req-suffix gen-n [{:fx/type :fx/emit :op :status :detail req-suffix}]))))
@@ -9288,17 +9292,18 @@
   (prop/for-all [cid-suf (gen/not-empty gen/string-alphanumeric)
                  wire-gen (gen/choose 2 99)]
                 (let [cid (str "w5a-" cid-suf)
+                      noop (constantly nil)
                       cas-fx {:fx/type :fx/cas :op :put-chunk :cid cid :bytes #?(:clj (byte-array [1 2 3]) :cljs (js/Uint8Array. #js [1 2 3]))}
                       check-cas (fn [make-sh]
                                   (let [seen (atom [])
                                         sh-h (make-sh {:allow-memory-only? true :on-cas #(do (swap! seen conj (:cid %)) :ok)})
                                         sh-m (make-sh {:allow-memory-only? true})]
-                                    (fx/exec-effects! sh-h [cas-fx] (fn [_] nil))
-                                    (fx/exec-effects! sh-m [cas-fx] (fn [_] nil))
+                                    (fx/exec-effects! sh-h [cas-fx] noop)
+                                    (fx/exec-effects! sh-m [cas-fx] noop)
                                     (and (= [cid] @seen) (nil? (get-in @(:state-atom sh-h) [:cas cid]))
                                          (some? (get-in @(:state-atom sh-m) [:cas cid])))))
                       diags (atom [])
-                      _ (ln-shared/apply-conn-event! :w5a-peer (fn [_] nil) (atom (ln-shared/init-conn-state :w5a-peer))
+                      _ (ln-shared/apply-conn-event! :w5a-peer noop (atom (ln-shared/init-conn-state :w5a-peer))
                                                      {:type :dial-started :generation 1} {:on-diagnose! #(swap! diags conj %)})
                       ka (:state-atom (bip048-rt/create-runtime {:chain {:config {:network-genesis-cid p1a-genesis-cid}}} nil))
                       sent (atom [])
@@ -9308,11 +9313,11 @@
                                        [(assoc-in r1 [:ephemeral :pending-vote-barrier :prev] (select-keys r0 [:durable :ephemeral :diagnostics]))
                                         (conj (vec fx) {:fx/type :fx/send :op :send-vote :vote {:epoch 7}})]))
                                 {:type :receive-vote :generation wire-gen :ingress :internal}
-                                {:fx/send #(swap! sent conj %) :fx/emit (fn [_] nil) :fx/diagnose (fn [_] nil)}
+                                {:fx/send #(swap! sent conj %) :fx/emit noop :fx/diagnose noop}
                                 {:max-depth 256
-                                 :persist-barrier-fn (fn [] {:ok? false :error :disk-fail})
+                                 :persist-barrier-fn (constantly {:ok? false :error :disk-fail})
                                  :on-barrier-rollback! (fn [_] (swap! ka bip048-rt/rollback-pending-vote-barrier))
-                                 :on-diagnose! (fn [_] nil)})]
+                                 :on-diagnose! noop})]
                   (and #?(:clj (check-cas jvm-shell/create-jvm-shell)
                           :cljs (and (check-cas node-shell/create-node-shell) (check-cas browser-shell/create-browser-shell)))
                        (boolean (some #(= :unknown-effect-type (:code %)) @diags))
@@ -9933,18 +9938,11 @@
                       [k1 _] (kernel/fold-diagnostics k0 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms base-ts}])
                       [k2 _] (kernel/fold-diagnostics k1 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms query-now}])
                       status-resp (hub-common/fx-reply (second (hub-ops/exec-status k2 query-now {:sync-state s4 :now-ms query-now})))]
-                  (and (= recent-count recent-cnt)
-                       (<= (count burst-ts) obs/default-drop-window-max-entries)
-                       (= obs/default-drop-window-max-entries (count burst-ts))
-                       (false? (:detected? normal-gap))
-                       (nil? (:gap-ms normal-gap))
-                       (true? (:detected? sleep-gap))
-                       (= big-gap-ms (:gap-ms sleep-gap))
-                       ;; ctl status preserves monotonic kernel_dropped AND surfaces new windowed + sleep-wake fields
-                       (= 2 (get status-resp "kernel_dropped"))
-                       (= 1 (get status-resp "recent_kernel_dropped"))
-                       (true? (get status-resp "sleep_wake_gap_detected"))
-                       (= big-gap-ms (get status-resp "last_sleep_wake_gap_ms"))))))
+                  (= [recent-cnt true obs/default-drop-window-max-entries false nil true big-gap-ms 2 1 true big-gap-ms]
+                     [recent-count (<= (count burst-ts) obs/default-drop-window-max-entries) (count burst-ts)
+                      (:detected? normal-gap) (:gap-ms normal-gap) (:detected? sleep-gap) (:gap-ms sleep-gap)
+                      (get status-resp "kernel_dropped") (get status-resp "recent_kernel_dropped")
+                      (get status-resp "sleep_wake_gap_detected") (get status-resp "last_sleep_wake_gap_ms")]))))
 
 (defspec ^{:doc "BIP-066 Wave 2 (Vector 2358 L1): Lazily migrated legacy pointer advancing :seq with the same :target still populates :by-target reverse CID index."}
   prop-bip066-w2-legacy-pointer-same-target-populates-by-target 25
@@ -9955,18 +9953,12 @@
                       sub "devnet.bitecho.org"
                       p-path "site/index.html"
                       cid (data/compute-cid (fressian/utf8->bytes (str "same-target-" seq-n)))
-                      ptr1 (data/sign-pointer privkey {:pointer/authority pubkey :pointer/subnet sub
-                                                       :pointer/path p-path :pointer/seq (dec seq-n)
-                                                       :pointer/target cid :pointer/proof {:proof/type :self}})
-                      ptr2 (data/sign-pointer privkey {:pointer/authority pubkey :pointer/subnet sub
-                                                       :pointer/path p-path :pointer/seq seq-n
-                                                       :pointer/target cid :pointer/proof {:proof/type :self}})
-                      ;; Simulate legacy state with :pointers populated but empty :record-table/:by-target
-                      legacy-st {:pointers {[sub p-path] ptr1}}
-                      res (record/apply-pointer-record legacy-st ptr2 {:strict-delta? false})
-                      bt (get-in res [:state :record-table :by-target])]
+                      base {:pointer/authority pubkey :pointer/subnet sub
+                            :pointer/path p-path :pointer/target cid :pointer/proof {:proof/type :self}}
+                      [ptr1 ptr2] (mapv #(data/sign-pointer privkey (assoc base :pointer/seq %)) [(dec seq-n) seq-n])
+                      res (record/apply-pointer-record {:pointers {[sub p-path] ptr1}} ptr2 {:strict-delta? false})]
                   (and (true? (:ok? res))
-                       (contains? (get bt cid) [sub p-path])))))
+                       (contains? (get-in res [:state :record-table :by-target cid]) [sub p-path])))))
 
 (defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): fx/record-diag deterministically increments [:diagnostics k] by delta, merges optional extra fields, and preserves unrelated state."}
   prop-bip068-w2b-fx-record-diag-invariants 50
@@ -9979,13 +9971,11 @@
                       st2 (fx/record-diag st0 k delta)
                       st3 (fx/record-diag st0 k delta {:last-error err-str})
                       st-nil (fx/record-diag {} k)]
-                  (and (= (inc init-v) (get-in st1 [:diagnostics k]))
-                       (= (+ init-v delta) (get-in st2 [:diagnostics k]))
-                       (= (+ init-v delta) (get-in st3 [:diagnostics k]))
-                       (= err-str (get-in st3 [:diagnostics :last-error]))
-                       (= 7 (get-in st3 [:diagnostics :untouched]))
-                       (= :keep (:other st3))
-                       (= 1 (get-in st-nil [:diagnostics k]))))))
+                  (= [(inc init-v) (+ init-v delta) (+ init-v delta) err-str 7 :keep 1]
+                     [(get-in st1 [:diagnostics k]) (get-in st2 [:diagnostics k])
+                      (get-in st3 [:diagnostics k]) (get-in st3 [:diagnostics :last-error])
+                      (get-in st3 [:diagnostics :untouched]) (:other st3)
+                      (get-in st-nil [:diagnostics k])]))))
 
 (defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): kernel-exec/exec-wal-effects! and exec-mesh-conn-effects! dispatch canonical effects and never silently drop unknown effects."}
   prop-bip068-w2b-kernel-exec-consolidated-dispatchers 40
@@ -10008,19 +9998,14 @@
                                  {:fx/type :fx/stream :op :unknown-mesh-op}]
                                 {:close-node! #(swap! closed conj %)
                                  :on-diagnose! #(swap! mesh-diags conj %)})]
-                  (and (= wal-entries @written)
-                       (= 1 (:unknown wal-res))
-                       (>= (count @diags) 2)
-                       (= [:n1] @closed)
-                       (= 1 (:unknown mesh-res))
-                       (>= (count @mesh-diags) 2)))))
+                  (= [wal-entries 1 true [:n1] 1 true]
+                     [@written (:unknown wal-res) (>= (count @diags) 2)
+                      @closed (:unknown mesh-res) (>= (count @mesh-diags) 2)]))))
 
 (defspec ^{:doc "BIP-072A R3: Oversized payloads, Fressian backref bombs, and raw EDN strings/record constructors are rejected fail-closed by envelope_v2 and state_machine."}
   prop-r3-no-unbounded-decode-fallbacks 20
-  (let [a (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r3-a")))
-        b (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r3-b")))
-        ap (str/lower-case (basalt/bytes->hex (:public a)))
-        bp (str/lower-case (basalt/bytes->hex (:public b)))
+  (let [[a b] (mapv #(crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes %))) ["r3-a" "r3-b"])
+        [ap bp] (mapv #(str/lower-case (basalt/bytes->hex (:public %))) [a b])
         tf (account/create-transfer (:private a) {:sender ap :receiver bp :amount 100 :seq 1 :deps []})
         ok-bs (fressian/encode-canonical {:transfer (into {} tf)})
         edn-bs (fressian/utf8->bytes (pr-str {:transfer tf}))

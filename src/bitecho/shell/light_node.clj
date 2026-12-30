@@ -73,24 +73,26 @@
 (defn- slurp-json-safe [f] (try (json/read-str (slurp f)) (catch Exception _ nil)))
 (defn- err-json! [m] (binding [*out* *err*] (println (json/write-str m))))
 
-(defonce ^{:doc "BIP-048 §5.2 Slice B1: Single-authority JVM light-node process runtime root atom
-  consolidating mesh-chunk handlers, async snapshot writers, storage/latency telemetry,
-  state-load diagnostics, and events-out error counts (5 top-level atoms -> 1)."}
+(defonce ^{:doc "BIP-074A: Single-authority JVM light-node runtime root via `runtime/create-runtime`."}
   jvm-light-runtime-atom
-  (atom {:mesh-chunk-handlers {}
-         :state-writers {}
-         :telemetry {:state-save-ms []
-                     :ctl-ms []
-                     :event-loop-lag-ms []
-                     :state-bytes 0
-                     :cache-index (cache/init-cache-index)
-                     :cache-budget-bytes cache/default-max-cache-bytes
-                     :events-log-bytes 0
-                     :events-log-max-bytes cli/default-max-events-log-bytes
-                     :warn-thresholds status-core/default-latency-thresholds
-                     :diagnostics {}}
-         :load-diagnostics {}
-         :events-out-error-count 0}))
+  (:state-atom
+   (runtime/create-runtime
+    {} nil
+    {:root-extras
+     {:mesh-chunk-handlers {}
+      :state-writers {}
+      :telemetry {:state-save-ms []
+                  :ctl-ms []
+                  :event-loop-lag-ms []
+                  :state-bytes 0
+                  :cache-index (cache/init-cache-index)
+                  :cache-budget-bytes cache/default-max-cache-bytes
+                  :events-log-bytes 0
+                  :events-log-max-bytes cli/default-max-events-log-bytes
+                  :warn-thresholds status-core/default-latency-thresholds
+                  :diagnostics {}}
+      :load-diagnostics {}
+      :events-out-error-count 0}})))
 
 (defn- call-sync-cb! [f]
   (let [box (volatile! nil)] (f #(vreset! box %)) @box))
@@ -1667,10 +1669,8 @@
   (fn [identity node opts]
     (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
           dial-root (rt-adapter/make-io-cell {:channel-id nil :send-fn nil})
-          dial-cur #(rt-adapter/make-atom-cursor dial-root [%])
-          channel-id (dial-cur :channel-id)
+          [channel-id send-fn-atom] (mapv #(rt-adapter/make-atom-cursor dial-root [%]) [:channel-id :send-fn])
           connected? (promise)
-          send-fn-atom (dial-cur :send-fn)
           send-fn (ln-shared/make-validator-send-fn
                    client-node channel-id (assoc opts :identity identity)
                    {:bytes-pred bytes? :api-send! api/send!
@@ -3100,7 +3100,8 @@
                       :started-res {}
                       :daemon-running? true})
             cursor #(rt-adapter/make-atom-cursor jvm-light-runtime-atom [:serve %])
-            load-diags-atom (cursor :load-diags)
+            [load-diags-atom state-atom conn-atom daemon-running? p2p-peers-atom ingress-peers-atom peer-ice-pwds cleaned-flag started-res conn-opts-atom sync-atom cas-retry-atom state-root-atom]
+            (mapv cursor [:load-diags :state :conn :daemon-running? :p2p-peers :ingress-peers :peer-ice-pwds :cleaned-flag :started-res :conn-opts :sync :cas-retry :state-root])
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}
                                               (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
@@ -3133,37 +3134,26 @@
             initial-state (:state arch-rec)
             _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _)))
-            key-provider (rt-adapter/resolve-key-provider identity)
+            rec-diag! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag %)
             jsh (jvm-shell/create-jvm-shell
-                 {:state-file state-file
-                  :allow-memory-only? (boolean (:embedded? opts))
-                  :key-provider key-provider
+                 {:allow-memory-only? true
+                  :key-provider (rt-adapter/resolve-key-provider identity)
                   :on-cas #(exec-jvm-cas! state-dir %)
-                  :on-telemetry (fn [item]
-                                  (when-let [c (or (get-in item [:diagnostic :code]) (:op item))]
-                                    (swap! jvm-light-runtime-atom update :telemetry fx/record-diag c)))})
-            rt (runtime/create-runtime initial-state jsh)
+                  :on-telemetry #(when-let [c (or (get-in % [:diagnostic :code]) (:op %))] (rec-diag! c))})
+            rt (runtime/create-runtime initial-state jsh {:state-atom jvm-light-runtime-atom})
             jsh-handlers (kernel-exec/make-shell-exec-handlers jsh)
-            step-runtime! (fn [ev]
-                            (kernel-exec/step-and-exec!
-                             (:state-atom rt) kernel/step-one ev jsh-handlers
-                             {:on-diagnose! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag (or (:code %) :diagnose))}))
+            step-runtime! #(kernel-exec/step-and-exec!
+                            (:state-atom rt) kernel/step-one % jsh-handlers
+                            {:on-diagnose! (fn [d] (rec-diag! (or (:code d) :diagnose)))})
             _ (swap! jvm-light-runtime-atom update :serve assoc :state initial-state :jvm-shell jsh :runtime rt)
-            state-atom (cursor :state)
-            _ (swap! state-atom hub-ops/enable-peer-devops-admin-policy (:enable-peer-devops-admin? opts))
-            _ (swap! state-atom hub-ops/enable-plugin-rpc-policy (:enable-plugin-rpc? opts) (:plugin-allow-describe? opts))
+            _ (swap! state-atom #(-> %
+                                     (hub-ops/enable-peer-devops-admin-policy (:enable-peer-devops-admin? opts))
+                                     (hub-ops/enable-plugin-rpc-policy (:enable-plugin-rpc? opts) (:plugin-allow-describe? opts))))
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
                 (maybe-auto-restore-corrupt-state!
                  state-atom identity state-file
                  (light-rt/resolve-effective-relay-url opts bootstrap (infer-bootstrap-relay-url bootstrap opts))
                  opts))
-            conn-atom (cursor :conn)
-            daemon-running? (cursor :daemon-running?)
-            p2p-peers-atom (cursor :p2p-peers)
-            ingress-peers-atom (cursor :ingress-peers)
-            peer-ice-pwds (cursor :peer-ice-pwds)
-            cleaned-flag (cursor :cleaned-flag)
-            started-res (cursor :started-res)
             _ (reset! started-res
                       {:cleaned-flag cleaned-flag
                        :daemon-running? daemon-running?
@@ -3200,7 +3190,6 @@
                                #(ln-shared/execute-structured-devops-plan!
                                  %1 %2 %3 %4 %5 run-bounded-devops-process!))))
                 serve-cmd-lock (Object.)
-                conn-opts-atom (cursor :conn-opts)
                 reconnect-fn #(ln-shared/run-serve-reconnect!
                                state-atom conn-atom conn-opts-atom identity bootstrap
                                {:apply-conn-event! apply-conn-event!
@@ -3218,7 +3207,6 @@
                 default-cands (stun-proto/build-light-node-p2p-candidates
                                {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port :tcp-port tcp-port})
                 sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) sync-core/default-sync-interval-ms))
-                sync-atom (cursor :sync)
                 _ (reset! sync-atom (sync-core/init-sync-state
                                      {:interval-ms sync-interval-ms
                                       :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
@@ -3264,8 +3252,6 @@
                     (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
                 mdns-atom (or mdns-svc (do (swap! jvm-light-runtime-atom assoc-in [:serve :mdns] (mdns/init-mdns-table))
                                            (cursor :mdns)))
-                cas-retry-atom (cursor :cas-retry)
-                state-root-atom (cursor :state-root)
                 _ (reset! state-root-atom (ln-shared/init-light-state-root (:pubkey-hex identity) :jvm-light-node peer-ice-pwds))
                 conn-opts (assoc opts
                                  :state-atom state-atom :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
@@ -3276,20 +3262,17 @@
                                  :probe-relay-env2-cap! probe-relay-cap-async!
                                  :cmd-lock serve-cmd-lock :async-reconnect? true)
                 _ (reset! conn-opts-atom conn-opts)
-                _ (swap! started-res assoc :conn-opts conn-opts)
                 ingress-listener (start-ingress-tcp-listener! identity conn-opts)
-                _ (when ingress-listener (swap! started-res assoc :ingress-listener ingress-listener))
+                _ (swap! started-res assoc :conn-opts conn-opts :ingress-listener ingress-listener)
                 conn-res (reconnect-fn)
                 ctx {:state-atom state-atom :conn-atom conn-atom :out-writer out-writer :events-out events-out
                      :state-file state-file :identity identity :bootstrap bootstrap :ingress-peers-atom ingress-peers-atom
                      :p2p-peers-atom p2p-peers-atom :mdns-atom mdns-atom :conn-opts conn-opts
                      :jvm-shell jsh :runtime rt :step-runtime! step-runtime!
                      :cmd-lock serve-cmd-lock :serve-cmd-lock serve-cmd-lock :daemon-running? daemon-running?}
-                start-daemon-thread! (fn [tname f]
-                                       (doto (Thread. ^Runnable f) (.setDaemon true) (.setName tname) (.start)))
-                sleep-or-stop! (fn [ms]
-                                 (try (Thread/sleep (long ms))
-                                      (catch InterruptedException _ (reset! daemon-running? false))))
+                start-daemon-thread! #(doto (Thread. ^Runnable %2 ^String %1) (.setDaemon true) (.start))
+                sleep-or-stop! #(try (Thread/sleep (long %))
+                                     (catch InterruptedException _ (reset! daemon-running? false)))
                 _ (when (and (pos? udp-port) (seq stun-servers))
                     (start-daemon-thread!
                      "bitecho-light-node-stun-probe"
@@ -3305,13 +3288,12 @@
                                      :default-p2p-candidates (stun-proto/build-light-node-p2p-candidates
                                                               {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port
                                                                :srflx-ip srflx-ip :srflx-port srflx-port :tcp-port tcp-port})))))))))
-                _ (when (boolean (:auto-sync? opts true))
+                _ (when (:auto-sync? opts true)
                     (start-daemon-thread!
                      "bitecho-light-node-auto-sync"
-                     (fn []
-                       (while @daemon-running?
-                         (run-auto-sync-tick! state-atom bootstrap identity state-file conn-opts)
-                         (sleep-or-stop! sync-interval-ms)))))
+                     #(while @daemon-running?
+                        (run-auto-sync-tick! state-atom bootstrap identity state-file conn-opts)
+                        (sleep-or-stop! sync-interval-ms))))
                 ring-peers (p2p-ring/normalize-ring-peers (:p2p-ring-peers opts) (:pubkey-hex identity))
                 _ (swap! state-atom update :runtime-ctx merge
                          {:p2p-ring-peers ring-peers
@@ -3326,11 +3308,10 @@
                          (when @daemon-running?
                            (ln-shared/run-p2p-ring-tick!
                             state-atom ring-peers opts bootstrap p2p-ring/plan-p2p-ring-maintenance
-                            (fn [cmd]
-                              (locking serve-cmd-lock
-                                (binding [*out* *err*]
-                                  (handle-serve-line! (json/write-str cmd) ctx))))))))))
-                _ (when (and cmd-file (not (str/blank? (str cmd-file))))
+                            #(locking serve-cmd-lock
+                               (binding [*out* *err*]
+                                 (handle-serve-line! (json/write-str %) ctx)))))))))
+                _ (when (schema/non-blank-str? cmd-file)
                     (let [cf (io/file cmd-file)
                           _ (when-let [p (.getParentFile cf)] (.mkdirs p))
                           _ (when-not (.exists cf) (spit cf ""))
@@ -3419,30 +3400,29 @@
                                    (catch Exception _ nil)))}))
                         (catch Exception _ nil))))
                 cleanup! (fn []
+                           (try (step-runtime! (runtime/conn-close-event @jvm-light-runtime-atom (:genesis-cid @state-atom) "serve")) (catch Exception _))
                            (ln-shared/cleanup-partial-serve-startup!
                             (assoc @started-res
                                    :save-floor!
-                                   #(ln-shared/save-transport-floor!
-                                     conn-atom state-dir
-                                     {:floor-file-path (fn [d] (.getPath (io/file d "transport-floor.edn")))
-                                      :write-utf8! (fn [p s]
-                                                     (let [f (io/file p)]
-                                                       (.mkdirs (.getParentFile f))
-                                                       (spit f s)))}))))
-                _ (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []
-                                                                              (release-serve-lock! state-dir my-lock-pid my-lock-token)
-                                                                              (when ctrl-svc (try ((:stop! ctrl-svc)) (catch Exception _ nil))))))
+                                   (fn []
+                                     (ln-shared/save-transport-floor!
+                                      conn-atom state-dir
+                                      {:floor-file-path #(.getPath (io/file % "transport-floor.edn"))
+                                       :write-utf8! #(do (.mkdirs (.getParentFile (io/file %1))) (spit %1 %2))})))))
+                _ (.addShutdownHook (Runtime/getRuntime)
+                                    (Thread. ^Runnable #(do (release-serve-lock! state-dir my-lock-pid my-lock-token)
+                                                            (when ctrl-svc (try ((:stop! ctrl-svc)) (catch Exception _))))))
+                run-line! #(locking serve-cmd-lock (handle-serve-line! % ctx))
                 _ (start-daemon-thread!
                    "bitecho-light-node-maintenance"
-                   (fn []
-                     (while @daemon-running?
-                       (ln-shared/run-serve-maintenance-tick!
-                        state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
-                        {:save-state-async! save-light-state-async!
-                         :send-routed-envelopes! ln-shared/send-routed-envelopes!
-                         :emit! event-out
-                         :dispatch-cmd! (fn [cmd] (locking serve-cmd-lock (handle-serve-line! cmd ctx)))})
-                       (sleep-or-stop! 5000))))]
+                   #(while @daemon-running?
+                      (ln-shared/run-serve-maintenance-tick!
+                       state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
+                       {:save-state-async! save-light-state-async!
+                        :send-routed-envelopes! ln-shared/send-routed-envelopes!
+                        :emit! event-out
+                        :dispatch-cmd! run-line!})
+                      (sleep-or-stop! 5000)))]
             (emit-json-line! out-writer (light-rt/build-serve-ready-event conn-res opts) events-out)
             (if (:embedded? opts)
               {:state-atom state-atom :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
@@ -3454,7 +3434,7 @@
                   (let [reader (BufferedReader. (InputStreamReader. System/in "UTF-8"))]
                     (loop []
                       (if-let [line (.readLine reader)]
-                        (do (when-not (str/blank? line) (locking serve-cmd-lock (handle-serve-line! line ctx)))
+                        (do (when-not (str/blank? line) (run-line! line))
                             (recur))
                         (when (light-args/keep-alive-on-stdin-eof? opts)
                           (while @daemon-running?
@@ -3469,8 +3449,7 @@
   (fn [relay-url identity state-atom state-file opts]
     (ln-shared/poll-and-ingest-relay-once!
      relay-url identity state-atom state-file opts
-     {:poll-relay! (fn [u pk sk popts on-res]
-                     (on-res (try (poll-relay-envelopes! u pk sk popts) (catch Exception _ nil))))
+     {:poll-relay! #(%5 (try (poll-relay-envelopes! %1 %2 %3 %4) (catch Exception _)))
       :hex->bytes basalt/hex->bytes
       :execute-cache-effects! run-cache-effects-for-file!
       :fetch-keybox-bundle! fetch-keybox-bundle-jvm!

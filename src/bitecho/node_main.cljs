@@ -102,28 +102,32 @@
     (do (reset! ref new-val) true)
     false))
 
-;; Atom #1 of <= 3 (BIP-039 Wave A hard CI gate): single process-wide runtime root.
+;; BIP-074A: Single process-wide runtime root via `runtime/create-runtime`.
 (defonce ^:private process-runtime-atom
-  (atom {:telemetry {:ab-baseline nil
-                     :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
-                     :attr-gap-hysteresis-high? false
-                     :runtime {:state-save-ms []
-                               :ctl-ms []
-                               :event-loop-lag-ms []
-                               :state-bytes 0
-                               :events-log-bytes 0
-                               :events-log-max-bytes cli/default-max-events-log-bytes
-                               :cache-budget-bytes cache/default-max-cache-bytes
-                               :cache-index (cache/init-cache-index)
-                               :loop-sampler-started? false
-                               :warn-thresholds status-core/default-latency-thresholds
-                               :diagnostics {}}
-                     :scratch-guard (state-root/init-scratch-buffer-guard)
-                     :events-out-errors 0
-                     :last-load-diagnostics []}
-         :writers {}
-         :barrier-chains {}
-         :mesh-chunk-handlers {}}))
+  (:state-atom
+   (runtime/create-runtime
+    {} nil
+    {:root-extras
+     {:telemetry {:ab-baseline nil
+                  :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
+                  :attr-gap-hysteresis-high? false
+                  :runtime {:state-save-ms []
+                            :ctl-ms []
+                            :event-loop-lag-ms []
+                            :state-bytes 0
+                            :events-log-bytes 0
+                            :events-log-max-bytes cli/default-max-events-log-bytes
+                            :cache-budget-bytes cache/default-max-cache-bytes
+                            :cache-index (cache/init-cache-index)
+                            :loop-sampler-started? false
+                            :warn-thresholds status-core/default-latency-thresholds
+                            :diagnostics {}}
+                  :scratch-guard (state-root/init-scratch-buffer-guard)
+                  :events-out-errors 0
+                  :last-load-diagnostics []}
+      :writers {}
+      :barrier-chains {}
+      :mesh-chunk-handlers {}}})))
 
 (def ^:private light-runtime-baseline-ab-atom (cursor process-runtime-atom [:telemetry :ab-baseline]))
 (def ^:private light-post-gc-anchor-atom (cursor process-runtime-atom [:telemetry :post-gc-anchor]))
@@ -4852,15 +4856,14 @@
                                                              :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
                                                              :enabled? (boolean (:auto-sync? opts true))})
                        nsh (node-shell/create-node-shell
-                            {:state-file state-file
-                             :allow-memory-only? (boolean (:embedded? opts))
+                            {:allow-memory-only? true
                              :key-provider (rt-adapter/resolve-key-provider identity)
                              :on-cas #(case (:op %)
                                         :put-chunk (write-cache-blob-async! (or (:state-dir %) state-dir) (:cid %) (:bytes %))
                                         :delete-chunk (delete-cache-blob-async! (or (:state-dir %) state-dir) (:cid %))
                                         nil)
                              :on-telemetry #(when-let [c (or (get-in % [:diagnostic :code]) (:op %))] (inc-diag! c))})
-                       rt (runtime/create-runtime initial-state nsh)
+                       rt (runtime/create-runtime initial-state nsh {:state-atom process-runtime-atom})
                        nsh-handlers (kernel-exec/make-shell-exec-handlers nsh)
                        step-runtime! #(kernel-exec/step-and-exec!
                                        (:state-atom rt) kernel/step-one % nsh-handlers
@@ -5112,8 +5115,7 @@
                        graceful-shutdown!
                        (fn []
                          (when (kernel-exec/swap-transition! runtime-atom light-rt/step-shutdown-once)
-                           (step-runtime! {:op :conn/closed :ingress :shell :genesis-cid (or (:genesis-cid @state-atom) "serve")
-                                           :scope :conn :generation (kernel/current-generation @(:state-atom rt)) :peer-id "serve"})
+                           (step-runtime! (runtime/conn-close-event @(:state-atom rt) (:genesis-cid @state-atom) "serve"))
                            (let [wd (js/setTimeout
                                      (fn []
                                        (try (node-err-json! {:event "diagnose" :reason "shutdown-watchdog-forced-exit" :timeout_ms watchdog-ms})

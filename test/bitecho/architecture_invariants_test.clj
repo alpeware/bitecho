@@ -54,7 +54,7 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 179
+   :max-mutable-cells 176
    :max-effect-executors-broad 10
    :max-legacy-effect-shapes 31
    :max-fx-op-pairs 131
@@ -86,8 +86,8 @@
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
    :max-core-shell-requires 2
-   ;; BIP-073 Ratchet v3.1 truthful baselines (exact GREEN-at-HEAD, zero slack)
-   :max-duplicate-shell-state-roots 5
+   ;; BIP-073 / BIP-074A Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
+   :max-duplicate-shell-state-roots 2
    :max-core-io-calls 744
    :min-type-table-field-readers 1
    :max-admission-stacks 7
@@ -95,7 +95,7 @@
    :max-record-table-instances 5
    :max-unverified-order-calls 3
    :max-distinct-domain-tags 181
-   :max-unregistered-verb-calls 2})
+   :max-unregistered-verb-calls 0})
 
 (def ^:private v3-metric-specs
   "Flat 4-tuples `[metric-key ceil-key op target-val]` driving targets, CI assertions & distance-to-target."
@@ -969,7 +969,7 @@
         unreg-verbs (if src-bitecho? (scan-unregistered-verb-calls path forms) [])
         quorum-ctrs (scan-quorum-counters path forms)
         dup-root? (and (pos? (get prim-callers :create-runtime 0))
-                       (pos? (+ (get mut-cells :atom 0) (get mut-cells :cursor 0))))
+                       (pos? (get mut-cells :atom 0)))
         unver-orders (volatile! [])
         domain-tags (volatile! #{})
         rt-init? (volatile! false)

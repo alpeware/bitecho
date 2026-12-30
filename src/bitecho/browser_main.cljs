@@ -61,28 +61,31 @@
             [goog.object :as gobj]))
 
 (defonce
-  ^{:doc "BIP-048 §5.2 Slice B2/B3: Single-authority browser shell runtime root atom consolidating
-  all 14 former process-global atoms (`14 -> 1`)."}
+  ^{:doc "BIP-074A: Single-authority browser shell runtime root via `runtime/create-runtime`."}
   browser-runtime-atom
-  (atom {:anchor-state nil
-         :active-node nil
-         :ui-listeners []
-         :event-listeners {}
-         :event-listener-next-id 0
-         :event-seq 0
-         :pending-wire-rpcs {:next-id 0 :pending {}}
-         :keepalive-timers {}
-         :redial-timer nil
-         :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}
-         :tab-lock {:release-fn nil :channel nil :tab-id nil}
-         :sci-load-promise nil
-         :updater nil
-         :broadcast-channel-bridge nil
-         :artifact-fetches {}
-         :artifact-fetch-seq 0
-         :nodes {}
-         :node-seq 0
-         :mcp-bridge-stats {}}))
+  (:state-atom
+   (runtime/create-runtime
+    {} nil
+    {:root-extras
+     {:anchor-state nil
+      :active-node nil
+      :ui-listeners []
+      :event-listeners {}
+      :event-listener-next-id 0
+      :event-seq 0
+      :pending-wire-rpcs {:next-id 0 :pending {}}
+      :keepalive-timers {}
+      :redial-timer nil
+      :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}
+      :tab-lock {:release-fn nil :channel nil :tab-id nil}
+      :sci-load-promise nil
+      :updater nil
+      :broadcast-channel-bridge nil
+      :artifact-fetches {}
+      :artifact-fetch-seq 0
+      :nodes {}
+      :node-seq 0
+      :mcp-bridge-stats {}}})))
 
 (defn- runtime-cursor-path [path]
   (rt-adapter/make-atom-cursor browser-runtime-atom path))
@@ -903,8 +906,7 @@
          node-slot (:node-seq (swap! browser-runtime-atom update :node-seq inc0))
          node-atom (runtime-cursor-path [:nodes node-slot])
          bsh (browser-shell/create-browser-shell
-              {:principal-id (or principal-id pubkey-hex)
-               :allow-memory-only? true
+              {:allow-memory-only? true
                :key-provider (active-browser-key-provider {:keypair keypair :light-state light-st})
                :on-cas (fn [{:keys [op cid bytes meta cb]}]
                          (case op
@@ -914,7 +916,7 @@
                :on-telemetry (fn [t-fx]
                                (when-let [c (or (:cause t-fx) (get-in t-fx [:diagnostic :code]) (:op t-fx))]
                                  (browser/record-browser-cache-diagnostic! c node-atom (:detail t-fx))))})
-         rt (runtime/create-runtime light-st bsh)
+         rt (runtime/create-runtime light-st bsh {:state-atom browser-runtime-atom})
          bsh-handlers (kernel-exec/make-shell-exec-handlers bsh)
          step-runtime! #(kernel-exec/step-and-exec!
                          (:state-atom rt) kernel/step-one % bsh-handlers
@@ -4205,11 +4207,9 @@
     (when-let [cur (deref-safe na)]
       (when-let [step! (:step-runtime! cur)]
         (try
-          (step! {:op :conn/closed :ingress :shell
-                  :genesis-cid (or (get-in cur [:light-state :genesis-anchor-cid]) "browser")
-                  :scope :conn
-                  :generation (inc (kernel/current-generation (if-let [ra (get-in cur [:runtime :state-atom])] @ra (:light-state cur))))
-                  :peer-id (or (:peer-id cur) "browser")})
+          (step! (runtime/conn-close-event (if-let [ra (get-in cur [:runtime :state-atom])] @ra (:light-state cur))
+                                           (get-in cur [:light-state :genesis-anchor-cid])
+                                           (or (:peer-id cur) "browser")))
           (catch :default _ nil)))
       (if-let [slot (:node-slot cur)]
         (swap! browser-runtime-atom update :nodes dissoc slot)

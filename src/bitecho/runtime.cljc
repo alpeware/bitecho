@@ -73,49 +73,25 @@
         kp (parse-binding-id m :keystore-principal)
         sp (parse-binding-id m :state-principal)
         kk (parse-binding-id m :keystore-pubkey)
-        sk (parse-binding-id m :state-pubkey)]
+        sk (parse-binding-id m :state-pubkey)
+        fail (fn [code extra]
+               (assoc extra :ok? false :error code
+                      :diagnose (assoc extra :fx/type :fx/diagnose :code code)))]
     (cond
       (some #(= :malformed (:state %)) [kp sp kk sk])
-      {:ok? false
-       :error :malformed-state-binding
-       :diagnose {:fx/type :fx/diagnose
-                  :code :malformed-state-binding}}
+      (fail :malformed-state-binding {})
 
       (and (= :valid (:state sp)) (not= :valid (:state kp)))
-      {:ok? false
-       :error :keystore-missing-for-state
-       :state-principal (:value sp)
-       :diagnose {:fx/type :fx/diagnose
-                  :code :keystore-missing-for-state
-                  :state-principal (:value sp)}}
+      (fail :keystore-missing-for-state {:state-principal (:value sp)})
 
       (and (= :valid (:state sk)) (not= :valid (:state kk)))
-      {:ok? false
-       :error :keystore-missing-for-state
-       :state-pubkey (:value sk)
-       :diagnose {:fx/type :fx/diagnose
-                  :code :keystore-missing-for-state
-                  :state-pubkey (:value sk)}}
+      (fail :keystore-missing-for-state {:state-pubkey (:value sk)})
 
       (and (= :valid (:state kp)) (= :valid (:state sp)) (not= (:value kp) (:value sp)))
-      {:ok? false
-       :error :keystore-state-desync
-       :keystore-principal (:value kp)
-       :state-principal (:value sp)
-       :diagnose {:fx/type :fx/diagnose
-                  :code :keystore-state-desync
-                  :keystore-principal (:value kp)
-                  :state-principal (:value sp)}}
+      (fail :keystore-state-desync {:keystore-principal (:value kp) :state-principal (:value sp)})
 
       (and (= :valid (:state kk)) (= :valid (:state sk)) (not= (:value kk) (:value sk)))
-      {:ok? false
-       :error :keystore-state-desync
-       :keystore-pubkey (:value kk)
-       :state-pubkey (:value sk)
-       :diagnose {:fx/type :fx/diagnose
-                  :code :keystore-state-desync
-                  :keystore-pubkey (:value kk)
-                  :state-pubkey (:value sk)}}
+      (fail :keystore-state-desync {:keystore-pubkey (:value kk) :state-pubkey (:value sk)})
 
       :else
       {:ok? true})))
@@ -136,18 +112,8 @@
                    (str/replace #"/+" "/")
                    (str/replace #"^\./" "")
                    (str/replace #"/$" ""))]
-      (boolean (or (= norm "/tmp")
-                   (str/starts-with? norm "/tmp/")
-                   (= norm "/private/tmp")
-                   (str/starts-with? norm "/private/tmp/")
-                   (= norm "/var/tmp")
-                   (str/starts-with? norm "/var/tmp/")
-                   (= norm "/dev/shm")
-                   (str/starts-with? norm "/dev/shm/")
-                   (= norm "/run/user")
-                   (str/starts-with? norm "/run/user/")
-                   (= norm "tmp")
-                   (str/starts-with? norm "tmp/"))))))
+      (boolean (some #(or (= norm %) (str/starts-with? norm (str % "/")))
+                     ["/tmp" "/private/tmp" "/var/tmp" "/dev/shm" "/run/user" "tmp"])))))
 
 (defn validate-state-dir-durability
   "SC-4c (`BIP-048` §8 + Wave 2.5 Patch 4 L1): Volatile `/tmp` state-dir prohibition.
@@ -396,12 +362,27 @@
 ;; Thin Single-Root-Atom Host Coordinator (SC-1: <= 1 root atom per runtime)
 ;; ---------------------------------------------------------------------------
 
+(defn conn-close-event
+  "Builds a schema-valid `:conn/close` event using `rt-state`'s current generation for `peer-id`."
+  [rt-state gc peer-id]
+  {:op :conn/close :ingress :shell
+   :genesis-cid (if (schema/valid-cid64? gc) gc kernel/zero-genesis-cid)
+   :scope :conn
+   :generation (long (or (get-in rt-state [:ephemeral :conns peer-id :generation])
+                         (kernel/current-generation rt-state)))
+   :peer-id peer-id :reason :shutdown})
+
 (defn create-runtime
   "Creates a runtime instance with a single `{:durable ... :ephemeral ...}` root atom
-   bound to `shell` (implementing `bitecho.fx/IShell`)."
-  [initial-durable shell-impl]
-  {:state-atom (atom (init-runtime-state initial-durable))
-   :shell shell-impl})
+   bound to `shell` (implementing `bitecho.fx/IShell`).
+   Optional 3rd arg `opts`: `:state-atom` reuses an existing root atom; `:root-extras` merges top-level shell keys."
+  ([initial-durable shell-impl]
+   (create-runtime initial-durable shell-impl nil))
+  ([initial-durable shell-impl {:keys [state-atom root-extras]}]
+   {:state-atom (or state-atom
+                    (let [init-st (init-runtime-state initial-durable)]
+                      (atom (if (map? root-extras) (merge root-extras init-st) init-st))))
+    :shell shell-impl}))
 
 (defn enqueue-events!
   "Applies `events` atomically through pure `step-runtime` and dispatches resulting
