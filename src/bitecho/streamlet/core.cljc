@@ -1313,22 +1313,26 @@
               threshold (long (or (:quorum-threshold active-res) 0))
               pqc-opts (state-pqc-opts state)
               rot-reg (:rotation-registry state)
-              verified-votes
-              (:v
-               (reduce (fn [{:keys [seen v] :as acc} [voter-hex vote]]
-                         (let [cv (when (string? voter-hex) (normalize-validator-hex voter-hex))
-                               eqk (or (first (sort (principal/identity-alias-set cv rot-reg))) cv)]
-                           (if (and cv (contains? validator-set cv) (not (contains? v cv)) (not (contains? seen eqk))
-                                    (map? vote) (= (:block-hash vote) b-hash))
-                             (let [pk (or (when (str/starts-with? cv "echp1") (resolve-validator-key state cv))
-                                          (resolve-peer-pubkey-bytes state voter-hex))]
-                               (if (and pk (verify-vote-signature vote pk pqc-opts))
-                                 {:seen (conj seen eqk) :v (assoc v cv vote)}
-                                 acc))
-                             acc)))
-                       {:seen #{} :v {}}
-                       votes-map))]
-          {:valid? (and (pos? threshold) (>= (count verified-votes) threshold))
+              matching-votes (keep (fn [[voter-hex vote]]
+                                     (let [cv (when (string? voter-hex) (normalize-validator-hex voter-hex))]
+                                       (when (and cv (map? vote) (= (:block-hash vote) b-hash))
+                                         [cv {:raw voter-hex :vote vote}])))
+                                   votes-map)
+              vt-res (when (pos? threshold)
+                       (principal/verify-threshold
+                        validator-set
+                        (fressian/utf8->bytes b-hash)
+                        matching-votes
+                        threshold
+                        {:rotation-registry rot-reg
+                         :verify-entry-fn (fn [cv {:keys [raw vote]} _ _]
+                                            (let [pk (or (when (str/starts-with? cv "echp1") (resolve-validator-key state cv))
+                                                         (resolve-peer-pubkey-bytes state raw))]
+                                              {:ok? (boolean (and pk (verify-vote-signature vote pk pqc-opts)))
+                                               :entry vote}))}))
+              verified-votes (into {} (map (fn [[k {:keys [sig]}]] [(normalize-validator-hex k) sig]))
+                                   (:verified-entries vt-res))]
+          {:valid? (boolean (:ok? vt-res))
            :b-hash b-hash
            :block block
            :voter-set (set (keys verified-votes))

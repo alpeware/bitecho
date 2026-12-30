@@ -42,24 +42,14 @@
 (defn executable-asset-path?
   "Returns true if `asset-path` or `content-type` identifies an executable JS/WASM asset."
   [asset-path content-type]
-  (let [p (str/lower-case (str (or asset-path "")))
-        ct (str/lower-case (str (or content-type "")))]
-    (boolean
-     (or (str/ends-with? p ".js")
-         (str/ends-with? p ".mjs")
-         (str/ends-with? p ".cjs")
-         (str/ends-with? p ".wasm")
-         (str/includes? ct "javascript")
-         (str/includes? ct "wasm")))))
+  (let [p (str/lower-case (str (or asset-path ""))) ct (str/lower-case (str (or content-type "")))]
+    (boolean (or (some #(str/ends-with? p %) [".js" ".mjs" ".cjs" ".wasm"])
+                 (str/includes? ct "javascript") (str/includes? ct "wasm")))))
 
 (defn- html-asset-path?
   [asset-path content-type]
-  (let [p (str/lower-case (str (or asset-path "")))
-        ct (str/lower-case (str (or content-type "")))]
-    (boolean
-     (or (str/ends-with? p ".html")
-         (str/ends-with? p ".htm")
-         (str/includes? ct "text/html")))))
+  (let [p (str/lower-case (str (or asset-path ""))) ct (str/lower-case (str (or content-type "")))]
+    (boolean (or (str/ends-with? p ".html") (str/ends-with? p ".htm") (str/includes? ct "text/html")))))
 
 ;; =============================================================================
 ;; 2. Helpers & Fail-Closed Diagnostics
@@ -103,6 +93,8 @@
   [rcid]
   (str release-domain-tag ":" rcid))
 
+(defn- norm-lc [x] (some-> x str str/trim str/lower-case))
+
 (defn sign-release-envelope
   "Creates a detached quorum signature envelope `{:release-cid rcid :sigs [{:owner-pubkey hex :sig hex} ...]}`.
    - 2-arity: `(sign-release-envelope rcid signers)` where `signers` is a seq of `{:owner-pubkey :privkey}`.
@@ -112,7 +104,7 @@
          signer-list (if (map? signers) [signers] (vec signers))]
      {:release-cid rcid
       :sigs (mapv (fn [{:keys [owner-pubkey privkey]}]
-                    {:owner-pubkey (str/lower-case (str/trim (str owner-pubkey)))
+                    {:owner-pubkey (norm-lc owner-pubkey)
                      :sig (:sig (principal/prove privkey payload))})
                   signer-list)}))
   ([rcid owner-pubkey-hex privkey]
@@ -122,10 +114,8 @@
   [entry]
   (when (map? entry)
     (let [pproof (get-field entry :principal-proof "principal_proof" "principal-proof")]
-      (cond-> {:owner-pubkey (some-> (get-field entry :owner-pubkey "owner_pubkey" "owner-pubkey")
-                                     str str/trim str/lower-case)
-               :sig (some-> (get-field entry :sig "sig")
-                            str str/trim str/lower-case)}
+      (cond-> {:owner-pubkey (norm-lc (get-field entry :owner-pubkey "owner_pubkey" "owner-pubkey"))
+               :sig (norm-lc (get-field entry :sig "sig"))}
         (map? pproof) (assoc :principal-proof pproof)))))
 
 (defn- valid-signer-id?
@@ -133,7 +123,7 @@
   (and (string? s)
        (or (hex-string? s)
            (and (str/starts-with? s "echp1")
-                (true? (:ok? (principal/normalize-id s {:allow-v0? false})))))))
+                (true? (:ok? (principal/normalize-id s)))))))
 
 (defn verify-release-quorum-envelope
   "Verifies a detached `{:release-cid ... :sigs [{:owner-pubkey ... :sig ... | :principal-proof ...}]}`
@@ -143,81 +133,38 @@
   [release envelope {:keys [trusted-signers threshold require-pqc-identity?] :or {threshold 2}}]
   (let [thresh (long (or threshold 2))
         allow-v0? (not (boolean require-pqc-identity?))
-        trusted (set (map #(str/lower-case (str/trim (str %))) trusted-signers))]
+        trusted (set (map norm-lc trusted-signers))
+        fail (fn [r & [ex]] (fail-result :release-sig-invalid r ex))]
     (cond
-      (not (map? release))
-      (fail-result :release-sig-invalid "release-must-be-map")
-
-      (not (map? envelope))
-      (fail-result :release-sig-invalid "envelope-must-be-map")
-
-      (or (empty? trusted) (< thresh 1))
-      (fail-result :release-sig-invalid "invalid-quorum-policy")
-
+      (not (map? release)) (fail "release-must-be-map")
+      (not (map? envelope)) (fail "envelope-must-be-map")
+      (or (empty? trusted) (< thresh 1)) (fail "invalid-quorum-policy")
       :else
       (let [expected-cid (release-cid release)
-            env-cid (some-> (get-field envelope :release-cid "release_cid" "release-cid")
-                            str str/trim str/lower-case)
+            env-cid (norm-lc (get-field envelope :release-cid "release_cid" "release-cid"))
             raw-sigs (get-field envelope :sigs "sigs" :signatures "signatures")
             sigs (when (sequential? raw-sigs) (mapv normalize-sig-entry raw-sigs))
             payload (release-envelope-signing-payload expected-cid)]
         (cond
-          (not= env-cid expected-cid)
-          (fail-result :release-sig-invalid "release-cid-mismatch"
-                       {:expected expected-cid :actual env-cid})
-
-          (empty? sigs)
-          (fail-result :release-sig-invalid "no-quorum-signatures")
-
-          (some #(not (and (map? %)
-                           (valid-signer-id? (:owner-pubkey %))
-                           (or (map? (:principal-proof %))
-                               (hex-string? (:sig %)))))
-                sigs)
-          (fail-result :release-sig-invalid "malformed-signature-entry")
-
-          (not= (count sigs)
-                (count (distinct (map #(or (some-> (:owner-pubkey %) principal/identity-alias-set sort first)
-                                           (:owner-pubkey %))
-                                      sigs))))
-          (fail-result :release-sig-invalid "duplicate-signer-pubkey")
-
-          (some (fn [{:keys [owner-pubkey]}]
-                  (not (some #(principal/principal-equal? owner-pubkey %) trusted)))
-                sigs)
-          (fail-result :release-sig-invalid "unknown-signer-pubkey")
-
-          (< (count sigs) thresh)
-          (fail-result :release-sig-invalid "quorum-threshold-not-met"
-                       {:required thresh :provided (count sigs)})
-
+          (not= env-cid expected-cid) (fail "release-cid-mismatch" {:expected expected-cid :actual env-cid})
+          (empty? sigs) (fail "no-quorum-signatures")
+          (some #(not (and (map? %) (valid-signer-id? (:owner-pubkey %)) (or (map? (:principal-proof %)) (hex-string? (:sig %))))) sigs)
+          (fail "malformed-signature-entry")
+          (not= (count sigs) (count (distinct (map #(or (some-> (:owner-pubkey %) principal/identity-alias-set sort first) (:owner-pubkey %)) sigs))))
+          (fail "duplicate-signer-pubkey")
+          (some (fn [{:keys [owner-pubkey]}] (not (some #(principal/principal-equal? owner-pubkey %) trusted))) sigs)
+          (fail "unknown-signer-pubkey")
+          (< (count sigs) thresh) (fail "quorum-threshold-not-met" {:required thresh :provided (count sigs)})
           :else
-          (let [all-valid? (every? (fn [{:keys [owner-pubkey sig principal-proof]}]
-                                     (cond
-                                       (map? principal-proof)
-                                       (let [payload-bytes (if (string? payload) (fressian/utf8->bytes payload) payload)
-                                             ver (principal/verify-principal-proof
-                                                  owner-pubkey payload-bytes principal-proof
-                                                  (pqc/default-mldsa65-provider)
-                                                  {:context :pointer :allow-v0? allow-v0?})]
-                                         (and (true? (:ok? ver))
-                                              (or allow-v0?
-                                                  (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-                                       (and allow-v0?
-                                            (hex-string? sig)
-                                            (not (str/starts-with? owner-pubkey "echp1")))
-                                       (boolean (:ok? (principal/verify owner-pubkey payload sig)))
-
-                                       :else false))
-                                   sigs)]
-            (if-not all-valid?
-              (fail-result :release-sig-invalid "signature-verification-failed")
-              {:ok? true
-               :release-cid expected-cid
-               :signers (mapv :owner-pubkey sigs)
-               :threshold thresh
-               :effects []})))))))
+          (let [bare-echp1? (some #(and (str/starts-with? (:owner-pubkey %) "echp1") (not (map? (:principal-proof %)))) sigs)
+                vt-res (when-not bare-echp1?
+                         (principal/verify-threshold
+                          trusted (fressian/utf8->bytes payload) sigs (count sigs)
+                          {:context :pointer :allow-v0? allow-v0? :pqc-only? (boolean require-pqc-identity?)
+                           :dsa-provider (pqc/default-mldsa65-provider) :skip-context-wrap? true}))]
+            (if-not (:ok? vt-res)
+              (fail "signature-verification-failed")
+              {:ok? true :release-cid expected-cid :signers (mapv :owner-pubkey sigs) :threshold thresh :effects []})))))))
 
 ;; =============================================================================
 ;; 4. Strict `/app/*` `headers-config` Validation
@@ -273,38 +220,18 @@
             csp-dirs (when (schema/non-blank-str? csp) (parse-csp-directives csp))
             script-src (get csp-dirs "script-src")
             connect-src (get csp-dirs "connect-src")
-            any-unsafe-eval? (some #(contains? % "'unsafe-eval'") (vals csp-dirs))]
+            fail (fn [r & [ex]] (fail-result :release-headers-invalid r ex))]
         (cond
-          (not= "same-origin" coop)
-          (fail-result :release-headers-invalid "coop-must-be-same-origin" {:actual coop})
-
-          (not= "credentialless" coep)
-          (fail-result :release-headers-invalid "coep-must-be-credentialless" {:actual coep})
-
-          (not (contains? cc-tokens "no-cache"))
-          (fail-result :release-headers-invalid "cache-control-must-contain-no-cache" {:actual cc-hdr})
-
-          (nil? csp-dirs)
-          (fail-result :release-headers-invalid "missing-content-security-policy")
-
-          (or (nil? script-src)
-              (not (contains? script-src "'self'"))
-              (not (contains? script-src "'wasm-unsafe-eval'")))
-          (fail-result :release-headers-invalid "csp-script-src-must-include-self-and-wasm-unsafe-eval")
-
-          (contains? script-src "'unsafe-inline'")
-          (fail-result :release-headers-invalid "csp-script-src-forbids-unsafe-inline")
-
-          any-unsafe-eval?
-          (fail-result :release-headers-invalid "csp-forbids-unsafe-eval")
-
-          (or (nil? connect-src) (not (contains? connect-src "blob:")))
-          (fail-result :release-headers-invalid "csp-connect-src-must-include-blob")
-
-          :else
-          {:ok? true
-           :headers norm-str-map
-           :effects []})))))
+          (not= "same-origin" coop) (fail "coop-must-be-same-origin" {:actual coop})
+          (not= "credentialless" coep) (fail "coep-must-be-credentialless" {:actual coep})
+          (not (contains? cc-tokens "no-cache")) (fail "cache-control-must-contain-no-cache" {:actual cc-hdr})
+          (nil? csp-dirs) (fail "missing-content-security-policy")
+          (or (nil? script-src) (not (contains? script-src "'self'")) (not (contains? script-src "'wasm-unsafe-eval'")))
+          (fail "csp-script-src-must-include-self-and-wasm-unsafe-eval")
+          (contains? script-src "'unsafe-inline'") (fail "csp-script-src-forbids-unsafe-inline")
+          (some #(contains? % "'unsafe-eval'") (vals csp-dirs)) (fail "csp-forbids-unsafe-eval")
+          (or (nil? connect-src) (not (contains? connect-src "blob:"))) (fail "csp-connect-src-must-include-blob")
+          :else {:ok? true :headers norm-str-map :effects []})))))
 
 ;; =============================================================================
 ;; 5. HTML `<script>` SRI Cross-Check & Full Release Bundle Validation
@@ -354,93 +281,56 @@
               {:err :release-asset-corrupt :reason (str "malformed-asset-meta:" asset-key)}
 
               (not (schema/valid-cid64-lc? (:cid meta-map)))
-              {:err :release-asset-corrupt :reason (str "invalid-asset-cid:" asset-key)}
+              (fail-result :release-asset-corrupt (str "invalid-asset-cid:" asset-key))
 
               (not (and (integer-number? (:size meta-map)) (>= (long (:size meta-map)) 0)))
-              {:err :storage-accounting-mismatch :reason (str "invalid-asset-size:" asset-key)}
+              (fail-result :storage-accounting-mismatch (str "invalid-asset-size:" asset-key))
 
               :else
-              (let [bs (get blobs-by-cid (:cid meta-map))]
+              (let [cid (:cid meta-map) bs (get blobs-by-cid cid)]
                 (cond
-                  (nil? bs)
-                  {:err :release-asset-missing :reason (str "missing-asset-blob:" asset-key) :cid (:cid meta-map)}
-
+                  (nil? bs) (fail-result :release-asset-missing (str "missing-asset-blob:" asset-key) {:cid cid})
                   (not= (long (:size meta-map)) (long (fressian/count-bytes bs)))
-                  {:err :release-asset-corrupt :reason (str "asset-size-mismatch:" asset-key) :cid (:cid meta-map)}
-
-                  (not= (:cid meta-map) (crypto/sha256-hex bs))
-                  {:err :release-asset-corrupt :reason (str "asset-cid-mismatch:" asset-key) :cid (:cid meta-map)}
-
+                  (fail-result :release-asset-corrupt (str "asset-size-mismatch:" asset-key) {:cid cid})
+                  (not= cid (crypto/sha256-hex bs))
+                  (fail-result :release-asset-corrupt (str "asset-cid-mismatch:" asset-key) {:cid cid})
                   :else nil))))
           norm-assets))]
-    (if bad-asset
-      (fail-result (:err bad-asset) (:reason bad-asset) (select-keys bad-asset [:cid]))
-      (let [sum-bytes (reduce + 0 (map #(long (:size %)) (vals norm-assets)))]
-        (if (not= sum-bytes (long declared-bytes-at-rest))
-          (fail-result :storage-accounting-mismatch
-                       (str "assets-sum-" sum-bytes "-neq-bytes-at-rest-" declared-bytes-at-rest)
-                       {:assets-sum sum-bytes :bytes-at-rest (long declared-bytes-at-rest)})
-          ;; Generalized SHA-384 SRI check across ALL executable JS/WASM assets
-          (let [sri-by-key
-                (reduce-kv
-                 (fn [acc asset-key meta-map]
-                   (if (executable-asset-path? asset-key (:content-type meta-map))
-                     (assoc acc asset-key (compute-sri-sha384 (get blobs-by-cid (:cid meta-map))))
-                     acc))
-                 {}
-                 norm-assets)
-                exec-sri-err
-                (first
-                 (keep
-                  (fn [[asset-key actual-sri]]
-                    (let [declared-sri (get-in norm-assets [asset-key :sri])]
-                      (when (not= declared-sri actual-sri)
-                        {:err :release-sri-mismatch
-                         :reason (str "executable-sri-mismatch:" asset-key)
-                         :asset asset-key})))
-                  sri-by-key))]
-            (if exec-sri-err
-              (fail-result (:err exec-sri-err) (:reason exec-sri-err) {:asset (:asset exec-sri-err)})
-              ;; HTML <script> SRI cross-check & .sri file cross-check
-              (let [html-sri-err
-                    (first
-                     (keep
-                      (fn [[asset-key meta-map]]
-                        (cond
-                          (html-asset-path? asset-key (:content-type meta-map))
-                          (let [html-str (fressian/bytes->utf8 (get blobs-by-cid (:cid meta-map)))
-                                tags (extract-html-script-tags html-str)]
-                            (first
-                             (keep
-                              (fn [{:keys [src integrity]}]
-                                (when src
-                                  (let [target-key (normalize-script-src->asset-key src)
-                                        expected-sri (get sri-by-key target-key)]
-                                    (when (and expected-sri (not= integrity expected-sri))
-                                      {:err :release-sri-mismatch
-                                       :reason (str "html-script-sri-mismatch:" asset-key "->" target-key)
-                                       :asset asset-key}))))
-                              tags)))
+    (or bad-asset
+        (let [sum-bytes (reduce + 0 (map #(long (:size %)) (vals norm-assets)))]
+          (if (not= sum-bytes (long declared-bytes-at-rest))
+            (fail-result :storage-accounting-mismatch
+                         (str "assets-sum-" sum-bytes "-neq-bytes-at-rest-" declared-bytes-at-rest)
+                         {:assets-sum sum-bytes :bytes-at-rest (long declared-bytes-at-rest)})
+            (let [sri-by-key
+                  (reduce-kv (fn [acc ak mm]
+                               (if (executable-asset-path? ak (:content-type mm))
+                                 (assoc acc ak (compute-sri-sha384 (get blobs-by-cid (:cid mm))))
+                                 acc))
+                             {} norm-assets)
+                  sri-fail (fn [r ak] (fail-result :release-sri-mismatch r {:asset ak}))]
+              (or (some (fn [[ak actual-sri]]
+                          (when (not= (get-in norm-assets [ak :sri]) actual-sri)
+                            (sri-fail (str "executable-sri-mismatch:" ak) ak)))
+                        sri-by-key)
+                  (some (fn [[ak mm]]
+                          (cond
+                            (html-asset-path? ak (:content-type mm))
+                            (some (fn [{:keys [src integrity]}]
+                                    (when src
+                                      (let [tk (normalize-script-src->asset-key src) exp (get sri-by-key tk)]
+                                        (when (and exp (not= integrity exp))
+                                          (sri-fail (str "html-script-sri-mismatch:" ak "->" tk) ak)))))
+                                  (extract-html-script-tags (fressian/bytes->utf8 (get blobs-by-cid (:cid mm)))))
 
-                          (str/ends-with? (str/lower-case asset-key) ".sri")
-                          (let [target-key (subs asset-key 0 (- (count asset-key) 4))
-                                expected-sri (get sri-by-key target-key)]
-                            (when expected-sri
-                              (let [sri-lines (set (map str/trim (str/split-lines (fressian/bytes->utf8 (get blobs-by-cid (:cid meta-map))))))]
-                                (when-not (contains? sri-lines expected-sri)
-                                  {:err :release-sri-mismatch
-                                   :reason (str "sri-file-mismatch:" asset-key)
-                                   :asset asset-key}))))
+                            (str/ends-with? (str/lower-case ak) ".sri")
+                            (when-let [exp (get sri-by-key (subs ak 0 (- (count ak) 4)))]
+                              (when-not (contains? (set (map str/trim (str/split-lines (fressian/bytes->utf8 (get blobs-by-cid (:cid mm)))))) exp)
+                                (sri-fail (str "sri-file-mismatch:" ak) ak)))
 
-                          :else nil))
-                      norm-assets))]
-                (if html-sri-err
-                  (fail-result (:err html-sri-err) (:reason html-sri-err) {:asset (:asset html-sri-err)})
-                  {:ok? true
-                   :assets norm-assets
-                   :bytes-at-rest sum-bytes
-                   :sri-by-key sri-by-key
-                   :effects []})))))))))
+                            :else nil))
+                        norm-assets)
+                  {:ok? true :assets norm-assets :bytes-at-rest sum-bytes :sri-by-key sri-by-key :effects []})))))))
 
 (def app-release-trust-binding-sunset-policy
   "Documented sunset policy for legacy unbound `web/app/release` descriptors (`Axiom seq 2681 L1`).
@@ -528,59 +418,35 @@
                                                          :trusted-root-manifest "trusted_root_manifest" "trusted-root-manifest"
                                                          :trusted-root-anchors "trusted_root_anchors" "trusted-root-anchors")
                                 exp-rel-cid (:expected-release-cid opts)
-                                require-bound? (boolean (or (:require-trusted-root-binding? opts)
-                                                            (:require-bound? opts)))
-                                trust-bound? (or (some? decl-digest)
-                                                 (some? decl-gen)
-                                                 (some? decl-manifest)
-                                                 (some? (:trusted-root-manifest opts))
-                                                 (some? (:active-trust-root-manifest opts))
-                                                 (some? exp-rel-cid))
-                                browser-js-bytes (some-> (get norm-assets "bitecho-browser.js")
-                                                         :cid
-                                                         blobs-by-cid)
+                                require-bound? (boolean (or (:require-trusted-root-binding? opts) (:require-bound? opts)))
+                                trust-bound? (boolean (some some? [decl-digest decl-gen decl-manifest
+                                                                   (:trusted-root-manifest opts) (:active-trust-root-manifest opts) exp-rel-cid]))
+                                browser-js-bytes (some-> (get norm-assets "bitecho-browser.js") :cid blobs-by-cid)
                                 tr-res (when (or trust-bound? require-bound?)
                                          (state-root/verify-app-release-bound-trust-root
                                           (:active-trust-root-manifest opts)
                                           release
-                                          (or (:trusted-root-manifest opts)
-                                              decl-manifest
-                                              browser-js-bytes)
-                                          (cond-> {:mode :pupd1
-                                                   :computed-release-cid (:release-cid sig-res)
-                                                   :require-bound? require-bound?
-                                                   :commercial-operators (:commercial-operators opts)
-                                                   :elapsed-days-since-pin (:elapsed-days-since-pin opts)
-                                                   :elapsed-epochs-since-pin (:elapsed-epochs-since-pin opts)}
+                                          (or (:trusted-root-manifest opts) decl-manifest browser-js-bytes)
+                                          (cond-> (merge {:mode :pupd1 :computed-release-cid (:release-cid sig-res)
+                                                          :require-bound? require-bound?}
+                                                         (select-keys opts [:commercial-operators :elapsed-days-since-pin :elapsed-epochs-since-pin]))
                                             exp-rel-cid (assoc :expected-release-cid exp-rel-cid))))]
                             (if (and (or trust-bound? require-bound?) (not (:ok? tr-res)))
-                              {:ok? false
-                               :error (:error tr-res)
+                              {:ok? false :error (:error tr-res)
                                :reason (name (or (get-in tr-res [:effects 0 :cause]) (:error tr-res)))
                                :effects (:effects tr-res)}
-                              (let [legacy-fx (when-not trust-bound?
-                                                [{:fx/type :fx/diagnose
-                                                  :code :app-release-legacy-unbound-tolerated
-                                                  :severity :info
-                                                  :release-cid (:release-cid sig-res)
-                                                  :sunset-policy app-release-trust-binding-sunset-policy}])]
-                                (cond-> {:ok? true
-                                         :release-cid (:release-cid sig-res)
-                                         :seq (long rel-seq)
-                                         :genesis-anchor-cid rel-genesis
-                                         :headers-config-cid hdr-cid
-                                         :headers (:headers hdr-res)
-                                         :assets (:assets asset-res)
-                                         :bytes-at-rest active-bytes
-                                         :signers (:signers sig-res)
-                                         :lkg-release-cid lkg-cid
-                                         :trust-bound? (boolean trust-bound?)
-                                         :release release
-                                         :effects (or legacy-fx [])}
-                                  (:trusted-root-digest tr-res)
-                                  (assoc :trusted-root-digest (:trusted-root-digest tr-res))
-                                  (:release-generation tr-res)
-                                  (assoc :release-generation (:release-generation tr-res)))))))))))))))))))
+                              (merge
+                               {:ok? true :release-cid (:release-cid sig-res) :seq (long rel-seq)
+                                :genesis-anchor-cid rel-genesis :headers-config-cid hdr-cid
+                                :headers (:headers hdr-res) :assets (:assets asset-res)
+                                :bytes-at-rest active-bytes :signers (:signers sig-res)
+                                :lkg-release-cid lkg-cid :trust-bound? trust-bound? :release release
+                                :effects (if trust-bound?
+                                           []
+                                           [{:fx/type :fx/diagnose :code :app-release-legacy-unbound-tolerated
+                                             :severity :info :release-cid (:release-cid sig-res)
+                                             :sunset-policy app-release-trust-binding-sunset-policy}])}
+                               (select-keys tr-res [:trusted-root-digest :release-generation])))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Single-Authority Generation-Tagged Release Reducer (Rules 4 & 5)
@@ -590,19 +456,20 @@
   "Initializes a single-authority generation-tagged BIP-017b release resolver state map."
   ([] (init-release-state {}))
   ([opts]
-   (let [lkg (some-> (:lkg-release-cid opts) str str/trim str/lower-case)]
+   (let [lkg (norm-lc (:lkg-release-cid opts))
+         ok-lkg (when (schema/valid-cid64-lc? lkg) lkg)]
      {:phase :idle
       :generation (long (or (:generation opts) 0))
-      :genesis-anchor-cid (some-> (:genesis-anchor-cid opts) str str/trim str/lower-case)
-      :trusted-signers (set (map #(str/lower-case (str/trim (str %))) (:trusted-signers opts)))
+      :genesis-anchor-cid (norm-lc (:genesis-anchor-cid opts))
+      :trusted-signers (set (map norm-lc (:trusted-signers opts)))
       :threshold (long (or (:threshold opts) 2))
       :require-pqc-identity? (boolean (:require-pqc-identity? opts))
       :max-bytes (:max-bytes opts)
       :current-seq (long (or (:current-seq opts) 0))
       :active-release nil
-      :lkg-release-cid (when (schema/valid-cid64-lc? lkg) lkg)
+      :lkg-release-cid ok-lkg
       :lkg-release nil
-      :pinned-release-cids (cond-> #{} (schema/valid-cid64-lc? lkg) (conj lkg))
+      :pinned-release-cids (if ok-lkg #{ok-lkg} #{})
       :last-error nil
       :diagnostics {:dropped 0 :causes {} :events []}})))
 

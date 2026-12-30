@@ -1185,36 +1185,13 @@
            (when (and (fressian/bytes? bs) (<= (fressian/count-bytes bs) max-peer-rpc-wire-bytes)) bs)))))))
 
 (defn decode-peer-rpc-v2-bytes
-  "BIP-060 W3-B + BIP-075A (Lumen 1099 L1): Decodes canonical Envelope v2 (`:v 2`) `:rpc/call`/`:rpc/reply`
-   bytes from an unsealed E2EE `:session/msg` payload. Rejects `BPR1:` / malformed frames fail-closed.
-   Trust boundary: inner frames are authenticated by the outer E2EE session AEAD; `:verify? :optional`
-   additionally verifies responder `:proof`/`:from` fail-closed whenever present while preserving N-1 unsigned frames."
+  "BIP-060 W3-B + BIP-075A/B: Decodes canonical Envelope v2 (`:v 2`) `:rpc/call`/`:rpc/reply`
+   bytes from an unsealed E2EE `:session/msg` payload via `env2/admit-wire-frame` + `env2/project-peer-rpc-envelope`."
   [wire-bytes]
   (when (and (fressian/bytes? wire-bytes) (<= 1 (fressian/count-bytes wire-bytes) max-peer-rpc-wire-bytes))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true})
-          b (:body envelope)]
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true})]
       (when ok?
-        (case (:t envelope)
-          :rpc/call
-          (let [m (:meta b)
-                ts (or (:ts-ms b) (:ts-ms envelope))]
-            (cond-> (merge {:bitecho/type :peer-rpc-req :v 2 :req-id (:id b) :op (:op b)
-                            :payload (if (and (map? m) (contains? m :raw-payload)) (:raw-payload m) (:payload b))}
-                           (select-keys b [:grant :payment :voucher])
-                           (when (map? m) (select-keys m [:expr :dac :app-origin :app-cid :capability-scope])))
-              (integer? ts) (assoc :ts-ms (long ts))
-              (integer? (:epoch envelope)) (assoc :epoch (long (:epoch envelope)))
-              (some? (:idem-key b)) (assoc :dedup-id (:idem-key b))
-              (and (nil? (:grant b)) (map? (:grant envelope))) (assoc :grant (:grant envelope))))
-          :rpc/reply
-          (cond-> (merge {:bitecho/type :peer-rpc-res :v 2 :req-id (:in-reply-to b) :ok? (boolean (:ok? b))}
-                         (select-keys b [:error :settlement-receipt :diagnose])
-                         (when (map? (:ext envelope)) (select-keys (:ext envelope) [:truncated? :duration-ms])))
-            (and (keyword? (:op b)) (not= :peer-rpc (:op b))) (assoc :op (:op b))
-            (contains? b :data) (assoc :result (:data b))
-            (integer? (:ts-ms envelope)) (assoc :ts-ms (long (:ts-ms envelope)))
-            (integer? (:epoch envelope)) (assoc :epoch (long (:epoch envelope))))
-          nil)))))
+        (env2/project-peer-rpc-envelope envelope)))))
 
 ;; =============================================================================
 ;; 8. Pure Structured `:devops-admin` Fixed-Binary Argv Builder (Zero `sh -c`)

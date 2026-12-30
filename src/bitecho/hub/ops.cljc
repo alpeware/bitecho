@@ -1484,16 +1484,17 @@
              dac (gv "dac" :dac)
              g (or (gv "grant" :grant) (gv "grant_v1" :grant-v1))
              cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
-             frame (cond-> {:bitecho/type :peer-rpc-req :req-id req-id :op op :ts-ms now-ms}
-                     (pos? cur-epoch) (assoc :epoch cur-epoch)
+             frame (cond-> (assoc (peer-rpc/make-peer-rpc-req req-id op payload
+                                                              {:epoch cur-epoch
+                                                               :grant g
+                                                               :app-origin (get cmd-map "app_origin")
+                                                               :capability-scope (get cmd-map "capability_scope")})
+                                  :ts-ms now-ms)
                      (some? expr) (assoc :expr expr)
-                     (some? payload) (assoc :payload payload)
+                     (and (some? payload) (not (map? payload))) (assoc :payload payload)
                      (map? pay) (assoc :payment pay)
                      (map? dac) (assoc :dac dac)
-                     (map? g) (assoc :grant g)
-                     (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
-                     (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid"))
-                     (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
+                     (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid")))
              wire-bytes (peer-rpc/encode-peer-rpc-v2-bytes frame)]
          (if-not wire-bytes
            (peer-rpc-err state "peer-rpc-frame-too-large")

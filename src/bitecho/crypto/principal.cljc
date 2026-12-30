@@ -1168,8 +1168,8 @@
    (verify-threshold allowed-members payload-bytes sigs-or-proofs threshold {}))
   ([allowed-members payload-bytes sigs-or-proofs threshold
     {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider
-            skip-context-wrap? allowed-signer-algs forbid-multisig-proof?]
-     :or {allow-v0? true pqc-only? false}}]
+            skip-context-wrap? allowed-signer-algs forbid-multisig-proof? verify-entry-fn]
+     :or {allow-v0? true pqc-only? false} :as opts}]
    (let [th (long (or threshold 1))
          rev-set (normalize-alias-target-set revoked-ids rotation-registry)
          twin-set (normalize-alias-target-set advisory-twins rotation-registry)
@@ -1212,9 +1212,7 @@
        (fx/fail-diag :empty-allowed-members)
 
        :else
-       (let [msg-bytes (if (fressian/bytes? payload-bytes)
-                         payload-bytes
-                         (crypto/canonical-signing-bytes payload-bytes))
+       (let [msg-bytes (when (some? payload-bytes) (encode-signing-payload payload-bytes))
              verified-eqs
              (reduce
               (fn [acc {:keys [signer sig-or-proof]}]
@@ -1239,25 +1237,27 @@
                                              (not (str/starts-with? allowed-id "echp1")))
                                       allowed-id
                                       canon-id)
-                          ver (verify verify-id
-                                      msg-bytes
-                                      sig-or-proof
-                                      {:context context
-                                       :allow-v0? allow-v0?
-                                       :pqc-only? pqc-only?
-                                       :revoked-ids revoked-ids
-                                       :advisory-twins advisory-twins
-                                       :rotation-registry rotation-registry
-                                       :dsa-provider dsa-provider
-                                       :skip-context-wrap? skip-context-wrap?})
+                          ver (if (fn? verify-entry-fn)
+                                (verify-entry-fn (or verify-id canon-id signer) sig-or-proof msg-bytes opts)
+                                (verify verify-id
+                                        msg-bytes
+                                        sig-or-proof
+                                        {:context context
+                                         :allow-v0? allow-v0?
+                                         :pqc-only? pqc-only?
+                                         :revoked-ids revoked-ids
+                                         :advisory-twins advisory-twins
+                                         :rotation-registry rotation-registry
+                                         :dsa-provider dsa-provider
+                                         :skip-context-wrap? skip-context-wrap?}))
                           ok? (and (true? (:ok? ver))
                                    (or (not forbid-multisig-proof?)
                                        (not= :multisig-mldsa65 (:signer-alg ver)))
                                    (or (nil? allowed-signer-algs)
                                        (contains? allowed-signer-algs (:signer-alg ver))))]
                       (if ok?
-                        (let [sid (or verify-id canon-id)]
-                          (assoc acc (:eqk matched) {:signer sid :sig sig-or-proof}))
+                        (let [sid (or verify-id canon-id signer)]
+                          (assoc acc (:eqk matched) {:signer sid :sig (or (:entry ver) sig-or-proof)}))
                         acc)))))
               {}
               entries)

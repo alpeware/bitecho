@@ -8844,7 +8844,14 @@
                       done-evs (mapv #(run-fx-crypto-on-shell dsa-sim-shell %) crypto-fxs)
                       {:keys [state effects]} (kernel/step root1 done-evs)
                       root2 state
-                      send-fxs (filterv #(= :fx/send (:fx/type %)) effects)]
+                      send-fxs (filterv #(= :fx/send (:fx/type %)) effects)
+                      ;; BIP-075B: production hub-dispatch/handle-command with nil privkey + :defer-crypto? true
+                      hd-res (hub-dispatch/handle-command
+                              light-st0
+                              {"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
+                              nil
+                              {:defer-crypto? true :genesis-cid p1a-genesis-cid :generation 1 :now-ms 1700000000000})
+                      hd-cfx (filterv #(= :fx/crypto (:fx/type %)) (:effects hd-res))]
                   (and (= :crypto/done (:op sim-ed-ev))
                        (bytes-equal? direct-ed-bytes sim-ed-bytes)
                        platform-ed-ok?
@@ -8853,6 +8860,8 @@
                        (true? (:ok? (env2/verify-envelope-v2 sim-dsa-env {:dsa-provider det-dsa})))
                        (seq crypto-fxs)
                        (every? #(= :sign-envelope-v2 (:op %)) crypto-fxs)
+                       (seq hd-cfx)
+                       (every? #(= :sign-envelope-v2 (:op %)) hd-cfx)
                        (every? #(= :crypto/done (:op %)) done-evs)
                        (empty? (get-in root2 [:ephemeral :crypto-pending]))
                        (= (count crypto-fxs) (count send-fxs))

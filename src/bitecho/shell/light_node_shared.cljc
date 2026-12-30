@@ -4717,35 +4717,22 @@
                        (if (contains? #{"put" "artifact-put"} verb) 60000 15000))]
     {:pid pid :port port :token token :eff-cmd eff-cmd :timeout-ms timeout-ms}))
 
-(defn verify-inband-quorum-snaps
-  "Verifies collected validator `:chain-state-snapshot` maps against epoch-scoped trusted
-   validators via `hub-sync/verify-chain-state-quorum`."
-  [snaps bootstrap pubkey opts]
-  (if (empty? snaps)
-    {:ok? false :error "no-inband-snapshots-returned"}
-    (let [snap-ep (reduce max 0
-                          (map #(long (or (:finalized-epoch %)
-                                          (get % "finalized-epoch")
-                                          (get % "finalized_epoch")
-                                          0))
-                               snaps))
-          trusted (hub-sync/trusted-validators-for-epoch (or (:state opts) {:bootstrap bootstrap}) snap-ep)]
-      (hub-sync/verify-chain-state-quorum
-       snaps
-       (assoc opts
-              :expected-pubkey pubkey
-              :trusted-validators trusted
-              :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts)))))))
+(defn- inband-quorum-opts
+  [opts bootstrap pubkey]
+  (assoc (or opts {}) :bootstrap bootstrap :expected-pubkey pubkey
+         :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts))
+         :empty-error "no-inband-snapshots-returned"))
 
 (defn resolve-inband-quorum-from-fetcher
   "Invokes injectable `:inband-snapshot-fetcher` and verifies returned snapshots via
-   `verify-inband-quorum-snaps`."
+   `hub-sync/verify-chain-state-quorum`."
   [fetcher bootstrap pubkey opts]
   (let [res (fetcher pubkey)]
     (if (and (map? res) (contains? res :ok?) (false? (:ok? res)))
       res
-      (let [snaps (if (map? res) (or (:snapshots res) [res]) res)]
-        (verify-inband-quorum-snaps snaps bootstrap pubkey opts)))))
+      (hub-sync/verify-chain-state-quorum
+       (if (map? res) (or (:snapshots res) [res]) res)
+       (inband-quorum-opts opts bootstrap pubkey)))))
 
 (defn emit-events-out-with-diagnostics!
   "Mirrors `data` to `events-out-path` via `append-fn!`, counting Rule 5 diagnostics
@@ -5153,7 +5140,7 @@
           ((:query-all-nodes! io)
            nodes identity pubkey privkey-bytes q-opts
            (fn [snaps]
-             (on-done (verify-inband-quorum-snaps snaps bootstrap pubkey verify-opts)))))))))
+             (on-done (hub-sync/verify-chain-state-quorum snaps (inband-quorum-opts verify-opts bootstrap pubkey))))))))))
 
 ;; =============================================================================
 ;; Wave 26B: Relay HTTP Pipelines, Artifact Put, Dir & JSONL

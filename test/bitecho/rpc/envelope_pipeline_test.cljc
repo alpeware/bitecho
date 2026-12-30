@@ -2392,4 +2392,5 @@
                        (diag? (ad {} con (assoc base :verify? false)) :env2-admission-denied)
                        (diag? (ad (:ingress-state r-ok) ok-c base) :env2-window-replay)
                        (diag? (ad (:ingress-state r-tx1) (tx (str "t0-" n) 5) base) :env2-window-replay)
+                       (diag? (ad {} (assoc-in (tx (str "tb-" n) 5) [:body :nonce] "bad") (assoc base :verify? false)) :env2-invalid-body)
                        (diag? (ad r-lim over-e base) :env2-rate-limited)))))

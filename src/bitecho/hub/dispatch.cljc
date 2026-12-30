@@ -555,7 +555,8 @@
                (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
                {:reply (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
                 :stdout [ev]}))
-            (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
+            (let [defer? (or (= :defer-crypto privkey-bytes) (true? (:defer-crypto? opts)))
+                  res (if (and (nil? privkey-bytes) (not defer?) (contains? signing-command-verbs cmd-name))
                         (let [[st1 fx1] (hub-econ/keystore-locked-result state cmd-name)]
                           (plain-res st1
                                      (some #(when (= :reply (:channel %)) (:payload %)) fx1)
@@ -567,26 +568,24 @@
                                                            (:generation opts))
                               light-st-in (dissoc state :kernel)
                               k0-mounted (kernel/with-light-state k0 light-st-in)
-                              [k1 kfx] (kernel/step-one
-                                        k0-mounted
-                                        (cond-> {:op :light/command
-                                                 :ingress (or (:ingress opts) :cli)
-                                                 :scope eff-scope
-                                                 :generation eff-gen
-                                                 :genesis-cid gcid
-                                                 :cmd-map effective-map
-                                                 :opts (cond-> (assoc (if (map? opts) opts {}) :now-ms eff-now)
-                                                         (= :defer-crypto privkey-bytes) (assoc :defer-crypto? true))
-                                                 :now-ms eff-now}
-                                          (fressian/bytes? privkey-bytes)
-                                          (assoc :privkey-bytes privkey-bytes)
-                                          (schema/non-blank-str? sub-id-str)
-                                          (assoc :subnet-id sub-id-str)
-                                          (integer? (:schema-version opts))
-                                          (assoc :schema-version (long (:schema-version opts)))))
+                              cmd-opts (assoc (if (map? opts) opts {}) :now-ms eff-now)
+                              [k1 kfx] (if defer?
+                                         (kernel/dispatch-light-command-deferred
+                                          k0-mounted effective-map
+                                          (cond-> (assoc cmd-opts :genesis-cid gcid :scope eff-scope :generation eff-gen)
+                                            (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)))
+                                         (kernel/step-one
+                                          k0-mounted
+                                          (cond-> {:op :light/command :ingress (or (:ingress opts) :cli)
+                                                   :scope eff-scope :generation eff-gen :genesis-cid gcid
+                                                   :cmd-map effective-map :opts cmd-opts :now-ms eff-now}
+                                            (fressian/bytes? privkey-bytes) (assoc :privkey-bytes privkey-bytes)
+                                            (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)
+                                            (integer? (:schema-version opts)) (assoc :schema-version (long (:schema-version opts))))))
                               new-light (kernel/light-state k1)
                               k1-meta (update k1 :durable dissoc :light)
-                              reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
+                              reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)
+                              crypto-fx (filter #(= :fx/crypto (:fx/type %)) kfx)]
                           (if (some? reply)
                             (hub-common/project-canonical-fx-extras
                              (assoc (hub-common/compat-fx
@@ -594,7 +593,7 @@
                                      {:reply (:response reply)
                                       :envelopes (vec (or (:net-envelopes reply) []))
                                       :stdout (vec (or (:stdout-events reply) []))
-                                      :extra (vec (or (:effects reply) []))})
+                                      :extra (into (vec (or (:effects reply) [])) crypto-fx)})
                                     :kernel (if root-in? k1 k1-meta))
                              kfx)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)

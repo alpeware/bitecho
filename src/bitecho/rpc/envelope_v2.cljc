@@ -1865,15 +1865,18 @@
                     sender (or verified-sender (:from env) (:sender body) :anon)]
                 (case mode
                   (:nonce-monotonic :seq-monotonic :ratchet-counter)
-                  (let [[k v] (case mode
-                                :nonce-monotonic [[t sender] (long (:nonce body))]
-                                :seq-monotonic [[t (:subnet body) (:path body)] (long (:seq body))]
-                                :ratchet-counter [[t (:session-id body)] (long (:counter body))])
+                  (let [[k raw-v] (case mode
+                                    :nonce-monotonic [[t sender] (:nonce body)]
+                                    :seq-monotonic [[t (:subnet body) (:path body)] (:seq body)]
+                                    :ratchet-counter [[t (:session-id body)] (:counter body)])
                         hm (or (:hwm pw) {}) prev (get hm k)]
-                    (if (and (some? prev) (<= v (long prev)))
-                      (fail :env2-window-replay {:type t :mode mode :val v :prev prev})
-                      (let [hm' (assoc hm k v)]
-                        {:ok? true :state (assoc state-m :policy-window (assoc pw :hwm (if (> (count hm') wmax) (dissoc hm' (first (keys hm'))) hm')))})))
+                    (if-not (integer? raw-v)
+                      (fail :env2-window-invalid {:type t :mode mode :val raw-v})
+                      (let [v (long raw-v)]
+                        (if (and (some? prev) (<= v (long prev)))
+                          (fail :env2-window-replay {:type t :mode mode :val v :prev prev})
+                          (let [hm' (assoc hm k v)]
+                            {:ok? true :state (assoc state-m :policy-window (assoc pw :hwm (if (> (count hm') wmax) (dissoc hm' (first (keys hm'))) hm')))})))))
 
                   (let [dk [t (or (:in-reply-to body) (:cid body) (:id env))]
                         seen (or (:seen pw) #{}) ord (or (:order pw) [])]
@@ -2120,3 +2123,67 @@
            (fail-ev :crypto-unsupported-op (str (:op fx))))
          (catch #?(:clj Throwable :cljs :default) e
            (fail-ev :crypto-provider-error (schema/err-msg e))))))))
+
+;; =============================================================================
+;; 8. BIP-075B: Canonical v2 Envelope Projections (Single Owner in `envelope_v2`)
+;; =============================================================================
+
+(defn project-v2-relay-forward
+  "Projects a decoded `:v 2` relay envelope into `{:v2-ev :ev-type :gossip-msg :sub-id}`."
+  [env]
+  (let [t (:t env) b (:body env)
+        inner (when (and (= :rpc/call t) (= :bitecho.env2/agent-event (:op b))) (get-in b [:payload :event]))
+        [ev-type gossip-msg]
+        (case t
+          :gossip/msg [(if (= :receive-gossip (:kind b)) :receive-gossip :broadcast) (:body b)]
+          :rpc/call [(or (:type inner) :rpc-req) (:message inner)]
+          :session/msg [(if (contains? valid-session-msg-kinds (:kind b)) (:kind b) :session-msg) nil]
+          [t nil])]
+    {:v2-ev (or inner env) :ev-type ev-type :gossip-msg gossip-msg
+     :sub-id (or (:subnet b) (:subnet env) (:subnet-id inner) "global")}))
+
+(defn project-peer-mesh-envelope
+  "Projects an admitted `:v 2` peer-mesh envelope into `{:route :event :diagnose}`."
+  [msg]
+  (let [t (:t msg) b (:body msg) sub (or (:subnet b) (:subnet msg))]
+    (case t
+      :cas/chunk {:route t :event (assoc b :type :artifact-blob-chunk-res :envelope-version 2)}
+      :gossip/msg {:route t :event (assoc (if (= :receive-gossip (:kind b))
+                                            {:type :receive-gossip :message (:body b)}
+                                            {:type :broadcast :body (:body b) :msg-id (:msg-id b) :seq (:seq b)})
+                                          :subnet-id sub :envelope-version 2)}
+      :chain/consensus {:route t :event (assoc (if (map? (:payload b)) (:payload b) (assoc b :type (:kind b))) :envelope-version 2)}
+      :rpc/call (if (= :bitecho.env2/agent-event (:op b))
+                  (let [iev (get-in b [:payload :event])]
+                    (if (contains? v2-generic-agent-event-types (:type iev))
+                      {:route t :event (assoc iev :envelope-version 2)}
+                      {:route :rejected :diagnose (fx/diag-fx :disallowed-agent-event {:event-type (:type iev)})}))
+                  {:route t :event (cond-> (merge {:bitecho/type :rpc-req :type :rpc-req :req-id (:id b) :op (:op b)
+                                                   :payload (:payload b) :envelope-version 2}
+                                                  (select-keys b [:ts-ms :grant :payment :voucher :meta]))
+                                     (contains? b :idem-key) (assoc :dedup-id (:idem-key b)))})
+      {:route :raw :event msg})))
+
+(defn project-peer-rpc-envelope
+  "Projects an admitted `:v 2` `:rpc/call` or `:rpc/reply` envelope into a `:peer-rpc-req`/`:peer-rpc-res` map."
+  [env]
+  (let [b (:body env) ep (:epoch env)
+        res (case (:t env)
+              :rpc/call
+              (let [m (:meta b) ts (or (:ts-ms b) (:ts-ms env))]
+                (cond-> (merge {:bitecho/type :peer-rpc-req :v 2 :req-id (:id b) :op (:op b)
+                                :payload (if (and (map? m) (contains? m :raw-payload)) (:raw-payload m) (:payload b))}
+                               (select-keys b [:grant :payment :voucher])
+                               (when (map? m) (select-keys m [:expr :dac :app-origin :app-cid :capability-scope])))
+                  (integer? ts) (assoc :ts-ms (long ts))
+                  (some? (:idem-key b)) (assoc :dedup-id (:idem-key b))
+                  (and (nil? (:grant b)) (map? (:grant env))) (assoc :grant (:grant env))))
+              :rpc/reply
+              (cond-> (merge {:bitecho/type :peer-rpc-res :v 2 :req-id (:in-reply-to b) :ok? (boolean (:ok? b))}
+                             (select-keys b [:error :settlement-receipt :diagnose])
+                             (when (map? (:ext env)) (select-keys (:ext env) [:truncated? :duration-ms])))
+                (and (keyword? (:op b)) (not= :peer-rpc (:op b))) (assoc :op (:op b))
+                (contains? b :data) (assoc :result (:data b))
+                (integer? (:ts-ms env)) (assoc :ts-ms (long (:ts-ms env))))
+              nil)]
+    (cond-> res (and res (integer? ep)) (assoc :epoch (long ep)))))

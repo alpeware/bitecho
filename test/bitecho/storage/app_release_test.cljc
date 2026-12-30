@@ -239,13 +239,10 @@
 
     (testing "Tampered release bytes or tampered signature fails closed with :release-sig-invalid"
       (let [tampered-rel (assoc rel "seq" 999)
-            res-tampered (ar/verify-release-quorum-envelope tampered-rel (:envelope fix) opts)
-            bad-sig-env (assoc-in (:envelope fix) [:sigs 0 :sig] "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
-            res-bad-sig (ar/verify-release-quorum-envelope rel bad-sig-env opts)]
-        (is (false? (:ok? res-tampered)))
-        (is (= :release-sig-invalid (:error res-tampered)))
-        (is (false? (:ok? res-bad-sig)))
-        (is (= :release-sig-invalid (:error res-bad-sig)))))))
+            bad-sig-env (assoc-in (:envelope fix) [:sigs 0 :sig] "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]
+        (doseq [r [(ar/verify-release-quorum-envelope tampered-rel (:envelope fix) opts)
+                   (ar/verify-release-quorum-envelope rel bad-sig-env opts)]]
+          (is (and (false? (:ok? r)) (= :release-sig-invalid (:error r)))))))))
 
 ;; =============================================================================
 ;; 3. Strict /app/* Headers Config Validation
@@ -253,12 +250,11 @@
 
 (deftest test-strict-headers-config-validation
   (testing "Default /app/* headers config passes strict validation"
-    (let [hdrs (ar/default-app-headers-config)
-          res (ar/validate-headers-config hdrs)]
-      (is (true? (:ok? res)))
-      (is (= "same-origin" (get (:headers res) "Cross-Origin-Opener-Policy")))
-      (is (= "credentialless" (get (:headers res) "Cross-Origin-Embedder-Policy")))
-      (is (= "no-cache" (get (:headers res) "Cache-Control")))))
+    (let [{:keys [ok? headers]} (ar/validate-headers-config (ar/default-app-headers-config))]
+      (is (and (true? ok?)
+               (= "same-origin" (get headers "Cross-Origin-Opener-Policy"))
+               (= "credentialless" (get headers "Cross-Origin-Embedder-Policy"))
+               (= "no-cache" (get headers "Cache-Control"))))))
 
   (testing "Missing or weakened COOP, COEP, Cache-Control, or CSP directives fail closed"
     (let [base (ar/default-app-headers-config)]
@@ -275,9 +271,9 @@
                                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:")
                         (dissoc base "Content-Security-Policy")]]
         (let [res (ar/validate-headers-config bad-hdrs)]
-          (is (false? (:ok? res)) (str "Should reject: " (pr-str bad-hdrs)))
-          (is (= :release-headers-invalid (:error res)))
-          (is (= :release-headers-invalid (get-in res [:effects 0 :kind]))))))))
+          (is (and (false? (:ok? res)) (= :release-headers-invalid (:error res))
+                   (= :release-headers-invalid (get-in res [:effects 0 :kind])))
+              (str "Should reject: " (pr-str bad-hdrs))))))))
 
 ;; =============================================================================
 ;; 4. Genesis Pin, Monotonic Seq, Stale Gen, Assets, SRI, Storage Accounting, LKG
@@ -326,68 +322,27 @@
         (is (some #(= :persist-release-floor (:type %)) effs1))
         (is (= 0 (get-in st1 [:diagnostics :dropped])))
 
-        ;; seq <= current-seq -> :release-seq-non-monotonic, zero mutation
-        (let [[st-eq effs-eq] (ar/transition st1 {:type :apply-release
-                                                  :generation 1
-                                                  :release (:release fix1)
-                                                  :envelope (:envelope fix1)
-                                                  :blobs (:blobs fix1)})]
-          (is (= (:active-release st1) (:active-release st-eq)))
-          (is (= 1 (:current-seq st-eq)))
-          (is (= :release-seq-non-monotonic (:kind (first effs-eq))))
-          (is (= 1 (get-in st-eq [:diagnostics :causes :release-seq-non-monotonic])))
-          (is (= (get-in st-eq [:diagnostics :dropped]) (causes-sum st-eq))))
-
-        ;; gen < current-gen -> :ignored-stale-release, zero mutation
-        (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
-              [st-stale effs-stale] (ar/transition st1 {:type :apply-release
-                                                        :generation 0
-                                                        :release (:release fix2)
-                                                        :envelope (:envelope fix2)
-                                                        :blobs (:blobs fix2)})]
-          (is (= (:active-release st1) (:active-release st-stale)))
-          (is (= 1 (:current-seq st-stale)))
-          (is (= :ignored-stale-release (:kind (first effs-stale))))
-          (is (= 1 (get-in st-stale [:diagnostics :causes :ignored-stale-release])))
-          (is (= (get-in st-stale [:diagnostics :dropped]) (causes-sum st-stale))))
-
-        ;; Missing asset -> :release-asset-missing, previous generation stays active
-        (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
+        (let [chk-rej (fn [ev exp-kind]
+                        (let [[st' effs'] (ar/transition st1 (assoc ev :type :apply-release))]
+                          (is (and (= (:active-release st1) (:active-release st'))
+                                   (= 1 (:current-seq st'))
+                                   (= exp-kind (:kind (first effs')))
+                                   (= (get-in st' [:diagnostics :dropped]) (causes-sum st'))))
+                          st'))
+              fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
               chat-cid (get-in (:release fix2) ["assets" "chat.js" "cid"])
-              [st-miss effs-miss] (ar/transition st1 {:type :apply-release
-                                                      :generation 1
-                                                      :release (:release fix2)
-                                                      :envelope (:envelope fix2)
-                                                      :blobs (dissoc (:blobs fix2) chat-cid)})]
-          (is (= (:active-release st1) (:active-release st-miss)))
-          (is (= 1 (:current-seq st-miss)))
-          (is (= :release-asset-missing (:kind (first effs-miss)))))
-
-        ;; Corrupt asset -> :release-asset-corrupt, previous generation stays active
-        (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
-              chat-cid (get-in (:release fix2) ["assets" "chat.js" "cid"])
-              [st-corr effs-corr] (ar/transition st1 {:type :apply-release
-                                                      :generation 1
-                                                      :release (:release fix2)
-                                                      :envelope (:envelope fix2)
-                                                      :blobs (assoc (:blobs fix2) chat-cid (fressian/utf8->bytes "corrupted!"))})]
-          (is (= (:active-release st1) (:active-release st-corr)))
-          (is (= 1 (:current-seq st-corr)))
-          (is (= :release-asset-corrupt (:kind (first effs-corr)))))
-
-        ;; Generalized SHA-384 SRI tamper (WASM or JS or HTML <script> SRI mismatch) -> :release-sri-mismatch
-        (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
               bad-wasm-rel (assoc-in (:release fix2) ["assets" "tts.wasm" "sri"] "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
               bad-wasm-env (ar/sign-release-envelope
                             (ar/release-cid bad-wasm-rel)
-                            (mapv (fn [kp] {:owner-pubkey (kp-hex kp) :privkey (:private kp)}) (take 2 signer-kps)))
-              [st-sri effs-sri] (ar/transition st1 {:type :apply-release
-                                                    :generation 1
-                                                    :release bad-wasm-rel
-                                                    :envelope bad-wasm-env
-                                                    :blobs (:blobs fix2)})]
-          (is (= (:active-release st1) (:active-release st-sri)))
-          (is (= :release-sri-mismatch (:kind (first effs-sri)))))
+                            (mapv (fn [kp] {:owner-pubkey (kp-hex kp) :privkey (:private kp)}) (take 2 signer-kps)))]
+          ;; seq <= current-seq, gen < current-gen, missing asset, corrupt asset, SRI tamper
+          (is (= 1 (get-in (chk-rej {:generation 1 :release (:release fix1) :envelope (:envelope fix1) :blobs (:blobs fix1)} :release-seq-non-monotonic)
+                           [:diagnostics :causes :release-seq-non-monotonic])))
+          (is (= 1 (get-in (chk-rej {:generation 0 :release (:release fix2) :envelope (:envelope fix2) :blobs (:blobs fix2)} :ignored-stale-release)
+                           [:diagnostics :causes :ignored-stale-release])))
+          (chk-rej {:generation 1 :release (:release fix2) :envelope (:envelope fix2) :blobs (dissoc (:blobs fix2) chat-cid)} :release-asset-missing)
+          (chk-rej {:generation 1 :release (:release fix2) :envelope (:envelope fix2) :blobs (assoc (:blobs fix2) chat-cid (fressian/utf8->bytes "corrupted!"))} :release-asset-corrupt)
+          (chk-rej {:generation 1 :release bad-wasm-rel :envelope bad-wasm-env :blobs (:blobs fix2)} :release-sri-mismatch))
 
         ;; HTML <script> integrity cross-check tamper -> :release-sri-mismatch
         (let [raw-bad-html (assoc-in (make-hive-assets "0.23.20")
@@ -1123,19 +1078,19 @@
                     {:genesis-anchor-cid (:genesis-cid b-down)
                      :trusted-signers (:trusted-signers b-down)
                      :active-trust-root-manifest m2})]
-      (is (true? (:ok? res-pure)))
-      (is (= (:release-cid b-ok) (:app-release-cid res-pure)))
-      (is (= 2 (:release-generation res-pure)))
-      (is (true? (:ok? val-ok)))
-      (is (= (:manifest/sha256 m2) (:trusted-root-digest val-ok)))
-      (is (= 2 (:release-generation val-ok)))
-      (is (false? (:ok? bad-rel-cid)))
-      (is (= :pupd1-trust-root-mismatch (:error bad-rel-cid)))
-      (is (false? (:ok? val-bad-dig)))
-      (is (= :pupd1-trust-root-mismatch (:error val-bad-dig)))
-      (is (false? (:ok? val-bad-gen)))
-      (is (= :pupd1-trust-root-mismatch (:error val-bad-gen)))
-      (is (false? (:ok? val-down)))
-      (is (= :pupd1-trust-root-mismatch (:error val-down))))))
+      (is (and (true? (:ok? res-pure)) (= (:release-cid b-ok) (:app-release-cid res-pure)) (= 2 (:release-generation res-pure))
+               (true? (:ok? val-ok)) (= (:manifest/sha256 m2) (:trusted-root-digest val-ok)) (= 2 (:release-generation val-ok))))
+      (doseq [r [bad-rel-cid val-bad-dig val-bad-gen val-down]]
+        (is (and (false? (:ok? r)) (= :pupd1-trust-root-mismatch (:error r))))))))
+
+(defspec ^{:doc "BIP-075B: verify-release-quorum-envelope fails closed on duplicate signers & insufficient threshold via verify-threshold."}
+  prop-bip075b-release-quorum-verify-threshold 20
+  (prop/for-all [s (gen/choose 1 100)]
+                (let [{:keys [release release-cid envelope]} (build-release-fixture {:seq s :raw-assets (make-hive-assets (str "0.24." s))})
+                      s1 (ar/sign-release-envelope release-cid (kp-hex (first signer-kps)) (:private (first signer-kps)))
+                      opts {:trusted-signers trusted-signers-set :threshold 2}]
+                  (and (true? (:ok? (ar/verify-release-quorum-envelope release envelope opts)))
+                       (false? (:ok? (ar/verify-release-quorum-envelope release s1 opts)))
+                       (false? (:ok? (ar/verify-release-quorum-envelope release (update s1 :sigs #(into % %)) opts)))))))
 
 

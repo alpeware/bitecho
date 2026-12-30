@@ -67,7 +67,7 @@
    :max-underscore-state-keys 7
    :max-pointer-table-writers 29
    :max-cell-legacy-branches 151
-   :max-v2-projection-sites 8
+   :max-v2-projection-sites 1
    :max-v1-fallback-decodes 10
    :max-unbounded-wire-decodes 108
    :max-raw-signing-calls 0
@@ -86,12 +86,12 @@
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
    :max-core-shell-requires 2
-   ;; BIP-073 / BIP-074B / BIP-075A Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
+   ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
    :max-core-io-calls 744
    :min-type-table-field-readers 6
    :max-admission-stacks 7
-   :max-quorum-counters-outside-verify-threshold 4
+   :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 5
    :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
