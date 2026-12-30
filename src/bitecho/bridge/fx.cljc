@@ -13,10 +13,6 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]))
 
-(def max-safe-integer
-  "IEEE-754 / JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), enforced identically on JVM and CLJS."
-  receipt/max-safe-integer)
-
 (def max-rate-component
   "Hard ceiling (`2^26 = 67,108,864`) on `:rate-num` and `:rate-den` guaranteeing
    `r * rate-num < 2^52 < Number.MAX_SAFE_INTEGER` across JVM `long` and JS `Number`."
@@ -42,7 +38,7 @@
   [cur delta]
   (and (integer? cur) (integer? delta)
        (>= cur 0) (>= delta 0)
-       (<= cur (- max-safe-integer delta))))
+       (<= cur (- receipt/max-safe-integer delta))))
 
 (defn convert-amount
   "Overflow-safe integer conversion `floor((in-amt * rate-num) / rate-den)`:
@@ -61,17 +57,17 @@
     (or (not (integer? in-amt)) (< in-amt 1))
     {:ok? false :error :fx-invalid-amount :in-amt in-amt}
 
-    (> in-amt max-safe-integer)
+    (> in-amt receipt/max-safe-integer)
     {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt}
 
     :else
     (let [q (quot in-amt rate-den)
           r (rem in-amt rate-den)]
-      (if (> q (quot max-safe-integer rate-num))
+      (if (> q (quot receipt/max-safe-integer rate-num))
         {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
         (let [a (* q rate-num)
               b (quot (* r rate-num) rate-den)]
-          (if (> a (- max-safe-integer b))
+          (if (> a (- receipt/max-safe-integer b))
             {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
             (let [out (+ a b)]
               (if (< out 1)
@@ -86,7 +82,7 @@
     (or (not (integer? fee-bps)) (< fee-bps 0) (> fee-bps max-fee-bps))
     {:ok? false :error :fx-invalid-fee-bps :fee-bps fee-bps}
 
-    (or (not (integer? gross-amt)) (< gross-amt 1) (> gross-amt max-safe-integer))
+    (or (not (integer? gross-amt)) (< gross-amt 1) (> gross-amt receipt/max-safe-integer))
     {:ok? false :error :fx-invalid-amount :gross-amt gross-amt}
 
     (zero? fee-bps)
@@ -190,7 +186,7 @@
       (fx-fail :fx-invalid-fee-bps generation {:fee-bps eff-fee-bps})
 
       (or (not (integer? min-amt)) (not (integer? max-amt))
-          (< min-amt 1) (< max-amt min-amt) (> max-amt max-safe-integer))
+          (< min-amt 1) (< max-amt min-amt) (> max-amt receipt/max-safe-integer))
       (fx-fail :fx-invalid-quote-bounds generation {:min-amt min-amt :max-amt max-amt})
 
       (or (not (integer? current-epoch)) (< current-epoch 0)
@@ -202,7 +198,7 @@
       (fx-fail :fx-quote-ttl-exceeded generation
                {:ttl (- expiry-epoch current-epoch) :max-quote-ttl-epochs eff-max-ttl})
 
-      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt max-safe-integer))
+      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt receipt/max-safe-integer))
       (fx-fail :fx-invalid-min-out-amt generation {:min-out-amt min-out-amt})
 
       (or (not (string? maker)) (not (schema/valid-principal? maker))
@@ -246,7 +242,7 @@
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (long (or v 0))]
-       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) max-safe-integer))))
+       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
    {}
    (or m {})))
 
@@ -296,7 +292,7 @@
       (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
       {:ok? false :error :fx-invalid-asset}
 
-      (or (not (integer? amount)) (< amount 1) (> amount max-safe-integer))
+      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
       {:ok? false :error :fx-invalid-amount}
 
       (< bal amount)
@@ -325,7 +321,7 @@
       (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
       {:ok? false :error :fx-invalid-asset}
 
-      (or (not (integer? amount)) (< amount 1) (> amount max-safe-integer))
+      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
       {:ok? false :error :fx-invalid-amount}
 
       (< esc amount)

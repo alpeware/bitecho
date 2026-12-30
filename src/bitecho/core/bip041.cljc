@@ -3,8 +3,7 @@
    Pre-Cutover Parity Diff, Revert-Pointer Renewal, and Shell Lifecycle Reducer.
    Strictly adheres to AGENTS.md Rules 2, 4, and 5 (Pure Sans-IO `.cljc`, single
    generation-tagged shell state, zero silent failures with counted `:diagnose`)."
-  (:require [clojure.set :as set]
-            [clojure.string :as str]))
+  (:require [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Zone / SNI Split & JVM/CLJS Shared Dispatch (§2.3)
@@ -71,37 +70,6 @@
 ;; =============================================================================
 ;; 2. First-Boot Stale Snapshot Signer Purge (§2.1.4)
 ;; =============================================================================
-
-(defn purge-stale-snapshot-signers
-  "Removes any snapshot signer not present in the authoritative circle signer set
-   for each matching ACL pattern, emitting counted `:diagnose` `:stale-snapshot-signer-purged`."
-  [snap-pol auth-signers-by-pattern]
-  (if-not (and (map? snap-pol) (map? auth-signers-by-pattern))
-    {:policy snap-pol :purged-count 0 :effects []}
-    (let [res (reduce
-               (fn [{:keys [acls purged effects]} rule]
-                 (let [pat (:pattern rule)
-                       auth-set (get auth-signers-by-pattern pat)]
-                   (if (and (set? auth-set) (seq (get-in rule [:principal :signers])))
-                     (let [cur-set (set (get-in rule [:principal :signers]))
-                           stale (set/difference cur-set auth-set)
-                           cleaned (set/intersection cur-set auth-set)
-                           n (count stale)]
-                       (if (pos? n)
-                         {:acls (conj acls (assoc-in rule [:principal :signers] cleaned))
-                          :purged (+ purged n)
-                          :effects (conj effects {:fx/type :fx/diagnose
-                                                  :reason :stale-snapshot-signer-purged
-                                                  :pattern pat
-                                                  :purged-count n
-                                                  :purged-signers stale})}
-                         {:acls (conj acls rule) :purged purged :effects effects}))
-                     {:acls (conj acls rule) :purged purged :effects effects})))
-               {:acls [] :purged 0 :effects []}
-               (vec (or (:subnet/path-acl snap-pol) [])))]
-      {:policy (assoc snap-pol :subnet/path-acl (:acls res))
-       :purged-count (:purged res)
-       :effects (:effects res)})))
 
 ;; =============================================================================
 ;; 3. Pre-Cutover Parity Diff & Revert-Pointer Renewal (§4.1, §5.8, §5.9)

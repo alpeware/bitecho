@@ -13,6 +13,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.index.datalog :as datalog]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -1206,7 +1207,7 @@
                   :state)
           ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} 1000000)
           n1 (or (get-in ch1 [:challenge :nonce]) (:nonce ch1))
-          b1 (:body (faucet/build-spend-dac-claim-request
+          b1 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n1
                       :network-uri net-uri
                       :holder-pubkey holder-pk
@@ -1221,7 +1222,7 @@
           res-ep (faucet/reduce-faucet-spend-dac-issue (:state ch1) req-ep 1001000)
           ch2 (faucet/issue-faucet-challenge (:state res-ep) {:network-uri net-uri} 1002000)
           n2 (or (get-in ch2 [:challenge :nonce]) (:nonce ch2))
-          b2 (:body (faucet/build-spend-dac-claim-request
+          b2 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n2
                       :network-uri net-uri
                       :holder-pubkey holder-pk

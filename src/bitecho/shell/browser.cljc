@@ -55,7 +55,6 @@
 
 (declare decode-browser-wire-bounded)
 (def ^:private inc0 (fnil inc 0))
-(def kget "Re-export of `schema/kget`." schema/kget)
 
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
@@ -653,7 +652,7 @@
                                       :kind (:kind de)
                                       :generation (long (or (:generation de) (:generation next-conn) 0))
                                       :phase (:phase next-conn)
-                                      :reason (or (kget de :reason :error :cause) (when (:kind de) (name (:kind de))))}
+                                      :reason (or (schema/kget de :reason :error :cause) (when (:kind de) (name (:kind de))))}
                                (:ice-state de) (assoc :ice-state (:ice-state de))
                                (:connection-state de) (assoc :connection-state (:connection-state de))
                                (:event-gen de) (assoc :event-gen (:event-gen de))
@@ -1804,7 +1803,7 @@
    in IndexedDB `\"bitecho-db\"` v2 object store `\"bitecho-blob-cache\"` (strictly orthogonal to F6b-1)."
   ([cid bytes-val meta-map] (persist-blob-cache-entry! cid bytes-val meta-map nil))
   ([cid bytes-val meta-map cb]
-   (let [norm-cid (cache/normalize-cid cid)
+   (let [norm-cid (schema/normalize-cid64 cid)
          mem-put! (fn [_]
                     (swap! *in-memory-idb-blob-cache* assoc norm-cid {:bytes bytes-val :meta meta-map})
                     (when cb (cb nil {:ok? true :cid norm-cid :in-memory? true})))]
@@ -1826,7 +1825,7 @@
 (defn load-blob-cache-entry
   "BIP-025 §2.5 (V3, A4): Loads a lossy blob entry from IndexedDB `\"bitecho-blob-cache\"` by CID."
   [cid cb]
-  (let [norm-cid (cache/normalize-cid cid)
+  (let [norm-cid (schema/normalize-cid64 cid)
         mem-get! (fn [_] (when cb (cb nil (get @*in-memory-idb-blob-cache* norm-cid))))]
     (if-not norm-cid
       (when cb (cb nil nil))
@@ -1852,7 +1851,7 @@
    Never swallows errors silently (Rule 5: emits `:browser-cache-delete-failed`)."
   ([cid] (delete-blob-cache-entry! cid nil))
   ([cid cb]
-   (let [norm-cid (cache/normalize-cid cid)]
+   (let [norm-cid (schema/normalize-cid64 cid)]
      (if-not norm-cid
        (do (when cb (cb {:ok? false :error :invalid-cid} nil))
            {:ok? false :error :invalid-cid})
@@ -1899,7 +1898,7 @@
         cache-effects
         {:cache-put
          (fn [eff]
-           (let [cid (cache/normalize-cid (:cid eff))
+           (let [cid (schema/normalize-cid64 (:cid eff))
                  blob (:blob eff)
                  bs (or (:blob/bytes blob) (:bytes eff))
                  sz (long (or (:size-bytes eff) (when bs (fressian/count-bytes bs)) 0))
@@ -1939,7 +1938,7 @@
    increments GDSF hit count (`cache/record-hit`) on hit, or emits counted `:cache-miss` diagnostic on miss.
    Invokes `(cb {:ok? bool :blob blob :hydrated? bool :error kw})`."
   [cid node-atom cb]
-  (let [norm-cid (cache/normalize-cid cid)
+  (let [norm-cid (schema/normalize-cid64 cid)
         st-snap (when node-atom
                   (let [v @node-atom]
                     (or (:light-state v) v)))
@@ -2175,7 +2174,7 @@
   [node-cfg]
   (let [raw-ip (or (:ip node-cfg) "127.0.0.1")
         conn-ip (if (str/ends-with? (str/lower-case raw-ip) ".local") "127.0.0.1" raw-ip)
-        port (or (kget node-cfg :agent-port :port) 9001)
+        port (or (schema/kget node-cfg :agent-port :port) 9001)
         ufrag (or (:ice-ufrag node-cfg) "ufrag")
         pwd (or (:ice-pwd node-cfg) "pwd")
         fp (or (:fingerprint node-cfg) "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00")
@@ -2186,7 +2185,7 @@
                             (fn [idx cand]
                               (let [c-idx (inc idx)
                                     priority (- 2130706431 idx)
-                                    c-host (or (kget cand :host :ip) raw-ip)
+                                    c-host (or (schema/kget cand :host :ip) raw-ip)
                                     c-port (or (:port cand) port)]
                                 (str "a=candidate:" c-idx " 1 UDP " priority " " c-host " " c-port " typ host\r\n")))
                             (:candidates node-cfg)))
@@ -2219,7 +2218,7 @@
                     (if (seq filtered) filtered all-cands))
         first-cand (first udp-cands)
         non-local-cand (some (fn [c]
-                               (let [h (or (kget c :host :ip) "")]
+                               (let [h (or (schema/kget c :host :ip) "")]
                                  (when-not (str/ends-with? (str/lower-case h) ".local")
                                    h)))
                              udp-cands)
@@ -2842,7 +2841,7 @@
   "Returns explicit `:crypto-suites` from `opts-map` when non-empty, otherwise
    defaults to `sealed/default-crypto-suites` (hybrid X25519 + ML-KEM-768 preferred)."
   [opts-map]
-  (if-let [suites (kget opts-map :crypto-suites :cryptoSuites)]
+  (if-let [suites (schema/kget opts-map :crypto-suites :cryptoSuites)]
     (if (seq suites) (vec suites) sealed/default-crypto-suites)
     sealed/default-crypto-suites))
 
@@ -2855,14 +2854,14 @@
   ([node opts default-authority]
    (let [ls (:light-state node)
          fallback (or default-authority config/default-devnet-bootstrap-authorities)
-         explicit-auths (or (kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (:trusted-authority-pubkeys ls))
-         single-auth (or (kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (:trusted-directory-pubkey ls) fallback)]
+         explicit-auths (or (schema/kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (:trusted-authority-pubkeys ls))
+         single-auth (or (schema/kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (:trusted-directory-pubkey ls) fallback)]
      {:authority (cond
                    (and (coll? explicit-auths) (seq explicit-auths))
                    (into #{} (keep #(when (string? %) (str/trim %))) explicit-auths)
                    (string? single-auth) (str/trim single-auth)
                    :else fallback)
-      :require-pqc-identity? (boolean (or (kget opts :require-pqc-identity? :requirePqcIdentity) (:require-pqc-identity? node) (:require-pqc-identity? ls)))})))
+      :require-pqc-identity? (boolean (or (schema/kget opts :require-pqc-identity? :requirePqcIdentity) (:require-pqc-identity? node) (:require-pqc-identity? ls)))})))
 
 (defn resolve-connect-mesh-bootstrap
   "Verifies the effective bootstrap descriptor for `connect-mesh`.
@@ -2877,7 +2876,7 @@
         desc (or exp-desc (get-in cur-node [:light-state :bootstrap]) default-desc)
         v-res (verify-fn (:authority v-opts) desc cur-epoch v-req)
         fb-res (when-not (or (:ok? v-res) exp-desc
-                             (kget opts-map :trusted-authority-pubkeys :trustedAuthorityPubkeys :authority-pubkey :authorityPubkey))
+                             (schema/kget opts-map :trusted-authority-pubkeys :trustedAuthorityPubkeys :authority-pubkey :authorityPubkey))
                  (verify-fn default-auth default-desc cur-epoch v-req))]
     (if (:ok? fb-res)
       {:v-res fb-res :descriptor default-desc :stale-replaced? true :stale-error (:error v-res)}
@@ -2888,7 +2887,7 @@
   [cur]
   (when (and (map? cur) (not (:epoch-sync-pending? cur)))
     (let [ls (:light-state cur)
-          ep (or (:session-synced-epoch cur) (get-in ls [:account :finalized-epoch]) (kget ls :finalized-epoch :epoch) (kget cur :finalized-epoch :epoch) 0)]
+          ep (or (:session-synced-epoch cur) (get-in ls [:account :finalized-epoch]) (schema/kget ls :finalized-epoch :epoch) (schema/kget cur :finalized-epoch :epoch) 0)]
       (when (and (integer? ep) (pos? ep)) (long ep)))))
 
 ;; =============================================================================
@@ -2923,7 +2922,7 @@
                                    base-target
                                    {:mesh-open-peers (long (or (:mesh-open-peers state) (when (pos? open-mc) open-mc)
                                                                (if (= :open (get-in state [:conn :phase])) 1 0)))
-                                    :relay-fallback-active? (boolean (kget state :relay-fallback-healthy? :relay-fallback-active?))
+                                    :relay-fallback-active? (boolean (schema/kget state :relay-fallback-healthy? :relay-fallback-active?))
                                     :connection-error (or (get-in state [:conn :last-error]) (:connection-error state))}))
                                 base-target)
               cmd-in (cond-> cmd-map
@@ -2966,10 +2965,10 @@
   ([state local-version remote-version-or-config]
    (let [st (or state {:diagnostics {}})
          remote-ver (if (map? remote-version-or-config)
-                      (kget remote-version-or-config :version :remote-version :browser-version)
+                      (schema/kget remote-version-or-config :version :remote-version :browser-version)
                       (str remote-version-or-config))
          remote-cid (when (map? remote-version-or-config)
-                      (kget remote-version-or-config :browser-target-cid :target-cid))
+                      (schema/kget remote-version-or-config :browser-target-cid :target-cid))
          local-cid (when (map? st) (:local-bundle-cid st))
          local-tuple (or (parse-semver-tuple (str local-version)) [0 0 0])
          remote-tuple (or (parse-semver-tuple (str remote-ver)) local-tuple)
@@ -3025,9 +3024,9 @@
           {:mode :invalid :error "missing-x25519-key" :session-id sid}))
 
       (map? offer-or-id)
-      (let [raw-sid (kget offer-or-id :session-id :sessionId :session_id :offer-id :offerId :id "session_id" "sessionId" "offer_id" "offerId" "id")
+      (let [raw-sid (schema/kget offer-or-id :session-id :sessionId :session_id :offer-id :offerId :id "session_id" "sessionId" "offer_id" "offerId" "id")
             sid (when (some? raw-sid) (str/trim (str raw-sid)))
-            raw-x (kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")
+            raw-x (schema/kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")
             has-x? (schema/non-blank-str? raw-x)]
         (cond
           (and (schema/non-blank-str? sid) (contains? pending sid))
@@ -3067,7 +3066,7 @@
                           0))
          snap-eps (keep (fn [[_ s]]
                           (when (map? s)
-                            (kget s :finalized-epoch :finalized_epoch "finalized-epoch" "finalized_epoch")))
+                            (schema/kget s :finalized-epoch :finalized_epoch "finalized-epoch" "finalized_epoch")))
                         (or (:chain-state-snapshots st) {}))
          max-snap-ep (reduce max 0 (map long snap-eps))
          best-ep (max curr-ep acc-ep max-snap-ep)
@@ -3075,7 +3074,7 @@
                              (keep (fn [x]
                                      (when (not (str/blank? (str x)))
                                        (str/trim (str x)))))
-                             (or (kget st :subscribed-subnets :subnets) []))
+                             (or (schema/kget st :subscribed-subnets :subnets) []))
          merged-subs (into existing-subs (map str (or default-subnets #{})))]
      (cond-> (assoc st :subscribed-subnets merged-subs)
        (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true)))))
@@ -3402,10 +3401,10 @@
    `:p2p-link-bind`, signaling frames, broadcasts, and `:rpc-res`."
   [env]
   (when (map? env)
-    (let [raw-t (or (kget env :type :bitecho/type "type" "event") (when (= 2 (:v env))
-                                                                    (or (get-in env [:body :msg-type])
-                                                                        (get-in env [:body :payload :event :type])
-                                                                        (get-in env [:event :type]))))
+    (let [raw-t (or (schema/kget env :type :bitecho/type "type" "event") (when (= 2 (:v env))
+                                                                           (or (get-in env [:body :msg-type])
+                                                                               (get-in env [:body :payload :event :type])
+                                                                               (get-in env [:event :type]))))
           norm-k (cond
                    (keyword? raw-t) (keyword (str/lower-case (name raw-t)))
                    (string? raw-t) (let [s (str/trim raw-t)]
@@ -3420,24 +3419,24 @@
    (`chat.js`). Returns `nil` for unrelated events."
   [ev now-ms]
   (when (map? ev)
-    (let [ev-name (kget ev "event" :event)
-          sid (kget ev "session_id" "session-id" :session_id :session-id)
-          from (kget ev "from" :from)
-          from-pet (kget ev "from_petname" "from-petname" :from_petname :from-petname)
-          peer (or (kget ev "peer" :peer) from)
-          peer-pet (or (kget ev "peer_petname" "peer-petname" :peer_petname :peer-petname) from-pet)
-          offer-hash (kget ev "offer_hash" "offer-hash" :offer_hash :offer-hash)
-          burn-val (kget ev "burn" :burn)
-          topic-val (kget ev "topic" :topic)
-          sub-val (kget ev "subnet_id" "subnet-id" :subnet_id :subnet-id)
-          ts (long (or (kget ev "timestamp_ms" "timestamp-ms" :timestamp_ms :timestamp-ms) now-ms 0))]
+    (let [ev-name (schema/kget ev "event" :event)
+          sid (schema/kget ev "session_id" "session-id" :session_id :session-id)
+          from (schema/kget ev "from" :from)
+          from-pet (schema/kget ev "from_petname" "from-petname" :from_petname :from-petname)
+          peer (or (schema/kget ev "peer" :peer) from)
+          peer-pet (or (schema/kget ev "peer_petname" "peer-petname" :peer_petname :peer-petname) from-pet)
+          offer-hash (schema/kget ev "offer_hash" "offer-hash" :offer_hash :offer-hash)
+          burn-val (schema/kget ev "burn" :burn)
+          topic-val (schema/kget ev "topic" :topic)
+          sub-val (schema/kget ev "subnet_id" "subnet-id" :subnet_id :subnet-id)
+          ts (long (or (schema/kget ev "timestamp_ms" "timestamp-ms" :timestamp_ms :timestamp-ms) now-ms 0))]
       (case ev-name
         "p2p-offer-received"
         (cond-> {:type "p2p-offer-received"
                  :session-id sid
                  :from from
-                 :transport (or (kget ev "transport" :transport) "webrtc")
-                 :candidates (vec (or (kget ev "candidates" :candidates) []))
+                 :transport (or (schema/kget ev "transport" :transport) "webrtc")
+                 :candidates (vec (or (schema/kget ev "candidates" :candidates) []))
                  :timestamp-ms ts}
           from-pet (assoc :from-petname from-pet))
 
@@ -3445,8 +3444,8 @@
         (cond-> {:type "p2p-connected"
                  :session-id sid
                  :peer peer
-                 :transport (or (kget ev "transport" :transport) "webrtc")
-                 :zero-burn (boolean (kget ev "zero_burn" "zero-burn" :zero_burn :zero-burn))
+                 :transport (or (schema/kget ev "transport" :transport) "webrtc")
+                 :zero-burn (boolean (schema/kget ev "zero_burn" "zero-burn" :zero_burn :zero-burn))
                  :timestamp-ms ts}
           peer-pet (assoc :peer-petname peer-pet))
 
@@ -3454,7 +3453,7 @@
         (cond-> {:type "p2p-disconnected"
                  :session-id sid
                  :peer peer
-                 :reason (or (kget ev "reason" :reason) "disconnected")
+                 :reason (or (schema/kget ev "reason" :reason) "disconnected")
                  :relay-fallback (boolean (if (contains? ev "relay_fallback")
                                             (get ev "relay_fallback")
                                             (get ev :relay-fallback true)))
@@ -3758,8 +3757,8 @@
    `hub-identity/split-qualified-directory-name`, validates nickname fail-closed, and returns
    ordered trusted candidate URLs."
   [cmd-map node-snap opts]
-  (let [raw-nick (kget cmd-map "nickname" :nickname "name" :name)
-        raw-domain (kget cmd-map "domain" :domain)
+  (let [raw-nick (schema/kget cmd-map "nickname" :nickname "name" :name)
+        raw-domain (schema/kget cmd-map "domain" :domain)
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)]
     (if (or (nil? raw-nick)
             (str/includes? (str raw-nick) "..")
@@ -3772,7 +3771,7 @@
       (let [norm-nick (hub-identity/normalize-directory-path parsed-nick)
             norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
             path (str "/directory/v1/" norm-dom "/" norm-nick)
-            explicit-base (some-> (kget cmd-map "base_url" "baseUrl" :base-url "relay_url" "relay-url" :relay-url)
+            explicit-base (some-> (schema/kget cmd-map "base_url" "baseUrl" :base-url "relay_url" "relay-url" :relay-url)
                                   str str/trim not-empty)
             primary-raw (or explicit-base
                             (:relay-url node-snap))]
@@ -3795,8 +3794,8 @@
    (`verify-directory-descriptor` — never weakens verification). Caches only verified descriptors
    and emits counted diagnostics on verification or HTTP failures (Rule 5)."
   [light-state cmd-map outcome]
-  (let [raw-nick (kget cmd-map "nickname" :nickname "name" :name)
-        raw-domain (kget cmd-map "domain" :domain)
+  (let [raw-nick (schema/kget cmd-map "nickname" :nickname "name" :name)
+        raw-domain (schema/kget cmd-map "domain" :domain)
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)
         norm-nick (when (hub-identity/valid-directory-path? parsed-nick)
                     (hub-identity/normalize-directory-path parsed-nick))
@@ -3811,16 +3810,16 @@
             (cond-> {"ok" false "error" (if (keyword? err) (name err) (str err))}
               (:status outcome) (assoc "http_status" (:status outcome)))
             [{:fx/type :fx/diagnose :reason :directory-lookup-http-failed :status (:status outcome)}]))
-      (let [raw-desc (or (kget outcome :descriptor "descriptor") (when (string? (:body-text outcome))
-                                                                   (let [parsed (hub-identity/parse-directory-descriptor-text (:body-text outcome))]
-                                                                     (if (and (map? parsed) (kget parsed :descriptor "descriptor"))
-                                                                       (kget parsed :descriptor "descriptor")
-                                                                       parsed))))]
+      (let [raw-desc (or (schema/kget outcome :descriptor "descriptor") (when (string? (:body-text outcome))
+                                                                          (let [parsed (hub-identity/parse-directory-descriptor-text (:body-text outcome))]
+                                                                            (if (and (map? parsed) (schema/kget parsed :descriptor "descriptor"))
+                                                                              (schema/kget parsed :descriptor "descriptor")
+                                                                              parsed))))]
         (if-not (and (map? raw-desc) (seq raw-desc) norm-nick)
           (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
               {"ok" false "error" "directory-descriptor-invalid" "failure_type" "protocol-mismatch"}
               [{:fx/type :fx/diagnose :reason :directory-lookup-verify-failed}])
-          (let [dir-pk (kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
+          (let [dir-pk (schema/kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
                 verify-cmd (cond-> {"cmd" "directory-lookup" "domain" norm-dom
                                     "nickname" norm-nick "descriptor" raw-desc}
                              dir-pk (assoc "directory_pubkey" dir-pk))
@@ -3893,7 +3892,7 @@
                          :guidance "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
              (let [norm-exp (:principal-id v1-chk)
                    pk (when (map? live-mldsa65)
-                        (kget live-mldsa65 :mldsa65-pk-hex :public-key))
+                        (schema/kget live-mldsa65 :mldsa65-pk-hex :public-key))
                    dsa-res (when (some? pk)
                              (try
                                (principal/derive-principal-id :mldsa65 pk)
@@ -4067,7 +4066,7 @@
    `env2-pin-status = \"enforcing\"`) at `t=0` and fails closed to `:v 2`-only on invalid overrides."
   [node]
   (let [light-st (when (map? node) (:light-state node))
-        explicit-keys (set (or (:explicit-env2-keys node) (kget light-st :explicit-env2-keys :envelope-v2-explicit-cli-keys)))
+        explicit-keys (set (or (:explicit-env2-keys node) (schema/kget light-st :explicit-env2-keys :envelope-v2-explicit-cli-keys)))
         cli-flags (reduce (fn [m [k _ b?]]
                             (if (contains? light-st k)
                               (assoc m k (if b? (boolean (get light-st k)) (get light-st k)))
@@ -4120,10 +4119,10 @@
                     (when-let [pk (get-in node [:keypair :public-key])]
                       (str/lower-case (basalt/bytes->hex pk))))
           chk (verify-live-mldsa65-principal-binding exp-pid live ed-pk)
-          pk-bytes (or (kget live :mldsa65-pubkey-bytes :public-key) (when-let [hex (:mldsa65-pk-hex live)]
-                                                                       (try (basalt/hex->bytes hex)
-                                                                            (catch #?(:clj Throwable :cljs :default) _ nil))))
-          sk-bytes (kget live :mldsa65-privkey-bytes :private-key)]
+          pk-bytes (or (schema/kget live :mldsa65-pubkey-bytes :public-key) (when-let [hex (:mldsa65-pk-hex live)]
+                                                                              (try (basalt/hex->bytes hex)
+                                                                                   (catch #?(:clj Throwable :cljs :default) _ nil))))
+          sk-bytes (schema/kget live :mldsa65-privkey-bytes :private-key)]
       (when (and (:ok? chk) pk-bytes sk-bytes)
         (cond-> {:signer-alg :mldsa65
                  :signer-pk pk-bytes
@@ -4219,7 +4218,7 @@
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
         lv #(schema/long0 (get %1 %2))
-        explicit (set (or (kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
+        explicit (set (or (schema/kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
              {:explicit-cli-keys explicit :config-pointer-override (:config-pointer-env2-override light-st)})
@@ -4257,7 +4256,7 @@
    if PQC signer is missing or signing fails (NEVER falls back to `:v 1`)."
   [node env extra-opts wrap-fn]
   (let [wrap-opts (build-browser-env2-opts node extra-opts)
-        env-pk (when (map? env) (kget env :agent-pubkey :pubkey))
+        env-pk (when (map? env) (schema/kget env :agent-pubkey :pubkey))
         fail (fn [err diag]
                {:ok? false
                 :envelope nil
@@ -4265,7 +4264,7 @@
                 :error (or err :env2-sign-failed)
                 :diagnose (or diag {:fx/type :fx/diagnose :reason (or err :env2-sign-failed)})})]
     (cond
-      (and (map? env) (= 2 (kget env :v :wire-version)))
+      (and (map? env) (= 2 (schema/kget env :v :wire-version)))
       {:ok? true :envelope env :counter-k :env2-tx-count}
 
       (and (map? env)
@@ -4275,16 +4274,16 @@
       (let [wrapped (wrap-fn (:event env) env-pk (get-in node [:keypair :private-key]) (:dac env) wrap-opts)]
         (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
-          (fail (kget wrapped :error :reason) (:diagnose wrapped))))
+          (fail (schema/kget wrapped :error :reason) (:diagnose wrapped))))
 
       (and (map? env)
-           (= :p2p-link-bind (kget env :type :bitecho/type))
+           (= :p2p-link-bind (schema/kget env :type :bitecho/type))
            (string? (:sender env))
            (fn? wrap-fn))
       (let [wrapped (wrap-fn env (:sender env) (get-in node [:keypair :private-key]) nil wrap-opts)]
         (if (and (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true :envelope (:envelope wrapped) :counter-k :env2-tx-count}
-          (fail (kget wrapped :error :reason) (:diagnose wrapped))))
+          (fail (schema/kget wrapped :error :reason) (:diagnose wrapped))))
 
       :else
       (fail :env2-unsupported-outbound-envelope nil))))
@@ -4293,7 +4292,7 @@
   "Classifies an inbound envelope/result for W5 RX/rejection counting (`:v2`, `:rejected`, or `nil`)."
   [env]
   (when (map? env)
-    (let [v (kget env :v :wire-version :envelope-version)
+    (let [v (schema/kget env :v :wire-version :envelope-version)
           err (:error env)]
       (cond
         (or (true? (:env2-rejected? env))
@@ -4371,7 +4370,7 @@
   "Returns true iff parsed `/statusz` map explicitly advertises `env2_read == true`."
   [statusz]
   (when (map? statusz)
-    (let [sf (kget statusz :security_flags "security_flags" :security-flags "security-flags")]
+    (let [sf (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags")]
       (boolean
        (and (map? sf)
             (or (true? (:env2_read sf))
@@ -4393,9 +4392,9 @@
    Storage RPC, preferring the peer derived from `:relay-url` if open, else deterministic
    order `ns1 -> ns2 -> ns3`. Returns `nil` when `:relay-only?` is true or none are open."
   [open-peers opts]
-  (when-not (boolean (kget opts :relay-only? :relayOnly))
+  (when-not (boolean (schema/kget opts :relay-only? :relayOnly))
     (let [open-set (set (map #(if (keyword? %) (name %) (str %)) open-peers))
-          pref (when-let [ru (kget opts :relay-url :relay_url :relayUrl)]
+          pref (when-let [ru (schema/kget opts :relay-url :relay_url :relayUrl)]
                  (relay-url->peer-id ru))]
       (cond
         (and pref (contains? open-set pref) (some #{pref} storage-rpc-relay-peer-order))
@@ -4416,8 +4415,8 @@
 (defn resolve-backup-endpoint
   "Extracts canonical `{:sub-id :relay-base}` for browser backup put/restore."
   [opts node]
-  {:sub-id (or (kget opts :subnet-id :subnet_id :subnetId) "bitecho.org/infra")
-   :relay-base (browser-artifact-base-url (or (kget opts :relay-url :relay_url :relayUrl) (:relay-url node)))})
+  {:sub-id (or (schema/kget opts :subnet-id :subnet_id :subnetId) "bitecho.org/infra")
+   :relay-base (browser-artifact-base-url (or (schema/kget opts :relay-url :relay_url :relayUrl) (:relay-url node)))})
 
 (defn format-statusz-node-entry
   "Normalizes a raw CLJ/JS `query-statusz!` response map into a canonical CLI statusz entry."
@@ -4441,23 +4440,23 @@
 (defn backup-list-match->pointer-map
   "Converts a matched `/artifact/v1/list` pointer entry map into canonical `:pointer/*` map."
   [matched sub-id]
-  (let [cid (kget matched "cid" :cid)]
+  (let [cid (schema/kget matched "cid" :cid)]
     {:cid cid
-     :pointer {:pointer/subnet (or (kget matched "subnet" :subnet) sub-id)
-               :pointer/path (kget matched "path" :path)
-               :pointer/authority (kget matched "authority" :authority)
-               :pointer/seq (long (or (kget matched "seq" :seq) 1))
-               :pointer/leader-term (long (or (kget matched "leader_term" :leader_term) 1))
+     :pointer {:pointer/subnet (or (schema/kget matched "subnet" :subnet) sub-id)
+               :pointer/path (schema/kget matched "path" :path)
+               :pointer/authority (schema/kget matched "authority" :authority)
+               :pointer/seq (long (or (schema/kget matched "seq" :seq) 1))
+               :pointer/leader-term (long (or (schema/kget matched "leader_term" :leader_term) 1))
                :pointer/target cid
                :pointer/proof {:proof/type :self}
-               :pointer/sig (kget matched "sig" :sig)}}))
+               :pointer/sig (schema/kget matched "sig" :sig)}}))
 
 (defn storage-rpc-error->http-status
   "Wave 42 D1a (`Lumen 715 L1`): Canonical fail-closed HTTP status mapper for Storage RPC errors:
    preserves explicit `:status`, defaults `429` for `:rate-limited`, `401` for
    `:storage-rpc-async-sign-failed`, and `402` otherwise."
   [rpc-res]
-  (let [eff-rpc-err (kget rpc-res :rpc-error :error)]
+  (let [eff-rpc-err (schema/kget rpc-res :rpc-error :error)]
     (or (:status rpc-res)
         (case eff-rpc-err
           :rate-limited 429
@@ -4467,7 +4466,7 @@
 (defn format-backup-restore-payment-error
   "Builds canonical fail-closed wire payload for a `402`/rate-limit/async-sign-refused backup restore RPC."
   [rpc-res]
-  (let [eff-rpc-err (kget rpc-res :rpc-error :error)
+  (let [eff-rpc-err (schema/kget rpc-res :rpc-error :error)
         st-code (storage-rpc-error->http-status rpc-res)]
     {:status st-code
      :error-name (when eff-rpc-err (name eff-rpc-err))
@@ -4640,7 +4639,7 @@
          live-pid (when live-ok?
                     (or (when (schema/non-blank-str? (:principal-id chk)) (:principal-id chk))
                         (when (schema/non-blank-str? (:principal-id live)) (:principal-id live))
-                        (when-let [pk (kget live :mldsa65-pk-hex :public-key)]
+                        (when-let [pk (schema/kget live :mldsa65-pk-hex :public-key)]
                           (let [d (try (principal/derive-principal-id :mldsa65 pk)
                                        (catch #?(:clj Throwable :cljs :default) _ nil))]
                             (when (:ok? d) (:principal-id d))))))
@@ -4700,7 +4699,7 @@
                       (map? existing-snap) existing-snap
                       (seq env2-snap) env2-snap
                       :else nil)
-        eff-signer0 (or (kget base :mldsa65-signer :signer) (:mldsa65-signer env2-opts))
+        eff-signer0 (or (schema/kget base :mldsa65-signer :signer) (:mldsa65-signer env2-opts))
         eff-pk-sig (or (:mldsa65-pk-sig base)
                        (when (map? eff-signer0) (:mldsa65-pk-sig eff-signer0))
                        (when (map? node) (get-in node [:live-mldsa65 :mldsa65-pk-sig])))
@@ -4896,20 +4895,20 @@
 (defn build-broadcast-received-event
   "Unified pure builder for `broadcast-received` browser events across keybox replay and live wire."
   [m fallback-sub now-ms]
-  (let [fp (kget m "from_petname" "from-petname" :from-petname :from_petname)
-        mid (kget m "msg_id" "msg-id" :msg-id :msg_id)
-        bseq (kget m "broadcast_seq" "broadcast-seq")
-        ep (kget m "epoch" :epoch)
-        kep (kget m "key_epoch" "key-epoch" :key-epoch :key_epoch)
-        sid (kget m "suite_id" "suite-id" :suite-id :suite_id)
-        sess-id (kget m :session-id :session_id)]
+  (let [fp (schema/kget m "from_petname" "from-petname" :from-petname :from_petname)
+        mid (schema/kget m "msg_id" "msg-id" :msg-id :msg_id)
+        bseq (schema/kget m "broadcast_seq" "broadcast-seq")
+        ep (schema/kget m "epoch" :epoch)
+        kep (schema/kget m "key_epoch" "key-epoch" :key-epoch :key_epoch)
+        sid (schema/kget m "suite_id" "suite-id" :suite-id :suite_id)
+        sess-id (schema/kget m :session-id :session_id)]
     (cond-> {:type "broadcast-received"
-             :from (kget m "from" :sender :from :peer-id)
-             :seq (kget m "seq" "broadcast_seq" :seq)
-             :text (kget m "text" :text :message)
-             :subnet-id (or (kget m "subnet_id" "subnet-id" :subnet-id :subnet_id :subnet) fallback-sub)
-             :encrypted (true? (kget m "encrypted" "encrypted?" :encrypted :encrypted?))
-             :timestamp-ms (or (kget m "timestamp_ms" :timestamp-ms :timestamp_ms) now-ms)}
+             :from (schema/kget m "from" :sender :from :peer-id)
+             :seq (schema/kget m "seq" "broadcast_seq" :seq)
+             :text (schema/kget m "text" :text :message)
+             :subnet-id (or (schema/kget m "subnet_id" "subnet-id" :subnet-id :subnet_id :subnet) fallback-sub)
+             :encrypted (true? (schema/kget m "encrypted" "encrypted?" :encrypted :encrypted?))
+             :timestamp-ms (or (schema/kget m "timestamp_ms" :timestamp-ms :timestamp_ms) now-ms)}
       sess-id (assoc :session-id sess-id)
       fp (assoc :from-petname fp)
       mid (assoc :msg-id mid)
@@ -4932,12 +4931,12 @@
                       (reduce
                        (fn [acc ev]
                          (let [sender-hex (get ev "from")
-                               m-seq (kget ev "seq" "broadcast_seq")
-                               msg-id (kget ev "msg_id" "msg-id")
-                               ev-sub (or (kget ev "subnet_id" "subnet-id") sub)
+                               m-seq (schema/kget ev "seq" "broadcast_seq")
+                               msg-id (schema/kget ev "msg_id" "msg-id")
+                               ev-sub (or (schema/kget ev "subnet_id" "subnet-id") sub)
                                pname (resolve-petname-for-pubkey pnames sender-hex)
                                entry (cond-> {:timestamp iso-ts :direction :incoming
-                                              :peer (or (kget ev "from_petname" "from-petname") pname sender-hex "peer")
+                                              :peer (or (schema/kget ev "from_petname" "from-petname") pname sender-hex "peer")
                                               :text (or (get ev "text") "") :status :received
                                               :encrypted (true? (get ev "encrypted"))}
                                        ev-sub (assoc :subnetId ev-sub)
@@ -4976,16 +4975,16 @@
                         base-hist)]
     (reduce
      (fn [acc m]
-       (let [sid (kget m :session-id :session_id)
+       (let [sid (schema/kget m :session-id :session_id)
              m-seq (:seq m)
-             sender-hex (kget m :sender :from :peer-id)
+             sender-hex (schema/kget m :sender :from :peer-id)
              pname (resolve-petname-for-pubkey petnames sender-hex)
-             m-encrypted? (true? (kget m :encrypted :encrypted? "encrypted" "encrypted?"))
-             m-key-epoch (kget m :key-epoch :key_epoch "key_epoch" "key-epoch")
-             m-suite-id (kget m :suite-id :suite_id "suite_id" "suite-id")
+             m-encrypted? (true? (schema/kget m :encrypted :encrypted? "encrypted" "encrypted?"))
+             m-key-epoch (schema/kget m :key-epoch :key_epoch "key_epoch" "key-epoch")
+             m-suite-id (schema/kget m :suite-id :suite_id "suite_id" "suite-id")
              entry (cond-> {:timestamp iso-ts :direction :incoming
-                            :peer (or (kget m :from_petname :from-petname) pname sender-hex "peer")
-                            :text (or (kget m :text :message) (str m)) :status :received}
+                            :peer (or (schema/kget m :from_petname :from-petname) pname sender-hex "peer")
+                            :text (or (schema/kget m :text :message) (str m)) :status :received}
                      sid (assoc :sessionId sid)
                      (some? m-seq) (assoc :seq m-seq)
                      m-encrypted? (assoc :encrypted true)
@@ -5021,13 +5020,13 @@
                                :timestamp-ms now-ms}))
         direct-events (mapv (fn [m]
                               {:type "message-received"
-                               :session-id (kget m :session-id :session_id)
-                               :subnet-id (kget m :subnet-id :subnet_id)
-                               :from (kget m :sender :from :peer-id)
-                               :from-petname (kget m :from-petname :from_petname)
+                               :session-id (schema/kget m :session-id :session_id)
+                               :subnet-id (schema/kget m :subnet-id :subnet_id)
+                               :from (schema/kget m :sender :from :peer-id)
+                               :from-petname (schema/kget m :from-petname :from_petname)
                                :seq (:seq m)
-                               :text (kget m :text :message)
-                               :timestamp-ms (or (kget m :timestamp-ms :timestamp_ms) now-ms)})
+                               :text (schema/kget m :text :message)
+                               :timestamp-ms (or (schema/kget m :timestamp-ms :timestamp_ms) now-ms)})
                             new-direct-msgs)
         bcast-events (mapv #(build-broadcast-received-event % nil now-ms) new-bcast-msgs)
         stdout-ui-events (vec (keep #(normalize-wire-stdout-browser-event % now-ms) stdout-events))
@@ -5090,11 +5089,11 @@
   "Pure parser & validator for `get-chunked-artifact-v11` manifest CID and options."
   [manifest-cid opts-clj default-mirrors]
   (let [raw-cid (str/lower-case (str/trim (str (or manifest-cid ""))))
-        mirrors (vec (or (kget opts-clj :relay-urls "relayUrls" "relay_urls" :mirrors "mirrors" :base-urls "baseUrls") default-mirrors))
-        concurrency (long (or (kget opts-clj :concurrency "concurrency") chunk-const/default-fetch-concurrency))
-        max-bytes (kget opts-clj :max-bytes "maxBytes")
-        pre-manifest (kget opts-clj :manifest "manifest")
-        envelope (kget opts-clj :envelope "envelope")]
+        mirrors (vec (or (schema/kget opts-clj :relay-urls "relayUrls" "relay_urls" :mirrors "mirrors" :base-urls "baseUrls") default-mirrors))
+        concurrency (long (or (schema/kget opts-clj :concurrency "concurrency") chunk-const/default-fetch-concurrency))
+        max-bytes (schema/kget opts-clj :max-bytes "maxBytes")
+        pre-manifest (schema/kget opts-clj :manifest "manifest")
+        envelope (schema/kget opts-clj :envelope "envelope")]
     {:raw-cid raw-cid
      :valid-cid? (boolean (re-matches #"^[0-9a-f]{64}$" raw-cid))
      :mirrors mirrors
@@ -5187,7 +5186,7 @@
   "Pure formatter for fail-closed browser backup PUT Storage-RPC payment/enforce errors."
   [rpc-res status]
   (let [stage (or (:stage rpc-res) :storage-rpc)
-        eff-rpc-err (kget rpc-res :rpc-error :error)
+        eff-rpc-err (schema/kget rpc-res :rpc-error :error)
         err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
     {:diag-detail {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))}
      :wire (cond-> (errors/canonical-error->wire err)
@@ -5229,11 +5228,11 @@
   [node-snap opts-clj plan]
   (let [urls (:urls plan)
         expected-cid (:cid plan)
-        id-map (or (kget opts-clj :storage-rpc-identity) (:identity node-snap))
-        rpc-pk (or (kget id-map :pubkey-hex :pubkey) (get-in node-snap [:light-state :pubkey]) (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
-                                                                                                 (try (fressian/bytes->hex pub-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))
+        id-map (or (schema/kget opts-clj :storage-rpc-identity) (:identity node-snap))
+        rpc-pk (or (schema/kget id-map :pubkey-hex :pubkey) (get-in node-snap [:light-state :pubkey]) (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
+                                                                                                        (try (fressian/bytes->hex pub-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))
         rpc-sk (or (:privkey-bytes id-map) (get-in node-snap [:keypair :private-key]))
-        rpc-base (or (kget opts-clj :relay-url "relayUrl" :base-url "baseUrl")
+        rpc-base (or (schema/kget opts-clj :relay-url "relayUrl" :base-url "baseUrl")
                      (:relay-url node-snap)
                      (when-let [u (first urls)]
                        (second (re-matches #"^(https?://[^/]+).*$" (str u)))))
@@ -5254,14 +5253,14 @@
    resolves candidate origins, and classifies `:conflict`, `:untrusted-base`, `:by-cid`,
    `:by-pointer`, or `:noop`."
   [node-snap cmd-map self-origin]
-  (let [cid (some-> (kget cmd-map "cid" :cid) str str/trim not-empty)
-        raw-path (some-> (kget cmd-map "path" :path) str str/trim not-empty)
+  (let [cid (some-> (schema/kget cmd-map "cid" :cid) str str/trim not-empty)
+        raw-path (some-> (schema/kget cmd-map "path" :path) str str/trim not-empty)
         clean-path (when raw-path (str/replace raw-path #"^/+" ""))
-        sub (str (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id)
+        sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id)
                      (get-in node-snap [:light-state :subnet-id])
                      "bitecho.org/dev"))
-        explicit-base (some-> (kget cmd-map "base_url" "baseUrl") str str/trim not-empty)
-        raw-base (or explicit-base (kget cmd-map "relay_url") (:relay-url node-snap))
+        explicit-base (some-> (schema/kget cmd-map "base_url" "baseUrl") str str/trim not-empty)
+        raw-base (or explicit-base (schema/kget cmd-map "relay_url") (:relay-url node-snap))
         primary-base (when (and raw-base (not (str/blank? (str raw-base))))
                        (-> (str raw-base) (str/replace #"/relay/v1/?$" "") (str/replace #"/+$" "")))
         origin-ok? #(mcp-bridge/allowed-artifact-base-url? % {:self-origin self-origin :allowed-origins trusted-artifact-origins})
@@ -5318,37 +5317,37 @@
     {:action :commit
      :outcome {:ok? true :status status
                :descriptor (when (map? parsed)
-                             (or (kget parsed "descriptor" :descriptor)
-                                 (when (kget parsed "directory_signature" "directory-signature") parsed)))}}
+                             (or (schema/kget parsed "descriptor" :descriptor)
+                                 (when (schema/kget parsed "directory_signature" "directory-signature") parsed)))}}
 
     (and status (<= 400 status 499) (not (contains? #{408 429} status)))
     {:action :commit
      :outcome {:ok? false :status status
-               :error (or (kget parsed "error") "directory-register-failed")
+               :error (or (schema/kget parsed "error") "directory-register-failed")
                :body body-text}}
 
     :else
     {:action :retry
      :outcome {:ok? false :status status
-               :error (or (kget parsed "error") "directory-register-failed")
+               :error (or (schema/kget parsed "error") "directory-register-failed")
                :body body-text}}))
 
 (defn plan-hardware-faucet-claim
   "Pure planner for browser `claim-hardware-key-faucet!`."
   [opts-map light-state anchor-pubkey default-petnames]
   (let [local-pk (or (:pubkey light-state) anchor-pubkey)
-        raw-claimant (or (kget opts-map :claimant-pubkey :claimantPubkey :claimant_pubkey :pubkey) local-pk)
+        raw-claimant (or (schema/kget opts-map :claimant-pubkey :claimantPubkey :claimant_pubkey :pubkey) local-pk)
         claimant-pk (when (schema/non-blank-str? raw-claimant)
                       (let [trimmed (str/trim raw-claimant)
                             low (str/lower-case trimmed)]
-                        (or (kget (:petnames light-state) trimmed)
-                            (kget default-petnames low)
+                        (or (schema/kget (:petnames light-state) trimmed)
+                            (schema/kget default-petnames low)
                             low)))
-        cred-seed (or (kget opts-map :credential-id-hash :credentialIdHash :credential_id_hash)
+        cred-seed (or (schema/kget opts-map :credential-id-hash :credentialIdHash :credential_id_hash)
                       (when local-pk
                         (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "webauthn-yubikey-" local-pk))))))
-        net-uri (or (kget opts-map :network-uri :networkUri) (:network-uri light-state) "devnet.bitecho.org")
-        raw-base (or (kget opts-map :faucet-url :faucetUrl :relay-url :relayUrl) "")
+        net-uri (or (schema/kget opts-map :network-uri :networkUri) (:network-uri light-state) "devnet.bitecho.org")
+        raw-base (or (schema/kget opts-map :faucet-url :faucetUrl :relay-url :relayUrl) "")
         base-url (if (str/blank? (str raw-base)) "" (str/replace (str/trim (str raw-base)) #"/+$" ""))]
     (if (or (str/blank? (str claimant-pk)) (str/blank? (str cred-seed)))
       {:ok? false :error "missing-claimant-or-credential"}
@@ -5358,7 +5357,7 @@
 (defn parse-tracker-live-fold-query
   "Pure query parser & length cap checker for browser `tracker-live-fold`."
   [cmd-map read-edn-fn]
-  (let [raw-q (kget cmd-map "query" :query)]
+  (let [raw-q (schema/kget cmd-map "query" :query)]
     (cond
       (vector? raw-q) (if (> (count (pr-str raw-q)) tracker-dashboard/max-tracker-query-chars) :invalid-query raw-q)
       (and (string? raw-q) (> (count raw-q) tracker-dashboard/max-tracker-query-chars)) :invalid-query

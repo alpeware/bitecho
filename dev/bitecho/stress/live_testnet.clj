@@ -9,10 +9,10 @@
    3. `run-live-gcp-cluster-e2e!` (`--live-network`) to execute the 6-stage workload over real UDP WebRTC
       DataChannels (`:5010`) against the live 6-node GCP cluster (`node1..3` + `ns1..3`)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.identity :as identity]
-            [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.stress.e2e-workload :as workload]
             [bitecho.stress.harness :as harness]
@@ -104,7 +104,7 @@
    or a validator node config map `{:ip ... :agent-port ... :fingerprint ... :ice-ufrag ... :ice-pwd ...}`."
   [conn-or-node-cfg signer-pub-hex signer-priv-bytes event]
   (let [clean-ev (dissoc event :signer-pubkey)
-        wrapped (mesh/wrap-agent-event clean-ev signer-pub-hex signer-priv-bytes)
+        wrapped (core-mesh/wrap-agent-event clean-ev signer-pub-hex signer-priv-bytes)
         wire-bytes (fressian/encode-wire wrapped)
         existing-conn? (and (map? conn-or-node-cfg) (contains? conn-or-node-cfg :channel-id))
         conn (if existing-conn?
@@ -137,7 +137,7 @@
                       (str ssh-user "@" node-ip)
                       "curl -fsSL --max-time 3 http://127.0.0.1:8080/statusz")]
        (when (zero? (:exit res))
-         (mesh/parse-statusz-line (:out res))))
+         (core-mesh/parse-statusz-line (:out res))))
      (catch Exception _ nil))))
 
 (defn fetch-live-node-accountz-ssh

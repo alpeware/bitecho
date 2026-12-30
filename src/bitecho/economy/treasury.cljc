@@ -38,10 +38,6 @@
    (26,280 1-hour epochs = 94,608,000,000 ms)."
   (* default-bootstrap-sunset-epoch default-epoch-length-ms))
 
-(def default-bootstrap-sunset-epoch-for-length
-  "Re-export of `bitecho.economy.account/default-bootstrap-sunset-epoch-for-length`."
-  account/default-bootstrap-sunset-epoch-for-length)
-
 (defn effective-bootstrap-sunset-epoch
   "Resolves the effective `:bootstrap-sunset-epoch`.
    - 2-arity `[explicit-sunset epoch-length-ms]`: honors positive `explicit-sunset` verbatim;
@@ -73,7 +69,7 @@
   ([explicit-sunset epoch-length-ms]
    (if (and (number? explicit-sunset) (pos? explicit-sunset))
      (long explicit-sunset)
-     (default-bootstrap-sunset-epoch-for-length epoch-length-ms))))
+     (account/default-bootstrap-sunset-epoch-for-length epoch-length-ms))))
 
 (def hard-cap
   "Canonical v2.1 / BIP-058 §1 hard supply cap: 42,000,000,000 ECHO."

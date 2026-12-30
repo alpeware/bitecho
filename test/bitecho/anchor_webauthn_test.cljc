@@ -291,7 +291,7 @@
       (is (some? (get-in dashboard [:supervised-agents "agent-worker-1" :dac-id])))
 
       ;; Emergency DAC revocation
-      (let [[st3 rev-effects] (hub-fed/revoke-agent-dac st2 "agent-worker-1" "compromised-key")]
+      (let [[st3 rev-effects] (hub-econ/revoke-agent-dac st2 "agent-worker-1" "compromised-key")]
         (is (= :revoked (get-in st3 [:supervised-agents "agent-worker-1" :status])))
         (is (some? (get-in st3 [:supervised-agents "agent-worker-1" :revocation])))
         (is (= 2 (count rev-effects)))

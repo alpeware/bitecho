@@ -8,14 +8,12 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
@@ -27,9 +25,9 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
@@ -38,7 +36,6 @@
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.shell.server-shared :as server-shared]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
@@ -70,9 +67,8 @@
            [java.util Arrays]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
-(declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
+(declare dial-p2p-peer! fetch-keybox-bundle-jvm! save-light-state-async!)
 (def ^:private inc0 (fnil inc 0))
-(def ^:private non-blank-str? ln-shared/non-blank-str?)
 (defn- parse-json-safe [s] (try (json/read-str s) (catch Exception _ nil)))
 (defn- slurp-json-safe [f] (try (json/read-str (slurp f)) (catch Exception _ nil)))
 (defn- err-json! [m] (binding [*out* *err*] (println (json/write-str m))))
@@ -118,10 +114,10 @@
     (if-not (fn? send-fn)
       {:ok? false :reason :mesh-disconnected}
       (let [gen (schema/long0 (:generation eff) 1)
-            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
-            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
-            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
-            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
+            total-ms (schema/long0 (:total-timeout-ms eff) (state-root/compute-mesh-fetch-ceiling-ms 0))
             req-id (str "jvm-mesh-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (System/currentTimeMillis))
             q (LinkedBlockingQueue.)
             deadline-ms (+ (System/currentTimeMillis) total-ms)
@@ -129,7 +125,7 @@
             priv-bs (:privkey-bytes identity)]
         (swap! jvm-light-runtime-atom assoc-in [:mesh-chunk-handlers req-id] q)
         (try
-          (loop [asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
+          (loop [asm (state-root/init-mesh-chunk-assembly cid chunk-bytes)
                  offset 0
                  length chunk-bytes
                  wait-ms probe-ms
@@ -137,9 +133,9 @@
             (let [remaining (- deadline-ms (System/currentTimeMillis))]
               (if (<= remaining 0)
                 {:ok? false :reason :mesh-total-timeout}
-                (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
+                (let [req (state-root/build-mesh-chunk-request cid offset length req-id)
                       w-res (hub-dispatch/wrap-agent-event-with-opts
-                             core-mesh/wrap-agent-event-detailed req pk-hex priv-bs nil
+                             env2/wrap-agent-event-detailed req pk-hex priv-bs nil
                              (ln-shared/build-outbound-env2-opts (:state-atom eff) (:identity eff) eff eff))]
                   (if-not (:ok? w-res)
                     (let [err (or (:error w-res) :env2-sign-failed)
@@ -151,7 +147,7 @@
                         (od! diag)
                         (err-json! diag))
                       {:ok? false :reason err :diagnose diag})
-                    (let [wire (core-mesh/encode-agent-envelope-wire (:envelope w-res))
+                    (let [wire (env2/encode-agent-envelope-wire (:envelope w-res))
                           sent-ok? (try (send-fn wire) true (catch Exception _ false))]
                       (if-not sent-ok?
                         {:ok? false :reason :mesh-send-failed}
@@ -160,7 +156,7 @@
                             (if-not retried?
                               (recur asm offset length chunk-ms true)
                               {:ok? false :reason :mesh-chunk-timeout})
-                            (let [step (deploy/reduce-mesh-chunk-response asm resp)]
+                            (let [step (state-root/reduce-mesh-chunk-response asm resp)]
                               (cond
                                 (not (:ok? step))
                                 {:ok? false :reason (or (:error step) :mesh-chunk-error)}
@@ -272,10 +268,6 @@
 ;; Pure State Sanitization & Argument Parsing
 ;; -----------------------------------------------------------------------------
 
-(def strip-sensitive-keys
-  "Canonical alias for `bitecho.hub.persistence/strip-sensitive-keys` (`M2a-1`)."
-  hub-pers/strip-sensitive-keys)
-
 (def build-one-shot-cmd-map
   "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
   (fn [verb args]
@@ -285,18 +277,6 @@
       :file-exists? #(.exists (io/file %))
       :read-utf8! (partial ln-shared/try-nil slurp)
       :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))})))
-
-(def resolve-proxy-url
-  "Canonical alias for `bitecho.light-node.args/resolve-proxy-url`."
-  light-args/resolve-proxy-url)
-
-(def resolve-relay-url
-  "Canonical alias for `bitecho.light-node.args/resolve-relay-url`."
-  light-args/resolve-relay-url)
-
-(def extract-subverb-and-args
-  "Canonical alias for `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."
-  cli/extract-subverb-and-args)
 
 (def parse-light-node-args
   "Parses light-node command line arguments via shared `bitecho.light-node.args`."
@@ -457,7 +437,7 @@
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet]
    (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet nil))
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch]
-   (when (and epoch (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
+   (when (and epoch (schema/non-blank-str? rpc-pk) (bytes? rpc-sk))
      (let [ts (System/currentTimeMillis)
            nonce (str ts "-" (java.util.UUID/randomUUID))
            hdrs (core-infra/sign-http-read-auth
@@ -475,7 +455,7 @@
   "Sends a signed HTTP GET with strict v2 `X-Bitecho-Read-Epoch` auth (cold-boot fetches
    epoch from `/statusz?format=json` when unsynced)."
   [^HttpClient client state-atom url rpc-pk rpc-sk path subnet timeout-ms body-handler]
-  (let [has-creds? (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
+  (let [has-creds? (and (schema/non-blank-str? rpc-pk) (bytes? rpc-sk))
         ep (or (synced-epoch-from-state state-atom)
                (when has-creds? (cold-epoch! client state-atom url)))
         bldr (-> (HttpRequest/newBuilder (URI/create url))
@@ -720,7 +700,7 @@
 (def hydrate-cache-blob!
   "BIP-025 F1: Read-through hydration for JVM local blob cache via `ln-shared/read-verified-disk-cache-blob`."
   (fn [state-dir cid state-atom]
-    (let [norm-cid (cache/normalize-cid cid)
+    (let [norm-cid (schema/normalize-cid64 cid)
           hot-blob (when (and norm-cid state-atom) (get-in @state-atom [:blobs norm-cid]))
           miss! (fn [c]
                   (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] inc0)
@@ -1005,7 +985,7 @@
                        (ln-shared/inc-diag! st-atom :legacy-nippy-snapshot-rejected)))
                    (if-let [c-atom (:conn-atom opts)]
                      (apply-conn-event! c-atom {:type :legacy-nippy-snapshot-rejected :error "legacy-nippy-snapshot-rejected"} opts)
-                     (ln-shared/execute-conn-effects! [eff] (assoc (or opts {}) :close-node! api/close!)))
+                     (kernel-exec/exec-conn-effects! [eff] (assoc (or opts {}) :close-node! api/close!)))
                    nil)
                  (ln-shared/decode-and-migrate-light-state!
                   (.getAbsolutePath f) b opts
@@ -1279,10 +1259,6 @@
 ;; Validator Connection Manager
 ;; -----------------------------------------------------------------------------
 
-(def ordered-validator-candidates
-  "Canonical alias for `bitecho.shell.light-node-shared/ordered-validator-candidates`."
-  ln-shared/ordered-validator-candidates)
-
 ;; -----------------------------------------------------------------------------
 ;; HTTP Gateway Relay Client Helpers (/relay/v1/*)
 ;; -----------------------------------------------------------------------------
@@ -1326,7 +1302,7 @@
         relay-url envelope opts
         {:bytes-pred bytes?
          :bytes->hex basalt/bytes->hex
-         :encode-map core-mesh/encode-agent-envelope-wire
+         :encode-map env2/encode-agent-envelope-wire
          :post-json! (fn [spec timeout-ms on-res]
                        (on-res (:res (send-relay-http-json! client (assoc spec :timeout-ms timeout-ms)))))}
         clojure.core/identity)))))
@@ -1388,9 +1364,9 @@
 (defn- jvm-oneshot-dc-io
   [make-callbacks-fn]
   (let [res-promise (promise)]
-    {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (identity/generate-random-ice-creds)))
+    {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
      :create-node api/create-node
-     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o identity/normalize-fingerprint #(resolve-proxy-url nil)))
+     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o identity/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
      :make-callbacks (fn [client-node _settle!] (make-callbacks-fn client-node #(deliver res-promise %)))
      :start-tcp! api/start-tcp!
      :start-udp! (fn [n sdp cbs] (api/start! n sdp cbs) (configure-udp-receive-buffer! n))
@@ -1466,7 +1442,7 @@
                 (when (some #(contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} (:ip %))
                             (vals (:nodes bootstrap)))
                   "https://ns1.bitecho.org"))]
-      (when (non-blank-str? u)
+      (when (schema/non-blank-str? u)
         u))))
 
 (def maybe-sync-account-state!
@@ -1535,10 +1511,6 @@
   "Canonical alias for `ln-shared/init-conn-state` bound to `:jvm-light-node`."
   (partial ln-shared/init-conn-state :jvm-light-node))
 
-(def transition-conn
-  "Canonical alias for `bitecho.light-node.conn/transition-conn` (`BIP-037` Wave 4 §A4)."
-  conn-core/transition-conn)
-
 (def apply-conn-event!
   "Canonical JVM light-node `apply-conn-event!` with lifecycle handlers wired (`Vector 2356`)."
   (ln-shared/make-light-node-apply-conn-event! :jvm-light-node #(api/close! %)))
@@ -1554,7 +1526,7 @@
         q-path (java.net.URLEncoder/encode norm-path "UTF-8")]
     (vec
      (keep (fn [rurl]
-             (when (non-blank-str? rurl)
+             (when (schema/non-blank-str? rurl)
                (let [base (str/replace (str/trim rurl) #"/+$" "")
                      base (if (str/ends-with? base "/relay/v1")
                             (subs base 0 (- (count base) (count "/relay/v1")))
@@ -1610,16 +1582,6 @@
      {:runtime :jvm
       :on-telemetry! record-jvm-runtime-root-telemetry!})))
 
-(def ^:private record-conn-diagnostic! ln-shared/record-conn-diagnostic!)
-
-(def connection-live?
-  "Canonical alias for `bitecho.shell.light-node-shared/connection-live?`."
-  ln-shared/connection-live?)
-
-(def send-all-envelopes!
-  "Canonical alias for `bitecho.shell.light-node-shared/send-all-envelopes!`."
-  ln-shared/send-all-envelopes!)
-
 (defn- send-all-envelopes-async!
   "CPS-compatible envelope sender for `handle-serve-line!` (`BUG-JVM-CTL-PUT-RELAY-SEND-FAILED`).
    For `:http-relay` connections, preserves structured classification maps
@@ -1629,7 +1591,7 @@
   (let [sfn (:send-fn conn)]
     (cond
       (or (nil? sfn) (empty? envs))
-      (cb (boolean (send-all-envelopes! sfn envs)))
+      (cb (boolean (ln-shared/send-all-envelopes! sfn envs)))
 
       (or (= :http-relay (:transport conn))
           (= :http-relay (:validator-id conn)))
@@ -1655,11 +1617,7 @@
                      (or first-err (when (and (not ok?) (map? res)) res)))))))
 
       :else
-      (cb (boolean (send-all-envelopes! sfn envs))))))
-
-(def build-reconnect-recovery-envelopes
-  "Canonical alias for `bitecho.shell.light-node-shared/build-reconnect-recovery-envelopes`."
-  ln-shared/build-reconnect-recovery-envelopes)
+      (cb (boolean (ln-shared/send-all-envelopes! sfn envs))))))
 
 (defn attempt-proactive-reconnect!
   "Attempts reconnect-fn up to max-attempts times with bounded exponential backoff until successful or exhausted."
@@ -1692,7 +1650,7 @@
       :execute-cache-effects! run-cache-effects-for-file!
       :save-state-async! save-light-state-async!
       :dial-p2p-peer! dial-p2p-peer!
-      :send-routed-envelopes! send-routed-envelopes!
+      :send-routed-envelopes! ln-shared/send-routed-envelopes!
       :dispatch-auto-reply! (fn [envs sfa sa ca eo rfn copts]
                               (ln-shared/dispatch-auto-reply!
                                envs sfa sa ca eo rfn copts
@@ -1708,8 +1666,8 @@
   "Dials a single validator node via WebRTC DataChannel (UDP, TCP, or HTTP CONNECT proxy)."
   (fn [identity node opts]
     (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
-          dial-root (server-shared/make-io-cell {:channel-id nil :send-fn nil})
-          dial-cur #(server-shared/make-atom-cursor dial-root [%])
+          dial-root (rt-adapter/make-io-cell {:channel-id nil :send-fn nil})
+          dial-cur #(rt-adapter/make-atom-cursor dial-root [%])
           channel-id (dial-cur :channel-id)
           connected? (promise)
           send-fn-atom (dial-cur :send-fn)
@@ -1720,7 +1678,7 @@
           _ (reset! send-fn-atom send-fn)
           callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
       (if (or (= transport :tcp) (= transport :connect))
         (try (api/start-tcp! client-node remote-sdp callbacks)
              (api/set-max-message-size! client-node)
@@ -1755,19 +1713,11 @@
                                    (:ok? classified))))))
       :validate-node-fingerprints ln-shared/validate-node-fingerprints
       :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
-      :ordered-validator-candidates ordered-validator-candidates
+      :ordered-validator-candidates ln-shared/ordered-validator-candidates
       :dial-single-node! (fn [id node o on-res] (on-res (dial-single-node! id node o)))}
      clojure.core/identity)))
 
 (defonce ^:private events-out-write-lock (Object.))
-
-(def waitable-event-types
-  "Set of incoming asynchronous event types eligible to wake `wait-event`."
-  hub-ops/waitable-event-types)
-
-(def event-matches-wait-filter?
-  "Canonical alias for `bitecho.hub.ops/event-matches-wait-filter?`."
-  hub-ops/event-matches-wait-filter?)
 
 (def append-event-jsonl!
   "Appends a single JSON object line to events-out-path with a monotonic timestamp_ms via `ln-shared/enrich-event-jsonl-record`."
@@ -1871,22 +1821,10 @@
   "Canonical alias for `bitecho.hub.messaging/build-p2p-link-bind-envelope`."
   hub-msg/build-p2p-link-bind-envelope)
 
-(def verify-p2p-link-bind
-  "Canonical alias for `bitecho.hub.messaging/verify-p2p-link-bind`."
-  hub-msg/verify-p2p-link-bind)
-
-(def route-net-envelope!
-  "Canonical alias for `bitecho.shell.light-node-shared/route-net-envelope!`."
-  ln-shared/route-net-envelope!)
-
-(def send-routed-envelopes!
-  "Canonical alias for `bitecho.shell.light-node-shared/send-routed-envelopes!`."
-  ln-shared/send-routed-envelopes!)
-
 (defn- init-p2p-dial-cells!
   []
-  (let [r (server-shared/make-io-cell {:assigned-gen nil :on-close-fired? false})]
-    (mapv #(server-shared/make-atom-cursor r [%]) [:assigned-gen :on-close-fired?])))
+  (let [r (rt-adapter/make-io-cell {:assigned-gen nil :on-close-fired? false})]
+    (mapv #(rt-adapter/make-atom-cursor r [%]) [:assigned-gen :on-close-fired?])))
 
 (def dial-p2p-peer!
   "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS) or HTTPS relay leg,
@@ -1894,7 +1832,7 @@
   (fn [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info]
     (ln-shared/dial-p2p-peer!
      state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info nil
-     {:resolve-proxy-url #(resolve-proxy-url nil)
+     {:resolve-proxy-url #(light-args/resolve-proxy-url nil)
       :plan-dial-targets (fn [pk cands]
                            (let [ca (or (:conn-atom dial-info)
                                         (:conn-atom (meta state-atom))
@@ -1954,7 +1892,7 @@
                                                            (catch Throwable _ nil))
                                              b (ln-shared/ingest-p2p-https-poll-batch!
                                                 state-atom poll-res relay-base-url privkey-bytes emit-event!
-                                                send-routed-envelopes! p2p-peers-atom ingress-peers-atom
+                                                ln-shared/send-routed-envelopes! p2p-peers-atom ingress-peers-atom
                                                 since-mseq since-bseq basalt/hex->bytes nil (:env2-ctx dial-info))
                                              {:keys [delay-ms consecutive-errors]}
                                              (relay/compute-relay-poll-delay-ms
@@ -1979,7 +1917,7 @@
                           (ln-shared/make-p2p-dc-peer-handlers
                            {:state-atom state-atom :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
                             :peer-pk peer-pk :sid sid :privkey-bytes privkey-bytes :emit-event! emit-event!
-                            :send-routed-envelopes! send-routed-envelopes! :cand cand :dial-info dial-info
+                            :send-routed-envelopes! ln-shared/send-routed-envelopes! :cand cand :dial-info dial-info
                             :normalize-fingerprint identity/normalize-fingerprint :proxy-url proxy-url
                             :client-node client-node :get-channel-id #(deref channel-id)
                             :assigned-gen assigned-gen :on-close-fired? on-close-fired?
@@ -2003,10 +1941,6 @@
                       (try (api/close! client-node) (catch Throwable _ nil))
                       false))]
           (on-result ok?)))})))
-
-(def admit-bounded-peer-entry!
-  "Canonical alias for `bitecho.shell.light-node-shared/admit-bounded-peer-entry!`."
-  ln-shared/admit-bounded-peer-entry!)
 
 (defn put-bounded-light-ice-pwd!
   "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."
@@ -2074,11 +2008,11 @@
           {:keys [tcp-port udp-port diagnostics]} (resolve-p2p-ingress-ports opts)]
       (doseq [d diagnostics]
         (when (and state-atom (:reason d))
-          (record-conn-diagnostic! state-atom (:reason d) (sanitize-p2p-diagnostic-info (dissoc d :effect :reason)))))
+          (ln-shared/record-conn-diagnostic! state-atom (:reason d) (sanitize-p2p-diagnostic-info (dissoc d :effect :reason)))))
       (when (or (pos? tcp-port) (pos? udp-port))
         (let [fb-cur (fn [k v]
                        (swap! jvm-light-runtime-atom assoc-in [:ingress-fallback k] v)
-                       (server-shared/make-atom-cursor jvm-light-runtime-atom [:ingress-fallback k]))
+                       (rt-adapter/make-atom-cursor jvm-light-runtime-atom [:ingress-fallback k]))
               ingress-peers-atom (or (:ingress-peers-atom opts) (fb-cur :peers {}))
               peer-ice-pwds (or (:peer-ice-pwds opts) (fb-cur :ice-pwds {:order []}))
               on-conn-fn
@@ -2099,15 +2033,15 @@
                 :close-peer-extra! (fn [pn]
                                      (when-let [ch @(:channel pn)]
                                        (when (instance? java.io.Closeable ch) (.close ^java.io.Closeable ch))))
-                :admit-bounded-peer! admit-bounded-peer-entry!
-                :verify-p2p-link-bind verify-p2p-link-bind
+                :admit-bounded-peer! ln-shared/admit-bounded-peer-entry!
+                :verify-p2p-link-bind hub-msg/verify-p2p-link-bind
                 :node-transport-ip ln-shared/node-transport-ip
                 :execute-cache-effects! run-cache-effects-for-file!
                 :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-jvm! eff id sa sf eo rurl))
                 :save-state-async! save-light-state-async!
                 :dial-p2p-peer! dial-p2p-peer!
-                :send-routed-envelopes! send-routed-envelopes!
-                :connection-live? connection-live?})]
+                :send-routed-envelopes! ln-shared/send-routed-envelopes!
+                :connection-live? ln-shared/connection-live?})]
           (ln-shared/start-p2p-ingress-listeners!
            identity opts tcp-port udp-port ingress-peers-atom peer-ice-pwds on-conn-fn
            {:listen-tcp! api/listen-tcp!
@@ -2117,8 +2051,8 @@
                              ul))
             :on-udp-error! (fn [^Exception e]
                              (when state-atom
-                               (record-conn-diagnostic! state-atom :udp-listen-failed
-                                                        (sanitize-p2p-diagnostic-info {:port udp-port :error (schema/err-msg e)}))))
+                               (ln-shared/record-conn-diagnostic! state-atom :udp-listen-failed
+                                                                  (sanitize-p2p-diagnostic-info {:port udp-port :error (schema/err-msg e)}))))
             :close! api/close!}))))))
 
 (def probe-stun-srflx!
@@ -2157,8 +2091,8 @@
                     :on-all-failed!
                     (fn [n]
                       (when state-atom
-                        (record-conn-diagnostic! state-atom :stun-gather-failed
-                                                 (sanitize-p2p-diagnostic-info {:servers n}))))}
+                        (ln-shared/record-conn-diagnostic! state-atom :stun-gather-failed
+                                                           (sanitize-p2p-diagnostic-info {:servers n}))))}
                    done)))]
        (when cb (cb res))
        res))))
@@ -2652,9 +2586,9 @@
                             resp sid wms sa copts rurl em on-done
                             {:sleep-ms! #(Thread/sleep (long %))
                              :poll-relay! #(poll-relay-envelopes! %1 %2 %3 nil)}))
-       :connection-live? connection-live?
-       :send-routed-envelopes! send-routed-envelopes!
-       :send-all-envelopes! send-all-envelopes!
+       :connection-live? ln-shared/connection-live?
+       :send-routed-envelopes! ln-shared/send-routed-envelopes!
+       :send-all-envelopes! ln-shared/send-all-envelopes!
        :send-all-envelopes-async! send-all-envelopes-async!
        :reconnect-cps! #(%2 (try (%1) (catch Exception _ nil)))
        :connect-validators! (cps connect-validators!)
@@ -2762,7 +2696,7 @@
           token (basalt/bytes->hex (crypto/random-bytes 32))
           ctrl-file (io/file state-dir "control.json")
           raw-events-out (or (:events-out conn-opts) (:events-out ctx))
-          canon-events-out (when (non-blank-str? raw-events-out)
+          canon-events-out (when (schema/non-blank-str? raw-events-out)
                              (.getCanonicalPath (io/file raw-events-out)))
           state-atom (:state-atom ctx)
           _ (when state-atom (swap! state-atom assoc :events-out canon-events-out))
@@ -2808,7 +2742,7 @@
                                             (let [raw-res (locking cmd-lock (handle-serve-line! cmd-map ctx))
                                                   sid (schema/kget raw-res "session_id" :session-id)
                                                   explicit-wait (schema/kget cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms)
-                                                  live-net? (and (:conn-atom ctx) (connection-live? @(:conn-atom ctx) @state-atom))
+                                                  live-net? (and (:conn-atom ctx) (ln-shared/connection-live? @(:conn-atom ctx) @state-atom))
                                                   wait-ms (schema/long0 explicit-wait (if live-net? 3000 0))]
                                               (if (and (= (get cmd-map "cmd") "offer") (true? (get raw-res "ok")) (string? sid))
                                                 (do
@@ -2874,7 +2808,7 @@
    `bitecho.shell.light-node-shared/run-auto-sync-tick!`."
   (fn [state-atom bootstrap identity state-file conn-opts]
     (let [sync-atom (or (:sync-atom conn-opts)
-                        (server-shared/init-atom-cursor!
+                        (rt-adapter/init-atom-cursor!
                          jvm-light-runtime-atom [:auto-sync-fallback]
                          (sync-core/init-sync-state
                           {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
@@ -2887,8 +2821,8 @@
                                    (maybe-sync-account-state! sa bs pk sk opts)
                                    (catch Exception e
                                      {:ok? false :error (or (.getMessage e) "auto-sync-tick-failed")}))))
-        :connection-live? connection-live?
-        :send-all-envelopes! send-all-envelopes!
+        :connection-live? ln-shared/connection-live?
+        :send-all-envelopes! ln-shared/send-all-envelopes!
         :send-all-envelopes-async! send-all-envelopes-async!
         :reconnect-cps! (fn [rfn on-reconn] (on-reconn (rfn)))
         :apply-conn-event! apply-conn-event!
@@ -3006,7 +2940,7 @@
     ([state-dir expected-pid] (release-serve-lock! state-dir expected-pid nil))
     ([state-dir expected-pid expected-token]
      (locking single-instance-lock-guard
-       (ln-shared/release-serve-lock! state-dir expected-pid expected-token jvm-serve-lock-io)))))
+       (rt-adapter/release-serve-lock! state-dir expected-pid expected-token jvm-serve-lock-io)))))
 
 (defn inspect-lkg-recovery-marker-jvm
   "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
@@ -3036,10 +2970,6 @@
          :marker-mode (if mode-ok? "0600" (if perms (PosixFilePermissions/toString perms) "non-regular"))
          :marker-fsynced? (boolean fsync-ok?)
          :marker-file marker-file}))))
-
-(def reconcile-archival-startup!
-  "Canonical alias for `bitecho.shell.light-node-shared/reconcile-archival-startup!` (`BIP-050` W2.5)."
-  ln-shared/reconcile-archival-startup!)
 
 (def reconcile-boot-mode-b-floors!
   "Reconciles durable `:mode-b-floors` at JVM boot (`W2.3`, `Prism seq 51 L1/L2`) via
@@ -3173,7 +3103,7 @@
                       :cleaned-flag false
                       :started-res {}
                       :daemon-running? true})
-            cursor #(server-shared/make-atom-cursor jvm-light-runtime-atom [:serve %])
+            cursor #(rt-adapter/make-atom-cursor jvm-light-runtime-atom [:serve %])
             load-diags-atom (cursor :load-diags)
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}
@@ -3203,7 +3133,7 @@
                                    events-out)
                   (throw (ex-info "Mode B release-generation rollback blocked without --lkg-recovery"
                                   {:error ferr :halt-crash-loop? true}))))
-            arch-rec (reconcile-archival-startup! (:state floor-rec) identity {})
+            arch-rec (ln-shared/reconcile-archival-startup! (:state floor-rec) identity {})
             initial-state (:state arch-rec)
             _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _)))
@@ -3261,7 +3191,7 @@
                                    :state-file state-file :opts opts
                                    :handle-cmd-fn hub-dispatch/handle-command
                                    :build-cmd-opts-fn ln-shared/build-cmd-opts
-                                   :send-routed! send-routed-envelopes!
+                                   :send-routed! ln-shared/send-routed-envelopes!
                                    :save-state-async! save-light-state-async!})
                 event-out (fn [ev]
                             (emit-json-line! out-writer ev events-out)
@@ -3279,8 +3209,8 @@
                                {:apply-conn-event! apply-conn-event!
                                 :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
                                 :sync-conn-diagnostics! sync-conn-diagnostics!
-                                :build-recovery-envelopes build-reconnect-recovery-envelopes
-                                :send-all-envelopes! send-all-envelopes!
+                                :build-recovery-envelopes ln-shared/build-reconnect-recovery-envelopes
+                                :send-all-envelopes! ln-shared/send-all-envelopes!
                                 :send-all-envelopes-async! send-all-envelopes-async!}
                                clojure.core/identity)
                 mdns-host (mdns/generate-mdns-hostname)
@@ -3452,7 +3382,7 @@
                                    :save-state-async! save-light-state-async!
                                    :event-out event-out
                                    :dial-p2p-peer! dial-p2p-peer!
-                                   :send-routed-envelopes! send-routed-envelopes!
+                                   :send-routed-envelopes! ln-shared/send-routed-envelopes!
                                    :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000}))})
                                  {:keys [delay-ms consecutive-errors]}
                                  (relay/compute-relay-poll-delay-ms
@@ -3512,7 +3442,7 @@
                        (ln-shared/run-serve-maintenance-tick!
                         state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
                         {:save-state-async! save-light-state-async!
-                         :send-routed-envelopes! send-routed-envelopes!
+                         :send-routed-envelopes! ln-shared/send-routed-envelopes!
                          :emit! event-out
                          :dispatch-cmd! (fn [cmd] (locking serve-cmd-lock (handle-serve-line! cmd ctx)))})
                        (sleep-or-stop! 5000))))]
@@ -3572,11 +3502,11 @@
                          :post-ctl-http! jvm-post-ctl-http!
                          :parse-json parse-json-safe}
                         cb))
-        io-root-atom (server-shared/make-io-cell
+        io-root-atom (rt-adapter/make-io-cell
                       {:active-ctx {:id nil :state-atom nil}
                        :load-diags []
                        :state nil})
-        io-cursor #(server-shared/make-atom-cursor io-root-atom [%])
+        io-cursor #(rt-adapter/make-atom-cursor io-root-atom [%])
         eff-load-diags-atom (or load-diags-atom (io-cursor :load-diags))]
     (merge
      (make-jvm-artifact-io-callbacks #(:active-ctx @io-root-atom))
@@ -3610,7 +3540,7 @@
                               (swap! io-root-atom assoc-in [:active-ctx :state-atom] a)
                               a))
       :resolve-relay-url #(light-rt/resolve-effective-relay-url
-                           %1 %2 (or (resolve-relay-url nil (fn [k] (System/getenv k)))
+                           %1 %2 (or (light-args/resolve-relay-url nil (fn [k] (System/getenv k)))
                                      (infer-bootstrap-relay-url %2 %1)))
       :fetch-directory-descriptor! (cps fetch-directory-descriptor!)
       :sync-account! (cps maybe-sync-account-state!)
@@ -3624,7 +3554,7 @@
       :handle-vcs! (err-cps handle-jvm-vcs!)
       :connect-validators! (err-cps connect-validators!)
       :send-and-close! (fn [conn-res envs on-done]
-                         (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]
+                         (let [sent? (ln-shared/send-all-envelopes! (:send-fn conn-res) envs)]
                            (when-let [n (:node conn-res)] (try (api/close! n) (catch Exception _ nil)))
                            (on-done sent?)))
       :submit-relay-envelopes-async! submit-envs!

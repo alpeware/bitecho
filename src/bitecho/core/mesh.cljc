@@ -33,19 +33,10 @@
 ;; 1. DTLS Fingerprints & ICE Credentials
 ;; =============================================================================
 
-(def normalize-fingerprint "Re-export of `bitecho.rpc.envelope-v2/normalize-fingerprint`." env2/normalize-fingerprint)
-
 (defn verify-peer-fingerprint?
-  "Verifies actual DTLS peer fingerprint against expected fingerprint.
-   Strictly fail-closed: returns false if either is nil, blank, or invalid."
+  "Verifies actual DTLS peer fingerprint against expected fingerprint."
   [expected actual]
-  (if (or (nil? expected) (nil? actual)
-          (str/blank? (str expected)) (str/blank? (str actual)))
-    false
-    (try
-      (= (normalize-fingerprint expected) (normalize-fingerprint actual))
-      (catch #?(:clj Exception :cljs :default) _
-        false))))
+  (env2/verify-peer-fingerprint? expected actual))
 
 (defn deterministic-ice-creds
   "Derives deterministic ICE ufrag (8 chars) and pwd (24 chars) credentials
@@ -55,7 +46,7 @@
   ([node-id fingerprint]
    (let [name-str (name (or node-id :node))
          seed-str (if (and (string? fingerprint) (not (str/blank? fingerprint)))
-                    (str name-str "-" (normalize-fingerprint fingerprint))
+                    (str name-str "-" (env2/normalize-fingerprint fingerprint))
                     name-str)
          ufrag (subs (crypto/sha256-hex (fressian/utf8->bytes (str "ufrag-" seed-str))) 0 8)
          pwd (subs (crypto/sha256-hex (fressian/utf8->bytes (str "pwd-" seed-str))) 0 24)]
@@ -485,10 +476,6 @@
   "Maximum supported wire protocol version for forward rolling-upgrade compatibility (N+1)."
   2)
 
-(def rolling-upgrade-compatible?
-  "Re-export of `bitecho.config/rolling-upgrade-compatible?`."
-  config/rolling-upgrade-compatible?)
-
 (defn valid-agent-envelope-version?
   "Pure helper verifying agent wire protocol envelope version compatibility.
    Returns true if :protocol-version is absent/nil (legacy unversioned N-1) or in [min-supported-wire-version, max-supported-wire-version]."
@@ -604,7 +591,7 @@
                                  :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1))))))
       (let [mode (if (and consensus-req? (not explicit-mode?)) :active-cutover pol-mode)
             cut? (= :active-cutover mode)
-            genesis-cut? (cell-shadow/cell-cutover-genesis? state)
+            genesis-cut? (account/cell-cutover-genesis? state)
             net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
             gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
             st0 (cond-> (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))
@@ -1419,26 +1406,6 @@
 ;; =============================================================================
 ;; Quorum Ledger State-Sync & Restart Catch-Up Reconciliation (Pure Sans-IO)
 ;; =============================================================================
-
-(def canonical-ledger-map
-  "Normalizes a validator `:ledger` map into a deterministic sorted map."
-  sm/canonical-ledger-map)
-
-(def canonical-ledger-hash
-  "Computes the deterministic lowercase 64-char SHA-256 hex digest of a normalized ledger."
-  sm/canonical-ledger-hash)
-
-(def build-signed-ledger-sync-response
-  "Builds and signs a `:peer-ledger-sync-response` carrying this validator's finalized ledger snapshot."
-  sm/build-signed-ledger-sync-response)
-
-(def verify-ledger-sync-response
-  "Fail-closed verification of a `:peer-ledger-sync-response` against active committee and nonce."
-  sm/verify-ledger-sync-response)
-
-(def reconcile-quorum-ledger-sync
-  "Pure fail-closed quorum ledger reconciler requiring >= ceil(2N/3) committee agreement."
-  sm/reconcile-quorum-ledger-sync)
 
 (defn init-ledger-sync-state
   "Single-authority generation-tagged shell lifecycle state for peer ledger catch-up sync (Rule 4)."

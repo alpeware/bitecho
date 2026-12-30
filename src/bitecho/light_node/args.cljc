@@ -10,8 +10,6 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
-
 (defn extract-flag-value
   "Returns the token immediately following `flag` in `args` (or value after `flag=`),
    stopping at the `--` end-of-options sentinel, or `default-val`."
@@ -138,7 +136,7 @@
   "Extracts a long integer flag value from `args`, returning `default-val` if absent/invalid."
   [args flag default-val]
   (if-let [v (extract-flag-value args flag nil)]
-    (parse-long-safe v default-val)
+    (schema/parse-long-safe v default-val)
     default-val))
 
 (defn- default-process-env
@@ -459,7 +457,7 @@
         turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
                       (let [[h p] (when turn-server (str/split turn-server #":" 2))]
                         {:server-host (or h "127.0.0.1")
-                         :server-port (if (and p (seq p)) (parse-long-safe p 3478) 3478)
+                         :server-port (if (and p (seq p)) (schema/parse-long-safe p 3478) 3478)
                          :username turn-username
                          :password turn-password
                          :realm turn-realm

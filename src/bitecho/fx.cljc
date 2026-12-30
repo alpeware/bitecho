@@ -20,10 +20,6 @@
     :fx/emit
     :fx/diagnose})
 
-(def valid-effect?
-  "Returns true iff `fx` conforms to `bitecho.schema/effect-registry`."
-  schema/valid-effect?)
-
 (defn ishell-effect?
   "Returns true iff `effect` is a map whose `:fx/type` belongs to `canonical-effect-families`."
   [effect]
@@ -80,7 +76,7 @@
   [effects]
   (reduce
    (fn [acc fx]
-     (if (or (valid-effect? fx) (ishell-effect? fx))
+     (if (or (schema/valid-effect? fx) (ishell-effect? fx))
        (update acc :valid conj fx)
        (update acc :invalid conj fx)))
    {:valid [] :invalid []}

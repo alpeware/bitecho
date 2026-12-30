@@ -50,7 +50,6 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
-            [bitecho.rpc.service-gateway :as service-gw]
             #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.identity :as shell-identity])
@@ -102,7 +101,7 @@
   prop-make-io-cell-matches-pure-model 50
   (prop/for-all [init gen/small-integer
                  ops (gen/vector gen-io-cell-op 0 25)]
-                (let [cell (server-shared/make-io-cell init)
+                (let [cell (rt-adapter/make-io-cell init)
                       expected (reduce (fn [acc [op a b c]]
                                          (case op
                                            :reset (do (reset! cell a) a)
@@ -116,7 +115,7 @@
 
 (deftest ^:fast make-io-cell-platform-contract-test
   (testing "make-io-cell supports IDeref/IAtom, compareAndSet on JVM, and works with make-atom-cursor"
-    (let [root (server-shared/make-io-cell {:a 1 :b {:c 2}})
+    (let [root (rt-adapter/make-io-cell {:a 1 :b {:c 2}})
           cur (server-shared/make-atom-cursor root [:b :c])]
       #?(:clj (is (instance? clojure.lang.IAtom root)))
       (is (= 2 @cur))
@@ -425,7 +424,7 @@
                            :require-pqc-identity? pqc?
                            :enforce-deploy-quorum? quorum?
                            :deploy-channel chan}
-                      out (deploy/build-updater-init-config-from-opts
+                      out (state-root/build-updater-init-config-from-opts
                            cfg {:node-id :ns1 :artifact-role :full-node :current-version "1.0.0"})]
                   (and (= "ns1" (:node-id out))
                        (= :full-node (:artifact-role out))
@@ -487,7 +486,7 @@
   (testing "server-shared/make-shared-agent-connection-handler enforces connection cap"
     (let [closed (volatile! false)
           cap-logged (volatile! false)
-          conns (server-shared/make-io-cell (into {} (map (fn [i] [(str "pk" i) {:phase :open :node i}]) (range 256))))
+          conns (rt-adapter/make-io-cell (into {} (map (fn [i] [(str "pk" i) {:phase :open :node i}]) (range 256))))
           handler (server-shared/make-shared-agent-connection-handler
                    {:agent-conns conns
                     :max-agent-conns 256
@@ -514,11 +513,11 @@
 
 (deftest ^:fast pass3-and-pass4-lifted-helpers-test
   (testing "step-atom-in! and dissoc-peer-ice-pwd preserve atomic state transitions"
-    (let [a (server-shared/make-io-cell {:sub {:n 1} :pwds {"u1" "p1" [:owner "u1"] "pk1" :order ["u1" "u2"]}})
-          effs (server-shared/step-atom-in! a [:sub] (fn [s] [(update s :n inc) [:did-inc]]))]
+    (let [a (rt-adapter/make-io-cell {:sub {:n 1} :pwds {"u1" "p1" [:owner "u1"] "pk1" :order ["u1" "u2"]}})
+          effs (rt-adapter/step-atom-in! a [:sub] (fn [s] [(update s :n inc) [:did-inc]]))]
       (is (= [:did-inc] effs))
       (is (= 2 (get-in @a [:sub :n])))
-      (swap! a update :pwds server-shared/dissoc-peer-ice-pwd "u1")
+      (swap! a update :pwds rt-adapter/dissoc-peer-ice-pwd "u1")
       (is (= {:order ["u2"]} (:pwds @a)))))
   (testing "hub-common/diag-delta-effects subtracts already-lifted codes and sanitize-hub-result strips secrets"
     (let [d-fx (hub-common/diag-delta-effects
@@ -532,12 +531,12 @@
       (is (= {:a 1 :b 2} (frequencies (map :code d-fx))))
       (is (not (contains? san :privkey-bytes)))
       (is (not (contains? (:response san) :private-key)))))
-  (testing "service-gw/format-service-wire and format-quote-response-wire produce canonical wire maps"
-    (let [sw (service-gw/format-service-wire
+  (testing "hub-common/format-service-wire and format-quote-response-wire produce canonical wire maps"
+    (let [sw (hub-common/format-service-wire
               {:service-id "echo" :version "1.0" :manifest-cid "c1" :ops [:plugin.echo/ping]
                :pricing-model :flat :price-ech 5 :settlement-mode :burn :recipient-principal "p1"
                :descriptor-hash "h1" :advertise? false :provider "prov1"})
-          qw (service-gw/format-quote-response-wire
+          qw (hub-common/format-quote-response-wire
               {:ok? true :quote-hash "qh1" :peer "prov1"
                :quote {:schema :bitecho.rpc.quote/v1 :service-id "echo" :op :plugin.echo/ping
                        :manifest-cid "c1" :descriptor-hash "h1" :pricing-model :flat
@@ -550,7 +549,7 @@
       (is (true? (get qw "ok")))
       (is (= "bitecho.rpc.quote/v1" (get-in qw ["quote" "schema"])))))
   (testing "server-shared/acquire-serve-lock! & release-serve-lock! acquire, reject duplicate, and release"
-    (let [fs (server-shared/make-io-cell {})
+    (let [fs (rt-adapter/make-io-cell {})
           io-map {:ensure-dir! (fn [_] nil)
                   :lock-path #(str % "/serve.lock")
                   :exists? #(contains? @fs %)
@@ -561,16 +560,16 @@
                                         :exists
                                         (do (swap! fs assoc lp payload) :created)))
                   :delete-file! (fn [lp] (swap! fs dissoc lp) true)}
-          r1 (server-shared/acquire-serve-lock! "/tmp/s" {:current-pid 101 :token "t1" :pid-alive-fn #{101} :timestamp-ms 1000} io-map)
-          r2 (server-shared/acquire-serve-lock! "/tmp/s" {:current-pid 202 :token "t2" :pid-alive-fn #{101} :timestamp-ms 1001} io-map)]
+          r1 (rt-adapter/acquire-serve-lock! "/tmp/s" {:current-pid 101 :token "t1" :pid-alive-fn #{101} :timestamp-ms 1000} io-map)
+          r2 (rt-adapter/acquire-serve-lock! "/tmp/s" {:current-pid 202 :token "t2" :pid-alive-fn #{101} :timestamp-ms 1001} io-map)]
       (is (true? (:ok? r1)))
       (is (false? (:ok? r2)))
       (is (= "duplicate-instance" (:error r2)))
-      (is (true? (server-shared/release-serve-lock! "/tmp/s" 101 "t1" io-map)))
+      (is (true? (rt-adapter/release-serve-lock! "/tmp/s" 101 "t1" io-map)))
       (is (empty? @fs))))
   (testing "light-rt/make-serve-rpc-reply-fn updates state, sends envelopes, and saves asynchronously"
-    (let [st-a (server-shared/make-io-cell {:n 0})
-          conn-a (server-shared/make-io-cell {:send-fn :mock-send})
+    (let [st-a (rt-adapter/make-io-cell {:n 0})
+          conn-a (rt-adapter/make-io-cell {:send-fn :mock-send})
           sent (volatile! nil)
           saved (volatile! nil)
           reply! (light-rt/make-serve-rpc-reply-fn
@@ -585,14 +584,14 @@
       (is (= [[:env1] :mock-send] @sent))
       (is (= ["/tmp/st" {:n 0 :last {"cmd" "rpc-respond"}}] @saved))))
   (testing "M1/L1: build-updater-init-config-from-opts strips nil keys and preserves explicit false; extract-stage-c-backup-opts preserves default-relay precedence"
-    (let [cfg1 (deploy/build-updater-init-config-from-opts
+    (let [cfg1 (state-root/build-updater-init-config-from-opts
                 {:auto-update-pointer "https://ns1.bitecho.org/ptr.edn"
                  :pointer-url nil
                  :auto-update-interval-ms 60000
                  :poll-interval-ms nil}
                 {:node-id "n1" :artifact-role :light-node :current-version "0.1.0"})
           opts-false {:prefer-manifest-first? false :auto-update-pointer "https://ns1.bitecho.org/ptr.edn"}
-          cfg2 (deploy/build-updater-init-config-from-opts
+          cfg2 (state-root/build-updater-init-config-from-opts
                 opts-false
                 (cond-> {:node-id "n1" :artifact-role :light-node :current-version "0.1.0"}
                   (not (contains? opts-false :prefer-manifest-first?))
@@ -2414,7 +2413,7 @@
                       ;; execute-conn-effects!
                       closed-nodes (atom [])
                       diag-log (atom [])
-                      _ (ln-shared/execute-conn-effects!
+                      _ (kernel-exec/exec-conn-effects!
                          [{:effect :close-node :node :n1}
                           {:effect :diagnose :reason :test-diag}]
                          {:close-node! #(swap! closed-nodes conj %)
@@ -3140,7 +3139,7 @@
                 (let [deleted? (volatile! false)
                       should-del? (and (or (nil? exp-pid) (= (long exp-pid) (long owner-pid)))
                                        (or (nil? exp-tok) (= exp-tok owner-tok)))]
-                  (ln-shared/release-serve-lock!
+                  (rt-adapter/release-serve-lock!
                    "/tmp/sd" exp-pid exp-tok
                    {:lock-path (fn [d] (str d "/serve.lock"))
                     :exists? (fn [_] true)
@@ -10401,7 +10400,7 @@
                           0 5)
     script (gen/elements ["dist/bitecho-light-node.cjs" "/tmp/bitecho-light-node.cjs"])
     sub-args (gen/vector (gen/elements ["light-node" "serve" "--state-dir" "/tmp/s" "--help" "--self-test"]) 0 6)]
-   (let [res (light-rt/build-node-spawn-args exec-argv script sub-args)
+   (let [res (rt-adapter/build-node-spawn-args exec-argv script sub-args)
          expected-exec (vec (remove #(or (nil? %) (str/blank? (str %))) exec-argv))
          expected (into (conj expected-exec script) sub-args)]
      (and (vector? res)

@@ -33,8 +33,6 @@
 (def ^:private v0-pubkey-hex-pattern
   (re-pattern (str "^(?:" principal/ed25519-spki-prefix-hex ")?[0-9a-f]{64}$")))
 
-(def normalize-pubkey-hex "Re-export of `schema/normalize-ed25519-pubkey-hex`." schema/normalize-ed25519-pubkey-hex)
-
 (defn canonical-raw32-pubkey-hex
   "Canonicalizes a valid Ed25519 pubkey hex string (64-char raw or 88-char SPKI)
    to its lowercase 64-char raw key hex for format-agnostic allowlist comparison."
@@ -46,7 +44,7 @@
   [s]
   (when (schema/non-blank-str? s)
     (let [t (str/lower-case (str/trim s))]
-      (or (normalize-pubkey-hex t)
+      (or (schema/normalize-ed25519-pubkey-hex t)
           (when (true? (:ok? (bech32m/bech32m->principal t)))
             t)))))
 
@@ -319,7 +317,7 @@
 
 (defn- canonical-actor-id
   [pk]
-  (or (principal/canonical-principal-id pk) (normalize-pubkey-hex pk)))
+  (or (principal/canonical-principal-id pk) (schema/normalize-ed25519-pubkey-hex pk)))
 
 (defn check-subnet-speak-admission
   "Pure Sans-IO BIP A Wave 1a (U4) server-side `:speak-policy` admission check for `:p2p-broadcast`.
@@ -418,7 +416,7 @@
 (defn- normalize-lobby-sender-key
   [pk]
   (or (canonical-raw32-pubkey-hex pk)
-      (normalize-pubkey-hex pk)
+      (schema/normalize-ed25519-pubkey-hex pk)
       (principal/canonical-principal-id pk {:allow-v0? false})
       "__anonymous__"))
 
@@ -452,7 +450,7 @@
                                 (:welcome-muted-pubkeys state)))
             muted-set (into #{} (keep (fn [pk]
                                         (or (canonical-raw32-pubkey-hex pk)
-                                            (normalize-pubkey-hex pk))))
+                                            (schema/normalize-ed25519-pubkey-hex pk))))
                             raw-muted)]
         (if (contains? muted-set sender-key)
           (let [diag {:fx/type :fx/diagnose
@@ -897,7 +895,7 @@
          now-ms (or now-override (:now-ms req) (:now_ms req) (get req "now-ms") (get req "now_ms"))
          now (long (or now-ms 0))
          max-n (long (get state :max-nonces 2048))
-         norm-pk (when pubkey (normalize-pubkey-hex pubkey))
+         norm-pk (when pubkey (schema/normalize-ed25519-pubkey-hex pubkey))
          nonce-str (str (or nonce ""))
          raw-poll-ep (raw-poll-epoch-from-req req)]
      (cond
@@ -1327,7 +1325,7 @@
           (boolean (verify-chain-state-snapshot-signature env))
 
           (or (= :p2p-link-bind snap-type) (= "p2p-link-bind" snap-type))
-          (let [sender (normalize-pubkey-hex (or (:sender env) (get env "sender")))
+          (let [sender (schema/normalize-ed25519-pubkey-hex (or (:sender env) (get env "sender")))
                 sid (or (:session-id env) (get env "session-id") (get env "session_id"))
                 sig (or (:signature env) (get env "signature"))]
             (boolean
@@ -1494,7 +1492,7 @@
                                                          (or (<= min-burn 0)
                                                              (:from-validator? event)
                                                              (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
-                        norm-id (fn [s] (or (normalize-pubkey-hex s)
+                        norm-id (fn [s] (or (schema/normalize-ed25519-pubkey-hex s)
                                             (principal/canonical-principal-id s)))
                         outer-verified-sender (when broadcast-frame?
                                                 (or (when-let [s (:from decoded)] (norm-id s))
@@ -1507,8 +1505,8 @@
                         sender-matches? (fn [a b]
                                           (boolean
                                            (and a b
-                                                (or (and (normalize-pubkey-hex a)
-                                                         (normalize-pubkey-hex b)
+                                                (or (and (schema/normalize-ed25519-pubkey-hex a)
+                                                         (schema/normalize-ed25519-pubkey-hex b)
                                                          (= (canonical-raw32-pubkey-hex a)
                                                             (canonical-raw32-pubkey-hex b)))
                                                     (principal/principal-equal? a b rot-reg)))))
@@ -1735,9 +1733,9 @@
                               (and snap? (seq (:known-validators state'))
                                    (let [kv (:known-validators state')
                                          allowed (if (map? kv)
-                                                   (set (concat (map normalize-pubkey-hex (vals kv))
-                                                                (map normalize-pubkey-hex (keys kv))))
-                                                   (set (map normalize-pubkey-hex kv)))]
+                                                   (set (concat (map schema/normalize-ed25519-pubkey-hex (vals kv))
+                                                                (map schema/normalize-ed25519-pubkey-hex (keys kv))))
+                                                   (set (map schema/normalize-ed25519-pubkey-hex kv)))]
                                      (not (contains? allowed sender))))
                               (let [diag {:fx/type :fx/diagnose
                                           :reason :unknown-validator
@@ -2137,7 +2135,7 @@
    expected by `reduce-relay` `:relay-poll` (`:relay-seq`, `:envelope` hex, `:byte-size`,
    `:received-at`, normalized recipient pubkey)."
   [state recipient-pubkey rpc-res-bytes req-id now-ms]
-  (let [recipient (or (normalize-pubkey-hex recipient-pubkey)
+  (let [recipient (or (schema/normalize-ed25519-pubkey-hex recipient-pubkey)
                       (principal/canonical-principal-id recipient-pubkey))
         now-l (long (or now-ms 0))
         next-seq (inc (long (get-in state [:inbox-seqs recipient] 0)))
@@ -2332,7 +2330,7 @@
   [relay-state poll-req v]
   (when (and (= :v2 (:auth-version v))
              (contains? #{:poll-epoch-unsynced :poll-skew-exceeded} (:error v)))
-    (let [norm-pk (some-> (or (:pubkey poll-req) (get poll-req "pubkey")) normalize-pubkey-hex)
+    (let [norm-pk (some-> (or (:pubkey poll-req) (get poll-req "pubkey")) schema/normalize-ed25519-pubkey-hex)
           poll-ep (parse-safe-poll-epoch (raw-poll-epoch-from-req poll-req))
           nonce-str (str (or (:nonce poll-req) (get poll-req "nonce") ""))
           sig (or (:signature poll-req) (get poll-req "signature"))
@@ -2369,7 +2367,7 @@
         v (when (map? poll-req)
             (verify-poll-request st poll-req (:now-ms poll-req)))
         norm-pk (or (when (and (map? v) (true? (:ok? v)))
-                      (normalize-pubkey-hex (or (:pubkey v) (:pubkey poll-req) (get poll-req "pubkey"))))
+                      (schema/normalize-ed25519-pubkey-hex (or (:pubkey v) (:pubkey poll-req) (get poll-req "pubkey"))))
                     (when (map? poll-req)
                       (verify-skewed-v2-poll-principal st poll-req v)))]
     (if norm-pk
@@ -2427,8 +2425,8 @@
                       (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]
                         (when (keyword? et) et)))
          v1-sender (when v1-ok?
-                     (normalize-pubkey-hex (or (:sender decoded) (:agent-pubkey decoded)
-                                               (get-in decoded [:event :sender]) (get-in decoded [:event :pubkey]))))
+                     (schema/normalize-ed25519-pubkey-hex (or (:sender decoded) (:agent-pubkey decoded)
+                                                              (get-in decoded [:event :sender]) (get-in decoded [:event :pubkey]))))
          verified (or v2-sender v1-sender)]
      (if verified
        (cond-> {:authenticated? true :wire-version (if v2-sender 2 1)

@@ -647,8 +647,6 @@
                     (seq (:rev-by-origin state))
                     (seq (:cell-nullifiers state))))))
 
-(def cell-cutover-genesis? "Re-export of `bitecho.economy.account/cell-cutover-genesis?`." account/cell-cutover-genesis?)
-
 (def resolve-cell-mode "Re-export of `bitecho.economy.account/resolve-cell-mode`." account/resolve-cell-mode)
 
 (defn rehydrate-shadow-from-consensus-cells
@@ -834,8 +832,6 @@
   "Returns the count of `:live` Cells for `origin-kind` in `state`."
   [st ok]
   (reduce-kv (fn [n _ c] (if (live-kind? c ok) (inc n) n)) 0 (cells-of st)))
-
-(def sum-live-echo-cells "Re-export of `bitecho.economy.account/sum-live-echo-cells`." account/sum-live-echo-cells)
 
 (defn project-htlcs-from-cells
   "Projects `{htlc-id htlc-map}` for all `:live` `:htlc` Cells in `state`."

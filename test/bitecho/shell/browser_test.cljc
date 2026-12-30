@@ -27,6 +27,7 @@
             [bitecho.index.artifact-browser :as ab]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as bc]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -1310,7 +1311,7 @@
                 (let [ek1 (str "a-" k1)
                       ek2 (str "b-" k2)
                       sm (sorted-map ek1 v1 ek2 v2)
-                      got (browser/kget sm :nonexistent-kw ek1)
+                      got (schema/kget sm :nonexistent-kw ek1)
                       pname (browser/resolve-petname-for-pubkey sm v1)]
                   (and (= v1 got)
                        (string? pname)))))

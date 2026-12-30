@@ -9,6 +9,7 @@
      `:kernel-exec-drain-cap-exceeded`; persist-barrier failure aborts outbound
      sends and emits `:persist-barrier-failed`."
   (:require [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [bitecho.state.root :as state-root]
             [clojure.string :as str]))
 
@@ -293,7 +294,7 @@
                        (opt :on-pointer-error! cls)))))))
       :fetch-crl
       (fn [{:keys [crl-url proxy-url from-poll? generation]}]
-        (when (state-root/non-blank-str? crl-url)
+        (when (schema/non-blank-str? crl-url)
           (http! crl-url {:proxy-url proxy-url :timeout-ms 15000}
                  (fn [res]
                    (let [cls (state-root/classify-updater-crl-response

@@ -9,7 +9,8 @@
      and counted :diagnose on every fault."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.memento.constants :as mc]))
+            [bitecho.memento.constants :as mc]
+            [bitecho.schema :as schema]))
 
 ;; =============================================================================
 ;; Canonical Cryptographic Input Builders (Pure .cljc)
@@ -99,7 +100,7 @@
 
       :else
       (let [seq-num (mc/read-be64 frame-bytes 0)
-            prev-raw (mc/slice-bytes frame-bytes 8 32)
+            prev-raw (fressian/slice-bytes-len frame-bytes 8 32)
             ct-len (mc/read-be32 frame-bytes 40)
             expected-total (+ mc/frame-header-bytes ct-len)]
         (cond
@@ -120,7 +121,7 @@
            :seq seq-num
            :prev-cid (fressian/bytes->hex prev-raw)
            :len ct-len
-           :ciphertext (mc/slice-bytes frame-bytes mc/frame-header-bytes ct-len)
+           :ciphertext (fressian/slice-bytes-len frame-bytes mc/frame-header-bytes ct-len)
            :cid (frame-cid frame-bytes)})))))
 
 ;; =============================================================================
@@ -154,7 +155,7 @@
       (not (true? (:encrypted? ptr)))
       {:ok? false :diagnose {:fx/type :fx/diagnose :code :unencrypted-memory-rejected :count 1}}
 
-      (not (mc/valid-cid64? (:head-cid ptr)))
+      (not (schema/valid-cid64-lc? (:head-cid ptr)))
       {:ok? false :diagnose {:fx/type :fx/diagnose :code :invalid-head-cid :head-cid (:head-cid ptr) :count 1}}
 
       (not (:ok? disc))
@@ -363,10 +364,10 @@
        :grace-epochs eff-n
        :pinned-config-cid pinned-config-cid
        :effects []}
-      (let [head-valid? (mc/valid-cid64? newest-head-cid)
+      (let [head-valid? (schema/valid-cid64-lc? newest-head-cid)
             lkg-valid? (and (map? lkg-pointer)
                             (true? (:checksum-verified? lkg-pointer))
-                            (mc/valid-cid64? (:snapshot-cid lkg-pointer)))
+                            (schema/valid-cid64-lc? (:snapshot-cid lkg-pointer)))
             target (cond
                      head-valid? :memento-head-pointer
                      lkg-valid? :lkg-pointer
@@ -455,10 +456,10 @@
       (let [next-count (inc (:diagnostics-count ws))
             newest-head (:newest-head-cid event)
             lkg-ptr (:lkg-pointer event)
-            head-valid? (mc/valid-cid64? newest-head)
+            head-valid? (schema/valid-cid64-lc? newest-head)
             lkg-valid? (and (map? lkg-ptr)
                             (true? (:checksum-verified? lkg-ptr))
-                            (mc/valid-cid64? (:snapshot-cid lkg-ptr)))
+                            (schema/valid-cid64-lc? (:snapshot-cid lkg-ptr)))
             recovery-eff (cond
                            head-valid?
                            {:type :resync-from-head
@@ -541,7 +542,7 @@
           (halt-walk ws :depth-cap-exceeded
                      {:depth-cap (:depth-cap ws) :walked-count next-walked :next-prev-cid prev-cid})
 
-          (not (mc/valid-cid64? prev-cid))
+          (not (schema/valid-cid64-lc? prev-cid))
           (halt-walk ws :forked-prev-cid {:invalid-prev-cid prev-cid})
 
           :else

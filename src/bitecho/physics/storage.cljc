@@ -21,21 +21,13 @@
   "Maximum Fressian outer envelope size (`256 KiB` = `262,144` bytes)."
   262144)
 
-(def default-max-archive-entries
-  "Default bounded archive history entries retained per `[subnet path]` under `:retention/archive`."
-  record/default-max-archive-entries)
-
-(def default-max-archive-bytes
-  "Default bounded archive byte ceiling retained per `[subnet path]` under `:retention/archive` (`16 MiB`)."
-  record/default-max-archive-bytes)
-
 (defn init-storage-state
   "Initializes pure physics storage state backed by `bitecho.core.record/init-record-table`."
   ([] (init-storage-state {}))
   ([{:keys [retention-policy max-archive-entries max-archive-bytes min-grace-epochs]
      :or {retention-policy :retention/latest
-          max-archive-entries default-max-archive-entries
-          max-archive-bytes default-max-archive-bytes
+          max-archive-entries record/default-max-archive-entries
+          max-archive-bytes record/default-max-archive-bytes
           min-grace-epochs record/default-min-grace-epochs}}]
    (let [rt (record/init-record-table {:retention-policy retention-policy
                                        :max-archive-entries max-archive-entries
@@ -67,8 +59,8 @@
   [state]
   (or (:record-table state)
       (record/init-record-table {:retention-policy (or (:retention-policy state) :retention/latest)
-                                 :max-archive-entries (or (:max-archive-entries state) default-max-archive-entries)
-                                 :max-archive-bytes (or (:max-archive-bytes state) default-max-archive-bytes)
+                                 :max-archive-entries (or (:max-archive-entries state) record/default-max-archive-entries)
+                                 :max-archive-bytes (or (:max-archive-bytes state) record/default-max-archive-bytes)
                                  :min-grace-epochs (or (:min-grace-epochs state) record/default-min-grace-epochs)})))
 
 (defn validate-chunk
@@ -88,14 +80,6 @@
       :else
       {:ok? true :cid (str/lower-case cid) :size-bytes n})))
 
-(def valid-storage-modes
-  "Permitted `:storage/put` write modes (`Axiom 1B L3`)."
-  record/valid-storage-modes)
-
-(def valid-retention-policies
-  "Permitted `:storage/put` retention policies (`Axiom 1B L3`)."
-  record/valid-retention-policies)
-
 (defn apply-put
   "Pure reducer for `:storage/put` (`:full`, `:delta`, or `:chunk-manifest`):
    Validates chunk bounds + SHA-256 + mode/retention enums, delegates ordering, equivocation,
@@ -110,13 +94,13 @@
         ptr-seq (:seq ev)
         chunk-check (validate-chunk cid bytes)]
     (cond
-      (not (contains? valid-storage-modes mode))
+      (not (contains? record/valid-storage-modes mode))
       {:ok? false
        :error :invalid-storage-mode
        :state state
        :effects [{:fx/type :fx/diagnose :reason :invalid-storage-mode :mode mode}]}
 
-      (not (contains? valid-retention-policies eff-policy))
+      (not (contains? record/valid-retention-policies eff-policy))
       {:ok? false
        :error :invalid-retention-policy
        :state state

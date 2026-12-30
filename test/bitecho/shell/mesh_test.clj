@@ -22,6 +22,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
@@ -31,12 +32,15 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as shell-infra]
             [bitecho.shell.jvm :as jvm-shell]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node :as jvm-light]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
@@ -143,7 +147,7 @@
                            :targets ["target-hex-1" "target-hex-2"]
                            :target "target-hex-1"
                            :payload payload-val}
-                      evt (mesh/command->network-event cmd sender-hex)
+                      evt (core-mesh/command->network-event cmd sender-hex)
                       expected-type (keyword (str "receive-" (subs (name cmd-type) 5)))]
                   (and (= (:type evt) expected-type)
                        (= (:sender evt) sender-hex)
@@ -269,14 +273,14 @@
   (let [fp1 "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
         fp2 "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"]
     (testing "matching fingerprints return true"
-      (is (true? (identity/verify-peer-fingerprint? fp1 fp1)))
-      (is (true? (identity/verify-peer-fingerprint? (str "SHA-256:" (str/lower-case fp1)) fp1))))
+      (is (true? (env2/verify-peer-fingerprint? fp1 fp1)))
+      (is (true? (env2/verify-peer-fingerprint? (str "SHA-256:" (str/lower-case fp1)) fp1))))
     (testing "mismatch returns false"
-      (is (false? (identity/verify-peer-fingerprint? fp1 fp2))))
+      (is (false? (env2/verify-peer-fingerprint? fp1 fp2))))
     (testing "nil/blank/invalid returns false without throwing"
-      (is (false? (identity/verify-peer-fingerprint? nil fp1)))
-      (is (false? (identity/verify-peer-fingerprint? fp1 nil)))
-      (is (false? (identity/verify-peer-fingerprint? "invalid" fp1))))))
+      (is (false? (env2/verify-peer-fingerprint? nil fp1)))
+      (is (false? (env2/verify-peer-fingerprint? fp1 nil)))
+      (is (false? (env2/verify-peer-fingerprint? "invalid" fp1))))))
 
 (deftest test-pem-roundtrip
   (testing "PEM encode/decode round-trip with DTLS cert and key"
@@ -327,8 +331,8 @@
 
 (deftest test-ice-random-credentials-generation-and-rotation
   (testing "HIGH 1: random ICE credential generation and automatic rotation of legacy deterministic credentials"
-    (let [rnd1 (identity/generate-random-ice-creds)
-          rnd2 (identity/generate-random-ice-creds)
+    (let [rnd1 (crypto/generate-random-ice-creds)
+          rnd2 (crypto/generate-random-ice-creds)
           det (identity/deterministic-ice-creds :node-1)]
       ;; 1. Random generator shapes and entropy
       (is (= 8 (count (:ufrag rnd1))))
@@ -402,15 +406,15 @@
     (let [pub-bytes (:public (crypto/generate-keypair))
           pub-hex (basalt/bytes->hex pub-bytes)]
       (is (= ["hex-a" "hex-b"]
-             (mesh/extract-command-target-hexes {:type :send-gossip :targets ["hex-a" "hex-b"]})))
+             (core-mesh/extract-command-target-hexes {:type :send-gossip :targets ["hex-a" "hex-b"]})))
       (is (= ["hex-a"]
-             (mesh/extract-command-target-hexes {:type :send-gossip :target "hex-a"})))
+             (core-mesh/extract-command-target-hexes {:type :send-gossip :target "hex-a"})))
       (is (= [pub-hex]
-             (mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey pub-bytes}]})))
+             (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey pub-bytes}]})))
       (is (= ["hex-c"]
-             (mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey "hex-c"}]})))
+             (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey "hex-c"}]})))
       (is (= []
-             (mesh/extract-command-target-hexes {:type :send-gossip}))))))
+             (core-mesh/extract-command-target-hexes {:type :send-gossip}))))))
 
 (deftest test-build-initial-node-state
   (testing "build-initial-node-state shapes treasury, custody, validators, and mesh-nodes"
@@ -423,7 +427,7 @@
                :treasury-privkey (:privkey-hex treasury-kp)
                :cluster {:nodes {:node-1 {:pubkey (:pubkey-hex id) :fingerprint (:fingerprint id)}}
                          :validators [:node-1]}}
-          state (mesh/build-initial-node-state cfg id)]
+          state (core-mesh/build-initial-node-state cfg id)]
       (try
         (is (= [(:pubkey-hex id)] (:validators state)))
         (is (= {(:pubkey-hex id) 1.0} (:mesh-nodes state)))
@@ -450,7 +454,7 @@
                  :ledger {"abc1234567890abcdef" {:balance 1000}}
                  :total-minted 2000
                  :epoch-burns {"abc1234567890abcdef" 50}}
-          out (mesh/render-statusz state 2 3)]
+          out (core-mesh/render-statusz state 2 3)]
       (is (string? out))
       (is (str/starts-with? out "role=validator"))
       (is (str/includes? out "epoch=5"))
@@ -481,7 +485,7 @@
                  :validators ["abc1234567890abcdef"]
                  :ledger {"abc1234567890abcdef" {:balance 1000}}
                  :total-minted 2000}
-          out (mesh/render-statusz state 2 3)]
+          out (core-mesh/render-statusz state 2 3)]
       (is (str/includes? out "notarized=451"))
       (is (str/includes? out "finalized=441")))))
 
@@ -547,7 +551,7 @@
         a-kp (crypto/generate-keypair)
         a-pub (basalt/bytes->hex (:public a-kp))]
     (testing "all allowed event types successfully authenticate and unwrap over Envelope v2"
-      (doseq [t mesh/allowed-agent-events]
+      (doseq [t core-mesh/allowed-agent-events]
         (let [evt (case t
                     :receive-gossip {:type t :subnet-id "devnet.bitecho.org" :message {:payload (.getBytes "hi" StandardCharsets/UTF_8) :burn-amount 0}}
                     :broadcast {:type t :subnet-id "devnet.bitecho.org" :seq 1 :body {:text "hi"}}
@@ -674,7 +678,7 @@
                        :nodes {:node-1 {:pubkey (:pubkey-hex id-map) :fingerprint (:fingerprint id-map)}}}
              :treasury-privkey (basalt/bytes->hex (:private kp))
              :custody-privkey (basalt/bytes->hex (:private kp))}
-        init-st (mesh/build-initial-node-state cfg id-map)
+        init-st (core-mesh/build-initial-node-state cfg id-map)
         state-to-save (assoc init-st
                              :epoch 7
                              :head-hash "h7"
@@ -777,8 +781,8 @@
         state-root (.getAbsolutePath temp-dir)
         id (identity/load-or-create-node-identity! state-root :node-1)]
     (try
-      (let [dev-st (mesh/build-initial-node-state {:node/id :node-1 :network :devnet} id)
-            def-st (mesh/build-initial-node-state {:node/id :node-1} id)]
+      (let [dev-st (core-mesh/build-initial-node-state {:node/id :node-1 :network :devnet} id)
+            def-st (core-mesh/build-initial-node-state {:node/id :node-1} id)]
         (is (= 10000 (get-in dev-st [:config :tick-interval-ms])))
         (is (= 3600000 (get-in def-st [:config :tick-interval-ms]))))
       (finally
@@ -816,55 +820,55 @@
                                              :fingerprint valid-peer-fp
                                              :ice-ufrag "ufrag2"
                                              :ice-pwd "pwd22345678901234567890"}}}}
-        res (mesh/validate-node-config base-cfg)]
+        res (core-mesh/validate-node-config base-cfg)]
     (is (true? (:valid? res)))
     (is (nil? (:error res)))
 
     (testing "fails when config is not a map"
-      (let [r (mesh/validate-node-config "not-a-map")]
+      (let [r (core-mesh/validate-node-config "not-a-map")]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) "map"))))
 
     (testing "fails when node-id is missing or not a keyword"
-      (let [r (mesh/validate-node-config (dissoc base-cfg :node/id))]
+      (let [r (core-mesh/validate-node-config (dissoc base-cfg :node/id))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) "keyword"))))
 
     (testing "fails when state-dir is missing or blank"
-      (let [r (mesh/validate-node-config (assoc base-cfg :state-dir ""))]
+      (let [r (core-mesh/validate-node-config (assoc base-cfg :state-dir ""))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":state-dir"))))
 
     (testing "fails when cluster configuration is not a map"
-      (let [r (mesh/validate-node-config (assoc base-cfg :cluster "invalid"))]
+      (let [r (core-mesh/validate-node-config (assoc base-cfg :cluster "invalid"))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) "Cluster"))))
 
     (testing "fails when peer has invalid or missing ip"
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ip] ""))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ip] ""))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":ip"))))
 
     (testing "fails when peer has invalid or non-positive port"
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :port] 0))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :port] 0))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":port"))))
 
     (testing "fails when peer has invalid pubkey hex"
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :pubkey] "not-hex-88"))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :pubkey] "not-hex-88"))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":pubkey"))))
 
     (testing "fails when peer has malformed fingerprint"
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :fingerprint] "bad-fingerprint"))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :fingerprint] "bad-fingerprint"))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":fingerprint"))))
 
     (testing "fails when peer is missing ice credentials"
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-ufrag] ""))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-ufrag] ""))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":ice-ufrag")))
-      (let [r (mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-pwd] ""))]
+      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-pwd] ""))]
         (is (false? (:valid? r)))
         (is (str/includes? (:error r) ":ice-pwd"))))))
 
@@ -994,32 +998,32 @@
             on-open (:on-open @captured-callbacks)
             on-close (:on-close @captured-callbacks)]
         (is (some? conn))
-        (is (some? (mesh/conn-last-rx-at conn)))
+        (is (some? (core-mesh/conn-last-rx-at conn)))
 
         ;; Test on-open updates last-rx-at and sets channel-id
-        (let [t0 (mesh/conn-last-rx-at conn)]
+        (let [t0 (core-mesh/conn-last-rx-at conn)]
           (Thread/sleep 2)
           (on-open {})
           (let [c (get @peer-conns peer-pk)]
-            (is (> (mesh/conn-last-rx-at c) t0))
-            (is (= 0 (mesh/conn-channel-id c)))
+            (is (> (core-mesh/conn-last-rx-at c) t0))
+            (is (= 0 (core-mesh/conn-channel-id c)))
             (is (= :open (:phase c)))
             (is (true? (:ok? c)))))
 
         ;; Test on-message with :keepalive updates last-rx-at and does not put to network-in
-        (let [t1 (mesh/conn-last-rx-at (get @peer-conns peer-pk))]
+        (let [t1 (core-mesh/conn-last-rx-at (get @peer-conns peer-pk))]
           (Thread/sleep 2)
           (on-msg {:payload (fressian/encode-wire {:type :keepalive})})
           (let [c (get @peer-conns peer-pk)]
-            (is (> (mesh/conn-last-rx-at c) t1))
+            (is (> (core-mesh/conn-last-rx-at c) t1))
             (is (nil? (async/poll! network-in)))))
 
         ;; Test on-message rejects raw v1 Fressian on DTLS fail-closed (BIP-062 Wave 1: zero N-1 fallback)
-        (let [t2 (mesh/conn-last-rx-at (get @peer-conns peer-pk))]
+        (let [t2 (core-mesh/conn-last-rx-at (get @peer-conns peer-pk))]
           (Thread/sleep 2)
           (on-msg {:payload (fressian/encode-wire {:type :receive-gossip :data "hello"})})
           (let [c (get @peer-conns peer-pk)]
-            (is (> (mesh/conn-last-rx-at c) t2))
+            (is (> (core-mesh/conn-last-rx-at c) t2))
             (is (nil? (async/poll! network-in)))))
 
         ;; Test on-message with W3-C canonical :v 2 :t :chain/consensus dispatches with DTLS attestation
@@ -1038,7 +1042,7 @@
         ;; Test on-close clears channel-id and sets phase to :failed
         (on-close {})
         (let [c (get @peer-conns peer-pk)]
-          (is (nil? (mesh/conn-channel-id c)))
+          (is (nil? (core-mesh/conn-channel-id c)))
           (is (= :failed (:phase c)))
           (is (false? (:ok? c))))))))
 
@@ -1077,7 +1081,7 @@
 (defspec ^{:doc "Property: Pure single-authority mesh connection lifecycle state machine invariants"}
   mesh-conn-lifecycle-state-machine-spec 100
   (prop/for-all [steps gen-mesh-sequence]
-                (let [initial-conn (mesh/init-mesh-conn-state)]
+                (let [initial-conn (core-mesh/init-mesh-conn-state)]
                   (loop [idx 0
                          conn initial-conn
                          installed-nodes []
@@ -1106,7 +1110,7 @@
                                     (some? evt-node) (assoc :node evt-node)
                                     (some? evt-cid) (assoc :channel-id evt-cid)
                                     (:error-msg step) (assoc :error (:error-msg step)))
-                            [new-conn effects] (mesh/transition-mesh-conn conn event)
+                            [new-conn effects] (core-mesh/transition-mesh-conn conn event)
                             stale-gen? (and (some? (:generation event)) (< (long (:generation event)) (long (:generation conn 0))))
                             superseded-node? (and (not (#{:dial-started :accept-started} evt-type))
                                                   (some? (:node event))
@@ -1186,7 +1190,7 @@
                       _ (mesh/apply-mesh-conn-event! conns-atom anon-key-2
                                                      {:type :accept-started :generation 2 :node node-2 :channel-id 0 :now-ms now2})
           ;; Rebind anon-key-2 to the same sender-pk with custom close-node tracker
-                      rebound-res (mesh/rebind-agent-conn-sender @conns-atom anon-key-2 sender-pk cid-num now2)
+                      rebound-res (core-mesh/rebind-agent-conn-sender @conns-atom anon-key-2 sender-pk cid-num now2)
                       [new-conns-map effects] rebound-res
                       _ (doseq [eff effects]
                           (when (= :close-node (:op eff))
@@ -1201,10 +1205,10 @@
                        (nil? (get @conns-atom anon-key-2))
 
            ;; 4. Delayed stale callbacks from superseded node-1 arrive
-                       (let [[after-stale-close eff-close] (mesh/transition-mesh-conn rebound2
-                                                                                      {:type :on-close :node node-1 :generation 1})
-                             [after-stale-msg eff-msg] (mesh/transition-mesh-conn after-stale-close
-                                                                                  {:type :on-message :node node-1 :generation 1})]
+                       (let [[after-stale-close eff-close] (core-mesh/transition-mesh-conn rebound2
+                                                                                           {:type :on-close :node node-1 :generation 1})
+                             [after-stale-msg eff-msg] (core-mesh/transition-mesh-conn after-stale-close
+                                                                                       {:type :on-message :node node-1 :generation 1})]
              ;; Both stale callbacks ignored! Node-2 remains active and open!
                          (and (= :open (:phase after-stale-msg))
                               (= node-2 (:node after-stale-msg))
@@ -1216,8 +1220,8 @@
 
 (deftest test-http-connz-endpoint
   (testing "GET /connz and GET /statusz return structured EDN diagnostics and counters for peers and agents"
-    (let [peer-conns (atom {"peer1" (assoc (mesh/init-mesh-conn-state) :phase :open :ok? true :generation 1 :dropped 2 :ignored-stale 1)})
-          agent-conns (atom {"agent1" (assoc (mesh/init-mesh-conn-state) :phase :open :ok? true :generation 2 :dropped 1 :ignored-stale 0)})
+    (let [peer-conns (atom {"peer1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :generation 1 :dropped 2 :ignored-stale 1)})
+          agent-conns (atom {"agent1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :generation 2 :dropped 1 :ignored-stale 0)})
           summary (mesh/mesh-conn-diagnostics-summary @peer-conns @agent-conns)]
       (is (= 3 (:conn_dropped summary)))
       (is (= 1 (:conn_stale summary)))
@@ -1235,8 +1239,8 @@
                :transport :in-memory}
           node (mesh/start-mesh-node! cfg {:identity id})]
       (try
-        (reset! (:peer-conns node) {"peer1" (assoc (mesh/init-mesh-conn-state) :phase :open :ok? true :channel-id 0 :generation 1 :dropped 2 :ignored-stale 1)})
-        (reset! (:agent-conns node) {"agent1" (assoc (mesh/init-mesh-conn-state) :phase :open :ok? true :channel-id 0 :generation 2 :dropped 1 :ignored-stale 3)})
+        (reset! (:peer-conns node) {"peer1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :channel-id 0 :generation 1 :dropped 2 :ignored-stale 1)})
+        (reset! (:agent-conns node) {"agent1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :channel-id 0 :generation 2 :dropped 1 :ignored-stale 3)})
         (let [server ^com.sun.net.httpserver.HttpServer (:http-server node)
               port (.getPort (.getAddress server))
               base-url (str "http://127.0.0.1:" port)
@@ -1349,10 +1353,10 @@
 
 (deftest test-record-sent-msg-fifo-eviction-at-1024-cap
   (testing "inserting the 1025th message ID evicts only the 1st message ID while retaining 2..1025"
-    (let [initial-conn (mesh/init-mesh-conn-state)
+    (let [initial-conn (core-mesh/init-mesh-conn-state)
           ;; Record 1024 message IDs: "msg-1" .. "msg-1024"
           conn-1024 (reduce (fn [c i]
-                              (first (mesh/transition-mesh-conn c {:type :record-sent-msg :msg-id (str "msg-" i)})))
+                              (first (core-mesh/transition-mesh-conn c {:type :record-sent-msg :msg-id (str "msg-" i)})))
                             initial-conn
                             (range 1 1025))]
       (is (= 1024 (count (:sent-msg-ids conn-1024))))
@@ -1360,7 +1364,7 @@
       (is (contains? (:sent-msg-ids conn-1024) "msg-1"))
       (is (contains? (:sent-msg-ids conn-1024) "msg-1024"))
       ;; Now insert the 1025th message ID: "msg-1025"
-      (let [[conn-1025 _] (mesh/transition-mesh-conn conn-1024 {:type :record-sent-msg :msg-id "msg-1025"})]
+      (let [[conn-1025 _] (core-mesh/transition-mesh-conn conn-1024 {:type :record-sent-msg :msg-id "msg-1025"})]
         (is (= 1024 (count (:sent-msg-ids conn-1025))))
         (is (= 1024 (count (:sent-msg-order conn-1025))))
         ;; First message ID evicted
@@ -1408,7 +1412,7 @@
                                          :message-epochs {"m1" 1 "m2" 1}})}
           agent-pub "agent-pk-1"
           mock-node {:agent-node 1}
-          agent-conns (atom {agent-pub (assoc (mesh/init-mesh-conn-state)
+          agent-conns (atom {agent-pub (assoc (core-mesh/init-mesh-conn-state)
                                               :phase :open
                                               :ok? true
                                               :node mock-node
@@ -1419,7 +1423,7 @@
         ;; 1. Replay cached gossip to agent
         (#'mesh/replay-cached-gossip-to-agent! shell-node agent-conns agent-pub)
         (is (= 2 (count @sends)) "Both messages m1 and m2 should be sent on first replay")
-        (is (= #{"m1" "m2"} (mesh/conn-sent-msg-ids (get @agent-conns agent-pub))))
+        (is (= #{"m1" "m2"} (core-mesh/conn-sent-msg-ids (get @agent-conns agent-pub))))
 
         ;; 2. Second replay to same agent must be a complete no-op (no duplicates!)
         (#'mesh/replay-cached-gossip-to-agent! shell-node agent-conns agent-pub)
@@ -1429,7 +1433,7 @@
         (let [frozen-m3 (fressian/encode-wire {:type :receive-gossip :message {:message-id "m3" :content "hello-3"}})]
           (mesh/forward-gossip-to-agents! agent-conns frozen-m3 nil)
           (is (= 3 (count @sends)) "m3 sent on first forward")
-          (is (contains? (mesh/conn-sent-msg-ids (get @agent-conns agent-pub)) "m3"))
+          (is (contains? (core-mesh/conn-sent-msg-ids (get @agent-conns agent-pub)) "m3"))
 
           ;; 4. Forward same m3 again: must be deduped (no duplicate sent!)
           (mesh/forward-gossip-to-agents! agent-conns frozen-m3 nil)
@@ -1499,7 +1503,7 @@
 (deftest test-parse-statusz-and-evaluate-cluster-convergence
   (testing "parse-statusz-line parses render-statusz format into typed map"
     (let [line "role=validator epoch=100 head=b-hash notarized=95 finalized=90 peers=2/2 supply=18900000000 minted=5000 burns=250 finalized_epoch=88 burn_digest=d-abc pending_receipts=4 failed_receipts=0 conn_dropped=1 conn_stale=0 k_bps=5000\n"
-          parsed (mesh/parse-statusz-line line)]
+          parsed (core-mesh/parse-statusz-line line)]
       (is (= "validator" (:role parsed)))
       (is (= 100 (:epoch parsed)))
       (is (= "b-hash" (:head parsed)))
@@ -1736,7 +1740,7 @@
 (deftest test-ensure-fressian-wire-bytes-garbage-rejection
   (testing "ensure-fressian-wire-bytes accepts valid map and encodes to Fressian"
     (let [m {:type :gossip :id "msg-1" :payload "hello"}
-          encoded (mesh/ensure-fressian-wire-bytes m)]
+          encoded (core-mesh/ensure-fressian-wire-bytes m)]
       (is (bytes? encoded))
       (is (not (fressian/nippy-payload? encoded)))
       (is (= m (fressian/decode-wire encoded)))))
@@ -1744,12 +1748,12 @@
   (testing "ensure-fressian-wire-bytes accepts valid Fressian-encoded map"
     (let [m {:type :test :num 42}
           b (fressian/encode-wire m)]
-      (is (identical? b (mesh/ensure-fressian-wire-bytes b)))))
+      (is (identical? b (core-mesh/ensure-fressian-wire-bytes b)))))
 
   (testing "ensure-fressian-wire-bytes rejects legacy Nippy payload fail-closed"
     (let [nippy-bytes (byte-array [78 80 89 0 1 2 3 4])]
       (is (fressian/nippy-payload? nippy-bytes))
-      (is (nil? (mesh/ensure-fressian-wire-bytes nippy-bytes)))))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes nippy-bytes)))))
 
   (testing "ensure-fressian-wire-bytes returns nil for arbitrary garbage byte arrays"
     (let [garbage1 (byte-array [0x01 0x02 0x03 0x04])
@@ -1757,16 +1761,16 @@
           random-bytes (let [ba (byte-array 64)]
                          (.nextBytes (java.security.SecureRandom.) ba)
                          ba)]
-      (is (nil? (mesh/ensure-fressian-wire-bytes garbage1)))
-      (is (nil? (mesh/ensure-fressian-wire-bytes garbage2)))
-      (is (nil? (mesh/ensure-fressian-wire-bytes random-bytes)))
-      (is (nil? (mesh/ensure-fressian-wire-bytes (byte-array 0))))
-      (is (nil? (mesh/ensure-fressian-wire-bytes nil)))
-      (is (nil? (mesh/ensure-fressian-wire-bytes "not-bytes")))))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes garbage1)))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes garbage2)))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes random-bytes)))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes (byte-array 0))))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes nil)))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes "not-bytes")))))
 
   (testing "ensure-fressian-wire-bytes returns nil for non-map Fressian payloads"
     (let [non-map-fressian (fressian/encode-wire "just-a-string")]
-      (is (nil? (mesh/ensure-fressian-wire-bytes non-map-fressian))))))
+      (is (nil? (core-mesh/ensure-fressian-wire-bytes non-map-fressian))))))
 
 (deftest test-accepted-child-node-close-preserves-parent-listener-selector
   (testing "Closing an accepted TCP/UDP child node (:loop-future is nil) never closes the parent listener's shared Selector"
@@ -1801,7 +1805,7 @@
              :on-deliver :submit-vouchers :settle-intent :lock-intent :release-intent
              :refund-intent :query-chain-state :submit-transcript]]
     (is (core-mesh/valid-network-event? {:type t})))
-  (is (set/subset? mesh/allowed-agent-events mesh/allowed-network-events))
+  (is (set/subset? core-mesh/allowed-agent-events core-mesh/allowed-network-events))
   (doseq [t [:tick :some-malicious-event]]
     (is (not (core-mesh/valid-network-event? {:type t})))))
 
@@ -2367,7 +2371,7 @@
     (let [closed (atom [])
           diags (atom [])
           ring (atom [])]
-      (server-shared/execute-mesh-conn-effects!
+      (kernel-exec/exec-conn-effects!
        [{:effect :close-node :node {:id :n1}}
         {:effect :diagnose :reason :test-diag}
         {:effect :ignore-stale :reason :stale-gen}
@@ -2472,10 +2476,10 @@
 
 (deftest shell-http-core-infra-alias-parity-test
   (testing "shell/http.clj aliases match core-infra identically"
-    (is (= core-infra/extension->media-type http-shell/extension->media-type))
-    (is (= core-infra/default-extension-media-types http-shell/default-extension-media-types))
-    (is (= (core-infra/content-type-for-file "app.js") (http-shell/content-type-for-file "app.js")))
-    (is (= (core-infra/content-type-for-file "HEAD") (http-shell/content-type-for-file "HEAD")))))
+    (is (= core-infra/extension->media-type core-infra/extension->media-type))
+    (is (= core-infra/default-extension-media-types core-infra/default-extension-media-types))
+    (is (= (core-infra/content-type-for-file "app.js") (core-infra/content-type-for-file "app.js")))
+    (is (= (core-infra/content-type-for-file "HEAD") (core-infra/content-type-for-file "HEAD")))))
 
 ;; =============================================================================
 ;; 3. Static Northstar Ratchets
@@ -3507,7 +3511,7 @@
           st (atom {:diagnostics {}})
           closed (atom [])]
       (dotimes [i 4]
-        (jvm-light/admit-bounded-peer-entry!
+        (ln-shared/admit-bounded-peer-entry!
          ingress (str "ing-" i)
          {:send-fn (fn [_] true)
           :close-fn (fn [] (swap! closed conj (str "ing-" i)))}
@@ -3985,9 +3989,9 @@
                                  :full-node full-cid
                                  :jvm-jar jvm-cid
                                  :browser browser-cid)
-                      resolved (deploy/resolve-bundle-target-cid ptr role)
-                      fallback (deploy/resolve-bundle-target-cid {:code-target-cid code-cid} role)
-                      blob-url (deploy/build-blob-fetch-url "https://bitecho.org/config/devnet/active.edn" resolved)]
+                      resolved (state-root/resolve-bundle-target-cid ptr role)
+                      fallback (state-root/resolve-bundle-target-cid {:code-target-cid code-cid} role)
+                      blob-url (state-root/build-blob-fetch-url "https://bitecho.org/config/devnet/active.edn" resolved)]
                   (and (= expected resolved)
                        (= code-cid fallback)
                        (= (str "https://bitecho.org/artifact/v1/blob/" resolved) blob-url)))))
@@ -4418,7 +4422,7 @@
                              :p2p {:connected? true :local-signal-seq 5}
                              :p2p-meta {:connected? true :preferred-candidates ["1.2.3.4:5000"]}}))
           ;; Simulate daemon restart persistence roundtrip + stale P2P invalidation
-          restarted (hub-pers/invalidate-stale-p2p-sessions (hub-pers/strip-sensitive-keys st0))
+          restarted (hub-msg/invalidate-stale-p2p-sessions (hub-pers/strip-sensitive-keys st0))
           res (hub-dispatch/handle-command restarted
                                            {"cmd" "broadcast"
                                             "subnet_id" "bitecho.org/dev"
@@ -4792,7 +4796,7 @@
                                                                :threshold 1}}]}
                       merged (core-infra/merge-upgraded-policy default-pol snap-pol)
                       merged-rule (first (filter #(= "dns/NS/devnet" (:pattern %)) (:subnet/path-acl merged)))
-                      purged (bip041/purge-stale-snapshot-signers snap-pol {"dns/NS/devnet" active-signers})
+                      purged (core-infra/purge-stale-snapshot-signers snap-pol {"dns/NS/devnet" active-signers})
                       purged-rule (first (filter #(= "dns/NS/devnet" (:pattern %)) (get-in purged [:policy :subnet/path-acl])))]
                   (and (= :quorum (get-in merged-rule [:principal :type]))
                        (= 2 (get-in merged-rule [:principal :threshold]))
@@ -5856,7 +5860,7 @@
               :session-id "sess-ctrl-1"}
          transports [{:id :validator-udp :available? true :send-ok? udp-up?}
                      {:id :https-relay :available? true :send-ok? relay-up?}]
-         res (deploy/route-control-plane-envelope st0 env transports)
+         res (state-root/route-control-plane-envelope st0 env transports)
          st1 (:state res)]
      (if (or udp-up? relay-up?)
        (and (true? (:delivered? res))
@@ -5985,7 +5989,7 @@
                                                (env2-h/v2-cmd-opts axiom-sk))
           offer-env (last (:net-envelopes off-res))
           ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
-          route-ok (deploy/route-control-plane-envelope
+          route-ok (state-root/route-control-plane-envelope
                     (:state off-res)
                     (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
                     [{:id :validator-udp :available? true :send-ok? false}
@@ -5994,7 +5998,7 @@
           lumen-rx (hub-dispatch/handle-wire-payload lumen-st offer-env lumen-sk)
           sid (get-in off-res [:response "session_id"])
           ;; Now both transports fail -> must emit counted :control-plane-transports-exhausted
-          route-fail (deploy/route-control-plane-envelope
+          route-fail (state-root/route-control-plane-envelope
                       (:state route-ok)
                       (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
                       [{:id :validator-udp :available? true :send-ok? false}

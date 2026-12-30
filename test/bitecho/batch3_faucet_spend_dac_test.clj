@@ -14,6 +14,7 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.http :as http-shell]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
@@ -76,7 +77,7 @@
                             :treasury-privkey (:private faucet-kp)})
                       ch-res (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org"} now-ms)
                       nonce (get-in ch-res [:challenge :nonce])
-                      pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
+                      pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
                       res (faucet/reduce-faucet-spend-dac-issue
                            (:state ch-res)
                            {:nonce nonce
@@ -138,7 +139,7 @@
           ;; 1. Valid holder PoP + valid invite -> issues holder-bound Spend-DAC
                       ch1 (faucet/issue-faucet-challenge st-ready {:network-uri net-uri} now-ms)
                       nonce1 (get-in ch1 [:challenge :nonce])
-                      pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
+                      pop1 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
                       res1 (faucet/reduce-faucet-spend-dac-issue
                             (:state ch1)
                             {:nonce nonce1
@@ -167,7 +168,7 @@
           ;; 2. Replay same invite with a fresh challenge -> :invite-already-claimed
                       ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
                       nonce2 (get-in ch2 [:challenge :nonce])
-                      pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
+                      pop2 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
                       res-replay (faucet/reduce-faucet-spend-dac-issue
                                   (:state ch2)
                                   {:nonce nonce2 :network-uri net-uri :holder-pubkey holder-pk
@@ -177,7 +178,7 @@
           ;; 3. Pre-claim revoked invite -> :invite-revoked
                       ch3 (faucet/issue-faucet-challenge (:state res-replay) {:network-uri net-uri} (+ now-ms 2000))
                       nonce3 (get-in ch3 [:challenge :nonce])
-                      pop3 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce3 holder-pk)
+                      pop3 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce3 holder-pk)
                       res-revoked (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch3)
                                    {:nonce nonce3 :network-uri net-uri :holder-pubkey holder-pk
@@ -187,7 +188,7 @@
           ;; 4. Expired invite -> :invite-expired
                       ch4 (faucet/issue-faucet-challenge (:state res-revoked) {:network-uri net-uri} (+ now-ms 3000))
                       nonce4 (get-in ch4 [:challenge :nonce])
-                      pop4 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce4 holder-pk)
+                      pop4 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce4 holder-pk)
                       res-expired (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch4)
                                    {:nonce nonce4 :network-uri net-uri :holder-pubkey holder-pk
@@ -197,7 +198,7 @@
           ;; 5. Wrong holder PoP signature (signed by other-kp for holder-pk) -> :invalid-holder-pop
                       ch5 (faucet/issue-faucet-challenge (:state res-expired) {:network-uri net-uri} (+ now-ms 4000))
                       nonce5 (get-in ch5 [:challenge :nonce])
-                      bad-pop (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce5 holder-pk)
+                      bad-pop (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce5 holder-pk)
                       res-bad-pop (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch5)
                                    {:nonce nonce5 :network-uri net-uri :holder-pubkey holder-pk
@@ -208,7 +209,7 @@
                       reg4 (faucet/register-faucet-invite (:state res-bad-pop) {:invite-code (str "INV-CAP-" seed-int) :expires-epoch 500})
                       ch6 (faucet/issue-faucet-challenge (:state reg4) {:network-uri net-uri} (+ now-ms 5000))
                       nonce6 (get-in ch6 [:challenge :nonce])
-                      pop6 (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce6 other-pk)
+                      pop6 (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce6 other-pk)
                       res-over-cap (faucet/reduce-faucet-spend-dac-issue
                                     (:state ch6)
                                     {:nonce nonce6 :network-uri net-uri :holder-pubkey other-pk
@@ -219,7 +220,7 @@
           ;; 7. Non-integer cap (Lumen L1) -> fail closed :invalid-spend-dac-cap (no ClassCastException)
                       ch7 (faucet/issue-faucet-challenge (:state res-over-cap) {:network-uri net-uri} (+ now-ms 6000))
                       nonce7 (get-in ch7 [:challenge :nonce])
-                      pop7 (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce7 other-pk)
+                      pop7 (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce7 other-pk)
                       res-non-int-cap (faucet/reduce-faucet-spend-dac-issue
                                        (:state ch7)
                                        {:nonce nonce7 :network-uri net-uri :holder-pubkey other-pk
@@ -293,7 +294,7 @@
                             :treasury-privkey (:private faucet-kp)
                             :trusted-root-fingerprints #{(:trusted-root-fingerprint att-bundle)}})
                       ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri :nonce nonce1} now-ms)
-                      pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
+                      pop1 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
                       res1 (faucet/reduce-faucet-spend-dac-issue
                             (:state ch1)
                             {:nonce nonce1
@@ -314,7 +315,7 @@
                                     :hw-pubkey hw-pk
                                     :hw-privkey (:private hw-kp)
                                     :cred-id (fressian/utf8->bytes (str "cred-2-" seed-int))})
-                      pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
+                      pop2 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
                       res2 (faucet/reduce-faucet-spend-dac-issue
                             (update (:state ch2) :trusted-root-fingerprints conj (:trusted-root-fingerprint att-bundle2))
                             {:nonce nonce2
@@ -360,7 +361,7 @@
         (let [base-url (str "http://127.0.0.1:" (:port srv-disabled))
               ch-resp (http-get-json (str base-url "/faucet/v1/challenge"))
               nonce (get-in ch-resp [:body "challenge" "nonce"])
-              pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
+              pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
               resp (http-post-json (str base-url "/faucet/v1/spend-dac")
                                    {"nonce" nonce
                                     "holder_pubkey" holder-pk
@@ -388,7 +389,7 @@
           (let [base-url (str "http://127.0.0.1:" (:port srv-enabled))
                 ch-resp (http-get-json (str base-url "/faucet/v1/challenge"))
                 nonce (get-in ch-resp [:body "challenge" "nonce"])
-                pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
+                pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
                 resp (http-post-json (str base-url "/faucet/v1/spend-dac")
                                      {"nonce" nonce
                                       "holder_pubkey" holder-pk

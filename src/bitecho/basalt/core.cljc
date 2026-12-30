@@ -11,26 +11,19 @@
 
 ;; Re-export portable byte helpers for backward compatibility
 (def ^{:doc "Returns true if x is a raw byte array (byte[] on JVM, Uint8Array on JS)."} bytes? fressian/bytes?)
-(def ^{:doc "Returns the length in bytes of x."} count-bytes fressian/count-bytes)
-(def ^{:doc "Encodes a string to UTF-8 bytes."} utf8->bytes fressian/utf8->bytes)
-(def ^{:doc "Decodes UTF-8 bytes to a string."} bytes->utf8 fressian/bytes->utf8)
 (def ^{:doc "Converts a byte array / Uint8Array to a lowercase hex string."} bytes->hex fressian/bytes->hex)
 (def ^{:doc "Converts a hex string to a byte array / Uint8Array."} hex->bytes fressian/hex->bytes)
-(def ^{:doc "Checks byte equality between two byte arrays."} byte-array-equals? fressian/byte-array-equals?)
-(def ^{:doc "Lexicographical unsigned comparison of two byte arrays."} byte-array-compare fressian/byte-array-compare)
-
-(def concat-bytes "Re-export of `fressian/concat-bytes`." fressian/concat-bytes)
 
 (defn make-peer
   "Creates a Peer record given IP, port, and a public key byte array.
    Calculates the deterministic SHA-256 hash of IP:PORT:PUBKEY to uniquely identify the peer.
    Age defaults to 0."
   [ip port pubkey]
-  (let [ip-bytes (utf8->bytes (str ip))
-        port-bytes (utf8->bytes (str port))
+  (let [ip-bytes (fressian/utf8->bytes (str ip))
+        port-bytes (fressian/utf8->bytes (str port))
         pub-bytes (if (string? pubkey) (hex->bytes pubkey) pubkey)
-        sep (utf8->bytes "|")
-        hash-input (concat-bytes (concat-bytes (concat-bytes (concat-bytes ip-bytes sep) port-bytes) sep) pub-bytes)]
+        sep (fressian/utf8->bytes "|")
+        hash-input (fressian/concat-bytes (fressian/concat-bytes (fressian/concat-bytes (fressian/concat-bytes ip-bytes sep) port-bytes) sep) pub-bytes)]
     (->Peer ip port (bytes->hex pub-bytes) (bytes->hex (crypto/sha256 hash-input)))))
 
 (defn derive-slot-seed
@@ -38,10 +31,10 @@
    Returns the 64-character lowercase hex string representation.
    Supports epoch-entropy and node-pubkey as either string or byte array."
   [epoch-entropy node-pubkey slot-idx]
-  (let [e-bytes (if (bytes? epoch-entropy) epoch-entropy (utf8->bytes (str epoch-entropy)))
-        p-bytes (if (bytes? node-pubkey) node-pubkey (utf8->bytes (str node-pubkey)))
-        s-bytes (utf8->bytes (str slot-idx))
-        input (concat-bytes (concat-bytes e-bytes p-bytes) s-bytes)]
+  (let [e-bytes (if (bytes? epoch-entropy) epoch-entropy (fressian/utf8->bytes (str epoch-entropy)))
+        p-bytes (if (bytes? node-pubkey) node-pubkey (fressian/utf8->bytes (str node-pubkey)))
+        s-bytes (fressian/utf8->bytes (str slot-idx))
+        input (fressian/concat-bytes (fressian/concat-bytes e-bytes p-bytes) s-bytes)]
     (bytes->hex (crypto/sha256 input))))
 
 (defn rank
@@ -50,9 +43,9 @@
    and returns the hex string representation.
    Supports slot seed and peer-hash as either string or byte array."
   [seed peer-hash]
-  (let [seed-bytes (if (bytes? seed) seed (utf8->bytes (str seed)))
-        hash-bytes (if (bytes? peer-hash) peer-hash (utf8->bytes (str peer-hash)))
-        input (concat-bytes seed-bytes hash-bytes)]
+  (let [seed-bytes (if (bytes? seed) seed (fressian/utf8->bytes (str seed)))
+        hash-bytes (if (bytes? peer-hash) peer-hash (fressian/utf8->bytes (str peer-hash)))
+        input (fressian/concat-bytes seed-bytes hash-bytes)]
     (bytes->hex (crypto/sha256 input))))
 
 (defn update-view

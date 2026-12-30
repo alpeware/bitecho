@@ -7,13 +7,12 @@
      `:handle-wire-payload`, `:init-light-state-fn`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
-            [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
-            [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.shell.bootstrap-codec :as boot-codec]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -183,21 +182,9 @@
 ;; Authority-Signed Bootstrap & Domain Discovery (Milestone 12 - Step 12B)
 ;; -----------------------------------------------------------------------------
 
-(def normalize-nodes-for-bootstrap
-  "Delegates to canonical `bitecho.core.infra/normalize-nodes-for-bootstrap` (BIP-059-S5 §5.7)."
-  core-infra/normalize-nodes-for-bootstrap)
-
-(def canonical-bootstrap-payload
-  "Delegates to canonical `bitecho.core.infra/canonical-bootstrap-payload` (BIP-059-S5 §5.7)."
-  core-infra/canonical-bootstrap-payload)
-
-(def sign-bootstrap-descriptor
-  "Delegates to canonical `bitecho.core.infra/sign-bootstrap-descriptor` (BIP-059-S5 §5.7)."
-  core-infra/sign-bootstrap-descriptor)
-
 (def verify-bootstrap-descriptor
   "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
-  core-infra/verify-bootstrap-descriptor)
+  boot-codec/verify-bootstrap-descriptor)
 
 (defn- parse-single-node-txt-block-pure
   "Extracts a validator node map from a text block starting with 'Node: <id>' in pure .cljc."
@@ -243,7 +230,7 @@
                        (contains? desc :economy-enabled?) (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc))))
                        (:burn-floor desc) (conj (str "Burn Floor: " (:burn-floor desc)))
                        (:min-signaling-burn desc) (conj (str "Min Signaling Burn: " (:min-signaling-burn desc))))
-        norm-nodes (normalize-nodes-for-bootstrap (:nodes desc))
+        norm-nodes (boot-codec/normalize-nodes-for-bootstrap (:nodes desc))
         node-blocks (map (fn [n]
                            (str "Node: " (:node-id n) "\n"
                                 "Cluster Address: " (:ip n) ":" (:port n) "\n"
@@ -347,14 +334,6 @@
 ;; -----------------------------------------------------------------------------
 ;; Rendezvous Subnet Advertisements
 ;; -----------------------------------------------------------------------------
-
-(def build-subnet-advertisement
-  "Constructs and signs an authority rendezvous advertisement for a subnet."
-  rendezvous/build-subnet-advertisement)
-
-(def parse-subnet-advertisement
-  "Validates structure and signature of a rendezvous subnet advertisement map."
-  rendezvous/parse-subnet-advertisement)
 
 ;; -----------------------------------------------------------------------------
 ;; Human Anchor State & Command Reducer (Folded from bitecho.anchor.core in D31)
@@ -500,9 +479,6 @@
                (assoc event :logged-at (or (:epoch state) 0)))
     state))
 
-(def revoke-agent-dac
-  "Delegates to `hub-econ/revoke-agent-dac`."
-  hub-econ/revoke-agent-dac)
 (def ^:private anchor-extra-secret-keys
   "Anchor-specific persistence-forbidden keys beyond `common/secret-key-names`
    (`Axiom 2908 L1` / `Axiom 2912 L2`)."

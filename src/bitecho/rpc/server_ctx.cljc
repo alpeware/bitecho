@@ -189,7 +189,7 @@
             sid service-gw/native-datalog-service-id
             svc (registry/lookup-service (:registry pgw) sid)
             eff-req-id (or req-id (str "dl-" now-ms))
-            ch-meta (service-gw/resolve-local-channel-meta
+            ch-meta (pipeline/resolve-local-channel-meta
                      subnet-st ch-id cur-ep
                      (cond-> {:sender sender :settlement-mode (:settlement-mode svc) :require-explicit-holder? true}
                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
@@ -661,7 +661,7 @@
                                      {:ok? false :error :rpc-wal-write-failed
                                       :diagnose (or (:diagnose cwr) (diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
                   gw-adm (when (and has-gw? (or gw-payment gw-grant))
-                           (let [norm-pm (when gw-payment (service-gw/normalize-wire-payment gw-payment))
+                           (let [norm-pm (when gw-payment (pipeline/normalize-wire-payment gw-payment))
                                  ar (step-ledger!
                                      {:op :admit-gateway :node-role eff-role :subnet-st subnet-st :subnet sid-default
                                       :cur-ep cur-ep-gw :now-ms now-ms :sender (:sender auth-ctx) :req-id (:req-id auth-ctx)

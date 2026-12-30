@@ -1308,19 +1308,8 @@
 ;; =============================================================================
 
 (def ^:private bytes? fressian/bytes?)
-(def long0 "Re-export of `schema/long0`." schema/long0)
-(def non-blank-str? "Re-export of `schema/non-blank-str?`." schema/non-blank-str?)
 
-(def normalize-hex "Re-export of `schema/normalize-hex`." schema/normalize-hex)
-
-(def ^:private valid-cid-64? chunk-const/cid64?)
-(def ^:private manifest-cid-keys chunk-const/manifest-cid-keys)
-
-(def sha256-hex "Re-export of `crypto/sha256-hex`." crypto/sha256-hex)
-
-(defn- norm-cid-val [v] (or (normalize-hex v) (str v)))
-
-(def ^:private extract-manifest-cids chunk-const/extract-manifest-cids)
+(defn- norm-cid-val [v] (or (schema/normalize-hex v) (str v)))
 
 (defn- manifest-cids-consistent?
   "G-E (`E1` / `Nexus 2745`): Ensures top-level `:*manifest-cid` values match signed `:artifacts`."
@@ -1328,7 +1317,7 @@
   (let [arts (:artifacts m)]
     (or (not (map? arts))
         (every? (fn [[k v]] (let [a (get arts k)] (or (nil? a) (= v (norm-cid-val a)))))
-                (extract-manifest-cids m)))))
+                (chunk-const/extract-manifest-cids m)))))
 
 (defn- sorted-map-keys-in [m ks]
   (reduce (fn [acc k] (if-let [v (get m k)] (assoc acc k (into (sorted-map) v)) acc)) {} ks))
@@ -1337,19 +1326,19 @@
   "Normalizes a per-network config pointer manifest map (excluding `:signature`) for deterministic signing.
    G-E (`E1`): Role manifest CIDs (`:light-node-manifest-cid`, etc.) are folded into signed `:artifacts`."
   [pointer-map]
-  (let [tm (extract-manifest-cids pointer-map)
+  (let [tm (chunk-const/extract-manifest-cids pointer-map)
         arts (when (or (:artifacts pointer-map) (seq tm))
                (into (sorted-map) (merge tm (:artifacts pointer-map))))]
     (cond-> (merge {:network (str (or (:network pointer-map) "devnet"))
                     :seq (long (or (:seq pointer-map) 1))
-                    :activate-at-epoch (long0 (:activate-at-epoch pointer-map))
+                    :activate-at-epoch (schema/long0 (:activate-at-epoch pointer-map))
                     :code-target-cid (str (or (:code-target-cid pointer-map) ""))
                     :domains (into (sorted-map) (or (:domains pointer-map) {}))
                     :policy-theta (into (sorted-map) (or (:policy-theta pointer-map) {}))
-                    :author-pubkey (or (normalize-hex (:author-pubkey pointer-map)) "")}
+                    :author-pubkey (or (schema/normalize-hex (:author-pubkey pointer-map)) "")}
                    (sorted-map-keys-in pointer-map [:node-runtimes :host-target]))
       arts (assoc :artifacts arts)
-      (:system-merkle-root pointer-map) (assoc :system-merkle-root (or (normalize-hex (:system-merkle-root pointer-map)) "")))))
+      (:system-merkle-root pointer-map) (assoc :system-merkle-root (or (schema/normalize-hex (:system-merkle-root pointer-map)) "")))))
 
 (defn canonical-config-pointer-signing-payload
   "Domain-separated canonical payload for signing a config pointer."
@@ -1365,9 +1354,9 @@
   (let [canon (canonical-config-pointer-map pointer-map)
         sig (crypto/sign-canonical authority-privkey (canonical-config-pointer-signing-payload canon))
         sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
-    (merge (select-keys (:artifacts canon) manifest-cid-keys)
+    (merge (select-keys (:artifacts canon) chunk-const/manifest-cid-keys)
            (into {} (filter (comp some? val)) (select-keys pointer-map sign-extra-keys))
-           (assoc canon :config-hash (sha256-hex canon) :signature sig-hex))))
+           (assoc canon :config-hash (crypto/sha256-hex canon) :signature sig-hex))))
 
 (def ^:private min-safe-long #?(:clj Long/MIN_VALUE :cljs -9007199254740991))
 (def ^:private max-safe-long #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
@@ -1381,8 +1370,6 @@
 (defn- valid-int-or-nil?
   [x]
   (or (nil? x) (valid-long? x)))
-
-(def safe-long "Re-export of `schema/safe-long`." schema/safe-long)
 
 (defn- url-path-only
   "Extracts only the case-sensitive URL path component (stripping scheme/authority, protocol-relative
@@ -1402,7 +1389,7 @@
   [ch]
   (let [k (cond
             (keyword? ch) ch
-            (non-blank-str? ch) (keyword (str/lower-case (str/trim ch)))
+            (schema/non-blank-str? ch) (keyword (str/lower-case (str/trim ch)))
             :else nil)]
     (when (contains? #{:canary :active :root} k) k)))
 
@@ -1426,18 +1413,18 @@
    (required-deploy-threshold state nil))
   ([state _cur-ep]
    (if (= :canary (deploy-channel-for-state state))
-     (max 1 (safe-long (:canary-quorum-threshold state) 1))
-     (max 2 (safe-long (:active-quorum-threshold state) 2)))))
+     (max 1 (schema/safe-long (:canary-quorum-threshold state) 1))
+     (max 2 (schema/safe-long (:active-quorum-threshold state) 2)))))
 
 (defn canonical-crl-signing-payload
   "Canonical signing tuple for a deploy-authority CRL + monotonic floor update."
   [crl]
   ["bitecho-deploy-crl-v1"
-   (safe-long (:crl-seq crl) 0)
-   (normalize-hex (:author-pubkey crl))
-   (vec (sort (keep normalize-hex (or (:revoked crl) #{}))))
-   (safe-long (:min-config-seq crl) 0)
-   (safe-long (:effective-epoch crl) 0)])
+   (schema/safe-long (:crl-seq crl) 0)
+   (schema/normalize-hex (:author-pubkey crl))
+   (vec (sort (keep schema/normalize-hex (or (:revoked crl) #{}))))
+   (schema/safe-long (:min-config-seq crl) 0)
+   (schema/safe-long (:effective-epoch crl) 0)])
 
 (def ^:private pqc-deploy-algs
   #{:mldsa65 :multisig-mldsa65 :hybrid-ed25519-mldsa65})
@@ -1474,7 +1461,7 @@
       {:ok? false :error :revoked-deploy-authority}
 
       (map? principal-proofs)
-      (let [revoked-present? (some (fn [[k _]] (contains? revoked (normalize-hex k))) principal-proofs)
+      (let [revoked-present? (some (fn [[k _]] (contains? revoked (schema/normalize-hex k))) principal-proofs)
             nested-multisig? (some (fn [[_ pf]] (multisig-proof-shape? pf)) principal-proofs)
             ver (principal/verify-threshold
                  trusted payload-bytes principal-proofs required-thresh
@@ -1505,7 +1492,7 @@
                                 (:member-proofs principal-proof))
                 revoked-member? (boolean (and (sequential? member-proofs)
                                               (some #(and (map? %)
-                                                          (contains? revoked (normalize-hex (:principal-id %))))
+                                                          (contains? revoked (schema/normalize-hex (:principal-id %))))
                                                     member-proofs)))]
             (if revoked-member?
               {:ok? false :error :revoked-deploy-authority}
@@ -1513,7 +1500,7 @@
                          author payload-bytes principal-proof dsa-prov
                          {:context :pointer :allow-v0? false})
                     alg (:signer-alg ver)
-                    ms-thresh (safe-long raw-ms-thresh 1)
+                    ms-thresh (schema/safe-long raw-ms-thresh 1)
                     effective-thresh (if (= :multisig-mldsa65 alg) ms-thresh 1)]
                 (cond
                   (not (true? (:ok? ver)))
@@ -1540,14 +1527,14 @@
 (defn effective-revoked-authorities
   "Returns the merged set of normalized revoked deploy authority hex keys from `state`."
   [state]
-  (into #{} (keep normalize-hex
+  (into #{} (keep schema/normalize-hex
                   (mapcat safe-seq-or-set
                           [(:revoked-deploy-authorities state)
                            (get-in state [:config :revoked-deploy-authorities])]))))
 
 (defn- effective-min-config-seq-floor
   [state]
-  (apply max (map #(safe-long % 0) [(:min-config-seq-floor state) (get-in state [:config :min-config-seq-floor])])))
+  (apply max (map #(schema/safe-long % 0) [(:min-config-seq-floor state) (get-in state [:config :min-config-seq-floor])])))
 
 (defn- uniform-sortable-map-or-nil?
   [m]
@@ -1564,7 +1551,7 @@
        (every? #(uniform-sortable-map-or-nil? (get m %))
                [:domains :policy-theta :node-runtimes :artifacts :host-target])
        (or (nil? (:artifacts m))
-           (empty? (extract-manifest-cids m))
+           (empty? (chunk-const/extract-manifest-cids m))
            (every? keyword? (keys (:artifacts m))))))
 
 (defn verify-config-pointer
@@ -1587,14 +1574,14 @@
      :else
      (let [canon (canonical-config-pointer-map pointer-map)
            author (:author-pubkey canon)
-           trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
-                                                (get-in state [:config :trusted-deploy-authorities])
-                                                [])))
+           trusted (set (keep schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                       (get-in state [:config :trusted-deploy-authorities])
+                                                       [])))
            revoked (effective-revoked-authorities state)
            check-seq? (not (false? (:check-seq? opts)))
-           cur-seq (safe-long (:active-config-seq state) 0)
+           cur-seq (schema/safe-long (:active-config-seq state) 0)
            floor-seq (effective-min-config-seq-floor state)
-           ptr-seq (safe-long (:seq canon) 0)
+           ptr-seq (schema/safe-long (:seq canon) 0)
            seq-ok? (or (not check-seq?) (> ptr-seq cur-seq))
            floor-ok? (>= ptr-seq floor-seq)
            req-thresh (required-deploy-threshold state)
@@ -1619,8 +1606,8 @@
          {:ok? true
           :signers (:signers auth-res)
           :pointer (cond-> (assoc canon
-                                  :config-hash (or (:config-hash pointer-map) (sha256-hex canon)))
-                     (:signature pointer-map) (assoc :signature (normalize-hex (:signature pointer-map)))
+                                  :config-hash (or (:config-hash pointer-map) (crypto/sha256-hex canon)))
+                     (:signature pointer-map) (assoc :signature (schema/normalize-hex (:signature pointer-map)))
                      (:principal-proof pointer-map) (assoc :principal-proof (:principal-proof pointer-map))
                      (:principal-proofs pointer-map) (assoc :principal-proofs (:principal-proofs pointer-map)))})))))
 
@@ -1645,15 +1632,15 @@
   ([state crl opts]
    (if-not (valid-crl-shape? crl)
      {:ok? false :error :malformed-crl}
-     (let [cur-crl-seq (safe-long (:crl-seq state) 0)
+     (let [cur-crl-seq (schema/safe-long (:crl-seq state) 0)
            next-crl-seq (long (:crl-seq crl))
            eff-ep (:effective-epoch crl)
            cur-ep (or (:current-epoch opts) (:current-epoch state) (:epoch state))
-           trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
-                                                (get-in state [:config :trusted-deploy-authorities])
-                                                [])))
+           trusted (set (keep schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                       (get-in state [:config :trusted-deploy-authorities])
+                                                       [])))
            revoked (effective-revoked-authorities state)
-           author (normalize-hex (:author-pubkey crl))
+           author (schema/normalize-hex (:author-pubkey crl))
            req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
            payload-obj (canonical-crl-signing-payload crl)
            payload-bytes (crypto/canonical-signing-bytes payload-obj)
@@ -1676,14 +1663,14 @@
          auth-res
 
          :else
-         (let [new-revoked (into revoked (keep normalize-hex (or (:revoked crl) #{})))
+         (let [new-revoked (into revoked (keep schema/normalize-hex (or (:revoked crl) #{})))
                remaining-trusted (remove #(contains? new-revoked %) trusted)
                raw-algs (merge (when (map? (get-in state [:config :trusted-deploy-authority-algs]))
                                  (get-in state [:config :trusted-deploy-authority-algs]))
                                (when (map? (:trusted-deploy-authority-algs state))
                                  (:trusted-deploy-authority-algs state)))
                auth-algs (into {} (keep (fn [[k v]]
-                                          (when-let [nk (normalize-hex k)]
+                                          (when-let [nk (schema/normalize-hex k)]
                                             [nk (if (keyword? v) v (when (string? v) (keyword (str/lower-case (str/trim v)))))])))
                                raw-algs)
                ms-desc (when (and (map? (:principal-proof crl))
@@ -1692,10 +1679,10 @@
                verified-ms-members (when (and (some? ms-desc)
                                               (sequential? (:member-proofs (:principal-proof crl))))
                                      (into #{}
-                                           (keep #(when (map? %) (normalize-hex (:principal-id %))))
+                                           (keep #(when (map? %) (schema/normalize-hex (:principal-id %))))
                                            (:member-proofs (:principal-proof crl))))
                verified-pqc (into #{}
-                                  (keep normalize-hex)
+                                  (keep schema/normalize-hex)
                                   (concat (safe-seq-or-set (:verified-pqc-deploy-authorities state))
                                           (safe-seq-or-set (:signers auth-res))
                                           verified-ms-members))
@@ -1706,10 +1693,10 @@
                                                     (not= :ed25519 (get auth-algs id))))
                                              remaining-trusted)
                ms-members (when (map? ms-desc) (:members ms-desc))
-               ms-thresh (when (map? ms-desc) (safe-long (:threshold ms-desc) 1))
+               ms-thresh (when (map? ms-desc) (schema/safe-long (:threshold ms-desc) 1))
                surviving-ms-members (when (sequential? ms-members)
                                       (count (filter (fn [m]
-                                                       (let [mid (normalize-hex (if (map? m) (:principal-id m) m))]
+                                                       (let [mid (schema/normalize-hex (if (map? m) (:principal-id m) m))]
                                                          (and mid
                                                               (not (contains? new-revoked mid))
                                                               (contains? known-pqc mid)
@@ -1729,10 +1716,10 @@
                                   (and (not has-surviving-0x04?)
                                        (< (count surviving-pqc-trusted) req-thresh)))
                cur-floor (effective-min-config-seq-floor state)
-               req-floor (safe-long (:min-config-seq crl) 0)
+               req-floor (schema/safe-long (:min-config-seq crl) 0)
                base-seq (max 0
-                             (safe-long (:active-config-seq state) 0)
-                             (safe-long (:last-applied-seq state) 0)
+                             (schema/safe-long (:active-config-seq state) 0)
+                             (schema/safe-long (:last-applied-seq state) 0)
                              cur-floor)
                raw-max-jump (or (:max-config-seq-floor-jump state)
                                 (get-in state [:config :max-config-seq-floor-jump]))
@@ -1766,7 +1753,7 @@
   "Pure Sans-IO projection of irreversible updater CRL/floor state for atomic persistence across restarts."
   [state]
   {:schema "bitecho.updater-policy/v1"
-   :crl-seq (safe-long (:crl-seq state) 0)
+   :crl-seq (schema/safe-long (:crl-seq state) 0)
    :min-config-seq-floor (effective-min-config-seq-floor state)
    :revoked-deploy-authorities (vec (sort (effective-revoked-authorities state)))})
 
@@ -1796,7 +1783,7 @@
         (cond-> {:crl-seq (if valid-crl-seq? (max 0 (long (:crl-seq m))) 0)
                  :min-config-seq-floor (if valid-floor? (max 0 (long (:min-config-seq-floor m))) 0)
                  :revoked-deploy-authorities (if valid-revoked?
-                                               (into #{} (keep normalize-hex (:revoked-deploy-authorities m)))
+                                               (into #{} (keep schema/normalize-hex (:revoked-deploy-authorities m)))
                                                #{})}
           (seq corrupt) (assoc :corrupt-fields corrupt))))))
 
@@ -1868,7 +1855,7 @@
   [pointer-map artifact-role]
   (when (map? pointer-map)
     (let [rk (get role-target-cid-keys (keyword (or artifact-role :light-node)) :code-target-cid)]
-      (some #(normalize-hex (get pointer-map %)) [rk :code-target-cid :target-cid]))))
+      (some #(schema/normalize-hex (get pointer-map %)) [rk :code-target-cid :target-cid]))))
 
 (defn resolve-bundle-manifest-cid
   "Selects the optional role-specific BIP-017a chunk manifest CID (`:light-node-manifest-cid`,
@@ -1890,7 +1877,7 @@
    to a lowercase trimmed string so cross-relay `Range` failover (`ns1 -> ns2`) never
    false-rejects identical content-addressed chunks."
   [etag]
-  (when (non-blank-str? etag)
+  (when (schema/non-blank-str? etag)
     (let [clean (-> etag str/trim (str/replace #"(?i)^W/\s*" "") (str/replace #"^\"(.*)\"$" "$1") str/trim str/lower-case)]
       (when-not (str/blank? clean) clean))))
 
@@ -1898,7 +1885,7 @@
   "Parses an HTTP `Content-Range: bytes S-E/T` header into `{:start S :end E :total-bytes T}`.
    Returns nil when malformed or out of bounds."
   [header-val]
-  (when (non-blank-str? header-val)
+  (when (schema/non-blank-str? header-val)
     (when-let [[_ & nums] (re-matches #"(?i)\s*bytes\s+(\d+)-(\d+)/(\d+)\s*" (str/trim header-val))]
       (let [[s e t] (mapv #(#?(:clj Long/parseLong :cljs js/parseInt) % #?@(:cljs [10])) nums)]
         (when (and (>= s 0) (>= e s) (> t 0) (< e t))
@@ -1914,7 +1901,7 @@
 (defn build-blob-fetch-url
   "Derives the HTTPS `/artifact/v1/blob/<cid>` fetch URL from a pointer URL and verified CID."
   [pointer-url cid]
-  (let [norm-cid (normalize-hex cid)
+  (let [norm-cid (schema/normalize-hex cid)
         raw-url (str/trim (str (or pointer-url "")))]
     (when (and norm-cid (not (str/blank? raw-url)))
       (let [origin (or (extract-url-origin raw-url) "https://bitecho.org")]
@@ -1924,7 +1911,7 @@
   "Derives a deduplicated ordered vector of `/artifact/v1/blob/<cid>` URLs starting
    with the `pointer-url` origin followed by `relay-origins` (`ns1..ns3`)."
   [pointer-url relay-origins cid]
-  (let [norm-cid (normalize-hex cid)]
+  (let [norm-cid (schema/normalize-hex cid)]
     (if-not norm-cid
       []
       (let [ptr-origin (extract-url-origin pointer-url)
@@ -1955,7 +1942,7 @@
   "Size-scaled total mesh fetch ceiling (BIP-021 §2.6.2, tuned for DTLS-in-CONNECT):
    `clamp(30000, 120000, 10000 + ceil(size_MiB) * 10000)`."
   [size-bytes]
-  (let [bytes-val (max 0 (long0 size-bytes))
+  (let [bytes-val (max 0 (schema/long0 size-bytes))
         mib-ceil (if (zero? bytes-val)
                    1
                    (long (quot (+ bytes-val 1048575) 1048576)))
@@ -1999,8 +1986,8 @@
    (build-mesh-chunk-request cid offset length nil))
   ([cid offset length req-id]
    (cond-> {:type :artifact-blob-chunk-req
-            :cid (normalize-hex cid)
-            :offset (max 0 (long0 offset))
+            :cid (schema/normalize-hex cid)
+            :offset (max 0 (schema/long0 offset))
             :length (max 1 (min default-mesh-chunk-size-bytes (long (or length default-mesh-chunk-size-bytes))))}
      req-id (assoc :req-id (str req-id)))))
 
@@ -2009,9 +1996,9 @@
    Slices `[offset, offset+length)` capped at `192 KiB` using exact-sized compact copies
    (zero 64 KiB `Buffer.poolSize` slab pinning on Node.js)."
   [blob-bytes req]
-  (let [cid (normalize-hex (:cid req))
+  (let [cid (schema/normalize-hex (:cid req))
         req-id (:req-id req)
-        offset (long0 (:offset req))
+        offset (schema/long0 (:offset req))
         req-len (max 1 (min default-mesh-chunk-size-bytes (long (or (:length req) default-mesh-chunk-size-bytes))))]
     (if-not (and blob-bytes (bytes? blob-bytes))
       (cond-> {:type :artifact-blob-chunk-res
@@ -2045,7 +2032,7 @@
   "Initializes pure client-side BIP-017a mesh chunk reassembly state."
   ([cid] (init-mesh-chunk-assembly cid default-mesh-chunk-size-bytes))
   ([cid chunk-size-bytes]
-   {:cid (normalize-hex cid)
+   {:cid (schema/normalize-hex cid)
     :chunk-size (max 1 (min default-mesh-chunk-size-bytes (long (or chunk-size-bytes default-mesh-chunk-size-bytes))))
     :next-offset 0
     :total-bytes nil
@@ -2061,7 +2048,7 @@
    Verifies `SHA-256 == cid` upon EOF, failing closed with `:mesh-cid-mismatch` on Byzantine peers."
   [asm resp]
   (let [expected-cid (:cid asm)
-        resp-cid (normalize-hex (:cid resp))]
+        resp-cid (schema/normalize-hex (:cid resp))]
     (cond
       (not (map? resp))
       {:done? true :ok? false :error :malformed-chunk-response :state (assoc asm :done? true :error :malformed-chunk-response)}
@@ -2104,7 +2091,7 @@
                             :chunk-idx next-idx)]
             (if (or (true? (:eof? resp)) (>= next-off total))
               (let [full-bytes (concat-byte-chunks next-chunks total)
-                    actual-cid (sha256-hex full-bytes)]
+                    actual-cid (crypto/sha256-hex full-bytes)]
                 (if (= actual-cid expected-cid)
                   {:done? true :ok? true :cid expected-cid :bytes full-bytes :state (assoc asm1 :done? true)}
                   {:done? true :ok? false :error :mesh-cid-mismatch :state (assoc asm1 :done? true :error :mesh-cid-mismatch)}))
@@ -2177,15 +2164,15 @@
            deploy-grace-until-epoch max-config-seq-floor-jump
            active-quorum-threshold canary-quorum-threshold
            revoked-deploy-authorities min-config-seq-floor crl-seq persisted-policy]}]
-  (let [init-seq (safe-long (or last-applied-seq active-config-seq) 0)
+  (let [init-seq (schema/safe-long (or last-applied-seq active-config-seq) 0)
         pol (parse-persisted-updater-policy persisted-policy)
         pol-corrupt? (boolean (or (seq (:corrupt-fields persisted-policy))
                                   (seq (:corrupt-fields pol))
                                   (and (some? persisted-policy) (nil? pol))))
-        eff-crl-seq (max (safe-long crl-seq 0) (safe-long (:crl-seq pol) 0))
-        eff-floor (max (safe-long min-config-seq-floor 0) (safe-long (:min-config-seq-floor pol) 0))
+        eff-crl-seq (max (schema/safe-long crl-seq 0) (schema/safe-long (:crl-seq pol) 0))
+        eff-floor (max (schema/safe-long min-config-seq-floor 0) (schema/safe-long (:min-config-seq-floor pol) 0))
         eff-revoked (into #{}
-                          (keep normalize-hex
+                          (keep schema/normalize-hex
                                 (concat (safe-seq-or-set revoked-deploy-authorities)
                                         (safe-seq-or-set (:revoked-deploy-authorities pol)))))]
     (cond-> {:node-id (str (or node-id "light-node"))
@@ -2193,16 +2180,16 @@
              :phase :watching
              :generation 1
              :current-version (str (or current-version config/version))
-             :current-cid (normalize-hex current-cid)
+             :current-cid (schema/normalize-hex current-cid)
              :lkg-version (str (or current-version config/version))
-             :lkg-cid (normalize-hex current-cid)
-             :pinned-version (when (non-blank-str? pinned-version)
+             :lkg-cid (schema/normalize-hex current-cid)
+             :pinned-version (when (schema/non-blank-str? pinned-version)
                                (str/trim pinned-version))
-             :proxy-url (when (non-blank-str? proxy-url)
+             :proxy-url (when (schema/non-blank-str? proxy-url)
                           (str/trim proxy-url))
-             :pointer-url (when (non-blank-str? pointer-url)
+             :pointer-url (when (schema/non-blank-str? pointer-url)
                             (str/trim pointer-url))
-             :crl-url (when (non-blank-str? crl-url)
+             :crl-url (when (schema/non-blank-str? crl-url)
                         (str/trim crl-url))
              :deploy-channel (normalize-deploy-channel deploy-channel)
              :require-pqc-identity? (boolean require-pqc-identity?)
@@ -2217,15 +2204,15 @@
                                                        :backoff-max-ms backoff-max-ms
                                                        :range-chunk-bytes range-chunk-bytes
                                                        :urls []})
-             :poll-interval-ms (max 5000 (safe-long poll-interval-ms 60000))
+             :poll-interval-ms (max 5000 (schema/safe-long poll-interval-ms 60000))
              :active-config-seq init-seq
              :last-applied-seq init-seq
              :min-config-seq-floor eff-floor
              :crl-seq eff-crl-seq
              :revoked-deploy-authorities eff-revoked
              :pending-update nil
-             :quarantined-cids (set (keep normalize-hex (or quarantined-cids #{})))
-             :trusted-deploy-authorities (set (keep normalize-hex (or trusted-deploy-authorities #{})))
+             :quarantined-cids (set (keep schema/normalize-hex (or quarantined-cids #{})))
+             :trusted-deploy-authorities (set (keep schema/normalize-hex (or trusted-deploy-authorities #{})))
              :next-obs-seq 1
              :dropped 0
              :last-error (when pol-corrupt? :persisted-updater-policy-corrupt)
@@ -2251,8 +2238,8 @@
       :record {:schema "bitecho-obs-record-v1"
                :node-id (:node-id st)
                :seq obs-seq
-               :head-epoch (long0 epoch)
-               :finalized-epoch (long0 epoch)
+               :head-epoch (schema/long0 epoch)
+               :finalized-epoch (schema/long0 epoch)
                :step :light-node-auto-update
                :level (if (contains? #{:refused :rolled-back} transition) :warn :info)
                :duration-ms 0
@@ -2299,25 +2286,25 @@
   (when (and bs (bytes? bs))
     (when-let [parsed (chunk-const/try-parse-chunk-manifest-bytes bs)]
       (let [m (:manifest parsed)
-            total-sha (normalize-hex (or (get m "total_sha256") (:total-sha256 m)))
+            total-sha (schema/normalize-hex (or (get m "total_sha256") (:total-sha256 m)))
             total-bytes (long (or (get m "total_bytes") (:total-bytes m) 0))
             raw-chunks (vec (or (get m "chunks") (:chunks m) []))
             norm-chunks (mapv (fn [c]
                                 {:index (long (or (get c "index") (:index c) -1))
                                  :size (long (or (get c "size") (:size c) 0))
-                                 :cid (normalize-hex (or (get c "cid") (:cid c)))})
+                                 :cid (schema/normalize-hex (or (get c "cid") (:cid c)))})
                               raw-chunks)
             chunk-sum (reduce + 0 (map :size norm-chunks))
             chunks-ok? (and (pos? (count norm-chunks))
                             (<= (count norm-chunks) max-manifest-update-chunks)
                             (every? (fn [[idx c]]
                                       (and (= idx (:index c))
-                                           (valid-cid-64? (:cid c))
+                                           (chunk-const/cid64? (:cid c))
                                            (pos? (:size c))
                                            (<= (:size c) chunk-const/max-chunk-bytes)))
                                     (map-indexed vector norm-chunks)))]
         (cond
-          (not= total-sha (normalize-hex expected-total-cid))
+          (not= total-sha (schema/normalize-hex expected-total-cid))
           {:manifest? true :ok? false :error :manifest-total-sha256-mismatch
            :expected-cid expected-total-cid :manifest-total-sha256 total-sha}
 
@@ -2336,8 +2323,8 @@
           :else
           {:manifest? true
            :ok? true
-           :manifest-cid (sha256-hex bs)
-           :expected-total-cid (normalize-hex expected-total-cid)
+           :manifest-cid (crypto/sha256-hex bs)
+           :expected-total-cid (schema/normalize-hex expected-total-cid)
            :total-bytes total-bytes
            :chunks norm-chunks})))))
 
@@ -2470,7 +2457,7 @@
                (true? (:fetching-manifest-blob? pending))
                (true? (:manifest-preferred? pending))
                (not (:raw-fallback-attempted? pending))
-               (valid-cid-64? target-cid))
+               (chunk-const/cid64? target-cid))
           (let [next-gen (inc cur-gen)
                 raw-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)
                 fb-raw (assoc (reset-http-fallback state raw-urls) :attempt 1)
@@ -2504,7 +2491,7 @@
           (and (contains? #{:fetching-https :fetching-https-range} (:phase state))
                (not (:fetching-manifest-blob? pending))
                (not (:manifest-fallback-attempted? pending))
-               (valid-cid-64? man-cid))
+               (chunk-const/cid64? man-cid))
           (let [next-gen (inc cur-gen)
                 man-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) man-cid)
                 fb-man (assoc (reset-http-fallback state man-urls) :attempt 1)
@@ -2564,7 +2551,7 @@
   [state event]
   (let [cur-gen (long (:generation state 1))
         ev-gen (:generation event)
-        ep (safe-long (:epoch event) 0)]
+        ep (schema/safe-long (:epoch event) 0)]
     (if (and (valid-long? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:fx/type :fx/diagnose
                   :reason :stale-generation-callback
@@ -2626,7 +2613,7 @@
                 st' (record-light-diag state :update-poll-suppressed)]
             [st' [diag]])
           (let [crl-url (:crl-url state)]
-            (if (non-blank-str? crl-url)
+            (if (schema/non-blank-str? crl-url)
               [state [{:fx/type :fx/send :op :fetch-crl
                        :crl-url crl-url
                        :proxy-url (:proxy-url state)
@@ -2682,8 +2669,8 @@
                   (let [ptr-seq-raw (:seq ptr)
                         has-seq? (integer? ptr-seq-raw)
                         last-seq (long (or (:last-applied-seq state) (:active-config-seq state) 0))
-                        cur-cid (normalize-hex (:current-cid state))
-                        valid-cid? (valid-cid-64? target-cid)
+                        cur-cid (schema/normalize-hex (:current-cid state))
+                        valid-cid? (chunk-const/cid64? target-cid)
                         force-http? (or (true? (:force-http? state)) (true? (:force-http? event)))
                         mesh-connected? (and (not force-http?) (true? (:mesh-connected? event)))
                         size-bytes (long (or (:artifact-size-bytes ptr) (:size-bytes event) 0))
@@ -2694,7 +2681,7 @@
                                               manifest-cid (resolve-bundle-manifest-cid ptr (:artifact-role state))
                                               prefer-man? (and (not mesh-connected?)
                                                                (true? (:prefer-manifest-first? state))
-                                                               (valid-cid-64? manifest-cid)
+                                                               (chunk-const/cid64? manifest-cid)
                                                                (not= manifest-cid target-cid))
                                               init-cid (if prefer-man? manifest-cid target-cid)
                                               urls (build-blob-fetch-urls ptr-url (:relay-origins state) init-cid)
@@ -2840,7 +2827,7 @@
                 target-cid (:target-cid pending)
                 man-cid (:manifest-cid pending)
                 prefer-man? (and (true? (:prefer-manifest-first? state))
-                                 (valid-cid-64? man-cid)
+                                 (chunk-const/cid64? man-cid)
                                  (not= man-cid target-cid))
                 init-cid (if prefer-man? man-cid target-cid)
                 target-ver (:target-version pending)
@@ -2899,7 +2886,7 @@
                 base-ms (long (:backoff-base-ms fb 1000))
                 max-ms (long (:backoff-max-ms fb 8000))
                 aborted-mid-body? (true? (:aborted-mid-body? event))
-                received-bytes (long0 (:received-bytes event))
+                received-bytes (schema/long0 (:received-bytes event))
                 total-bytes (when (and (integer? (:total-bytes event))
                                        (pos? (long (:total-bytes event)))
                                        (<= (long (:total-bytes event)) max-mesh-bundle-bytes))
@@ -3009,7 +2996,7 @@
           (let [pending (:pending-update state)
                 target-cid (:target-cid pending)
                 target-ver (:target-version pending)
-                status (long0 (:status event))
+                status (schema/long0 (:status event))
                 fb (:http-fallback state)
                 urls (vec (or (seq (:urls fb))
                               (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)))
@@ -3019,7 +3006,7 @@
               ;; Origin ignored Range header and sent full 200 OK body
               (= 200 status)
               (let [bs (:bytes event)
-                    actual-cid (when (and bs (bytes? bs)) (sha256-hex bs))]
+                    actual-cid (when (and bs (bytes? bs)) (crypto/sha256-hex bs))]
                 (if (and target-cid actual-cid (= target-cid actual-cid))
                   (stage-verified-blob state ep cur-gen pending actual-cid bs)
                   (let [diag {:fx/type :fx/diagnose
@@ -3045,7 +3032,7 @@
                     norm-etag (normalize-etag-cid (:etag event))
                     prev-etag (normalize-etag-cid (:etag fb))
                     etag-conflict? (or (and prev-etag norm-etag (not= prev-etag norm-etag))
-                                       (and norm-etag (valid-cid-64? norm-etag) (not= norm-etag target-cid)))
+                                       (and norm-etag (chunk-const/cid64? norm-etag) (not= norm-etag target-cid)))
                     bounds-invalid? (or (not= start expected-off)
                                         (< end start)
                                         (<= chunk-len 0)
@@ -3074,7 +3061,7 @@
                                    :etag (or norm-etag prev-etag))]
                     (if (= next-off total)
                       (let [full-bytes (concat-byte-chunks next-chunks total)
-                            actual-cid (sha256-hex full-bytes)]
+                            actual-cid (crypto/sha256-hex full-bytes)]
                         (if (= actual-cid target-cid)
                           (stage-verified-blob (assoc state :http-fallback fb') ep cur-gen pending actual-cid full-bytes)
                           (let [diag {:fx/type :fx/diagnose
@@ -3109,9 +3096,9 @@
         (if-not (contains? #{:fetching-mesh :fetching-https :fetching-https-range :fetching-manifest-chunks} (:phase state))
           (wrong-phase-result state :blob-fetched cur-gen)
           (let [pending (:pending-update state)
-                expected-cid (or (:target-cid pending) (normalize-hex (:cid event)))
+                expected-cid (or (:target-cid pending) (schema/normalize-hex (:cid event)))
                 bs (:bytes event)
-                actual-cid (when (and bs (bytes? bs)) (sha256-hex bs))]
+                actual-cid (when (and bs (bytes? bs)) (crypto/sha256-hex bs))]
             (cond
               ;; Phase 1: Reassembling individual verified chunks of a BIP-017a chunk manifest
               (= :fetching-manifest-chunks (:phase state))
@@ -3120,7 +3107,7 @@
                     chunks (:chunks asm)
                     cur-chunk (nth chunks idx nil)
                     exp-chunk-cid (:cid cur-chunk)
-                    exp-chunk-size (long0 (:size cur-chunk))
+                    exp-chunk-size (schema/long0 (:size cur-chunk))
                     actual-size (long (if (and bs (bytes? bs)) (fressian/count-bytes bs) -1))]
                 (if (and cur-chunk
                          actual-cid
@@ -3164,7 +3151,7 @@
                       ;; All chunks received: reassemble and verify SHA-256 against signed :target-cid
                       (let [size-ok? (= next-bytes total-bytes)
                             full-bytes (when size-ok? (concat-byte-chunks next-received total-bytes))
-                            final-cid (when full-bytes (sha256-hex full-bytes))
+                            final-cid (when full-bytes (crypto/sha256-hex full-bytes))
                             exp-final (:expected-total-cid asm)]
                         (if (and size-ok? final-cid (= final-cid exp-final))
                           (stage-verified-blob (assoc state :manifest-assembly nil) ep cur-gen pending final-cid full-bytes)
@@ -3373,7 +3360,7 @@
            :poll-interval-ms (max 5000 (long (or poll-interval-ms 60000)))}
     (some? prefer-manifest-first?) (assoc :prefer-manifest-first? (boolean prefer-manifest-first?))
     (some? proxy-url) (assoc :proxy-url proxy-url)
-    (non-blank-str? crl-url) (assoc :crl-url crl-url)
+    (schema/non-blank-str? crl-url) (assoc :crl-url crl-url)
     (some? relay-origins) (assoc :relay-origins relay-origins)
     (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
     (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
@@ -3525,7 +3512,7 @@
                      :status (:status res)
                      :reason (or (:error res) :http-fetch-failed)
                      :aborted-mid-body? (true? (:aborted-mid-body? res))
-                     :received-bytes (long0 (:received-bytes res))
+                     :received-bytes (schema/long0 (:received-bytes res))
                      :generation generation}
               (:total-bytes res) (assoc :total-bytes (:total-bytes res))
               (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))

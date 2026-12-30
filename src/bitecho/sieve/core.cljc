@@ -15,7 +15,7 @@
   (let [p-bytes (fressian/to-bytes payload)]
     (if (nil? burn-amount)
       p-bytes
-      (basalt/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn-amount))))))
+      (fressian/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn-amount))))))
 
 (defn wrap-message
   "Wraps a payload with an Ed25519 signature and the sender's public key hex.

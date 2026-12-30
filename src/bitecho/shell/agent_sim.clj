@@ -2,13 +2,13 @@
   "Light Agent Swarm Simulator: pure envelope builders and WebRTC DataChannel swarm runner."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.shell.identity :as identity]
-            [bitecho.shell.mesh :as mesh]
             [bitecho.sieve.core :as sieve]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -48,8 +48,8 @@
          agent-event {:type :receive-gossip
                       :subnet-id (str (or subnet-id "global"))
                       :message (assoc sieve-msg :message-id message-id)}]
-     (mesh/wrap-agent-event agent-event pub-hex sender-priv-bytes nil
-                            {:mldsa65-signer (derive-sim-mldsa65-signer sender-priv-bytes)}))))
+     (core-mesh/wrap-agent-event agent-event pub-hex sender-priv-bytes nil
+                                 {:mldsa65-signer (derive-sim-mldsa65-signer sender-priv-bytes)}))))
 
 (defn build-transfer-gossip-envelope
   "Creates a signed account Transfer, serializes it as an EDN payload, and wraps it in a gossip envelope.
@@ -82,8 +82,8 @@
                         :epoch epoch}
                  ice-ufrag (assoc :ice-ufrag ice-ufrag)
                  ice-pwd (assoc :ice-pwd ice-pwd))]
-     (mesh/wrap-agent-event event agent-pub-hex agent-priv-bytes nil
-                            {:mldsa65-signer (derive-sim-mldsa65-signer agent-priv-bytes)}))))
+     (core-mesh/wrap-agent-event event agent-pub-hex agent-priv-bytes nil
+                                 {:mldsa65-signer (derive-sim-mldsa65-signer agent-priv-bytes)}))))
 
 (defn parse-sim-args
   "Parses CLI arguments for simulate-agents:

@@ -3,8 +3,7 @@
    Memento Agent Continuity (Run-2: BIP-A Rolodex, BIP-B Circles, BIP-C Memory Chain).
    Satisfies Axiom's Flag F-1: single source of truth for domain tags, pre-decode ceilings,
    walk-back depth caps, and cold-wake thresholds."
-  (:require [bitecho.fressian :as fressian]
-            [bitecho.schema :as schema])
+  (:require [bitecho.fressian :as fressian])
   #?(:clj (:import [java.nio ByteBuffer])))
 
 ;; =============================================================================
@@ -174,8 +173,6 @@
 ;; Portable Binary & CID Helpers
 ;; =============================================================================
 
-(def valid-cid64? "Re-export of `schema/valid-cid64-lc?`." schema/valid-cid64-lc?)
-
 ;; =============================================================================
 ;; BIP-016 State Discipline Validators (Retention, Ownership, Bytes-at-Rest)
 ;; =============================================================================
@@ -297,8 +294,6 @@
   #?(:clj (bit-and (long (.getInt (ByteBuffer/wrap ^bytes bs (int offset) 4))) 0xFFFFFFFF)
      :cljs (let [dv (js/DataView. (.-buffer bs) (+ (.-byteOffset bs) offset) 4)]
              (.getUint32 dv 0 false))))
-
-(def slice-bytes "Re-export of `fressian/slice-bytes-len`." fressian/slice-bytes-len)
 
 (defn bytes-contain-subseq?
   "Returns true if byte-array haystack contains non-empty byte-array needle."

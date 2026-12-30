@@ -32,6 +32,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.sync.core :as sync-core]
             [clojure.set :as set]
@@ -328,7 +329,7 @@
       (is (or (= "hello-bitecho" (get put-m "data")) (= "hello-bitecho" (get put-m "text"))))
       (is (false? (get-in empty-put [:response "ok"])))
       (is (and (true? (get-in dir-reg [:response "ok"])) (or (seq (:net-envelopes dir-reg)) (seq (:effects dir-reg)))))
-      (is (and (= verbs (vec (sort (distinct verbs)))) (= (set verbs) (set (keys (cli/supported-command-specs))))))
+      (is (and (= verbs (vec (sort (distinct verbs)))) (= (set verbs) (set (keys (schema/supported-command-specs))))))
       (is (and (true? (get-in proto-res [:response "ok"])) (= "bitecho.protocols/v1" (get-in proto-res [:response "schema_version"]))
                (some #{"protocols"} (get-in proto-res [:response "verbs"]))
                (some #{"spend-dac-issue"} (get-in proto-res [:response "command_specs"]))

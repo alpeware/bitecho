@@ -27,9 +27,6 @@
   "Portable byte-array predicate (`byte-array` on JVM, `Uint8Array` on CLJS)."
   fressian/bytes?)
 
-(def kget "Multi-key lookup returning first truthy value (re-export of `bitecho.schema/kget`)." schema/kget)
-(def kget-some "Multi-key lookup returning first non-nil value (re-export of `bitecho.schema/kget-some`)." schema/kget-some)
-
 (def current-wire-version
   "Current Bitecho wire protocol envelope version."
   1)
@@ -45,8 +42,6 @@
 (def current-wire-format
   "Current default wire encoding format."
   "fressian-v1")
-
-(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
 
 (def secret-key-names
   "BIP-059-S6-5d (Lumen 464 L1 + Axiom 2896/2897/2899/2901 L1): Single-source canonical
@@ -1261,9 +1256,9 @@
         (bump-diag state :broadcast-sig-invalid-queue-throttled)
         (let [next-id (inc (long (or (:last-event-id state) 0)))
               existing-ts (when (map? ev)
-                            (parse-long-safe (or (safe-map-get ev "timestamp_ms")
-                                                 (safe-map-get ev :timestamp-ms)
-                                                 (safe-map-get ev :timestamp_ms))
+                            (parse-long-safe (or (schema/safe-map-get ev "timestamp_ms")
+                                                 (schema/safe-map-get ev :timestamp-ms)
+                                                 (schema/safe-map-get ev :timestamp_ms))
                                              nil))
               ts-ms (or existing-ts
                         (when (some? fallback-ts-ms) (long fallback-ts-ms))

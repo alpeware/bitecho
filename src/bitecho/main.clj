@@ -3,6 +3,7 @@
   (:gen-class)
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.circle :as circle]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.acme :as acme-shell]
@@ -426,7 +427,7 @@
                   (binding [*out* *err*]
                     (println (str "Error: failed to parse EDN in " config-file ": " (.getMessage e))))
                   (System/exit 1)))
-          res (mesh/validate-node-config cfg)]
+          res (core-mesh/validate-node-config cfg)]
       (if (:valid? res)
         (do
           (println (str "Config valid: " config-file))

@@ -14,7 +14,6 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
-            [bitecho.economy.attestation :as attestation]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [clojure.string :as str]))
@@ -483,10 +482,14 @@
    (let [sub-id (str (or subnet-id dev-subnet-id))
          weight (case circle-id
                   :builders-stewards (double (max 0 (long (or (:verified-commits metrics) 0))))
-                  :mesh-validators (attestation/calculate-node-weight
-                                    (or (:participation metrics) 0.0)
-                                    (or (:stake metrics) 0)
-                                    (or (:min-stake metrics) 250000))
+                  :mesh-validators (let [p (or (:participation metrics) 0.0)
+                                         s (or (:stake metrics) 0)
+                                         s-min (or (:min-stake metrics) 250000)]
+                                     (if (and (number? p) (pos? p)
+                                              (number? s) (pos? s)
+                                              (number? s-min) (pos? s-min))
+                                       (* (double p) (min 4.0 (max 0.0 (/ (double s) (double s-min)))))
+                                       0.0))
                   :anchor-agent-users (double (max 0 (long (or (:trailing-burned-ech metrics) 0))))
                   0.0)]
      (if (pos? weight)

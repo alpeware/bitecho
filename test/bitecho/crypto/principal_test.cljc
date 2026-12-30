@@ -1029,7 +1029,7 @@
         (is (:ok? (witness/verify-equivocation-proof
                    {:pubkey (:spki-hex pqc1) :msg1 m1 :sig1 s1-pqc-raw :msg2 m2 :sig2 s2-pqc-raw}
                    {:require-pqc-identity? true :dsa-provider (:provider pqc1)})))
-        (is (true? (circle/verify-equivocation-proof?
+        (is (true? (principal/verify-equivocation-proof?
                     {:validator-pubkey (:spki-hex ed1) :epoch 10 :message-1 m1 :sig-1 s1-ed :message-2 m2 :sig-2 s2-ed})))))))
 
 ;; Graduated from test/bitecho/window2_transport_delivery_and_ceremony_test.cljc (Wave 9B)
@@ -1428,7 +1428,7 @@
       (is (nil? (backup/backup-pointer-path bad-pid)))
       (is (= good-pid (circle/normalize-spki-pubkey good-pid)))
       (is (nil? (circle/normalize-spki-pubkey bad-pid)))
-      (is (= [good-pid] (circle/dedup-spki-pubkeys [good-pid bad-pid good-pid])))
+      (is (= [good-pid] (principal/dedup-spki-pubkeys [good-pid bad-pid good-pid])))
       (is (= 64 (count (circle/pubkey-cid good-pid))))
       (is (true? (circle/valid-spki-pubkey? good-pid)))
       (is (false? (circle/valid-spki-pubkey? bad-pid)))

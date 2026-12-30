@@ -18,6 +18,7 @@
             [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
+            [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
@@ -83,15 +84,15 @@
      `{:ok? true :pending-publish? true :publish-intent {...} :state state ...}` so the shell
      must confirm network publication via `commit-storage-put-outcome`."
   [state effective-map privkey-bytes _sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
             st-err (errors/record-error-diagnostic state err)]
         (common/hub-ok st-err (errors/canonical-error->wire err) [(errors/diagnose-effect err)]))
       (let [st-after-burn (:state burn-chk)
-            raw-data (common/kget effective-map "data" "payload" "text" :data :payload :text)
-            raw-hex (common/kget effective-map "data_hex" "data-hex" :data_hex :data-hex)
+            raw-data (schema/kget effective-map "data" "payload" "text" :data :payload :text)
+            raw-hex (schema/kget effective-map "data_hex" "data-hex" :data_hex :data-hex)
             data (cond
                    (some? raw-data) raw-data
                    (and (string? raw-hex) (not (str/blank? raw-hex))) (fressian/hex->bytes raw-hex)
@@ -106,15 +107,15 @@
                                   "error" "missing-storage-data"
                                   "failure_type" "missing-payload")
                            [(errors/diagnose-effect err)]))
-          (let [slot (str (or (common/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
-                subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
+          (let [slot (str (or (schema/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
+                subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
                 path (str "storage/" (:pubkey state) "/" slot)
                 min-seq (record/state-min-seq state subnet path)
-                seq-num (long (or (common/kget effective-map "seq" :seq) (inc min-seq)))
-                context (common/kget effective-map "context" :context)
-                nonce (common/kget effective-map "nonce" :nonce)
-                local-only? (boolean (common/kget effective-map "local_only" "local-only" :local-only :local_only))
-                raw-mode (common/kget effective-map "mode" :mode)
+                seq-num (long (or (schema/kget effective-map "seq" :seq) (inc min-seq)))
+                context (schema/kget effective-map "context" :context)
+                nonce (schema/kget effective-map "nonce" :nonce)
+                local-only? (boolean (schema/kget effective-map "local_only" "local-only" :local-only :local_only))
+                raw-mode (schema/kget effective-map "mode" :mode)
                 req-mode (if (some? raw-mode)
                            (delta/normalize-write-mode raw-mode)
                            :full)
@@ -365,12 +366,12 @@
 (defn exec-storage-get
   "Executes `storage-get` command purely within the storage hub."
   [state effective-map privkey-bytes _sub-id]
-  (let [slot (str (or (common/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
-        subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
-        path (str (or (common/kget effective-map "path" :path) (str "storage/" (:pubkey state) "/" slot)))
-        ptr (or (common/kget effective-map "pointer" :pointer) (record/state-resolve-pointer state subnet path))
+  (let [slot (str (or (schema/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
+        subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
+        path (str (or (schema/kget effective-map "path" :path) (str "storage/" (:pubkey state) "/" slot)))
+        ptr (or (schema/kget effective-map "pointer" :pointer) (record/state-resolve-pointer state subnet path))
         target-cid (when ptr (:pointer/target ptr))
-        explicit-blob (common/kget effective-map "blob" :blob)
+        explicit-blob (schema/kget effective-map "blob" :blob)
         blobs-by-cid (cond-> (merge (:blobs state) (:storage-blobs state))
                        (and explicit-blob (:blob/cid explicit-blob))
                        (assoc (:blob/cid explicit-blob) explicit-blob))
@@ -380,10 +381,10 @@
                        (contains? cached-entry :data)
                        (some? target-cid)
                        (= target-cid (:cid cached-entry)))
-        min-expected (long (or (common/kget effective-map "min_seq" "min-seq" :min-seq
+        min-expected (long (or (schema/kget effective-map "min_seq" "min-seq" :min-seq
                                             "min_expected_seq" "min-expected-seq" :min-expected-seq)
                                (record/state-min-seq state subnet path)))
-        context (common/kget effective-map "context" :context)]
+        context (schema/kget effective-map "context" :context)]
     (if (or (nil? ptr) (and (nil? blob) (not warm-hit?)))
       (common/hub-ok state {"ok" false "error" "missing-storage-entry"})
       (let [res (storage/unpack-delta-chain {:privkey privkey-bytes
@@ -446,9 +447,9 @@
 
 (defn- extract-artifact-bytes
   [effective-map]
-  (let [raw-bytes (common/kget effective-map "bytes" :bytes)
-        raw-hex (common/kget effective-map "hex" "data_hex" "data-hex" :hex :data-hex :data_hex)
-        raw-text (common/kget effective-map "text" "data" "file_content" "file-content" :text :data :file-content :file_content)]
+  (let [raw-bytes (schema/kget effective-map "bytes" :bytes)
+        raw-hex (schema/kget effective-map "hex" "data_hex" "data-hex" :hex :data-hex :data_hex)
+        raw-text (schema/kget effective-map "text" "data" "file_content" "file-content" :text :data :file-content :file_content)]
     (cond
       (fressian/bytes? raw-bytes)
       raw-bytes
@@ -505,13 +506,13 @@
    committed local pointer state or deducting burn until replica confirmation succeeds.
    Batch 2 (#8): HTTP artifact uploads emit no consensus burn tx, so default burn is 0."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (common/kget-some effective-map "burn" :burn)
+  (let [raw-burn (schema/kget-some effective-map "burn" :burn)
         burn-amt (max 0 (long (or (when (some? raw-burn) (common/parse-long-safe raw-burn 0)) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
-      (let [subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
+      (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
+            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
@@ -523,15 +524,15 @@
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [explicit-mt (common/kget effective-map "media_type" "media-type" :media-type)
+          (let [explicit-mt (schema/kget effective-map "media_type" "media-type" :media-type)
                 media-type (infer-artifact-media-type path explicit-mt)
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
                 p0 #(long (or (common/parse-long-safe % 0) 0))
                 local-prev-seq (record/state-min-seq state subnet path)
-                remote-seq (p0 (common/kget effective-map "min_remote_seq" :min-remote-seq))
+                remote-seq (p0 (schema/kget effective-map "min_remote_seq" :min-remote-seq))
                 prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
+                explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
@@ -711,7 +712,7 @@
 (defn exec-artifact-put
   "Executes `artifact-put` command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (common/kget-some effective-map "burn" :burn)
+  (let [raw-burn (schema/kget-some effective-map "burn" :burn)
         default-burn (if (get state :economy-enabled? true)
                        (max 100 (common/effective-signaling-burn-floor state))
                        0)
@@ -722,9 +723,9 @@
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
                             sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
+            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
@@ -736,14 +737,14 @@
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [explicit-mt (common/kget effective-map "media_type" "media-type" :media-type)
+          (let [explicit-mt (schema/kget effective-map "media_type" "media-type" :media-type)
                 media-type (infer-artifact-media-type path explicit-mt)
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
                 local-prev-seq (record/state-min-seq st-after-burn subnet path)
-                remote-seq (long (or (common/parse-long-safe (common/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
+                remote-seq (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
                 prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
+                explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
@@ -849,7 +850,7 @@
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (common/kget-some effective-map "burn" :burn)
+  (let [raw-burn (schema/kget-some effective-map "burn" :burn)
         default-burn (if (get state :economy-enabled? true)
                        (max 100 (common/effective-signaling-burn-floor state))
                        0)
@@ -860,16 +861,16 @@
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
                             sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")]
+            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")]
         (if (or (str/blank? path) (str/includes? path ".."))
           (common/hub-ok (common/bump-diag state :artifact-revoke-rejected)
                          {"ok" false "error" "invalid-artifact-path" "path" path})
           (let [local-prev-seq (record/state-min-seq st-after-burn subnet path)
-                remote-seq (long (or (common/parse-long-safe (common/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
+                remote-seq (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
                 prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
+                explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
@@ -963,10 +964,10 @@
 (defn exec-artifact-get
   "Executes `artifact-get` command purely within the storage hub."
   [state effective-map sub-id]
-  (let [subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+  (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
                         sub-id (:subnet-id state) "global"))
-        path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
-        raw-cid (common/kget effective-map "cid" :cid)
+        path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
+        raw-cid (schema/kget effective-map "cid" :cid)
         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
                        (str/lower-case (str/trim (str raw-cid))))]
     (cond
@@ -1211,7 +1212,7 @@
 (defn exec-capability-publish
   "Executes `capability-publish` command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-type (or (common/kget effective-map "capability_type" "capability-type" :capability-type) :storage/blob-pinning)
+  (let [raw-type (or (schema/kget effective-map "capability_type" "capability-type" :capability-type) :storage/blob-pinning)
         cap-type (cond
                    (keyword? raw-type) raw-type
                    (string? raw-type) (keyword (str/replace raw-type #"^:+" ""))
@@ -1220,13 +1221,13 @@
       (common/hub-ok (common/bump-diag state :unsupported-capability-type)
                      {"ok" false "error" "unsupported-capability-type"}
                      [(common/stdout-fx {:event "diagnose" :reason "unsupported-capability-type" :capability_type (str cap-type)})])
-      (let [raw-scope (common/kget-some effective-map "scope" :scope)
+      (let [raw-scope (schema/kget-some effective-map "scope" :scope)
             norm-scope (when (some? raw-scope) (common/normalize-capability-scope raw-scope))
-            raw-exp-ep (common/kget-some effective-map "expires_epoch" "expires-epoch" :expires-epoch)
+            raw-exp-ep (schema/kget-some effective-map "expires_epoch" "expires-epoch" :expires-epoch)
             exp-ep (when (some? raw-exp-ep) (common/parse-long-safe raw-exp-ep nil))
-            raw-exp (common/kget-some effective-map "expires_at_ms" "expires-at-ms" :expires-at-ms)
+            raw-exp (schema/kget-some effective-map "expires_at_ms" "expires-at-ms" :expires-at-ms)
             exp-ms (when (some? raw-exp) (common/parse-long-safe raw-exp nil))
-            raw-revoked (common/kget-some effective-map "revoked" "revoked?" :revoked? :revoked)
+            raw-revoked (schema/kget-some effective-map "revoked" "revoked?" :revoked? :revoked)
             bad-cap (fn [err-k detail-k v]
                       (common/hub-ok (common/bump-diag state err-k)
                                      {"ok" false "error" (name err-k)}
@@ -1237,20 +1238,20 @@
           (and (some? raw-exp) (nil? exp-ms)) (bad-cap :invalid-expires-at-ms :expires_at_ms raw-exp)
           (and (some? raw-revoked) (not (boolean? raw-revoked))) (bad-cap :invalid-revoked-flag :revoked raw-revoked)
           :else
-          (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+          (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
                 burn-chk (common/check-and-deduct-burn state burn-amt)]
             (if-not (:ok? burn-chk)
               (common/hub-ok state {"ok" false "error" (:error burn-chk)})
               (let [st-after-burn (:state burn-chk)
-                    subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
-                    cap-id (str (or (common/kget effective-map "capability_id" "capability-id" :capability-id) "default"))
-                    price (long (or (common/kget-some effective-map "price_echo" "price-echo" :price-echo) 0))
-                    burn (long (or (common/kget-some effective-map "burn_floor" "burn-floor" :burn-floor) 0))
-                    meta-raw (or (common/kget effective-map "metadata" :metadata) {})
+                    subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+                    cap-id (str (or (schema/kget effective-map "capability_id" "capability-id" :capability-id) "default"))
+                    price (long (or (schema/kget-some effective-map "price_echo" "price-echo" :price-echo) 0))
+                    burn (long (or (schema/kget-some effective-map "burn_floor" "burn-floor" :burn-floor) 0))
+                    meta-raw (or (schema/kget effective-map "metadata" :metadata) {})
                     base-meta (let [m (if (some? meta-raw) (common/parse-structured-arg meta-raw) {})]
                                 (if (map? m) m {}))
                     revoked? (true? raw-revoked)
-                    agent-id (common/kget effective-map "agent_id" "agent-id" :agent-id)
+                    agent-id (schema/kget effective-map "agent_id" "agent-id" :agent-id)
                     eff-scope (or norm-scope :subnet-only)
                     meta (cond-> base-meta
                            (some? norm-scope) (assoc :cap/scope norm-scope)
@@ -1258,8 +1259,8 @@
                            (some? exp-ms) (assoc :cap/expires-at-ms exp-ms)
                            revoked? (assoc :cap/revoked? true)
                            (and (some? agent-id) (not (str/blank? (str agent-id)))) (assoc :agent/id (str agent-id)))
-                    target (common/kget effective-map "target_cid" "target-cid" :target-cid)
-                    seq-num (long (or (common/kget effective-map "seq" :seq) 1))
+                    target (schema/kget effective-map "target_cid" "target-cid" :target-cid)
+                    seq-num (long (or (schema/kget effective-map "seq" :seq) 1))
                     pack-res (storage/pack-capability-descriptor {:privkey privkey-bytes
                                                                   :pubkey (:pubkey state)
                                                                   :subnet-id subnet
@@ -1335,9 +1336,9 @@
 (defn exec-capability-resolve
   "Executes `capability-resolve` command purely within the storage hub."
   [state effective-map _privkey-bytes sub-id]
-  (let [subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
-        cap-id (common/kget effective-map "capability_id" "capability-id" :capability-id)
-        raw-auth (common/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
+  (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+        cap-id (schema/kget effective-map "capability_id" "capability-id" :capability-id)
+        raw-auth (schema/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
         resolved-auth (when raw-auth
                         (let [r (common/resolve-counterparty state raw-auth)]
                           (if (:ok? r) (:pubkey r) raw-auth)))
@@ -1346,10 +1347,10 @@
                          (if (and subnet (not= subnet "global"))
                            (str "subnet/" subnet "/capability/" provider "/" cap-id)
                            (str "capability/" provider "/" cap-id)))
-        path (str (or (common/kget effective-map "path" :path) canonical-path))
-        explicit-ptr (common/kget effective-map "pointer" :pointer)
-        explicit-blob (common/kget effective-map "blob" :blob)
-        min-expected (long (or (common/kget effective-map "min_seq" "min-seq" :min-seq
+        path (str (or (schema/kget effective-map "path" :path) canonical-path))
+        explicit-ptr (schema/kget effective-map "pointer" :pointer)
+        explicit-blob (schema/kget effective-map "blob" :blob)
+        min-expected (long (or (schema/kget effective-map "min_seq" "min-seq" :min-seq
                                             "min_expected_seq" "min-expected-seq" :min-expected-seq) 0))
         resolved-idx (when (and (nil? explicit-ptr) (nil? explicit-blob))
                        (common/resolve-capability-for state {:subnet subnet
@@ -1447,27 +1448,27 @@
                                    (contains? effective-map "require_trace_consent")
                                    (contains? effective-map :require-trace-consent?)))]
     (if cross-subnet?
-      (let [raw-subnets (common/kget effective-map "subnets" :subnets)
+      (let [raw-subnets (schema/kget effective-map "subnets" :subnets)
             subnets (cond
                       (sequential? raw-subnets) (vec raw-subnets)
                       (set? raw-subnets) (vec raw-subnets)
                       (and (string? raw-subnets) (not (str/blank? raw-subnets)))
                       (->> (str/split raw-subnets #",") (map str/trim) (remove str/blank?) vec)
-                      :else (when-let [ts (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)] [ts]))
-            caller-sub (or (common/kget effective-map "caller_subnet" "caller-subnet" :caller-subnet) (:subnet-id state))
-            raw-type (common/kget effective-map "capability_type" "capability-type" :capability-type "cap_kind" :cap-kind)
-            raw-max-price (common/kget-some effective-map "max_price_echo" "max-price-echo" :max-price-echo "max_price_ech" :max-price-ech)
+                      :else (when-let [ts (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)] [ts]))
+            caller-sub (or (schema/kget effective-map "caller_subnet" "caller-subnet" :caller-subnet) (:subnet-id state))
+            raw-type (schema/kget effective-map "capability_type" "capability-type" :capability-type "cap_kind" :cap-kind)
+            raw-max-price (schema/kget-some effective-map "max_price_echo" "max-price-echo" :max-price-echo "max_price_ech" :max-price-ech)
             max-price (when (some? raw-max-price) (common/parse-long-safe raw-max-price nil))
-            raw-cur-ep (common/kget-some effective-map "current_epoch" "current-epoch" :current-epoch)
+            raw-cur-ep (schema/kget-some effective-map "current_epoch" "current-epoch" :current-epoch)
             cur-ep (if (some? raw-cur-ep)
                      (common/parse-long-safe raw-cur-ep nil)
                      (when (and (integer? (:epoch state)) (pos? (long (:epoch state))))
                        (long (:epoch state))))
-            raw-now (common/kget-some effective-map "now_ms" "now-ms" :now-ms)
+            raw-now (schema/kget-some effective-map "now_ms" "now-ms" :now-ms)
             now-ms (when (some? raw-now) (common/parse-long-safe raw-now nil))
-            req-consent? (let [v (common/kget-some effective-map "require_trace_consent" "require-trace-consent" :require-trace-consent?)]
+            req-consent? (let [v (schema/kget-some effective-map "require_trace_consent" "require-trace-consent" :require-trace-consent?)]
                            (if (some? v) (boolean v) true))
-            trace-scope (common/kget effective-map "trace_scope" "trace-scope" :trace-scope)
+            trace-scope (schema/kget effective-map "trace_scope" "trace-scope" :trace-scope)
             q-opts (cond-> {:subnets subnets
                             :caller-subnet caller-sub
                             :require-trace-consent? req-consent?}
@@ -1503,15 +1504,15 @@
                                 "denied_diagnostics" (vec (or (:denied-diagnostics res) []))
                                 "denied_counts" (or (:denied-counts res) {})}
                          (not (:ok? res)) (assoc "error" (name (or (:error res) :cross-subnet-query-failed))))))
-      (let [target-subnet (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
-            raw-type (common/kget effective-map "capability_type" "capability-type" :capability-type)
-            raw-auth (common/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
+      (let [target-subnet (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+            raw-type (schema/kget effective-map "capability_type" "capability-type" :capability-type)
+            raw-auth (schema/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
             auth-filter (when raw-auth
                           (let [r (common/resolve-counterparty state raw-auth)]
                             (if (:ok? r) (:pubkey r) raw-auth)))
-            raw-max-price (common/kget-some effective-map "max_price_echo" "max-price-echo" :max-price-echo)
+            raw-max-price (schema/kget-some effective-map "max_price_echo" "max-price-echo" :max-price-echo)
             max-price (when (some? raw-max-price) (common/parse-long-safe raw-max-price nil))
-            raw-max-burn (common/kget-some effective-map "max_burn_floor" "max-burn-floor" :max-burn-floor)
+            raw-max-burn (schema/kget-some effective-map "max_burn_floor" "max-burn-floor" :max-burn-floor)
             max-burn (when (some? raw-max-burn) (common/parse-long-safe raw-max-burn nil))
             {:keys [ri rows]} (common/query-capabilities-for state {:subnet target-subnet
                                                                     :capability-type raw-type
@@ -1875,16 +1876,16 @@
             {:needed? false}))
 
         "storage-get"
-        (let [slot (str (or (common/kget m "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
-              subnet (str (or (common/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
-              path (str (or (common/kget m "path" :path) (str "storage/" (:pubkey state) "/" slot)))
-              explicit-ptr (common/kget m "pointer" :pointer)
+        (let [slot (str (or (schema/kget m "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
+              subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+              path (str (or (schema/kget m "path" :path) (str "storage/" (:pubkey state) "/" slot)))
+              explicit-ptr (schema/kget m "pointer" :pointer)
               ptr (or explicit-ptr (record/state-resolve-pointer state subnet path))
               cid (when (map? ptr) (:pointer/target ptr))
-              blob (or (common/kget m "blob" :blob)
+              blob (or (schema/kget m "blob" :blob)
                        (when cid (or (get-in state [:storage-blobs cid])
                                      (get-in state [:blobs cid]))))
-              min-seq (long (or (common/kget m "min_seq" "min-seq" :min-seq
+              min-seq (long (or (schema/kget m "min_seq" "min-seq" :min-seq
                                              "min_expected_seq" "min-expected-seq" :min-expected-seq)
                                 (record/state-min-seq state subnet path)))]
           (if (or (some? explicit-ptr)

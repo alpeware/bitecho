@@ -8,6 +8,7 @@
    - Records every relay denial, oversize rejection, rate-limit drop, or socket error in counted
      shell diagnostics (Rule 5)."
   (:require [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.fressian :as fressian]
@@ -238,4 +239,4 @@
 (defn smtp-status
   "Returns generation-tagged SMTP shell lifecycle & diagnostic counters."
   [server]
-  (infra/shell-status-summary @(:shell-atom server)))
+  (core-infra/shell-status-summary @(:shell-atom server)))

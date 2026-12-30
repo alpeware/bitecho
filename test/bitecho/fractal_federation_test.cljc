@@ -17,6 +17,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -86,8 +87,8 @@
                 :nodes [{:node-id "beta-node-1" :ip "10.0.2.1" :port 9000 :agent-port 9001 :pubkey pub-b
                          :fingerprint "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
                          :ice-ufrag "ufrag-b" :ice-pwd "pwd-b"}]}
-        signed-a (hub-fed/sign-bootstrap-descriptor (:private-key kp-a) desc-a)
-        signed-b (hub-fed/sign-bootstrap-descriptor (:private-key kp-b) desc-b)
+        signed-a (boot-codec/sign-bootstrap-descriptor (:private-key kp-a) desc-a)
+        signed-b (boot-codec/sign-bootstrap-descriptor (:private-key kp-b) desc-b)
         v-a (hub-fed/verify-bootstrap-descriptor pub-a signed-a current-epoch)
         v-b (hub-fed/verify-bootstrap-descriptor pub-b signed-b current-epoch)
         fed-a (hub-fed/verify-federated-domain-bootstrap domain-a signed-a current-epoch pub-a)
@@ -254,13 +255,13 @@
   (testing "Subnet rendezvous advertisement signs and verifies deterministically"
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
-          ad (hub-fed/build-subnet-advertisement pub (:private kp)
-                                                 {:subnet-id "ai-compute-subnet"
-                                                  :topic "subnet/ai-compute-subnet"
-                                                  :economy-enabled? false
-                                                  :burn-floor 0
-                                                  :crypto-suites ["suite-v1-aes256gcm"]})
-          parsed (hub-fed/parse-subnet-advertisement ad)]
+          ad (rendezvous/build-subnet-advertisement pub (:private kp)
+                                                    {:subnet-id "ai-compute-subnet"
+                                                     :topic "subnet/ai-compute-subnet"
+                                                     :economy-enabled? false
+                                                     :burn-floor 0
+                                                     :crypto-suites ["suite-v1-aes256gcm"]})
+          parsed (rendezvous/parse-subnet-advertisement ad)]
       (is (= true (:ok? parsed)))
       (is (= "ai-compute-subnet" (get-in parsed [:advertisement :subnet-id])))
       (is (= false (get-in parsed [:advertisement :economy-enabled?])))
@@ -270,11 +271,11 @@
     (testing "Tampered subnet advertisement fails verification"
       (let [kp (crypto/generate-keypair)
             pub (basalt/bytes->hex (:public kp))
-            ad (hub-fed/build-subnet-advertisement pub (:private kp)
-                                                   {:subnet-id "sub-valid"
-                                                    :topic "subnet/sub-valid"})
+            ad (rendezvous/build-subnet-advertisement pub (:private kp)
+                                                      {:subnet-id "sub-valid"
+                                                       :topic "subnet/sub-valid"})
             tampered (assoc ad :burn-floor 99999)
-            parsed (hub-fed/parse-subnet-advertisement tampered)]
+            parsed (rendezvous/parse-subnet-advertisement tampered)]
         (is (= false (:ok? parsed)))
         (is (= "invalid-signature" (:error parsed)))))))
 
@@ -306,7 +307,7 @@
                                 :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
                                 :ice-ufrag "ufrag"
                                 :ice-pwd "pwd"}]}
-                 signed (hub-fed/sign-bootstrap-descriptor (:private kp) desc)
+                 signed (boot-codec/sign-bootstrap-descriptor (:private kp) desc)
                  txt-rendered (hub-fed/format-bootstrap-txt-pure signed)
                  edn-rendered (pr-str signed)
           ;; 1. Valid before expiration (map, EDN string, and bootstrap.txt string)
@@ -389,7 +390,7 @@
                 :nodes [{:node-id "val-1" :ip "10.0.0.1" :port 9000 :agent-port 9001 :pubkey pub
                          :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
                          :ice-ufrag "ufrag" :ice-pwd "pwd"}]}
-          signed (hub-fed/sign-bootstrap-descriptor (:private kp) desc)]
+          signed (boot-codec/sign-bootstrap-descriptor (:private kp) desc)]
       (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor nil signed 20))))
       (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor "" signed 20))))
       (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20))))

@@ -399,12 +399,12 @@
         {:keys [source manifest]}
         (cond
           (contains? opts :trusted-root-manifest) {:source :config :manifest (:trusted-root-manifest opts)}
-          (state-root/non-blank-str? explicit-path) {:source :override :manifest (read-edn-file explicit-path)}
+          (schema/non-blank-str? explicit-path) {:source :override :manifest (read-edn-file explicit-path)}
           (.existsSync ^js node-fs "resources/trusted-root-anchors.edn") {:source :disk :manifest (read-edn-file "resources/trusted-root-anchors.edn")}
           :else (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
                   {:source :bundled :manifest (when (:ok? ext) (:manifest ext))}))
         ev (aget env "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")
-        exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (state-root/non-blank-str? ev) ev))
+        exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (schema/non-blank-str? ev) ev))
         allow-ovr? (boolean (or (:allow-unpinned-override? opts) (= "1" (aget env "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
         res (state-root/verify-boot-trusted-root
              manifest
@@ -420,7 +420,7 @@
 (defn read-service-gateway-wal-lines!
   "Reads lines from `<state-dir>/rpc-receipts.wal.edn`, returning `[]` if absent."
   [state-dir]
-  (if (state-root/non-blank-str? state-dir)
+  (if (schema/non-blank-str? state-dir)
     (let [wfile (.join ^js node-path state-dir "rpc-receipts.wal.edn")]
       (if (.existsSync ^js node-fs wfile)
         (vec (str/split-lines (.readFileSync ^js node-fs wfile "utf8")))

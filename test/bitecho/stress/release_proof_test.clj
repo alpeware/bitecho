@@ -7,6 +7,7 @@
    - Full in-memory release proof suite (A-CARB-D23-4)"
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -14,7 +15,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.stress.release-proof :as release-proof]
             [clojure.test :refer [deftest is testing]]
@@ -200,8 +200,8 @@
                       :state-dir "/tmp/bitecho-d23-test"
                       :network :devnet
                       :custody-privkey priv-hex}
-          res-main (mesh/validate-node-config mainnet-cfg)
-          res-dev (mesh/validate-node-config devnet-cfg)]
+          res-main (core-mesh/validate-node-config mainnet-cfg)
+          res-dev (core-mesh/validate-node-config devnet-cfg)]
       (is (false? (:valid? res-main)))
       (is (re-find #"custody-privkey" (str (:error res-main))))
       (is (true? (:valid? res-dev))))))

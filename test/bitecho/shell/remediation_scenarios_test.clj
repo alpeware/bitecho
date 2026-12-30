@@ -4,6 +4,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -21,6 +22,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
+            [bitecho.shell.bootstrap-codec :as bootstrap-codec]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
@@ -85,7 +87,7 @@
                               :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
                               :ice-ufrag "testufrag"
                               :ice-pwd "testpwd"}}}
-        signed (hub-fed/sign-bootstrap-descriptor (:private kp) desc)
+        signed (bootstrap-codec/sign-bootstrap-descriptor (:private kp) desc)
         txt-content (hub-fed/format-bootstrap-txt-pure signed)
         edn-content (pr-str signed)]
     (spit fixture-edn edn-content)
@@ -270,17 +272,17 @@
     (let [non-stun (byte-array [0x00 0x10 0x16 0x03 0x01])]
       (is (nil? (dns-proto/extract-stun-target-ufrag non-stun (alength non-stun))))))
 
-  (testing "http/resolve-connect-backend routes node1..node3 and ns1..ns3 correctly"
+  (testing "core-core-infra/resolve-connect-backend routes node1..node3 and ns1..ns3 correctly"
     (let [connect-routes {"node1.ingress.bitecho.org:443" {:host "35.212.129.138" :port 5010}
                           "node2.ingress.bitecho.org:443" {:host "35.206.120.143" :port 5010}
                           "node3.ingress.bitecho.org:443" {:host "35.211.71.139" :port 5010}
                           "ns1.bitecho.org:443" {:host "127.0.0.1" :port 5010}}
           connect-targets #{"node1.ingress.bitecho.org:443" "node2.ingress.bitecho.org:443" "node3.ingress.bitecho.org:443" "ns1.bitecho.org:443"}
           ingress-target {:host "127.0.0.1" :port 5010}
-          res1 (#'http/resolve-connect-backend {:host "node1.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
-          res2 (#'http/resolve-connect-backend {:host "node2.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
-          res3 (#'http/resolve-connect-backend {:host "node3.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
-          res-ns1 (#'http/resolve-connect-backend {:host "ns1.bitecho.org" :port 443} connect-targets connect-routes ingress-target)]
+          res1 (#'core-infra/resolve-connect-backend {:host "node1.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
+          res2 (#'core-infra/resolve-connect-backend {:host "node2.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
+          res3 (#'core-infra/resolve-connect-backend {:host "node3.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
+          res-ns1 (#'core-infra/resolve-connect-backend {:host "ns1.bitecho.org" :port 443} connect-targets connect-routes ingress-target)]
       (is (= {:host "35.212.129.138" :port 5010} res1))
       (is (= {:host "35.206.120.143" :port 5010} res2))
       (is (= {:host "35.211.71.139" :port 5010} res3))
@@ -1031,7 +1033,7 @@
 (deftest test-scenario-s14-flag-before-verb-parsing-and-help-isolation
   (testing "extract-subverb-and-args handles flags placed before verb while preserving subverb args"
     (let [args ["--relay-url" "http://127.0.0.1:8080" "--subnet-id" "chat/test" "broadcast" "--text" "hello world"]
-          parsed (light-shell/extract-subverb-and-args args)]
+          parsed (cli/extract-subverb-and-args args)]
       (is (= "broadcast" (:subverb parsed)))
       (is (= ["--text" "hello world"] (:subargs parsed)))))
 
@@ -1961,7 +1963,7 @@
                   :pubkey-hex (first three-pks)
                   :keypair (first kps)}
           rebound (mesh/rebind-restored-state loaded-state static-cfg id-map)
-          via-build (mesh/build-initial-node-state static-cfg id-map loaded-state)]
+          via-build (core-mesh/build-initial-node-state static-cfg id-map loaded-state)]
       (is (= pks (:validators rebound)))
       (is (= pks (get-in rebound [:config :validators])))
       (is (= 6 (count (:mesh-nodes rebound))))

@@ -25,6 +25,7 @@
             [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
@@ -114,10 +115,10 @@
 (defn- verify-browser-boot-trusted-root
   "Verifies the browser boot trusted-root manifest from `opts-map` or bundled wire data."
   [opts-map]
-  (let [app-rel (browser/kget opts-map :appRelease :app-release)
-        tr-m (browser/kget opts-map :trustedRootManifest :trusted-root-manifest)
-        tr-dig (browser/kget opts-map :trustedRootDigest :trusted-root-digest :expected-trust-root-digest)
-        allow-ovr? (boolean (browser/kget opts-map :allowUnpinnedTrustedRootOverride :allow-unpinned-override?))
+  (let [app-rel (schema/kget opts-map :appRelease :app-release)
+        tr-m (schema/kget opts-map :trustedRootManifest :trusted-root-manifest)
+        tr-dig (schema/kget opts-map :trustedRootDigest :trusted-root-digest :expected-trust-root-digest)
+        allow-ovr? (boolean (schema/kget opts-map :allowUnpinnedTrustedRootOverride :allow-unpinned-override?))
         ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
     (if app-rel
       (state-root/verify-app-release-bound-trust-root
@@ -131,7 +132,7 @@
 (defn- resolve-node-atom
   "Resolves the active browser node atom from `opts-clj`, falling back to `active-node-atom`."
   [opts-clj]
-  (or (browser/kget opts-clj :node-atom "nodeAtom") @active-node-atom))
+  (or (schema/kget opts-clj :node-atom "nodeAtom") @active-node-atom))
 
 (defn- err-promise
   ([err] (js/Promise.resolve #js {"ok" false "error" err}))
@@ -271,13 +272,11 @@
   [a k]
   (when a (swap! a update :light-state fx/record-diag k)))
 
-(def ^:private effective-dev-subnet browser/effective-dev-subnet)
-
 (def default-bootstrap-descriptor
   "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`."
   (browser/make-default-bootstrap-descriptor))
 
-(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
+(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys!)
 (declare start-browser-relay-poll!)
 (declare execute-browser-wire-keybox-effects!)
 (declare hydrate-browser-live-mldsa65!)
@@ -301,9 +300,9 @@
   [node-atom raw-event]
   (let [state (if (deref-safe node-atom) @node-atom {})
         ev-with-meta (cond-> (if (map? raw-event) raw-event {})
-                       (nil? (browser/kget raw-event :timestamp-ms :timestampMs))
+                       (nil? (schema/kget raw-event :timestamp-ms :timestampMs))
                        (assoc :timestamp-ms (.now js/Date))
-                       (nil? (browser/kget raw-event :event-id :eventId))
+                       (nil? (schema/kget raw-event :event-id :eventId))
                        (assoc :event-id (str "ev-" (:event-seq (swap! browser-runtime-atom update :event-seq inc)))))
         norm-ev (browser-cli/normalize-browser-event state ev-with-meta)
         js-ev (clj->js (browser-cli/event->js-map norm-ev))
@@ -371,10 +370,6 @@
     (when @active-node-atom
       (cb (get-status @active-node-atom)))))
 
-(def redacted-js-key?
-  "Canonical forbidden key predicate aliased from bitecho.shell.browser."
-  browser/forbidden-persistence-key?)
-
 (defn redact-for-js
   "Recursively redacts private key material and credentials before converting to JS.
    Handles maps, vectors, sets, and sequences at any nesting depth."
@@ -383,7 +378,7 @@
     (map? x)
     (into (empty x)
           (keep (fn [[k v]]
-                  (when-not (redacted-js-key? k)
+                  (when-not (browser/forbidden-persistence-key? k)
                     [k (redact-for-js v)])))
           x)
     (vector? x) (mapv redact-for-js x)
@@ -472,7 +467,7 @@
   (when (and node-atom (map? loaded))
     (let [saved-pub (or (get-in loaded [:light-state :pubkey])
                         (:pubkey loaded))]
-      (if (ln-shared/non-blank-str? saved-pub)
+      (if (schema/non-blank-str? saved-pub)
         (let [saved-addr (bech32m/pubkey->bech32m saved-pub "ech")
               pub-bytes (basalt/hex->bytes saved-pub)
               obs-gen-cid (or (get-in @node-atom [:light-state :bootstrap :network-genesis-cid])
@@ -561,8 +556,8 @@
    (let [opts-map (or (js-opts->map opts) {})
          fallback-kp (or (when-let [na @active-node-atom] (:keypair @na))
                          (crypto/generate-keypair))
-         pubkey-hex (or (browser/kget opts-map :pubkey :pubkey-hex) (when-let [na @active-node-atom] (ls-get na :pubkey)) (when fallback-kp (fressian/bytes->hex (:public-key fallback-kp))))
-         privkey-bytes (or (browser/kget opts-map :privkey-bytes :cold-privkey) (when fallback-kp (:private-key fallback-kp)))
+         pubkey-hex (or (schema/kget opts-map :pubkey :pubkey-hex) (when-let [na @active-node-atom] (ls-get na :pubkey)) (when fallback-kp (fressian/bytes->hex (:public-key fallback-kp))))
+         privkey-bytes (or (schema/kget opts-map :privkey-bytes :cold-privkey) (when fallback-kp (:private-key fallback-kp)))
          st (hub-dispatch/init-anchor-state (assoc opts-map :pubkey pubkey-hex)
                                             (cond-> opts-map
                                               privkey-bytes (assoc :privkey-bytes privkey-bytes)))]
@@ -651,7 +646,7 @@
                           (prf-first (gobj/get seed-or-opts "prf"))
                           (some-> (gobj/get seed-or-opts "results") (gobj/get "first"))))
                     (when (map? opts-map)
-                      (or (browser/kget opts-map :prf-output :prfOutput :prf_output)
+                      (or (schema/kget opts-map :prf-output :prfOutput :prf_output)
                           (some #(get-in opts-map %)
                                 [[:results :first] [:prf :results :first] [:extensions :prf :results :first]
                                  [:clientExtensionResults :prf :results :first] [:client-extension-results :prf :results :first]]))))
@@ -659,9 +654,9 @@
                         (when js-obj?
                           (or (gget-any seed-or-opts "userHandle" "user_handle")
                               (gget-any (gobj/get seed-or-opts "response") "userHandle" "user_handle")))
-                        (when existing-ident (browser/kget existing-ident :user-handle :seed))
+                        (when existing-ident (schema/kget existing-ident :user-handle :seed))
                         (when (map? opts-map)
-                          (or (browser/kget opts-map :user-handle :userHandle :user_handle :seed-bytes :seedBytes :seed_bytes)
+                          (or (schema/kget opts-map :user-handle :userHandle :user_handle :seed-bytes :seedBytes :seed_bytes)
                               (some #(get-in opts-map [:response %]) [:userHandle :user-handle :user_handle])))
                         (when (or (string? seed-or-opts) (sequential? seed-or-opts)) seed-or-opts))
         stage1-diag (when (map? opts-map) (:diagnostics opts-map))
@@ -784,8 +779,8 @@
 (defn revoke-agent-dac-cmd
   "Emergency revocation of a supervised agent's DAC."
   [agent-id & [reason]]
-  (let [[new-state effects] (hub-fed/revoke-agent-dac (current-anchor-state) (str agent-id)
-                                                      (or reason "emergency-human-anchor-revocation"))]
+  (let [[new-state effects] (hub-econ/revoke-agent-dac (current-anchor-state) (str agent-id)
+                                                       (or reason "emergency-human-anchor-revocation"))]
     (commit-anchor-res! new-state {:effects effects})))
 
 (defn encode-bech32m-cmd
@@ -817,7 +812,7 @@
                                                     :hot-pubkey hot-pub
                                                     :max-spend 5000})
         st5 (hub-fed/log-agent-activity st4 "sub-agent-alpha" {:type :offer-accepted :offer-id "off-demo-1"})
-        [st6 _rev-effects] (hub-fed/revoke-agent-dac st5 "sub-agent-alpha" "routine-rotation")
+        [st6 _rev-effects] (hub-econ/revoke-agent-dac st5 "sub-agent-alpha" "routine-rotation")
         st7 (hub-fed/create-team-call-subnet st6 {:topic-name "core-devs" :peers ["worker-node-1"]})
         dashboard (redact-for-js (hub-fed/anchor-dashboard-view st7))]
     (reset! anchor-state-atom st7)
@@ -837,7 +832,7 @@
   ([] (init-node nil))
   ([opts]
    (let [opts-map (js-opts->map opts)
-         opt (fn [& ks] (apply browser/kget opts-map ks))
+         opt (fn [& ks] (apply schema/kget opts-map ks))
          node-id (or (opt :peer-id :peerId) (str "browser-" (fressian/bytes->hex (crypto/random-bytes 4))))
          explicit-subnet-id (opt :explicit-subnet-id :explicitSubnetId)
          default-subnet-id (or (opt :default-subnet-id :defaultSubnetId :subnet-id :subnetId) config/default-network-uri)
@@ -1002,7 +997,7 @@
          (catch :default e
            (browser/record-browser-cache-diagnostic! :browser-cache-persist-failed (str e)))))
      (start-browser-tab-lock! node-atom)
-     (let [defer-conn? (boolean (browser/kget opts-map :defer-connect? :deferConnect))]
+     (let [defer-conn? (boolean (schema/kget opts-map :defer-connect? :deferConnect))]
        (when (and (not defer-conn?) (not (false? (:auto-sync? opts-map))))
          (start-browser-auto-sync! node-atom))
        (when (:persist? opts-map)
@@ -1103,10 +1098,10 @@
                                                    all-items (concat msgs bcasts)
                                                    new-mseq (when (seq msgs)
                                                               (let [last-m (last msgs)]
-                                                                (some-> (browser/kget last-m :relay_seq :relay-seq) long)))
+                                                                (some-> (schema/kget last-m :relay_seq :relay-seq) long)))
                                                    new-bseq (when (seq bcasts)
                                                               (let [last-b (last bcasts)]
-                                                                (some-> (browser/kget last-b :broadcast_seq :broadcast-seq) long)))
+                                                                (some-> (schema/kget last-b :broadcast_seq :broadcast-seq) long)))
                                                    cur-poll (:relay-poll
                                                              (swap! node-atom
                                                                     (fn [n]
@@ -1124,7 +1119,7 @@
                                                  (safe-local-storage-set! "relay-since-seq" (str mseq-val))
                                                  (safe-local-storage-set! "relay-since-broadcast-seq" (str bseq-val)))
                                                (doseq [item all-items]
-                                                 (let [env-raw (browser/kget item :envelope_hex :envelope)
+                                                 (let [env-raw (schema/kget item :envelope_hex :envelope)
                                                        wire-bytes (when env-raw
                                                                     (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
                                                    (when wire-bytes
@@ -1278,7 +1273,7 @@
    Raw 32-byte (64-hex) WebCrypto public keys are wrapped with `principal/ed25519-spki-prefix-hex`
    so they compare identically against light-node SPKI `:pubkey`."
   [pk]
-  (when (ln-shared/non-blank-str? pk)
+  (when (schema/non-blank-str? pk)
     (let [s (str/lower-case (str/trim pk))]
       (cond
         (and (= 64 (count s)) (re-matches #"[0-9a-f]{64}" s))
@@ -1655,13 +1650,6 @@
           :format-peers-fn format-peer-diagnostics-js
           :redact-fn redact-for-js}))))))
 
-(def build-p2p-link-bind-envelope
-  "Canonical alias for `hub-msg/build-p2p-link-bind-envelope` (Wave 21C)."
-  hub-msg/build-p2p-link-bind-envelope)
-(def verify-p2p-link-bind
-  "Canonical alias for `hub-msg/verify-p2p-link-bind` (Wave 21C)."
-  hub-msg/verify-p2p-link-bind)
-
 (defn- dispatch-mesh-peer-event!
   "Single-authority Rule 4/5 dispatcher updating `[:mesh-conns]` inside `node-atom` via pure
    `browser/transition-mesh-peer`, syncing `[:conn]` to the primary/aggregate peer view,
@@ -1687,7 +1675,7 @@
           (emit-browser-event! node-atom
                                {:type "diagnose"
                                 :kind (:kind eff)
-                                :reason (browser/kget eff :reason :error)
+                                :reason (schema/kget eff :reason :error)
                                 :from (or (:peer-id eff) peer-id)
                                 :generation (:generation eff)
                                 :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
@@ -1784,7 +1772,7 @@
 
           :else
           {:mesh-submitted? false :mesh-peers-targeted 0 :error "all-mesh-channel-sends-failed"}))
-      (if (ln-shared/non-blank-str? relay-url)
+      (if (schema/non-blank-str? relay-url)
         (do
           (submit-relay-envelope! relay-url env nil)
           {:mesh-submitted? true :mesh-peers-targeted 1 :relay-dual-fanout? false :error nil})
@@ -1865,7 +1853,7 @@
    counting `:p2p-peer-closed`, `:p2p-transport-close-failed`, or `:p2p-close-peer-stale-ignored`."
   [node-atom close-info]
   (when (and node-atom @node-atom (map? close-info))
-    (let [pk (when-let [raw-pk (browser/kget close-info :peer-pk :peer)]
+    (let [pk (when-let [raw-pk (schema/kget close-info :peer-pk :peer)]
                (hub-common/normalize-pubkey-hex raw-pk))
           entry (when pk (get-in @node-atom [:p2p-channels pk]))
           decision (ln-shared/decide-p2p-peer-close entry close-info)]
@@ -2013,7 +2001,7 @@
                               (catch :default _ nil))
                             (let [local-pub (ls-get node-atom :pubkey)
                                   local-priv (get-in @node-atom [:keypair :private-key])
-                                  bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
+                                  bind-env (hub-msg/build-p2p-link-bind-envelope local-pub local-priv sid)
                                   wire-bytes (encode-browser-wire-envelope! node-atom bind-env peer-pk)]
                               (try (.send channel wire-bytes) (catch :default _ nil)))
                             (apply-p2p-liveness-event! node-atom {:type :p2p-open
@@ -2147,7 +2135,7 @@
                 (hydrate-browser-kem-member-keys! node-atom))
             snap @node-atom
             mkeys (:kem-member-keys snap)
-            base (browser/resolve-keybox-artifact-base-url snap (browser-self-origin) browser-artifact-base-url)]
+            base (browser/resolve-keybox-artifact-base-url snap (browser-self-origin) browser/browser-artifact-base-url)]
         (cond
           (not (map? mkeys))
           (do
@@ -2239,7 +2227,7 @@
               env2-kind (:env2-kind decode-res)
               bind-info (hub-dispatch/unwrap-p2p-link-bind-frame env)]
           (cond
-            (and (map? env) (= :rpc-res (browser/kget env :type :bitecho/type)))
+            (and (map? env) (= :rpc-res (schema/kget env :type :bitecho/type)))
             (do
               (swap! node-atom browser/record-browser-inbound-env2-event
                      env env2-kind nil
@@ -2253,7 +2241,7 @@
                   from-ok? (browser/p2p-link-bind-outer-from-matches? v2? (:from env) sender-pk alias-reg)
                   sid (:session-id bind-ev)
                   sess (when sid (ls-get node-atom :sessions sid))
-                  verified? (boolean (and valid-v2? (map? bind-ev) (verify-p2p-link-bind bind-ev)))]
+                  verified? (boolean (and valid-v2? (map? bind-ev) (hub-msg/verify-p2p-link-bind bind-ev)))]
               (if-not (and v2? valid-v2? from-ok?)
                 (let [reason (if-not v2? :env2-v1-wire-retired :p2p-signaling-rejected)]
                   (swap! node-atom #(cond-> (browser/bump-browser-env2-counter % :env2-rejected-count)
@@ -2527,7 +2515,7 @@
    (let [opts-map (js-opts->map opts)
          cur-node (when-let [na @active-node-atom] @na)
          ls (:light-state cur-node)
-         cur-epoch (long (or (browser/kget opts-map :currentEpoch :current-epoch :epoch) (:finalized-epoch ls) (:current-epoch ls) 0))
+         cur-epoch (long (or (schema/kget opts-map :currentEpoch :current-epoch :epoch) (:finalized-epoch ls) (:current-epoch ls) 0))
          tr-boot (verify-browser-boot-trusted-root opts-map)
          boot-sel (browser/resolve-connect-mesh-bootstrap
                    cur-node opts-map default-bootstrap-descriptor
@@ -2647,17 +2635,17 @@
         pnames (:petnames node)
         agents (when-let [st @anchor-state-atom] (:supervised-agents st))
         agent-entry (when (map? agents)
-                      (or (hub-pers/safe-map-get agents target)
-                          (hub-pers/safe-map-get agents kw-target)))]
-    (or (hub-pers/safe-map-get pnames target)
-        (hub-pers/safe-map-get pnames kw-target)
-        (hub-pers/safe-map-get browser/default-petnames target)
-        (hub-pers/safe-map-get browser/default-petnames kw-target)
+                      (or (schema/safe-map-get agents target)
+                          (schema/safe-map-get agents kw-target)))]
+    (or (schema/safe-map-get pnames target)
+        (schema/safe-map-get pnames kw-target)
+        (schema/safe-map-get browser/default-petnames target)
+        (schema/safe-map-get browser/default-petnames kw-target)
         (when (map? agent-entry)
-          (or (hub-pers/safe-map-get agent-entry :agent-pubkey)
-              (hub-pers/safe-map-get agent-entry "agent-pubkey")
-              (hub-pers/safe-map-get agent-entry :pubkey)
-              (hub-pers/safe-map-get agent-entry "pubkey")))
+          (or (schema/safe-map-get agent-entry :agent-pubkey)
+              (schema/safe-map-get agent-entry "agent-pubkey")
+              (schema/safe-map-get agent-entry :pubkey)
+              (schema/safe-map-get agent-entry "pubkey")))
         target)))
 
 (defn- commit-hub-cmd-res!
@@ -2994,7 +2982,7 @@
                           (when (deref-safe node-atom)
                             (let [node @node-atom
                                   now-ms (.now js/Date)
-                                  active? (boolean (or (seq (:active-channels node)) (browser/kget node :relay-url :relay-fallback-active?)))]
+                                  active? (boolean (or (seq (:active-channels node)) (schema/kget node :relay-url :relay-fallback-active?)))]
                               (step-browser-auto-sync!
                                node-atom
                                {:type :tick :generation (get-in node [:auto-sync :generation] 1)
@@ -3012,7 +3000,7 @@
              timeout-ms (or (:timeout-ms eff) sync-core/default-fetch-timeout-ms)
              node @node-atom
              explicit-relay (:relay-url node)
-             relay-urls (if (ln-shared/non-blank-str? explicit-relay)
+             relay-urls (if (schema/non-blank-str? explicit-relay)
                           [explicit-relay]
                           ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"])
              ctrl (when (exists? js/AbortController) (js/AbortController.))
@@ -3311,7 +3299,7 @@
   ([node-atom opts]
    (let [na (active-na node-atom)
          opts-map (js-opts->map opts)
-         target-url (or (browser/kget opts-map :target-url :targetUrl) "rtc://default")
+         target-url (or (schema/kget opts-map :target-url :targetUrl) "rtc://default")
          rec! #(ln-shared/record-conn-diagnostic! na (or (:code %) (:reason %) :conn-diagnose) %)
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
@@ -3348,9 +3336,9 @@
            keypair (:keypair node)
            caller-pub (fressian/bytes->hex (:public-key keypair))
            caller-eph (fressian/bytes->hex (get-in node [:x25519 :public-key]))
-           callee-pub (resolve-peer-target node (or arg2 (browser/kget opts-map :callee :callee-pubkey)))
+           callee-pub (resolve-peer-target node (or arg2 (schema/kget opts-map :callee :callee-pubkey)))
            epoch (or (:epoch opts-map) 1)
-           burn (or (browser/kget opts-map :burn :burn-amount) 100)
+           burn (or (schema/kget opts-map :burn :burn-amount) 100)
            price (or (:price opts-map) burn)
            memo (or (:memo opts-map) "")
            ls (:light-state node)
@@ -3410,10 +3398,10 @@
 
              :p2p-direct
              (let [offer-map (:offer classified)
-                   caller-pub (browser/kget offer-map :caller-pubkey :caller)
+                   caller-pub (schema/kget offer-map :caller-pubkey :caller)
                    caller-x25519 (when-let [x (:caller-x25519 classified)]
                                    (fressian/hex->bytes x))
-                   offer-hash (browser/kget offer-map :offer-hash :offerHash)
+                   offer-hash (schema/kget offer-map :offer-hash :offerHash)
                    sig-hex (:signature offer-map)
                    sig-valid? (and (string? caller-pub) (string? offer-hash) (string? sig-hex)
                                    (crypto/verify (basalt/hex->bytes caller-pub)
@@ -3430,7 +3418,7 @@
                  :else
                  (let [shared-secret (sealed/x25519-shared-secret (:private-key my-x25519) caller-x25519)
                        session-keys (sealed/derive-channel-keys shared-secret "bitecho-browser-session-salt" :responder)
-                       burn (schema/long0 (browser/kget offer-map :burn :burn-amount) 50)]
+                       burn (schema/long0 (schema/kget offer-map :burn :burn-amount) 50)]
                    (swap! na (fn [st]
                                (-> st
                                    (assoc-in [:sessions caller-pub] {:session-keys session-keys
@@ -3483,7 +3471,7 @@
                             :recipient eff-peer
                             :sealed-frame sealed-frame}
                        route-res (route-browser-envelope! na env)
-                       delivered? (boolean (browser/kget route-res :mesh-submitted? :p2p-direct?))]
+                       delivered? (boolean (schema/kget route-res :mesh-submitted? :p2p-direct?))]
                    (swap! na (fn [st]
                                (-> st
                                    (assoc-in [:sessions eff-peer :seq] seq-num)
@@ -3560,7 +3548,7 @@
              privkey (node-privkey node)
              opts-map (js-opts->map opts)
              transport (:transport opts-map)
-             err-val (browser/kget opts-map :error :reason)
+             err-val (schema/kget opts-map :error :reason)
              gen-val (:generation opts-map)
              cmd-map (cond-> {"cmd" "p2p-channel-state"
                               "session_id" (str session-id)
@@ -3614,7 +3602,7 @@
        (simple-js-error "no-active-node")
        (let [node @na
              privkey (node-privkey node)
-             eff-subnet (or (when (ln-shared/non-blank-str? subnet-id) subnet-id)
+             eff-subnet (or (when (schema/non-blank-str? subnet-id) subnet-id)
                             (:subnet-id node)
                             (get-in node [:light-state :subnet-id])
                             "devnet.bitecho.org")
@@ -4006,7 +3994,7 @@
    (fn [resolve _]
      (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
            na (:node-atom opts)
-           poll-ep (or (browser/kget opts :poll-epoch :poll_epoch) (when na (browser-synced-epoch na)))
+           poll-ep (or (schema/kget opts :poll-epoch :poll_epoch) (when na (browser-synced-epoch na)))
            exec-with-ep!
            (fn [eff-ep]
              (let [now-ms (.now js/Date)
@@ -4068,7 +4056,7 @@
                fallback! (fn [cause]
                            (do-http! (:diagnose (choose-fn (assoc base-args :relay-only? false :wire-failed? true :cause cause)))
                                      resolve))]
-           (-> (send-wire-rpc! node-atom peer-id rpc-req (or (browser/kget opts-map :timeout-ms :timeoutMs) 4000))
+           (-> (send-wire-rpc! node-atom peer-id rpc-req (or (schema/kget opts-map :timeout-ms :timeoutMs) 4000))
                (.then (fn [wres]
                         (if (and (:ok wres) (map? (:data wres)))
                           (on-wire-data peer-id (:data wres) resolve fallback!)
@@ -4097,7 +4085,7 @@
          cs-req (relay/build-relay-chain-state-request relay-url {:pubkey pk :nonce nonce})
          clean (:clean-base-url cs-req)
          url (:url cs-req)
-         relay-only? (boolean (browser/kget opts-map :relay-only? :relayOnly))
+         relay-only? (boolean (schema/kget opts-map :relay-only? :relayOnly))
          verify-and-apply!
          (fn [resp transport-kw]
            (let [outcome (browser/verify-and-apply-chain-state-response
@@ -4145,7 +4133,7 @@
   ([relay-url-or-peer opts]
    (let [opts-map (opts-obj->clj opts)
          node-atom (or (:node-atom opts-map) @active-node-atom)
-         relay-only? (boolean (browser/kget opts-map :relay-only? :relayOnly))
+         relay-only? (boolean (schema/kget opts-map :relay-only? :relayOnly))
          target-peer (browser/relay-url->peer-id relay-url-or-peer)
          base-url (browser/resolve-statusz-base-url relay-url-or-peer target-peer)]
      (run-wire-first-or-http!
@@ -4268,7 +4256,7 @@
   (when (and (exists? js/document) (some? (.-querySelector js/document)))
     (when-let [el (.querySelector js/document (str "meta[name=\"" meta-name "\"]"))]
       (let [v (.getAttribute el "content")]
-        (when (ln-shared/non-blank-str? v)
+        (when (schema/non-blank-str? v)
           (str/trim v))))))
 
 (defn- safe-same-origin-script-src
@@ -4347,9 +4335,9 @@
                               (when (not (str/blank? (str v)))
                                 (str v))))
                           ["url" "relay_url" "relay-url" "relay"])
-        peer-arg (or (browser/kget cm "peer" :peer) "ns1")
+        peer-arg (or (schema/kget cm "peer" :peer) "ns1")
         peer-norm (str/lower-case (str/trim (str peer-arg)))
-        raw-tms (browser/kget cm "timeout_ms" :timeout_ms :timeout-ms)
+        raw-tms (schema/kget cm "timeout_ms" :timeout_ms :timeout-ms)
         clamped-tms (statusz-dashboard/clamp-statusz-timeout-ms raw-tms)
         q-opts (cond-> {:timeout-ms clamped-tms}
                  (or (true? (get cm "relay_only"))
@@ -4497,7 +4485,7 @@
                        (commit-exec-cli-state! node-atom exec-res hydrated-from-cache?)
                        (handle-cli-http-result!
                         node-atom exec-res resp cmd-map eff-verb resolve
-                        {:local-only? (or (browser/kget cmd-map "local_only" "local-only") (:local-only (:opts parsed-cli)) (get-in parsed-cli [:opts "local-only"]) (get-in parsed-cli [:opts "local_only"]))
+                        {:local-only? (or (schema/kget cmd-map "local_only" "local-only") (:local-only (:opts parsed-cli)) (get-in parsed-cli [:opts "local-only"]) (get-in parsed-cli [:opts "local_only"]))
                          :check-conflicting? true :record-ptr? true})))
                    dispatch-after-sci!
                    (fn []
@@ -4568,7 +4556,7 @@
                                           :bwrap-civilization-regression {:passed? true
                                                                           :browser-bundle-sha256 "99005965d85d07d3e125405ce93fc6c25c64cae0b908d58c5288a421c50e13b0"
                                                                           :executed-at 1794853200000}}})
-         eff-spec (if (ln-shared/non-blank-str? spec-edn)
+         eff-spec (if (schema/non-blank-str? spec-edn)
                     spec-edn
                     default-spec)]
      (run-browser-governance-cmd!
@@ -4576,7 +4564,7 @@
        "bip_id" (str (or bip-id "BIP-006"))
        "title" (str (or title bip-id "BIP-006"))
        "spec_edn" eff-spec
-       "subnet_id" (effective-dev-subnet subnet-id)}))))
+       "subnet_id" (browser/effective-dev-subnet subnet-id)}))))
 
 (defn consent-bip-cmd
   "Signs and broadcasts a Tri-Circle Sociocratic consent response for a BIP from the browser light-node (BIP-006 Part 2)."
@@ -4591,8 +4579,8 @@
     (cond-> {"cmd" "bip-consent"
              "bip_id" (str (or bip-id "BIP-006"))
              "circle" (str (or circle "anchor-agent-users"))
-             "subnet_id" (effective-dev-subnet subnet-id)}
-      (ln-shared/non-blank-str? comment)
+             "subnet_id" (browser/effective-dev-subnet subnet-id)}
+      (schema/non-blank-str? comment)
       (assoc "comment" comment)))))
 
 (defn object-bip-cmd
@@ -4605,7 +4593,7 @@
      "bip_id" (str (or bip-id "BIP-006"))
      "circle" (str (or circle "anchor-agent-users"))
      "counterexample_edn" (str (or counterexample-edn "{:type :vopr-seed :seed 1 :failing-invariant :INV-1}"))
-     "subnet_id" (effective-dev-subnet subnet-id)})))
+     "subnet_id" (browser/effective-dev-subnet subnet-id)})))
 
 (defn get-bip-status-cmd
   "Queries local Tri-Circle ratification status for a BIP in the browser light-node (BIP-006 Part 2)."
@@ -4620,7 +4608,7 @@
              cmd-res (handle-cmd (:light-state node)
                                  {"cmd" "bip-status"
                                   "bip_id" (str (or bip-id "BIP-006"))
-                                  "subnet_id" (effective-dev-subnet subnet-id)}
+                                  "subnet_id" (browser/effective-dev-subnet subnet-id)}
                                  privkey)]
          (clj->js (:response cmd-res)))))))
 
@@ -4647,7 +4635,7 @@
                 (.then (fn [ch-data]
                          (let [ch-map (js->clj ch-data :keywordize-keys true)
                                nonce (get-in ch-map [:challenge :nonce])]
-                           (if-not (ln-shared/non-blank-str? nonce)
+                           (if-not (schema/non-blank-str? nonce)
                              (res-js resolve {:ok false :error "challenge-fetch-failed" :response ch-map})
                              (-> (js/fetch (str base-url "/faucet/v1/claim")
                                            #js {:method "POST"
@@ -4734,7 +4722,7 @@
                                  :current-cid (:currentCid opts) :pointer-url pointer-url
                                  :pinned-version (:pinVersion opts) :trusted-deploy-authorities (:trustedAuthorities opts)
                                  :poll-interval-ms poll-ms}
-                          (ln-shared/non-blank-str? crl-url) (assoc :crl-url crl-url)
+                          (schema/non-blank-str? crl-url) (assoc :crl-url crl-url)
                           (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
                           (some? persisted-pol) (assoc :persisted-policy persisted-pol))
                         [[:requirePqcIdentity :require-pqc-identity? boolean]
@@ -4790,10 +4778,10 @@
                      staged (:staged-bundle u0)
                      active-tr (or (:active-trusted-root u0) state-root/bundled-trusted-root-manifest)
                      ptr (:pointer pending)
-                     inc-rel (or (browser/kget ptr :app-release :appRelease) (browser/kget opts :app-release :appRelease) ptr)
-                     inc-carrier (or (:bytes staged) (browser/kget ptr :trusted-root-manifest :trusted-root-anchors))
-                     exp-rel-cid (or (browser/kget ptr :app-release-cid :appReleaseCid) (browser/kget opts :app-release-cid :appReleaseCid))
-                     bound? (or (browser/kget inc-rel :trusted-root-digest "trusted_root_digest" :release-generation "release_generation") exp-rel-cid)
+                     inc-rel (or (schema/kget ptr :app-release :appRelease) (schema/kget opts :app-release :appRelease) ptr)
+                     inc-carrier (or (:bytes staged) (schema/kget ptr :trusted-root-manifest :trusted-root-anchors))
+                     exp-rel-cid (or (schema/kget ptr :app-release-cid :appReleaseCid) (schema/kget opts :app-release-cid :appReleaseCid))
+                     bound? (or (schema/kget inc-rel :trusted-root-digest "trusted_root_digest" :release-generation "release_generation") exp-rel-cid)
                      pupd-res (if bound?
                                 (state-root/verify-app-release-bound-trust-root
                                  active-tr inc-rel inc-carrier
@@ -4832,12 +4820,12 @@
    TTL clamped to <= 3600000 ms, tier clamped to `readonly` or `browser-diag`)."
   [opts]
   (let [m (js->clj opts :keywordize-keys true)
-        raw-tier (str/lower-case (str (or (browser/kget m :tier :sciTier) "readonly")))
+        raw-tier (str/lower-case (str (or (schema/kget m :tier :sciTier) "readonly")))
         safe-tier (if (= raw-tier "browser-diag") "browser-diag" "readonly")
-        raw-ttl (browser/kget m :ttlMs :ttl_ms)
+        raw-ttl (schema/kget m :ttlMs :ttl_ms)
         parsed-ttl (cond
                      (number? raw-ttl) (long raw-ttl)
-                     (ln-shared/non-blank-str? raw-ttl)
+                     (schema/non-blank-str? raw-ttl)
                      (let [n (js/parseInt (str/trim raw-ttl) 10)]
                        (if (js/isNaN n) 900000 (long n)))
                      :else 900000)
@@ -4865,8 +4853,8 @@
 
 (defn- build-peer-rpc-cmd-map
   [base-map m]
-  (let [sid (browser/kget m :sessionId :session_id)
-        rid (browser/kget m :reqId :req_id)]
+  (let [sid (schema/kget m :sessionId :session_id)
+        rid (schema/kget m :reqId :req_id)]
     (cond-> (assoc base-map "now_ms" (.now js/Date))
       sid (assoc "session_id" sid) (:peer m) (assoc "peer" (:peer m)) rid (assoc "req_id" rid))))
 
@@ -5022,7 +5010,7 @@
             node-atom (or (:node-atom opts-clj) @active-node-atom)]
         (cond
           (= norm-verb "help")
-          (let [topic (or (when (string? params) params) (browser/kget params-clj "verb" :verb "topic" :topic))]
+          (let [topic (or (when (string? params) params) (schema/kget params-clj "verb" :verb "topic" :topic))]
             (res-js resolve (browser-cli/build-browser-help topic)))
 
           (cli/help-requested? params-clj)
@@ -5072,7 +5060,7 @@
                     (commit-exec-cli-state! node-atom exec-res)
                     (handle-cli-http-result!
                      node-atom exec-res resp params-clj norm-verb resolve
-                     {:local-only? (browser/kget params-clj "local_only" "local-only" "localOnly")})))]
+                     {:local-only? (schema/kget params-clj "local_only" "local-only" "localOnly")})))]
             (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)
                      (not (puzzle-ops/sci-loaded?)))
               (-> (ensure-sci-loaded!)
@@ -5156,7 +5144,7 @@
              node @na
              light-st (:light-state node)
              diag-js (gobj/get st-js "diagnostics")
-             fin-epoch (schema/long0 (browser/kget light-st :finalized-epoch :epoch))]
+             fin-epoch (schema/long0 (schema/kget light-st :finalized-epoch :epoch))]
          (gobj/set st-js "ok" true)
          (gobj/set st-js "apiVersion" browser-cli/api-version)
          (gobj/set st-js "finalizedEpoch" fin-epoch)
@@ -5229,7 +5217,7 @@
      (fn [na _]
        (let [node @na
              light-st (:light-state node)
-             raw-subs (browser/kget light-st :subscribed-subnets :subnets)
+             raw-subs (schema/kget light-st :subscribed-subnets :subnets)
              eff-subs (vec (distinct (concat (when-let [s (:subnet-id node)] [s])
                                              (when-let [s (:subnet-id light-st)] [s])
                                              (map str (or raw-subs [])))))]
@@ -5247,7 +5235,7 @@
        (let [node @na
              raw-subs (if (and (some? subnets) (not (string? subnets)) (not (coll? subnets)) (not (array? subnets)))
                         (let [m (js-params->clj-map subnets)]
-                          (browser/kget m "subnets" :subnets "subnet_id" "subnet-id"))
+                          (schema/kget m "subnets" :subnets "subnet_id" "subnet-id"))
                         subnets)
              sub-vec (cond
                        (string? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
@@ -5523,7 +5511,7 @@
                  (let [st (when resp (.-status resp))]
                    (-> (.text resp)
                        (.then (fn [txt]
-                                (let [body-map (when (ln-shared/non-blank-str? txt)
+                                (let [body-map (when (schema/non-blank-str? txt)
                                                  (try (js->clj (js/JSON.parse txt)) (catch :default _ nil)))]
                                   (on-done (ln-shared/decode-http-rpc-response {:status st :body-map body-map})))))
                        (.catch (fn [err]
@@ -5542,9 +5530,9 @@
                            (:key-provider snap)
                            (try (active-browser-key-provider snap) (catch :default _ nil)))))
         locked? (boolean (and provider (= :webauthn-locked (try (kp/security-tier provider) (catch :default _ nil)))))
-        pk (or (browser/kget id :pubkey-hex :pubkey) (get-in snap [:light-state :pubkey]) (browser/kget kp-map :pubkey-hex :pubkey) (when-let [pub-bytes (:public-key kp-map)]
-                                                                                                                                      (try (fressian/bytes->hex pub-bytes) (catch :default _ nil))) (when provider (try (kp/public-key provider) (catch :default _ nil))))
-        sk (or (:privkey-bytes id) (browser/kget kp-map :privkey-bytes :private-key))]
+        pk (or (schema/kget id :pubkey-hex :pubkey) (get-in snap [:light-state :pubkey]) (schema/kget kp-map :pubkey-hex :pubkey) (when-let [pub-bytes (:public-key kp-map)]
+                                                                                                                                    (try (fressian/bytes->hex pub-bytes) (catch :default _ nil))) (when provider (try (kp/public-key provider) (catch :default _ nil))))
+        sk (or (:privkey-bytes id) (schema/kget kp-map :privkey-bytes :private-key))]
     {:pk pk :sk sk :provider provider :locked? locked?}))
 
 (defn- browser-synced-epoch
@@ -5564,7 +5552,7 @@
         base #js {"method" m-str}
         {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na nil)
         ep (browser-synced-epoch na)]
-    (if (and (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
+    (if (and (schema/non-blank-str? pk) (or sk (and provider (not locked?))))
       (try
         (let [signer (or sk
                          #(let [sig (kp/sign provider %)]
@@ -5588,7 +5576,7 @@
          base #js {"method" m-str}
          {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)
          ep (browser-synced-epoch na)]
-     (if-not (and ep (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
+     (if-not (and ep (schema/non-blank-str? pk) (or sk (and provider (not locked?))))
        (js/Promise.resolve base)
        (let [ts (.now js/Date)
              nonce (str ts "-" (js/Math.random))]
@@ -5633,7 +5621,7 @@
           (.then #(when (and % (.-ok %)) (.json %)))
           (.then (fn [d]
                    (let [m (when d (js->clj d :keywordize-keys true))
-                         ep (schema/long0 (browser/kget m :finalized_epoch :finalized-epoch :epoch))]
+                         ep (schema/long0 (schema/kget m :finalized_epoch :finalized-epoch :epoch))]
                      (when (and (pos? ep) (deref-safe na))
                        (swap! na #(-> %
                                       (assoc :session-synced-epoch ep :epoch-sync-pending? false)
@@ -5749,8 +5737,8 @@
                   (.catch (fn [err]
                             (try-url! (inc idx) (str (or (when err (.-message err)) err "fetch-error")))))))))]
     (if prefer-rpc?
-      (let [explicit-v (browser/kget opts-clj :voucher "voucher")
-            explicit-did (browser/kget opts-clj :spend-dac-id "spendDacId" "spend_dac_id")
+      (let [explicit-v (schema/kget opts-clj :voucher "voucher")
+            explicit-did (schema/kget opts-clj :spend-dac-id "spendDacId" "spend_dac_id")
             _ (hydrate-browser-live-mldsa65! na)
             run-rpc!
             (fn [ep-override]
@@ -5768,7 +5756,7 @@
                 (ln-shared/storage-rpc-get-blob!
                  nil
                  {:cid expected-cid
-                  :subnet (browser/kget opts-clj :subnet "subnet")
+                  :subnet (schema/kget opts-clj :subnet "subnet")
                   :voucher explicit-v
                   :spend-dac-id explicit-did}
                  rpc-opts
@@ -5844,7 +5832,7 @@
                     (when-let [tr (:transport raw-res)]
                       (gobj/set out "transport" tr))
                     (resolve out))
-                  (let [chunk-base (or (:base-url raw-res) (browser/kget opts-clj :base-url "baseUrl" :relay-url "relayUrl"))
+                  (let [chunk-base (or (:base-url raw-res) (schema/kget opts-clj :base-url "baseUrl" :relay-url "relayUrl"))
                         fetch-chunk!
                         (fn [ch-cid cb]
                           (let [ch-opts (cond-> (-> opts-clj
@@ -5880,9 +5868,9 @@
                     (ln-shared/storage-rpc-reassemble-chunk-manifest!
                      nil
                      mval
-                     {:subnet (browser/kget opts-clj :subnet "subnet")
-                      :voucher (browser/kget opts-clj :voucher "voucher")
-                      :spend-dac-id (browser/kget opts-clj :spend-dac-id "spendDacId" "spend_dac_id")}
+                     {:subnet (schema/kget opts-clj :subnet "subnet")
+                      :voucher (schema/kget opts-clj :voucher "voucher")
+                      :spend-dac-id (schema/kget opts-clj :spend-dac-id "spendDacId" "spend_dac_id")}
                      (browser/build-browser-storage-rpc-opts
                       (when (deref-safe na) @na)
                       {:relay-url chunk-base})
@@ -5979,7 +5967,7 @@
                                                          (core-infra/verify-fetched-artifact-pointer ptr-map sub clean-path))
                                                   verified-ptr (:pointer vchk)
                                                   target-cid (when (:ok? vchk)
-                                                               (some-> (or (:pointer/target verified-ptr) (browser/kget ptr-map :pointer/target :target) (:cid raw-ptr) (:cid ptr-map))
+                                                               (some-> (or (:pointer/target verified-ptr) (schema/kget ptr-map :pointer/target :target) (:cid raw-ptr) (:cid ptr-map))
                                                                        str str/trim not-empty))]
                                               (if target-cid
                                                 (fetch-blob-by-cid! target-cid sub clean-path b verified-ptr)
@@ -6015,7 +6003,7 @@
    strictly via `hub-identity/commit-directory-register-outcome` (Rules 2 & 5)."
   [node-atom dir-eff exec-res cmd-map resolve]
   (let [node-snap (when node-atom @node-atom)
-        explicit-base (some-> (browser/kget cmd-map "base_url" "baseUrl" "relay_url" "relay-url")
+        explicit-base (some-> (schema/kget cmd-map "base_url" "baseUrl" "relay_url" "relay-url")
                               str str/trim not-empty)
         relay-raw (or explicit-base (:relay-url node-snap))
         plan (browser/build-directory-http-post-request
@@ -6052,7 +6040,7 @@
                                (let [status (.-status res)]
                                  (-> (.text res)
                                      (.then (fn [body-text]
-                                              (let [parsed (when (ln-shared/non-blank-str? body-text)
+                                              (let [parsed (when (schema/non-blank-str? body-text)
                                                              (try (js->clj (.parse js/JSON body-text)) (catch :default _ nil)))
                                                     cls (browser/classify-directory-post-response status body-text parsed)]
                                                 (if (= :commit (:action cls))
@@ -6179,7 +6167,7 @@
      (fn [na _]
        (let [entries (mapv (fn [[k v]]
                              (let [m (if (map? v) v {:offer v})]
-                               (assoc m :offerId (str (or (browser/kget m :offer-id :session-id) k)))))
+                               (assoc m :offerId (str (or (schema/kget m :offer-id :session-id) k)))))
                            (or (ls-get na :pending-offers) {}))]
          (js/Promise.resolve #js {"ok" true "pendingOffers" (clj->js (redact-for-js entries))}))))))
 
@@ -6190,8 +6178,8 @@
    (with-opts-node opts
      (fn [na opts-clj]
        (js/Promise.resolve (open-channel na callee
-                                         (schema/long0 (browser/kget opts-clj :price "price") 10)
-                                         (schema/long0 (browser/kget opts-clj :deposit "deposit") 500)))))))
+                                         (schema/long0 (schema/kget opts-clj :price "price") 10)
+                                         (schema/long0 (schema/kget opts-clj :deposit "deposit") 500)))))))
 
 (defn open-session-v11
   "BIP-017a v1.1.0: Opens an encrypted session/channel with `peer` and returns a Promise."
@@ -6271,7 +6259,7 @@
          na (resolve-node-atom opts-clj)
          {:keys [raw-cid valid-cid? mirrors concurrency max-bytes pre-manifest envelope]}
          (browser/parse-chunked-artifact-opts manifest-cid opts-clj browser-cli/default-artifact-base-urls)
-         fetch-fn (or (browser/kget opts-clj :fetch-fn "fetchFn") (when (exists? js/fetch) js/fetch))
+         fetch-fn (or (schema/kget opts-clj :fetch-fn "fetchFn") (when (exists? js/fetch) js/fetch))
          emit-diag! (fn [d]
                       (when (deref-safe na)
                         (emit-diagnose-event! na d)))]
@@ -6479,7 +6467,7 @@
               ;; while preserving the counted :kem-keys-mismatch diagnostic (Rule 5).
               (if (and unlocked? (= :kem-keys-mismatch (:error res)))
                 (let [target-seq (let [s (when (map? existing-kem)
-                                           (browser/kget existing-kem :kem/seq :kem-seq :kem_seq))]
+                                           (schema/kget existing-kem :kem/seq :kem-seq :kem_seq))]
                                    (if (and (integer? s) (pos? (long s))) (long s) 1))
                       healed (kp/derive-deterministic-kem-keys-from-provider
                               {:key-provider provider
@@ -6501,7 +6489,7 @@
 (defn- browser-provision-kem-keys-impl!
   [verb default-rotate? opts-js]
   (let [opts (opts-obj->clj opts-js)
-        na (or (browser/kget opts :node-atom :nodeAtom) @active-node-atom)]
+        na (or (schema/kget opts :node-atom :nodeAtom) @active-node-atom)]
     (if-not (deref-safe na)
       (node-not-initialized-promise {"cmd" verb})
       (let [node @na
@@ -6509,7 +6497,7 @@
             rotate? (boolean (or default-rotate?
                                  (true? (:rotate opts))
                                  (true? (get opts "rotate"))))
-            raw-seq (browser/kget opts :kem-seq :kem_seq :kemSeq "kem_seq" "kem-seq")
+            raw-seq (schema/kget opts :kem-seq :kem_seq :kemSeq "kem_seq" "kem-seq")
             parsed-seq (parse-browser-kem-seq raw-seq)
             pub-hex (or (get-in node [:light-state :pubkey])
                         (when-let [pk (kp/public-key provider)]
@@ -6583,10 +6571,6 @@
            "quarantined_session_ids" q-ids
            "keystore_security_tier" (name tier)})))
 
-(def browser-artifact-base-url
-  "Canonical alias for `browser/browser-artifact-base-url`."
-  browser/browser-artifact-base-url)
-
 (defn- make-browser-async-signer!
   [provider]
   (when provider
@@ -6640,10 +6624,10 @@
 (defn- run-browser-backup-storage-rpc!
   "Shared WebRTC-first + async-sign Storage RPC runner for browser backup publish & restore."
   [{:keys [na provider op pk sk opts relay-base st rpc-fn! on-ok on-payment-err on-fallback]}]
-  (let [explicit-v (browser/kget opts :voucher :voucher_id)
-        explicit-did (browser/kget opts :spend-dac-id :spend_dac_id :spendDacId)
+  (let [explicit-v (schema/kget opts :voucher :voucher_id)
+        explicit-did (schema/kget opts :spend-dac-id :spend_dac_id :spendDacId)
         open-peer (browser/select-open-storage-rpc-peer (open-mesh-peer-ids na) (assoc opts :relay-url relay-base))
-        wire-sender! (make-browser-wire-rpc-sender! na open-peer (browser/kget opts :timeout-ms :timeoutMs))
+        wire-sender! (make-browser-wire-rpc-sender! na open-peer (schema/kget opts :timeout-ms :timeoutMs))
         rpc-io (cond-> {:send-http-rpc! browser-http-rpc-sender!}
                  wire-sender! (assoc :send-wire-rpc! wire-sender!)
                  (and (nil? sk) provider) (assoc :sign-bytes-async! (make-browser-async-signer! provider)))]
@@ -6661,7 +6645,7 @@
                                {:pubkey-hex pk
                                 :privkey-bytes sk
                                 :relay-url relay-base
-                                :relay-only? (boolean (browser/kget opts :relay-only? :relayOnly))
+                                :relay-only? (boolean (schema/kget opts :relay-only? :relayOnly))
                                 :wire-available? (boolean wire-sender!)
                                 :current-epoch eff-ep
                                 :state-snapshot (or state-snap
@@ -6784,12 +6768,12 @@
                                                   :blob blob
                                                   :pointer ptr
                                                   :slot (:slot opts)
-                                                  :min-expected-seq (browser/kget opts :min-expected-seq :min_expected_seq :minExpectedSeq)})]
+                                                  :min-expected-seq (schema/kget opts :min-expected-seq :min_expected_seq :minExpectedSeq)})]
     (if-not (:ok? unpacked)
       (do
         (record-browser-backup-diag! na (:error unpacked) {:stage :backup-restore})
         (js-err (name (:error unpacked))))
-      (let [obs-hwm (browser/kget opts :observed-hwm :observed_hwm :observedHwm)
+      (let [obs-hwm (schema/kget opts :observed-hwm :observed_hwm :observedHwm)
             merged (backup/merge-restored-state st (:payload unpacked) obs-hwm)
             next-node (swap! na assoc :light-state (:state merged))]
         (persist-node-state! next-node)
@@ -6993,10 +6977,10 @@
           (with-node!
             (fn [na]
               (let [m (opts-obj->clj req)
-                    subnet (str (or (browser/kget m :subnet :subnet-id) ""))
+                    subnet (str (or (schema/kget m :subnet :subnet-id) ""))
                     path (str (or (:path m) ""))
                     seq-num (schema/long0 (:seq m))
-                    target-cid (browser/kget m :targetCid :target-cid :target_cid)
+                    target-cid (schema/kget m :targetCid :target-cid :target_cid)
                     provider (active-browser-key-provider @na)
                     msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
                 (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
@@ -7410,7 +7394,7 @@
          "revokeAppGrants"
          (fn [& [app-origin cid]]
            (let [cur-st (app-grants-state)
-                 ev (if (ln-shared/non-blank-str? app-origin)
+                 ev (if (schema/non-blank-str? app-origin)
                       {:type :revoke :app-origin app-origin :cid cid}
                       {:type :revoke-all})
                  [st' effs] (artifact-browser/transition-app-grants cur-st ev)]

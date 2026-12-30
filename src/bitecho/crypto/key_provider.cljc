@@ -12,9 +12,6 @@
   #?(:clj (:import [javax.crypto SecretKeyFactory]
                    [javax.crypto.spec PBEKeySpec])))
 
-(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
-(def ^:private ed25519-pkcs8-prefix-hex principal/ed25519-pkcs8-prefix-hex)
-
 #?(:cljs
    (def ^:private node-crypto
      (when (exists? js/require)
@@ -107,7 +104,7 @@
   [pk]
   (when-let [raw (normalize-pubkey-hex pk)]
     (if (= 64 (count raw))
-      (str ed25519-spki-prefix-hex raw)
+      (str principal/ed25519-spki-prefix-hex raw)
       raw)))
 
 (defn extract-ed25519-seed
@@ -145,7 +142,7 @@
 
 (defn- seed->pkcs8-bytes
   [seed32]
-  (fressian/concat-bytes (fressian/hex->bytes ed25519-pkcs8-prefix-hex) seed32))
+  (fressian/concat-bytes (fressian/hex->bytes pqc/ed25519-pkcs8-prefix-hex) seed32))
 
 ;; =============================================================================
 ;; IKeyProvider Protocol

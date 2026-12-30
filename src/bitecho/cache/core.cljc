@@ -41,14 +41,10 @@
 (def ^:private one-mib-double 1048576.0)
 (def ^:private ln2 #?(:clj (Math/log 2.0) :cljs (js/Math.log 2.0)))
 
-(def valid-cid? "Re-export of `schema/valid-cid64-lc?`." schema/valid-cid64-lc?)
-
-(def normalize-cid "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
-
 (defn cid-shard-relpath
   "Returns `[shard-dir cid]` for 256-bucket sharded layout `cache/blobs/<cid[0..2]>/<cid>`."
   [cid]
-  (when-let [norm (normalize-cid cid)]
+  (when-let [norm (schema/normalize-cid64 cid)]
     [(subs norm 0 2) norm]))
 
 ;; =============================================================================
@@ -134,7 +130,7 @@
   "Purely records or updates a cached blob entry in `cache-index`."
   [cache-index {:keys [cid size-bytes media-type tier freq chunk-count fetch-cost-factor now-ms]}]
   (let [idx (or cache-index (init-cache-index))
-        norm (normalize-cid cid)]
+        norm (schema/normalize-cid64 cid)]
     (if-not norm
       idx
       (let [existing (get-in idx [:entries norm])
@@ -161,7 +157,7 @@
   ([cache-index cid] (record-access cache-index cid nil))
   ([cache-index cid now-ms]
    (let [idx (or cache-index (init-cache-index))
-         norm (normalize-cid cid)]
+         norm (schema/normalize-cid64 cid)]
      (if-let [entry (and norm (get-in idx [:entries norm]))]
        (let [next-seq (inc (long (or (:access-seq idx) 0)))]
          (-> idx
@@ -238,7 +234,7 @@
                             (str "storage/" (:pubkey state) "/" slot)))
               ptr (or (get cmd-map "pointer") (:pointer cmd-map)
                       (record/state-resolve-pointer state subnet path))
-              target-cid (normalize-cid (:pointer/target ptr))]
+              target-cid (schema/normalize-cid64 (:pointer/target ptr))]
           (when (and target-cid
                      (nil? (get-in state [:storage-blobs target-cid]))
                      (nil? (get-in state [:blobs target-cid])))
@@ -248,10 +244,10 @@
         (when-not (conflicting-artifact-targets? cmd-map)
           (let [raw-path (str (or (get cmd-map "path") (:path cmd-map) ""))
                 path (str/replace (str/trim raw-path) #"^/+" "")
-                explicit-cid (normalize-cid (or (get cmd-map "cid") (:cid cmd-map)))
+                explicit-cid (schema/normalize-cid64 (or (get cmd-map "cid") (:cid cmd-map)))
                 ptr (when-not (str/blank? path)
                       (record/state-resolve-pointer state subnet path))
-                target-cid (or explicit-cid (normalize-cid (:pointer/target ptr)))]
+                target-cid (or explicit-cid (schema/normalize-cid64 (:pointer/target ptr)))]
             (when (and target-cid
                        (nil? (get-in state [:artifact-blobs target-cid]))
                        (nil? (get-in state [:blobs target-cid])))
@@ -282,13 +278,13 @@
                             (str "storage/" (:pubkey state) "/" slot)))
               ptr (or (get cmd-map "pointer") (:pointer cmd-map)
                       (record/state-resolve-pointer state subnet path))
-              target-cid (normalize-cid (:pointer/target ptr))
+              target-cid (schema/normalize-cid64 (:pointer/target ptr))
               chain-cids (->> (or (:chain-cids (record/state-chain-info state subnet path)) [])
-                              (keep normalize-cid)
+                              (keep schema/normalize-cid64)
                               vec)
               cached (get-in state [:storage-read-cache [subnet path]])
               cached-cid (when (and (map? cached) (contains? cached :data))
-                           (normalize-cid (:cid cached)))
+                           (schema/normalize-cid64 (:cid cached)))
               ordered (cond
                         (empty? chain-cids)
                         (if target-cid [target-cid] [])
@@ -322,7 +318,7 @@
    or raw bytes) under `cid` into `:blobs`, `:storage-blobs`, and `:artifact-blobs` on a transient
    state snapshot passed to a single read command (never persisted back to `state-atom`)."
   [state cid blob-or-bytes]
-  (let [norm-cid (normalize-cid cid)]
+  (let [norm-cid (schema/normalize-cid64 cid)]
     (if-not (and (map? state) norm-cid (some? blob-or-bytes))
       state
       (let [blob-map (if (and (map? blob-or-bytes) (contains? blob-or-bytes :blob/bytes))
@@ -468,7 +464,7 @@
   [disk-entries {:keys [pinned-cids active-pointer-cids]}]
   (let [sorted-valid (->> disk-entries
                           (keep (fn [item]
-                                  (let [norm (normalize-cid (:cid item))
+                                  (let [norm (schema/normalize-cid64 (:cid item))
                                         sz (:size-bytes item)]
                                     (when (and norm (number? sz) (>= (long sz) 0))
                                       {:cid norm

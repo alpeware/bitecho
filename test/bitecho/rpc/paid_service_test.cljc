@@ -11,10 +11,13 @@
   (:require [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.cli :as cli]
+            [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -49,7 +52,7 @@
               :price-ech price-ech
               :retention (if (= :free settlement-mode) :none :wal-pinned)
               :reserve-ttl-ms 60000}]
-    (assoc base :descriptor-hash (gw/compute-local-service-spec-hash base))))
+    (assoc base :descriptor-hash (hub-common/compute-local-service-spec-hash base))))
 
 (defn- make-paid-bundle
   ([price-ech] (make-paid-bundle 1 price-ech))
@@ -75,18 +78,18 @@
 (defn- make-paid-admit-ev
   [{:keys [caller-kp svc op req-id payload channel-id seq-n epoch now-ms max-price-ech faucet? locked-balance]}]
   (let [caller-hex (fressian/bytes->hex (:public caller-kp))
-        p-sha (gw/canonical-payload-sha256 payload)
-        q (gw/make-quote {:service-id (:service-id svc)
-                          :op op
-                          :manifest-cid (:manifest-cid svc)
-                          :descriptor-hash (:descriptor-hash svc)
-                          :pricing-model (:pricing-model svc)
-                          :max-price-ech (or max-price-ech (:price-ech svc))
-                          :settlement-mode (:settlement-mode svc)
-                          :recipient-principal (:recipient-principal svc)
-                          :quoted-epoch epoch
-                          :quote-expires-epoch (+ epoch 120)})
-        auth (gw/sign-caller-auth
+        p-sha (registry/canonical-payload-sha256 payload)
+        q (hub-common/make-quote {:service-id (:service-id svc)
+                                  :op op
+                                  :manifest-cid (:manifest-cid svc)
+                                  :descriptor-hash (:descriptor-hash svc)
+                                  :pricing-model (:pricing-model svc)
+                                  :max-price-ech (or max-price-ech (:price-ech svc))
+                                  :settlement-mode (:settlement-mode svc)
+                                  :recipient-principal (:recipient-principal svc)
+                                  :quoted-epoch epoch
+                                  :quote-expires-epoch (+ epoch 120)})
+        auth (pipeline/sign-caller-auth
               (:private caller-kp)
               {:channel-id channel-id
                :holder caller-hex
@@ -94,7 +97,7 @@
                :settlement-mode (:settlement-mode svc)
                :max-price-ech (:max-price-ech q)
                :seq seq-n
-               :quote-hash (gw/compute-quote-hash q)
+               :quote-hash (hub-common/compute-quote-hash q)
                :req-id req-id
                :payload-sha256 p-sha})]
     {:sender caller-hex
@@ -225,15 +228,15 @@
                               {:price-ech price :settlement-mode mode
                                :recipient-principal (when (= :escrow mode) prov-pk) :advertise? true})
                         gw0 (init-dl-pipeline prov-pk spec)
-                        q (gw/dry-run-quote-service gw0 {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
+                        q (pipeline/dry-run-quote-service gw0 {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
                         payload {:where [[:e :a price]]}
                         req-id (str "gen-" price "-" (name mode))
-                        ca (gw/sign-caller-auth (:private caller-kp)
-                                                {:channel-id "ch-gen" :holder caller-pk
-                                                 :recipient-principal (when (= :escrow mode) prov-pk)
-                                                 :settlement-mode mode :max-price-ech price :seq 1
-                                                 :quote-hash (:quote-hash q) :req-id req-id
-                                                 :payload-sha256 (gw/canonical-payload-sha256 payload)})
+                        ca (pipeline/sign-caller-auth (:private caller-kp)
+                                                      {:channel-id "ch-gen" :holder caller-pk
+                                                       :recipient-principal (when (= :escrow mode) prov-pk)
+                                                       :settlement-mode mode :max-price-ech price :seq 1
+                                                       :quote-hash (:quote-hash q) :req-id req-id
+                                                       :payload-sha256 (registry/canonical-payload-sha256 payload)})
                         adm (env2-h/admit-dl-pipeline
                              gw0 {:sender caller-pk :req-id req-id :payload payload :current-epoch 500 :now-ms 1000
                                   :channel-id "ch-gen" :channel-cap (+ price 500) :channel-expiry-epoch 2000
@@ -315,14 +318,14 @@
             [st3 fx-retry] (pipeline/admit-call st2 ev {})
             cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-retry))]
         (is (and (some? disp) (= :reserve (get-in wal-res [:record :kind]))))
-        (is (false? (gw/can-refund-escrow? st1 "ch-1" 500)))
+        (is (false? (pipeline/can-refund-escrow? st1 "ch-1" 500)))
         (is (contains? (diag-codes (second (pipeline/admit-call st1 ev2 {}))) :rpc-hwm-channel-busy))
         (is (= [100 25 75] [(:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt)]))
-        (is (true? (:ok? (gw/verify-settlement-receipt rcpt {:provider-pubkey prov-hex}))))
-        (is (false? (:ok? (gw/verify-settlement-receipt (assoc-in rcpt [:caller-auth :sig] "0000") {:provider-pubkey prov-hex}))))
-        (is (= :provider-principal-mismatch (:error (gw/verify-settlement-receipt (assoc rcpt :provider-principal other-hex) {:provider-pubkey prov-hex}))))
-        (is (= :receipt-id-mismatch (:error (gw/verify-settlement-receipt (assoc rcpt :receipt-id "deadbeef") {:provider-pubkey prov-hex}))))
-        (is (false? (gw/can-refund-escrow? st2 "ch-1" 505)))
+        (is (true? (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey prov-hex}))))
+        (is (false? (:ok? (pipeline/verify-settlement-receipt (assoc-in rcpt [:caller-auth :sig] "0000") {:provider-pubkey prov-hex}))))
+        (is (= :provider-principal-mismatch (:error (pipeline/verify-settlement-receipt (assoc rcpt :provider-principal other-hex) {:provider-pubkey prov-hex}))))
+        (is (= :receipt-id-mismatch (:error (pipeline/verify-settlement-receipt (assoc rcpt :receipt-id "deadbeef") {:provider-pubkey prov-hex}))))
+        (is (false? (pipeline/can-refund-escrow? st2 "ch-1" 505)))
         (is (= {:sum 5} (:result cached)))
         (is (= 100 (get-in st3 [:channel-hwm "ch-1" :spent])))
         (is (contains? (diag-codes (second (pipeline/admit-call st2 (assoc ev :payload {:a 42}) {})))
@@ -337,11 +340,11 @@
                                                           :service-generation (:service-generation dispb) :ok? true :result {:ok 1}
                                                           :now-ms 1050 :current-epoch 500 :provider-privkey (:private prov-kp)})
             rcpt-b (:settlement-receipt send-b)]
-        (is (= :invalid-burn-split (:error (gw/verify-settlement-receipt (assoc rcpt-b :burn-ech 0 :provider-credit-ech 10) {:provider-pubkey prov-hex}))))
+        (is (= :invalid-burn-split (:error (pipeline/verify-settlement-receipt (assoc rcpt-b :burn-ech 0 :provider-credit-ech 10) {:provider-pubkey prov-hex}))))
         (is (contains? (diag-codes (second (pipeline/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay))
         (is (contains? (diag-codes (second (pipeline/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key)))
       ;; MAX_SAFE_INTEGER receipt roundtrip
-      (let [max-ech gw/max-safe-integer
+      (let [max-ech receipt/max-safe-integer
             whale-svc (make-test-service prov-hex {:service-id "whale-calc" :price-ech max-ech :settlement-mode :escrow})
             stw0 (first (pipeline/register-service st0 whale-svc))
             ev-w (make-paid-admit-ev {:caller-kp caller-kp :svc whale-svc :op :plugin.whale-calc/eval
@@ -354,7 +357,7 @@
             rw (:settlement-receipt sw)]
         (is (= max-ech (:actual-charge-ech rw)))
         (is (= max-ech (+ (:burn-ech rw) (:provider-credit-ech rw))))
-        (is (true? (:ok? (gw/verify-settlement-receipt rw {:provider-pubkey prov-hex}))))))))
+        (is (true? (:ok? (pipeline/verify-settlement-receipt rw {:provider-pubkey prov-hex}))))))))
 
 (deftest wal-replay-compaction-and-pinned-escrow-test
   (testing "WAL replay boot-expires active leases, trims torn tail, halts on interior corruption/unknown kind, preserves :compaction-meta, auto-unpin & pinned escrow"
@@ -415,12 +418,12 @@
       (is (some #(= :rpc-receipts-load-failed (:code %)) (:diagnostics bad-replay)))
       (is (true? (:paid-admission-halted? (:state unk-replay))))
       (is (= [7 42] [(:generation (:state meta-replay)) (:lease-seq (:state meta-replay))]))
-      (is (true? (gw/can-refund-escrow? st-settled "ch-w" 505)))
-      (is (true? (gw/can-refund-escrow? (:state settled-replay) "ch-w" 505)))
-      (is (true? (gw/needs-wal-compaction? {:wal-record-count gw/default-wal-compaction-records} 0)))
-      (is (true? (gw/needs-wal-compaction? {:wal-record-count 1} gw/default-wal-compaction-bytes)))
+      (is (true? (pipeline/can-refund-escrow? st-settled "ch-w" 505)))
+      (is (true? (pipeline/can-refund-escrow? (:state settled-replay) "ch-w" 505)))
+      (is (true? (pipeline/needs-wal-compaction? {:wal-record-count pipeline/default-wal-compaction-records} 0)))
+      (is (true? (pipeline/needs-wal-compaction? {:wal-record-count 1} pipeline/default-wal-compaction-bytes)))
       (is (= [50 200] [(get-in st-filled [:channel-hwm "ch-w" :spent]) (get-in st-filled [:channel-hwm "ch-fill" :spent])]))
-      (is (false? (gw/can-refund-escrow? st-filled "ch-w" 505))))))
+      (is (false? (pipeline/can-refund-escrow? st-filled "ch-w" 505))))))
 
 ;; =============================================================================
 ;; BPR1 Framing, Paid Plugin E2E, Reload/Rollback Overrides & Channel Meta
@@ -477,15 +480,15 @@
           [reg2 fx-en] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
           ;; Full E2E paid plugin call -> SCI eval -> dual-sig receipt
           payload {:a 19 :b 23}
-          q (gw/make-quote {:service-id "echo-calc" :op :plugin.echo-calc/eval :manifest-cid (:manifest-cid svc-spec)
-                            :descriptor-hash (:descriptor-hash svc-spec) :pricing-model :flat :max-price-ech 50
-                            :settlement-mode :escrow :recipient-principal prov-hex :quoted-epoch 500 :quote-expires-epoch 620})
+          q (hub-common/make-quote {:service-id "echo-calc" :op :plugin.echo-calc/eval :manifest-cid (:manifest-cid svc-spec)
+                                    :descriptor-hash (:descriptor-hash svc-spec) :pricing-model :flat :max-price-ech 50
+                                    :settlement-mode :escrow :recipient-principal prov-hex :quoted-epoch 500 :quote-expires-epoch 620})
           mk-auth (fn [ch req-id seq-n p]
-                    (gw/sign-caller-auth (:private caller-kp)
-                                         {:channel-id ch :holder caller-hex :recipient-principal prov-hex
-                                          :settlement-mode :escrow :max-price-ech 50 :seq seq-n
-                                          :quote-hash (gw/compute-quote-hash q) :req-id req-id
-                                          :payload-sha256 (gw/canonical-payload-sha256 p)}))
+                    (pipeline/sign-caller-auth (:private caller-kp)
+                                               {:channel-id ch :holder caller-hex :recipient-principal prov-hex
+                                                :settlement-mode :escrow :max-price-ech 50 :seq seq-n
+                                                :quote-hash (hub-common/compute-quote-hash q) :req-id req-id
+                                                :payload-sha256 (registry/canonical-payload-sha256 p)}))
           {gw1 :state disp :exec} (admit-and-wal-reserve
                                    gw0 {:sender caller-hex :service-id "echo-calc" :op :plugin.echo-calc/eval
                                         :req-id "e2e-1" :payload payload :current-epoch 500 :now-ms 2000
@@ -562,7 +565,7 @@
       (is (true? (pipeline/lease-alive? gw1 (:lease-id disp) 2002)))
       (is (= {:sum 42} (:result send-fx)))
       (is (= [50 13 37] (mapv #(% (:settlement-receipt send-fx)) [:actual-charge-ech :burn-ech :provider-credit-ech])))
-      (is (true? (:ok? (gw/verify-settlement-receipt (:settlement-receipt send-fx) {:provider-pubkey prov-hex}))))
+      (is (true? (:ok? (pipeline/verify-settlement-receipt (:settlement-receipt send-fx) {:provider-pubkey prov-hex}))))
       (is (= 50 (get-in gw2 [:channel-hwm "ch-e2e" :spent])))
       (is (empty? (:active-leases gwc2)))
       (is (some #(= :wal-append-fsync (:op %)) fx-m2-next))
@@ -587,19 +590,19 @@
                                              "esc-ref" {:holder raw64 :locked-ech 600 :refunded? true :expiry-epoch 3000}
                                              "esc-anon" {:locked-ech 600 :expiry-epoch 3000}}}}]
       (is (= {:channel-id "dac-faucet" :channel-cap 120 :channel-expiry-epoch 1800 :faucet-dac? true}
-             (gw/resolve-local-channel-meta core-st "dac-faucet" 500)))
+             (pipeline/resolve-local-channel-meta core-st "dac-faucet" 500)))
       (is (= {:channel-id "ch-escrow" :channel-cap 900 :channel-expiry-epoch 3000 :faucet-dac? false}
-             (gw/resolve-local-channel-meta core-st "ch-escrow" 500)))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "ch-missing" 500))))
-      (is (= 380 (:channel-cap (gw/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "bb22" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "dac-rev" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "dac-rev2" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :escrow}))))
-      (is (= 700 (:channel-cap (gw/resolve-local-channel-meta core-st "esc-1" 500 {:sender "aa11" :settlement-mode :escrow}))))
-      (is (= 600 (:channel-cap (gw/resolve-local-channel-meta core-st "esc-live" 500 {:sender spki88 :settlement-mode :escrow}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "esc-ref" 500 {:sender spki88 :settlement-mode :escrow}))))
-      (is (= 0 (:channel-cap (gw/resolve-local-channel-meta core-st "esc-anon" 500 {:sender spki88 :settlement-mode :escrow :require-explicit-holder? true})))))))
+             (pipeline/resolve-local-channel-meta core-st "ch-escrow" 500)))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "ch-missing" 500))))
+      (is (= 380 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :burn}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "bb22" :settlement-mode :burn}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-rev" 500 {:sender "aa11" :settlement-mode :burn}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-rev2" 500 {:sender "aa11" :settlement-mode :burn}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :escrow}))))
+      (is (= 700 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-1" 500 {:sender "aa11" :settlement-mode :escrow}))))
+      (is (= 600 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-live" 500 {:sender spki88 :settlement-mode :escrow}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-ref" 500 {:sender spki88 :settlement-mode :escrow}))))
+      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-anon" 500 {:sender spki88 :settlement-mode :escrow :require-explicit-holder? true})))))))
 
 ;; =============================================================================
 ;; Capability Descriptors, Opt-In Advertise, Remote Quoting & Browser Scope
@@ -639,21 +642,21 @@
           core-st {:pubkey charlie-pk :subnet-id "bitecho.org/dev" :epoch 500 :finalized-epoch 500
                    :capabilities {["bitecho.org/dev" (:path packed)] (:pointer packed)}
                    :capability-blobs {(:cid packed) (:blob packed)}}
-          resolved (gw/resolve-remote-rpc-services core-st {:peer bob-pk})
+          resolved (hub-common/resolve-remote-rpc-services core-st {:peer bob-pk})
           ls-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "list" "peer" bob-pk} nil)
           qt-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
                                                        "peer" bob-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
           qt-wrong (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
                                                          "peer" charlie-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
-          remote-q (gw/dry-run-quote-remote-service core-st {:peer bob-pk :service-id "remote-calc" :op :plugin.remote-calc/eval
-                                                             :subnet-id "bitecho.org/dev" :current-epoch 500 :ttl-epochs 120})
-          bob-spec (assoc good-svc :descriptor-hash (gw/compute-local-service-spec-hash good-svc))
+          remote-q (hub-common/dry-run-quote-remote-service core-st {:peer bob-pk :service-id "remote-calc" :op :plugin.remote-calc/eval
+                                                                     :subnet-id "bitecho.org/dev" :current-epoch 500 :ttl-epochs 120})
+          bob-spec (assoc good-svc :descriptor-hash (hub-common/compute-local-service-spec-hash good-svc))
           bob-gw0 (first (pipeline/register-service (pipeline/init-pipeline-state {:provider-principal bob-pk :signing-configured? true}) bob-spec))
-          ca (gw/sign-caller-auth (:private charlie-kp)
-                                  {:channel-id "ch-rem" :holder charlie-pk :recipient-principal bob-pk
-                                   :settlement-mode :escrow :max-price-ech 88 :seq 1
-                                   :quote-hash (:quote-hash remote-q) :req-id "req-rem-1"
-                                   :payload-sha256 (gw/canonical-payload-sha256 {:x 7})})
+          ca (pipeline/sign-caller-auth (:private charlie-kp)
+                                        {:channel-id "ch-rem" :holder charlie-pk :recipient-principal bob-pk
+                                         :settlement-mode :escrow :max-price-ech 88 :seq 1
+                                         :quote-hash (:quote-hash remote-q) :req-id "req-rem-1"
+                                         :payload-sha256 (registry/canonical-payload-sha256 {:x 7})})
           {exec-rem :exec} (admit-and-wal-reserve
                             bob-gw0 {:sender charlie-pk :service-id "remote-calc" :op :plugin.remote-calc/eval
                                      :req-id "req-rem-1" :payload {:x 7} :current-epoch 500 :now-ms 1000
@@ -664,7 +667,7 @@
           priv-spec (let [s {:service-id "hidden-oracle" :version 1 :manifest-cid (apply str (repeat 64 "a"))
                              :ops [:plugin.hidden-oracle/eval] :settlement-mode :burn :pricing-model :flat
                              :price-ech 42 :reserve-ttl-ms 60000 :advertise? false}]
-                      (assoc s :descriptor-hash (gw/compute-local-service-spec-hash s)))
+                      (assoc s :descriptor-hash (hub-common/compute-local-service-spec-hash s)))
           [gw-priv _] (pipeline/register-service (pipeline/init-pipeline-state {}) priv-spec)
           ;; Plugin default :advertise? false & CLI parsing
           b (make-paid-bundle 1 50)
@@ -685,10 +688,10 @@
              [(get-in qt-res [:response "ok"]) (get-in qt-res [:response "quote" "max_price_ech"]) (get-in qt-res [:response "quote" "descriptor_hash"])]))
       (is (= "rpc-service-not-registered" (get-in qt-wrong [:response "error"])))
       (is (and (true? (:ok? remote-q)) (some? exec-rem)))
-      (is (empty? (gw/list-registered-services gw-priv)))
-      (is (= 1 (count (gw/list-registered-services gw-priv {:include-private? true}))))
-      (is (= :rpc-service-not-registered (:error (gw/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500}))))
-      (is (= 42 (get-in (gw/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500 :include-private? true}) [:quote :max-price-ech])))
+      (is (empty? (pipeline/list-registered-services gw-priv)))
+      (is (= 1 (count (pipeline/list-registered-services gw-priv {:include-private? true}))))
+      (is (= :rpc-service-not-registered (:error (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500}))))
+      (is (= 42 (get-in (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500 :include-private? true}) [:quote :max-price-ech])))
       (is (false? (boolean (get-in reg-priv [:plugins "echo-calc" :advertise?]))))
       (is (true? (get-in reg-pub [:plugins "echo-calc" :advertise?])))
       (is (true? (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--advertise"]) "advertise")))
@@ -741,13 +744,13 @@
           caller-pk (fressian/bytes->hex (:public caller-kp))
           spec (gw/make-native-datalog-service-spec {:advertise? true})
           gw0 (init-dl-pipeline prov-pk spec)
-          q (gw/dry-run-quote-service gw0 {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
+          q (pipeline/dry-run-quote-service gw0 {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
           mk-pay (fn [ch req-id seq-n payload]
-                   (let [ca (gw/sign-caller-auth (:private caller-kp)
-                                                 {:channel-id ch :holder caller-pk :recipient-principal nil
-                                                  :settlement-mode :burn :max-price-ech 100 :seq seq-n
-                                                  :quote-hash (:quote-hash q) :req-id req-id
-                                                  :payload-sha256 (gw/canonical-payload-sha256 payload)})]
+                   (let [ca (pipeline/sign-caller-auth (:private caller-kp)
+                                                       {:channel-id ch :holder caller-pk :recipient-principal nil
+                                                        :settlement-mode :burn :max-price-ech 100 :seq seq-n
+                                                        :quote-hash (:quote-hash q) :req-id req-id
+                                                        :payload-sha256 (registry/canonical-payload-sha256 payload)})]
                      {:dac-id ch :voucher-nonce (str "vn-" seq-n) :max-price-ech 100 :quote-binding (:quote q) :caller-auth ca}))
           p1 {:where '[[:e :a :v]] :subnet-id "devnet.bitecho.org"}
           adm1 (env2-h/admit-dl-pipeline gw0 {:sender caller-pk :req-id "dl-req-1" :payload p1 :current-epoch 500 :now-ms 1000
@@ -794,7 +797,7 @@
       (is (= ["core.datalog" [:datalog-query] 100 :burn]
              [(:service-id spec) (:ops spec) (:price-ech spec) (:settlement-mode spec)]))
       (is (= [100 100 0 :datalog-query] [(:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt) (:op rcpt)]))
-      (is (true? (:ok? (gw/verify-settlement-receipt rcpt {:provider-pubkey prov-pk}))))
+      (is (true? (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey prov-pk}))))
       (is (and (true? (:cached? retry1)) (= rcpt (:settlement-receipt retry1))))
       (is (= 100 (get-in (:gateway comp1) [:channel-hwm "dac-dl-1" :spent])))
       (is (and (true? (:ok? wire-res)) (true? (:ok? http-res))))
@@ -819,21 +822,21 @@
                       {:paid-reads-enabled? true :current-epoch 500 :subnet-id "devnet.bitecho.org"
                        :service-gateway-atom gw-atom :service-gateway-sign-fn #(crypto/sign (:private prov-kp) %)
                        :service-gateway-wal-fn #(swap! wal-log into %)})
-             q-500 (gw/dry-run-quote-service @gw-atom {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
-             q-exp (gw/make-quote {:service-id "core.datalog" :op :datalog-query :manifest-cid nil
-                                   :descriptor-hash (:descriptor-hash spec) :pricing-model :flat
-                                   :max-price-ech 100 :settlement-mode :burn :recipient-principal nil
-                                   :quoted-epoch 0 :quote-expires-epoch 1})
+             q-500 (pipeline/dry-run-quote-service @gw-atom {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
+             q-exp (hub-common/make-quote {:service-id "core.datalog" :op :datalog-query :manifest-cid nil
+                                           :descriptor-hash (:descriptor-hash spec) :pricing-model :flat
+                                           :max-price-ech 100 :settlement-mode :burn :recipient-principal nil
+                                           :quoted-epoch 0 :quote-expires-epoch 1})
              query-p {:datalog {:where '[[:e :p :v]]}}
              mk-req (fn [req-id seq-n q-map]
                       {:type :rpc-req :req-id req-id :op :datalog-query :payload query-p
                        :payment {:dac-id "dac-live" :voucher-nonce (str "vn-" seq-n) :max-price-ech 100
                                  :quote-binding q-map
-                                 :caller-auth (gw/sign-caller-auth (:private caller-kp)
-                                                                   {:channel-id "dac-live" :holder caller-pk :recipient-principal nil
-                                                                    :settlement-mode :burn :max-price-ech 100 :seq seq-n
-                                                                    :quote-hash (gw/compute-quote-hash q-map) :req-id req-id
-                                                                    :payload-sha256 (gw/canonical-payload-sha256 query-p)})}})
+                                 :caller-auth (pipeline/sign-caller-auth (:private caller-kp)
+                                                                         {:channel-id "dac-live" :holder caller-pk :recipient-principal nil
+                                                                          :settlement-mode :burn :max-price-ech 100 :seq seq-n
+                                                                          :quote-hash (hub-common/compute-quote-hash q-map) :req-id req-id
+                                                                          :payload-sha256 (registry/canonical-payload-sha256 query-p)})}})
              ok-res (transport-rpc/dispatch-rpc-request :http (mk-req "live-1" 1 (:quote q-500))
                                                         (assoc rpc-ctx :verified-sender caller-pk :now-ms 1000))
              exp-http (transport-rpc/try-dispatch-relay-rpc-envelope

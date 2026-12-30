@@ -5,6 +5,7 @@
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.light-node.conn :as conn]
+            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.discovery :as discovery]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -42,8 +43,8 @@
   (prop/for-all [desc-data gen-descriptor-data]
                 (let [edn-str (pr-str desc-data)
                       txt-str (discovery/format-bootstrap-txt desc-data)]
-                  (apply = (discovery/parse-bootstrap-edn edn-str)
-                         (discovery/parse-bootstrap-txt txt-str)
+                  (apply = (boot-codec/parse-bootstrap-edn edn-str)
+                         (boot-codec/parse-bootstrap-txt txt-str)
                          (map discovery/parse-bootstrap-descriptor [edn-str txt-str])))))
 
 (deftest test-parse-real-devnet-descriptors
@@ -81,7 +82,7 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap\.txt"
                             (discovery/parse-bootstrap-descriptor bad-txt))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap descriptor"
-                          (discovery/parse-bootstrap-edn (assoc-in sample-edn-base [:nodes :node2] (assoc sample-node :port 5001 :agent-port 5011 :pubkey "invalid-pk")))))))
+                          (boot-codec/parse-bootstrap-edn (assoc-in sample-edn-base [:nodes :node2] (assoc sample-node :port 5001 :agent-port 5011 :pubkey "invalid-pk")))))))
 
 (deftest test-parse-bootstrap-descriptor-with-diagnostics
   (let [res (discovery/parse-bootstrap-descriptor-with-diagnostics

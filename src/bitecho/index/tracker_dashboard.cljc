@@ -6,11 +6,6 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(def canonical-actor-pubkeys
-  "Pinned Ed25519 SPKI authority pubkeys for the canonical tracker actor logs on `bitecho.org/dev`
-   (re-exported from single authority `bitecho.index.tracker/canonical-actor-pubkeys`)."
-  tracker/canonical-actor-pubkeys)
-
 (def dashboard-stats-schema
   "Canonical schema identifier for computed tracker dashboard analytics."
   "bitecho/tracker-dashboard-stats-v1")
@@ -299,7 +294,7 @@
   (reduce-kv
    (fn [acc actor info]
      (let [s (:seq info)
-           pk (schema/normalize-hex (or (:authority info) (get canonical-actor-pubkeys actor)))]
+           pk (schema/normalize-hex (or (:authority info) (get tracker/canonical-actor-pubkeys actor)))]
        (if (and (true? (:verified? info)) (number? s) pk)
          (let [cur (or (get acc pk) (get acc actor))]
            (assoc acc pk (if (number? cur) (max (long cur) (long s)) (long s))))
@@ -320,7 +315,7 @@
    (live-fold-pinned-actor-logs fetched-entries {}))
   ([fetched-entries {:keys [pinned-pubkeys prev-seqs query now-ms
                             finalized-epoch max-chain-epoch prev-marker-epochs]}]
-   (let [pins (or pinned-pubkeys canonical-actor-pubkeys)
+   (let [pins (or pinned-pubkeys tracker/canonical-actor-pubkeys)
          prev-map (or prev-seqs {})
          {:keys [valid-logs freshness diags]}
          (reduce

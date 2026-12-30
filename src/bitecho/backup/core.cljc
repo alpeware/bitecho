@@ -37,8 +37,6 @@
    be included in encrypted on-network backups (Core State ONLY)."
   #{:blobs :artifact-blobs :storage-blobs :capability-blobs :blob-index :cache-index})
 
-(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
-
 (defn backup-pointer-path
   "Returns canonical self-owned storage path: `\"storage/<id>/<slot>\"` (supports checksum-verified v1 `echp1...` and v0 hex).
    Returns nil if an `echp1...` input fails Bech32m checksum validation."
@@ -77,10 +75,10 @@
         (for [[pk rec] (or m {})
               :when (and (some? pk) (map? rec))]
           [(or (kp/normalize-pubkey-hex pk) (str pk))
-           (cond-> {:deleted-ms (long (or (safe-map-get rec :deleted-ms) 0))
-                    :seq (long (or (safe-map-get rec :seq) 0))}
-             (safe-map-get rec :petname)
-             (assoc :petname (str (safe-map-get rec :petname))))])))
+           (cond-> {:deleted-ms (long (or (schema/safe-map-get rec :deleted-ms) 0))
+                    :seq (long (or (schema/safe-map-get rec :seq) 0))}
+             (schema/safe-map-get rec :petname)
+             (assoc :petname (str (schema/safe-map-get rec :petname))))])))
 
 (defn- sanitize-artifact-tombstones
   [m]
@@ -95,27 +93,27 @@
         (for [[sid s] (or m {})
               :when (and (some? sid) (map? s))]
           [(str sid)
-           (cond-> {:peer (str (or (safe-map-get s :peer) ""))
-                    :subnet-id (str (or (safe-map-get s :subnet-id) "global"))
-                    :state (str (or (safe-map-get s :state) "unknown"))
-                    :epoch (long (or (safe-map-get s :epoch) 0))
-                    :tx-seq (long (or (safe-map-get s :tx-seq) 0))
-                    :rx-high-seq (long (or (safe-map-get s :rx-high-seq) 0))
-                    :acked-seq (long (or (safe-map-get s :acked-seq) 0))}
-             (true? (safe-map-get s :tx-tainted?)) (assoc :tx-tainted? true)
-             (true? (safe-map-get s :rekey-required?)) (assoc :rekey-required? true)
-             (true? (safe-map-get s :quarantined?)) (assoc :quarantined? true)
-             (safe-map-get s :quarantine-reason) (assoc :quarantine-reason (safe-map-get s :quarantine-reason)))])))
+           (cond-> {:peer (str (or (schema/safe-map-get s :peer) ""))
+                    :subnet-id (str (or (schema/safe-map-get s :subnet-id) "global"))
+                    :state (str (or (schema/safe-map-get s :state) "unknown"))
+                    :epoch (long (or (schema/safe-map-get s :epoch) 0))
+                    :tx-seq (long (or (schema/safe-map-get s :tx-seq) 0))
+                    :rx-high-seq (long (or (schema/safe-map-get s :rx-high-seq) 0))
+                    :acked-seq (long (or (schema/safe-map-get s :acked-seq) 0))}
+             (true? (schema/safe-map-get s :tx-tainted?)) (assoc :tx-tainted? true)
+             (true? (schema/safe-map-get s :rekey-required?)) (assoc :rekey-required? true)
+             (true? (schema/safe-map-get s :quarantined?)) (assoc :quarantined? true)
+             (schema/safe-map-get s :quarantine-reason) (assoc :quarantine-reason (schema/safe-map-get s :quarantine-reason)))])))
 
 (defn- build-session-high-water
   [state sessions-map]
-  (let [existing (or (safe-map-get state :session-high-water) {})
+  (let [existing (or (schema/safe-map-get state :session-high-water) {})
         from-sessions (reduce-kv (fn [acc sid s]
-                                   (let [prev (safe-map-get existing sid {})
-                                         tx (max (long (or (safe-map-get s :tx-seq) 0))
-                                                 (long (or (safe-map-get prev :tx-seq) 0)))
-                                         rx (max (long (or (safe-map-get s :rx-high-seq) 0))
-                                                 (long (or (safe-map-get prev :rx-high-seq) 0)))]
+                                   (let [prev (schema/safe-map-get existing sid {})
+                                         tx (max (long (or (schema/safe-map-get s :tx-seq) 0))
+                                                 (long (or (schema/safe-map-get prev :tx-seq) 0)))
+                                         rx (max (long (or (schema/safe-map-get s :rx-high-seq) 0))
+                                                 (long (or (schema/safe-map-get prev :rx-high-seq) 0)))]
                                      (assoc acc sid {:tx-seq tx :rx-high-seq rx})))
                                  (sorted-map)
                                  sessions-map)]
@@ -123,8 +121,8 @@
                  (if (contains? acc (str sid))
                    acc
                    (assoc acc (str sid)
-                          {:tx-seq (long (or (safe-map-get prev :tx-seq) 0))
-                           :rx-high-seq (long (or (safe-map-get prev :rx-high-seq) 0))})))
+                          {:tx-seq (long (or (schema/safe-map-get prev :tx-seq) 0))
+                           :rx-high-seq (long (or (schema/safe-map-get prev :rx-high-seq) 0))})))
                from-sessions
                existing)))
 
@@ -134,26 +132,26 @@
    Strictly strips all `excluded-runtime-liveness-keys` and uses `safe-map-get` for CLJS sorted-map safety."
   [state {:keys [node-role seq now-ms pubkey]}]
   (let [clean-state (apply dissoc (or state {}) (concat excluded-runtime-liveness-keys excluded-local-cache-keys))
-        norm-pk (or (kp/normalize-pubkey-hex (or pubkey (safe-map-get clean-state :pubkey))) "")
-        sessions-map (sanitize-sessions (safe-map-get clean-state :sessions))
-        subs-vec (vec (sort (distinct (map str (or (safe-map-get clean-state :subscribed-subnets) [])))))
+        norm-pk (or (kp/normalize-pubkey-hex (or pubkey (schema/safe-map-get clean-state :pubkey))) "")
+        sessions-map (sanitize-sessions (schema/safe-map-get clean-state :sessions))
+        subs-vec (vec (sort (distinct (map str (or (schema/safe-map-get clean-state :subscribed-subnets) [])))))
         pinned-vec (vec (sort (distinct (keep #(when (string? %) (str/lower-case (str/trim %)))
-                                              (or (safe-map-get clean-state :pinned-cids) #{})))))]
+                                              (or (schema/safe-map-get clean-state :pinned-cids) #{})))))]
     (cond-> {:schema backup-schema-version
              :pubkey norm-pk
              :node-role (or node-role :light)
-             :seq (max 1 (long (or seq (inc (long (or (safe-map-get clean-state :backup-seq) 0))))))
+             :seq (max 1 (long (or seq (inc (long (or (schema/safe-map-get clean-state :backup-seq) 0))))))
              :created-ms (long (or now-ms 0))
-             :subnet-id (str (or (safe-map-get clean-state :subnet-id) "global"))
+             :subnet-id (str (or (schema/safe-map-get clean-state :subnet-id) "global"))
              :subscribed-subnets subs-vec
-             :petnames (sanitize-petname-map (safe-map-get clean-state :petnames))
-             :petname-meta (sanitize-petname-meta (safe-map-get clean-state :petname-meta))
-             :petname-tombstones (sanitize-petname-tombstones (safe-map-get clean-state :petname-tombstones))
-             :artifact-tombstones (sanitize-artifact-tombstones (safe-map-get clean-state :artifact-tombstones))
+             :petnames (sanitize-petname-map (schema/safe-map-get clean-state :petnames))
+             :petname-meta (sanitize-petname-meta (schema/safe-map-get clean-state :petname-meta))
+             :petname-tombstones (sanitize-petname-tombstones (schema/safe-map-get clean-state :petname-tombstones))
+             :artifact-tombstones (sanitize-artifact-tombstones (schema/safe-map-get clean-state :artifact-tombstones))
              :sessions sessions-map
              :session-high-water (build-session-high-water clean-state sessions-map)
-             :rolodex-seq (long (or (safe-map-get (safe-map-get clean-state :rolodex) :seq)
-                                    (safe-map-get clean-state :rolodex-seq)
+             :rolodex-seq (long (or (schema/safe-map-get (schema/safe-map-get clean-state :rolodex) :seq)
+                                    (schema/safe-map-get clean-state :rolodex-seq)
                                     0))}
       (pos? (count pinned-vec)) (assoc :pinned-cids pinned-vec))))
 
@@ -339,21 +337,21 @@
     (nil? a) b
     (nil? b) a
     :else
-    (let [seq-a (long (or (safe-map-get a :seq) 0))
-          seq-b (long (or (safe-map-get b :seq) 0))
-          ms-a (long (or (safe-map-get a :deleted-ms) 0))
-          ms-b (long (or (safe-map-get b :deleted-ms) 0))]
+    (let [seq-a (long (or (schema/safe-map-get a :seq) 0))
+          seq-b (long (or (schema/safe-map-get b :seq) 0))
+          ms-a (long (or (schema/safe-map-get a :deleted-ms) 0))
+          ms-b (long (or (schema/safe-map-get b :deleted-ms) 0))]
       (cond-> {:seq (max seq-a seq-b)
                :deleted-ms (max ms-a ms-b)}
-        (or (safe-map-get b :petname) (safe-map-get a :petname))
-        (assoc :petname (or (safe-map-get b :petname) (safe-map-get a :petname)))))))
+        (or (schema/safe-map-get b :petname) (schema/safe-map-get a :petname))
+        (assoc :petname (or (schema/safe-map-get b :petname) (schema/safe-map-get a :petname)))))))
 
 (defn- merge-petname-tombstones
   [local-tombs restored-tombs]
   (let [lt (sanitize-petname-tombstones local-tombs)
         rt (sanitize-petname-tombstones restored-tombs)]
     (reduce-kv (fn [acc pk rec]
-                 (assoc acc pk (merge-tombstone-entry (safe-map-get acc pk) rec)))
+                 (assoc acc pk (merge-tombstone-entry (schema/safe-map-get acc pk) rec)))
                lt
                rt)))
 
@@ -362,9 +360,9 @@
   (let [lt (sanitize-artifact-tombstones local-tombs)
         rt (sanitize-artifact-tombstones restored-tombs)]
     (reduce-kv (fn [acc k ptr]
-                 (let [prev (safe-map-get acc k)
-                       prev-seq (long (or (when (map? prev) (safe-map-get prev :pointer/seq)) 0))
-                       next-seq (long (or (when (map? ptr) (safe-map-get ptr :pointer/seq)) 0))]
+                 (let [prev (schema/safe-map-get acc k)
+                       prev-seq (long (or (when (map? prev) (schema/safe-map-get prev :pointer/seq)) 0))
+                       next-seq (long (or (when (map? ptr) (schema/safe-map-get ptr :pointer/seq)) 0))]
                    (if (or (nil? prev) (>= next-seq prev-seq))
                      (assoc acc k ptr)
                      acc)))
@@ -387,9 +385,9 @@
    (CLJS `sorted-map` safe via `safe-map-get`, handling `(js->clj opts :keywordize-keys true)`)."
   [m sid]
   (when (map? m)
-    (or (safe-map-get m sid)
-        (when (string? sid) (safe-map-get m (keyword sid)))
-        (when (keyword? sid) (safe-map-get m (name sid))))))
+    (or (schema/safe-map-get m sid)
+        (when (string? sid) (schema/safe-map-get m (keyword sid)))
+        (when (keyword? sid) (schema/safe-map-get m (name sid))))))
 
 (defn- extract-observed-tx-seq
   "Extracts observed high-water tx-seq from an `observed-hwm` entry, accepting kebab-keyword,
@@ -398,25 +396,25 @@
   (cond
     (number? obs) (long obs)
     (map? obs)
-    (max (long (or (safe-map-get obs :observed-peer-high-seq)
-                   (safe-map-get obs :observed_peer_high_seq)
-                   (safe-map-get obs "observed-peer-high-seq")
-                   (safe-map-get obs "observed_peer_high_seq")
+    (max (long (or (schema/safe-map-get obs :observed-peer-high-seq)
+                   (schema/safe-map-get obs :observed_peer_high_seq)
+                   (schema/safe-map-get obs "observed-peer-high-seq")
+                   (schema/safe-map-get obs "observed_peer_high_seq")
                    0))
-         (long (or (safe-map-get obs :local-tx-seq)
-                   (safe-map-get obs :local_tx_seq)
-                   (safe-map-get obs "local-tx-seq")
-                   (safe-map-get obs "local_tx_seq")
+         (long (or (schema/safe-map-get obs :local-tx-seq)
+                   (schema/safe-map-get obs :local_tx_seq)
+                   (schema/safe-map-get obs "local-tx-seq")
+                   (schema/safe-map-get obs "local_tx_seq")
                    0))
-         (long (or (safe-map-get obs :tx-seq)
-                   (safe-map-get obs :tx_seq)
-                   (safe-map-get obs "tx-seq")
-                   (safe-map-get obs "tx_seq")
+         (long (or (schema/safe-map-get obs :tx-seq)
+                   (schema/safe-map-get obs :tx_seq)
+                   (schema/safe-map-get obs "tx-seq")
+                   (schema/safe-map-get obs "tx_seq")
                    0))
-         (long (or (safe-map-get obs :high-water)
-                   (safe-map-get obs :high_water)
-                   (safe-map-get obs "high-water")
-                   (safe-map-get obs "high_water")
+         (long (or (schema/safe-map-get obs :high-water)
+                   (schema/safe-map-get obs :high_water)
+                   (schema/safe-map-get obs "high-water")
+                   (schema/safe-map-get obs "high_water")
                    0)))
     :else 0))
 
@@ -432,42 +430,42 @@
         payload (or restored-payload {})
         obs-hwm (let [raw (or observed-hwm {})]
                   (or (when (map? raw)
-                        (or (safe-map-get raw :observed-hwm)
-                            (safe-map-get raw :observed_hwm)
-                            (safe-map-get raw "observed-hwm")
-                            (safe-map-get raw "observed_hwm")))
+                        (or (schema/safe-map-get raw :observed-hwm)
+                            (schema/safe-map-get raw :observed_hwm)
+                            (schema/safe-map-get raw "observed-hwm")
+                            (schema/safe-map-get raw "observed_hwm")))
                       raw))
 
         ;; 1. BIP-016 Grow-Only Tombstones
         merged-petname-tombs (merge-petname-tombstones
-                              (safe-map-get base-local :petname-tombstones)
-                              (safe-map-get payload :petname-tombstones))
+                              (schema/safe-map-get base-local :petname-tombstones)
+                              (schema/safe-map-get payload :petname-tombstones))
         tomb-keys (set (keys merged-petname-tombs))
         merged-artifact-tombs (merge-artifact-tombstones
-                               (safe-map-get base-local :artifact-tombstones)
-                               (safe-map-get payload :artifact-tombstones))
+                               (schema/safe-map-get base-local :artifact-tombstones)
+                               (schema/safe-map-get payload :artifact-tombstones))
 
         ;; Merge petnames & petname-meta, strictly excluding any tombstoned pubkey
-        raw-petnames (merge (sanitize-petname-map (safe-map-get base-local :petnames))
-                            (sanitize-petname-map (safe-map-get payload :petnames)))
+        raw-petnames (merge (sanitize-petname-map (schema/safe-map-get base-local :petnames))
+                            (sanitize-petname-map (schema/safe-map-get payload :petnames)))
         clean-petnames (into (sorted-map)
                              (remove (fn [[k v]] (tombstoned-entry? tomb-keys k v))
                                      raw-petnames))
-        raw-meta (merge (sanitize-petname-meta (safe-map-get base-local :petname-meta))
-                        (sanitize-petname-meta (safe-map-get payload :petname-meta)))
+        raw-meta (merge (sanitize-petname-meta (schema/safe-map-get base-local :petname-meta))
+                        (sanitize-petname-meta (schema/safe-map-get payload :petname-meta)))
         clean-meta (into (sorted-map)
                          (remove (fn [[pk _]] (tombstoned-entry? tomb-keys pk pk))
                                  raw-meta))
 
         ;; Merge subscribed-subnets
-        merged-subs (vec (sort (distinct (concat (map str (or (safe-map-get base-local :subscribed-subnets) []))
-                                                 (map str (or (safe-map-get payload :subscribed-subnets) []))))))
+        merged-subs (vec (sort (distinct (concat (map str (or (schema/safe-map-get base-local :subscribed-subnets) []))
+                                                 (map str (or (schema/safe-map-get payload :subscribed-subnets) []))))))
 
         ;; 2. Lumen seq 7 Per-Session Auto-Quarantine
-        local-sessions (or (safe-map-get base-local :sessions) {})
-        restored-sessions (or (safe-map-get payload :sessions) {})
-        local-hwm (or (safe-map-get base-local :session-high-water) {})
-        payload-hwm (or (safe-map-get payload :session-high-water) {})
+        local-sessions (or (schema/safe-map-get base-local :sessions) {})
+        restored-sessions (or (schema/safe-map-get payload :sessions) {})
+        local-hwm (or (schema/safe-map-get base-local :session-high-water) {})
+        payload-hwm (or (schema/safe-map-get payload :session-high-water) {})
         all-sids (sort (distinct (concat (map str (keys local-sessions))
                                          (map str (keys restored-sessions)))))
         {:keys [sessions session-hwm effects quarantined-ids healthy-ids]}
@@ -478,23 +476,23 @@
                  obs (lookup-sid-entry obs-hwm sid)
                  loc-h (lookup-sid-entry local-hwm sid)
                  pay-h (lookup-sid-entry payload-hwm sid)
-                 r-tx (long (or (safe-map-get res-s :tx-seq) 0))
-                 l-tx (long (or (safe-map-get loc-s :tx-seq) 0))
+                 r-tx (long (or (schema/safe-map-get res-s :tx-seq) 0))
+                 l-tx (long (or (schema/safe-map-get loc-s :tx-seq) 0))
                  obs-tx (max (extract-observed-tx-seq obs)
-                             (long (or (safe-map-get loc-h :tx-seq) 0))
+                             (long (or (schema/safe-map-get loc-h :tx-seq) 0))
                              l-tx)
                  merged-s (merge (or loc-s {}) (or res-s {}))
-                 incoming-tainted? (or (true? (safe-map-get res-s :tx-tainted?))
-                                       (true? (safe-map-get res-s :rekey-required?))
-                                       (true? (safe-map-get res-s :quarantined?))
-                                       (true? (safe-map-get loc-s :quarantined?)))
+                 incoming-tainted? (or (true? (schema/safe-map-get res-s :tx-tainted?))
+                                       (true? (schema/safe-map-get res-s :rekey-required?))
+                                       (true? (schema/safe-map-get res-s :quarantined?))
+                                       (true? (schema/safe-map-get loc-s :quarantined?)))
                  rollback? (and (some? res-s) (< r-tx obs-tx))
                  quarantine? (or rollback? incoming-tainted?)
-                 fenced-tx (max r-tx obs-tx (long (or (safe-map-get pay-h :tx-seq) 0)))
-                 fenced-rx (max (long (or (safe-map-get res-s :rx-high-seq) 0))
-                                (long (or (safe-map-get loc-s :rx-high-seq) 0))
-                                (long (or (safe-map-get loc-h :rx-high-seq) 0))
-                                (long (or (safe-map-get pay-h :rx-high-seq) 0)))
+                 fenced-tx (max r-tx obs-tx (long (or (schema/safe-map-get pay-h :tx-seq) 0)))
+                 fenced-rx (max (long (or (schema/safe-map-get res-s :rx-high-seq) 0))
+                                (long (or (schema/safe-map-get loc-s :rx-high-seq) 0))
+                                (long (or (schema/safe-map-get loc-h :rx-high-seq) 0))
+                                (long (or (schema/safe-map-get pay-h :rx-high-seq) 0)))
                  final-s (if quarantine?
                            (assoc merged-s
                                   :quarantined? true
@@ -502,7 +500,7 @@
                                   :rekey-required? true
                                   :reoffer-recommended? true
                                   :quarantine-reason (or (when rollback? :stale-backup-tx-seq-rollback)
-                                                         (safe-map-get merged-s :quarantine-reason)
+                                                         (schema/safe-map-get merged-s :quarantine-reason)
                                                          :stale-backup-tx-seq-rollback)
                                   :tx-seq fenced-tx
                                   :rx-high-seq fenced-rx)
@@ -531,8 +529,8 @@
          all-sids)
 
         q-count (count quarantined-ids)
-        restored-seq (max (long (or (safe-map-get base-local :backup-seq) 0))
-                          (long (or (safe-map-get payload :seq) 0)))
+        restored-seq (max (long (or (schema/safe-map-get base-local :backup-seq) 0))
+                          (long (or (schema/safe-map-get payload :seq) 0)))
         new-state (cond-> (-> base-local
                               (assoc :petnames clean-petnames
                                      :petname-meta clean-meta
@@ -545,13 +543,13 @@
                     (pos? q-count)
                     (update-in [:diagnostics :session-rollback-quarantined] (fnil + 0) q-count)
 
-                    (and (str/blank? (str (safe-map-get base-local :pubkey)))
-                         (not (str/blank? (str (safe-map-get payload :pubkey)))))
-                    (assoc :pubkey (safe-map-get payload :pubkey))
+                    (and (str/blank? (str (schema/safe-map-get base-local :pubkey)))
+                         (not (str/blank? (str (schema/safe-map-get payload :pubkey)))))
+                    (assoc :pubkey (schema/safe-map-get payload :pubkey))
 
-                    (and (nil? (safe-map-get base-local :subnet-id))
-                         (some? (safe-map-get payload :subnet-id)))
-                    (assoc :subnet-id (safe-map-get payload :subnet-id)))
+                    (and (nil? (schema/safe-map-get base-local :subnet-id))
+                         (some? (schema/safe-map-get payload :subnet-id)))
+                    (assoc :subnet-id (schema/safe-map-get payload :subnet-id)))
         ;; 3. Rule 4 purity guarantee
         pure-state (apply dissoc new-state excluded-runtime-liveness-keys)]
     {:state pure-state

@@ -31,7 +31,6 @@
   64)
 
 (def ^{:doc "Portable byte array predicate."} bytes? fressian/bytes?)
-(def ^{:doc "Converts hex string to byte array."} hex->bytes basalt/hex->bytes)
 (def ^{:doc "Converts byte array to hex string."} bytes->hex basalt/bytes->hex)
 
 (defn valid-hex-string?
@@ -113,16 +112,16 @@
                           (try
                             (boolean (crypto/verify pk-bytes
                                                     (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
-                                                    (hex->bytes pk-sig-hex)))
+                                                    (basalt/hex->bytes pk-sig-hex)))
                             (catch #?(:clj Throwable :cljs :default) _ false)))
             dsa-pk-b (when bind-ok?
-                       (try (hex->bytes dsa-pk-hex)
+                       (try (basalt/hex->bytes dsa-pk-hex)
                             (catch #?(:clj Throwable :cljs :default) _ nil)))
             dsa-sig-b (when (and bind-ok?
                                  (string? dsa-sig-hex)
                                  (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex))
                                  (valid-hex-string? dsa-sig-hex))
-                        (try (hex->bytes dsa-sig-hex)
+                        (try (basalt/hex->bytes dsa-sig-hex)
                              (catch #?(:clj Throwable :cljs :default) _ nil)))
             res (when (and dsa-pk-b dsa-sig-b)
                   (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
@@ -217,7 +216,7 @@
           (and pqc-ok?
                (crypto/verify-canonical proposer-pubkey-bytes
                                         [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                        (hex->bytes (:signature block)))
+                                        (basalt/hex->bytes (:signature block)))
                (verify-hybrid-signature-fields block proposer-pubkey-bytes msg-bytes opts)))
         (catch #?(:clj Exception :cljs :default) _ false))))))
 
@@ -248,7 +247,7 @@
                             :else nil)]
         (if compact-kdesc
           (try
-            (let [sig-bytes (hex->bytes (:voter-signature vote))
+            (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
                   msg-bytes (fressian/utf8->bytes (:block-hash vote))
                   dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
                   derived (principal/derive-principal-id :mldsa65 (:pk-bytes compact-kdesc))
@@ -260,7 +259,7 @@
                    (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes compact-kdesc) (:bytes ctx-res) sig-bytes)))))
             (catch #?(:clj Exception :cljs :default) _ false))
           (let [pk-bytes (if (string? voter-pubkey-bytes)
-                           (hex->bytes voter-pubkey-bytes)
+                           (basalt/hex->bytes voter-pubkey-bytes)
                            voter-pubkey-bytes)
                 pk-hex-lookup (or v-id (when (bytes? pk-bytes) (str/lower-case (bytes->hex pk-bytes))))
                 kdesc (lookup-validator-kdesc pk-hex-lookup opts)
@@ -268,7 +267,7 @@
                 strict-pqc? (boolean (:require-pqc-validator-qc? opts))]
             (when (bytes? pk-bytes)
               (try
-                (let [sig-bytes (hex->bytes (:voter-signature vote))
+                (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
                       msg-bytes (fressian/utf8->bytes (:block-hash vote))
                       pqc-ok? (cond
                                 strict-pqc?
@@ -961,10 +960,6 @@
         (when (seq validator-hexes) (count validator-hexes))
         1)))
 
-(def spki-ed25519-prefix
-  "ASN.1 DER SubjectPublicKeyInfo hex prefix for Ed25519 public keys (12 bytes = 24 hex chars)."
-  principal/ed25519-spki-prefix-hex)
-
 (defn normalize-validator-hex
   "Normalizes a validator public key hex string for canonical committee matching (BIP-026 §1.2 P2.1, B4):
    - 64-char raw Ed25519 hex -> lowercase 88-char SPKI hex (`302a300506032b6570032100` + raw)
@@ -979,7 +974,7 @@
         (when (:ok? (bech32m/bech32m->principal low)) low)
 
         (and (= 64 (count low)) (re-matches #"[0-9a-f]{64}" low))
-        (str spki-ed25519-prefix low)
+        (str principal/ed25519-spki-prefix-hex low)
 
         (and (= 88 (count low)) (re-matches #"[0-9a-f]{88}" low))
         low
@@ -1053,7 +1048,7 @@
   (when (and (map? (:peers-map state)) (string? peer-hex))
     (let [pm (:peers-map state)
           norm (normalize-validator-hex peer-hex)
-          raw-64 (when (and (string? norm) (= 88 (count norm)) (str/starts-with? norm spki-ed25519-prefix))
+          raw-64 (when (and (string? norm) (= 88 (count norm)) (str/starts-with? norm principal/ed25519-spki-prefix-hex))
                    (subs norm 24))
           entry (cond
                   (contains? pm peer-hex) (get pm peer-hex)
@@ -1062,7 +1057,7 @@
                   :else nil)]
       (cond
         (bytes? entry) entry
-        (string? entry) (try (hex->bytes entry) (catch #?(:clj Exception :cljs :default) _ nil))
+        (string? entry) (try (basalt/hex->bytes entry) (catch #?(:clj Exception :cljs :default) _ nil))
         :else nil))))
 
 (defn committee-at-epoch
@@ -1171,7 +1166,7 @@
   (or (get-in state [:keypair :public])
       (get-in state [:keys :public])
       (when-let [hex (:node-pubkey state)]
-        (try (hex->bytes hex) (catch #?(:clj Exception :cljs :default) _ nil)))))
+        (try (basalt/hex->bytes hex) (catch #?(:clj Exception :cljs :default) _ nil)))))
 
 (defn- extract-sender-pubkey-bytes
   "Resolves the sender's public key bytes strictly from :peers-map in state.
@@ -1748,7 +1743,7 @@
                                                                     (or (when (str/starts-with? (str/lower-case (str/trim vhex)) "echp1")
                                                                           (resolve-validator-key state vhex))
                                                                         (resolve-peer-pubkey-bytes state vhex)
-                                                                        (when (valid-hex-string? vhex) (hex->bytes vhex)))
+                                                                        (when (valid-hex-string? vhex) (basalt/hex->bytes vhex)))
                                                                     (state-pqc-opts state)))
                                       (conj acc norm-vhex)
                                       acc)))

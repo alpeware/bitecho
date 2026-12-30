@@ -472,8 +472,6 @@
              :subargs cleaned-subargs
              :pre-args pre-args}))))))
 
-(def command-specs "Re-exported from `bitecho.schema`." schema/command-specs)
-
 (defn build-cmd-map-from-spec
   "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a
    command map using `spec` from `command-specs`."
@@ -491,8 +489,6 @@
           (cond-> {"cmd" (:cmd spec)}
             (:canonical spec) (assoc "canonical_cmd" (:canonical spec)))
           (:flags spec)))
-
-(def supported-command-specs "Re-exported from `bitecho.schema`." schema/supported-command-specs)
 
 (defn- extract-cmd-fields
   "Declarative CLI flag extractor: applies `[out-keys kind & flags]` specs (plus shorthand
@@ -1015,7 +1011,7 @@
             adv? (assoc "advertise" true)
             (and no-adv? (not adv?)) (assoc "advertise" false)))
 
-        (if-let [spec (get command-specs verb)]
+        (if-let [spec (get schema/command-specs verb)]
           (build-cmd-map-from-spec spec clean-tokens)
           {"cmd" verb})))))
 
@@ -1717,7 +1713,7 @@
               {:applied? true
                :ok? true
                :response (flags/format-artifact-get-out-receipt
-                          resp out-file (basalt/count-bytes raw-bytes))})))
+                          resp out-file (fressian/count-bytes raw-bytes))})))
         (catch #?(:clj Throwable :cljs :default) e
           (fail-out! {:out-file out-file :message (ex-msg e)})))
 

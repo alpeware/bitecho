@@ -55,6 +55,7 @@
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as bip048-rt]
@@ -89,10 +90,6 @@
 (def ^:private node-crypto (js/require "node:crypto"))
 (crypto/ensure-node-webcrypto-global!)
 (def ^:private node-zlib (js/require "node:zlib"))
-
-(def full-node-version
-  "Current Node.js Full / Infra Node release version."
-  config/version)
 
 (defn- make-peer-agent [mod cfg]
   (let [AgentCtor (.-Agent ^js mod)]
@@ -181,8 +178,6 @@
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
   [root path-or-k init-val]
   (server-shared/init-atom-cursor! root (if (vector? path-or-k) path-or-k [path-or-k]) init-val))
-
-(def ^:private make-io-cell server-shared/make-io-cell)
 
 (defn- swap-prev!
   "Single-threaded Node.js swap returning the previous value before applying `(apply swap! cell f args)`.
@@ -663,8 +658,8 @@
   ([state-dirs cid offset length shell-atom opts cb]
    (let [ncid (core-infra/normalize-cid cid)
          off (max 0 (schema/long0 offset))
-         max-len (schema/long0 (:max-len opts) deploy/default-mesh-chunk-size-bytes)
-         req-len (max 1 (min max-len (schema/long0 length deploy/default-mesh-chunk-size-bytes)))
+         max-len (schema/long0 (:max-len opts) state-root/default-mesh-chunk-size-bytes)
+         req-len (max 1 (min max-len (schema/long0 length state-root/default-mesh-chunk-size-bytes)))
          dirs (vec (distinct (remove str/blank? (if (sequential? state-dirs) state-dirs [state-dirs]))))
          paths (vec (keep #(node-shell/blob-file-path % ncid) dirs))]
      (cond
@@ -888,8 +883,6 @@
 ;; 4. Node Identity Loading (`<state-dir>/identity/node-identity.edn` & `cluster/node-identity.edn`)
 ;; =============================================================================
 
-(def ^:private generate-random-ice-creds crypto/generate-random-ice-creds)
-
 (defn- resolve-full-node-ephemeral-keystore-from-argv
   []
   (let [pre (->> (drop 2 (array-seq (.-argv js/process)))
@@ -968,9 +961,9 @@
               {:read-encrypted-keystore! #(read-ed-map enc-file)
                :write-encrypted-keystore! #(node-shell/atomic-write-file! enc-file (pr-str %) 0600)
                :on-diag! emit-diag!
-               :normalize-fingerprint core-mesh/normalize-fingerprint
+               :normalize-fingerprint env2/normalize-fingerprint
                :generate-cert! dtls/generate-cert
-               :generate-ice-creds! (fn [_] (generate-random-ice-creds))})]
+               :generate-ice-creds! (fn [_] (crypto/generate-random-ice-creds))})]
      (merge {:node-id node-id
              :key-provider (:key-provider res)
              :keystore-security-tier (:tier res)
@@ -1115,7 +1108,7 @@
   ([peer endpoint headers body-buf shell-atom diag-reason]
    (post-to-peer! peer endpoint headers body-buf shell-atom diag-reason nil))
   ([peer endpoint headers body-buf shell-atom diag-reason opts]
-   (let [done? (make-io-cell false)
+   (let [done? (id-shared/make-io-cell false)
          finish! (fn [outcome]
                    (when (compare-and-set! done? false true)
                      (when-let [cb (:on-complete opts)]
@@ -1567,7 +1560,7 @@
                                    (or (= ctor "Socket") (= ctor "TCPSocketWrap"))))
                                (array-seq handles)))))))
 
-(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor!)
+(declare snapshot-scratch-writer sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor!)
 
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
@@ -1587,7 +1580,7 @@
         pt-reg (:passthrough-registry rt-metrics)
         blob-store (get-in sub [:data :blobs])
         vnode (:validator-node rt)
-        missing-sources (make-io-cell [])
+        missing-sources (id-shared/make-io-cell [])
         record-missing! (fn [src-kw]
                           (swap! missing-sources conj src-kw)
                           (when-let [sra (:state-root-atom rt)]
@@ -1645,7 +1638,7 @@
                    {:type :ab-dedup-cache-hit})
             [(:st-ab-bytes ab-cached) (:dc-total-ab-bytes ab-cached)])
           (let [seen-abs (js/Set.)
-                st-b (measure-ab-bytes-dedup
+                st-b (server-shared/measure-ab-bytes-dedup
                       seen-abs
                       [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
                        (when-let [sa (:subnet-atom rt)] @sa)]
@@ -1668,7 +1661,7 @@
                               (mapcat (fn [c] (extract-node (:node c))) live-peers)
                               (extract-listener (:agent-listener vnode))
                               (extract-listener (:agent-tcp-listener vnode)))))
-                dc-b (measure-ab-bytes-dedup seen-abs dc-roots full-node-ab-dedup-max-nodes)]
+                dc-b (server-shared/measure-ab-bytes-dedup seen-abs dc-roots full-node-ab-dedup-max-nodes)]
             (swap! runtime-metrics-atom
                    status-core/transition-full-node-runtime-metrics
                    {:type :ab-dedup-cache-store
@@ -1750,7 +1743,7 @@
                      (when-let [sa (get-in rt [:validator-node :state-atom])] (:validator-keys @sa)))]
     (server-shared/build-full-node-statusz-payload
      {:runtime "nodejs"
-      :version full-node-version
+      :version config/version
       :node-id (:node-id rt)
       :sub sub
       :fin-ep fin-ep
@@ -2006,7 +1999,7 @@
   ([source-id route now-ms]
    (eval-http-defense! source-id route now-ms nil))
   ([source-id route now-ms opts]
-   (let [[dec effs] (server-shared/step-atom-in!
+   (let [[dec effs] (id-shared/step-atom-in!
                      runtime-metrics-atom [:defense-state]
                      (fn [dst]
                        (let [[dst' d e] (defense/evaluate-request
@@ -2543,7 +2536,7 @@
   (cond
     (and (read-method? method)
          (contains? #{"/relay/v1/health" "/relay/v1/status"} clean-path))
-    (send-json! res 200 {:ok true :runtime "nodejs" :version full-node-version :diagnostics (:diagnostics @relay-atom)})
+    (send-json! res 200 {:ok true :runtime "nodejs" :version config/version :diagnostics (:diagnostics @relay-atom)})
 
     (and (= method "POST") (= clean-path "/relay/v1/send"))
     (with-node-bounded-body!
@@ -2635,7 +2628,7 @@
                             bcasts (get-in r [:response "broadcasts"] [])
                             norm-pk (get-in r [:response "pubkey"])]
                         (if (and (pos? wait-ms-clamped) (empty? msgs) (empty? bcasts) norm-pk)
-                          (let [poll-st (make-io-cell {:finished? false :timer-id nil})
+                          (let [poll-st (id-shared/make-io-cell {:finished? false :timer-id nil})
                                 finish! (fn []
                                           (let [prev (swap-prev! poll-st assoc :finished? true)]
                                             (when-not (:finished? prev)
@@ -3103,7 +3096,7 @@
     (let [urls (resolve-faucet-validator-urls (:config rt))
           total (count urls)]
       (when (pos? total)
-        (let [acc-atom (make-io-cell {:snaps [] :done 0})
+        (let [acc-atom (id-shared/make-io-cell {:snaps [] :done 0})
               finish! (fn []
                         (let [{:keys [snaps done]} (swap! acc-atom update :done inc)]
                           (when (= done total)
@@ -3356,7 +3349,7 @@
       (and (read-method? method) (= clean-path "/healthz"))
       (send-json! res 200 {:ok true
                            :runtime "nodejs"
-                           :version full-node-version
+                           :version config/version
                            :node_id (name (or (:node-id rt) :ns3))})
 
       (and (read-method? method) (= clean-path "/statusz"))
@@ -3504,8 +3497,8 @@
   [^js client-sock ^js backend-sock shell-atom]
   (let [pair-id (str "pt-" (get-in (swap! runtime-metrics-atom update-in [:passthrough-registry :next-id] inc0)
                                    [:passthrough-registry :next-id]))
-        pair-atom (make-io-cell {:pair (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id})
-                                 :started-at nil :timer nil})
+        pair-atom (id-shared/make-io-cell {:pair (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id})
+                                           :started-at nil :timer nil})
         diag-cleanup-err! (fn [op ^js e]
                             (apply-shell-event! shell-atom
                                                 {:type :drop
@@ -3538,11 +3531,11 @@
                               (cleanup-pair!))
         step! (fn step! [ev]
                 (let [prev-phase (get-in @pair-atom [:pair :phase])
-                      effs (server-shared/step-atom-in! pair-atom [:pair] #(core-infra/transition-passthrough-pair % ev))
+                      effs (id-shared/step-atom-in! pair-atom [:pair] #(core-infra/transition-passthrough-pair % ev))
                       next-phase (get-in @pair-atom [:pair :phase])]
                   (when (and (not= prev-phase :draining) (= next-phase :draining))
                     (swap! pair-atom assoc :started-at (.now js/Date))
-                    (when-let [cap-res (server-shared/step-atom-in!
+                    (when-let [cap-res (id-shared/step-atom-in!
                                         runtime-metrics-atom [:passthrough-registry]
                                         (fn [reg]
                                           (let [r (core-infra/enforce-draining-pair-cap
@@ -3607,7 +3600,7 @@
 (defn- handle-passthrough-socket!
   [^js client-sock {:keys [domain sni-domain sni-routes internal-https-port ingress-target connect-targets connect-routes peek-timeout-ms shell-atom]}]
   (let [^js chunks #js []
-        handled? (make-io-cell false)
+        handled? (id-shared/make-io-cell false)
         on-pre-error (fn [_] (reset! handled? true))
         dispatch! (fn []
                     (when (compare-and-set! handled? false true)
@@ -3685,7 +3678,7 @@
                                                   (let [m (get-in rm [:subsystems :https-forwarded-ips] {})
                                                         m' (if (>= (count m) 4096) (dissoc m (first (keys m))) m)]
                                                     (assoc-in rm [:subsystems :https-forwarded-ips] (assoc m' lp cip)))))
-                                         (let [cleaned? (make-io-cell false)
+                                         (let [cleaned? (id-shared/make-io-cell false)
                                                drop-fwd! (fn []
                                                            (when (compare-and-set! cleaned? false true)
                                                              (swap! runtime-metrics-atom update-in [:subsystems :https-forwarded-ips] dissoc lp)))]
@@ -3771,7 +3764,7 @@
                                                                           :allowed-recipients allowed
                                                                           :tls-active? false
                                                                           :tls-capable? (boolean tls-ctx)}))
-                     sess-atom (make-io-cell {:st (:state greet) :buf ""})
+                     sess-atom (id-shared/make-io-cell {:st (:state greet) :buf ""})
                      attach-stream!
                      (fn attach-stream! [stream]
                        (.setTimeout stream socket-timeout-ms)
@@ -3936,8 +3929,6 @@
                          :app-buckets-bytes app-buckets-bytes :now-ms (.now js/Date) :post-gc? (boolean post-gc?)})]
      (schema/long0 (get-in updated [:runtime-baseline-ab :bytes])))))
 
-(def ^:private measure-ab-bytes-dedup server-shared/measure-ab-bytes-dedup)
-
 (defn- encode-snapshot-chunked-async!
   "BIP-027 S2 / BIP-028 Phase 4: Cooperatively encodes `safe-state` to standard Fressian bytes using
    `fressian/init-chunked-encode` + `fressian/encode-step`, yielding via `js/setTimeout`
@@ -3948,11 +3939,11 @@
   (let [budget (max 1 (schema/long0 slice-budget-ms 4))
         gap-ms (max 1 (schema/long0 yield-ms 8))
         t0 (.now js/Date)
-        enc-state (make-io-cell {:cpu-ms 0
-                                 :enc (fressian/init-chunked-encode
-                                       safe-state
-                                       (cond-> {:max-items-per-step (schema/long0 max-items-per-step fressian/default-chunked-encode-max-items)}
-                                         reusable-writer (assoc :reusable-writer reusable-writer)))})]
+        enc-state (id-shared/make-io-cell {:cpu-ms 0
+                                           :enc (fressian/init-chunked-encode
+                                                 safe-state
+                                                 (cond-> {:max-items-per-step (schema/long0 max-items-per-step fressian/default-chunked-encode-max-items)}
+                                                   reusable-writer (assoc :reusable-writer reusable-writer)))})]
     (letfn [(run-slice! []
               (js/setTimeout
                (fn []
@@ -4205,7 +4196,7 @@
 
 (def ^:private execute-mesh-conn-effects!
   (fn [effects]
-    (server-shared/execute-mesh-conn-effects!
+    (kernel-exec/exec-conn-effects!
      effects
      {:close-node! api/close!
       :on-diagnose! log-diagnostic!})))
@@ -4407,7 +4398,7 @@
                                 :detail (:reason dec) :conn-key expected-k :generation expected-gen))))
                core-mesh/default-ephemeral-anon-close-delay-ms))))
         step-def! (fn [f]
-                    (let [[dec effs] (server-shared/step-atom-in! runtime-metrics-atom [:defense-state] f)]
+                    (let [[dec effs] (id-shared/step-atom-in! runtime-metrics-atom [:defense-state] f)]
                       (doseq [eff effs] (log-diagnostic! eff))
                       dec))]
     (server-shared/make-shared-agent-connection-handler
@@ -4788,7 +4779,7 @@
                                      :max-frozen-ms obs/default-max-frozen-ms})
                       _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
                       pub (server-shared/prepare-node-telemetry-publication
-                           {:node-id nid :version full-node-version :bundle-sha256 (running-bundle-sha256)
+                           {:node-id nid :version config/version :bundle-sha256 (running-bundle-sha256)
                             :started-ms started-ms :now-ms now-ms :ledger ledger
                             :head-epoch head-epoch :finalized-epoch finalized-epoch
                             :runtime-summary runtime-summary
@@ -4907,7 +4898,7 @@
   ([url-str timeout-ms cb]
    (fetch-url-bytes-async! url-str timeout-ms nil cb))
   ([url-str timeout-ms extra-opts cb]
-   (let [req-atom (make-io-cell {:settled? false :total-timer nil :active-req nil :received-len 0})
+   (let [req-atom (id-shared/make-io-cell {:settled? false :total-timer nil :active-req nil :received-len 0})
          done! (fn [res]
                  (let [prev (swap-prev! req-atom assoc :settled? true :total-timer nil)]
                    (when-not (:settled? prev)
@@ -4972,11 +4963,11 @@
     (if (empty? open-peers)
       (cb {:ok? false :reason :mesh-disconnected})
       (let [gen (schema/long0 (:generation eff) 1)
-            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
-            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
-            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
             total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
-            overall-atom (make-io-cell {:settled? false :timer nil})
+            overall-atom (id-shared/make-io-cell {:settled? false :timer nil})
             finish! (fn [res]
                       (let [prev (swap-prev! overall-atom assoc :settled? true :timer nil)]
                         (when-not (:settled? prev)
@@ -4992,9 +4983,9 @@
                         peer-node (:node conn)
                         ch-id (or (core-mesh/conn-channel-id conn) 0)
                         req-id (str "full-mesh-upd-" gen "-" idx "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
-                        peer-atom (make-io-cell {:asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
-                                                 :settled? false
-                                                 :chunk-timer nil})
+                        peer-atom (id-shared/make-io-cell {:asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
+                                                           :settled? false
+                                                           :chunk-timer nil})
                         cleanup-peer! (fn []
                                         (swap! runtime-metrics-atom update :peer-mesh-chunk-handlers dissoc req-id)
                                         (let [prev (swap-prev! peer-atom assoc :chunk-timer nil)]
@@ -5068,17 +5059,17 @@
            policy-path (when (schema/non-blank-str? state-dir)
                          (.join node-path state-dir "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
-                           (deploy/parse-persisted-updater-policy-str
+                           (state-root/parse-persisted-updater-policy-str
                             (try (.readFileSync node-fs policy-path "utf8") (catch :default _ "{:unclosed"))))
            state-atom (:state-atom mesh-ctx)
            read-cur-epoch (fn []
                             (let [ep (when state-atom (:epoch @state-atom))]
                               (when (and (integer? ep) (pos? ep)) ep)))
-           init-cfg (deploy/build-updater-init-config-from-opts
+           init-cfg (state-root/build-updater-init-config-from-opts
                      config
                      {:node-id nid
                       :artifact-role :full-node
-                      :current-version full-node-version
+                      :current-version config/version
                       :current-cid (running-bundle-sha256)
                       :pointer-url pointer-url
                       :trusted-deploy-authorities trusted-auths
@@ -5305,7 +5296,7 @@
                            (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))
                            {:reconcile-ledger
                             #(kernel-exec/exec-effects!
-                              (kernel-exec/swap-transition! state-atom (fn [s] (core-mesh/reconcile-quorum-ledger-sync s (:responses %) (:nonce %))))
+                              (kernel-exec/swap-transition! state-atom (fn [s] (sm/reconcile-quorum-ledger-sync s (:responses %) (:nonce %))))
                               {:fx/diagnose log-diagnostic!})
                             :fx/diagnose log-diagnostic!}))
                         4000))))))))
@@ -5433,7 +5424,7 @@
       (cb [])
       (let [n-str (str (or nonce ""))
             k [target-pubkey n-str]
-            q-atom (make-io-cell {:snaps [] :settled? false :timer-id nil})
+            q-atom (id-shared/make-io-cell {:snaps [] :settled? false :timer-id nil})
             finish! (fn []
                       (let [prev (swap-prev! q-atom assoc :settled? true :timer-id nil)]
                         (when-not (:settled? prev)
@@ -5452,7 +5443,7 @@
   (let [{:keys [ip http-port]} (server-shared/resolve-peer-http-snapshot-target node)]
     (if-not (and ip http-port target-pubkey)
       (cb nil)
-      (let [settled? (make-io-cell false)
+      (let [settled? (id-shared/make-io-cell false)
             done! (fn [v] (when (compare-and-set! settled? false true) (cb v)))
             path (server-shared/build-peer-chain-state-path target-pubkey nonce js/encodeURIComponent)
             req (.request node-http
@@ -5503,7 +5494,7 @@
                rem-http-nodes (server-shared/collect-remaining-snapshot-peers all-nodes seen-pks)]
            (if (or (>= (count seen-pks) 4) (empty? rem-http-nodes))
              (cb base-snaps)
-             (let [acc-atom (make-io-cell {:rem (count rem-http-nodes) :snaps base-snaps})]
+             (let [acc-atom (id-shared/make-io-cell {:rem (count rem-http-nodes) :snaps base-snaps})]
                (doseq [n rem-http-nodes]
                  (fetch-node-peer-http-snapshot!
                   n target-pubkey nonce
@@ -5706,8 +5697,6 @@
   [state-dir]
   (node-shell/acquire-node-serve-lock! state-dir {:runtime "full-node" :timestamp-ms (.now js/Date)}))
 
-(def ^:private release-full-node-lock! node-shell/release-node-serve-lock!)
-
 (defn apply-startup-cold-root-recovery!
   "BIP-024 §2.5 (F4): Loads a Cold-Root Emergency Recovery bundle by `--cold-root-recovery-cid`
    from `<state-dir>/blobs/<cid>` or `<state-dir>/recovery/<cid>.fressian`, verifies SHA-256 == CID
@@ -5740,8 +5729,6 @@
    counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
   ([] (verify-full-node-boot-trusted-root! {}))
   ([cfg] (node-shell/verify-node-boot-trusted-root! cfg "bitecho-full-node.cjs.lkg")))
-
-(def ^:private node-read-service-gateway-wal-lines! node-shell/read-service-gateway-wal-lines!)
 
 (defn- node-append-service-gateway-wal!
   [state-dir effects]
@@ -5855,7 +5842,7 @@
                       {:cfg (assoc config :state-dir state-dir)
                        :ident ident
                        :default-state-dir ".bitecho-node-infra"
-                       :load-wal-lines-fn node-read-service-gateway-wal-lines!
+                       :load-wal-lines-fn node-shell/read-service-gateway-wal-lines!
                        :make-atom-fn (fn [gw-st]
                                        (reset! default-payment-ledger-atom gw-st)
                                        default-payment-ledger-atom)
@@ -5904,7 +5891,7 @@
                        :mesh-peer-ice-pwds (fn [x]
                                              (when-let [pwds-atom (a-get rt-atom :validator-node :peer-ice-pwds)]
                                                (when-let [u (if (map? x) (:ufrag x) x)]
-                                                 (swap! pwds-atom server-shared/dissoc-peer-ice-pwd u))))
+                                                 (swap! pwds-atom id-shared/dissoc-peer-ice-pwd u))))
                        :mesh-chunk-handlers (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))
                        :smtp-line-buffer (fn [^js s] (when s (safe-destroy! s)))
                        :persistence-writers (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))})))
@@ -5983,7 +5970,7 @@
                                                 (clj->js {:event "infra-node-ready"
                                                           :ok true
                                                           :runtime "nodejs"
-                                                          :version full-node-version
+                                                          :version config/version
                                                           :node_id (name node-id)
                                                           :http_port (:http-port ps)
                                                           :https_port (:https-port ps)
@@ -6169,7 +6156,7 @@
                          (let [u (or (.-url req) "/")]
                            (cond
                              (str/starts-with? u "/healthz")
-                             (send-json! res 200 {:ok true :runtime "nodejs" :version full-node-version :node_id (name node-id)})
+                             (send-json! res 200 {:ok true :runtime "nodejs" :version config/version :node_id (name node-id)})
 
                              (str/starts-with? u "/statusz")
                              (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom
@@ -6195,8 +6182,8 @@
                           (-> (flush-pending-pointer-snapshot!) (.catch (fn [_] nil))))
           :on-stop! (fn []
                       (doseq [f @stop-fns] (try-nil f))
-                      (release-full-node-lock! state-dir my-lock-pid my-lock-token))
-          :on-exit! #(release-full-node-lock! state-dir my-lock-pid my-lock-token)})))))
+                      (node-shell/release-node-serve-lock! state-dir my-lock-pid my-lock-token))
+          :on-exit! #(node-shell/release-node-serve-lock! state-dir my-lock-pid my-lock-token)})))))
 
 ;; =============================================================================
 ;; 10. Deterministic `--self-test` & CLI Entry Point
@@ -6238,10 +6225,8 @@
                            (fressian/encode-canonical (deploy/canonical-config-pointer-signing-payload ptr-base))
                            pqc-prov))
         ptr (assoc ptr-base :principal-proof ptr-proof)
-        staged-res (deploy/stage-config-pointer sm0 ptr)
-        staged (:state staged-res)
-        tick-res (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)})
-        ticked (:state tick-res)
+        {staged :state staged-fx :effects} (deploy/stage-config-pointer sm0 ptr)
+        {ticked :state tick-fx :effects} (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)})
         audit-check (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail ticked) 11)
         policy (core-infra/default-infra-policy {:trust-anchors #{auth-pk} :threshold 1})
         sub-init (subnet/init-subnet-instance
@@ -6258,10 +6243,8 @@
                                                    :pointer/target (:blob/cid blob)
                                                    :pointer/proof {:proof/type :self}})
         c-ptr (when (:ok? c-ptr-res) (:pointer c-ptr-res))
-        sub1-res (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000})
-        sub1 (:state sub1-res)
-        sub2-res (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000})
-        sub2 (:state sub2-res)
+        {sub1 :state sub1-fx :effects} (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000})
+        {sub2 :state sub2-fx :effects} (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000})
         snap-bytes (fressian/encode-canonical {:subnet-id (:subnet-id sub2)
                                                :pointers (core-record/state-all-pointers (:data sub2))})
         snap-decoded (:value (fressian/decode-wire-bounded snap-bytes))
@@ -6284,10 +6267,12 @@
                         :profile-cid (deploy/sha256-hex "default/linux/amd64/23.0/no-multilib/hardened")
                         :os-packages [{:atom "sys-apps/openrc" :version "0.55.1" :cid (deploy/sha256-hex "openrc-0.55.1")}]
                         :runtimes [{:name "nodejs" :version (.-version js/process) :cid (deploy/sha256-hex (.-version js/process))}]
-                        :app-artifacts [{:artifact "bitecho-full-node.cjs" :version full-node-version :cid (deploy/sha256-hex full-node-version)}]})
+                        :app-artifacts [{:artifact "bitecho-full-node.cjs" :version config/version :cid (deploy/sha256-hex config/version)}]})
         host-proof (host/generate-layer-proof host-manifest :os-subtree)
         host-proof-ok? (true? (:valid? (host/verify-layer-proof host-proof (:system-merkle-root host-manifest))))
+        self-test-fx (concat staged-fx tick-fx sub1-fx sub2-fx)
         ok? (and (= 11 (:epoch ticked))
+                 (every? map? self-test-fx)
                  (= 125 (get-in ticked [:config :min-signaling-burn]))
                  (true? (:chain-valid? audit-check))
                  (= (:blob/cid blob)
@@ -6305,11 +6290,12 @@
     {:ok ok?
      :runtime "nodejs"
      :node_version (.-version js/process)
-     :version full-node-version
+     :version config/version
      :epoch (:epoch ticked)
      :active_config_hash (:active-config-hash ticked)
      :system_merkle_root (:system-merkle-root host-manifest)
      :audit_records (count (:audit-trail ticked))
+     :self_test_fx_count (count self-test-fx)
      :fressian_roundtrip_ok (= "bitecho.org/infra" (:subnet-id snap-decoded))
      :spend_dac_ok (true? (:ok? spend-res))}))
 
@@ -6465,10 +6451,6 @@
                             :keystore_path enc-file
                             :keystore_security_tier "encrypted-keystore-0600"})))))))
 
-(def parse-window1-pqc-cli-flags
-  "Pure helper extracting Step 3 Ceremony Window 1 PQC & Envelope v2 flags from full-node CLI `argv`."
-  server-shared/parse-window1-pqc-cli-flags)
-
 (defn- parse-infra-cli-config
   [argv]
   (let [second-arg (second argv)
@@ -6487,7 +6469,7 @@
         smtp-port (flag-val "--smtp-port")
         seed-genesis-policy-path (flag-val "--seed-genesis-policy")
         strict-policy-boot? (boolean (some #{"--strict-policy-boot"} argv))
-        pqc-flags (parse-window1-pqc-cli-flags argv)
+        pqc-flags (server-shared/parse-window1-pqc-cli-flags argv)
         storage-rpc-flags (transport-rpc/parse-storage-rpc-cli-flags argv)
         svc-gw-flags (service-gw/parse-service-gateway-cli-flags argv)
         cfg (cond-> (merge base-cfg pqc-flags storage-rpc-flags svc-gw-flags)
@@ -6501,7 +6483,7 @@
               smtp-port (assoc-in [:smtp :port] (js/parseInt smtp-port 10)))]
     (transport-rpc/resolve-storage-metering-policy cfg)
     (service-gw/resolve-native-datalog-gateway-policy cfg)
-    (let [cs-pol (server-shared/resolve-server-cell-shadow-policy cfg)]
+    (let [cs-pol (cell-shadow/resolve-config-cell-shadow-policy cfg)]
       (when-not (:ok? cs-pol)
         (throw (ex-info (str "Invalid cell-shadow policy: " (name (err-or cs-pol :invalid-cell-shadow-policy))) cs-pol))))
     cfg))
@@ -6517,7 +6499,7 @@
         ok? (and (:ok? v) (:ok? ht-v))]
     (println (js/JSON.stringify
               (clj->js {:ok ok?
-                        :version full-node-version
+                        :version config/version
                         :pointer_seq (:seq ptr)
                         :code_target_cid (:code-target-cid ptr)
                         :host_target_valid (:ok? ht-v)
@@ -6543,20 +6525,20 @@
                              (str (.-arch js/process)))
                      :os-packages [{:atom "sys-apps/openrc" :version "openrc" :cid (deploy/sha256-hex "openrc")}]
                      :runtimes [{:name "nodejs" :version (.-version js/process) :cid (deploy/sha256-hex (.-version js/process))}]
-                     :app-artifacts [{:artifact "bitecho-full-node.cjs" :version full-node-version :cid (deploy/sha256-hex full-node-version)}]}))
+                     :app-artifacts [{:artifact "bitecho-full-node.cjs" :version config/version :cid (deploy/sha256-hex config/version)}]}))
         validation (host/validate-attestation-manifest manifest)]
     (if-not (:ok? validation)
       (do
         (println (js/JSON.stringify
                   (clj->js {:ok false
-                            :version full-node-version
+                            :version config/version
                             :error (:error validation)
                             :missing_layers (mapv name (:missing-layers validation))})))
         (.exit js/process 1))
       (let [recomputed (host/compute-system-merkle-root manifest)]
         (println (js/JSON.stringify
                   (clj->js {:ok true
-                            :version full-node-version
+                            :version config/version
                             :arch (:arch manifest)
                             :system_merkle_root (:system-merkle-root recomputed)
                             :subtree_roots (:subtree-roots recomputed)})))))))
@@ -6646,19 +6628,19 @@
         (cmd-attest-root! m-file))
 
       (some #{"--version" "-v"} argv)
-      (println (js/JSON.stringify #js {:ok true :runtime "nodejs" :version full-node-version}))
+      (println (js/JSON.stringify #js {:ok true :runtime "nodejs" :version config/version}))
 
       (or (empty? argv) (some #{"--help" "-h" "help"} argv))
       (println (js/JSON.stringify
                 #js {:ok true
                      :help true
                      :runtime "nodejs"
-                     :version full-node-version
+                     :version config/version
                      :commands #js ["run" "infra-node" "genesis-reset" "print-identity" "print-fingerprint" "provision-mldsa65" "rotate-identity" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
 
       (= first-arg "run")
       (try
-        (let [extra (cond-> (merge (parse-window1-pqc-cli-flags argv)
+        (let [extra (cond-> (merge (server-shared/parse-window1-pqc-cli-flags argv)
                                    (transport-rpc/parse-storage-rpc-cli-flags argv)
                                    (service-gw/parse-service-gateway-cli-flags argv))
                       cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]

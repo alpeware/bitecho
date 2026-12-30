@@ -83,20 +83,20 @@
 (defspec ^{:doc "Differential FX conversion property (BigInteger oracle on JVM; safe-int bounds on CLJS)."}
   prop-bridge-fx-convert-amount-oracle #?(:clj 2000 :cljs 100)
   (prop/for-all
-   [in-amt (gen/one-of [(gen/choose 1 1000000) (gen/choose 1000000000000 fx/max-safe-integer)])
+   [in-amt (gen/one-of [(gen/choose 1 1000000) (gen/choose 1000000000000 receipt/max-safe-integer)])
     rate-num (gen/one-of [(gen/choose 1 10000) (gen/choose 1 fx/max-rate-component)])
     rate-den (gen/one-of [(gen/choose 1 10000) (gen/choose 1 fx/max-rate-component)])]
    (let [res (fx/convert-amount in-amt rate-num rate-den)]
      #?(:clj
         (let [exact (.divide (.multiply (biginteger in-amt) (biginteger rate-num)) (biginteger rate-den))
-              max-bi (biginteger fx/max-safe-integer)]
+              max-bi (biginteger receipt/max-safe-integer)]
           (cond
             (> (.compareTo exact max-bi) 0) (and (false? (:ok? res)) (= :fx-amount-exceeds-safe-int (:error res)))
             (zero? (.signum exact)) (and (false? (:ok? res)) (= :fx-zero-output-rejected (:error res)))
             :else (and (true? (:ok? res)) (= (.longValueExact exact) (:out-amt res)))))
         :cljs
         (if (:ok? res)
-          (and (integer? (:out-amt res)) (>= (:out-amt res) 1) (<= (:out-amt res) fx/max-safe-integer))
+          (and (integer? (:out-amt res)) (>= (:out-amt res) 1) (<= (:out-amt res) receipt/max-safe-integer))
           (contains? #{:fx-amount-exceeds-safe-int :fx-zero-output-rejected} (:error res)))))))
 
 (defspec ^{:doc "HTLC command-sequence model proves exact asset conservation across lock/claim/refund/faults."}
@@ -172,8 +172,8 @@
     (is (= :fx-amount-exceeds-safe-int (:error (fx/convert-amount 1125899906842624 16 1))))
     (is (= (* 1125899906842624 7) (:out-amt (fx/convert-amount 1125899906842624 7 1))))
     (is (= :fx-zero-output-rejected (:error (fx/convert-amount 1 1 67108864))))
-    (is (= fx/max-safe-integer (:out-amt (fx/convert-amount fx/max-safe-integer 1 1))))
-    (is (= :fx-amount-exceeds-safe-int (:error (fx/convert-amount (inc fx/max-safe-integer) 1 1))))
+    (is (= receipt/max-safe-integer (:out-amt (fx/convert-amount receipt/max-safe-integer 1 1))))
+    (is (= :fx-amount-exceeds-safe-int (:error (fx/convert-amount (inc receipt/max-safe-integer) 1 1))))
     (let [r-fee (fx/compute-fee-split 100000 500 default-split :ECHO)
           maker (make-kp)
           q (make-signed-quote maker {:quote-id "q-1" :network-uri "devnet.bitecho.org" :subnet-id "bitecho.org/dev" :expiry-epoch 200 :fee-bps 50 :min-amt 100})

@@ -14,8 +14,6 @@
   #?(:clj  (bit-and (long (aget ^bytes bs (int idx))) 0xff)
      :cljs (bit-and (aget bs idx) 0xff)))
 
-(def vec->bytes "Re-export of `fressian/to-byte-array`." fressian/to-byte-array)
-
 (defn bytes->uvec
   "Converts a native byte array into a vector of unsigned byte integers (`0..255`)."
   [bs]
@@ -41,7 +39,7 @@
   (let [bs (cond
              (bytes? data) data
              (string? data) (fressian/utf8->bytes data)
-             :else (vec->bytes data))
+             :else (fressian/to-byte-array data))
         len (fressian/count-bytes bs)]
     (loop [i 0
            acc (transient [])]
@@ -171,13 +169,13 @@
         n (count uvec)]
     (cond
       (and (= n 33) (zero? (first uvec)))
-      (vec->bytes (subvec uvec 1))
+      (fressian/to-byte-array (subvec uvec 1))
 
       (= n 32)
-      (vec->bytes uvec)
+      (fressian/to-byte-array uvec)
 
       (< n 32)
-      (vec->bytes (into (vec (repeat (- 32 n) 0)) uvec))
+      (fressian/to-byte-array (into (vec (repeat (- 32 n) 0)) uvec))
 
       :else
       (throw (ex-info "EC P-256 coordinate exceeds 32 bytes" {:count n})))))
@@ -258,7 +256,7 @@
   [^long tag val-bytes]
   (let [v (if (bytes? val-bytes) (bytes->uvec val-bytes) (vec val-bytes))
         hdr (into [(bit-and tag 0xff)] (der-length (count v)))]
-    (vec->bytes (into hdr v))))
+    (fressian/to-byte-array (into hdr v))))
 
 (defn der-seq
   "Encodes an ASN.1 DER `SEQUENCE` (`0x30`) over a sequence of DER byte arrays."
@@ -284,7 +282,7 @@
   "Encodes X.500 Distinguished Name `CN=<common-name>` as ASN.1 DER `Name`:
    `SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String(cn) } } }`."
   [common-name]
-  (let [cn-oid (vec->bytes [0x06 0x03 0x55 0x04 0x03])
+  (let [cn-oid (fressian/to-byte-array [0x06 0x03 0x55 0x04 0x03])
         cn-val (der-tlv 0x0c (fressian/utf8->bytes (str common-name)))
         atv (der-seq [cn-oid cn-val])
         rdn (der-set [atv])]
@@ -300,14 +298,14 @@
   (let [common-name (first domains)
         san-seq (der-seq (mapv der-dns-name domains))
         san-ext-val (der-tlv 0x04 san-seq)
-        san-oid (vec->bytes [0x06 0x03 0x55 0x1d 0x11])
+        san-oid (fressian/to-byte-array [0x06 0x03 0x55 0x1d 0x11])
         san-ext (der-seq [san-oid san-ext-val])
         exts-seq (der-seq [san-ext])
-        ext-req-oid (vec->bytes [0x06 0x09 0x2a 0x86 0x48 0x86 0xf7 0x0d 0x01 0x09 0x0e])
+        ext-req-oid (fressian/to-byte-array [0x06 0x09 0x2a 0x86 0x48 0x86 0xf7 0x0d 0x01 0x09 0x0e])
         attr-seq (der-seq [ext-req-oid (der-set [exts-seq])])
         attrs-tagged (der-tagged 0xa0 [attr-seq])
         subject-der (der-x500-cn common-name)
-        version-der (vec->bytes [0x02 0x01 0x00])]
+        version-der (fressian/to-byte-array [0x02 0x01 0x00])]
     (der-seq [version-der subject-der spki-der-bytes attrs-tagged])))
 
 (defn assemble-csr-der
@@ -315,7 +313,7 @@
   [csr-info-der der-ecdsa-sig-bytes]
   (let [bit-str (der-tlv 0x03 (into [0] (bytes->uvec der-ecdsa-sig-bytes)))
         ;; OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
-        sig-alg (vec->bytes [0x30 0x0a 0x06 0x08 0x2a 0x86 0x48 0xce 0x3d 0x04 0x03 0x02])]
+        sig-alg (fressian/to-byte-array [0x30 0x0a 0x06 0x08 0x2a 0x86 0x48 0xce 0x3d 0x04 0x03 0x02])]
     (der-seq [csr-info-der sig-alg bit-str])))
 
 ;; =============================================================================

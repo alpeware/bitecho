@@ -24,7 +24,6 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as wire-ingress]
@@ -35,6 +34,7 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.server-shared :as server-shared]
             #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
             [bitecho.state-machine :as sm]
@@ -393,7 +393,7 @@
                                 {:cells {"bad-id" {:cell-id "mismatch" :status :live :origin-kind :escrow :origin-id "e1" :amount 10}}})]
       (is (false? (:healthy? sh-bad-id)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :cell-invalid-origin-id (:code %))) fx-bad-id))
-      (is (every? fx/valid-effect? fx-bad-id))
+      (is (every? schema/valid-effect? fx-bad-id))
       (is (some #(= :cell-meta-bound-exceeded (:code %)) fx-meta))
       (is (false? (:healthy? s3)))
       (is (some #(= :cell-active-cap-exceeded (:code %)) fx-cap))

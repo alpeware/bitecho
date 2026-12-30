@@ -50,28 +50,27 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-068 Wave 2B re-baseline:
-   legacy-return-keys 215->31, effect-executors-broad 72->10, diag-writes 734->512,
-   diag-update-ins 298->74 [BEATS aspirational target 100!];
-   tightened :max-total-sexprs 329391->329099, :max-sexprs-per-cap 7008.32->7002.11,
-   :max-shell-total-sexprs 103511->103474, :max-shell-browser-sexprs 23237->23195,
-   :max-shell-node-light-sexprs 26430->26390, :max-shell-jvm-light-sexprs 7962->7957,
-   :max-shell-node-full-sexprs 21636->21630, :max-shell-jvm-full-sexprs 11406->11365,
-   :min-defspec-share 0.33573->0.33665). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-069 Wave 1 re-baseline:
+   forbidden-node-light 1->0, new jvm-light B2 gate locked at 0 [8->0],
+   reachable-browser 103->100, reachable-node-light 103->98, reachable-jvm-light 120->96,
+   total-sexprs 329092->328834, sexprs-per-cap 7002.0->6996.5, cljc-share 0.7864->0.7865,
+   shell-total-sexprs 103468->103367, browser 23195->23190, node-light 26390->26362,
+   jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
+   test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329092
-   :max-sexprs-per-cap 7002.0
-   :min-cljc-share 0.7864
+   :max-total-sexprs 328834
+   :max-sexprs-per-cap 6996.5
+   :min-cljc-share 0.7865
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-068 Wave 2B; zero slack)
-   :max-shell-total-sexprs 103468
-   :max-shell-browser-sexprs 23195
-   :max-shell-node-light-sexprs 26390
-   :max-shell-jvm-light-sexprs 7957
-   :max-shell-node-full-sexprs 21624
-   :max-shell-jvm-full-sexprs 11365
+   ;; P4: Per-target shell s-exprs (BIP-069 Wave 1; zero slack)
+   :max-shell-total-sexprs 103367
+   :max-shell-browser-sexprs 23190
+   :max-shell-node-light-sexprs 26362
+   :max-shell-jvm-light-sexprs 7936
+   :max-shell-node-full-sexprs 21622
+   :max-shell-jvm-full-sexprs 11321
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
@@ -87,23 +86,24 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 103
-   :max-reachable-node-light 103
+   :max-reachable-browser 100
+   :max-reachable-node-light 98
    :max-reachable-node-full 113
-   :max-reachable-jvm-light 120
+   :max-reachable-jvm-light 96
    :max-forbidden-browser 0
-   :max-forbidden-node-light 1
+   :max-forbidden-node-light 0
    :max-forbidden-node-full 0
+   :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-071 Wave 3 FINAL: -166 historical files -> 0, 280->154 test files, -10338 test s-exprs, +178 defspecs)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 1 + BIP-071 FINAL)
    :max-test-files 154
-   :max-test-sexprs 338043
-   :max-test-prod-sexpr-ratio 1.02720
+   :max-test-sexprs 338122
+   :max-test-prod-sexpr-ratio 1.02825
    :max-historical-test-files 0
    :max-test-slurp-calls 162
-   :max-test-private-var-pokes 50
-   :min-defspec-share 0.41400})
+   :max-test-private-var-pokes 49
+   :min-defspec-share 0.41421})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -137,6 +137,7 @@
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
+   :max-forbidden-jvm-light 0
    :max-v1-sniffers 0
    :max-test-files 120
    :max-test-prod-sexpr-ratio 0.5500
@@ -791,6 +792,7 @@
          forbid-browser (vec (sort (filter light-forbidden-nses reach-browser)))
          forbid-node-light (vec (sort (filter light-forbidden-nses reach-node-light)))
          forbid-node-full (vec (sort (filter full-node-forbidden-ns? reach-node-full)))
+         forbid-jvm-light (vec (sort (filter light-forbidden-nses reach-jvm-light)))
          ;; T1-T4: Test-tree metrics
          test-file-count (count test-files)
          test-sexprs (reduce + 0 (map :sexprs test-files))
@@ -846,7 +848,8 @@
                             :jvm-light (count reach-jvm-light)}
       :forbidden-ns-hits {:browser forbid-browser
                           :node-light forbid-node-light
-                          :node-full forbid-node-full}
+                          :node-full forbid-node-full
+                          :jvm-light forbid-jvm-light}
       ;; T1-T4
       :test-file-count test-file-count
       :test-sexprs test-sexprs
@@ -889,6 +892,7 @@
          [:forbidden-browser :<= (count (get-in metrics [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets) (:max-forbidden-browser targets)]
          [:forbidden-node-light :<= (count (get-in metrics [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets) (:max-forbidden-node-light targets)]
          [:forbidden-node-full :<= (count (get-in metrics [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets) (:max-forbidden-node-full targets)]
+         [:forbidden-jvm-light :<= (count (get-in metrics [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets) (:max-forbidden-jvm-light targets)]
          [:v1-sniffer-count :<= (:v1-sniffer-count metrics) (:max-v1-sniffers ratchets) (:max-v1-sniffers targets)]
          [:test-file-count :<= (:test-file-count metrics) (:max-test-files ratchets) (:max-test-files targets)]
          [:test-prod-sexpr-ratio :<= (:test-prod-sexpr-ratio metrics) (:max-test-prod-sexpr-ratio ratchets) (:max-test-prod-sexpr-ratio targets)]
@@ -1056,6 +1060,20 @@
                        (= cap-id (get-in (first fx) [:event :cap-id]))
                        (= target (get-in (first fx) [:event :target]))))))
 
+(defspec ^{:fast true
+           :doc "BIP-069 B2: jvm-light forbidden-ns gate detects any transitive forbidden server/economy/consensus require from bitecho.shell.light-node."}
+  prop-jvm-light-forbidden-ns-gate-detects-server-deps 40
+  (prop/for-all [forbid-ns (gen/elements light-forbidden-nses)
+                 hop-ns (gen/elements '[bitecho.shell.helper-a bitecho.shell.helper-b bitecho.core.helper-c])]
+                (let [clean-graph {'bitecho.shell.light-node #{hop-ns}
+                                   hop-ns #{'bitecho.crypto}}
+                      dirty-graph {'bitecho.shell.light-node #{hop-ns}
+                                   hop-ns #{forbid-ns}}
+                      clean-hits (filter light-forbidden-nses (reachable-namespaces clean-graph 'bitecho.shell.light-node))
+                      dirty-hits (filter light-forbidden-nses (reachable-namespaces dirty-graph 'bitecho.shell.light-node))]
+                  (and (empty? clean-hits)
+                       (= [forbid-ns] (vec dirty-hits))))))
+
 ;; =============================================================================
 ;; CI Gate Tests (BIP-060 Ratchet v2)
 ;; =============================================================================
@@ -1140,7 +1158,9 @@
       (is (<= (count (get-in m [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets))
           (str "node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-light]))))
       (is (<= (count (get-in m [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets))
-          (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-full])))))
+          (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-full]))))
+      (is (<= (count (get-in m [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets))
+          (str "shell.light-node forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :jvm-light])))))
 
     (testing "W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks"
       (is (<= (:v1-sniffer-count m) (:max-v1-sniffers ratchets))

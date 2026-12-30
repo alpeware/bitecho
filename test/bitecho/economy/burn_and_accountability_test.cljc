@@ -15,6 +15,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -92,10 +93,10 @@
       ;; 2. Axiom M1/M2: prove that on the ALREADY-SPLIT 3-vs-1-vs-1-vs-1 Nov-30 fleet state,
       ;;    reconcile-quorum-ledger-sync FAILS CLOSED (:ledger-quorum-sync-disagreement) until
       ;;    one-time repair restores >=4/6 agreeing peers!
-      (let [split-resps (mapv (fn [[v st]] (core-mesh/build-signed-ledger-sync-response st v "sync-split"))
+      (let [split-resps (mapv (fn [[v st]] (sm/build-signed-ledger-sync-response st v "sync-split"))
                               [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3]
                                [v-ns2 st-ns2-drifted] [v-ns3 st-ns3-drifted]])
-            [st-ns1-still-split effs-split] (core-mesh/reconcile-quorum-ledger-sync st-ns1-drifted split-resps "sync-split")]
+            [st-ns1-still-split effs-split] (sm/reconcile-quorum-ledger-sync st-ns1-drifted split-resps "sync-split")]
         (is (= 49142150 (get-in st-ns1-still-split [:ledger axiom-pk :balance])))
         (is (some #(= :ledger-quorum-sync-disagreement (:reason %)) effs-split)))
 
@@ -103,12 +104,12 @@
       ;;    canonical node1/2/3 ledger (4/6 agreeing), ns1 and ns3 self-heal sequentially to 6/6!
       (let [st-ns2-repaired (make-validator-state vals6 (mk-ledger 49131150) 157276 "blk-157276")
             quorum-peers [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3] [v-ns2 st-ns2-repaired]]
-            resps-ns1 (mapv (fn [[v st]] (core-mesh/build-signed-ledger-sync-response st v "sync-ns1"))
+            resps-ns1 (mapv (fn [[v st]] (sm/build-signed-ledger-sync-response st v "sync-ns1"))
                             quorum-peers)
-            [st-ns1-healed effs-ns1] (core-mesh/reconcile-quorum-ledger-sync st-ns1-drifted resps-ns1 "sync-ns1")
-            resps-ns3 (mapv (fn [[v st]] (core-mesh/build-signed-ledger-sync-response st v "sync-ns3"))
+            [st-ns1-healed effs-ns1] (sm/reconcile-quorum-ledger-sync st-ns1-drifted resps-ns1 "sync-ns1")
+            resps-ns3 (mapv (fn [[v st]] (sm/build-signed-ledger-sync-response st v "sync-ns3"))
                             [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3] [v-ns1 st-ns1-healed]])
-            [st-ns3-healed effs-ns3] (core-mesh/reconcile-quorum-ledger-sync st-ns3-drifted resps-ns3 "sync-ns3")
+            [st-ns3-healed effs-ns3] (sm/reconcile-quorum-ledger-sync st-ns3-drifted resps-ns3 "sync-ns3")
             snaps-after (mapv (fn [[v st]]
                                 (core-mesh/build-validator-chain-state-snapshot st v axiom-pk "n-after"))
                               [[v-node1 st-node1] [v-node2 st-node2] [v-node3 st-node3]
@@ -134,35 +135,35 @@
           quorum-ledger {acct-pk (account/map->AccountState {:balance 48800 :seq 1 :deps []})}
           peer-24 (make-validator-state vals6 quorum-ledger 24 "blk-24")
           peer-23 (make-validator-state vals6 quorum-ledger 23 "blk-23")
-          resps-24 (mapv #(core-mesh/build-signed-ledger-sync-response peer-24 % "n-lag") (take 4 vals6))
-          resps-23 (mapv #(core-mesh/build-signed-ledger-sync-response peer-23 % "n-lag") (take 4 vals6))
+          resps-24 (mapv #(sm/build-signed-ledger-sync-response peer-24 % "n-lag") (take 4 vals6))
+          resps-23 (mapv #(sm/build-signed-ledger-sync-response peer-23 % "n-lag") (take 4 vals6))
           ;; 1. Positive (empty epoch-25 tick): req-fin=24, local-fin=25 (lag=1 <= 2), no burn at epoch 25 -> accepts & heals
           st-lag1 (assoc (make-validator-state vals6 drifted-ledger 25 "blk-25")
                          :epoch-burns {24 3600}
                          :ledger-sync {:phase :syncing :generation 1 :nonce "n-lag" :request-finalized-epoch 24})
-          [st-healed effs-healed] (core-mesh/reconcile-quorum-ledger-sync st-lag1 resps-24 "n-lag")
+          [st-healed effs-healed] (sm/reconcile-quorum-ledger-sync st-lag1 resps-24 "n-lag")
           ;; 2. Negative (below req-fin): req-fin=24, local-fin=25, peers at 23 < req-fin -> rejects fail-closed
-          [st-below effs-below] (core-mesh/reconcile-quorum-ledger-sync st-lag1 resps-23 "n-lag")
+          [st-below effs-below] (sm/reconcile-quorum-ledger-sync st-lag1 resps-23 "n-lag")
           ;; 3. Negative (lag > max-lag=2, Axiom L2): req-fin=24, local-fin=28 (lag=4 > 2), peers at 24 -> pins :ledger-quorum-sync-stale-lag
           st-lag4 (assoc (make-validator-state vals6 drifted-ledger 28 "blk-28")
                          :epoch-burns {24 3600}
                          :ledger-sync {:phase :syncing :generation 1 :nonce "n-lag" :request-finalized-epoch 24})
-          [st-stale effs-stale] (core-mesh/reconcile-quorum-ledger-sync st-lag4 resps-24 "n-lag")
+          [st-stale effs-stale] (sm/reconcile-quorum-ledger-sync st-lag4 resps-24 "n-lag")
           ;; 4. Negative (Axiom M2 ahead-validator burn refusal): req-fin=24, local advances to fin=25 executing
           ;;    a 1,200 burn (48,800, :epoch-burns {24 3600, 25 1200}), peers still at fin=24 (50,000) -> REFUSE adoption!
           peer-24-preburn (make-validator-state vals6 drifted-ledger 24 "blk-24")
-          resps-24-preburn (mapv #(core-mesh/build-signed-ledger-sync-response peer-24-preburn % "n-ahead") (take 4 vals6))
+          resps-24-preburn (mapv #(sm/build-signed-ledger-sync-response peer-24-preburn % "n-ahead") (take 4 vals6))
           st-ahead-burn (assoc (make-validator-state vals6 quorum-ledger 25 "blk-25")
                                :epoch-burns {24 3600 25 1200}
                                :ledger-sync {:phase :syncing :generation 1 :nonce "n-ahead" :request-finalized-epoch 24})
-          [st-ahead-refused effs-ahead] (core-mesh/reconcile-quorum-ledger-sync st-ahead-burn resps-24-preburn "n-ahead")
+          [st-ahead-refused effs-ahead] (sm/reconcile-quorum-ledger-sync st-ahead-burn resps-24-preburn "n-ahead")
           ;; 5. Negative (Axiom L8 lag-0 ahead-burn refusal): req-fin=24, local-fin=24 (lag=0),
           ;;    local recorded an in-progress burn at epoch 25 > median-epoch 24 -> REFUSE adoption!
           st-lag0-ahead-burn (assoc (make-validator-state vals6 quorum-ledger 24 "blk-24")
                                     :epoch 25
                                     :epoch-burns {24 3600 25 1200}
                                     :ledger-sync {:phase :syncing :generation 1 :nonce "n-ahead" :request-finalized-epoch 24})
-          [st-lag0-refused effs-lag0] (core-mesh/reconcile-quorum-ledger-sync st-lag0-ahead-burn resps-24-preburn "n-ahead")]
+          [st-lag0-refused effs-lag0] (sm/reconcile-quorum-ledger-sync st-lag0-ahead-burn resps-24-preburn "n-ahead")]
       (is (= 48800 (get-in st-healed [:ledger acct-pk :balance])))
       (is (false? (:needs-ledger-reconcile? st-healed)))
       (is (some #(= :ledger-quorum-reconciled (:reason %)) effs-healed))
@@ -204,14 +205,14 @@
                                    l (assoc (mk-val-rewards (+ 17 (* idx 13)))
                                             acct-pk (account/map->AccountState {:balance 49130650 :seq 9 :deps []}))
                                    st (make-validator-state vals6 l 158085 "blk-158085")]
-                               (core-mesh/build-signed-ledger-sync-response st v "n-v5")))
+                               (sm/build-signed-ledger-sync-response st v "n-v5")))
                            (range 4))
           local-rewards (mk-val-rewards 999)
           local-st (make-validator-state vals6
                                          (assoc local-rewards
                                                 acct-pk (account/map->AccountState {:balance 49141650 :seq 9 :deps []}))
                                          158085 "blk-158085")
-          [healed effs] (core-mesh/reconcile-quorum-ledger-sync local-st peer-resps "n-v5")]
+          [healed effs] (sm/reconcile-quorum-ledger-sync local-st peer-resps "n-v5")]
       (is (= 49130650 (get-in healed [:ledger acct-pk :balance])))
       (doseq [[i v] (map-indexed vector vals6)]
         (is (= (+ 1000000 (* 100 i) 999)
@@ -226,8 +227,8 @@
                                   {:min-elements 1 :max-elements 8})]
                 (let [m1 (into {} (map (fn [[k [b s]]] [k (account/map->AccountState {:balance b :seq s :deps []})]) entries))
                       m2 (into {} (reverse (map (fn [[k [b s]]] [k {:balance b :seq s :deps []}]) entries)))]
-                  (= (core-mesh/canonical-ledger-hash m1)
-                     (core-mesh/canonical-ledger-hash m2)))))
+                  (= (sm/canonical-ledger-hash m1)
+                     (sm/canonical-ledger-hash m2)))))
 
 (defspec ^{:doc "Quorum ledger reconciler fails closed under under-quorum, forged sigs, tampered ledger, wrong nonce, Sybils, and stale-epoch rollbacks."}
   prop-reconcile-quorum-ledger-sync-fail-closed-under-byzantine-faults 30
@@ -242,21 +243,21 @@
                       local-st (make-validator-state vals6 local-ledger 500 "blk-500")
                       peer-st (make-validator-state vals6 peer-ledger 505 "blk-505")
                       stale-st (make-validator-state vals6 peer-ledger 490 "blk-490")
-                      good-resps (mapv #(core-mesh/build-signed-ledger-sync-response peer-st % "nonce-1")
+                      good-resps (mapv #(sm/build-signed-ledger-sync-response peer-st % "nonce-1")
                                        (take 4 vals6))
                       bad-resps (case fault-mode
                                   :under-quorum (vec (take 3 good-resps))
                                   :forged-sig (mapv #(assoc % :signature "00") good-resps)
                                   :tampered-ledger (mapv #(assoc-in % [:ledger acct-pk :balance] 999999999) good-resps)
-                                  :wrong-nonce (mapv #(core-mesh/build-signed-ledger-sync-response peer-st % "wrong-nonce")
+                                  :wrong-nonce (mapv #(sm/build-signed-ledger-sync-response peer-st % "wrong-nonce")
                                                      (take 4 vals6))
                                   :sybil-validator (conj (vec (take 3 good-resps))
-                                                         (core-mesh/build-signed-ledger-sync-response peer-st sybil "nonce-1"))
-                                  :stale-epoch-rollback (mapv #(core-mesh/build-signed-ledger-sync-response stale-st % "nonce-1")
+                                                         (sm/build-signed-ledger-sync-response peer-st sybil "nonce-1"))
+                                  :stale-epoch-rollback (mapv #(sm/build-signed-ledger-sync-response stale-st % "nonce-1")
                                                               (take 4 vals6)))
-                      [st' effs] (core-mesh/reconcile-quorum-ledger-sync local-st bad-resps "nonce-1")]
-                  (and (= (core-mesh/canonical-ledger-hash (:ledger local-st))
-                          (core-mesh/canonical-ledger-hash (:ledger st')))
+                      [st' effs] (sm/reconcile-quorum-ledger-sync local-st bad-resps "nonce-1")]
+                  (and (= (sm/canonical-ledger-hash (:ledger local-st))
+                          (sm/canonical-ledger-hash (:ledger st')))
                        (some #(= :fx/diagnose (:fx/type %)) effs)))))
 
 (defspec ^{:doc "Model-based command-sequence test for single-authority generation-tagged ledger sync lifecycle and stale-generation counting."}

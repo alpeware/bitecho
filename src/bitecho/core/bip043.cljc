@@ -24,10 +24,6 @@
   "Safety cap on `:base-bundle-cid` ancestor chain depth."
   1024)
 
-(def ^:private ed25519-spki-prefix-hex
-  "ASN.1 SPKI DER prefix hex for 32-byte Ed25519 public keys."
-  principal/ed25519-spki-prefix-hex)
-
 (def supported-storage-formats
   "Recognized `:storage-format` backend keywords in `repo-manifest` EDN."
   #{:git-bundle-v2 :bitecho-git-v1})
@@ -68,7 +64,7 @@
       (cond
         (re-matches #"[0-9a-f]{64}" h) h
         (and (re-matches #"[0-9a-f]{88}" h)
-             (str/starts-with? h ed25519-spki-prefix-hex))
+             (str/starts-with? h principal/ed25519-spki-prefix-hex))
         (subs h 24)
         :else nil))))
 

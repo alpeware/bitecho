@@ -800,7 +800,7 @@
                  upper? gen/boolean]
                 (let [st (make-rich-persisted-state cid fin-ep)
                       obs (if upper? (str "  " (str/upper-case cid) " ") cid)
-                      res (light-rt/reconcile-network-genesis-cid st obs)]
+                      res (hub-pers/reconcile-network-genesis-cid st obs)]
                   (and (false? (:cleared? res))
                        (false? (:recorded? res))
                        (= st (:state res))
@@ -814,7 +814,7 @@
   (prop/for-all [new-cid gen-cid64
                  fin-ep (gen/choose 1 500000)]
                 (let [st (make-rich-persisted-state nil fin-ep)
-                      res (light-rt/reconcile-network-genesis-cid st new-cid)
+                      res (hub-pers/reconcile-network-genesis-cid st new-cid)
                       st' (:state res)]
                   (and (false? (:cleared? res))
                        (true? (:recorded? res))
@@ -837,7 +837,7 @@
                  bad-obs gen-invalid-cid
                  fin-ep (gen/choose 1 500000)]
                 (let [st (make-rich-persisted-state stored-cid fin-ep)
-                      res (light-rt/reconcile-network-genesis-cid st bad-obs)]
+                      res (hub-pers/reconcile-network-genesis-cid st bad-obs)]
                   (and (false? (:cleared? res))
                        (false? (:recorded? res))
                        (= st (:state res))
@@ -850,7 +850,7 @@
   (prop/for-all [[old-cid new-cid] gen-distinct-cid-pair
                  fin-ep (gen/choose 1 500000)]
                 (let [st (make-rich-persisted-state old-cid fin-ep)
-                      res (light-rt/reconcile-network-genesis-cid st new-cid)
+                      res (hub-pers/reconcile-network-genesis-cid st new-cid)
                       st' (:state res)
                       diag (first (:effects res))
                       status (status-core/render-status st' {:runtime :jvm :now-ms 1000})]
@@ -905,8 +905,8 @@
   (prop/for-all [[old-cid new-cid] gen-distinct-cid-pair
                  fin-ep (gen/choose 1 500000)]
                 (let [st0 (make-rich-persisted-state old-cid fin-ep)
-                      r1 (light-rt/reconcile-network-genesis-cid st0 new-cid)
-                      r2 (light-rt/reconcile-network-genesis-cid (:state r1) new-cid)]
+                      r1 (hub-pers/reconcile-network-genesis-cid st0 new-cid)
+                      r2 (hub-pers/reconcile-network-genesis-cid (:state r1) new-cid)]
                   (and (true? (:cleared? r1))
                        (false? (:cleared? r2))
                        (false? (:recorded? r2))
@@ -1061,7 +1061,7 @@
         (is (false? (:ok? q-before)))
         (is (= "stale-finalized-epoch" (:error q-before)))))
     (testing "After genesis-CID cache clear, epoch 1 snapshot passes quorum and updates account cleanly"
-      (let [cleared-st (:state (light-rt/reconcile-network-genesis-cid st-stale new-cid))
+      (let [cleared-st (:state (hub-pers/reconcile-network-genesis-cid st-stale new-cid))
             q-after (hub-sync/verify-chain-state-quorum
                      [snap-ep1-v1 snap-ep1-v2]
                      {:expected-pubkey user-pk
@@ -2913,8 +2913,8 @@
     probe-str (gen/not-empty gen/string-alphanumeric)]
    (let [sm (sorted-map "alice" "aa01" "bob" "bb02" k-str "cc03")
          kw-probe (keyword probe-str)
-         str-res (hub-pers/safe-map-get sm k-str)
-         kw-res (hub-pers/safe-map-get sm kw-probe)]
+         str-res (schema/safe-map-get sm k-str)
+         kw-res (schema/safe-map-get sm kw-probe)]
      (and (= "cc03" str-res)
           (nil? kw-res)))))
 

@@ -1595,7 +1595,7 @@
         reg-res (faucet/register-faucet-invite state {:invite-code inv-code})
         ch-res (faucet/issue-faucet-challenge (:state reg-res) {:network-uri net-uri :nonce (str "sdn-" seed)} now-ms)
         nonce (get-in ch-res [:challenge :nonce])
-        pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce holder-pk)
+        pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce holder-pk)
         req (cond-> {:nonce nonce
                      :network-uri net-uri
                      :holder-pubkey holder-pk

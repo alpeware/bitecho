@@ -32,8 +32,6 @@
   [bs]
   (str/lower-case (fressian/bytes->hex bs)))
 
-(def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
-
 (def ^:private fingerprint-pattern
   #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
 
@@ -81,11 +79,11 @@
   [node-id-key node-map]
   (let [node-id (keyword node-id-key)
         ip (when-let [ip-raw (:ip node-map)] (str/trim (str ip-raw)))
-        port (when-let [p (:port node-map)] (parse-long-safe p nil))
-        agent-port (when-let [ap (:agent-port node-map)] (parse-long-safe ap nil))
-        agent-tcp-port (when-let [atp (:agent-tcp-port node-map)] (parse-long-safe atp nil))
+        port (when-let [p (:port node-map)] (schema/parse-long-safe p nil))
+        agent-port (when-let [ap (:agent-port node-map)] (schema/parse-long-safe ap nil))
+        agent-tcp-port (when-let [atp (:agent-tcp-port node-map)] (schema/parse-long-safe atp nil))
         ingress-host (when-let [ih (:ingress-host node-map)] (str/trim (str ih)))
-        ingress-port (when-let [ip-p (:ingress-port node-map)] (parse-long-safe ip-p nil))
+        ingress-port (when-let [ip-p (:ingress-port node-map)] (schema/parse-long-safe ip-p nil))
         pubkey (validate-pubkey! (:pubkey node-map) (str "node " node-id))
         raw-fp (:fingerprint node-map)
         fp (try
@@ -131,8 +129,8 @@
          dir-pk (when-let [dp (:directory-pubkey data)] (validate-pubkey! dp "directory"))
          dom (when-let [d (:domain data)] (str/trim (str d)))
          auth-pk (when-let [ap (:authority-pubkey data)] (validate-pubkey! ap "authority"))
-         issued-ep (when-let [ie (:issued-epoch data)] (parse-long-safe ie nil))
-         expires-ep (when-let [ee (:expires-epoch data)] (parse-long-safe ee nil))
+         issued-ep (when-let [ie (:issued-epoch data)] (schema/parse-long-safe ie nil))
+         expires-ep (when-let [ee (:expires-epoch data)] (schema/parse-long-safe ee nil))
          sig (when-let [s (:signature data)] (str/trim (str s)))
          pproof (when (map? (:principal-proof data)) (:principal-proof data))
          relay-url (or (when-let [ru (:relay-url data)] (normalize-relay-base-url ru))
@@ -191,15 +189,15 @@
        (normalize-node-entry
         node-id
         (cond-> {:ip (when cluster-match (nth cluster-match 1))
-                 :port (when cluster-match (parse-long-safe (nth cluster-match 2) nil))
-                 :agent-port (when agent-match (parse-long-safe (nth agent-match 2) nil))
+                 :port (when cluster-match (schema/parse-long-safe (nth cluster-match 2) nil))
+                 :agent-port (when agent-match (schema/parse-long-safe (nth agent-match 2) nil))
                  :pubkey (when pubkey-match (second pubkey-match))
                  :fingerprint (when fp-match (second fp-match))
                  :ice-ufrag (when ice-match (nth ice-match 1))
                  :ice-pwd (when ice-match (nth ice-match 2))}
-          agent-tcp-match (assoc :agent-tcp-port (parse-long-safe (nth agent-tcp-match 2) nil))
+          agent-tcp-match (assoc :agent-tcp-port (schema/parse-long-safe (nth agent-tcp-match 2) nil))
           agent-proxy-match (assoc :ingress-host (nth agent-proxy-match 1)
-                                   :ingress-port (parse-long-safe (nth agent-proxy-match 2) nil))))])))
+                                   :ingress-port (schema/parse-long-safe (nth agent-proxy-match 2) nil))))])))
 
 (defn parse-bootstrap-txt
   "Parses a `bootstrap.txt` descriptor string into a validated descriptor map.
@@ -256,14 +254,14 @@
                          "https://ns1.bitecho.org"))
          network (keyword (str/lower-case (or net-str "devnet")))
          auth-pk (when auth-raw (validate-pubkey! auth-raw "authority"))
-         issued-ep (when issued-raw (parse-long-safe issued-raw nil))
-         expires-ep (when expires-raw (parse-long-safe expires-raw nil))
+         issued-ep (when issued-raw (schema/parse-long-safe issued-raw nil))
+         expires-ep (when expires-raw (schema/parse-long-safe expires-raw nil))
          treasury-pk (validate-pubkey! treasury-raw "treasury")
          custody-pk (validate-pubkey! custody-raw "custody")
          dir-pk (when dir-raw (validate-pubkey! dir-raw "directory"))
          econ-enabled (when econ-raw (= "true" (str/lower-case (str/trim econ-raw))))
-         burn-floor (when burn-floor-raw (parse-long-safe burn-floor-raw nil))
-         min-burn (when min-burn-raw (parse-long-safe min-burn-raw nil))
+         burn-floor (when burn-floor-raw (schema/parse-long-safe burn-floor-raw nil))
+         min-burn (when min-burn-raw (schema/parse-long-safe min-burn-raw nil))
          blocks (loop [rem-lines lines
                        curr nil
                        acc []]

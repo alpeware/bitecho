@@ -1474,6 +1474,18 @@
       upper
       (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
 
+(defn verify-peer-fingerprint?
+  "Verifies actual DTLS peer fingerprint against expected fingerprint.
+   Strictly fail-closed: returns false if either is nil, blank, or invalid."
+  [expected actual]
+  (if (or (nil? expected) (nil? actual)
+          (str/blank? (str expected)) (str/blank? (str actual)))
+    false
+    (try
+      (= (normalize-fingerprint expected) (normalize-fingerprint actual))
+      (catch #?(:clj Exception :cljs :default) _
+        false))))
+
 (def allowed-agent-events
   "Set of event types permitted from external agent connections on the agent ingress port."
   #{:receive-gossip

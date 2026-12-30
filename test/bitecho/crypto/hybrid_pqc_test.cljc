@@ -524,7 +524,7 @@
     (is (true? (some #(= sealed/suite-v1-aes256gcm %) sealed/default-crypto-suites)))
     (is (true? (sealed/hybrid-suite? sealed/suite-v2-x25519-mlkem768-aes256gcm)))
     (is (false? (sealed/hybrid-suite? sealed/suite-v1-aes256gcm)))
-    (is (= :ed25519 crypto/default-signature-suite))
+    (is (= :ed25519 pqc/default-signature-suite))
     (let [mlkem-ss (fressian/hex->bytes "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
           res (sealed/derive-hybrid-session-keys "not-valid-hex" "also-bad" mlkem-ss "sess-x" :initiator)]
       (is (false? (:ok? res)))

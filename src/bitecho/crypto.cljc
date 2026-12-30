@@ -1601,10 +1601,6 @@
 ;; BIP-047 Phase 1: Signature Suite Registry & Additive Envelope :suite-id Plumbing
 ;; =============================================================================
 
-(def default-signature-suite
-  "Default signature suite for N+1 compatibility (`:ed25519`)."
-  pqc/default-signature-suite)
-
 (defn resolve-signature-suite
   "Resolves a signature suite ID against `pqc/signature-suite-registry`, failing closed with `:diagnose`."
   [suite-id]

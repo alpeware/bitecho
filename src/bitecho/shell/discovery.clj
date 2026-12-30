@@ -12,18 +12,6 @@
            [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
            [java.time Duration]))
 
-(def valid-pubkey-regex
-  "Matches either a 64-hex raw public key or an 88-hex SubjectPublicKeyInfo string."
-  boot-codec/valid-pubkey-regex)
-
-(def parse-bootstrap-edn
-  "Parses a bootstrap.edn string or map, validating all node entries and normalizing fingerprints."
-  boot-codec/parse-bootstrap-edn)
-
-(def parse-bootstrap-txt
-  "Parses a bootstrap.txt descriptor, extracting network, keys, and validator entries."
-  boot-codec/parse-bootstrap-txt)
-
 (defn format-bootstrap-txt
   "Renders a validated bootstrap descriptor map into canonical bootstrap.txt string format."
   [desc]
@@ -57,13 +45,13 @@
   [str-or-map]
   (cond
     (map? str-or-map)
-    (parse-bootstrap-edn str-or-map)
+    (boot-codec/parse-bootstrap-edn str-or-map)
 
     (string? str-or-map)
     (let [trimmed (str/trim str-or-map)]
       (cond
         (str/starts-with? trimmed "{")
-        (parse-bootstrap-edn trimmed)
+        (boot-codec/parse-bootstrap-edn trimmed)
 
         (str/starts-with? trimmed "bitecho-bootstrap-v1:")
         (let [b64 (str/replace (subs trimmed (count "bitecho-bootstrap-v1:")) #"\s+" "")]
@@ -76,16 +64,16 @@
                           (catch Exception e
                             (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
                                             {:error :invalid-descriptor} e))))]
-            (parse-bootstrap-edn decoded)))
+            (boot-codec/parse-bootstrap-edn decoded)))
 
         (str/starts-with? trimmed ";;")
         (try
-          (parse-bootstrap-edn trimmed)
+          (boot-codec/parse-bootstrap-edn trimmed)
           (catch Exception _
-            (parse-bootstrap-txt trimmed)))
+            (boot-codec/parse-bootstrap-txt trimmed)))
 
         :else
-        (parse-bootstrap-txt trimmed)))
+        (boot-codec/parse-bootstrap-txt trimmed)))
 
     :else
     (throw (ex-info "Unsupported descriptor format: expected EDN map or string"

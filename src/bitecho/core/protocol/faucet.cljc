@@ -25,6 +25,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rpc.envelope-v2 :as env2]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str])
@@ -86,9 +87,6 @@
 ;; 1. Real CBOR WebAuthn `attestationObject`, `authData` & COSE Key Parser (F1 / F1-R)
 ;; =============================================================================
 
-(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
-(def ^:private ec2-p256-spki-prefix-hex principal/ec2-p256-spki-prefix-hex)
-
 (defn compute-expected-client-data-hash
   "Derives the server-expected 32-byte WebAuthn `clientDataHash` bound to
    `network-uri`, single-use `nonce`, and `subject-commitment` (either claimant SPKI
@@ -106,8 +104,8 @@
    (OKP kty=1, alg=-8 EdDSA, crv=6 Ed25519, -2=raw 32-byte x)."
   [hw-spki]
   (when-let [norm (principal/normalize-spki-pubkey hw-spki)]
-    (let [raw-hex (if (str/starts-with? norm ed25519-spki-prefix-hex)
-                    (subs norm (count ed25519-spki-prefix-hex))
+    (let [raw-hex (if (str/starts-with? norm principal/ed25519-spki-prefix-hex)
+                    (subs norm (count principal/ed25519-spki-prefix-hex))
                     norm)
           raw-bs (basalt/hex->bytes raw-hex)]
       (when (= 32 (fressian/count-bytes raw-bs))
@@ -119,9 +117,9 @@
   [p256-spki-hex]
   (when (string? p256-spki-hex)
     (let [clean (str/lower-case (str/trim p256-spki-hex))]
-      (when (and (str/starts-with? clean ec2-p256-spki-prefix-hex)
-                 (= (+ (count ec2-p256-spki-prefix-hex) 128) (count clean)))
-        (let [xy-hex (subs clean (count ec2-p256-spki-prefix-hex))
+      (when (and (str/starts-with? clean pqc/ec2-p256-spki-prefix-hex)
+                 (= (+ (count pqc/ec2-p256-spki-prefix-hex) 128) (count clean)))
+        (let [xy-hex (subs clean (count pqc/ec2-p256-spki-prefix-hex))
               x-bs (basalt/hex->bytes (subs xy-hex 0 64))
               y-bs (basalt/hex->bytes (subs xy-hex 64 128))]
           (cbor/encode {1 2, 3 -7, -1 1, -2 x-bs, -3 y-bs}))))))
@@ -143,7 +141,7 @@
           ;; OKP Ed25519: kty=1, crv=6, 32-byte x
           (and (= 1 kty) (= 6 crv) x-bs (= 32 (fressian/count-bytes x-bs)))
           (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
-                spki (str ed25519-spki-prefix-hex x-hex)]
+                spki (str principal/ed25519-spki-prefix-hex x-hex)]
             {:ok? true :key-type :ed25519 :kty :okp :crv :ed25519 :hw-pubkey spki :spki-hex spki :raw-x-hex x-hex})
 
           ;; EC2 P-256: kty=2, crv=1, 32-byte x, 32-byte y
@@ -152,7 +150,7 @@
                (= 32 (fressian/count-bytes y-bs)))
           (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
                 y-hex (str/lower-case (basalt/bytes->hex y-bs))
-                spki (str ec2-p256-spki-prefix-hex x-hex y-hex)]
+                spki (str pqc/ec2-p256-spki-prefix-hex x-hex y-hex)]
             {:ok? true :key-type :ec2-p256 :kty :ec2 :crv :p-256 :hw-pubkey spki :spki-hex spki :raw-x-hex x-hex :raw-y-hex y-hex})
 
           :else nil)))))
@@ -1445,97 +1443,6 @@
        :state (fx/record-diag state :unknown-invite)
        :effects [{:fx/type :fx/diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
 
-(def default-faucet-url
-  "Canonical public Bitecho faucet base URL for Spend-DAC onboarding claims."
-  "https://faucet.ingress.bitecho.org")
-
-(defn normalize-faucet-base-url
-  "Purely trims and validates an HTTP(S) faucet base URL (defaults to `default-faucet-url`
-   when blank/nil; returns `nil` on non-http(s) schemes so callers fail closed)."
-  [raw-url]
-  (let [s (if (or (nil? raw-url) (str/blank? (str raw-url)))
-            default-faucet-url
-            (str/trim (str raw-url)))
-        cleaned (str/replace s #"/+$" "")]
-    (when (or (str/starts-with? cleaned "https://")
-              (str/starts-with? cleaned "http://"))
-      cleaned)))
-
-(defn extract-challenge-nonce
-  "Purely extracts the single-use challenge nonce string from a parsed `/faucet/v1/challenge`
-   JSON/EDN response map, returning `nil` if missing or blank."
-  [parsed]
-  (when (map? parsed)
-    (let [raw (or (get-in parsed ["challenge" "nonce"])
-                  (get-in parsed [:challenge :nonce])
-                  (get parsed "nonce")
-                  (:nonce parsed))]
-      (when (and (string? raw) (not (str/blank? raw)))
-        (str/trim raw)))))
-
-(defn holder-spend-dac-pop-tuple
-  "Canonical Fressian signing tuple proving caller control of `holder-pubkey` for a
-   single-use faucet challenge `nonce` (BIP-038 §3.5)."
-  [network-uri nonce holder-pubkey]
-  ["bitecho-faucet-spend-dac-pop-v1"
-   (str network-uri)
-   (str nonce)
-   (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
-
-(defn sign-holder-spend-dac-pop
-  "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
-  [holder-privkey network-uri nonce holder-pubkey]
-  (str/lower-case
-   (basalt/bytes->hex
-    (crypto/sign-canonical
-     holder-privkey
-     (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)))))
-
-(defn build-spend-dac-claim-request
-  "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5).
-   Signs the canonical v2 Fressian holder PoP tuple and fails closed with a counted
-   `:diagnose` effect on any missing/invalid input."
-  [{:keys [holder-privkey holder-pubkey network-uri nonce invite-code]}]
-  (let [fail! (fn [err detail]
-                {:ok? false
-                 :error err
-                 :reason detail
-                 :effects [{:fx/type :fx/diagnose
-                            :reason err
-                            :detail detail}]})
-        net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
-                  (str/trim network-uri)
-                  "devnet.bitecho.org")
-        norm-pk (principal/normalize-spki-pubkey holder-pubkey)
-        clean-nonce (when (and (string? nonce) (not (str/blank? nonce)))
-                      (str/trim nonce))
-        clean-invite (when (and (string? invite-code) (not (str/blank? invite-code)))
-                       (str/trim invite-code))]
-    (cond
-      (nil? holder-privkey)
-      (fail! :missing-holder-privkey "missing-holder-privkey")
-
-      (not (valid-claimant-pubkey? norm-pk))
-      (fail! :invalid-holder-pubkey "invalid-holder-pubkey")
-
-      (nil? clean-nonce)
-      (fail! :missing-faucet-nonce "missing-or-blank-challenge-nonce")
-
-      (nil? clean-invite)
-      (fail! :missing-invite-code "missing-or-blank-invite-code")
-
-      :else
-      (let [pop-sig (sign-holder-spend-dac-pop holder-privkey net-uri clean-nonce norm-pk)]
-        {:ok? true
-         :network-uri net-uri
-         :holder-pubkey norm-pk
-         :holder-pop-sig pop-sig
-         :body {"nonce" clean-nonce
-                "network_uri" net-uri
-                "holder_pubkey" norm-pk
-                "holder_pop_sig" pop-sig
-                "invite_code" clean-invite}}))))
-
 (defn reduce-faucet-spend-dac-issue
   "Pure Sans-IO fail-closed reducer for `POST /faucet/v1/spend-dac` (BIP-038 §3.5, Lock 3).
    - Disabled by default unless `:spend-dac-endpoint-enabled?` is true.
@@ -1591,7 +1498,7 @@
            (str/blank? pop-sig)
            (not (crypto/verify-canonical
                  holder-pk
-                 (holder-spend-dac-pop-tuple net-uri nonce holder-pk)
+                 (hub-sync/holder-spend-dac-pop-tuple net-uri nonce holder-pk)
                  pop-sig)))
        (fail! (update state :challenges dissoc nonce) :invalid-holder-pop "invalid-holder-pop-signature")
 

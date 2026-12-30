@@ -30,6 +30,7 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
@@ -467,8 +468,6 @@
         (do (.sendResponseHeaders exchange status -1)
             (.close exchange))))))
 
-(def ^:private compressible-content-type? core-infra/compressible-content-type?)
-
 (defn- gzip-bytes
   [^bytes bs]
   (let [baos (ByteArrayOutputStream.)]
@@ -526,10 +525,6 @@
            :response/headers hdrs-with-vary
            :response/body (when (not= method :HEAD) raw-body)})))))
 
-(def extension->media-type "Alias for `core-infra/extension->media-type`." core-infra/extension->media-type)
-(def default-extension-media-types "Alias for `core-infra/default-extension-media-types`." core-infra/default-extension-media-types)
-(def content-type-for-file "Alias for `core-infra/content-type-for-file`." core-infra/content-type-for-file)
-
 (defn- sha256-file-hex
   [^File f]
   (let [md (java.security.MessageDigest/getInstance "SHA-256")
@@ -578,7 +573,7 @@
                                   (if-not target-f
                                     {:ok? false :error :not-found}
                                     (let [cid (sha256-file-hex target-f)
-                                          ct (content-type-for-file (.getName target-f))
+                                          ct (core-infra/content-type-for-file (.getName target-f))
                                           bs (when (<= (.length target-f) 2097152)
                                                (Files/readAllBytes (.toPath target-f)))]
                                       {:ok? true
@@ -589,11 +584,9 @@
     (catch Exception _
       {:ok? false :error :not-found})))
 
-(def ^:private sanitize-web-subpath core-infra/sanitize-web-subpath)
-
 (defn- resolve-web-blob!
   [config rt req-path now-ms]
-  (if-let [subpath (sanitize-web-subpath req-path)]
+  (if-let [subpath (core-infra/sanitize-web-subpath req-path)]
     (let [try-paths (core-infra/web-subpath-candidates subpath)
           ptr-res (loop [ps try-paths]
                     (if-let [p (first ps)]
@@ -678,7 +671,7 @@
             max-gz-bytes (long (get-in config [:http :gzip-max-file-bytes] 16777216))
             want-gz? (and (<= total-size max-gz-bytes) ae
                           (str/includes? (str/lower-case ae) "gzip")
-                          (compressible-content-type? ct))
+                          (core-infra/compressible-content-type? ct))
             src-bs (when want-gz? (or raw-bs (when (and disk-file (.exists disk-file)) (Files/readAllBytes (.toPath disk-file)))))
             gz-bs (when src-bs (gzip-bytes src-bs))]
         (if (and gz-bs (< (alength gz-bs) total-size))
@@ -692,8 +685,6 @@
            :response/body (cond (= method :HEAD) nil
                                 tier1? raw-bs
                                 :else {:file disk-file :offset 0 :length total-size})})))))
-
-(declare parse-query-params)
 
 (defn- normalize-dist-response
   [resp]
@@ -776,7 +767,7 @@
 
                (.exists target-file)
                (let [total-size (.length target-file)
-                     ct (content-type-for-file (.getName target-file))
+                     ct (core-infra/content-type-for-file (.getName target-file))
                      max-tier1 (long (get-in ctx [:config :http :cache-max-file-bytes] 2097152))
                      sha (sha256-file-hex target-file)
                      body (cond
@@ -866,7 +857,7 @@
              :response/headers {"Content-Type" "text/plain; charset=utf-8"}
              :response/body "Forbidden: Subnet Gate Denied\n"})
           (let [raw-path (get-in req [:request/uri :path] "/")
-                subpath (sanitize-web-subpath raw-path)]
+                subpath (core-infra/sanitize-web-subpath raw-path)]
             (if-not subpath
               (do
                 (infra/apply-shell-event! shell-atom {:type :drop :reason :http-forbidden-path})
@@ -956,8 +947,6 @@
 ;; 6. HTTP Gateway Relay Handlers (/relay/v1/*)
 ;; =============================================================================
 
-(def ^:private parse-query-params core-infra/parse-query-params)
-
 (defn- read-body-bounded
   "Reads from InputStream up to `(inc max-bytes)`.
    Returns `[body-bytes exceeded?]` where `exceeded?` is true if the stream
@@ -1033,14 +1022,6 @@
       :timing-safe-eq-fn jvm-timing-safe-str-eq?
       :fallback-verify-fn (when (fn? vf) #(vf req body-bytes))})))
 
-(def default-http-client
-  "Returns the shared process-wide JDK 25 `HttpClient` instance (`P-SOAK-1` / `BUG-SOAK-01`)."
-  light-node/default-http-client)
-
-(def default-http11-client
-  "Returns the shared process-wide HTTP/1.1 `HttpClient` instance (`P-SOAK-1` / `BUG-SOAK-01`)."
-  light-node/default-http11-client)
-
 (defn- replicate-relay-request!
   "Replicates a raw relay request body in parallel across all cluster nodes (excluding self)."
   [config endpoint ^bytes body-bytes]
@@ -1050,7 +1031,7 @@
       (let [secret-bytes (resolve-relay-shared-secret config)
             auth-hmac (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
                         (compute-relay-auth-hmac secret-bytes endpoint body-bytes))
-            client (default-http-client)
+            client (light-node/default-http-client)
             eligible-peers (for [[nid pinfo] peers
                                  :let [ip (or (:ip4 pinfo) (:ip pinfo) (:host pinfo))
                                        port (or (:http-port pinfo)
@@ -1423,7 +1404,7 @@
         (fn [_]
           (let [parsed (server-shared/parse-relay-poll-inputs
                         {:body-json (parse-http-json-bytes body-bytes)
-                         :query-params (parse-query-params (get-in req [:request/uri :query]))
+                         :query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
                          :header-fn (make-http-header-lookup req)})
                 {:keys [pubkey since-seq since-broadcast-seq sub-filter-set parsed-wait invalid-wait? missing-query-pop?]} parsed]
             (cond
@@ -1480,7 +1461,7 @@
         (fn [rep-auth]
           (let [parsed (server-shared/parse-relay-ack-inputs
                         {:body-json (parse-http-json-bytes body-bytes)
-                         :query-params (parse-query-params (get-in req [:request/uri :query]))
+                         :query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
                          :header-fn (make-http-header-lookup req)})]
             (if (:missing-query-pop? parsed)
               (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
@@ -1507,7 +1488,7 @@
       (let [{:keys [pubkey nonce op signer sig epoch local-only?]}
             (server-shared/parse-relay-chain-state-inputs
              {:body-json (parse-http-json-bytes body-bytes)
-              :query-params (parse-query-params (get-in req [:request/uri :query]))
+              :query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
               :header-fn (make-http-header-lookup req)})
             auth-ev (server-shared/evaluate-chain-state-auth!
                      {:req-map {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
@@ -1643,7 +1624,7 @@
         :method method
         :config config
         :faucet-atom faucet-atom
-        :query-params (parse-query-params (get-in req [:request/uri :query]))
+        :query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
         :now-ms now-ms
         :read-body! (fn [max-b fail-413? cb]
                       (if fail-413?
@@ -1794,7 +1775,7 @@
             (send-http-405! exchange "GET, HEAD")
             (let [req-cid (subs clean-path (count "/artifact/v1/blob/"))
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                  qparams (parse-query-params (get-in req [:request/uri :query]))
+                  qparams (core-infra/parse-query-params (get-in req [:request/uri :query]))
                   q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
                   matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst req-cid)
                   srv-ep (long (or (when-let [sa (get-in target-rt [:validator-node :state-atom])]
@@ -1869,7 +1850,7 @@
           (= clean-path "/artifact/v1/pointer")
           (cond
             (or (= method :GET) (= method :HEAD))
-            (let [qparams (parse-query-params (get-in req [:request/uri :query]))
+            (let [qparams (core-infra/parse-query-params (get-in req [:request/uri :query]))
                   req-path (or (get qparams "path") "")
                   req-subnet (some qparams ["subnet" "subnet_id"])
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))]
@@ -1909,7 +1890,7 @@
           (= clean-path "/artifact/v1/list")
           (if-not (or (= method :GET) (= method :HEAD))
             (send-http-405! exchange "GET, HEAD")
-            (let [query-params (parse-query-params (get-in req [:request/uri :query]))
+            (let [query-params (core-infra/parse-query-params (get-in req [:request/uri :query]))
                   prefix (or (some query-params ["prefix" "path_prefix"]) "")]
               (send-http-ok! exchange method "application/json; charset=utf-8"
                              (when-not (= method :HEAD)
@@ -1987,7 +1968,7 @@
                                         (get-in config [:validator-node :state-atom])
                                         (:state-atom config))]
                         @sa)
-                  cs-pol (server-shared/resolve-server-cell-shadow-policy config)
+                  cs-pol (cell-shadow/resolve-config-cell-shadow-policy config)
                   cs-mode (if (map? vst)
                             (cell-shadow/resolve-cell-mode vst)
                             (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :active-cutover))
@@ -2125,8 +2106,6 @@
     (.submit vthread-executor ^Runnable (fn [] (pipe-stream! client-in backend-out backend-sock client-sock cleanup)))
     (.submit vthread-executor ^Runnable (fn [] (pipe-stream! backend-in client-out client-sock backend-sock cleanup)))))
 
-(def ^:private resolve-connect-backend core-infra/resolve-connect-backend)
-
 (defn- normalize-node-entries
   [m]
   (cond
@@ -2189,7 +2168,7 @@
           (if-let [conn-req (dns-proto/parse-http-connect-request buf n)]
             ;; 1. Explicit HTTP CONNECT tunnel (strictly allowlisted, never open proxy!)
             (let [target-key (str (:host conn-req) ":" (:port conn-req))
-                  backend-target (resolve-connect-backend conn-req connect-targets connect-routes ingress-target)]
+                  backend-target (core-infra/resolve-connect-backend conn-req connect-targets connect-routes ingress-target)]
               (if-not backend-target
                 (do
                   (infra/apply-shell-event! shell-atom {:type :drop :reason :http-connect-denied :detail target-key})
@@ -2356,7 +2335,7 @@
                                                                  :candidates [{:node-id "node1" :price 100}]
                                                                  :price 100 :price-max 100 :epoch cur-ep}
                                                                 cur-ep)]
-                                      (light-node/send-all-envelopes! (:send-fn c) [wire]))
+                                      (ln-shared/send-all-envelopes! (:send-fn c) [wire]))
                                     (catch Exception _ nil))
                                   c))
                               (catch Exception _ nil))))
@@ -2399,10 +2378,10 @@
                                                                      (when (:ok? c) c))
                                                                    (connect-bridge!)))]
                                              (when active-conn
-                                               (let [sent-res (light-node/send-all-envelopes! (:send-fn active-conn) [payload-to-send])]
+                                               (let [sent-res (ln-shared/send-all-envelopes! (:send-fn active-conn) [payload-to-send])]
                                                  (when-not (pos? (long (or (:sent sent-res) 0)))
                                                    (when-let [reconn (connect-bridge!)]
-                                                     (light-node/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
+                                                     (ln-shared/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
                                            (catch Exception _ nil))))))
         default-agent-forwarder (when (and (nil? (:on-agent-forward config))
                                            (:validator-node subnet-runtime))
@@ -2515,7 +2494,7 @@
 (defn http-status
   "Returns generation-tagged HTTP shell lifecycle & diagnostic counters."
   [servers]
-  (infra/shell-status-summary @(:shell-atom servers)))
+  (core-infra/shell-status-summary @(:shell-atom servers)))
 
 ;; =============================================================================
 ;; BIP-057 Phase 3 Dormant Enablement: 0600 Fsync WAL & Opt-In Gateway Init

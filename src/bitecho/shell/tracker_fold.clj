@@ -504,14 +504,14 @@
         present (vec (remove :optional-absent? fetched))
         actor-logs (mapv :log present)
         actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
-        _pointer-envelopes (mapv (fn [{:keys [actor path cid]}]
-                                   (entity-env/record->entity-envelope
-                                    {:pointer/subnet (:subnet opts)
-                                     :pointer/path path
-                                     :pointer/target cid
-                                     :pointer/owner actor}
-                                    {:subnet (:subnet opts)}))
-                                 present)
+        pointer-envelopes (mapv (fn [{:keys [actor path cid]}]
+                                  (entity-env/record->entity-envelope
+                                   {:pointer/subnet (:subnet opts)
+                                    :pointer/path path
+                                    :pointer/target cid
+                                    :pointer/owner actor}
+                                   {:subnet (:subnet opts)}))
+                                present)
         built (tracker/build-steward-snapshot actor-logs
                                               actor-cids
                                               (cond-> {:steward (:steward opts)
@@ -555,6 +555,7 @@
                       :warning-count (count warnings)
                       :mixed-era? mixed-era?
                       :optional-absent-actors (vec (sort-by name absent-actors))
+                      :pointer-envelope-count (count pointer-envelopes)
                       :actor-log-cids actor-cids}))
     (when-let [q-str (:query opts)]
       (let [q-vec (edn/read-string q-str)

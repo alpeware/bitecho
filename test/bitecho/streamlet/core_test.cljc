@@ -87,7 +87,7 @@
       (is (true? (crypto/verify
                   (:public keypair)
                   (fressian/utf8->bytes (:block-hash vote))
-                  (core/hex->bytes (:voter-signature vote))))))))
+                  (basalt/hex->bytes (:voter-signature vote))))))))
 
 (deftest test-longest-notarized-parent-vote
   (let [keypair (crypto/generate-keypair)
@@ -354,7 +354,7 @@
           (is (= 1 (:epoch vote)))
           (is (true? (crypto/verify (:public proposer-kp)
                                     (fressian/utf8->bytes (:block-hash vote))
-                                    (core/hex->bytes (:voter-signature vote))))))))))
+                                    (basalt/hex->bytes (:voter-signature vote))))))))))
 
 (deftest test-handle-streamlet-event-tick-non-proposer
   (let [{:keys [pairs peer-hexes peers-map]} (setup-test-nodes 3)
@@ -412,7 +412,7 @@
           (is (= b-hash (:block-hash (:vote cmd))))
           (is (true? (crypto/verify (:public kp0)
                                     (fressian/utf8->bytes b-hash)
-                                    (core/hex->bytes (:voter-signature (:vote cmd)))))))))
+                                    (basalt/hex->bytes (:voter-signature (:vote cmd)))))))))
 
     (testing "proposal with unknown parent buffers into future-blocks"
       (let [raw-orphan (core/->Block 1 "unknown-parent-hash" ["tx2"] hex1)
@@ -602,7 +602,7 @@
                                                             (let [sender-pk (first (filter (fn [hex]
                                                                                              (crypto/verify (get peers-map hex)
                                                                                                             (fressian/utf8->bytes b-hash)
-                                                                                                            (core/hex->bytes (:voter-signature v))))
+                                                                                                            (basalt/hex->bytes (:voter-signature v))))
                                                                                            peer-hexes))]
                                                               (:state (core/handle-streamlet-event s {:type :receive-vote :vote v :sender sender-pk}))))
                                                           st quorum-votes)]
@@ -914,7 +914,7 @@
                                                                                  (and pk
                                                                                       (crypto/verify pk
                                                                                                      (fressian/utf8->bytes (:block-hash v))
-                                                                                                     (core/hex->bytes (:voter-signature v))))))
+                                                                                                     (basalt/hex->bytes (:voter-signature v))))))
                                                                              peer-hexes))]
                                                 (:state (core/handle-streamlet-event s {:type :receive-vote :vote v :sender voter-hex}))))
                                             st

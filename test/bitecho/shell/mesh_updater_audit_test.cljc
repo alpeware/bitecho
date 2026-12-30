@@ -20,6 +20,7 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as cc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -558,9 +559,9 @@
                                                             :bytes (slice-bs payload 1024 2048)
                                                             :etag (str "W/\"" (str/upper-case target-cid) "\"")
                                                             :generation (:generation st5)})]
-      (is (= target-cid (deploy/normalize-etag-cid (str "\"" target-cid "\""))))
-      (is (= target-cid (deploy/normalize-etag-cid target-cid)))
-      (is (= target-cid (deploy/normalize-etag-cid (str "W/\"" (str/upper-case target-cid) "\""))))
+      (is (= target-cid (state-root/normalize-etag-cid (str "\"" target-cid "\""))))
+      (is (= target-cid (state-root/normalize-etag-cid target-cid)))
+      (is (= target-cid (state-root/normalize-etag-cid (str "W/\"" (str/upper-case target-cid) "\""))))
       (is (= 1024 (get-in st5 [:http-fallback :range-offset]))
           "Cross-relay failover must preserve range-offset")
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-relay-failover (:reason %))) effs5))
@@ -585,12 +586,12 @@
 
   (testing "build-blob-fetch-urls deduplicates origins and preserves pointer-url first"
     (let [cid (deploy/sha256-hex (fressian/utf8->bytes "urls-test"))
-          urls (deploy/build-blob-fetch-urls "https://ns1.bitecho.org/pointer.edn"
-                                             ["https://bitecho.org"
-                                              "https://ns1.bitecho.org/"
-                                              "https://ns2.bitecho.org"
-                                              "https://ns3.bitecho.org"]
-                                             cid)]
+          urls (state-root/build-blob-fetch-urls "https://ns1.bitecho.org/pointer.edn"
+                                                 ["https://bitecho.org"
+                                                  "https://ns1.bitecho.org/"
+                                                  "https://ns2.bitecho.org"
+                                                  "https://ns3.bitecho.org"]
+                                                 cid)]
       (is (= [(str "https://ns1.bitecho.org/artifact/v1/blob/" cid)
               (str "https://bitecho.org/artifact/v1/blob/" cid)
               (str "https://ns2.bitecho.org/artifact/v1/blob/" cid)
@@ -861,7 +862,7 @@
                  [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
                  fetch2 (first (filter #(= :fetch-bundle-blob (:op %)) effs3))
                  r2 (fetch-fn client (:url fetch2) 10000 {:range (:range fetch2)})
-                 cr (deploy/parse-content-range (:content-range r2))
+                 cr (state-root/parse-content-range (:content-range r2))
                  [st4 effs4] (deploy/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
                                                                    :status 206
                                                                    :start (:start cr)
@@ -906,7 +907,7 @@
                  crl-url (gen/elements [nil "" "   " "https://bitecho.org/config/devnet/deploy-crl.edn"])
                  revoked (gen/vector (gen/elements ["auth-a" "auth-b" "auth-c"]) 0 3)
                  floor-seq (gen/one-of [(gen/return nil) (gen/choose 0 500)])]
-                (let [cfg (deploy/build-updater-init-config
+                (let [cfg (state-root/build-updater-init-config
                            {:node-id :node-1
                             :artifact-role role
                             :current-version "0.24.0"
@@ -946,24 +947,24 @@
                       bs (fressian/utf8->bytes "chunk-data")
                       url (str "https://bitecho.org/artifact/v1/blob/" cid)
                       ;; 1. 206 valid Content-Range
-                      r206 (deploy/classify-updater-blob-response
+                      r206 (state-root/classify-updater-blob-response
                             {:res {:ok? true :status 206 :bytes bs :etag etag
                                    :content-range (str "bytes " start "-" end "/" total)}
                              :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 2. 206 malformed Content-Range
-                      r206-bad (deploy/classify-updater-blob-response
+                      r206-bad (state-root/classify-updater-blob-response
                                 {:res {:ok? true :status 206 :bytes bs :content-range "invalid-range"}
                                  :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 3. 200 range fallback
-                      r200 (deploy/classify-updater-blob-response
+                      r200 (state-root/classify-updater-blob-response
                             {:res {:ok? true :status 200 :bytes bs}
                              :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 4. Direct non-range ok
-                      r-dir (deploy/classify-updater-blob-response
+                      r-dir (state-root/classify-updater-blob-response
                              {:res {:ok? true :status 200 :bytes bs}
                               :cid cid :range-vec nil :generation gen-num :url url})
                       ;; 5. Mid-body abort error
-                      r-err (deploy/classify-updater-blob-response
+                      r-err (state-root/classify-updater-blob-response
                              {:res {:ok? false :status 200 :error "truncated-body"
                                     :aborted-mid-body? true :received-bytes chunk-len
                                     :total-bytes total :partial-bytes bs :etag etag}
@@ -994,15 +995,15 @@
 
 (deftest g-d1a-pointer-crl-policy-and-dispatcher-test
   (testing "parse-persisted-updater-policy-str handles nil, valid policy, unparseable, and read error"
-    (is (nil? (deploy/parse-persisted-updater-policy-str nil)))
+    (is (nil? (state-root/parse-persisted-updater-policy-str nil)))
     (let [valid-str (pr-str {:v 1 :crl-seq 3 :min-config-seq-floor 42 :revoked-deploy-authorities #{"a"}})
-          parsed (deploy/parse-persisted-updater-policy-str valid-str)]
+          parsed (state-root/parse-persisted-updater-policy-str valid-str)]
       (is (= 3 (:crl-seq parsed)))
       (is (= 42 (:min-config-seq-floor parsed))))
     (is (= {:corrupt-fields [:unparseable]}
-           (deploy/parse-persisted-updater-policy-str "42")))
+           (state-root/parse-persisted-updater-policy-str "42")))
     (is (= {:corrupt-fields [:read-error]}
-           (deploy/parse-persisted-updater-policy-str "{:unclosed"))))
+           (state-root/parse-persisted-updater-policy-str "{:unclosed"))))
 
   (testing "classify-updater-pointer-response and classify-updater-crl-response classify ok, malformed, and error"
     (let [auth-kp (gen-kp "g-d1a-ptr-cls")
@@ -1011,26 +1012,26 @@
           crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
           signed-ptr (make-signed-ptr auth-kp {:seq 7 :target-version "0.24.7"
                                                :light-node-cid (apply str (repeat 64 "c"))})
-          p-ok (deploy/classify-updater-pointer-response
+          p-ok (state-root/classify-updater-pointer-response
                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str signed-ptr))}
                  :pointer-url ptr-url
                  :trusted-deploy-authorities #{pub}
                  :mesh-connected? true
                  :epoch 500
                  :generation 4})
-          p-mal (deploy/classify-updater-pointer-response
+          p-mal (state-root/classify-updater-pointer-response
                  {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "not-a-map")}
                   :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
-          p-err (deploy/classify-updater-pointer-response
+          p-err (state-root/classify-updater-pointer-response
                  {:res {:ok? false :status 503 :error "upstream-503"}
                   :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
-          c-ok (deploy/classify-updater-crl-response
+          c-ok (state-root/classify-updater-crl-response
                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:crl-seq 2}))}
                  :crl-url crl-url :from-poll? true :epoch 500 :generation 5})
-          c-mal (deploy/classify-updater-crl-response
+          c-mal (state-root/classify-updater-crl-response
                  {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "[1 2 3]")}
                   :crl-url crl-url :from-poll? false :epoch 500 :generation 5})
-          c-err (deploy/classify-updater-crl-response
+          c-err (state-root/classify-updater-crl-response
                  {:res {:ok? false :status 500 :error "crl-timeout"}
                   :crl-url crl-url :from-poll? true :epoch 500 :generation 5})]
       (is (true? (:ok? p-ok)))

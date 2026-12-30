@@ -22,6 +22,7 @@
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
+            #?(:cljs [bitecho.light-node.conn :as conn-core])
             #?(:cljs [bitecho.node-main :as node-main])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -549,9 +550,9 @@
         (dc-api/close! node)))
     #?(:cljs
        (let [c0 (node-main/init-conn-state)
-             [c1 eff1] (node-main/transition-conn c0 {:type :dial-started})
-             [c2 _] (node-main/transition-conn c1 {:type :dial-ok :generation 1 :validator-id :ns1})
-             [c3 eff3] (node-main/transition-conn c2 {:type :on-close :generation 0})
+             [c1 eff1] (conn-core/transition-conn c0 {:type :dial-started})
+             [c2 _] (conn-core/transition-conn c1 {:type :dial-ok :generation 1 :validator-id :ns1})
+             [c3 eff3] (conn-core/transition-conn c2 {:type :on-close :generation 0})
              parsed-serve (node-main/parse-light-node-args ["serve" "--autonomous" "--transport" "connect" "--proxy" "http://127.0.0.1:8888"])
              parsed-send (node-main/parse-light-node-args ["send" "--session-id" "s-1" "--text" "hi" "--burn" "500"])]
          (is (empty? eff1))

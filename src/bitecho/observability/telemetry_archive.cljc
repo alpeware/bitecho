@@ -45,10 +45,6 @@
   "Global cumulative plaintext ceiling across concurrent archival range sessions (16 MiB)."
   16777216)
 
-(def max-entitlement-epoch-span
-  "Single canonical alias of `sb/max-entitlement-epoch-span` (`Axiom seq 2673 L2`)."
-  sb/max-entitlement-epoch-span)
-
 #?(:cljs
    (def ^:private hex-lut
      (let [arr (make-array 256)

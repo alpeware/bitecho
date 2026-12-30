@@ -26,8 +26,6 @@
   "Default maximum number of concurrent persistent vaults (`BIP-024 §2.8.2`)."
   4096)
 
-(def default-min-vault-balance-ech "Re-export of `bitecho.economy.account/default-min-vault-balance-ech`." account/default-min-vault-balance-ech)
-
 (def default-max-dac-spend-per-epoch-bps
   "Default per-epoch `:vault-spend-dac` cap (500 bps = 5% of vault balance per epoch)."
   500)
@@ -77,7 +75,7 @@
    anti-malleability spend digest bound to `outputs`, `next-puzzle-hash`, `vault-id`,
    `puzzle-hash`, `vault-seq`, `network-uri`, and `network-genesis-cid`."
   [threshold pubkeys]
-  (let [canon-pks (circle/dedup-spki-pubkeys pubkeys)
+  (let [canon-pks (principal/dedup-spki-pubkeys pubkeys)
         k (long threshold)]
     (pr-str
      (list 'fn ['env 'solution]
@@ -102,8 +100,6 @@
 (def default-max-attestation-lag-epochs
   "Default maximum epoch lag allowed for fresh SLA oracle attestations (BIP-026 §1.4 P4.1)."
   10)
-
-(def ^:private long0 account/vault-long0)
 
 (def init-vaults-state "Re-export of `bitecho.economy.account/init-vaults-state`." account/init-vaults-state)
 
@@ -295,9 +291,9 @@
    (BIP-026 §1.1 P1.4, B1)."
   [state {:keys [vault-id entity-uri custody-bucket puzzle-hash balance created-epoch
                  payer signature principal-proof funding-source root-signatures signatures owner-signatures]}]
-  (let [bal (long0 balance)
-        max-v (long0 state :max-vaults default-max-vaults)
-        min-bal (long0 state :min-vault-balance-ech default-min-vault-balance-ech)
+  (let [bal (account/vault-long0 balance)
+        max-v (account/vault-long0 state :max-vaults default-max-vaults)
+        min-bal (account/vault-long0 state :min-vault-balance-ech account/default-min-vault-balance-ech)
         active-count (cell-shadow/live-origin-count state :vault)
         twin-set (or (:advisory-twin-pubkeys state) #{})
         norm-payer (circle/normalize-spki-pubkey payer)
@@ -309,7 +305,7 @@
                 :payer (when-not root-funding? (or norm-payer payer)) :balance bal :created-epoch created-epoch})
         norm-ph (when (string? puzzle-hash) (str/lower-case (str/trim puzzle-hash)))
         base-entry {:vault-id vault-id :entity-uri (str entity-uri) :custody-bucket custody-bucket
-                    :puzzle-hash norm-ph :balance bal :vault-seq 1 :created-epoch (long0 created-epoch) :status :active}
+                    :puzzle-hash norm-ph :balance bal :vault-seq 1 :created-epoch (account/vault-long0 created-epoch) :status :active}
         allow-v0? (vault-allow-v0? state)
         fail (fn ([k] (diag-fail state k)) ([k d] (diag-fail state k d)))
         commit-vault (fn [st-deb entry]
@@ -343,7 +339,7 @@
                                    :skip-context-wrap? true
                                    :advisory-twins twin-set
                                    :rotation-registry (:rotation-registry state)})))
-            unalloc (long0 state :root-unallocated)]
+            unalloc (account/vault-long0 state :root-unallocated)]
         (cond
           (not (or proof-ok? valid-ok?)) (fail :unauthorized-vault-create {:vault-id vault-id})
           (< unalloc bal) (fail :insufficient-funds {:vault-id vault-id :available unalloc :required bal})
@@ -356,7 +352,7 @@
                          (verify-vault-sig norm-payer tuple (or principal-proof signature) allow-v0?
                                            {:rotation-registry (:rotation-registry state)}))
             ledger-k (lookup-ledger-key (:ledger state) payer norm-payer)
-            payer-bal (if ledger-k (long0 (get-in state [:ledger ledger-k :balance])) 0)]
+            payer-bal (if ledger-k (account/vault-long0 (get-in state [:ledger ledger-k :balance])) 0)]
         (cond
           (not sig-ok?) (fail :unauthorized-vault-create {:vault-id vault-id})
           (or (nil? ledger-k) (< payer-bal bal))
@@ -385,9 +381,9 @@
    optional `:metric-id`, and `:score-bps`."
   [{:keys [network-uri network-genesis-cid vault-id vault-seq epoch metric-id score-bps]}]
   (cond-> ["bitecho-sla-attestation-v1" (str network-uri) (str network-genesis-cid)
-           (str vault-id) (long0 vault-seq) (long0 epoch)]
+           (str vault-id) (account/vault-long0 vault-seq) (account/vault-long0 epoch)]
     (some? metric-id) (conj (str metric-id))
-    true (conj (long0 score-bps))))
+    true (conj (account/vault-long0 score-bps))))
 
 (defn sla-attestation-bytes
   "Returns canonical Fressian bytes for an SLA oracle attestation tuple (BIP-026 §1.4 P4.1, B6)."
@@ -479,7 +475,7 @@
   [state {:keys [vault-id vault-seq puzzle-source solution epoch oracle-attestations]}]
   (let [v (cell-shadow/get-vault state vault-id)
         take-bps (long (or (:settlement-take-bps state) default-settlement-take-bps))
-        min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
+        min-bal (long (or (:min-vault-balance-ech state) account/default-min-vault-balance-ech))
         chartered (or (:chartered-vaults state) #{})
         twin-set (or (:advisory-twin-pubkeys state) #{})
         ep (long (or epoch 0))
@@ -657,7 +653,7 @@
   [used-nonces cur-ep]
   (cond
     (map? used-nonces)
-    (reduce-kv (fn [m k v] (if (< (long0 v) cur-ep) m (assoc m k (long0 v)))) {} used-nonces)
+    (reduce-kv (fn [m k v] (if (< (account/vault-long0 v) cur-ep) m (assoc m k (account/vault-long0 v)))) {} used-nonces)
     (set? used-nonces)
     (into {} (map (fn [n] [n cur-ep])) used-nonces)
     :else {}))
@@ -665,7 +661,7 @@
 (defn prune-vault-dac-nonces
   "Prunes map-form `:used-nonces` entries strictly older than `current-epoch` across `:vault-spend-dacs`."
   [state current-epoch]
-  (let [ep (long0 current-epoch)
+  (let [ep (account/vault-long0 current-epoch)
         dacs (:vault-spend-dacs state)]
     (if (empty? dacs)
       state
@@ -685,9 +681,9 @@
   [state {:keys [dac-id receiver amount epoch nonce signature principal-proof]}]
   (let [dac (get-in state [:vault-spend-dacs dac-id])
         v (when dac (cell-shadow/get-vault state (:vault-id dac)))
-        ep (long0 epoch)
-        amt (long0 amount)
-        take-bps (long0 state :settlement-take-bps default-settlement-take-bps)
+        ep (account/vault-long0 epoch)
+        amt (account/vault-long0 amount)
+        take-bps (account/vault-long0 state :settlement-take-bps default-settlement-take-bps)
         twin-set (or (:advisory-twin-pubkeys state) #{})
         rot (:rotation-registry state)
         holder-pk (:holder-pubkey dac)
@@ -783,18 +779,16 @@
           (assoc (diag-fail st0 :cell-consume-failed {:stage :bootstrap-sunset :error (:error sr)})
                  :burned 0 :effects (vec (or (:effects sr) []))))))))
 
-(def ^:private sum-vault-buckets account/sum-vault-buckets)
-
 (defn verify-8-bucket-conservation
   "BIP-059-CELL-SHADOW D5 / Safety Gate 0A (N3): Enforces the unified 9-bucket conservation law
    (including `:voucher-channel` / `[:rollup-ledger :escrows]` and `:htlc` ECHO Cells)."
   ([state] (verify-8-bucket-conservation state nil))
   ([state opts]
-   (let [buckets (sum-vault-buckets state)
+   (let [buckets (account/sum-vault-buckets state)
          burned (+ (:total-burned buckets) (:sunset-custody-burned buckets))
          lhs (reduce + 0 (vals buckets))
          live-supply (- lhs burned)
-         rhs (+ (long0 state :genesis-custody-supply) (long0 state :total-minted))
+         rhs (+ (account/vault-long0 state :genesis-custody-supply) (account/vault-long0 state :total-minted))
          emission-mode (or (:emission-mode opts) (get-in state [:config :emission-mode]) :legacy-cap)
          hard-cap (long (or (:hard-cap opts) (get-in state [:config :hard-cap]) max-supply-cap-ech))]
      (cond

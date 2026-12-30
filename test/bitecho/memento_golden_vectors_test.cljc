@@ -49,7 +49,7 @@
           kp (crypto/generate-keypair seed32)
           pub-der (:public kp)
           priv-der (:private kp)
-          pub32 (mc/slice-bytes pub-der 12 32)
+          pub32 (fressian/slice-bytes-len pub-der 12 32)
           aead-key (sealed/hkdf-sha256 seed32 nil (memory-chain/aead-key-info) 32)
           nonce1 (sealed/hkdf-sha256 seed32 nil (memory-chain/nonce-info 1) 12)
           aad1 (memory-chain/aad-bytes 1 mc/zero-cid-hex)

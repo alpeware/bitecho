@@ -479,8 +479,6 @@
 ;; 2. Pointer Schema, Path-Prefix ACL, Proofs, Fencing & Tombstones
 ;; =============================================================================
 
-(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
-
 (def ^:private normalize-pubkey-hex
   #(or (principal/canonical-raw32-hex %)
        (schema/normalize-hex %)))
@@ -573,7 +571,7 @@
    (when-let [h (schema/normalize-hex s)]
      (cond
        (str/starts-with? h "echp1") (:ok? (bech32m/bech32m->principal h))
-       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (re-matches #"[0-9a-f]{88}" h)
+       (and (= 88 (count h)) (str/starts-with? h principal/ed25519-spki-prefix-hex)) (re-matches #"[0-9a-f]{88}" h)
        (= 64 (count h)) (re-matches #"[0-9a-f]{64}" h)
        :else false))))
 

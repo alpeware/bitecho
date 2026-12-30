@@ -27,10 +27,6 @@
   "Canonical version string for the Wave 5 `#9` isolated executor boundary contract."
   "bitecho.executor/v1")
 
-(def default-fuel-budget
-  "Default per-turn evaluation fuel budget."
-  puzzle/default-max-steps)
-
 (def forbidden-store-write-symbols
   "Symbol names representing host/store write capabilities forbidden inside
    unprivileged executor code."
@@ -45,8 +41,6 @@
 (def valid-cid64?
   "True iff `s` is a valid 64-char hex CID string."
   (comp boolean schema/normalize-cid64))
-
-(def normalize-cid64 "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
 
 (defn compute-behavior-cid
   "Computes the canonical 64-hex SHA-256 behavior CID (`#6`) for `program`:
@@ -68,7 +62,7 @@
   "Verifies that `program` hashes to `expected-cid` (`#6`).
    Fails closed with `{:ok? false :error :behavior-cid-mismatch :failure-type :behavior-cid-mismatch ...}`."
   [expected-cid program]
-  (let [exp (normalize-cid64 expected-cid)
+  (let [exp (schema/normalize-cid64 expected-cid)
         actual (when (some? program) (compute-behavior-cid program))]
     (if (and exp actual (= exp actual))
       {:ok? true
@@ -92,12 +86,12 @@
   [{:keys [behavior-cid behavior-source state-ref message env fuel-budget] :as opts}]
   (let [explicit-cid? (contains? opts :behavior-cid)
         cid (if explicit-cid?
-              (or (normalize-cid64 behavior-cid) behavior-cid)
+              (or (schema/normalize-cid64 behavior-cid) behavior-cid)
               (when (some? behavior-source)
                 (compute-behavior-cid behavior-source)))
         budget (if (contains? opts :fuel-budget)
                  (if (integer? fuel-budget) (long fuel-budget) fuel-budget)
-                 default-fuel-budget)]
+                 puzzle/default-max-steps)]
     {:contract-version executor-contract-version
      :behavior-cid cid
      :behavior-source behavior-source
@@ -243,7 +237,7 @@
                 (cond-> {:behavior-source puzzle-source
                          :message solution
                          :env env-ctx
-                         :fuel-budget (long (or (:max-steps opts) (:fuel-budget opts) default-fuel-budget))}
+                         :fuel-budget (long (or (:max-steps opts) (:fuel-budget opts) puzzle/default-max-steps))}
                   (:puzzle-hash env-ctx) (assoc :behavior-cid (:puzzle-hash env-ctx))))
            out (execute-sci-puzzle req)]
        (if (:ok? out)

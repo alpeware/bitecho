@@ -9,7 +9,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as record]
@@ -19,9 +18,9 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
+            [clojure.set :as set]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets])))
@@ -57,6 +56,37 @@
                                (if (map? ds)
                                  (update-in ds [reason :count] inc0)
                                  (vec (take-last 64 (conj (vec ds) diag)))))))))
+
+(defn purge-stale-snapshot-signers
+  "Removes any snapshot signer not present in the authoritative circle signer set
+   for each matching ACL pattern, emitting counted `:diagnose` `:stale-snapshot-signer-purged`."
+  [snap-pol auth-signers-by-pattern]
+  (if-not (and (map? snap-pol) (map? auth-signers-by-pattern))
+    {:policy snap-pol :purged-count 0 :effects []}
+    (let [res (reduce
+               (fn [{:keys [acls purged effects]} rule]
+                 (let [pat (:pattern rule)
+                       auth-set (get auth-signers-by-pattern pat)]
+                   (if (and (set? auth-set) (seq (get-in rule [:principal :signers])))
+                     (let [cur-set (set (get-in rule [:principal :signers]))
+                           stale (set/difference cur-set auth-set)
+                           cleaned (set/intersection cur-set auth-set)
+                           n (count stale)]
+                       (if (pos? n)
+                         {:acls (conj acls (assoc-in rule [:principal :signers] cleaned))
+                          :purged (+ purged n)
+                          :effects (conj effects {:fx/type :fx/diagnose
+                                                  :reason :stale-snapshot-signer-purged
+                                                  :pattern pat
+                                                  :purged-count n
+                                                  :purged-signers stale})}
+                         {:acls (conj acls rule) :purged purged :effects effects}))
+                     {:acls (conj acls rule) :purged purged :effects effects})))
+               {:acls [] :purged 0 :effects []}
+               (vec (or (:subnet/path-acl snap-pol) [])))]
+      {:policy (assoc snap-pol :subnet/path-acl (:acls res))
+       :purged-count (:purged res)
+       :effects (:effects res)})))
 
 (defn transition-shell
   "Pure reducer `(transition-shell state event) -> [new-state effects]`.
@@ -2533,7 +2563,7 @@
    Missing `epoch-str` (retired v1 wall-clock auth) fails closed with
    `:legacy-wallclock-auth-retired` and a counted `:fx/diagnose` map."
   [{:keys [pubkey sig-hex epoch-str nonce method path subnet server-epoch max-skew-epochs]}]
-  (let [pk (relay/normalize-pubkey-hex pubkey)
+  (let [pk (schema/normalize-ed25519-pubkey-hex pubkey)
         sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
         n (when (and (some? nonce) (not (str/blank? (str nonce)))) (str/trim (str nonce)))
         has-epoch? (and (some? epoch-str) (not (str/blank? (str epoch-str))))
@@ -2996,7 +3026,7 @@
                                                                              (when (set? (get-in r [:principal :signers]))
                                                                                [(:pattern r) (get-in r [:principal :signers])])))
                                                                      (:subnet/path-acl default-pol))
-                                                   purged (bip041/purge-stale-snapshot-signers (:policy snap) auth-by-pat)]
+                                                   purged (purge-stale-snapshot-signers (:policy snap) auth-by-pat)]
                                                (merge-upgraded-policy default-pol (:policy purged)))))
                                     (update :data hydrate-snapshot-data (:pointers snap)))
                                 (:instance init-res))
@@ -3051,22 +3081,6 @@
 ;; =============================================================================
 ;; Authority-Signed Bootstrap Descriptor Verification (delegated to acyclic leaf `bootstrap-codec`)
 ;; =============================================================================
-
-(def normalize-nodes-for-bootstrap
-  "Delegates to `bitecho.shell.bootstrap-codec/normalize-nodes-for-bootstrap`."
-  boot-codec/normalize-nodes-for-bootstrap)
-
-(def canonical-bootstrap-payload
-  "Delegates to `bitecho.shell.bootstrap-codec/canonical-bootstrap-payload`."
-  boot-codec/canonical-bootstrap-payload)
-
-(def sign-bootstrap-descriptor
-  "Delegates to `bitecho.shell.bootstrap-codec/sign-bootstrap-descriptor`."
-  boot-codec/sign-bootstrap-descriptor)
-
-(def verify-bootstrap-descriptor
-  "Delegates to `bitecho.shell.bootstrap-codec/verify-bootstrap-descriptor`."
-  boot-codec/verify-bootstrap-descriptor)
 
 ;; =============================================================================
 ;; Wave 17A: Finalized Stage Admission Epoch & Live Envelope v2 Policy Resolver

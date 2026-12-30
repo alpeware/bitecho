@@ -12,7 +12,7 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private pinned-pks td/canonical-actor-pubkeys)
+(def ^:private pinned-pks tracker/canonical-actor-pubkeys)
 
 (defn- make-fetched-actor-entry
   [actor-kw seq-num events & [{:keys [authority-override actor-override cid]}]]

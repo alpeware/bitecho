@@ -1448,7 +1448,7 @@
                 merged-peers (reduce (fn [m pk]
                                        (if (or (contains? m pk)
                                                (and (= 88 (count pk))
-                                                    (string/starts-with? pk streamlet/spki-ed25519-prefix)
+                                                    (string/starts-with? pk principal/ed25519-spki-prefix-hex)
                                                     (contains? m (subs pk 24))))
                                          (if (contains? m pk)
                                            m
@@ -2350,15 +2350,11 @@
                                           :executed-finalized-blocks executed
                                           :latest-finalized-block-hash latest-hash})))
 
-(def canonical-membership-mesh
-  "Normalizes a mesh-nodes map or collection into a sorted map of {pubkey-str weight-double}."
-  deploy/canonical-membership-mesh)
-
 (defn reconfigure-membership-signing-bytes
   "Returns canonical Fressian bytes for signing/verifying a :reconfigure-membership receipt."
   [receipt-id effective-epoch validators mesh-nodes]
   (let [canonical-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) validators)))
-        canonical-mesh (canonical-membership-mesh mesh-nodes)]
+        canonical-mesh (deploy/canonical-membership-mesh mesh-nodes)]
     (fressian/encode-canonical
      [:reconfigure-membership
       (str receipt-id)
@@ -2412,7 +2408,7 @@
                       (coll? vals-coll)
                       (seq vals-coll)
                       (some? mesh-coll)
-                      (seq (canonical-membership-mesh mesh-coll)))]
+                      (seq (deploy/canonical-membership-mesh mesh-coll)))]
     (boolean
      (when base-ok?
        (let [msg-bytes (reconfigure-membership-signing-bytes rid eff-ep vals-coll mesh-coll)
@@ -3219,7 +3215,7 @@
                                        (let [desc (:descriptor r)
                                              c-ctx (block-circle-ctx s state)
                                              net-u (or (:network-uri c-ctx) "devnet.bitecho.org")
-                                             v-res (circle/verify-validator-set-descriptor
+                                             v-res (principal/verify-validator-set-descriptor
                                                     desc (assoc c-ctx
                                                                 :network-uri net-u
                                                                 :root-owner-multisig (or (:root-owner-multisig s) (get-in s [:config :root-owner-multisig]) (get-in state [:config :root-owner-multisig]))
@@ -3247,7 +3243,7 @@
                                        (if (and (verify-reconfigure-membership? s r)
                                                 (<= (long (:effective-epoch r)) b-epoch))
                                          (let [new-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) (:validators r))))
-                                               new-mesh (canonical-membership-mesh (:mesh-nodes r))
+                                               new-mesh (deploy/canonical-membership-mesh (:mesh-nodes r))
                                                next-peers (derive-active-peers-map (:peers-map s) (:new-peers-map r)
                                                                                    (set/union (set new-vals) (set (keys new-mesh))))]
                                            (-> (apply-membership-maps s new-vals new-mesh next-peers)
@@ -4220,7 +4216,7 @@
   (let [raw-rcpt (or (:receipt event) event)
         eff-ep (long (or (:effective-epoch raw-rcpt) (inc (long (or (:epoch state) 0)))))
         vals-coll (vec (sort (map #(if (keyword? %) (name %) (str %)) (or (:validators raw-rcpt) []))))
-        mesh-map (canonical-membership-mesh (or (:mesh-nodes raw-rcpt) vals-coll))
+        mesh-map (deploy/canonical-membership-mesh (or (:mesh-nodes raw-rcpt) vals-coll))
         rid (or (:receipt-id raw-rcpt)
                 (str "reconfig:" eff-ep ":" (string/join "," vals-coll)))
         t-priv (or (:treasury-privkey event)
@@ -4493,7 +4489,7 @@
 
            :rotate-validator-set
            (let [c-ctx (block-circle-ctx state state)]
-             (boolean (:ok? (circle/verify-validator-set-descriptor
+             (boolean (:ok? (principal/verify-validator-set-descriptor
                              (:descriptor receipt)
                              (assoc c-ctx
                                     :network-uri (or (:network-uri c-ctx) "devnet.bitecho.org")
@@ -4693,7 +4689,7 @@
         block (when raw-block (if (record? raw-block) raw-block (streamlet/map->Block raw-block)))
         active-res (streamlet/resolve-active-validators state fin-epoch)
         vals-vec (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state))
-        mesh-map (canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
+        mesh-map (deploy/canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
         schema-ver (long (or (get-in state [:config :snapshot-schema-version])
                              (:snapshot-schema-version state)
                              1))
@@ -4911,7 +4907,7 @@
                                                 (or (:validators snapshot)
                                                     (let [ar (streamlet/resolve-active-validators state (max 0 fin-epoch))]
                                                       (if (:ok? ar) (:validators ar) (streamlet/extract-validator-hexes state))))))))
-            new-mesh (canonical-membership-mesh (or (:mesh-nodes snapshot) new-vals))
+            new-mesh (deploy/canonical-membership-mesh (or (:mesh-nodes snapshot) new-vals))
             next-peers-map (derive-active-peers-map (:peers-map state) nil (set/union (set new-vals) (set (keys new-mesh))))
             next-last-pruned (max (long (or (:last-pruned-mint-epoch state) -1))
                                   (long (or (:last-pruned-mint-epoch snapshot) -1)))

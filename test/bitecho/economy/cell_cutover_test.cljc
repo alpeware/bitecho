@@ -26,7 +26,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.identity :as shell-identity])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
@@ -34,6 +34,7 @@
             [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -208,7 +209,7 @@
 
 (defn- total-locked-htlc-echo
   [st]
-  (cell/sum-live-echo-cells st :htlc))
+  (account/sum-live-echo-cells st :htlc))
 
 (defn- make-shadow-sm-state
   [ledger-map epoch reg]
@@ -246,7 +247,7 @@
                       kem-live (:kem-live res)
                       fake-ident (merge pqc-live kem-live {:mldsa65-keypair (:mldsa65-keypair res)})
                       ln-signer (ln-shared/identity->mldsa65-signer fake-ident)
-                      srv-signer (server-shared/identity->server-mldsa65-signer fake-ident)
+                      srv-signer (id-shared/identity->server-mldsa65-signer fake-ident)
                       ed (make-ed-actor (str "lgb1-ed-" tag))
                       wrapped-v2 (when ln-signer
                                    (core-mesh/wrap-agent-event-detailed
@@ -286,7 +287,7 @@
            (let [id-res (shell-identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:ephemeral-keystore? true})
                  ln-id (jvm-ln/load-or-create-light-identity! (.getAbsolutePath tmp-dir) {:ephemeral-keystore? true})
                  ln-signer (ln-shared/identity->mldsa65-signer ln-id)
-                 srv-signer (server-shared/identity->server-mldsa65-signer id-res)]
+                 srv-signer (id-shared/identity->server-mldsa65-signer id-res)]
              (is (true? (:ok? id-res)))
              (is (= :ephemeral-memory (:keystore-security-tier id-res)))
              (is (= :ephemeral-memory (kp/security-tier (:key-provider id-res))))
@@ -1050,7 +1051,7 @@
                       p-ok (cell/parse-cell-shadow-flags (mk mode-str))
                       p-bad (cell/parse-cell-shadow-flags (mk bad-str))
                       cli-ok (server-shared/parse-window1-pqc-cli-flags (mk mode-str))
-                      pol-ok (server-shared/resolve-server-cell-shadow-policy cli-ok)
+                      pol-ok (cell/resolve-config-cell-shadow-policy cli-ok)
                       pol-unmasked-bad (cell/resolve-effective-cell-shadow-policy
                                         {:cell-shadow-mode :bogus}
                                         {:explicit-cli-keys #{} :config-pointer-override {:cell-shadow-mode :disabled}})
@@ -2072,9 +2073,9 @@
           b-stripped (set (map :bounty/id (datalog/query-bounties ri-stripped {:escrowed? true})))
           b-shadow (set (map :bounty/id (datalog/query-bounties ri-shadow {:escrowed? true})))
           ;; 3. Rollup channel meta resolution
-          ch-full (service-gw/resolve-local-channel-meta st-full "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
-          ch-stripped (service-gw/resolve-local-channel-meta st-stripped "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
-          ch-shadow (service-gw/resolve-local-channel-meta st-shadow "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})]
+          ch-full (pipeline/resolve-local-channel-meta st-full "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
+          ch-stripped (pipeline/resolve-local-channel-meta st-stripped "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})
+          ch-shadow (pipeline/resolve-local-channel-meta st-shadow "vc-rd-1" 30 {:sender (:pubkey alice) :settlement-mode :escrow})]
       ;; Chain state snapshot parity
       (is (= 1 (count (:escrows snap-stripped))))
       (is (= "esc-rd-1" (:escrow-id (first (:escrows snap-stripped)))))
@@ -2602,7 +2603,7 @@
                            (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
                            (= man-cid (get-in (deploy/canonical-config-pointer-map signed)
                                               [:artifacts :light-node-manifest-cid]))
-                           (= man-cid (deploy/resolve-bundle-manifest-cid signed :light-node))
+                           (= man-cid (state-root/resolve-bundle-manifest-cid signed :light-node))
                            (false? (:ok? tamper-top))
                            (false? (:ok? tamper-both))
                            (false? (:ok? tamper-inject))

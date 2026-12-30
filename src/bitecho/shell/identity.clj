@@ -3,12 +3,11 @@
    Maintains deterministic ICE credentials, DTLS certificates for WebRTC DataChannel,
    and Ed25519 node signing keypairs."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.runtime-adapter :as id-shared]
-            [bitecho.shell.server-shared :as server-shared]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -32,15 +31,7 @@
 
 (def normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
-  core-mesh/normalize-fingerprint)
-
-(def verify-peer-fingerprint?
-  "Verifies actual DTLS peer fingerprint against expected fingerprint."
-  core-mesh/verify-peer-fingerprint?)
-
-(def generate-random-ice-creds
-  "Re-export of `bitecho.crypto/generate-random-ice-creds`."
-  crypto/generate-random-ice-creds)
+  env2/normalize-fingerprint)
 
 (defn deterministic-ice-creds
   "Derives deterministic ICE ufrag (8 chars) and pwd (24 chars) credentials
@@ -172,7 +163,7 @@
           legacy-ice (deterministic-ice-creds node-id fp)
           ice-creds (if (or (= (:pwd persisted-ice) (:pwd legacy-ice))
                             (not= 24 (count (or (:pwd persisted-ice) ""))))
-                      (let [new-ice (generate-random-ice-creds node-id fp)
+                      (let [new-ice (crypto/generate-random-ice-creds node-id fp)
                             parent (.getParentFile (io/file identity-file))]
                         (write-atomic-identity! parent identity-file
                                                 (cond-> (assoc edn-data :ice-creds new-ice)
@@ -214,7 +205,7 @@
             fp (normalize-fingerprint (:fingerprint cert-data))
             cert-pem (encode-cert-pem cert)
             key-pem (encode-private-key-pem key)
-            ice-creds (generate-random-ice-creds node-id fp)
+            ice-creds (crypto/generate-random-ice-creds node-id fp)
             kp (crypto/generate-keypair)
             pub-hex (basalt/bytes->hex (:public kp))
             priv-hex (basalt/bytes->hex (:private kp))
@@ -308,8 +299,8 @@
   ([] (make-live-pqc-atoms nil nil))
   ([mldsa-val kem-val]
    (let [root (atom {:mldsa65 mldsa-val :kem-keys kem-val})]
-     {:live-mldsa65-atom (server-shared/make-atom-cursor root [:mldsa65])
-      :live-kem-keys-atom (server-shared/make-atom-cursor root [:kem-keys])})))
+     {:live-mldsa65-atom (id-shared/make-atom-cursor root [:mldsa65])
+      :live-kem-keys-atom (id-shared/make-atom-cursor root [:kem-keys])})))
 
 (defn- build-jvm-kp-identity-result
   [node-id provider tier kp-map fp ice-creds cert-data diagnostics pqc-live kem-live extra]
@@ -375,7 +366,7 @@
                  cert-data (dtls/generate-cert)
                  fp (normalize-fingerprint (:fingerprint cert-data))]
              (build-jvm-kp-identity-result
-              node-id provider :ephemeral-memory kp-map fp (generate-random-ice-creds node-id fp)
+              node-id provider :ephemeral-memory kp-map fp (crypto/generate-random-ice-creds node-id fp)
               cert-data diagnostics (:pqc-live eph-pqc) (:kem-live eph-pqc)
               {:ephemeral-keystore? true
                :mldsa65-keypair (:mldsa65-keypair eph-pqc)}))))
@@ -405,7 +396,7 @@
                                       :fingerprint (normalize-fingerprint (:fingerprint meta-m))})))
                  cert-data (or restored-cert (dtls/generate-cert))
                  fp (or (:fingerprint meta-m) (normalize-fingerprint (:fingerprint cert-data)))
-                 ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds node-id fp))
+                 ice-creds (or (:ice-creds meta-m) (crypto/generate-random-ice-creds node-id fp))
                  mldsa-res (kp/open-keystore-mldsa65 opened)
                  kem-res (kp/open-keystore-kem-keys opened)]
              (cond
@@ -489,7 +480,7 @@
                  kp-map (crypto/pure-ed25519-keypair seed)
                  cert-data (dtls/generate-cert)
                  fp (normalize-fingerprint (:fingerprint cert-data))
-                 ice-creds (generate-random-ice-creds node-id fp)
+                 ice-creds (crypto/generate-random-ice-creds node-id fp)
                  meta-m (merge {:cert-pem (encode-cert-pem (:cert cert-data))
                                 :key-pem (encode-private-key-pem (:key cert-data))
                                 :fingerprint fp

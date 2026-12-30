@@ -4,7 +4,7 @@
    - :human-anchor is a circle-policy convention inherited by subcircles, NEVER a protocol gate.
    - Advisory twins (:advisory-twin? true or :role :twin) can NEVER reach real bip-consent
      or signing handles, emitting counted :diagnose :advisory-twin-real-consent-blocked."
-  (:require [bitecho.memento.constants :as mc]))
+  (:require [bitecho.schema :as schema]))
 
 (def real-consent-or-signing-actions
   "Actions strictly reserved for real non-twin principals."
@@ -58,7 +58,7 @@
                 (string? (:subnet-id circle))
                 (seq (:subnet-id circle))
                 (set? (:members circle))
-                (mc/valid-cid64? (:values-cid circle))
+                (schema/valid-cid64-lc? (:values-cid circle))
                 (string? (:governance-pointer circle))
                 (seq (:governance-pointer circle)))))
 

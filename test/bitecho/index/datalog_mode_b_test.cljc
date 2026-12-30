@@ -29,7 +29,6 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
-            #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell.browser :as browser]
@@ -3212,11 +3211,11 @@
                                                 (jvm-ln/save-light-state! state-file st0)))})
              reloaded-id (jvm-id/load-key-provider-identity! (.getAbsolutePath tmp-dir) :node-w2c {:keystore-passphrase-file (.getAbsolutePath pw-file)})
              reloaded-st (jvm-ln/load-light-state! state-file {})
-             crash-missing-kb (jvm-ln/reconcile-archival-startup!
+             crash-missing-kb (ln-shared/reconcile-archival-startup!
                                (assoc reloaded-st :archival-entitlement-receipts {subnet-id {9 {:bundle-cid "abc" :settled-epoch 9}}})
                                (dissoc reloaded-id :archival-keyboxes)
                                {})
-             crash-missing-rcpt (jvm-ln/reconcile-archival-startup!
+             crash-missing-rcpt (ln-shared/reconcile-archival-startup!
                                  (dissoc reloaded-st :archival-entitlement-receipts)
                                  reloaded-id
                                  {:chain-receipts {[subnet-id 1] {:settled? true}}})]
@@ -3234,7 +3233,7 @@
   #?(:cljs
      (testing "Node.js reconcile-archival-startup! non-blocking missing-keybox recovery (0 additional charges)"
        (let [subnet-id "bitecho.org/observability"
-             rec (node-main/reconcile-archival-startup!
+             rec (ln-shared/reconcile-archival-startup!
                   {:archival-entitlement-receipts {subnet-id {9 {:bundle-cid "abc" :settled-epoch 9}}}}
                   {}
                   {})]

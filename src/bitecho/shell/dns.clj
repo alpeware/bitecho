@@ -6,7 +6,8 @@
    - Hydrates any cold-evicted `dns/*` or `acme/challenge/*` Blobs from `bitecho.shell.blob-fs` prior to resolution.
    - Emits counted `:drop` / `:diagnose` events on every RRL rate-limit drop, `FORMERR` malformed packet,
      or socket failure (Rule 5)."
-  (:require [bitecho.core.protocol.dns :as dns-proto]
+  (:require [bitecho.core.infra :as core-infra]
+            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.record :as record]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.server-shared :as server-shared]
@@ -206,4 +207,4 @@
 (defn dns-status
   "Returns generation-tagged DNS shell lifecycle & diagnostic counters."
   [server]
-  (infra/shell-status-summary @(:shell-atom server)))
+  (core-infra/shell-status-summary @(:shell-atom server)))

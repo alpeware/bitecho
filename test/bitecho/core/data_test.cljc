@@ -10,13 +10,13 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
+            [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
@@ -844,12 +844,12 @@
                       fallback-ptr {:chunk-manifest-cid chunk-cid :manifest-cid generic-cid}
                       bad-ptr (assoc {:manifest-cid generic-cid} rk "bad-cid")]
                   (and (= expected (chunk-const/resolve-role-manifest-cid ptr role))
-                       (= expected (deploy/resolve-bundle-manifest-cid ptr role))
+                       (= expected (state-root/resolve-bundle-manifest-cid ptr role))
                        (= (str/lower-case chunk-cid) (chunk-const/resolve-role-manifest-cid fallback-ptr role))
-                       (= (str/lower-case chunk-cid) (deploy/resolve-bundle-manifest-cid fallback-ptr role))
+                       (= (str/lower-case chunk-cid) (state-root/resolve-bundle-manifest-cid fallback-ptr role))
                        (= (str/lower-case generic-cid) (chunk-const/resolve-role-manifest-cid {:manifest-cid generic-cid} role))
                        (nil? (chunk-const/resolve-role-manifest-cid bad-ptr role))
-                       (nil? (deploy/resolve-bundle-manifest-cid bad-ptr role))
+                       (nil? (state-root/resolve-bundle-manifest-cid bad-ptr role))
                        (nil? (chunk-const/resolve-role-manifest-cid nil role))))))
 
 (defspec ^{:doc "Property: chunk-manifest-v1 <-> tree-v1 roundtrip is lossless and preserves exact BIP-017a manifest-cid."}

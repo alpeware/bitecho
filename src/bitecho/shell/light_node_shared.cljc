@@ -11,7 +11,6 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
             [bitecho.core.record-codec :as rc]
@@ -57,7 +56,6 @@
   "Invokes `(f)` or `(f a)` returning `nil` on exception."
   ([f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
   ([f a] (try (f a) (catch #?(:clj Exception :cljs :default) _ nil))))
-(def non-blank-str? "Re-export of `schema/non-blank-str?`." schema/non-blank-str?)
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
@@ -167,7 +165,7 @@
     (cond-> (assoc intent :blob-auth-identity identity)
       (map? snap) (assoc :storage-rpc-state-snapshot snap)
       (map? voucher) (assoc :voucher voucher)
-      (non-blank-str? dac-id) (assoc :spend-dac-id dac-id))))
+      (schema/non-blank-str? dac-id) (assoc :spend-dac-id dac-id))))
 
 (declare storage-rpc-datalog-query!)
 
@@ -182,15 +180,15 @@
     (let [pqc-opts (light-rt/identity->pqc-cmd-opts ident)
           pk-hex (:mldsa65-pk-hex pqc-opts)
           sk (:mldsa65-privkey-bytes pqc-opts)
-          pk-bytes (when (non-blank-str? pk-hex)
+          pk-bytes (when (schema/non-blank-str? pk-hex)
                      (try-nil basalt/hex->bytes pk-hex))]
       (if (and pk-bytes sk)
         (cond-> {:signer-alg :mldsa65
                  :signer-pk pk-bytes
                  :signer-sk sk}
-          (non-blank-str? (:principal-id pqc-opts))
+          (schema/non-blank-str? (:principal-id pqc-opts))
           (assoc :principal-id (:principal-id pqc-opts)))
-        (light-rt/derive-cold-boot-mldsa65-signer ident pqc-opts)))))
+        (kp/derive-cold-boot-mldsa65-signer ident pqc-opts)))))
 
 (defn apply-config-pointer-env2-override
   "Wave 30B (W4) + Wave 32B (`31B L2`) + Wave 33 (`P2`): Extracts `:domains :envelope-v2`
@@ -818,7 +816,7 @@
                       (fn [dir-cmd-map]
                         (let [effective-map ((:enrich-artifact-cmd-map io) verb dir-cmd-map relay-url)
                               prev-state @state-atom
-                              eff-domain-verb (light-rt/effective-artifact-domain-verb verb effective-map)
+                              eff-domain-verb (cli/effective-artifact-domain-verb verb effective-map)
                               effective-map-with-now (if (and (contains? #{"send" "broadcast" "subscribe-subnets" "rpc" "repl" "rpc-policy" "rpc-respond"} verb)
                                                               (not (contains? effective-map "now_ms")))
                                                        (assoc effective-map "now_ms" (now-ms))
@@ -1155,7 +1153,7 @@
                   (if (:directory-fetch? cls)
                     (let [nick (schema/kget cmd-map "nickname" :nickname "name" :name)
                           dom (or (schema/kget cmd-map "domain" :domain) "bitecho.org")]
-                      (if (non-blank-str? nick)
+                      (if (schema/non-blank-str? nick)
                         ((:fetch-directory-descriptor! io)
                          dom nick
                          (assoc (or conn-opts {})
@@ -1191,8 +1189,8 @@
           raw-close-gen (:generation close-info)
           close-gen (when (some? raw-close-gen) (long raw-close-gen))]
       (cond
-        (and (non-blank-str? entry-sid)
-             (non-blank-str? close-sid)
+        (and (schema/non-blank-str? entry-sid)
+             (schema/non-blank-str? close-sid)
              (not= entry-sid close-sid))
         {:action :ignore-stale :reason :session-id-mismatch}
 
@@ -1715,7 +1713,7 @@
     (if (and (:directory-fetch? cls0) (:fetch-directory-descriptor! io))
       (let [nick (schema/kget raw-cmd-map "nickname" :nickname "name" :name)
             dom (or (schema/kget raw-cmd-map "domain" :domain) "bitecho.org")]
-        (if (non-blank-str? nick)
+        (if (schema/non-blank-str? nick)
           ((:fetch-directory-descriptor! io)
            dom nick
            (assoc (or opts {})
@@ -2287,7 +2285,7 @@
                                              (map? parsed)
                                              (true? (get parsed "ok")))
                                     (let [p (get cmd-map "out")]
-                                      (when (non-blank-str? p) p)))]
+                                      (when (schema/non-blank-str? p) p)))]
                      (if (and out-path (:write-utf8! io))
                        (let [w-res ((:write-utf8! io) out-path body)]
                          (if (:ok? w-res)
@@ -2389,7 +2387,7 @@
                        (when (atom-instance? state-atom)
                          (swap! state-atom core-infra/bump-diagnostic-counter :chain-state-sync-failed))
                        (on-done {:ok? false :error err}))
-        explicit-relay-url (when (non-blank-str? (:relay-url opts))
+        explicit-relay-url (when (schema/non-blank-str? (:relay-url opts))
                              (:relay-url opts))
         inferred-relay-url (when-let [f (:infer-bootstrap-relay-url io)] (f bootstrap opts))
         fallback-url (or explicit-relay-url
@@ -2613,7 +2611,7 @@
   "Normalizes any relay/http base URL (with or without `/relay/v1` or trailing slashes)
    to canonical `<base>/relay/v1/send`, returning nil if blank."
   [http-url]
-  (when (non-blank-str? http-url)
+  (when (schema/non-blank-str? http-url)
     (when-let [base (relay/normalize-relay-base-url http-url)]
       (str base "/relay/v1/send"))))
 
@@ -2669,7 +2667,7 @@
   [body-map]
   (when (map? body-map)
     (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
-          decoded (when (non-blank-str? res-hex)
+          decoded (when (schema/non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
                         (rpc/decode-rpc-res-wire raw-bytes))
@@ -2707,7 +2705,7 @@
 
     :else
     (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
-          decoded (when (non-blank-str? res-hex)
+          decoded (when (schema/non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
                         (rpc/decode-rpc-res-wire raw-bytes))
@@ -2803,7 +2801,7 @@
       v
 
       (and (not (schema/kget opts :mldsa65-signer :signer))
-           (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes)))
+           (or (not (schema/non-blank-str? pubkey-hex)) (nil? privkey-bytes)))
       {:ok? false
        :error :missing-signing-credentials
        :diagnose {:fx/type :fx/diagnose
@@ -3197,7 +3195,7 @@
           (let [slices (:slices plan)
                 eff-cs (:chunk-size plan)
                 owner-pk (str/lower-case (str (or (schema/kget opts :pubkey-hex :pubkey) (:pointer/authority pointer) "")))
-                art-name (if (non-blank-str? ptr-path)
+                art-name (if (schema/non-blank-str? ptr-path)
                            (last (str/split ptr-path #"/"))
                            "artifact.bin")]
             (letfn [(upload-slice! [idx acc last-transport]
@@ -3318,7 +3316,7 @@
         slice-limit (schema/long0 max-slices 512)
         max-b (when (some? max-bytes) (long max-bytes))]
     (cond
-      (not (non-blank-str? expected-cid))
+      (not (schema/non-blank-str? expected-cid))
       (on-done {:ok? false :error :invalid-cid})
 
       (and max-b (neg? max-b))
@@ -3551,7 +3549,7 @@
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."
   [identity bootstrap-descriptor opts io on-done]
-  (let [explicit-relay (or (when (non-blank-str? (:relay-url opts))
+  (let [explicit-relay (or (when (schema/non-blank-str? (:relay-url opts))
                              (:relay-url opts))
                            (some relay/normalize-valid-relay-url
                                  (schema/kget opts :relay-urls :relay_urls)))]
@@ -4274,7 +4272,7 @@
 (defn artifact-endpoint-base-url
   "Normalizes an artifact/relay base URL by stripping trailing slashes and `/relay/v1` or `/artifact/v1`."
   [raw-url]
-  (when (non-blank-str? raw-url)
+  (when (schema/non-blank-str? raw-url)
     (-> (str/trim raw-url)
         (str/replace #"/+$" "")
         (str/replace #"/relay/v1$" "")
@@ -4356,10 +4354,6 @@
                         (when (fn? f) (f)))
          :diagnose #(when (and state-atom (:reason %))
                       (swap! state-atom update-in [:diagnostics (:reason %)] inc0))})))))
-
-(def execute-conn-effects!
-  "Canonical Rule 4/5 boundary side-effect executor for connection transitions (re-exported from `bitecho.shell.kernel-exec`)."
-  kernel-exec/exec-conn-effects!)
 
 (defn record-conn-diagnostic!
   "Records a connection-level diagnostic failure into `state-atom` under `:diagnostics`."
@@ -4606,7 +4600,7 @@
   ([peer-id close-node! conn-atom ev opts]
    (let [df (or (:on-diagnose! opts) (:diagnose-fn opts) #(default-shell-diagnose! conn-atom %))
          [cfx lfx] (kernel-exec/swap-transition! conn-atom #(transition-conn-with-lifecycle peer-id % ev))]
-     (execute-conn-effects! cfx (assoc opts :close-node! close-node! :on-diagnose! df))
+     (kernel-exec/exec-conn-effects! cfx (assoc opts :close-node! close-node! :on-diagnose! df))
      (when (seq lfx)
        (let [hs (:handlers opts)
              enq! #(run! df %)
@@ -4885,7 +4879,7 @@
     (when (and (map? ctrl) (contains? ctrl "events_out"))
       (let [cf (:canonical-path io)
             ct (cf (str events-path))
-            cd (when-let [d (get ctrl "events_out")] (when (non-blank-str? d) (cf d)))]
+            cd (when-let [d (get ctrl "events_out")] (when (schema/non-blank-str? d) (cf d)))]
         (when (not= ct cd)
           (try-nil #((:warn! io) (str "WARN: events-out-mismatch: wait targeting " ct
                                       " but daemon control.json has events_out=" (pr-str cd)))))))))
@@ -4911,7 +4905,7 @@
 (defn build-directory-fallback-urls
   "Returns canonical ordered HTTPS fallback URLs for directory descriptor lookup."
   [domain network-uri nickname]
-  (let [dom (if (non-blank-str? domain) (str/trim domain) "bitecho.org")
+  (let [dom (if (schema/non-blank-str? domain) (str/trim domain) "bitecho.org")
         net-uri (or network-uri "bitecho.org")]
     [(str "https://" dom "/directory/v1/" net-uri "/" nickname)
      (str "https://" dom "/directory/" nickname ".json")
@@ -5007,7 +5001,7 @@
   ([relay-url conn-atom state-atom envs submit-one! on-done]
    (mirror-envelopes-to-relay! relay-url conn-atom state-atom envs submit-one! on-done false))
   ([relay-url conn-atom state-atom envs submit-one! on-done fire-and-forget?]
-   (let [non-direct (when (and (non-blank-str? relay-url) (not= :http-relay (:transport @conn-atom)))
+   (let [non-direct (when (and (schema/non-blank-str? relay-url) (not= :http-relay (:transport @conn-atom)))
                       (seq (remove #(hub-dispatch/env-routing-hint % :p2p-direct?) envs)))]
      (if-not non-direct
        (on-done false)
@@ -5060,10 +5054,6 @@
    state-dir
    (if (:timestamp-ms opts) opts (assoc opts :timestamp-ms (now-ms)))
    io))
-
-(def release-serve-lock!
-  "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
-  rt-adapter/release-serve-lock!)
 
 (defn probe-stun-srflx!
   "CPS-capable cross-platform STUN retry loop. Probes each server in `stun-servers` via
@@ -5380,7 +5370,7 @@
         after-ts (when-let [at (schema/kget cmd-map "after_ts" "after-ts" :after-ts)]
                    (long at))
         until-ev (let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
-                   (when (non-blank-str? ue)
+                   (when (schema/non-blank-str? ue)
                      (str/trim ue)))
         has-filter? (boolean (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev))]
     {:peek? peek?
@@ -5447,7 +5437,7 @@
   [disco-st pk runtime-kind cands close-node!]
   (let [plan (disco/plan-dial-targets disco-st pk runtime-kind cands)]
     (when (seq (:effects plan))
-      (execute-conn-effects! (:effects plan) {:close-node! close-node!}))
+      (kernel-exec/exec-conn-effects! (:effects plan) {:close-node! close-node!}))
     plan))
 
 (defn p2p-https-probe-ok?
@@ -5612,7 +5602,7 @@
              cache-effects
              {:cache-put
               (fn [{:keys [cid blob bytes size-bytes media-type tier]}]
-                (let [cid (cache/normalize-cid cid)
+                (let [cid (schema/normalize-cid64 cid)
                       bs (or (:blob/bytes blob) bytes)]
                   (when (and (string? cid) (some? bs))
                     (let [res (put-blob! state-dir cid bs)]
@@ -5726,7 +5716,7 @@
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
         owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (schema/kget id-map :pubkey-hex :pubkey) "")))
         rpc-sk (:privkey-bytes id-map)
-        can-rpc? (and (non-blank-str? owner-pk) ((or (:bytes-pred io) some?) rpc-sk) (fn? (:send-http-rpc! io)))
+        can-rpc? (and (schema/non-blank-str? owner-pk) ((or (:bytes-pred io) some?) rpc-sk) (fn? (:send-http-rpc! io)))
         rpc-opts (when can-rpc?
                    (merge {:pubkey-hex owner-pk :privkey-bytes rpc-sk :relay-url base-url
                            :relay-only? true :wire-available? false
@@ -5759,7 +5749,7 @@
         grace-epochs (or (schema/kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
         max-bytes (schema/kget cmd-map "max_bytes" :max-bytes)
         req-seq (schema/kget cmd-map "seq" :seq)
-        finfo (when (non-blank-str? file-path) ((:file-info io) (str file-path)))]
+        finfo (when (schema/non-blank-str? file-path) ((:file-info io) (str file-path)))]
     (cond
       (not (:exists? finfo)) (fail! "missing-file" (str "file-not-found:" file-path))
       (nil? base-url) (fail! "no-relay-configured" "missing-relay-url")
@@ -5810,7 +5800,7 @@
                (if-not (:ok? up-res)
                  (fail! (:error up-res) (:detail up-res) (:extra up-res))
                  (let [total-sha256 (:total-sha256 up-res)
-                       art-name (if (non-blank-str? path-str) ((:basename io) path-str) (:basename finfo))
+                       art-name (if (schema/non-blank-str? path-str) ((:basename io) path-str) (:basename finfo))
                        built (chunk-const/build-chunk-manifest
                               {:artifact-name art-name :content-type "application/octet-stream"
                                :chunk-size eff-cs :total-bytes total-bytes :total-sha256 total-sha256
@@ -5830,7 +5820,7 @@
                         (fn [mres]
                           (if-not (:ok? mres)
                             (fail! "manifest-blob-upload-failed" (:error mres))
-                            (if-not (non-blank-str? path-str)
+                            (if-not (schema/non-blank-str? path-str)
                               (do (diag! :chunked-put-ok {:cid blob-cid :manifest-cid mcid :chunks-count (count slices) :total-bytes total-bytes})
                                   (on-done {:response base-resp}))
                               (let [seq-res ((or (:resolve-pointer-seq io) chunk-const/resolve-chunked-pointer-seq) @state-atom sub-str path-str req-seq)]
@@ -5919,7 +5909,7 @@
                    (let [manifest (:manifest val-res)
                          chunks (get manifest "chunks")
                          total-bytes (long (get manifest "total_bytes"))
-                         write-out? (non-blank-str? out-file)]
+                         write-out? (schema/non-blank-str? out-file)]
                      ((:fetch-and-assemble! io)
                       {:base-url base-url :sub-str sub-str :chunks chunks :expected-sha (get manifest "total_sha256")
                        :total-bytes total-bytes :max-conc max-conc :out-file (when write-out? out-file) :fetch-blob! fetch-blob!}
@@ -5933,9 +5923,9 @@
                                                     transport (assoc "transport" (name transport)))}))))))))))))]
     (cond
       (nil? base-url) (fail! "no-relay-configured" "missing-relay-url")
-      (and (non-blank-str? raw-cid) (non-blank-str? path-str)) (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
+      (and (schema/non-blank-str? raw-cid) (schema/non-blank-str? path-str)) (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
       (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid))) (fetch-manifest! (str/lower-case (str/trim raw-cid)))
-      (non-blank-str? path-str)
+      (schema/non-blank-str? path-str)
       (let [on-target! (fn [target-cid]
                          (if (and (string? target-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim target-cid)))
                            (fetch-manifest! (str/lower-case (str/trim target-cid)))
@@ -5986,7 +5976,7 @@
 
 (defn- parse-json-or-edn-str
   [body parse-json prefer-edn?]
-  (when (non-blank-str? body)
+  (when (schema/non-blank-str? body)
     (if prefer-edn?
       (or (safe-read-edn body)
           (safe-parse-json parse-json body))
@@ -6009,7 +5999,7 @@
    on-done]
   (let [plan (hub-storage/plan-pointer-readthrough @state-atom eff-verb cmd-map)
         bases (->> relay-urls
-                   (filter non-blank-str?)
+                   (filter schema/non-blank-str?)
                    (keep (fn [u] (or (relay/normalize-relay-base-url u)
                                      (let [t (str/replace (str/trim (str u)) #"/+$" "")]
                                        (when-not (str/blank? t) t)))))
@@ -6188,7 +6178,7 @@
             blob-pk (or (schema/kget id-map :pubkey-hex :pubkey) (when-let [kprov (:key-provider id-map)] (kp/public-key kprov)))
             rpc-sk (:privkey-bytes id-map)
             bpred (or bytes-pred fressian/bytes?)
-            can-rpc? (and (non-blank-str? blob-pk) (bpred rpc-sk))
+            can-rpc? (and (schema/non-blank-str? blob-pk) (bpred rpc-sk))
             legacy-replicate!
             (fn [fallback-reason]
               (swap! state-atom update-in [:diagnostics :capability-publish-legacy-http-fallback] inc0)
@@ -6284,7 +6274,7 @@
                                 (when (and on-diagnostics! (:diagnose rot-res))
                                   (on-diagnostics! [(:diagnose rot-res)]))
                                 (emit! false st-err (err-resp-fn err)))
-                              (if (non-blank-str? relay-url)
+                              (if (schema/non-blank-str? relay-url)
                                 (submit-envelope! relay-url (:envelope rot-res) done-sub!)
                                 (done-sub! false))))]
         (cond
@@ -6459,13 +6449,13 @@
 ;; =============================================================================
 
 (defn- parse-remote-pointer-body [body parse-json]
-  (when (non-blank-str? body)
+  (when (schema/non-blank-str? body)
     (let [parsed (or (safe-read-edn body)
                      (when parse-json (safe-parse-json parse-json body)))]
       (when (map? parsed) (or (schema/kget parsed :pointer "pointer") parsed)))))
 
 (defn- normalize-relay-url-base [relay-url]
-  (when (non-blank-str? relay-url)
+  (when (schema/non-blank-str? relay-url)
     (or (relay/normalize-relay-base-url relay-url) (str/replace (str/trim relay-url) #"/+$" ""))))
 
 (defn fetch-remote-pointer-seq!
@@ -6475,10 +6465,10 @@
    on-done]
   (let [base (artifact-endpoint-base-url rurl)
         clean-path (when (string? ptr-path) (str/replace (str/trim ptr-path) #"^/+" ""))
-        eff-sub (or (when (non-blank-str? sub-id) (str/trim sub-id)) config/default-network-uri)
+        eff-sub (or (when (schema/non-blank-str? sub-id) (str/trim sub-id)) config/default-network-uri)
         rpc-pk (schema/kget ident :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes ident)
-        has-creds? (and (non-blank-str? rpc-pk) ((or bytes-pred some?) rpc-sk))]
+        has-creds? (and (schema/non-blank-str? rpc-pk) ((or bytes-pred some?) rpc-sk))]
     (if-not (and base (string? clean-path) (not (str/blank? clean-path)))
       (on-done {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
       (let [legacy-get!
@@ -6590,7 +6580,7 @@
 (defn fetch-backup-pointer-and-blob!
   "CPS cross-platform Row 6 backup list->match->blob fetcher for `backup-restore`."
   [{:keys [relay-base subnet-id backup-path url-encode get-list! get-blob! compact-bytes default-seq]} on-done]
-  (let [eff-sub (or (when (non-blank-str? subnet-id) subnet-id) "bitecho.org/infra")
+  (let [eff-sub (or (when (schema/non-blank-str? subnet-id) subnet-id) "bitecho.org/infra")
         enc (or url-encode identity)]
     (get-list!
      (str relay-base "/artifact/v1/list?subnet=" (enc eff-sub) "&prefix=" (enc (str backup-path)))
@@ -6628,7 +6618,7 @@
                 (post-blob!
                  url raw-bytes hdrs
                  (fn [{:keys [status body error retry-after]}]
-                   (let [parsed (when (and (non-blank-str? body) parse-json)
+                   (let [parsed (when (and (schema/non-blank-str? body) parse-json)
                                   (safe-parse-json parse-json body))
                          got-cid (some-> (schema/kget parsed "cid" :cid) str str/lower-case)
                          retry-val (or retry-after
@@ -6667,12 +6657,12 @@
    {:keys [bytes-pred send-http-rpc! url-encode legacy-get-pointer! parse-json]}
    on-done]
   (let [norm-path (when (string? path) (str/replace (str/trim path) #"^/+" ""))
-        norm-sub (when (non-blank-str? subnet) (str/trim subnet))
+        norm-sub (when (schema/non-blank-str? subnet) (str/trim subnet))
         urls (vec (remove str/blank? (map normalize-relay-url-base relay-urls)))
         rpc-pk (schema/kget rpc-opts :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes rpc-opts)
         bpred (or bytes-pred some?)
-        has-creds? (and (non-blank-str? rpc-pk) (bpred rpc-sk))
+        has-creds? (and (schema/non-blank-str? rpc-pk) (bpred rpc-sk))
         enc (or url-encode identity)]
     (if-not (and (not (str/blank? (str norm-path))) (seq urls))
       (on-done {:ok? false :error :missing-pointer-params})
@@ -6733,7 +6723,7 @@
         bpred (or bytes-pred some?)
         blen (or byte-len fressian/count-bytes)
         compact (or compact-bytes identity)
-        has-creds? (and (non-blank-str? rpc-pk) (bpred rpc-sk))]
+        has-creds? (and (schema/non-blank-str? rpc-pk) (bpred rpc-sk))]
     (if-not (and base (string? cid) (not (str/blank? cid)))
       (on-done {:ok? false :error "missing-artifact" :attempted (if base [base] [])})
       (let [commit-verified!
@@ -6760,7 +6750,7 @@
                     enc (or url-encode identity)
                     blob-path (str "/artifact/v1/blob/" cid)
                     url (str base blob-path
-                             (when (non-blank-str? sub-for-auth)
+                             (when (schema/non-blank-str? sub-for-auth)
                                (str "?subnet=" (enc (str sub-for-auth)))))]
                 (legacy-get-blob!
                  url {:pk rpc-pk :sk rpc-sk :blob-path blob-path :subnet sub-for-auth :max-bytes max-b}
@@ -6865,10 +6855,10 @@
         local-only? (boolean (or (true? (get cmd-map "local_only")) (true? (get cmd-map "local-only"))
                                  (true? (:local-only cmd-map)) (true? (:local-only? cmd-map))))
         raw-cid (schema/kget cmd-map "cid" :cid)
-        explicit-cid (when (non-blank-str? raw-cid)
+        explicit-cid (when (schema/non-blank-str? raw-cid)
                        (str/lower-case (str/trim raw-cid)))
         req-path (schema/kget cmd-map "path" :path)
-        norm-path (when (non-blank-str? req-path)
+        norm-path (when (schema/non-blank-str? req-path)
                     (str/replace (str/trim (str req-path)) #"^/+" ""))
         req-sub (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) config/default-network-uri)
         cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
@@ -7000,12 +6990,12 @@
              (commit! {:ok? false :stage :http :error error})
              (let [ch-parsed (parse-resp body)
                    nonce (when (and status (<= 200 status 299))
-                           (faucet/extract-challenge-nonce ch-parsed))]
+                           (hub-sync/extract-challenge-nonce ch-parsed))]
                (if-not nonce
                  (commit! {:ok? false :stage :challenge :status status :parsed ch-parsed
                            :error (or (when (map? ch-parsed) (get ch-parsed "error"))
                                       error "faucet-challenge-failed")})
-                 (let [req-res (faucet/build-spend-dac-claim-request
+                 (let [req-res (hub-sync/build-spend-dac-claim-request
                                 {:holder-privkey (:privkey-bytes ident)
                                  :holder-pubkey (:holder-pubkey prep)
                                  :network-uri (:network-uri prep)
@@ -7088,7 +7078,7 @@
            max-retries include-confirmed-replicas? parse-json post-http! schedule!]}
    on-done]
   (let [max-r (schema/long0 max-retries)
-        parse-body (fn [b] (when (and (non-blank-str? b) parse-json) (try-nil parse-json b)))
+        parse-body (fn [b] (when (and (schema/non-blank-str? b) parse-json) (try-nil parse-json b)))
         eval-resp (fn [{:keys [status body error]} eval-fn extra]
                     (let [parsed (parse-body body)]
                       (if (or (map? parsed) (pos? max-r))
@@ -7096,7 +7086,7 @@
                         (if (and status (<= 200 status 299))
                           {:ok? true :status status}
                           {:ok? false :status status
-                           :detail (or (when (non-blank-str? body) body)
+                           :detail (or (when (schema/non-blank-str? body) body)
                                        (str "http-" status))}))))
         ok-map (cond-> {:ok? true :endpoints [base-url]}
                  include-confirmed-replicas? (assoc :confirmed-replicas [base-url]))

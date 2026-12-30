@@ -733,7 +733,7 @@
                                    hres (hub-dispatch/handle-command st0 cm (:privkey-bytes id))
                                    resp (:response hres)
                                    plan (hub-storage/plan-pointer-readthrough st0 "artifact-get" cm)
-                                   rt-cid-verb (light-rt/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
+                                   rt-cid-verb (cli/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
                                (and (= "artifact-get" rt-cid-verb)
                                     (true? (cache/conflicting-artifact-targets? cm))
                                     (nil? (cache/resolve-read-target-cid st0 "artifact-get" cm))

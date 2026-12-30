@@ -5,9 +5,10 @@
    SHA-256 == CID checks, pin-version opt-out, stale-generation guards, and LKG rollback
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
   (:require [bitecho.config :as config]
-            [bitecho.deploy.core :as deploy]
+            [bitecho.crypto :as crypto]
+            [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -45,7 +46,7 @@
 (defn- file-sha256-hex
   [^Path p]
   (when (and p (Files/isRegularFile p no-link-opts))
-    (try-or #(deploy/sha256-hex (Files/readAllBytes p)) nil)))
+    (try-or #(crypto/sha256-hex (Files/readAllBytes p)) nil)))
 
 (defn- fetch-bytes!
   "Fetches raw bytes from `url-str` over HTTP/HTTPS, streaming via `InputStream` into a
@@ -119,7 +120,7 @@
   ([opts]
    (let [{:keys [source manifest has-lkg?]} (resolve-boot-trusted-root-manifest opts)
          ev (System/getenv "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")
-         exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (state-root/non-blank-str? ev) ev))
+         exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (schema/non-blank-str? ev) ev))
          allow-ovr? (boolean (or (:allow-unpinned-override? opts)
                                  (= "1" (System/getenv "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
          res (state-root/verify-boot-trusted-root
@@ -181,14 +182,14 @@
 
 (defn- load-persisted-updater-policy-jvm
   [state-dir]
-  (when (state-root/non-blank-str? state-dir)
+  (when (schema/non-blank-str? state-dir)
     (let [f (io/file state-dir "updater-policy.edn")]
       (when (.exists f)
-        (deploy/parse-persisted-updater-policy-str (try-or #(slurp f) "{:unclosed"))))))
+        (state-root/parse-persisted-updater-policy-str (try-or #(slurp f) "{:unclosed"))))))
 
 (defn- persist-updater-policy-jvm!
   [state-dir policy]
-  (when (and (state-root/non-blank-str? state-dir) (map? policy))
+  (when (and (schema/non-blank-str? state-dir) (map? policy))
     (try-or
      #(let [dir (doto (io/file state-dir) (.mkdirs))
             target (.toPath (io/file dir "updater-policy.edn"))
@@ -219,7 +220,7 @@
                         (set trusted-deploy-authorities)
                         config/default-trusted-deploy-authorities)
           persisted-pol (load-persisted-updater-policy-jvm state-dir)
-          init-cfg (deploy/build-updater-init-config-from-opts
+          init-cfg (state-root/build-updater-init-config-from-opts
                     opts
                     {:node-id (or node-id "jvm-node")
                      :artifact-role :jvm-jar
@@ -229,12 +230,12 @@
                      :trusted-deploy-authorities eff-trusted
                      :poll-interval-ms poll-ms
                      :persisted-policy persisted-pol})
-          updater-root-atom (atom {:updater (deploy/init-light-updater-state init-cfg)
+          updater-root-atom (atom {:updater (state-root/init-light-updater-state init-cfg)
                                    :staged-bytes nil
                                    :staged-path nil})
-          updater-atom (server-shared/make-atom-cursor updater-root-atom [:updater])
-          staged-bytes-atom (server-shared/make-atom-cursor updater-root-atom [:staged-bytes])
-          staged-path-atom (server-shared/make-atom-cursor updater-root-atom [:staged-path])
+          updater-atom (rt-adapter/make-atom-cursor updater-root-atom [:updater])
+          staged-bytes-atom (rt-adapter/make-atom-cursor updater-root-atom [:staged-bytes])
+          staged-path-atom (rt-adapter/make-atom-cursor updater-root-atom [:staged-path])
           emit! (fn [m] (when on-event (try-or #(on-event m) nil)))
           diag! (fn [reason & [extra]] (emit! (merge {"event" "auto-update-diagnose" "reason" reason} extra)))
           ^ScheduledExecutorService exec
@@ -301,7 +302,7 @@
            :on-obs-record! #(emit! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))})}
           dispatch!
           (fn dispatch! [ev]
-            (doseq [eff (server-shared/step-atom-pair! updater-atom #(deploy/reduce-light-update-tick % ev))]
+            (doseq [eff (rt-adapter/step-atom-pair! updater-atom #(state-root/reduce-light-update-tick % ev))]
               (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))]
       (.scheduleAtFixedRate exec ^Runnable #(try-or (fn [] (dispatch! {:type :poll-tick})) nil)
                             15000 poll-ms TimeUnit/MILLISECONDS)

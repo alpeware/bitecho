@@ -1569,7 +1569,7 @@
             (is (= 0 (get-in send-res [:response "burn"])))
             (is (true? (get-in send-res [:response "p2p"])))
             (reset! state-atom-b (:state send-res))
-            (light-shell/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 4000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:inbox @state-atom-a)))

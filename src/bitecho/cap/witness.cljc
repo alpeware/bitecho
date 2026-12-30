@@ -17,10 +17,6 @@
 ;; 1. Constants, Defaults & SCI Bond Slash Puzzle (`0` State Machine Edits)
 ;; =============================================================================
 
-(def ed25519-spki-prefix-hex
-  "X.509 SPKI DER hex prefix for raw 32-byte Ed25519 public keys."
-  principal/ed25519-spki-prefix-hex)
-
 (def canonical-witness-slash-sink
   "Canonical non-spending slash destination SPKI pubkey for forfeited witness bonds."
   "302a300506032b6570032100000000000000000000000000000000000000000000000000000000736c617368")
@@ -121,13 +117,13 @@
     (let [len (count s)]
       (cond
         (and (= 88 len)
-             (str/starts-with? s ed25519-spki-prefix-hex)
+             (str/starts-with? s principal/ed25519-spki-prefix-hex)
              (ascii-hex-string? s))
         s
 
         (and (= 64 len)
              (ascii-hex-string? s))
-        (str ed25519-spki-prefix-hex s)
+        (str principal/ed25519-spki-prefix-hex s)
 
         (and (= (* 2 pqc/mldsa65-spki-pk-bytes) len)
              (str/starts-with? s principal/mldsa65-spki-prefix-hex)

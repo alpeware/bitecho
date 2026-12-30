@@ -19,6 +19,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
@@ -92,7 +93,7 @@
                       [k-st folded] (kernel/fold-diagnostics (kernel/init-kernel-state) norm1)
                       diag (:diagnostics k-st)]
                   (and (= (count raw-fx) (count norm1))
-                       (every? fx/valid-effect? norm1)
+                       (every? schema/valid-effect? norm1)
                        (= norm1 norm2)
                        (every? fx/ishell-effect? ishell-fx)
                        (= (count norm1) (count folded))
@@ -155,7 +156,7 @@
                                     (= :fx/diagnose (:fx/type (first out-fx)))
                                     (= :invalid-reducer-result (:code (first out-fx)))
                                     (= [:durable :bad-slice] (:scope (first out-fx)))
-                                    (every? fx/valid-effect? out-fx))))
+                                    (every? schema/valid-effect? out-fx))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res))))
 
@@ -185,7 +186,7 @@
                                     (= inc-count (get-in root' [:durable :counter-slice :n] 0))
                                     (= fail-count (count diag-fx))
                                     (every? #(= [:durable :counter-slice] (:scope %)) diag-fx)
-                                    (every? fx/valid-effect? all-fx))))
+                                    (every? schema/valid-effect? all-fx))))
                :seed 20261223)]
       (is (:pass? res) (pr-str res)))))
 
@@ -413,8 +414,8 @@
            :max-price-ech max-price
            :quoted-epoch cur-ep
            :quote-expires-epoch (+ cur-ep 20)}
-        q-hash (gw/compute-quote-hash q)
-        ca (gw/sign-caller-auth
+        q-hash (hub-common/compute-quote-hash q)
+        ca (pipeline/sign-caller-auth
             (:private caller)
             {:channel-id ch-id
              :seq seq-n
@@ -952,17 +953,17 @@
           svc (registry/lookup-service (:registry gw1) "core.datalog")
           ;; H3: resolve-local-channel-meta returns :channel-raw-cap & :channel-spent so prior spent=40 on cap=100 leaves 60 (NOT 20!)
           core-st {:escrow-channels {"esc-h3" {:locked-ech 100 :spent 40 :holder (:spki-hex caller) :expiry-epoch 50}}}
-          meta-h3 (gw/resolve-local-channel-meta core-st "esc-h3" 10 {:sender (:spki-hex caller) :settlement-mode :escrow})
+          meta-h3 (pipeline/resolve-local-channel-meta core-st "esc-h3" 10 {:sender (:spki-hex caller) :settlement-mode :escrow})
           q {:service-id "core.datalog" :op :query :manifest-cid (:manifest-cid svc)
              :descriptor-hash (:descriptor-hash svc) :settlement-mode :escrow
              :recipient-principal (:recipient-principal svc) :pricing-model :flat
              :max-price-ech 40 :quoted-epoch 10 :quote-expires-epoch 30}
-          psha (gw/canonical-payload-sha256 {:q 1})
-          ca1 (gw/sign-caller-auth (:private caller)
-                                   {:channel-id "esc-h3" :seq 1 :holder (:spki-hex caller)
-                                    :recipient-principal (:recipient-principal svc) :settlement-mode :escrow
-                                    :max-price-ech 40 :quote-hash (gw/compute-quote-hash q)
-                                    :req-id "r-h3-1" :payload-sha256 psha})
+          psha (registry/canonical-payload-sha256 {:q 1})
+          ca1 (pipeline/sign-caller-auth (:private caller)
+                                         {:channel-id "esc-h3" :seq 1 :holder (:spki-hex caller)
+                                          :recipient-principal (:recipient-principal svc) :settlement-mode :escrow
+                                          :max-price-ech 40 :quote-hash (hub-common/compute-quote-hash q)
+                                          :req-id "r-h3-1" :payload-sha256 psha})
           [gw2a fx2a] (pipeline/admit-call
                        (assoc-in gw1 [:channel-hwm "esc-h3"] {:seq 0 :spent 40 :expiry-epoch 50})
                        (merge meta-h3
@@ -1254,11 +1255,11 @@
             :settlement-mode :burn :recipient-principal (:pub prov)
             :pricing-model :fuel-ceiling :max-price-ech amt
             :quoted-epoch 10 :quote-expires-epoch 50}
-        ca (gw/sign-caller-auth (:priv caller)
-                                {:channel-id dac-id :holder (:pub caller) :recipient-principal (:pub prov)
-                                 :settlement-mode :burn :max-price-ech amt
-                                 :quote-hash (gw/compute-quote-hash qb) :req-id rid
-                                 :payload-sha256 (gw/canonical-payload-sha256 payload) :seq vseq})]
+        ca (pipeline/sign-caller-auth (:priv caller)
+                                      {:channel-id dac-id :holder (:pub caller) :recipient-principal (:pub prov)
+                                       :settlement-mode :burn :max-price-ech amt
+                                       :quote-hash (hub-common/compute-quote-hash qb) :req-id rid
+                                       :payload-sha256 (registry/canonical-payload-sha256 payload) :seq vseq})]
     {:dac-id dac-id :max-price-ech amt :quote-binding qb :caller-auth ca}))
 
 (def ^:private gen-cross-stack-cmd

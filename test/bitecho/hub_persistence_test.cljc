@@ -4,7 +4,8 @@
    with `bitecho.light-node.core`, legacy-state migration monotonicity, wire
    compatibility bounds, and `Axiom 2912 L2` secret stripping preserving
    intentional `:backup-key`/`:public-key` fields."
-  (:require [bitecho.hub.persistence :as hub-pers]
+  (:require [bitecho.config :as config]
+            [bitecho.hub.persistence :as hub-pers]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -77,7 +78,7 @@
   (prop/for-all [v1 (gen/choose 1 4)
                  v2 (gen/choose 1 4)
                  fmt (gen/elements ["fressian-v1" :fressian-v1 "transit-json" "transit-msgpack" "unknown-v9"])]
-                (let [ver-ok? (hub-pers/rolling-upgrade-compatible? v1 v2)
+                (let [ver-ok? (config/rolling-upgrade-compatible? v1 v2)
                       expected-ver-ok? (and (<= hub-pers/min-supported-wire-version v1 hub-pers/max-supported-wire-version)
                                             (<= hub-pers/min-supported-wire-version v2 hub-pers/max-supported-wire-version)
                                             (<= (if (< v1 v2) (- v2 v1) (- v1 v2)) 1))
@@ -94,6 +95,6 @@
                      hub-pers/extract-legacy-inline-blobs hub-pers/dedup-light-state-for-persistence
                      hub-pers/hydrate-light-state-after-decode hub-pers/encode-light-state
                      hub-pers/decode-light-state hub-pers/migrate-light-state
-                     hub-pers/init-light-state hub-pers/rolling-upgrade-compatible?]))
+                     hub-pers/init-light-state config/rolling-upgrade-compatible?]))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))))

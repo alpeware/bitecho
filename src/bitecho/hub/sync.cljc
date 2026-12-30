@@ -6,7 +6,6 @@
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
-            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
@@ -20,6 +19,7 @@
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.schema :as schema]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -146,14 +146,6 @@
   ([m k] (or (get m k) (get m (name k))))
   ([m k s2] (or (get m k) (get m (name k)) (get m s2)))
   ([m k k2 s2] (or (get m k) (get m (name k)) (get m k2) (get m s2))))
-
-(def canonical-escrow-entry-str
-  "Formats a single escrow map into canonical colon-separated representation."
-  relay/canonical-escrow-entry-str)
-
-(def canonical-vault-spend-dac-entry-str
-  "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
-  relay/canonical-vault-spend-dac-entry-str)
 
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot.
@@ -379,8 +371,8 @@
                                      (:balance s)
                                      (:seq s)
                                      (:deps s)
-                                     (str/join ";" (map canonical-escrow-entry-str (sort-by :escrow-id (:escrows s))))
-                                     (str/join ";" (map canonical-vault-spend-dac-entry-str (sort-by :dac-id (:vault-spend-dacs s))))])
+                                     (str/join ";" (map relay/canonical-escrow-entry-str (sort-by :escrow-id (:escrows s))))
+                                     (str/join ";" (map relay/canonical-vault-spend-dac-entry-str (sort-by :dac-id (:vault-spend-dacs s))))])
                         by-state (group-by state-sig valid-snaps)
                         [_ agreeing-snaps] (apply max-key (fn [[_ snaps]] (count snaps)) by-state)]
                     (if (>= (count agreeing-snaps) quorum-size)
@@ -614,6 +606,97 @@
 ;; 2. Faucet Claim Two-Phase Reducers (BIP-038 Onboarding DX)
 ;; =============================================================================
 
+(def default-faucet-url
+  "Canonical public Bitecho faucet base URL for Spend-DAC onboarding claims."
+  "https://faucet.ingress.bitecho.org")
+
+(defn normalize-faucet-base-url
+  "Purely trims and validates an HTTP(S) faucet base URL (defaults to `default-faucet-url`
+   when blank/nil; returns `nil` on non-http(s) schemes so callers fail closed)."
+  [raw-url]
+  (let [s (if (or (nil? raw-url) (str/blank? (str raw-url)))
+            default-faucet-url
+            (str/trim (str raw-url)))
+        cleaned (str/replace s #"/+$" "")]
+    (when (or (str/starts-with? cleaned "https://")
+              (str/starts-with? cleaned "http://"))
+      cleaned)))
+
+(defn extract-challenge-nonce
+  "Purely extracts the single-use challenge nonce string from a parsed `/faucet/v1/challenge`
+   JSON/EDN response map, returning `nil` if missing or blank."
+  [parsed]
+  (when (map? parsed)
+    (let [raw (or (get-in parsed ["challenge" "nonce"])
+                  (get-in parsed [:challenge :nonce])
+                  (get parsed "nonce")
+                  (:nonce parsed))]
+      (when (and (string? raw) (not (str/blank? raw)))
+        (str/trim raw)))))
+
+(defn holder-spend-dac-pop-tuple
+  "Canonical Fressian signing tuple proving caller control of `holder-pubkey` for a
+   single-use faucet challenge `nonce` (BIP-038 §3.5)."
+  [network-uri nonce holder-pubkey]
+  ["bitecho-faucet-spend-dac-pop-v1"
+   (str network-uri)
+   (str nonce)
+   (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
+
+(defn sign-holder-spend-dac-pop
+  "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
+  [holder-privkey network-uri nonce holder-pubkey]
+  (str/lower-case
+   (basalt/bytes->hex
+    (crypto/sign-canonical
+     holder-privkey
+     (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)))))
+
+(defn build-spend-dac-claim-request
+  "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5).
+   Signs the canonical v2 Fressian holder PoP tuple and fails closed with a counted
+   `:diagnose` effect on any missing/invalid input."
+  [{:keys [holder-privkey holder-pubkey network-uri nonce invite-code]}]
+  (let [fail! (fn [err detail]
+                {:ok? false
+                 :error err
+                 :reason detail
+                 :effects [{:fx/type :fx/diagnose
+                            :reason err
+                            :detail detail}]})
+        net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
+                  (str/trim network-uri)
+                  "devnet.bitecho.org")
+        norm-pk (principal/normalize-spki-pubkey holder-pubkey)
+        clean-nonce (when (and (string? nonce) (not (str/blank? nonce)))
+                      (str/trim nonce))
+        clean-invite (when (and (string? invite-code) (not (str/blank? invite-code)))
+                       (str/trim invite-code))]
+    (cond
+      (nil? holder-privkey)
+      (fail! :missing-holder-privkey "missing-holder-privkey")
+
+      (not (boolean norm-pk))
+      (fail! :invalid-holder-pubkey "invalid-holder-pubkey")
+
+      (nil? clean-nonce)
+      (fail! :missing-faucet-nonce "missing-or-blank-challenge-nonce")
+
+      (nil? clean-invite)
+      (fail! :missing-invite-code "missing-or-blank-invite-code")
+
+      :else
+      (let [pop-sig (sign-holder-spend-dac-pop holder-privkey net-uri clean-nonce norm-pk)]
+        {:ok? true
+         :network-uri net-uri
+         :holder-pubkey norm-pk
+         :holder-pop-sig pop-sig
+         :body {"nonce" clean-nonce
+                "network_uri" net-uri
+                "holder_pubkey" norm-pk
+                "holder_pop_sig" pop-sig
+                "invite_code" clean-invite}}))))
+
 (defn prepare-faucet-claim
   "Pure Sans-IO pre-flight validator for `faucet-claim` (BIP-038 onboarding DX).
    Validates `invite_code`, `faucet_url`, and local `pubkey-hex`, failing closed
@@ -632,10 +715,10 @@
                                                    :reason :faucet-claim-invalid-request
                                                    :detail detail}]}))
                          :ok? false)))
-        faucet-base (faucet/normalize-faucet-base-url (common/kget cmd-map "faucet_url" "faucet-url" :faucet-url))
-        raw-invite (common/kget cmd-map "invite_code" "invite-code" :invite-code)
+        faucet-base (normalize-faucet-base-url (schema/kget cmd-map "faucet_url" "faucet-url" :faucet-url))
+        raw-invite (schema/kget cmd-map "invite_code" "invite-code" :invite-code)
         invite-code (when (and (string? raw-invite) (not (str/blank? raw-invite))) (str/trim raw-invite))
-        net-uri (let [s (or (common/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state) "devnet.bitecho.org")]
+        net-uri (let [s (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state) "devnet.bitecho.org")]
                   (if (or (nil? s) (str/blank? (str s)) (= "global" (str s)))
                     "devnet.bitecho.org"
                     (str/trim (str s))))
@@ -784,27 +867,27 @@
 (defn exec-bip-submit
   "Submits a governance BIP proposal and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-            spec-map (or (parse-edn-safe (common/kget effective-map "spec_edn" "spec-edn" :spec-edn)) {})
-            policy-map (parse-edn-safe (common/kget effective-map "policy_edn" "policy-edn" :policy-edn))
-            oracle-map (parse-edn-safe (common/kget effective-map "oracle_receipts_edn" "oracle-receipts-edn" :oracle-receipts-edn))
-            defspec-csv (common/kget effective-map "defspec_vars" "defspec-vars" :defspec-vars)
-            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) (:bip-id spec-map) ""))
-            title (str (or (common/kget effective-map "title" :title) (:title spec-map) bip-id))
-            act-ep (or (common/parse-long-safe (common/kget effective-map "activate_at_epoch" "activate-at-epoch" :activate-at-epoch) nil)
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            spec-map (or (parse-edn-safe (schema/kget effective-map "spec_edn" "spec-edn" :spec-edn)) {})
+            policy-map (parse-edn-safe (schema/kget effective-map "policy_edn" "policy-edn" :policy-edn))
+            oracle-map (parse-edn-safe (schema/kget effective-map "oracle_receipts_edn" "oracle-receipts-edn" :oracle-receipts-edn))
+            defspec-csv (schema/kget effective-map "defspec_vars" "defspec-vars" :defspec-vars)
+            bip-id (str (or (schema/kget effective-map "bip_id" "bip-id" :bip-id) (:bip-id spec-map) ""))
+            title (str (or (schema/kget effective-map "title" :title) (:title spec-map) bip-id))
+            act-ep (or (common/parse-long-safe (schema/kget effective-map "activate_at_epoch" "activate-at-epoch" :activate-at-epoch) nil)
                        (:activate-at-epoch spec-map))
             defspec-vec (when (and (string? defspec-csv) (not (str/blank? defspec-csv)))
                           (vec (remove str/blank? (map str/trim (str/split defspec-csv #",")))))
-            jurisdiction-map (or (parse-edn-safe (common/kget effective-map "jurisdiction_map" "jurisdiction-map" :jurisdiction-map))
+            jurisdiction-map (or (parse-edn-safe (schema/kget effective-map "jurisdiction_map" "jurisdiction-map" :jurisdiction-map))
                                  (:jurisdiction-map spec-map))
-            human-anchor-sunset (or (common/kget effective-map "human_anchor_sunset" "human-anchor-sunset" :human-anchor-sunset)
+            human-anchor-sunset (or (schema/kget effective-map "human_anchor_sunset" "human-anchor-sunset" :human-anchor-sunset)
                                     (:human-anchor-sunset spec-map))
-            inv-map (or (parse-edn-safe (common/kget effective-map "invariant_diff_edn" "invariant-diff-edn" :invariant-diff-edn))
+            inv-map (or (parse-edn-safe (schema/kget effective-map "invariant_diff_edn" "invariant-diff-edn" :invariant-diff-edn))
                         (:invariant-diff spec-map))
             eff-inv (cond
                       (and (map? inv-map) (seq defspec-vec) (empty? (:defspec-vars inv-map)))
@@ -887,15 +970,15 @@
 (defn exec-bip-consent
   "Records a circle consent vote on a BIP and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
-            circle-kw (normalize-circle-kw (common/kget effective-map "circle" :circle))
-            weight (common/parse-long-safe (common/kget effective-map "weight" :weight) 100)
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            bip-id (str (or (schema/kget effective-map "bip_id" "bip-id" :bip-id) ""))
+            circle-kw (normalize-circle-kw (schema/kget effective-map "circle" :circle))
+            weight (common/parse-long-safe (schema/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
             gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
             gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
@@ -928,16 +1011,16 @@
 (defn exec-bip-object
   "Records a circle objection on a BIP and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
-            circle-kw (normalize-circle-kw (common/kget effective-map "circle" :circle))
-            ce (parse-edn-safe (common/kget effective-map "counterexample_edn" "counterexample-edn" :counterexample-edn))
-            weight (common/parse-long-safe (common/kget effective-map "weight" :weight) 100)
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            bip-id (str (or (schema/kget effective-map "bip_id" "bip-id" :bip-id) ""))
+            circle-kw (normalize-circle-kw (schema/kget effective-map "circle" :circle))
+            ce (parse-edn-safe (schema/kget effective-map "counterexample_edn" "counterexample-edn" :counterexample-edn))
+            weight (common/parse-long-safe (schema/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
             gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
             gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
@@ -1006,11 +1089,11 @@
          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
                          (some? (:mldsa65-pk-hex opts)))
-         subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-         bounty-id (str/trim (str (or (common/kget effective-map "bounty_id" "bounty-id" :bounty-id) "")))
-         target-cid (str (or (common/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id) ""))
-         gross (long (or (common/parse-long-safe (common/kget effective-map "gross_amount" "gross-amount" :gross-amount "amount" :amount) 0) 0))
-         burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))]
+         subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+         bounty-id (str/trim (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) "")))
+         target-cid (str (or (schema/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id) ""))
+         gross (long (or (common/parse-long-safe (schema/kget effective-map "gross_amount" "gross-amount" :gross-amount "amount" :amount) 0) 0))
+         burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))]
      (cond
        (str/blank? bounty-id)
        (common/hub-ok state {"ok" false "error" "missing-bounty-id"})
@@ -1340,32 +1423,32 @@
           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
                           (some? (:mldsa65-pk-hex opts)))
-          subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-          bounty-id (str (or (common/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
+          subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+          bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
           payer-id (if rotated? principal-id (common/normalize-pubkey-hex (:pubkey state)))
-          raw-claimant (common/kget effective-map "claimant" "claimant_pubkey" :claimant :claimant-pubkey
+          raw-claimant (schema/kget effective-map "claimant" "claimant_pubkey" :claimant :claimant-pubkey
                                     "receiver" :receiver "recipient" :recipient)
-          raw-amount (common/kget-some effective-map "amount" "gross_amount" :amount :gross-amount)
+          raw-amount (schema/kget-some effective-map "amount" "gross_amount" :amount :gross-amount)
           amount (when (some? raw-amount) (common/parse-long-safe raw-amount :invalid))
           curr-ep (long (common/effective-chain-epoch state))
-          raw-exp (common/kget-some effective-map "expires_epoch" "expires-epoch" :expires_epoch :expires-epoch
+          raw-exp (schema/kget-some effective-map "expires_epoch" "expires-epoch" :expires_epoch :expires-epoch
                                     "timeout_epoch" :timeout-epoch)
           expires-ep (if (some? raw-exp) (common/parse-long-safe raw-exp :invalid) (+ curr-ep 10))
           floor-bps (long (max 1 (long (or (:settlement-take-bps state)
                                            (get-in state [:bootstrap :settlement-take-bps])
                                            burn/default-settlement-take-bps))))
-          raw-tb (common/kget-some effective-map "take_bps" "take-bps" :take_bps :take-bps)
+          raw-tb (schema/kget-some effective-map "take_bps" "take-bps" :take_bps :take-bps)
           take-bps (if (some? raw-tb) (common/parse-long-safe raw-tb :invalid) floor-bps)
-          raw-min-tr (common/kget-some effective-map "min_traces" "min-traces" :min_traces :min-traces)
+          raw-min-tr (schema/kget-some effective-map "min_traces" "min-traces" :min_traces :min-traces)
           min-traces (if (some? raw-min-tr) (common/parse-long-safe raw-min-tr :invalid) 1)
-          raw-req-keys (common/kget effective-map "required_keys" "required-keys" :required_keys :required-keys)
+          raw-req-keys (schema/kget effective-map "required_keys" "required-keys" :required_keys :required-keys)
           req-keys (if (some? raw-req-keys) (parse-generalized-required-keys raw-req-keys) [:deliverable])
-          raw-scope (common/kget-some effective-map "scope" "bounty_scope" :scope :bounty/scope)
+          raw-scope (schema/kget-some effective-map "scope" "bounty_scope" :scope :bounty/scope)
           has-scope? (some? raw-scope)
           bounty-scope (if has-scope? (common/normalize-bounty-scope raw-scope) :subnet-only)
-          raw-bounty-cap-type (common/kget effective-map "capability_type" "capability-type" :capability-type :bounty/capability-type)
+          raw-bounty-cap-type (schema/kget effective-map "capability_type" "capability-type" :capability-type :bounty/capability-type)
           bounty-cap-type (when (some? raw-bounty-cap-type) (common/normalize-bounty-cap-type raw-bounty-cap-type))
-          burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
+          burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
           fail-gen (fn [err-str & [extra-diag]]
                      (common/hub-ok (-> state
                                         (common/bump-diag :bounty-predicate-create-rejected)

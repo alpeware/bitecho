@@ -7,9 +7,12 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as agent-sim]
@@ -613,13 +616,13 @@
 
 (deftest test-resolve-proxy-url-and-transport-args
   (testing "resolve-proxy-url resolves explicit URL, or falls back to env vars in order"
-    (is (= "http://proxy.example.com:8080" (light-shell/resolve-proxy-url "http://proxy.example.com:8080")))
+    (is (= "http://proxy.example.com:8080" (light-args/resolve-proxy-url "http://proxy.example.com:8080")))
     (let [env {"HTTPS_PROXY" "http://corp-proxy:3128"
                "HTTP_PROXY" "http://other-proxy:8080"}]
-      (is (= "http://corp-proxy:3128" (light-shell/resolve-proxy-url nil #(get env %))))
-      (is (= "http://override:9090" (light-shell/resolve-proxy-url "http://override:9090" #(get env %)))))
+      (is (= "http://corp-proxy:3128" (light-args/resolve-proxy-url nil #(get env %))))
+      (is (= "http://override:9090" (light-args/resolve-proxy-url "http://override:9090" #(get env %)))))
     (let [env {"http_proxy" "http://fallback:8888"}]
-      (is (= "http://fallback:8888" (light-shell/resolve-proxy-url nil #(get env %))))))
+      (is (= "http://fallback:8888" (light-args/resolve-proxy-url nil #(get env %))))))
 
   (testing "parse-light-node-args parses --transport connect and --proxy"
     (let [parsed (light-shell/parse-light-node-args ["status" "--transport" "connect" "--proxy" "http://proxy.test:8080"])]
@@ -795,11 +798,11 @@
         callee-pub (sample-pubkey-hex)
         offer-json (json/write-str {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500})]
     (swap! state-atom assoc :connected? true)
-    (is (= true (light-shell/connection-live? @conn-atom @state-atom)))
+    (is (= true (ln-shared/connection-live? @conn-atom @state-atom)))
     ;; Simulate mid-session disconnect
     (reset! (:channel-id @conn-atom) nil)
     (swap! state-atom assoc :connected? false :connection-error "connection-closed")
-    (is (= false (light-shell/connection-live? @conn-atom @state-atom)))
+    (is (= false (ln-shared/connection-live? @conn-atom @state-atom)))
     ;; Command requiring network triggers lazy reconnect
     (light-shell/handle-serve-line! offer-json ctx)
     (is (= 1 @reconnect-count))
@@ -1028,7 +1031,7 @@
                                                                  :channel-id mock-cid
                                                                  :send-fn mock-send-fn)
                                     (:error-msg step) (assoc :error (:error-msg step)))
-                            [new-conn effects] (light-shell/transition-conn conn event)
+                            [new-conn effects] (conn-core/transition-conn conn event)
                             stale? (and (some? (:generation event)) (< (:generation event) (:generation conn 0)))
                             new-installed (if (and (= evt-type :dial-ok) (not stale?))
                                             (conj installed-nodes mock-node)
@@ -1085,7 +1088,7 @@
                  :dropped 3
                  :error nil}
           event {:type :persist-failed :error "disk-full"}
-          [conn1 effects] (light-shell/transition-conn conn0 event)
+          [conn1 effects] (conn-core/transition-conn conn0 event)
           diag-summary (light-shell/conn-diagnostics-summary conn1)]
       (is (= :open (:phase conn1)))
       (is (= true (:ok? conn1)))
@@ -1443,12 +1446,12 @@
   (testing "F-Rem-1: resolve-relay-url prefers explicit CLI flag over BITECHO_RELAY_URL and normalizes URL"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/poll"}]
       (is (= "https://cli-relay.bitecho.org"
-             (light-shell/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env)))
+             (light-args/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env)))
       (is (= "https://env-relay.bitecho.org"
-             (light-shell/resolve-relay-url nil fake-env)))
+             (light-args/resolve-relay-url nil fake-env)))
       (is (= "https://env-relay.bitecho.org"
-             (light-shell/resolve-relay-url "" fake-env)))
-      (is (nil? (light-shell/resolve-relay-url nil {})))))
+             (light-args/resolve-relay-url "" fake-env)))
+      (is (nil? (light-args/resolve-relay-url nil {})))))
 
   (testing "F-Rem-1: parse-light-node-args uses getenv-fn to resolve :relay-url"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/"}
@@ -1468,27 +1471,27 @@
                         :node2 {:node-id :node2 :ip "127.0.0.2" :agent-port 5010}
                         :node3 {:node-id :node3 :ip "127.0.0.3" :agent-port 5010}}}]
       ;; 1. Empty home-set -> sorted by name (:node1, :node2, :node3)
-      (let [cands-base (light-shell/ordered-validator-candidates desc [] 0)
+      (let [cands-base (ln-shared/ordered-validator-candidates desc [] 0)
             ids-base (mapv :node-id cands-base)]
         (is (= [:node1 :node2 :node3] ids-base)))
 
       ;; 2. Home-set [:node2] -> :node2 first, then remainder sorted [:node1 :node3]
-      (let [cands-hs (light-shell/ordered-validator-candidates desc [:node2] 0)
+      (let [cands-hs (ln-shared/ordered-validator-candidates desc [:node2] 0)
             ids-hs (mapv :node-id cands-hs)]
         (is (= [:node2 :node1 :node3] ids-hs)))
 
       ;; 3. Normalization: supports strings and map forms in home-set
-      (let [cands-str (light-shell/ordered-validator-candidates desc ["node2"] 0)]
+      (let [cands-str (ln-shared/ordered-validator-candidates desc ["node2"] 0)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-str))))
-      (let [cands-map (light-shell/ordered-validator-candidates desc [{:node-id :node3}] 0)]
+      (let [cands-map (ln-shared/ordered-validator-candidates desc [{:node-id :node3}] 0)]
         (is (= [:node3 :node1 :node2] (mapv :node-id cands-map))))
 
       ;; 4. Cursor rotation
-      (let [cands-cur1 (light-shell/ordered-validator-candidates desc [:node2] 1)]
+      (let [cands-cur1 (ln-shared/ordered-validator-candidates desc [:node2] 1)]
         (is (= [:node1 :node3 :node2] (mapv :node-id cands-cur1))))
-      (let [cands-cur2 (light-shell/ordered-validator-candidates desc [:node2] 2)]
+      (let [cands-cur2 (ln-shared/ordered-validator-candidates desc [:node2] 2)]
         (is (= [:node3 :node2 :node1] (mapv :node-id cands-cur2))))
-      (let [cands-cur3 (light-shell/ordered-validator-candidates desc [:node2] 3)]
+      (let [cands-cur3 (ln-shared/ordered-validator-candidates desc [:node2] 3)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-cur3)))))))
 
 (defspec ^{:doc "Property: Multi-peer failover rotation, failover count diagnostics, and cursor tracking"}
@@ -1511,7 +1514,7 @@
                              :node mock-node
                              :channel-id mock-cid
                              :send-fn mock-send}
-                      [conn1 effects] (light-shell/transition-conn conn0 event)
+                      [conn1 effects] (conn-core/transition-conn conn0 event)
                       summary1 (light-shell/conn-diagnostics-summary conn1)]
       ;; Verification of dial-ok failover recording
                   (and (= :open (:phase conn1))
@@ -1525,7 +1528,7 @@
                        (= initial-cursor (:validator_cursor summary1))
                        (= attempts (count (filter #(= :fx/diagnose (:fx/type %)) effects)))
            ;; Next: failure event (:on-close or :send-failed or :dial-failed)
-                       (let [[conn2 _eff2] (light-shell/transition-conn conn1 {:type :on-close :generation 1})
+                       (let [[conn2 _eff2] (conn-core/transition-conn conn1 {:type :on-close :generation 1})
                              summary2 (light-shell/conn-diagnostics-summary conn2)]
                          (and (= :failed (:phase conn2))
                               (nil? (:validator-id conn2))
@@ -1657,7 +1660,7 @@
                                    :outbox-order [1]}}}]
       (is (some? orig-msg-id))
       ;; With home-set and outbox: returns 2 home-set envelopes + 1 replay envelope
-      (let [envs (light-shell/build-reconnect-recovery-envelopes st-base priv)]
+      (let [envs (ln-shared/build-reconnect-recovery-envelopes st-base priv)]
         (is (= 3 (count envs)))
         (is (= :register-home-set (:type (:event (first envs)))))
         (is (= :register-home-set (:type (:event (second envs)))))
@@ -1665,12 +1668,12 @@
         (is (= orig-msg-id (get-in (env-event (nth envs 2)) [:message :message-id]))))
 
       ;; Without home-set: returns only the replay envelope
-      (let [envs-no-hs (light-shell/build-reconnect-recovery-envelopes (assoc st-base :home-set []) priv)]
+      (let [envs-no-hs (ln-shared/build-reconnect-recovery-envelopes (assoc st-base :home-set []) priv)]
         (is (= 1 (count envs-no-hs)))
         (is (= orig-env (first envs-no-hs))))
 
       ;; With nil privkey: returns empty vector
-      (is (empty? (light-shell/build-reconnect-recovery-envelopes st-base nil))))))
+      (is (empty? (ln-shared/build-reconnect-recovery-envelopes st-base nil))))))
 
 (deftest test-make-client-callbacks-on-close-proactive-reconnect
   (testing "make-client-callbacks :on-close triggers proactive reconnect for active generation and ignores stale generation"
@@ -1763,7 +1766,7 @@
                                          :generation cur-gen}
                              cbs-active (light-shell/make-client-callbacks nil (atom "cid") (promise) (atom nil) ctx-active)]
                          ((:on-close cbs-active) nil)
-                         (let [recovery-envs (light-shell/build-reconnect-recovery-envelopes @st-atom priv)]
+                         (let [recovery-envs (ln-shared/build-reconnect-recovery-envelopes @st-atom priv)]
                            (and (= 1 @reconn-called)
                                 (= false (:autonomous? @st-atom))
                     ;; 2 home-set envs + outbox-count replay envs
@@ -2132,7 +2135,7 @@
                              target-sid (assoc :session-id target-sid)
                              min-seq (assoc :min-seq min-seq)
                              after-ts (assoc :after-ts after-ts))
-                      matched? (light-shell/event-matches-wait-filter? evt opts)
+                      matched? (hub-ops/event-matches-wait-filter? evt opts)
                       waitable? (contains? #{"message-received" "offer-received" "channel-opened"
                                              "session-established" "rendezvous-header-received"
                                              "rendezvous-reveal-received" "p2p-offer-received"
@@ -2583,7 +2586,7 @@
             (is (true? (get-in send-res [:response "p2p"])) "Send flagged as direct p2p")
             (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes send-res)) :p2p-direct?)) "Envelope flagged :p2p-direct?")
             (reset! state-atom-b (:state send-res))
-            (light-shell/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:inbox @state-atom-a)))
@@ -2598,7 +2601,7 @@
             (is (true? (get-in bcast-res [:response "zero_burn"])) "Broadcast flagged zero_burn")
             (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes bcast-res)) :p2p-broadcast?)) "Envelope flagged :p2p-broadcast?")
             (reset! state-atom-b (:state bcast-res))
-            (light-shell/route-net-envelope! (first (:net-envelopes bcast-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (:net-envelopes bcast-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:broadcast-inbox @state-atom-a)))

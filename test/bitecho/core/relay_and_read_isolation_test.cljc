@@ -2244,7 +2244,7 @@
                       ;; Blocker 2: :pointer/expires-epoch compared strictly against :current-epoch, NEVER :now-ms
                       kp (gen-kp)
                       auth-kp (gen-kp)
-                      target-cid (circle/descriptor-cid {:path "root" :seq 1})
+                      target-cid (principal/descriptor-cid {:path "root" :seq 1})
                       exp-epoch (+ ep ttl)
                       dir-proof (data/create-directory-entity-proof
                                  [{:pubkey (:spki-hex kp) :privkey (:private kp)}]
@@ -2320,7 +2320,7 @@
       (is (= 88 (count spki)))
       (is (= spki (circle/normalize-spki-pubkey raw64)))
       (is (= spki (circle/normalize-spki-pubkey (str/upper-case spki))))
-      (is (= [spki] (circle/dedup-spki-pubkeys [spki raw64 (str/upper-case raw64)])))))
+      (is (= [spki] (principal/dedup-spki-pubkeys [spki raw64 (str/upper-case raw64)])))))
 
   (testing "Blocker 2: dir/* rejects :proof/type :self for both writes and tombstones"
     (let [auth-kp (gen-kp)
@@ -2632,10 +2632,10 @@
                   :storage-accounting (sample-storage (:spki-hex r1))}
                  [{:pubkey (:spki-hex r1) :privkey (:private r1)}
                   {:pubkey (:spki-hex r2) :privkey (:private r2)}])
-          v-res (circle/verify-validator-set-descriptor desc1 {:root-owner-multisig root-ms
-                                                               :network-uri "devnet.bitecho.org"
-                                                               :network-genesis-cid test-genesis-cid
-                                                               :lead-epochs 6})
+          v-res (principal/verify-validator-set-descriptor desc1 {:root-owner-multisig root-ms
+                                                                  :network-uri "devnet.bitecho.org"
+                                                                  :network-genesis-cid test-genesis-cid
+                                                                  :lead-epochs 6})
           ;; Too-early activation without equivocation proof MUST fail
           desc-early (circle/create-validator-set-descriptor
                       {:network-uri "devnet.bitecho.org"
@@ -2652,10 +2652,10 @@
                        :storage-accounting (sample-storage (:spki-hex r1))}
                       [{:pubkey (:spki-hex r1) :privkey (:private r1)}
                        {:pubkey (:spki-hex r2) :privkey (:private r2)}])
-          v-early (circle/verify-validator-set-descriptor desc-early {:root-owner-multisig root-ms
-                                                                      :network-uri "devnet.bitecho.org"
-                                                                      :network-genesis-cid test-genesis-cid
-                                                                      :lead-epochs 6})
+          v-early (principal/verify-validator-set-descriptor desc-early {:root-owner-multisig root-ms
+                                                                         :network-uri "devnet.bitecho.org"
+                                                                         :network-genesis-cid test-genesis-cid
+                                                                         :lead-epochs 6})
           ;; Epoch-indexed validator-set-history resolution
           history {0 {:committee [(:spki-hex v1) (:spki-hex v2) (:spki-hex v3) (:spki-hex v4)] :quorum-threshold 3}
                    16 {:committee [(:spki-hex v2) (:spki-hex v3) (:spki-hex v4) (:spki-hex v5)] :quorum-threshold 3}}
@@ -2973,7 +2973,7 @@
           old-kp (gen-kp)
           new-kp (gen-kp)
           net "devnet.bitecho.org"
-          cid (circle/descriptor-cid {:seq 2})
+          cid (principal/descriptor-cid {:seq 2})
           ;; Proof with prior owner sig + incoming-key PoP
           proof-with-pop (data/create-directory-entity-proof
                           [{:pubkey (:spki-hex old-kp) :privkey (:private old-kp)}]
@@ -3045,7 +3045,7 @@
     (let [auth-kp (gen-kp)
           own-kp (gen-kp)
           net "devnet.bitecho.org"
-          cid (circle/descriptor-cid {:mut 12})
+          cid (principal/descriptor-cid {:mut 12})
           proof (data/create-directory-entity-proof
                  [{:pubkey (:spki-hex own-kp) :privkey (:private own-kp)}]
                  net "dir/root" 1 cid 1 [(:spki-hex own-kp)])
@@ -3199,8 +3199,8 @@
   (testing "F11: compute-merkle-root :anchor-epoch filters future-issued and expired pointers non-vacuously"
     (let [auth (gen-kp)
           net "devnet.bitecho.org"
-          cid1 (circle/descriptor-cid {:f11 1})
-          cid2 (circle/descriptor-cid {:f11 2})
+          cid1 (principal/descriptor-cid {:f11 1})
+          cid2 (principal/descriptor-cid {:f11 2})
           p-early (data/sign-pointer (:private auth)
                                      {:pointer/authority (:spki-hex auth)
                                       :pointer/subnet net

@@ -34,7 +34,6 @@
   [payload-bytes]
   (:value (fressian/decode-wire-bounded payload-bytes :large)))
 
-(def invalidate-stale-p2p-sessions "Delegated to `bitecho.hub.messaging/invalidate-stale-p2p-sessions`." hub-msg/invalidate-stale-p2p-sessions)
 (def inline-blob-state-keys
   "BIP-025 §2.2 (Axiom A2): Keys that MUST NEVER be persisted inside Core State (`state.fressian`).
    Raw blob bytes live in `<state-dir>/cache/blobs/<2>/<cid>` and cache metadata in `<state-dir>/cache/index.fressian`."
@@ -46,7 +45,7 @@
    `:capability-blobs`, `[:governance :blobs]`) and `:blob-index` before `state.fressian` encoding.
    Returns `[clean-state diagnostics]` emitting `:core-state-inline-blob-stripped` if any were present."
   [state]
-  (let [invalidated (invalidate-stale-p2p-sessions state)
+  (let [invalidated (hub-msg/invalidate-stale-p2p-sessions state)
         clean-sessions (into {} (for [[sid s] (:sessions invalidated)]
                                   (let [cleaned (cond-> (dissoc s :ephemeral-priv :ephemeral-kem-dk :ratchet :pq-secret-key :handshake-state)
                                                   (not= "offered" (:state s)) (dissoc :offer-nonce))]
@@ -347,10 +346,6 @@
   "Set of reserved wire encoding formats for future milestones (fail-closed if encountered)."
   #{"transit-json" "transit-msgpack" :transit-json :transit-msgpack})
 
-(def rolling-upgrade-compatible?
-  "Re-export of `bitecho.config/rolling-upgrade-compatible?`."
-  config/rolling-upgrade-compatible?)
-
 (defn check-wire-format-compatibility
   "Pure function inspecting a wire payload or message map for wire format compatibility.
    Supports :wire-format, \"wire_format\", and \"wire-format\" keys.
@@ -406,7 +401,7 @@
 
         (and (integer? raw-v)
              (<= min-supported-wire-version (long raw-v) max-supported-wire-version)
-             (rolling-upgrade-compatible? current-wire-version (long raw-v)))
+             (config/rolling-upgrade-compatible? current-wire-version (long raw-v)))
         {:ok? true :version (long raw-v) :legacy-unversioned? false}
 
         :else
@@ -419,10 +414,6 @@
 ;; -----------------------------------------------------------------------------
 ;; State Initialization
 ;; -----------------------------------------------------------------------------
-
-(def safe-map-get
-  "Delegates to `bitecho.hub.common/safe-map-get`."
-  hub-common/safe-map-get)
 
 (def delivery-ring-max-entries
   "Pillar 1 bound: max entries in per-envelope sender lifecycle ring buffer (256)."
@@ -455,10 +446,6 @@
     :min-seq-filter :min-broadcast-seq-filter :after-ts-filter
     :duplicate-replay :queue-overflow :foreign-unicast :watcher-closed :admission-drop
     :broadcast-malformed :broadcast-sig-invalid :dac-required-missing :broadcast-dac-invalid})
-
-(def initial-delivery-telemetry
-  "Initial pure Sans-IO Pillar 1-3 delivery telemetry structure."
-  hub-common/initial-delivery-telemetry)
 
 (def default-subscribed-subnets
   "Default set of subscribed subnets for light node instances (F-D25-8, F-D29-21)."
@@ -514,7 +501,7 @@
                                          :else (cond-> config/default-trusted-directory-pubkeys
                                                  (canon-pid boot-dir-pk) (conj (canon-pid boot-dir-pk))))
             :trusted-dac-anchors (set (keep canon-pid (:trusted-dac-anchors opts)))
-            :behavior-cid (or (executor/normalize-cid64 (:behavior-cid opts))
+            :behavior-cid (or (schema/normalize-cid64 (:behavior-cid opts))
                               (executor/compute-behavior-cid {:runtime-role :light-node
                                                               :version config/version
                                                               :verbs schema/supported-cli-verbs}))
@@ -537,7 +524,7 @@
             :relay-since-broadcast-seq 0
             :relay-cursors {}
             :event-history []
-            :delivery-telemetry initial-delivery-telemetry
+            :delivery-telemetry hub-common/initial-delivery-telemetry
             :local-accounting {:burned-ech 0}
             :vouchers []
             :account nil
@@ -620,10 +607,6 @@
         st' (if (nil? (:kem-keys st)) (dissoc st :kem-keys) st)]
     (hub-common/hydrate-read-index-into-state st')))
 
-(def stale-chain-cache-dissoc-keys
-  "Chain/consensus cache keys cleared when `:network-genesis-cid` changes (Option B reset)."
-  hub-common/stale-chain-cache-dissoc-keys)
-
 (defn reconcile-network-genesis-cid
   "Pure Sans-IO Option B genesis-CID cache reconciler (Rules 2 & 5).
    - Nil/invalid `new-genesis-cid` or non-map `state`: strict no-op (safe on live devnet).
@@ -635,8 +618,8 @@
      subscriptions, sessions, inbox/outbox, pins, pointers, and Mode-B floors, increments
      `[:diagnostics :genesis-cid-cache-cleared]`, and emits a counted Rule 5 `:diagnose`."
   [state new-genesis-cid]
-  (let [new-cid (executor/normalize-cid64 new-genesis-cid)
-        stored-cid (when (map? state) (executor/normalize-cid64 (:network-genesis-cid state)))
+  (let [new-cid (schema/normalize-cid64 new-genesis-cid)
+        stored-cid (when (map? state) (schema/normalize-cid64 (:network-genesis-cid state)))
         noop (merge (hub-common/native->compat (hub-common/hub-fx state {}))
                     {:cleared? false :recorded? false :effects []})]
     (cond

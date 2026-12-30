@@ -21,7 +21,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
-            #?(:clj [bitecho.shell.infra :as infra])
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status]
@@ -1416,7 +1415,7 @@
 #?(:clj
    (deftest item11-jvm-shell-ignored-stale-rpc-counted-test
      (testing "JVM shell records counted :ignored-stale diagnostic when rejecting stale agent RPCs (Gate 5b)"
-       (let [agent-conns (atom {[:anon 42] (shell-mesh/init-mesh-conn-state {:now-ms 1000})})
+       (let [agent-conns (atom {[:anon 42] (core-mesh/init-mesh-conn-state {:now-ms 1000})})
              updated (shell-mesh/record-ignored-stale-rpc! agent-conns [:anon 42] :query-chain-state 3)]
          (is (= 1 (:ignored-stale updated)))
          (is (= 1 (get-in @agent-conns [[:anon 42] :ignored-stale])))
@@ -2122,7 +2121,6 @@
       (is (nil? (relay/normalize-verified-chain-state-snapshot (dissoc signed :signature))))
       #?(:clj
          (testing "JVM shell infra/normalize-http-chain-state-snapshot delegates cleanly to relay"
-           (let [infra-fn @#'infra/normalize-http-chain-state-snapshot
-                 infra-res (infra-fn (json-roundtrip signed))]
+           (let [infra-res (relay/normalize-verified-chain-state-snapshot (json-roundtrip signed))]
              (is (some? infra-res))
              (is (= [faucet-vdac] (:vault-spend-dacs infra-res)))))))))

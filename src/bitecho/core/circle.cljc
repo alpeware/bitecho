@@ -18,10 +18,6 @@
 ;; 1. Canonical 88-Char SPKI DER Ed25519 Pubkey Encoding (Blocker 2, INV-C3)
 ;; =============================================================================
 
-(def spki-ed25519-prefix
-  "X.509 SPKI DER hex prefix for raw 32-byte Ed25519 public keys."
-  principal/ed25519-spki-prefix-hex)
-
 (def normalize-spki-pubkey "Re-export of `bitecho.crypto.principal/normalize-spki-pubkey`." principal/normalize-spki-pubkey)
 
 (defn valid-spki-pubkey?
@@ -30,22 +26,16 @@
   [pk]
   (and (string? pk)
        (or (and (= 88 (count pk))
-                (str/starts-with? pk spki-ed25519-prefix)
+                (str/starts-with? pk principal/ed25519-spki-prefix-hex)
                 (boolean (re-matches #"[0-9a-f]{88}" pk)))
            (and (str/starts-with? pk "echp1")
                 (true? (:ok? (bech32m/bech32m->principal pk)))))))
-
-(def dedup-spki-pubkeys "Re-export of `bitecho.crypto.principal/dedup-spki-pubkeys`." principal/dedup-spki-pubkeys)
 
 (defn pubkey-cid
   "Computes the 64-char lowercase SHA-256 CID of a canonical 88-char SPKI DER pubkey."
   [pk]
   (when-let [spki (normalize-spki-pubkey pk)]
     (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes spki))))))
-
-(def ^:private valid-cid-64? principal/desc-valid-cid-64?)
-
-(def ^:private diag-fail principal/desc-diag-fail)
 
 ;; =============================================================================
 ;; 2. Grow-Only Advisory Twin Registry (Blocker 6, INV-C5)
@@ -73,7 +63,7 @@
         n (set (keep normalize-spki-pubkey next-set))]
     (if (every? #(contains? n %) p)
       {:ok? true :advisory-twin-pubkeys n}
-      (diag-fail :advisory-twin-registry-shrunk {:removed (vec (remove n p))}))))
+      (principal/desc-diag-fail :advisory-twin-registry-shrunk {:removed (vec (remove n p))}))))
 
 ;; =============================================================================
 ;; 3. Unified `:directory/entity-descriptor` v2 (Blocker 2, 6, INV-C2..C5)
@@ -99,8 +89,6 @@
   "Minimum timelock window (168 epochs) for lost-key recovery."
   168)
 
-(def descriptor-cid "Re-export of `bitecho.crypto.principal/descriptor-cid`." principal/descriptor-cid)
-
 (defn descriptor-signing-tuple
   "Domain-separated canonical signing tuple for `:directory/entity-descriptor` v2:
    [\"bitecho-directory-entity-v2\" network-uri network-genesis-cid unsigned-descriptor]."
@@ -124,7 +112,7 @@
 (defn- normalize-owner-multisig
   [ms]
   (when (map? ms)
-    (let [pks (dedup-spki-pubkeys (:pubkeys ms))
+    (let [pks (principal/dedup-spki-pubkeys (:pubkeys ms))
           th (long (or (:threshold ms) 0))]
       {:threshold th :pubkeys pks})))
 
@@ -210,8 +198,6 @@
    (:ok? (principal/verify signer-id (crypto/canonical-signing-bytes tuple) sig
                            {:context context :skip-context-wrap? true
                             :allow-v0? (boolean allow-v0?) :pqc-only? (not (boolean allow-v0?))}))))
-
-(def ^:private circle-quorum-count principal/quorum-threshold-count)
 
 (defn- valid-hierarchy-and-containment?
   [desc]
@@ -300,7 +286,7 @@
    (let [twin-set (or (:advisory-twin-pubkeys ctx) #{})
          prev (:prev-descriptor ctx)
          owner-ms (:owner-multisig desc)
-         pks (dedup-spki-pubkeys (:pubkeys owner-ms))
+         pks (principal/dedup-spki-pubkeys (:pubkeys owner-ms))
          th (long (or (:threshold owner-ms) 0))
          disc (mem-const/validate-pointer-discipline desc)
          hier (valid-hierarchy-and-containment? desc)
@@ -308,11 +294,11 @@
          expected-net (:network-uri ctx)
          expected-gen (:network-genesis-cid ctx)
          signing-ms (if prev (:owner-multisig prev) owner-ms)
-         signing-pks (dedup-spki-pubkeys (:pubkeys signing-ms))
+         signing-pks (principal/dedup-spki-pubkeys (:pubkeys signing-ms))
          signing-th (long (or (:threshold signing-ms) 1))
          sig-opts {:allow-v0? (not (boolean (:require-pqc-identity? ctx))) :context :dac}
-         valid-sig-count (circle-quorum-count signing-pks tuple (:owner-signatures desc) twin-set ctx)
-         prev-pks-set (if prev (set (dedup-spki-pubkeys (get-in prev [:owner-multisig :pubkeys]))) #{})
+         valid-sig-count (principal/quorum-threshold-count signing-pks tuple (:owner-signatures desc) twin-set ctx)
+         prev-pks-set (if prev (set (principal/dedup-spki-pubkeys (get-in prev [:owner-multisig :pubkeys]))) #{})
          newly-added-pks (if prev (vec (remove prev-pks-set pks)) [])
          pop-sigs (or (:incoming-pop-signatures desc) {})
          all-pops-valid? (every? (fn [pk]
@@ -323,74 +309,74 @@
          has-twin-owner? (some #(advisory-twin? twin-set %) pks)]
      (cond
        (not (map? desc))
-       (diag-fail :malformed-entity-descriptor)
+       (principal/desc-diag-fail :malformed-entity-descriptor)
 
        (not= :directory/entity-descriptor (:bitecho/type desc))
-       (diag-fail :invalid-descriptor-type)
+       (principal/desc-diag-fail :invalid-descriptor-type)
 
        (contains? desc :values-cid)
-       (diag-fail :deprecated-values-cid-forbidden)
+       (principal/desc-diag-fail :deprecated-values-cid-forbidden)
 
-       (not (valid-cid-64? (:purpose-cid desc)))
-       (diag-fail :missing-or-invalid-purpose-cid)
+       (not (principal/desc-valid-cid-64? (:purpose-cid desc)))
+       (principal/desc-diag-fail :missing-or-invalid-purpose-cid)
 
        ;; F9: Constitutional entity descriptors and rotations MUST carry a valid 64-char hex :consent-round-cid
        (and (or (contains? #{"root" "root/protocol" "root/inc"} (:path desc))
                 (> (long (or (:version desc) 1)) 1)
                 (some? (:consent-round-cid desc)))
-            (not (valid-cid-64? (:consent-round-cid desc))))
-       (diag-fail :missing-or-invalid-consent-round-cid)
+            (not (principal/desc-valid-cid-64? (:consent-round-cid desc))))
+       (principal/desc-diag-fail :missing-or-invalid-consent-round-cid)
 
        (not (contains? valid-entity-kinds (:entity-kind desc)))
-       (diag-fail :invalid-entity-kind)
+       (principal/desc-diag-fail :invalid-entity-kind)
 
        (not (contains? valid-visibilities (:visibility desc)))
-       (diag-fail :invalid-visibility)
+       (principal/desc-diag-fail :invalid-visibility)
 
        (and (= :shared-encrypted (:visibility desc))
             (contains? #{"root" "root/protocol" "root/inc"} (:path desc)))
-       (diag-fail :constitutional-root-must-be-public)
+       (principal/desc-diag-fail :constitutional-root-must-be-public)
 
-       (not (valid-cid-64? (:network-genesis-cid desc)))
-       (diag-fail :missing-network-genesis-cid)
+       (not (principal/desc-valid-cid-64? (:network-genesis-cid desc)))
+       (principal/desc-diag-fail :missing-network-genesis-cid)
 
        (and expected-net (not= (str expected-net) (str (:network-uri desc))))
-       (diag-fail :network-uri-mismatch {:expected expected-net :actual (:network-uri desc)})
+       (principal/desc-diag-fail :network-uri-mismatch {:expected expected-net :actual (:network-uri desc)})
 
        (and expected-gen (not= (str/lower-case (str expected-gen))
                                (str/lower-case (str (:network-genesis-cid desc)))))
-       (diag-fail :network-genesis-cid-mismatch)
+       (principal/desc-diag-fail :network-genesis-cid-mismatch)
 
        (not (contains? valid-custody-buckets (:custody-bucket desc)))
-       (diag-fail :invalid-custody-bucket)
+       (principal/desc-diag-fail :invalid-custody-bucket)
 
        (not (:ok? disc))
-       (diag-fail (:code disc) (:detail disc))
+       (principal/desc-diag-fail (:code disc) (:detail disc))
 
        (not (:ok? hier))
-       (diag-fail (:error hier))
+       (principal/desc-diag-fail (:error hier))
 
        (or (empty? pks) (< th 1) (> th (count pks)))
-       (diag-fail :invalid-owner-multisig)
+       (principal/desc-diag-fail :invalid-owner-multisig)
 
        has-twin-owner?
-       (diag-fail :advisory-twin-cannot-own-entity)
+       (principal/desc-diag-fail :advisory-twin-cannot-own-entity)
 
        (and prev (not= (long (:version desc)) (inc (long (:version prev)))))
-       (diag-fail :non-monotonic-descriptor-version)
+       (principal/desc-diag-fail :non-monotonic-descriptor-version)
 
        (and prev (not= (str/lower-case (str (:prev-descriptor-cid desc)))
-                       (descriptor-cid prev)))
-       (diag-fail :prev-descriptor-cid-mismatch)
+                       (principal/descriptor-cid prev)))
+       (principal/desc-diag-fail :prev-descriptor-cid-mismatch)
 
        (< valid-sig-count signing-th)
-       (diag-fail :insufficient-owner-signatures {:valid valid-sig-count :required signing-th})
+       (principal/desc-diag-fail :insufficient-owner-signatures {:valid valid-sig-count :required signing-th})
 
        (not all-pops-valid?)
-       (diag-fail :missing-or-invalid-incoming-pop)
+       (principal/desc-diag-fail :missing-or-invalid-incoming-pop)
 
        :else
-       {:ok? true :cid (descriptor-cid desc)}))))
+       {:ok? true :cid (principal/descriptor-cid desc)}))))
 
 ;; =============================================================================
 ;; 4. Sovereignty, Seat Leases, Sociocratic Consent, Dissolve & Recovery (Blocker 6)
@@ -404,10 +390,10 @@
         target-path (str (:path target-desc))
         target-kind (:entity-kind target-desc)]
     (cond
-      (= :sovereign-id target-kind) (diag-fail :sovereign-root-non-revocable {:target target-path})
-      (str/starts-with? target-path "commons/") (diag-fail :commons-handle-non-revocable {:target target-path})
+      (= :sovereign-id target-kind) (principal/desc-diag-fail :sovereign-root-non-revocable {:target target-path})
+      (str/starts-with? target-path "commons/") (principal/desc-diag-fail :commons-handle-non-revocable {:target target-path})
       (and (= :seat-lease target-kind) (str/starts-with? target-path (str org-path "/"))) {:ok? true}
-      :else (diag-fail :unauthorized-org-revocation {:org org-path :target target-path}))))
+      :else (principal/desc-diag-fail :unauthorized-org-revocation {:org org-path :target target-path}))))
 
 (defn consent-ballot-signing-tuple
   "Domain-separated canonical signing tuple for a sociocratic consent ballot (BIP-026 §1.5 P5.1, B7)."
@@ -443,18 +429,18 @@
         quorum (long (or (:quorum-size round) 1))
         non-twin-consents (count (filter (fn [[pk v]] (and (= :consent (vote-of v)) (not (twin? pk)))) ballots))]
     (cond
-      (or (twin? lead) (twin? delegate) (some twin? (keys ballots))) (diag-fail :advisory-twin-cannot-consent)
-      (some #(= :paramount-objection (vote-of %)) (vals ballots)) (diag-fail :paramount-objection-present)
+      (or (twin? lead) (twin? delegate) (some twin? (keys ballots))) (principal/desc-diag-fail :advisory-twin-cannot-consent)
+      (some #(= :paramount-objection (vote-of %)) (vals ballots)) (principal/desc-diag-fail :paramount-objection-present)
       (or (empty? ballots) (not (string? proposal-cid)) (str/blank? proposal-cid)
           (some (fn [[pk v]]
                   (not (verify-circle-sig pk (consent-ballot-signing-tuple proposal-cid pk (vote-of v))
                                           (when (map? v) (or (:principal-proof v) (:signature v)))
                                           {:allow-v0? allow-v0? :context :vote})))
                 ballots))
-      (diag-fail :invalid-ballot-signature)
-      (or (nil? lead) (not= :consent (vote-of (get ballots lead)))) (diag-fail :missing-lead-link-consent)
-      (and delegate (not= :consent (vote-of (get ballots delegate)))) (diag-fail :missing-delegate-link-consent)
-      (< non-twin-consents quorum) (diag-fail :insufficient-consent-quorum {:consents non-twin-consents :required quorum})
+      (principal/desc-diag-fail :invalid-ballot-signature)
+      (or (nil? lead) (not= :consent (vote-of (get ballots lead)))) (principal/desc-diag-fail :missing-lead-link-consent)
+      (and delegate (not= :consent (vote-of (get ballots delegate)))) (principal/desc-diag-fail :missing-delegate-link-consent)
+      (< non-twin-consents quorum) (principal/desc-diag-fail :insufficient-consent-quorum {:consents non-twin-consents :required quorum})
       :else {:ok? true :consent-count non-twin-consents})))
 
 (defn dissolve-circle
@@ -471,14 +457,14 @@
         p-vault (read-v parent-vault-id)
         has-principal? (and c-vault (pos? (long (or (:balance c-vault) 0))))]
     (cond
-      (nil? circle-desc) (diag-fail :circle-not-found {:path circle-path})
-      (= :sovereign-id (:entity-kind circle-desc)) (diag-fail :sovereign-root-cannot-be-dissolved)
-      (and has-principal? (nil? p-vault)) (diag-fail :missing-parent-vault-for-dissolution)
+      (nil? circle-desc) (principal/desc-diag-fail :circle-not-found {:path circle-path})
+      (= :sovereign-id (:entity-kind circle-desc)) (principal/desc-diag-fail :sovereign-root-cannot-be-dissolved)
+      (and has-principal? (nil? p-vault)) (principal/desc-diag-fail :missing-parent-vault-for-dissolution)
       (and has-principal? (not= :active (:status p-vault)))
-      (diag-fail :parent-vault-not-active {:parent-vault-id parent-vault-id :status (:status p-vault)})
+      (principal/desc-diag-fail :parent-vault-not-active {:parent-vault-id parent-vault-id :status (:status p-vault)})
       (and has-principal? (not= (:custody-bucket p-vault) (:custody-bucket c-vault)))
-      (diag-fail :custody-bucket-mismatch {:child-bucket (:custody-bucket c-vault)
-                                           :parent-bucket (:custody-bucket p-vault)})
+      (principal/desc-diag-fail :custody-bucket-mismatch {:child-bucket (:custody-bucket c-vault)
+                                                          :parent-bucket (:custody-bucket p-vault)})
       (not (:ok? c-res)) c-res
       :else
       (let [principal (long (or (:balance c-vault) 0))
@@ -517,20 +503,20 @@
   "Initiates timelocked lost-key recovery (`timelock-epochs >= 168`) with guardian quorum."
   [descriptor {:keys [new-owner-multisig guardian-signatures current-epoch require-pqc-identity?]}]
   (let [rp (get-in descriptor [:policy :recovery-policy])
-        guardians (dedup-spki-pubkeys (:guardians rp))
+        guardians (principal/dedup-spki-pubkeys (:guardians rp))
         th (long (or (:threshold rp) 0))
         tl (long (or (:timelock-epochs rp) 0))
         tuple ["bitecho-recovery-v1" (:uri descriptor) (normalize-owner-multisig new-owner-multisig) (long current-epoch)]
-        valid-g (circle-quorum-count guardians tuple guardian-signatures #{} {:require-pqc-identity? require-pqc-identity?})]
+        valid-g (principal/quorum-threshold-count guardians tuple guardian-signatures #{} {:require-pqc-identity? require-pqc-identity?})]
     (cond
       (or (empty? guardians) (< th 1))
-      (diag-fail :recovery-policy-not-configured)
+      (principal/desc-diag-fail :recovery-policy-not-configured)
 
       (< tl min-recovery-timelock-epochs)
-      (diag-fail :recovery-timelock-too-short {:timelock tl :min min-recovery-timelock-epochs})
+      (principal/desc-diag-fail :recovery-timelock-too-short {:timelock tl :min min-recovery-timelock-epochs})
 
       (< valid-g th)
-      (diag-fail :insufficient-guardian-signatures {:valid valid-g :required th})
+      (principal/desc-diag-fail :insufficient-guardian-signatures {:valid valid-g :required th})
 
       :else
       {:ok? true
@@ -552,14 +538,14 @@
    advisory twins) over `cancel-recovery-signing-tuple`. Fails closed with `:unauthorized-recovery-cancel`."
   [descriptor pending-recovery {:keys [owner-signatures advisory-twin-pubkeys require-pqc-identity?]}]
   (let [owner-ms (:owner-multisig descriptor)
-        owners (dedup-spki-pubkeys (:pubkeys owner-ms))
+        owners (principal/dedup-spki-pubkeys (:pubkeys owner-ms))
         th (long (or (:threshold owner-ms) 1))
-        valid-sigs (circle-quorum-count owners (cancel-recovery-signing-tuple descriptor pending-recovery)
-                                        owner-signatures (or advisory-twin-pubkeys #{})
-                                        {:require-pqc-identity? require-pqc-identity?})]
+        valid-sigs (principal/quorum-threshold-count owners (cancel-recovery-signing-tuple descriptor pending-recovery)
+                                                     owner-signatures (or advisory-twin-pubkeys #{})
+                                                     {:require-pqc-identity? require-pqc-identity?})]
     (cond
-      (not= :pending (:status pending-recovery)) (diag-fail :recovery-not-pending)
-      (or (empty? owners) (< valid-sigs th)) (diag-fail :unauthorized-recovery-cancel {:valid valid-sigs :required th})
+      (not= :pending (:status pending-recovery)) (principal/desc-diag-fail :recovery-not-pending)
+      (or (empty? owners) (< valid-sigs th)) (principal/desc-diag-fail :unauthorized-recovery-cancel {:valid valid-sigs :required th})
       :else {:ok? true :pending-recovery (assoc pending-recovery :status :cancelled) :effects []})))
 
 ;; =============================================================================
@@ -639,24 +625,24 @@
                (:owner-multisig ctx)
                (let [env-ms (normalize-owner-multisig (:owner-multisig envelope))]
                  (when (and env-ms (= (sha256-canon-hex env-ms) (:owner-multisig-commitment envelope))) env-ms)))
-        owners (when (map? ms) (dedup-spki-pubkeys (:pubkeys ms)))
+        owners (when (map? ms) (principal/dedup-spki-pubkeys (:pubkeys ms)))
         th (long (or (when (map? ms) (:threshold ms)) 0))
         valid-sigs (if (and (seq owners) (pos? th))
-                     (circle-quorum-count owners (encrypted-envelope-signing-tuple envelope)
-                                          (:owner-signatures envelope) (or (:advisory-twin-pubkeys ctx) #{}) ctx)
+                     (principal/quorum-threshold-count owners (encrypted-envelope-signing-tuple envelope)
+                                                       (:owner-signatures envelope) (or (:advisory-twin-pubkeys ctx) #{}) ctx)
                      0)
         nh (:nonce-hex envelope)
         ch (:ciphertext-hex envelope)]
     (cond
-      (not= :directory/encrypted-entity-envelope (:bitecho/type envelope)) (diag-fail :invalid-encrypted-envelope-type)
-      (not (and (string? b-path) (re-matches blinded-envelope-path-pattern b-path))) (diag-fail :invalid-blinded-envelope-path {:blinded-path b-path})
-      (and exp-net (not= (str exp-net) (str (:network-uri envelope)))) (diag-fail :network-uri-mismatch)
-      (and exp-gen (not= (str/lower-case (str exp-gen)) (str/lower-case (str (:network-genesis-cid envelope))))) (diag-fail :network-genesis-cid-mismatch)
-      (not (and (string? nh) (re-matches #"(?i)[0-9a-f]{48}" nh))) (diag-fail :invalid-envelope-nonce)
-      (not (and (string? ch) (re-matches #"(?i)[0-9a-f]+" ch))) (diag-fail :invalid-envelope-ciphertext)
-      (contains? (:storage-accounting envelope) :payer-pubkey) (diag-fail :encrypted-envelope-payer-pubkey-leak)
-      (or (empty? owners) (< th 1) (< valid-sigs th)) (diag-fail :insufficient-encrypted-envelope-signatures {:valid valid-sigs :required (if (pos? th) th 1)})
-      :else {:ok? true :cid (descriptor-cid envelope) :blinded-path b-path})))
+      (not= :directory/encrypted-entity-envelope (:bitecho/type envelope)) (principal/desc-diag-fail :invalid-encrypted-envelope-type)
+      (not (and (string? b-path) (re-matches blinded-envelope-path-pattern b-path))) (principal/desc-diag-fail :invalid-blinded-envelope-path {:blinded-path b-path})
+      (and exp-net (not= (str exp-net) (str (:network-uri envelope)))) (principal/desc-diag-fail :network-uri-mismatch)
+      (and exp-gen (not= (str/lower-case (str exp-gen)) (str/lower-case (str (:network-genesis-cid envelope))))) (principal/desc-diag-fail :network-genesis-cid-mismatch)
+      (not (and (string? nh) (re-matches #"(?i)[0-9a-f]{48}" nh))) (principal/desc-diag-fail :invalid-envelope-nonce)
+      (not (and (string? ch) (re-matches #"(?i)[0-9a-f]+" ch))) (principal/desc-diag-fail :invalid-envelope-ciphertext)
+      (contains? (:storage-accounting envelope) :payer-pubkey) (principal/desc-diag-fail :encrypted-envelope-payer-pubkey-leak)
+      (or (empty? owners) (< th 1) (< valid-sigs th)) (principal/desc-diag-fail :insufficient-encrypted-envelope-signatures {:valid valid-sigs :required (if (pos? th) th 1)})
+      :else {:ok? true :cid (principal/descriptor-cid envelope) :blinded-path b-path})))
 
 (defn- decode-canonical-map-exact
   "Decodes `pt` with `fressian/decode-wire-bounded` and verifies exact canonical
@@ -684,7 +670,7 @@
                                              :prev-descriptor-cid :retention-policy
                                              :storage-accounting :visibility])]
       (if-not pt
-        (diag-fail :shared-descriptor-decryption-failed)
+        (principal/desc-diag-fail :shared-descriptor-decryption-failed)
         (if-let [std-decoded (decode-canonical-map-exact pt)]
           {:ok? true
            :descriptor (merge base-fields std-decoded)}
@@ -696,17 +682,15 @@
                  :legacy-salsa20-ctr? true
                  :diagnose {:fx/type :fx/diagnose
                             :reason :circle-legacy-salsa20-ctr-opened}}
-                (diag-fail :shared-descriptor-decryption-failed))
-              (diag-fail :shared-descriptor-decryption-failed))
-            (diag-fail :shared-descriptor-decryption-failed)))))
+                (principal/desc-diag-fail :shared-descriptor-decryption-failed))
+              (principal/desc-diag-fail :shared-descriptor-decryption-failed))
+            (principal/desc-diag-fail :shared-descriptor-decryption-failed)))))
     (catch #?(:clj Throwable :cljs :default) _
-      (diag-fail :shared-descriptor-decryption-failed))))
+      (principal/desc-diag-fail :shared-descriptor-decryption-failed))))
 
 ;; =============================================================================
 ;; 6. In-Band `:root/validator-set-descriptor` & Cold-Root Recovery (Blocker 4)
 ;; =============================================================================
-
-(def validator-set-signing-tuple "Re-export of `bitecho.crypto.principal/validator-set-signing-tuple`." principal/validator-set-signing-tuple)
 
 (defn create-validator-set-descriptor
   "Creates and Root-signs a `:root/validator-set-descriptor` v2."
@@ -733,19 +717,13 @@
                       :retention-policy (:retention-policy fields)
                       :storage-accounting (:storage-accounting fields)}
                (:equivocation-proof fields) (assoc :equivocation-proof (:equivocation-proof fields)))
-        tuple (validator-set-signing-tuple base)
+        tuple (principal/validator-set-signing-tuple base)
         sigs (into (sorted-map)
                    (keep (fn [{:keys [pubkey privkey]}]
                            (when-let [spki (normalize-spki-pubkey pubkey)]
                              [spki (str/lower-case (basalt/bytes->hex (crypto/sign-canonical privkey tuple)))])))
                    root-signers)]
     (assoc base :root-signatures sigs)))
-
-(def verify-equivocation-proof? "Re-export of `bitecho.crypto.principal/verify-equivocation-proof?`." principal/verify-equivocation-proof?)
-
-(def min-validator-activation-lead-epochs "Re-export of `bitecho.crypto.principal/min-validator-activation-lead-epochs`." principal/min-validator-activation-lead-epochs)
-
-(def verify-validator-set-descriptor "Re-export of `bitecho.crypto.principal/verify-validator-set-descriptor`." principal/verify-validator-set-descriptor)
 
 (defn cold-root-recovery-signing-tuple
   "Returns the domain-separated canonical signing tuple for `:cold-root-recovery` bundles."
@@ -782,32 +760,32 @@
   "Verifies a signed `:cold-root-recovery` bundle against Root Association multisig and network/genesis binding."
   [bundle ctx]
   (let [root-ms (:root-owner-multisig ctx)
-        root-pks (dedup-spki-pubkeys (:pubkeys root-ms))
+        root-pks (principal/dedup-spki-pubkeys (:pubkeys root-ms))
         root-th (long (or (:threshold root-ms) 1))
         twin-set (or (:advisory-twin-pubkeys ctx) #{})
         tuple (cold-root-recovery-signing-tuple bundle)
-        valid-sigs (circle-quorum-count root-pks tuple (:root-signatures bundle) twin-set ctx)
-        comm-pks (dedup-spki-pubkeys (map :pubkey (:committee bundle)))]
+        valid-sigs (principal/quorum-threshold-count root-pks tuple (:root-signatures bundle) twin-set ctx)
+        comm-pks (principal/dedup-spki-pubkeys (map :pubkey (:committee bundle)))]
     (cond
       (not= :cold-root-recovery (:bitecho/type bundle))
-      (diag-fail :invalid-cold-root-recovery-type)
+      (principal/desc-diag-fail :invalid-cold-root-recovery-type)
 
       (and (:network-uri ctx) (not= (str (:network-uri ctx)) (str (:network-uri bundle))))
-      (diag-fail :network-uri-mismatch)
+      (principal/desc-diag-fail :network-uri-mismatch)
 
       (and (:network-genesis-cid ctx)
            (not= (str/lower-case (str (:network-genesis-cid ctx)))
                  (str/lower-case (str (:network-genesis-cid bundle)))))
-      (diag-fail :network-genesis-cid-mismatch)
+      (principal/desc-diag-fail :network-genesis-cid-mismatch)
 
       (empty? comm-pks)
-      (diag-fail :empty-recovery-committee)
+      (principal/desc-diag-fail :empty-recovery-committee)
 
       (< valid-sigs root-th)
-      (diag-fail :insufficient-root-signatures {:valid valid-sigs :required root-th})
+      (principal/desc-diag-fail :insufficient-root-signatures {:valid valid-sigs :required root-th})
 
       :else
-      {:ok? true :cid (descriptor-cid bundle) :committee comm-pks})))
+      {:ok? true :cid (principal/descriptor-cid bundle) :committee comm-pks})))
 
 (defn apply-cold-root-recovery
   "Applies a verified Cold-Root Emergency Recovery bundle to state, recording it permanently
@@ -820,7 +798,7 @@
       (not (:ok? v-res)) v-res
 
       (<= rec-seq last-fin)
-      (diag-fail :stale-cold-root-recovery-seq {:recovery-seq rec-seq :last-finalized-epoch last-fin})
+      (principal/desc-diag-fail :stale-cold-root-recovery-seq {:recovery-seq rec-seq :last-finalized-epoch last-fin})
 
       :else
       (let [entry {:committee (:committee v-res)
@@ -845,19 +823,19 @@
   [state expected-cid raw-bytes ctx]
   (let [norm-cid (when (string? expected-cid) (str/lower-case (str/trim expected-cid)))]
     (cond
-      (not (valid-cid-64? norm-cid))
-      (diag-fail :invalid-cold-root-recovery-cid {:cid expected-cid})
+      (not (principal/desc-valid-cid-64? norm-cid))
+      (principal/desc-diag-fail :invalid-cold-root-recovery-cid {:cid expected-cid})
 
       (not (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes))))
-      (diag-fail :cold-root-recovery-bundle-missing {:cid norm-cid})
+      (principal/desc-diag-fail :cold-root-recovery-bundle-missing {:cid norm-cid})
 
       :else
       (let [actual-cid (str/lower-case (basalt/bytes->hex (crypto/sha256 raw-bytes)))]
         (if (not= actual-cid norm-cid)
-          (diag-fail :cold-root-recovery-cid-mismatch {:expected norm-cid :actual actual-cid})
+          (principal/desc-diag-fail :cold-root-recovery-cid-mismatch {:expected norm-cid :actual actual-cid})
           (let [bundle (:value (fressian/decode-wire-bounded raw-bytes :large))]
             (if-not (map? bundle)
-              (diag-fail :cold-root-recovery-decode-failed {:cid norm-cid})
+              (principal/desc-diag-fail :cold-root-recovery-decode-failed {:cid norm-cid})
               (apply-cold-root-recovery state bundle ctx))))))))
 
 ;; =============================================================================
@@ -887,13 +865,13 @@
         locked (long (or (:locked-escrow bridge-state) 0))]
     (cond
       (<= amt 0)
-      (diag-fail :invalid-bridge-amount)
+      (principal/desc-diag-fail :invalid-bridge-amount)
 
       (> next-root root-cap)
-      (diag-fail :bridge-root-cap-exceeded {:target-root target-root :next next-root :cap root-cap})
+      (principal/desc-diag-fail :bridge-root-cap-exceeded {:target-root target-root :next next-root :cap root-cap})
 
       (> total-wrapped locked)
-      (diag-fail :bridge-global-conservation-violated {:total-wrapped total-wrapped :locked locked})
+      (principal/desc-diag-fail :bridge-global-conservation-violated {:total-wrapped total-wrapped :locked locked})
 
       :else
       {:ok? true
@@ -921,13 +899,13 @@
   [config-map]
   (let [body {:schema vcs-gate-config-schema
               :config-seq (long (or (:config-seq config-map) 0))
-              :active-signers (dedup-spki-pubkeys (:active-signers config-map))
-              :w4-ms-signers (dedup-spki-pubkeys (:w4-ms-signers config-map))
-              :revoked-signers (dedup-spki-pubkeys (:revoked-signers config-map))
+              :active-signers (principal/dedup-spki-pubkeys (:active-signers config-map))
+              :w4-ms-signers (principal/dedup-spki-pubkeys (:w4-ms-signers config-map))
+              :revoked-signers (principal/dedup-spki-pubkeys (:revoked-signers config-map))
               :gated-paths (vec (sort (distinct (filter string? (:gated-paths config-map)))))
               :lkg-targets (into (sorted-map)
                                  (map (fn [[p cids]]
-                                        [p (vec (sort (distinct (keep #(when (valid-cid-64? %)
+                                        [p (vec (sort (distinct (keep #(when (principal/desc-valid-cid-64? %)
                                                                          (str/lower-case (str/trim %)))
                                                                       cids))))]))
                                  (or (:lkg-targets config-map) {}))}]
@@ -978,7 +956,7 @@
   {:schema vcs-gate-schema
    :phase :unsynced
    :generation 1
-   :genesis-gate-config-cid (when (valid-cid-64? genesis-gate-config-cid)
+   :genesis-gate-config-cid (when (principal/desc-valid-cid-64? genesis-gate-config-cid)
                               (str/lower-case (str/trim genesis-gate-config-cid)))
    :active-config nil
    :record-table (record/init-record-table)
@@ -1018,7 +996,7 @@
   [ratified-targets lkg-targets]
   (reduce-kv
    (fn [acc path cids]
-     (let [valid-cids (set (keep #(when (valid-cid-64? %) (str/lower-case (str/trim %))) cids))]
+     (let [valid-cids (set (keep #(when (principal/desc-valid-cid-64? %) (str/lower-case (str/trim %))) cids))]
        (if (seq valid-cids)
          (update acc path (fnil into #{}) valid-cids)
          acc)))
@@ -1058,9 +1036,9 @@
         :gate/sync-genesis-config
         (let [cfg (:config ev)
               computed (when (map? cfg) (vcs-gate-config-cid cfg))
-              active-s (dedup-spki-pubkeys (:active-signers cfg))
-              w4-s (dedup-spki-pubkeys (:w4-ms-signers cfg))
-              rev-s (set (dedup-spki-pubkeys (:revoked-signers cfg)))
+              active-s (principal/dedup-spki-pubkeys (:active-signers cfg))
+              w4-s (principal/dedup-spki-pubkeys (:w4-ms-signers cfg))
+              rev-s (set (principal/dedup-spki-pubkeys (:revoked-signers cfg)))
               twins (:advisory-twin-pubkeys s)]
           (cond
             (or (not (map? cfg)) (not= computed (:genesis-gate-config-cid s)))
@@ -1107,9 +1085,9 @@
               (let [next-seq (long raw-next-seq)
                     cur-seq (long (or (:config-seq active-cfg) 0))
                     next-cid (vcs-gate-config-cid next-cfg)
-                    next-active (dedup-spki-pubkeys (:active-signers next-cfg))
-                    next-w4 (dedup-spki-pubkeys (:w4-ms-signers next-cfg))
-                    next-rev (set (dedup-spki-pubkeys (:revoked-signers next-cfg)))
+                    next-active (principal/dedup-spki-pubkeys (:active-signers next-cfg))
+                    next-w4 (principal/dedup-spki-pubkeys (:w4-ms-signers next-cfg))
+                    next-rev (set (principal/dedup-spki-pubkeys (:revoked-signers next-cfg)))
                     cur-rev (:revoked-signers s)
                     twins (:advisory-twin-pubkeys s)
                     rid (:receipt-id rcpt)]
@@ -1181,7 +1159,7 @@
                   active-cfg (:active-config s)
                   cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
                                (long (get-in s [:pointers ptr-path :seq] 0)))
-                  norm-target (when (valid-cid-64? target-cid) (str/lower-case (str/trim target-cid)))
+                  norm-target (when (principal/desc-valid-cid-64? target-cid) (str/lower-case (str/trim target-cid)))
                   gated? (gated-pointer-path? active-cfg ptr-path)
                   rcpt (:receipt ev)
                   rid (:receipt-id rcpt)
@@ -1246,7 +1224,7 @@
                   active-cfg (:active-config s)
                   cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
                                (long (get-in s [:pointers ptr-path :seq] 0)))
-                  norm-rb (when (valid-cid-64? rb-cid) (str/lower-case (str/trim rb-cid)))
+                  norm-rb (when (principal/desc-valid-cid-64? rb-cid) (str/lower-case (str/trim rb-cid)))
                   rcpt (:receipt ev)
                   rid (:receipt-id rcpt)
                   repo (or (:repo ev) "bitecho")
@@ -1284,15 +1262,15 @@
                 (gate-refuse s :stage2-target-cid-mismatch {:path ptr-path :expected norm-rb :actual (vcs-gate-config-cid target-cfg)})
 
                 (and (map? target-cfg)
-                     (let [t-active (dedup-spki-pubkeys (:active-signers target-cfg))
-                           t-w4 (dedup-spki-pubkeys (:w4-ms-signers target-cfg))]
+                     (let [t-active (principal/dedup-spki-pubkeys (:active-signers target-cfg))
+                           t-w4 (principal/dedup-spki-pubkeys (:w4-ms-signers target-cfg))]
                        (or (< (count t-active) 3)
                            (< (count t-w4) 3))))
                 (gate-refuse s :invalid-gate-config {:path ptr-path :reason :insufficient-signers})
 
                 (and (map? target-cfg)
-                     (let [t-active (dedup-spki-pubkeys (:active-signers target-cfg))
-                           t-w4 (dedup-spki-pubkeys (:w4-ms-signers target-cfg))]
+                     (let [t-active (principal/dedup-spki-pubkeys (:active-signers target-cfg))
+                           t-w4 (principal/dedup-spki-pubkeys (:w4-ms-signers target-cfg))]
                        (or (some cur-rev t-active)
                            (some cur-rev t-w4)
                            (some twins t-active)
@@ -1318,8 +1296,8 @@
                              (cond-> (map? target-cfg)
                                (assoc :active-config (assoc target-cfg
                                                             :config-cid (vcs-gate-config-cid target-cfg)
-                                                            :active-signers (dedup-spki-pubkeys (:active-signers target-cfg))
-                                                            :w4-ms-signers (dedup-spki-pubkeys (:w4-ms-signers target-cfg))
+                                                            :active-signers (principal/dedup-spki-pubkeys (:active-signers target-cfg))
+                                                            :w4-ms-signers (principal/dedup-spki-pubkeys (:w4-ms-signers target-cfg))
                                                             :revoked-signers (vec (sort cur-rev)))))
                              (assoc :last-error nil))]
                   [s' (into [{:fx/type :fx/emit :op :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]

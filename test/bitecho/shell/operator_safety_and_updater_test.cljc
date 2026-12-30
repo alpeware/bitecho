@@ -24,7 +24,9 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -662,7 +664,7 @@
   (testing "Gate 5(a): connected mesh peer serves multi-chunk BIP-017a blob -> reassembled bytes match SHA-256 CID with 0 HTTPS requests"
     (let [signer (make-pqc-deploy-signer "bip021-611")
           ;; > 400 KiB payload requiring 3 chunks at 192 KiB/chunk
-          chunk-sz deploy/default-mesh-chunk-size-bytes
+          chunk-sz state-root/default-mesh-chunk-size-bytes
           payload-len (+ (* 2 chunk-sz) 12345)
           payload (fressian/utf8->bytes (apply str (repeat payload-len "A")))
           target-cid (deploy/sha256-hex payload)
@@ -709,7 +711,7 @@
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
           target-cid (deploy/sha256-hex payload)
-          req (deploy/build-mesh-chunk-request target-cid 0 deploy/default-mesh-chunk-size-bytes "req-miss")
+          req (deploy/build-mesh-chunk-request target-cid 0 state-root/default-mesh-chunk-size-bytes "req-miss")
           miss-resp (deploy/serve-mesh-blob-chunk nil req)
           miss-step (deploy/reduce-mesh-chunk-response (deploy/init-mesh-chunk-assembly target-cid) miss-resp)
           bad-resp (deploy/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
@@ -1506,7 +1508,7 @@
   status-safe-map-get-sorted-map-prop 50
   (prop/for-all [sm gen-petnames-sorted-map
                  probe-kw (gen/elements [:foo :bar :petnames :agent-pubkey :missing])]
-                (let [res (status-core/safe-map-get sm probe-kw ::not-found)]
+                (let [res (schema/safe-map-get sm probe-kw ::not-found)]
                   (= ::not-found res))))
 
 (deftest status-rule4-purity-and-full-node-statusz-test

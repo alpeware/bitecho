@@ -61,7 +61,6 @@
 (def ^:private small-bucket-step 256)
 (def ^:private large-bucket-step 1024)
 
-(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
 (def ^:private x25519-spki-prefix-bytes (fressian/hex->bytes pqc/x25519-spki-prefix-hex))
 (def ^:private mlkem768-spki-prefix-bytes (fressian/hex->bytes pqc/mlkem768-spki-prefix-hex))
 
@@ -138,13 +137,13 @@
         (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
 
         (and (= 88 (count raw-s))
-             (str/starts-with? raw-s ed25519-spki-prefix-hex)
+             (str/starts-with? raw-s principal/ed25519-spki-prefix-hex)
              (re-matches #"[0-9a-f]{88}" raw-s))
         raw-s
 
         (and (= 64 (count raw-s))
              (re-matches #"[0-9a-f]{64}" raw-s))
-        (str ed25519-spki-prefix-hex raw-s)
+        (str principal/ed25519-spki-prefix-hex raw-s)
 
         :else nil))))
 
@@ -1676,11 +1675,11 @@
   [pk]
   (when-let [s (normalize-hex-id pk)]
     (cond
-      (= 88 (count s)) (when (and (str/starts-with? s ed25519-spki-prefix-hex)
+      (= 88 (count s)) (when (and (str/starts-with? s principal/ed25519-spki-prefix-hex)
                                   (re-matches #"[0-9a-f]{88}" s))
                          s)
       (= 64 (count s)) (when (re-matches #"[0-9a-f]{64}" s)
-                         (str ed25519-spki-prefix-hex s))
+                         (str principal/ed25519-spki-prefix-hex s))
       (= (* 2 pqc/mldsa65-spki-pk-bytes) (count s))
       (when (and (str/starts-with? s principal/mldsa65-spki-prefix-hex)
                  (re-matches #"[0-9a-f]+" s))

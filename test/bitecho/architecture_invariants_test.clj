@@ -56,7 +56,7 @@
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 239
-   :max-re-export-aliases 363
+   :max-re-export-aliases 85
    :max-diag-writes 512
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 0

@@ -7,6 +7,7 @@
    3. Dynamic Zero-Reset Membership Mode (3 -> 6 -> 5 validators with QC checkpoint catch-up)"
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.economy.puzzle :as puzzle]
@@ -115,8 +116,8 @@
             (throw (ex-info "Missing signer keypair for wire agent event"
                             {:type (:type event) :signer-pub signer-pub})))
         mldsa-signer (mldsa65-signer-for-privkey signer-priv)
-        wrapped (mesh/wrap-agent-event clean-ev signer-pub signer-priv nil
-                                       {:envelope-v2-emit? true :mldsa65-signer mldsa-signer})
+        wrapped (core-mesh/wrap-agent-event clean-ev signer-pub signer-priv nil
+                                            {:envelope-v2-emit? true :mldsa65-signer mldsa-signer})
         wire-bytes (fressian/encode-wire wrapped)
         unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wire-bytes {:current-epoch current-epoch}))]
     (when-not unwrapped
@@ -128,10 +129,10 @@
   "Translates a validator command via `mesh/command->network-event`, encodes to wire bytes
    via `fressian/encode-wire`, and decodes via `fressian/decode-wire` (B-OPUS-D15-3)."
   [sender-hex cmd]
-  (let [targets (mesh/extract-command-target-hexes cmd)]
+  (let [targets (core-mesh/extract-command-target-hexes cmd)]
     (if (empty? targets)
       []
-      (let [net-evt (mesh/command->network-event cmd sender-hex)
+      (let [net-evt (core-mesh/command->network-event cmd sender-hex)
             wire-bytes (fressian/encode-wire net-evt)
             decoded (fressian/decode-wire wire-bytes)]
         (when-not (map? decoded)

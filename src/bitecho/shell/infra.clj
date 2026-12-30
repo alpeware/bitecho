@@ -29,6 +29,7 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.storage.app-release :as app-release]
@@ -200,17 +201,9 @@
   "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
   core-infra/init-shell-state)
 
-(def record-shell-diagnostic
-  "Single-authority alias for `bitecho.core.infra/record-shell-diagnostic` (Wave 23A)."
-  core-infra/record-shell-diagnostic)
-
 (def transition-shell
   "Single-authority alias for `bitecho.core.infra/transition-shell` (Wave 23A)."
   core-infra/transition-shell)
-
-(def shell-status-summary
-  "Single-authority alias for `bitecho.core.infra/shell-status-summary` (Wave 23A)."
-  core-infra/shell-status-summary)
 
 (defn- default-shell-diagnose!
   [eff]
@@ -359,9 +352,6 @@
 
     :else nil))
 
-(def ^:private normalize-http-chain-state-snapshot
-  relay/normalize-verified-chain-state-snapshot)
-
 (defn- fetch-jvm-peer-http-snapshot!
   [node target-pubkey nonce]
   (let [{:keys [ip http-port accountz-port]} (server-shared/resolve-peer-http-snapshot-target node)
@@ -377,7 +367,7 @@
             (try (server-shared/extract-first-verified-snapshot (get (json/read-str body) "snapshots" [])) (catch Exception _ nil))))
         (when (and ip accountz-port target-pubkey)
           (when-let [body (http-get-200 (str "http://" ip ":" accountz-port "/accountz?pubkey=" (enc target-pubkey) "&nonce=" (enc (or nonce ""))) 1000)]
-            (try (normalize-http-chain-state-snapshot (:snapshot (edn/read-string body))) (catch Exception _ nil)))))))
+            (try (relay/normalize-verified-chain-state-snapshot (:snapshot (edn/read-string body))) (catch Exception _ nil)))))))
 
 (defn fetch-validator-chain-state-snapshots!
   "Queries validator nodes in parallel for chain-state snapshots for target-pubkey.
@@ -545,7 +535,7 @@
     (let [root-atom (:runtime-root-atom rt)
           writer-atom (:pointer-writer-atom rt)
           step-writer! (cond
-                         root-atom #(server-shared/step-atom-in! root-atom [:pointer-writer] %)
+                         root-atom #(rt-adapter/step-atom-in! root-atom [:pointer-writer] %)
                          writer-atom #(server-shared/step-atom-pair! writer-atom %)
                          :else nil)
           sub-snap @(:subnet-atom rt)
@@ -1054,7 +1044,7 @@
 (defn runtime-status
   "Returns unified shell lifecycle + Subnet diagnostics summary."
   [rt]
-  (let [sh (shell-status-summary @(:shell-atom rt))
+  (let [sh (core-infra/shell-status-summary @(:shell-atom rt))
         sub @(:subnet-atom rt)]
     (assoc sh
            :subnet-id (:subnet-id sub)

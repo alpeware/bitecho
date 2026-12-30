@@ -15,7 +15,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
-            [bitecho.memento.constants :as mc]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
             [bitecho.runtime :as bip048-rt]
@@ -24,6 +23,7 @@
             [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
@@ -225,9 +225,9 @@
     (if (empty? open-peers)
       {:ok? false :reason :mesh-disconnected}
       (let [gen (schema/long0 (:generation eff) 1)
-            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
-            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
-            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
             total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
             deadline-ms (+ (System/currentTimeMillis) total-ms)]
         (loop [rem-peers open-peers
@@ -288,7 +288,7 @@
    heap allocation; BIP-022 Stage D.1)."
   [state-dir cid offset length]
   (let [off (schema/long0 offset)
-        req-len (max 1 (min deploy/default-mesh-chunk-size-bytes (schema/long0 length deploy/default-mesh-chunk-size-bytes)))
+        req-len (max 1 (min state-root/default-mesh-chunk-size-bytes (schema/long0 length state-root/default-mesh-chunk-size-bytes)))
         f (when (and state-dir cid) (blob-fs/blob-file state-dir cid))]
     (cond
       (or (nil? f) (not (.exists f)))
@@ -335,31 +335,7 @@
 ;; Pure Mesh Protocol, Connection SM & Initialization Aliases (-> core/mesh.cljc)
 ;; ---------------------------------------------------------------------------
 
-(def command->network-event "Alias for `core-mesh/command->network-event`." core-mesh/command->network-event)
-(def extract-command-target-hexes "Alias for `core-mesh/extract-command-target-hexes`." core-mesh/extract-command-target-hexes)
-(def allowed-agent-events "Alias for `core-mesh/allowed-agent-events`." core-mesh/allowed-agent-events)
-(def canonicalize-for-signing "Alias for `core-mesh/canonicalize-for-signing`." core-mesh/canonicalize-for-signing)
-(def agent-event-signing-bytes "Alias for `core-mesh/agent-event-signing-bytes`." core-mesh/agent-event-signing-bytes)
-(def current-wire-version "Alias for `core-mesh/current-wire-version`." core-mesh/current-wire-version)
-(def min-supported-wire-version "Alias for `core-mesh/min-supported-wire-version`." core-mesh/min-supported-wire-version)
-(def max-supported-wire-version "Alias for `core-mesh/max-supported-wire-version`." core-mesh/max-supported-wire-version)
-(def rolling-upgrade-compatible? "Alias for `core-mesh/rolling-upgrade-compatible?`." core-mesh/rolling-upgrade-compatible?)
-(def valid-agent-envelope-version? "Alias for `core-mesh/valid-agent-envelope-version?`." core-mesh/valid-agent-envelope-version?)
-(def current-wire-format "Alias for `core-mesh/current-wire-format`." core-mesh/current-wire-format)
-(def supported-wire-formats "Alias for `core-mesh/supported-wire-formats`." core-mesh/supported-wire-formats)
-(def reserved-wire-formats "Alias for `core-mesh/reserved-wire-formats`." core-mesh/reserved-wire-formats)
-(def valid-agent-envelope-format? "Alias for `core-mesh/valid-agent-envelope-format?`." core-mesh/valid-agent-envelope-format?)
-(def wrap-agent-event "Alias for `core-mesh/wrap-agent-event`." core-mesh/wrap-agent-event)
-(def build-initial-node-state "Alias for `core-mesh/build-initial-node-state`." core-mesh/build-initial-node-state)
 (def rebind-restored-state "Alias for `core-mesh/rebind-restored-state`." core-mesh/rebind-restored-state)
-(def validate-contagion-config "Alias for `core-mesh/validate-contagion-config`." core-mesh/validate-contagion-config)
-(def validate-node-config "Alias for `core-mesh/validate-node-config`." core-mesh/validate-node-config)
-(def conn-channel-id "Alias for `core-mesh/conn-channel-id`." core-mesh/conn-channel-id)
-(def conn-last-rx-at "Alias for `core-mesh/conn-last-rx-at`." core-mesh/conn-last-rx-at)
-(def conn-sent-msg-ids "Alias for `core-mesh/conn-sent-msg-ids`." core-mesh/conn-sent-msg-ids)
-(def init-mesh-conn-state "Alias for `core-mesh/init-mesh-conn-state`." core-mesh/init-mesh-conn-state)
-(def anon-conn-key? "Alias for `core-mesh/anon-conn-key?`." core-mesh/anon-conn-key?)
-(def push-mesh-diagnostic "Alias for `core-mesh/push-mesh-diagnostic`." core-mesh/push-mesh-diagnostic)
 
 (defn record-ignored-stale-rpc!
   "Records a counted `:ignored-stale` diagnostic on the connection entry in `agent-conns`
@@ -374,14 +350,12 @@
       (get (swap! agent-conns
                   (fn [m]
                     (let [cur (or (get m conn-key)
-                                  (init-mesh-conn-state {:now-ms (System/currentTimeMillis)}))]
+                                  (core-mesh/init-mesh-conn-state {:now-ms (System/currentTimeMillis)}))]
                       (assoc m conn-key
                              (-> cur
                                  (update :ignored-stale inc0)
-                                 (push-mesh-diagnostic eff))))))
+                                 (core-mesh/push-mesh-diagnostic eff))))))
            conn-key))))
-
-(def transition-mesh-conn "Alias for `core-mesh/transition-mesh-conn`." core-mesh/transition-mesh-conn)
 
 (defn default-mesh-conn-diagnose!
   "Default non-silent diagnostic sink for `execute-mesh-conn-effects!` (Rule 5 / Slice P6-A):
@@ -393,7 +367,7 @@
            (fn [st]
              (update st :conn-diagnostics
                      (fn [cur]
-                       (push-mesh-diagnostic (or cur {}) diag)))))
+                       (core-mesh/push-mesh-diagnostic (or cur {}) diag)))))
     (log-mesh-error (str "Mesh conn diagnostic: " (pr-str diag)) nil)
     diag))
 
@@ -421,8 +395,6 @@
   (fn
     ([effects] (kernel-exec/exec-conn-effects! effects (jvm-mesh-conn-exec-opts nil)))
     ([effects opts] (kernel-exec/exec-conn-effects! effects (jvm-mesh-conn-exec-opts opts)))))
-
-(def prune-closed-conn-tombstones "Alias for `core-mesh/prune-closed-conn-tombstones`." core-mesh/prune-closed-conn-tombstones)
 
 (defn apply-mesh-conn-event!
   "Atomically transitions an entry in a connections atom (peer-conns or agent-conns)
@@ -487,8 +459,6 @@
                         (doseq [diag diags]
                           (log-mesh-error (str "Agent conn idle reaped: " (pr-str diag)) nil)))})))
 
-(def rebind-agent-conn-sender "Alias for `core-mesh/rebind-agent-conn-sender`." core-mesh/rebind-agent-conn-sender)
-
 (defn apply-agent-sender-rebind!
   "Atomically moves an agent connection from anon-key to sender-hex,
    executing any close-node effects outside swap!."
@@ -510,9 +480,6 @@
    (core-mesh/mesh-conn-diagnostics-summary peer-conns-map {} {:node-dtls-info-fn node-dtls-info}))
   ([peer-conns-map agent-conns-map]
    (core-mesh/mesh-conn-diagnostics-summary peer-conns-map agent-conns-map {:node-dtls-info-fn node-dtls-info})))
-
-(def render-statusz "Alias for `core-mesh/render-statusz`." core-mesh/render-statusz)
-(def parse-statusz-line "Alias for `core-mesh/parse-statusz-line`." core-mesh/parse-statusz-line)
 
 (defn evaluate-cluster-convergence
   "Pure function evaluating consensus, burn window, and soak convergence across cluster node snapshots.
@@ -542,7 +509,7 @@
           (into {}
                 (map (fn [[nid snap]]
                        (let [raw-st (:statusz snap)
-                             st-map (if (string? raw-st) (parse-statusz-line raw-st) (or raw-st {}))
+                             st-map (if (string? raw-st) (core-mesh/parse-statusz-line raw-st) (or raw-st {}))
                              fin-epoch (schema/long0 (or (:finalized_epoch st-map) (get-in snap [:burnsz :anchor-epoch])))
                              streamlet-fin (schema/long0 (:finalized st-map) fin-epoch)
                              curr-epoch (schema/long0 (:epoch st-map) fin-epoch)]
@@ -630,7 +597,7 @@
           (if (or (some :connz snaps) (true? (:require-wire-version? opts)))
             (if (< (count wire-versions) n-snaps)
               [:unknown false]
-              (if (every? (fn [v1] (every? #(rolling-upgrade-compatible? v1 %) wire-versions)) wire-versions)
+              (if (every? (fn [v1] (every? #(config/rolling-upgrade-compatible? v1 %) wire-versions)) wire-versions)
                 [:converged true]
                 [:diverged false]))
             [:unknown true])
@@ -712,9 +679,9 @@
                 (let [st (cur-st)
                       connected (if (= transport :in-memory)
                                   (max 0 (dec (count (:in-memory-bus @in-mem-bus))))
-                                  (count (filter #(some? (conn-channel-id (val %))) (when peer-conns @peer-conns))))
+                                  (count (filter #(some? (core-mesh/conn-channel-id (val %))) (when peer-conns @peer-conns))))
                       {:keys [heap-used-bytes direct-buffer-bytes direct-buffer-count]} (sample-jvm-memory-telemetry)]
-                  [200 (str (str/trim-newline (render-statusz st connected total-peers (cur-diag)))
+                  [200 (str (str/trim-newline (core-mesh/render-statusz st connected total-peers (cur-diag)))
                             " jvm_heap_used=" heap-used-bytes
                             " jvm_direct_buf_bytes=" direct-buffer-bytes
                             " jvm_direct_buf_count=" direct-buffer-count "\n")])
@@ -845,8 +812,6 @@
                           TimeUnit/MILLISECONDS)
     executor))
 
-(def ensure-fressian-wire-bytes "Alias for `core-mesh/ensure-fressian-wire-bytes`." core-mesh/ensure-fressian-wire-bytes)
-
 (defn set-active-subnet-policies!
   "Sets the active server-side `:subnet-policies` map enforced by JVM mesh DC ingress,
    gossip fanout, and replay (`lumen-0176`, BIP B Flip #3 parity with Node `full_node_main.cljs`)."
@@ -892,7 +857,7 @@
   (server-shared/dispatch-relay-agent-forward!
    agent-conns eff
    {:plan? true
-    :channel-id-fn conn-channel-id
+    :channel-id-fn core-mesh/conn-channel-id
     :send-node! api/send!
     :record-sent! record-bounded-sent-msg-id!
     :on-send-failed! (fn [acs pk err]
@@ -905,9 +870,9 @@
     (async/go-loop []
       (when-let [cmd (async/<! (:net-out shell-node))]
         (try
-          (let [targets (extract-command-target-hexes cmd)
+          (let [targets (core-mesh/extract-command-target-hexes cmd)
                 sender-hex (:pubkey-hex identity)
-                evt (command->network-event cmd sender-hex)
+                evt (core-mesh/command->network-event cmd sender-hex)
                 frozen (fressian/encode-wire evt)]
             (if (= transport :in-memory)
               (doseq [target targets]
@@ -1006,7 +971,7 @@
                                 :done-promise done-prom
                                 :target-count (count open-conns)})
          (try
-           (server-shared/send-peer-chain-state-queries! open-conns payload api/send! conn-channel-id)
+           (server-shared/send-peer-chain-state-queries! open-conns payload api/send! core-mesh/conn-channel-id)
            (deref done-prom (schema/long0 timeout-ms 800) false)
            (or (get-in @w-atom [k :snapshots]) [])
            (finally
@@ -1079,7 +1044,7 @@
                                     (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
                                       (try (api/send! agent-node (fressian/encode-wire snapshot) cid)
                                            (catch Exception e (log-mesh-error "Failed to send chain-state-snapshot to agent" e))))
-                                    (when (anon-conn-key? @conn-key)
+                                    (when (core-mesh/anon-conn-key? @conn-key)
                                       (when agent-conns
                                         (apply-mesh-conn-event! agent-conns @conn-key
                                                                 {:type :on-close :generation @node-gen :node agent-node}))
@@ -1094,7 +1059,7 @@
                             (async/put! (:network-in shell-node) unwrapped)
                             (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
                               (forward-gossip-to-agents! agent-conns payload (:sender unwrapped))))
-     :channel-id-fn conn-channel-id})))
+     :channel-id-fn core-mesh/conn-channel-id})))
 
 (defn- ensure-jvm-defense-state!
   "Initializes single-authority `:defense-state` (with CSPRNG 32B `:cookie-secret`) inside
@@ -1139,10 +1104,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Transparent Go-Loop Shell Node (Inlined from bitecho.shell.core)
 ;; ---------------------------------------------------------------------------
-
-(def is-network-command? "Alias for `core-mesh/is-network-command?`." core-mesh/is-network-command?)
-(def allowed-network-events "Alias for `core-mesh/allowed-network-events`." core-mesh/allowed-network-events)
-(def ^:private valid-network-event? "Alias for `core-mesh/valid-network-event?`." core-mesh/valid-network-event?)
 
 (defn- voted-floor-path
   [state-dir node-id]
@@ -1246,7 +1207,7 @@
            (cond
              (= port stop-ch) nil
              (nil? val) (recur)
-             (and (= port network-in) (not (valid-network-event? val)))
+             (and (= port network-in) (not (core-mesh/valid-network-event? val)))
              (do (swap! state-atom update-in [:durable :chain :dropped-network-events-count] inc0) (recur))
              (and (= port events-in) (= (:type val) :query-state))
              (do (async/put! (:reply-chan val) (kernel/chain-state @state-atom)) (recur))
@@ -1298,7 +1259,7 @@
                       state-atom #(bip048-rt/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
                       {:max-depth 32 :persist-barrier-fn (when persist? run-barrier!)
                        :on-barrier-rollback! rollback! :on-diagnose! default-mesh-conn-diagnose!
-                       :default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)})]
+                       :default-handler #(async/put! (if (core-mesh/is-network-command? %) net-out events-in) %)})]
                (when (and persist? (not (realized? barrier-ran)) (not (realized? stopped-flag))
                           (= (:event-errors-count prev-st) (:event-errors-count (kernel/chain-state @state-atom))))
                  (let [bres (run-barrier!)]
@@ -1364,7 +1325,7 @@
                           (load-latest-epoch-snapshot state-subdir node-id legacy-snap-name))
          initial-state (cond-> (if loaded-state
                                  (rebind-restored-state loaded-state config identity)
-                                 (build-initial-node-state config identity))
+                                 (core-mesh/build-initial-node-state config identity))
                          loaded-floor (bip048-rt/merge-voted-floor-into-state loaded-floor))
          shell-node (start-node initial-state (str (io/file state-subdir legacy-snap-name))
                                 {:persist? persist?
@@ -1400,7 +1361,7 @@
                                    #(when-let [u (if (map? %) (:ufrag %) %)]
                                       (record-mesh-cas-swap!
                                        cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
-                                       (fn [m] (server-shared/dissoc-peer-ice-pwd m u)))))
+                                       (fn [m] (rt-adapter/dissoc-peer-ice-pwd m u)))))
                               (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
                                    #(when % (try (deliver % nil) (catch Exception _ nil))))
                               (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
@@ -1444,7 +1405,7 @@
         n (fressian/count-bytes bs)]
     (cond
       (= n 32) bs
-      (= n der-len) (mc/slice-bytes bs off 32)
+      (= n der-len) (fressian/slice-bytes-len bs off 32)
       :else (throw (ex-info (str "Unsupported Ed25519 " label " key length") {:length n})))))
 
 (defn extract-ed25519-seed32

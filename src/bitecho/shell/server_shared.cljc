@@ -35,6 +35,7 @@
             [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
+            [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
@@ -57,9 +58,7 @@
 (def ^:private inc0 (fnil inc 0))
 (def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
 (def init-atom-cursor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/init-atom-cursor!)
-(def make-io-cell "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-io-cell)
 (def step-atom-pair! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-pair!)
-(def step-atom-in! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-in!)
 
 ;; =============================================================================
 ;; 2. Pure HTTP Header Scanner & Relay Replication Auth
@@ -195,9 +194,7 @@
         (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
                         {:error :service-gateway-wal-invalid-state-dir
                          :state-dir state-dir})))
-      (apply str (map #(str (pr-str (service-gw/hex-normalize-proof %)) "\n") wal-recs)))))
-
-(declare identity->server-mldsa65-signer)
+      (apply str (map #(str (pr-str (pipeline/hex-normalize-proof %)) "\n") wal-recs)))))
 
 (defn validate-and-init-native-datalog-gateway
   "Pure/Sans-IO BIP-057 Phase 3 + Slice P7-B gateway policy & key validation + pipeline state
@@ -213,7 +210,7 @@
                 (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
                                 {:error :service-gateway-invalid-state-dir
                                  :state-dir raw-sd})))
-            pqc-signer (identity->server-mldsa65-signer ident)
+            pqc-signer (rt-adapter/identity->server-mldsa65-signer ident)
             pqc-pid (when (and pqc-signer (schema/non-blank-str? (:principal-id pqc-signer)))
                       (:principal-id pqc-signer))
             prov-pk (or pqc-pid (:pubkey-hex ident) (:pubkey ident))
@@ -551,10 +548,6 @@
                   :had-timer? (some? tid)}]
                 [])}))
 
-(def execute-mesh-conn-effects!
-  "Cross-platform runner for mesh connection transition effects (re-exported from `bitecho.shell.kernel-exec`)."
-  kernel-exec/exec-conn-effects!)
-
 (defn resolve-cid-blob!
   "Cross-platform immutable CID blob resolver (fail-closed `:subnet/denied-cids`, hot RAM, cold disk hydration)."
   [rt cid now-ms {:keys [get-hot-fn fetch-cold-fn file-entry-fn]}]
@@ -599,7 +592,7 @@
     {:service-gateway-atom (make-atom-fn gw-st)
      :service-gateway-sign-fn (if pqc-signer
                                 (let [s (assoc pqc-signer :context :tx)]
-                                  #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof))
+                                  #(some-> (principal/sign-principal-proof s %) :proof pipeline/hex-normalize-proof))
                                 (fn [msg-bytes] (crypto/sign prov-sk msg-bytes)))
      :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
      :boot-diagnostics (:boot-diagnostics gw-st)
@@ -1816,8 +1809,6 @@
 
 (def ^:private max-server-env2-peer-caps 4096)
 
-(def identity->server-mldsa65-signer "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/identity->server-mldsa65-signer)
-
 (defn init-server-env2-metrics
   "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map."
   []
@@ -1974,11 +1965,6 @@
                                       (when-let [d (get-in cfg [:domains :defense])] (when (map? d) d)))
       :cookie-secret cookie-secret})))
 
-(def resolve-server-cell-shadow-policy
-  "Wave 50 / BIP-065 Wave 2A: Resolves effective full-node `--cell-shadow-mode` policy from `config`
-   (`CLI > :domains :cell-shadow / :cell-shadow > :active-cutover`), failing closed on held modes."
-  cell-shadow/resolve-config-cell-shadow-policy)
-
 (defn apply-pre-auth-cookie-policy-to-defense-state
   "Merges resolved `:pre-auth-cookie-enforce?` and `:pre-auth-cookie-force?` into `defense-state`."
   [defense-state policy]
@@ -2125,7 +2111,7 @@
   [{:keys [rt live-state cfg identity peer-id peer-supports-v2? env2-metrics net-uri epoch skip-wire-bytes?]}]
   (let [pol (core-infra/resolve-full-node-effective-env2-policy rt live-state cfg)
         emit? (if (contains? pol :envelope-v2-emit?) (boolean (:envelope-v2-emit? pol)) true)
-        signer (when emit? (identity->server-mldsa65-signer (or identity rt)))
+        signer (when emit? (rt-adapter/identity->server-mldsa65-signer (or identity rt)))
         caps (or (:env2-peer-caps env2-metrics) {})
         eff-cfg (or cfg rt)
         eff-peer-id (resolve-server-destination-peer-id peer-id eff-cfg live-state env2-metrics)
@@ -2586,7 +2572,7 @@
       (if (:handled? rpc-out)
         (if (:enqueue-poll? rpc-out)
           (let [rpc-res (:rpc-res rpc-out)
-                norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
+                norm-sender (schema/normalize-ed25519-pubkey-hex (:sender rpc-out))]
             (swap! relay-atom
                    (fn [st]
                      (:state (relay/enqueue-rpc-res-item st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
@@ -2947,9 +2933,6 @@
             (on-wake-waiters! recip broadcast?)))))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
-(def acquire-serve-lock! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/acquire-serve-lock!)
-(def release-serve-lock! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/release-serve-lock!)
-(def dissoc-peer-ice-pwd "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/dissoc-peer-ice-pwd)
 #?(:cljs
    (do
      (def attach-node-http-byte-response-handlers! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/attach-node-http-byte-response-handlers!)
@@ -3230,7 +3213,7 @@
     (let [peer-hex (:pubkey peer-cfg)
           raw-fp (:fingerprint peer-cfg)
           peer-fp (when (core-mesh/verify-peer-fingerprint? raw-fp raw-fp)
-                    (core-mesh/normalize-fingerprint raw-fp))
+                    (env2/normalize-fingerprint raw-fp))
           {:keys [node-id identity node-idx nodes-cfg peer-conns agent-conns]} ctx
           local-fp (:fingerprint identity)
           local-ice (or (:ice-creds identity)
@@ -3372,7 +3355,7 @@
                                    (let [st (get-state-map)
                                          n (or (:nonce ev) "")
                                          resp (when (and (map? st) (seq st))
-                                                (core-mesh/build-signed-ledger-sync-response st identity n))
+                                                (sm/build-signed-ledger-sync-response st identity n))
                                          cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
                                      (when (and (map? resp) (string? (:signature resp)))
                                        (api/send! node (encode-peer-mesh-frame resp {:net-uri net-uri}) cid)))
@@ -3478,7 +3461,7 @@
                                        (when (and (map? v) (= (:node v) agent-node))
                                          [k v]))
                                      @agent-conns)))
-                fallback-cell (make-io-cell
+                fallback-cell (rt-adapter/make-io-cell
                                {:conn-key init-key :node-gen init-gen :first-frame-seen? false})
                 read-key #(or (first (find-entry)) (:conn-key @fallback-cell))
                 read-gen #(long (or (:generation (second (find-entry))) (:node-gen @fallback-cell)))

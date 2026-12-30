@@ -78,8 +78,8 @@
                               :treasury-privkey (:private faucet-kp)})
                       f-st1 (:state (faucet/register-faucet-invite f-st0 {:invite-code invite-code :expires-epoch 1000}))
                       ch-res (faucet/issue-faucet-challenge f-st1 {:network-uri net-uri} 1000)
-                      nonce (faucet/extract-challenge-nonce {"challenge" {"nonce" (or (get-in ch-res [:challenge :nonce]) (:nonce ch-res))}})
-                      req-res (faucet/build-spend-dac-claim-request
+                      nonce (hub-sync/extract-challenge-nonce {"challenge" {"nonce" (or (get-in ch-res [:challenge :nonce]) (:nonce ch-res))}})
+                      req-res (hub-sync/build-spend-dac-claim-request
                                {:holder-privkey (:private holder-kp)
                                 :holder-pubkey holder-pk
                                 :network-uri net-uri
@@ -117,7 +117,7 @@
                             :blank-nonce (assoc base :nonce "")
                             :nil-privkey (assoc base :holder-privkey nil)
                             :bad-pubkey (assoc base :holder-pubkey "not-a-pubkey"))
-                      res (faucet/build-spend-dac-claim-request req)]
+                      res (hub-sync/build-spend-dac-claim-request req)]
                   (and (false? (:ok? res))
                        (keyword? (:error res))
                        (some #(= :fx/diagnose (:fx/type %)) (:effects res))))))

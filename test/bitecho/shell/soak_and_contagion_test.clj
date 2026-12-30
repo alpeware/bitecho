@@ -8,6 +8,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
@@ -23,6 +24,7 @@
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.shell.upnp :as upnp]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -1011,7 +1013,7 @@
                                 :consent-round-cid consent-cid
                                 :committee (mapv :spki v1-kps)})
                         [{:pubkey (:spki root-kp) :privkey (:private root-kp)}])
-            v-short (circle/verify-validator-set-descriptor
+            v-short (principal/verify-validator-set-descriptor
                      desc-short
                      {:root-owner-multisig root-ms
                       :network-uri net-uri
@@ -1040,7 +1042,7 @@
                                 :committee (mapv :spki (subvec v0-kps 0 5))
                                 :equivocation-proof equiv-proof})
                         [{:pubkey (:spki root-kp) :privkey (:private root-kp)}])
-            v-equiv (circle/verify-validator-set-descriptor
+            v-equiv (principal/verify-validator-set-descriptor
                      desc-equiv
                      {:root-owner-multisig root-ms
                       :network-uri net-uri
@@ -1402,7 +1404,7 @@
                          :epoch-length-ms tick-ms}
               :cluster {:validators (mapv :pubkey (vals nodes-map))
                         :nodes nodes-map}}
-         st (mesh/build-initial-node-state cfg ident)
+         st (core-mesh/build-initial-node-state cfg ident)
          pcfg (:config st)
          ;; Also test rebind-restored-state upgrading a legacy E=2 snapshot when 6 validators are configured
          legacy-st (assoc st :config (merge pcfg (select-keys config/devnet-config
@@ -1445,7 +1447,7 @@
          peers (mapv (fn [e] (basalt/make-peer (:ip e) (:port e) (basalt/hex->bytes (:pubkey e)))) peer-entries)
          m-cfg (assoc config/mainnet-config
                       :genesis-ledger {self-pk (account/map->AccountState {:balance 100000 :seq 0 :deps []})})
-         val-check (mesh/validate-contagion-config m-cfg all-pks)
+         val-check (core-mesh/validate-contagion-config m-cfg all-pks)
          st0 (-> (sm/init-state peers self-pk m-cfg)
                  (assoc :node-private-key self-sk
                         :global-echo-sample (set peer-pks)
@@ -1497,8 +1499,8 @@
   prop-shared-http-client-single-selector-manager 50
   (prop/for-all
    [batch-size (gen/choose 2 4)]
-   (let [c1 (http/default-http-client)
-         c2 (http/default-http-client)
+   (let [c1 (upnp/default-http-client)
+         c2 (upnp/default-http-client)
          c3 (light-shell/default-http-client)
          c4 (acme/create-http-client)
          c5 (acme/create-http-client)

@@ -24,13 +24,12 @@
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
-(def ^:private long0 state-root/long0)
-(def ^:private valid-long? state-root/valid-long?)
 
 ;; =============================================================================
 ;; 0. Shared Pure Helpers & Ratified Monte Carlo v2.1 Theta* (P-DEPLOY-9)
@@ -40,17 +39,11 @@
   "Selected Monte Carlo Tokenomics v2.1 Pareto-optimal parameter vector (`BIP-009` / `P-DEPLOY-9`)."
   config/ratified-theta-star)
 
-(def ratified-theta-star-metrics
-  "Recorded Monte Carlo v2.1 Pareto frontier metrics for `ratified-theta-star`."
-  config/ratified-theta-star-metrics)
-
 (def genesis-prev-hash
   "Canonical 64-zero hex prev-hash for the first record in a hash-chained audit trail."
   "0000000000000000000000000000000000000000000000000000000000000000")
 
-(def ^:private normalize-hex state-root/normalize-hex)
-(def ^:private valid-cid-64? chunk-const/cid64?)
-(def sha256-hex "Re-export of `bitecho.state.root/sha256-hex`." state-root/sha256-hex)
+(def sha256-hex "Re-export of `bitecho.state.root/sha256-hex`." crypto/sha256-hex)
 
 (defn- math-ceil
   [n]
@@ -65,9 +58,9 @@
   "Returns the canonical vector signed and hashed for an audit record."
   [{:keys [seq epoch timestamp-ms event-type prev-hash payload signer]}]
   ["bitecho-deploy-audit-v1"
-   (long0 seq)
-   (long0 epoch)
-   (long0 timestamp-ms)
+   (schema/long0 seq)
+   (schema/long0 epoch)
+   (schema/long0 timestamp-ms)
    (if (keyword? event-type) (name event-type) (str event-type))
    (str (or prev-hash genesis-prev-hash))
    (or payload {})
@@ -76,11 +69,11 @@
 (defn make-audit-record
   "Constructs a signed (when `privkey` is provided) hash-chained deployment audit record."
   [{:keys [seq epoch timestamp-ms event-type prev-hash payload signer privkey]}]
-  (let [norm-prev (or (normalize-hex prev-hash) genesis-prev-hash)
-        norm-signer (or (normalize-hex signer) "system")
+  (let [norm-prev (or (schema/normalize-hex prev-hash) genesis-prev-hash)
+        norm-signer (or (schema/normalize-hex signer) "system")
         base {:seq (long (or seq 1))
-              :epoch (long0 epoch)
-              :timestamp-ms (long (or timestamp-ms (* (long0 epoch) 10000)))
+              :epoch (schema/long0 epoch)
+              :timestamp-ms (long (or timestamp-ms (* (schema/long0 epoch) 10000)))
               :event-type (keyword event-type)
               :prev-hash norm-prev
               :payload (or payload {})
@@ -100,7 +93,7 @@
   [state {:keys [epoch timestamp-ms event-type payload signer privkey]}]
   (let [trail (vec (or (:audit-trail state) []))
         last-rec (peek trail)
-        next-seq (inc (long0 (:seq last-rec)))
+        next-seq (inc (schema/long0 (:seq last-rec)))
         prev-hash (or (:record-hash last-rec) genesis-prev-hash)
         eff-epoch (long (or epoch (:epoch state) 0))
         rec (make-audit-record {:seq next-seq
@@ -165,7 +158,7 @@
    `audit-records` and reconstructs the exact `:active-code-cid`, `:active-config-hash`,
    `:authorizing-bip-cid`, and `:stage` status of every node at `query-epoch` from audit records alone."
   [audit-records query-epoch]
-  (let [q-ep (long0 query-epoch)]
+  (let [q-ep (schema/long0 query-epoch)]
     (loop [rem-recs (vec audit-records)
            expected-prev genesis-prev-hash
            expected-seq 1
@@ -186,7 +179,7 @@
               seq-ok? (= expected-seq (long (or (:seq rec) -1)))
               next-chain-valid? (and chain-valid? seq-ok? (:prev-ok? v) (:hash-ok? v))
               next-sigs-valid? (and sigs-valid? (:sig-ok? v))
-              rec-ep (long0 (:epoch rec))
+              rec-ep (schema/long0 (:epoch rec))
               apply-to-view? (<= rec-ep q-ep)
               ev-type (:event-type rec)
               p (:payload rec)
@@ -259,18 +252,7 @@
 
 (def canonical-config-pointer-map "Re-export of `bitecho.state.root/canonical-config-pointer-map`." state-root/canonical-config-pointer-map)
 (def canonical-config-pointer-signing-payload "Re-export of `bitecho.state.root/canonical-config-pointer-signing-payload`." state-root/canonical-config-pointer-signing-payload)
-(def sign-config-pointer "Re-export of `bitecho.state.root/sign-config-pointer`." state-root/sign-config-pointer)
-(def safe-long "Re-export of `bitecho.state.root/safe-long`." state-root/safe-long)
-(def default-max-config-seq-floor-jump "Re-export of `bitecho.state.root/default-max-config-seq-floor-jump`." state-root/default-max-config-seq-floor-jump)
-(def deploy-channel-for-state "Re-export of `bitecho.state.root/deploy-channel-for-state`." state-root/deploy-channel-for-state)
-(def required-deploy-threshold "Re-export of `bitecho.state.root/required-deploy-threshold`." state-root/required-deploy-threshold)
-(def canonical-crl-signing-payload "Re-export of `bitecho.state.root/canonical-crl-signing-payload`." state-root/canonical-crl-signing-payload)
-(def verify-deploy-proof-or-sig "Re-export of `bitecho.state.root/verify-deploy-proof-or-sig`." state-root/verify-deploy-proof-or-sig)
-(def effective-revoked-authorities "Re-export of `bitecho.state.root/effective-revoked-authorities`." state-root/effective-revoked-authorities)
 (def verify-config-pointer "Re-export of `bitecho.state.root/verify-config-pointer`." state-root/verify-config-pointer)
-(def apply-deploy-authority-crl "Re-export of `bitecho.state.root/apply-deploy-authority-crl`." state-root/apply-deploy-authority-crl)
-(def extract-persisted-updater-policy "Re-export of `bitecho.state.root/extract-persisted-updater-policy`." state-root/extract-persisted-updater-policy)
-(def parse-persisted-updater-policy "Re-export of `bitecho.state.root/parse-persisted-updater-policy`." state-root/parse-persisted-updater-policy)
 (def bip058-devnet-cutover-economy-keys
   "Exact ratified BIP-058 §3-§5 equilibrium parameter keys promoted on zero-reset devnet cutover
    (Wave 16A). Never includes genesis supply caps, custody allocations, or S5/defense hard holds."
@@ -303,7 +285,7 @@
    (build-bip058-devnet-cutover-domains nil))
   ([opts]
    (let [base (select-keys config/bip058-testnet-genesis-defaults bip058-devnet-cutover-economy-keys)
-         min-burn (when (and (map? opts) (valid-long? (:min-signaling-burn opts))
+         min-burn (when (and (map? opts) (state-root/valid-long? (:min-signaling-burn opts))
                              (pos? (long (:min-signaling-burn opts))))
                     (long (:min-signaling-burn opts)))]
      {:economy (cond-> base
@@ -335,11 +317,11 @@
                         ;; Deterministic BFT finalized-block execution: ignore local wall-clock
                         ;; :epoch and chain-tip [:streamlet :finalized-epoch] so lagged/replaying
                         ;; nodes and clock-skewed validators compute identical state & :audit-head.
-                        (safe-long (:block-epoch opts) 0)
-                        (let [cur-ep (safe-long (or (:current-epoch opts) (:current-epoch state) (:epoch state)) 0)
-                              fin-ep (safe-long (or (:last-executed-finalized-epoch state)
-                                                    (get-in state [:streamlet :finalized-epoch]))
-                                                0)]
+                        (schema/safe-long (:block-epoch opts) 0)
+                        (let [cur-ep (schema/safe-long (or (:current-epoch opts) (:current-epoch state) (:epoch state)) 0)
+                              fin-ep (schema/safe-long (or (:last-executed-finalized-epoch state)
+                                                           (get-in state [:streamlet :finalized-epoch]))
+                                                       0)]
                           (max cur-ep fin-ep)))
          ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
          v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
@@ -354,21 +336,21 @@
           :effects [diag]})
        (let [ptr (:pointer v)
              ptr-hash (:config-hash ptr)
-             ptr-seq (safe-long (:seq ptr) 0)
-             act-ep (safe-long (:activate-at-epoch ptr) 0)
+             ptr-seq (schema/safe-long (:seq ptr) 0)
+             act-ep (schema/safe-long (:activate-at-epoch ptr) 0)
              staged-map (or (:staged-config-pointers state) {})
-             active-seq (safe-long (:active-config-seq state) 0)
+             active-seq (schema/safe-long (:active-config-seq state) 0)
              active-dup? (and (some? (:active-config-hash state))
                               (= ptr-hash (:active-config-hash state))
                               (= ptr-seq active-seq))
              staged-dup? (boolean
                           (some (fn [p]
                                   (and (= ptr-hash (:config-hash p))
-                                       (= ptr-seq (safe-long (:seq p) 0))))
+                                       (= ptr-seq (schema/safe-long (:seq p) 0))))
                                 (vals staged-map)))
              max-known-seq (reduce max
                                    active-seq
-                                   (map #(safe-long (:seq %) 0) (vals staged-map)))]
+                                   (map #(schema/safe-long (:seq %) 0) (vals staged-map)))]
          (cond
            (or active-dup? staged-dup?)
            {:ok? true
@@ -532,18 +514,18 @@
   [state]
   (let [cfg (or (:config state) {})
         tr (:treasury state)
-        trusted (vec (sort (set (keep normalize-hex (or (:trusted-deploy-authorities state)
-                                                        (:trusted-deploy-authorities cfg))))))
-        staged-eps (vec (sort (map #(safe-long % 0) (keys (:staged-config-pointers state)))))]
+        trusted (vec (sort (set (keep schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                               (:trusted-deploy-authorities cfg))))))
+        staged-eps (vec (sort (map #(schema/safe-long % 0) (keys (:staged-config-pointers state)))))]
     {:active-config-hash (:active-config-hash state)
-     :active-config-seq (safe-long (:active-config-seq state) 0)
+     :active-config-seq (schema/safe-long (:active-config-seq state) 0)
      :staged-count (count staged-eps)
      :staged-epochs staged-eps
      :trusted-deploy-authorities-count (count trusted)
      :trusted-deploy-authorities-digest (when (seq trusted) (sha256-hex (str/join "," trusted)))
      :tokenomics-version (or (:tokenomics-version cfg) :v2.1)
-     :k-bps (safe-long (or (:last-k-bps tr) (:k-bps state) (:k-base-bps cfg)) 5000)
-     :fee-scale-bps (safe-long (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg)) 10000)}))
+     :k-bps (schema/safe-long (or (:last-k-bps tr) (:k-bps state) (:k-base-bps cfg)) 5000)
+     :fee-scale-bps (schema/safe-long (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg)) 10000)}))
 
 ;; =============================================================================
 ;; 3. P-DEPLOY-2: Code-as-Pointers: Two-Stage Self-Update & Verification
@@ -553,9 +535,9 @@
   "Canonical signing payload for a release authority code pointer chained to `ratified-bip-cid`."
   [{:keys [target-cid ratified-bip-cid authority-pubkey]}]
   ["bitecho-code-pointer-v1"
-   (or (normalize-hex target-cid) "")
-   (or (normalize-hex ratified-bip-cid) "")
-   (or (normalize-hex authority-pubkey) "")])
+   (or (schema/normalize-hex target-cid) "")
+   (or (schema/normalize-hex ratified-bip-cid) "")
+   (or (schema/normalize-hex authority-pubkey) "")])
 
 (defn sign-code-pointer
   "Signs a code pointer `{:target-cid :ratified-bip-cid :authority-pubkey}` with `authority-privkey`."
@@ -570,19 +552,19 @@
    On any mismatch, refuses to switch, increments `[:diagnostics :code-switch-rejected]`,
    and emits a counted `:diagnose` (`:reason :code-verification-failed`) + audit record (Rule 5)."
   [state {:keys [target-cid artifact-bytes pointer-sig authority-pubkey ratified-bip-cid gate-epoch]}]
-  (let [norm-target (normalize-hex target-cid)
-        norm-auth (normalize-hex authority-pubkey)
-        norm-bip (normalize-hex ratified-bip-cid)
+  (let [norm-target (schema/normalize-hex target-cid)
+        norm-auth (schema/normalize-hex authority-pubkey)
+        norm-bip (schema/normalize-hex ratified-bip-cid)
         actual-cid (when (and artifact-bytes (bytes? artifact-bytes))
                      (sha256-hex artifact-bytes))
         hash-ok? (and (some? norm-target)
                       (some? actual-cid)
                       (= norm-target actual-cid))
-        ratified-set (set (map normalize-hex (or (:ratified-bip-cids state) #{})))
+        ratified-set (set (map schema/normalize-hex (or (:ratified-bip-cids state) #{})))
         bip-ok? (and (some? norm-bip)
                      (or (empty? ratified-set)
                          (contains? ratified-set norm-bip)))
-        trusted-auths (set (map normalize-hex (or (:trusted-deploy-authorities state) #{})))
+        trusted-auths (set (map schema/normalize-hex (or (:trusted-deploy-authorities state) #{})))
         auth-ok? (and (some? norm-auth)
                       (or (empty? trusted-auths)
                           (contains? trusted-auths norm-auth)))
@@ -599,7 +581,7 @@
                       (basalt/hex->bytes pointer-sig))
                      (catch #?(:clj Exception :cljs :default) _ false))))]
     (if (and hash-ok? bip-ok? auth-ok? sig-ok?)
-      (let [cur-ep (long0 (:epoch state))
+      (let [cur-ep (schema/long0 (:epoch state))
             staged {:target-cid norm-target
                     :ratified-bip-cid norm-bip
                     :authority-pubkey norm-auth
@@ -622,7 +604,7 @@
                             (not auth-ok?) :unauthorized-release-authority
                             (not sig-ok?) :invalid-pointer-signature
                             :else :verification-failed)
-            cur-ep (long0 (:epoch state))
+            cur-ep (schema/long0 (:epoch state))
             diag {:fx/type :fx/diagnose
                   :reason :code-verification-failed
                   :cause failure-cause
@@ -725,11 +707,11 @@
   (let [start-ep (long (or start-epoch 10))
         w (max 1 (long (or gate-window-epochs 8)))
         stages (order-rollout-stages-mixed-runtime (:nodes cluster-spec))
-        old-code (or (normalize-hex old-code-cid) (sha256-hex "code-v0"))
-        new-code (or (normalize-hex target-code-cid) (sha256-hex "code-v1"))
-        old-cfg (or (normalize-hex old-config-hash) (sha256-hex "cfg-v0"))
-        new-cfg (or (normalize-hex target-config-hash) (sha256-hex "cfg-v1"))
-        bip-cid (or (normalize-hex ratified-bip-cid) (sha256-hex "bip-009"))]
+        old-code (or (schema/normalize-hex old-code-cid) (sha256-hex "code-v0"))
+        new-code (or (schema/normalize-hex target-code-cid) (sha256-hex "code-v1"))
+        old-cfg (or (schema/normalize-hex old-config-hash) (sha256-hex "cfg-v0"))
+        new-cfg (or (schema/normalize-hex target-config-hash) (sha256-hex "cfg-v1"))
+        bip-cid (or (schema/normalize-hex ratified-bip-cid) (sha256-hex "bip-009"))]
     {:start-epoch start-ep
      :gate-window-epochs w
      :stages (select-keys stages [:canary :minority :remainder])
@@ -919,7 +901,7 @@
                   lkg-code (:last-known-good-code-cid plan)
                   lkg-cfg (:last-known-good-config-hash plan)
                   bip-cid (:ratified-bip-cid plan)
-                  seed (long0 (:seed event))
+                  seed (schema/long0 (:seed event))
                   fault-sched (:fault-schedule event)
                   restored-nodes (into (sorted-map)
                                        (map (fn [[nid n]]
@@ -1113,7 +1095,6 @@
 ;; 6. P-DEPLOY-7: Control-Plane Transport Redundancy
 ;; =============================================================================
 
-(def route-control-plane-envelope "Re-export of `bitecho.state.root/route-control-plane-envelope`." state-root/route-control-plane-envelope)
 ;; =============================================================================
 ;; 7. P-DEPLOY-8: Six-Nines SLA & Release Velocity Instrumentation
 ;; =============================================================================
@@ -1185,7 +1166,7 @@
   (let [balances (into (sorted-map)
                        (map (fn [[pk acct]]
                               [(str pk)
-                               {:balance (long0 (:balance acct))
+                               {:balance (schema/long0 (:balance acct))
                                 :seq 0
                                 :deps []}]))
                        (or ledger {}))
@@ -1204,15 +1185,15 @@
            (long (or seq 1))
            (long (or from-generation 1))
            (long (or to-generation 2))
-           (or (normalize-hex preserved-accounts-cid) "")
+           (or (schema/normalize-hex preserved-accounts-cid) "")
            (into (sorted-map)
                  (map (fn [[k v]] [k (if (and (float? v) (== v (long v))) (long v) v)]))
                  (or policy-theta ratified-theta-star))
-           (or (normalize-hex ratified-bip-cid) "")]
+           (or (schema/normalize-hex ratified-bip-cid) "")]
     (some? network-genesis-cid)
-    (conj (or (normalize-hex network-genesis-cid) ""))
+    (conj (or (schema/normalize-hex network-genesis-cid) ""))
     (some? lifted-cells-cid)
-    (conj [:lifted-cells-cid (or (normalize-hex lifted-cells-cid) "")])))
+    (conj [:lifted-cells-cid (or (schema/normalize-hex lifted-cells-cid) "")])))
 
 (defn build-signed-genesis-reset-pointer
   "Signs a genesis reset pointer across a quorum of `{:pubkey :privkey}` signers."
@@ -1220,7 +1201,7 @@
   (let [payload (canonical-genesis-reset-payload reset-spec)
         sigs (into (sorted-map)
                    (map (fn [{:keys [pubkey privkey]}]
-                          (let [pk (normalize-hex pubkey)
+                          (let [pk (schema/normalize-hex pubkey)
                                 s (crypto/sign-canonical privkey payload)]
                             [pk (str/lower-case (if (string? s) s (basalt/bytes->hex s)))])))
                    signer-maps)]
@@ -1315,21 +1296,21 @@
       and stamps `:network-genesis-cid` on both top-level and `[:config :network-genesis-cid]` when
       provided while preserving storage, pointers, audit-log, authorities, and validators."
   [state reset-pointer preserved-accounts-blob]
-  (let [trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
-                                             (get-in state [:config :trusted-deploy-authorities])
-                                             (:validators state)
-                                             (get-in state [:config :validators])
-                                             [])))
-        revoked (effective-revoked-authorities state)
+  (let [trusted (set (keep schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                    (get-in state [:config :trusted-deploy-authorities])
+                                                    (:validators state)
+                                                    (get-in state [:config :validators])
+                                                    [])))
+        revoked (state-root/effective-revoked-authorities state)
         payload (canonical-genesis-reset-payload reset-pointer)
         has-pqc-proof? (or (some? (:principal-proof reset-pointer))
                            (some? (:principal-proofs reset-pointer)))
         auth-res
         (if has-pqc-proof?
-          (let [author (normalize-hex (:author-pubkey reset-pointer))
-                req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
+          (let [author (schema/normalize-hex (:author-pubkey reset-pointer))
+                req-thresh (max 2 (state-root/required-deploy-threshold (assoc state :deploy-channel :active)))
                 payload-bytes (crypto/canonical-signing-bytes payload)
-                r (verify-deploy-proof-or-sig
+                r (state-root/verify-deploy-proof-or-sig
                    trusted revoked author payload-bytes
                    {:principal-proof (:principal-proof reset-pointer)
                     :principal-proofs (:principal-proofs reset-pointer)}
@@ -1342,16 +1323,16 @@
         blob-bytes (:bytes preserved-accounts-blob)
         actual-cid (cond
                      (bytes? blob-bytes) (sha256-hex blob-bytes)
-                     (string? (:cid preserved-accounts-blob)) (normalize-hex (:cid preserved-accounts-blob))
+                     (string? (:cid preserved-accounts-blob)) (schema/normalize-hex (:cid preserved-accounts-blob))
                      :else nil)
-        expected-cid (normalize-hex (:preserved-accounts-cid reset-pointer))
+        expected-cid (schema/normalize-hex (:preserved-accounts-cid reset-pointer))
         cid-ok? (and (some? expected-cid) (= expected-cid actual-cid))
         cur-gen (long (or (:network-generation state) 1))
         to-gen (long (or (:to-generation reset-pointer) (inc cur-gen)))
         gen-ok? (> to-gen cur-gen)
         raw-ngc (:network-genesis-cid reset-pointer)
-        norm-ngc (normalize-hex raw-ngc)
-        ngc-ok? (or (nil? raw-ngc) (valid-cid-64? norm-ngc))]
+        norm-ngc (schema/normalize-hex raw-ngc)
+        ngc-ok? (or (nil? raw-ngc) (chunk-const/cid64? norm-ngc))]
     (if-not (and quorum-ok? cid-ok? gen-ok? ngc-ok?)
       (let [cause (cond
                     (not quorum-ok?) (:cause auth-res)
@@ -1375,7 +1356,7 @@
                                   (map (fn [[pk acct]]
                                          [(str pk)
                                           (account/map->AccountState
-                                           {:balance (long0 (:balance acct))
+                                           {:balance (schema/long0 (:balance acct))
                                             :seq 0
                                             :deps []})]))
                                   accounts-map)
@@ -1424,8 +1405,8 @@
   ([state]
    (reserve-genesis-v2-cell-state state nil))
   ([state {:keys [network-genesis-cid]}]
-   (let [raw-ngc (normalize-hex network-genesis-cid)
-         norm-ngc (when (valid-cid-64? raw-ngc) raw-ngc)
+   (let [raw-ngc (schema/normalize-hex network-genesis-cid)
+         norm-ngc (when (chunk-const/cid64? raw-ngc) raw-ngc)
          cfg-patch (cond-> {:snapshot-schema-version 2
                             :min-snapshot-schema-version 2
                             :legacy-ledgers-frozen? true
@@ -1489,7 +1470,7 @@
      `:vault-spend-dacs`, `:chartered-vaults`, `:settled-escrow-ids`, `[:rollup-ledger :channels]`,
      and `[:durable :bridge/htlc {:balances :used-hashlocks :used-hashlock-expiries}]`."
   [snapshot]
-  (let [l0 #(long0 %)
+  (let [l0 #(schema/long0 %)
         sm-vals #(into (sorted-map) (map (fn [[k v]] [(str k) (into (sorted-map) v)])) (or % {}))
         schema-ver (long (or (:snapshot-schema-version snapshot) (get-in snapshot [:config :snapshot-schema-version]) 1))
         canon-vals (vec (sort (map #(if (keyword? %) (name %) (str %))
@@ -1625,13 +1606,13 @@
 (defn- extract-live-rebased-legacy
   [gen1-state pre-ep]
   (let [keep-m (fn [m p] (into {} (keep (fn [[k v]] (when (and (map? v) (p v)) [k (rebase-entry-epochs v pre-ep)]))) (or m {})))
-        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (long0 (:balance %)))))
+        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (schema/long0 (:balance %)))))
         raw-htlcs (or (some #(when (and (map? %) (seq %)) %)
                             [(get-in gen1-state [:durable :bridge/htlc :htlcs]) (:htlcs gen1-state) (get-in gen1-state [:htlc-ledger :htlcs])])
                       {})
-        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (long0 (:amount %)) 0)))]
-    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (long0 (:amount %)) 0)))
-     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (long0 (some % [:gross-amount :reward-amount :amount])) 0)))
+        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (schema/long0 (:amount %)) 0)))]
+    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (schema/long0 (:amount %)) 0)))
+     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (schema/long0 (some % [:gross-amount :reward-amount :amount])) 0)))
      :vaults live-vlt
      :chartered-vaults (into #{} (filter #(contains? live-vlt %)) (or (:chartered-vaults gen1-state) #{}))
      :vault-spend-dacs (keep-m (:vault-spend-dacs gen1-state)
@@ -1645,7 +1626,7 @@
                                                        live-htlcs))
      :rollup-escrows (keep-m (get-in gen1-state [:rollup-ledger :escrows])
                              #(and (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO))
-                                   (pos? (- (long0 (:cap %)) (long0 (:spent %))))))}))
+                                   (pos? (- (schema/long0 (:cap %)) (schema/long0 (:spent %))))))}))
 
 (defn- optb-fail
   [err detail]
@@ -1658,7 +1639,7 @@
 (defn- lift-carried-legacy-to-cells
   [base-st carried]
   (let [ch-set (or (:chartered-vaults carried) #{})
-        l0 #(long0 %)
+        l0 #(schema/long0 %)
         [s' errs]
         (reduce
          (fn [acc [ok m ->op]]
@@ -1746,7 +1727,7 @@
          pre-ep (long (or (:pre-reset-epoch opts) (:epoch gen1-state) (:last-executed-finalized-epoch gen1-state) 0))
          pre-supply (gen1-legacy-supply-ech gen1-state)
          net-uri (or (:network-uri opts) (:network-uri gen1-state) (get-in gen1-state [:config :network-uri]) "devnet.bitecho.org")
-         gen2-cid (normalize-hex (:network-genesis-cid reset-pointer))
+         gen2-cid (schema/normalize-hex (:network-genesis-cid reset-pointer))
          transients (scan-transient-legacy-statuses gen1-state)
          pos-htlc-bal? (boolean (some #(and (number? %) (pos? (long %)))
                                       (vals (or (get-in gen1-state [:durable :bridge/htlc :balances]) {}))))]
@@ -1760,7 +1741,7 @@
        pos-htlc-bal?
        (optb-fail :non-zero-bridge-htlc-balances {:balances (get-in gen1-state [:durable :bridge/htlc :balances])})
 
-       (not (valid-cid-64? gen2-cid))
+       (not (chunk-const/cid64? gen2-cid))
        (optb-fail :invalid-network-genesis-cid {:network-genesis-cid (:network-genesis-cid reset-pointer)})
 
        :else
@@ -1777,7 +1758,7 @@
          (if-not (:ok? lift-step)
            lift-step
            (let [lifted-cid (:lifted-cells-cid lift-step)
-                 exp-lifted-cid (normalize-hex (:lifted-cells-cid reset-pointer))]
+                 exp-lifted-cid (schema/normalize-hex (:lifted-cells-cid reset-pointer))]
              (if (and (some? (:lifted-cells-cid reset-pointer)) (not= exp-lifted-cid lifted-cid))
                (optb-fail :lifted-cells-cid-mismatch {:expected exp-lifted-cid :actual lifted-cid})
                (let [reset-res (execute-balance-preserving-genesis-reset gen1-state reset-pointer preserved-accounts-blob)]
@@ -1817,7 +1798,7 @@
                          post-supply (treasury/total-supply-ech st-inst)]
                      (if (or (not= pre-supply post-supply)
                              (not (true? (:healthy? sh-post)))
-                             (pos? (long0 (:divergence-count sh-post)))
+                             (pos? (schema/long0 (:divergence-count sh-post)))
                              (seq p-fx))
                        (optb-fail :option-b-conservation-or-parity-failed
                                   {:total-supply-pre pre-supply
@@ -1887,7 +1868,7 @@
       {:ok? true :target-runtime rt :required-major req-major}
       (let [info (get available-runtimes rt)
             installed? (boolean (:installed? info))
-            major (long0 (:major-version info))]
+            major (schema/long0 (:major-version info))]
         (if (and installed? (>= major req-major))
           {:ok? true
            :target-runtime rt
@@ -1913,8 +1894,8 @@
   (let [st (or state {:diagnostics {} :audit-trail []})
         nid (keyword node-id)
         lkg-rt (keyword (or last-known-good-runtime :jvm))
-        lkg-cid (or (normalize-hex last-known-good-cid)
-                    (normalize-hex (:code-target-cid config-pointer))
+        lkg-cid (or (schema/normalize-hex last-known-good-cid)
+                    (schema/normalize-hex (:code-target-cid config-pointer))
                     genesis-prev-hash)
         target-rt (keyword (or (get-in config-pointer [:node-runtimes nid])
                                (get-in config-pointer [:node-runtimes (name nid)])
@@ -1924,7 +1905,7 @@
                       :path (if (= target-rt :nodejs)
                               "dist/bitecho-full-node.cjs"
                               "target/bitecho.jar")})
-        target-cid (normalize-hex (or (:cid art-spec) (:code-target-cid config-pointer)))
+        target-cid (schema/normalize-hex (or (:cid art-spec) (:code-target-cid config-pointer)))
         art-path (str (or (:path art-spec)
                           (if (= target-rt :nodejs)
                             "dist/bitecho-full-node.cjs"
@@ -1939,7 +1920,7 @@
                   :installed-major (:installed-major preflight)}
             audit-res (append-audit-record
                        st
-                       {:epoch (long0 (:activate-at-epoch config-pointer))
+                       {:epoch (schema/long0 (:activate-at-epoch config-pointer))
                         :event-type :runtime-preflight-failed
                         :payload {:node-id nid
                                   :target-runtime target-rt
@@ -1999,29 +1980,10 @@
 ;; 11. P-UPD-1 (BIP-013): Light-Node Pointer Auto-Update Pure State Machine
 ;; =============================================================================
 
-(def compare-semver "Re-export of `bitecho.state.root/compare-semver`." state-root/compare-semver)
-(def resolve-bundle-target-cid "Re-export of `bitecho.state.root/resolve-bundle-target-cid`." state-root/resolve-bundle-target-cid)
-(def resolve-bundle-manifest-cid "Re-export of `bitecho.state.root/resolve-bundle-manifest-cid`." state-root/resolve-bundle-manifest-cid)
-(def default-update-relay-origins "Re-export of `bitecho.state.root/default-update-relay-origins`." state-root/default-update-relay-origins)
-(def normalize-etag-cid "Re-export of `bitecho.state.root/normalize-etag-cid`." state-root/normalize-etag-cid)
-(def parse-content-range "Re-export of `bitecho.state.root/parse-content-range`." state-root/parse-content-range)
-(def build-blob-fetch-url "Re-export of `bitecho.state.root/build-blob-fetch-url`." state-root/build-blob-fetch-url)
-(def build-blob-fetch-urls "Re-export of `bitecho.state.root/build-blob-fetch-urls`." state-root/build-blob-fetch-urls)
-(def default-mesh-chunk-size-bytes "Re-export of `bitecho.state.root/default-mesh-chunk-size-bytes`." state-root/default-mesh-chunk-size-bytes)
-(def default-mesh-probe-timeout-ms "Re-export of `bitecho.state.root/default-mesh-probe-timeout-ms`." state-root/default-mesh-probe-timeout-ms)
-(def default-mesh-chunk-timeout-ms "Re-export of `bitecho.state.root/default-mesh-chunk-timeout-ms`." state-root/default-mesh-chunk-timeout-ms)
 (def compute-mesh-fetch-ceiling-ms "Re-export of `bitecho.state.root/compute-mesh-fetch-ceiling-ms`." state-root/compute-mesh-fetch-ceiling-ms)
-(def max-mesh-bundle-bytes "Re-export of `bitecho.state.root/max-mesh-bundle-bytes`." state-root/max-mesh-bundle-bytes)
 (def build-mesh-chunk-request "Re-export of `bitecho.state.root/build-mesh-chunk-request`." state-root/build-mesh-chunk-request)
 (def serve-mesh-blob-chunk "Re-export of `bitecho.state.root/serve-mesh-blob-chunk`." state-root/serve-mesh-blob-chunk)
 (def init-mesh-chunk-assembly "Re-export of `bitecho.state.root/init-mesh-chunk-assembly`." state-root/init-mesh-chunk-assembly)
 (def reduce-mesh-chunk-response "Re-export of `bitecho.state.root/reduce-mesh-chunk-response`." state-root/reduce-mesh-chunk-response)
 (def init-light-updater-state "Re-export of `bitecho.state.root/init-light-updater-state`." state-root/init-light-updater-state)
-(def max-manifest-update-chunks "Re-export of `bitecho.state.root/max-manifest-update-chunks`." state-root/max-manifest-update-chunks)
 (def reduce-light-update-tick "Re-export of `bitecho.state.root/reduce-light-update-tick`." state-root/reduce-light-update-tick)
-(def parse-persisted-updater-policy-str "Re-export of `bitecho.state.root/parse-persisted-updater-policy-str`." state-root/parse-persisted-updater-policy-str)
-(def build-updater-init-config "Re-export of `bitecho.state.root/build-updater-init-config`." state-root/build-updater-init-config)
-(def build-updater-init-config-from-opts "Re-export of `bitecho.state.root/build-updater-init-config-from-opts`." state-root/build-updater-init-config-from-opts)
-(def classify-updater-pointer-response "Re-export of `bitecho.state.root/classify-updater-pointer-response`." state-root/classify-updater-pointer-response)
-(def classify-updater-crl-response "Re-export of `bitecho.state.root/classify-updater-crl-response`." state-root/classify-updater-crl-response)
-(def classify-updater-blob-response "Re-export of `bitecho.state.root/classify-updater-blob-response`." state-root/classify-updater-blob-response)

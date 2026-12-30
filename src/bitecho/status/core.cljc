@@ -19,8 +19,6 @@
 (def ^:private default-unacked-age-threshold-ms 30000)
 (def ^:private default-delivery-ring-max-entries 200)
 
-(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
-
 (defn- kw-or-str->name
   [v default-str]
   (cond
@@ -48,24 +46,24 @@
 
 (defn- pubkey->petname
   [state pubkey]
-  (when (and (string? pubkey) (map? (safe-map-get state :petnames)))
+  (when (and (string? pubkey) (map? (schema/safe-map-get state :petnames)))
     (some (fn [[pname pk]]
             (when (= pk pubkey) (str pname)))
-          (safe-map-get state :petnames))))
+          (schema/safe-map-get state :petnames))))
 
 (defn- compute-unacked-aged-count
   [state now-ms]
   (let [now (long (or now-ms 0))
-        thresh (long (or (safe-map-get state :unacked-age-threshold-ms) default-unacked-age-threshold-ms))
-        sessions (safe-map-get state :sessions)]
+        thresh (long (or (schema/safe-map-get state :unacked-age-threshold-ms) default-unacked-age-threshold-ms))
+        sessions (schema/safe-map-get state :sessions)]
     (if (and (pos? now) (map? sessions))
       (reduce (fn [acc [_ s]]
-                (let [outbox (safe-map-get s :outbox)]
+                (let [outbox (schema/safe-map-get s :outbox)]
                   (if (map? outbox)
                     (+ acc
                        (count (filter (fn [[_ entry]]
-                                        (let [ts (long (or (safe-map-get entry :sent-at-ms)
-                                                           (safe-map-get entry :timestamp-ms)
+                                        (let [ts (long (or (schema/safe-map-get entry :sent-at-ms)
+                                                           (schema/safe-map-get entry :timestamp-ms)
                                                            0))]
                                           (and (pos? ts) (>= (- now ts) thresh))))
                                       outbox)))
@@ -76,10 +74,10 @@
 
 (defn- normalize-security-flags
   [state runtime-ctx]
-  (let [provided (safe-map-get runtime-ctx :security-flags)
-        ptr-ov (safe-map-get state :config-pointer-env2-override)
-        explicit-keys (set (or (safe-map-get state :envelope-v2-explicit-cli-keys) #{}))
-        cli-env2 (into {} (keep #(let [v (safe-map-get state %)] (when (some? v) [% (boolean v)])))
+  (let [provided (schema/safe-map-get runtime-ctx :security-flags)
+        ptr-ov (schema/safe-map-get state :config-pointer-env2-override)
+        explicit-keys (set (or (schema/safe-map-get state :envelope-v2-explicit-cli-keys) #{}))
+        cli-env2 (into {} (keep #(let [v (schema/safe-map-get state %)] (when (some? v) [% (boolean v)])))
                        [:envelope-v2-read? :envelope-v2-pin-enforce?])
         eff-env2 (flags/resolve-effective-envelope-v2-policy
                   cli-env2
@@ -95,19 +93,19 @@
                         (assoc b :envelope-v2-read? eff-read? :envelope-v2-emit? true :envelope-v2-pin-enforce? eff-pin-enf?)
                         b))
                     (flags/build-security-flags-echo
-                     (into {:subnet-id (or (safe-map-get state :subnet-id) "global")
-                            :keystore-security-tier (or (safe-map-get state :keystore-security-tier) :ephemeral-memory)
+                     (into {:subnet-id (or (schema/safe-map-get state :subnet-id) "global")
+                            :keystore-security-tier (or (schema/safe-map-get state :keystore-security-tier) :ephemeral-memory)
                             :envelope-v2-read? eff-read?
                             :envelope-v2-emit? true
                             :envelope-v2-pin-enforce? eff-pin-enf?
-                            :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
+                            :cell-shadow-mode (or (schema/safe-map-get runtime-ctx :cell-shadow-mode)
                                                   (account/resolve-cell-mode state))}
                            (concat
-                            (map (fn [k] [k (safe-map-get state k)])
+                            (map (fn [k] [k (schema/safe-map-get state k)])
                                  [:trusted-dac-anchors :trusted-dac-anchors-provenance
                                   :trusted-deploy-authorities :pin-version :auto-update-pointer
                                   :principal-id :sig-alg])
-                            (map (fn [k] [k (boolean (safe-map-get state k false))])
+                            (map (fn [k] [k (boolean (schema/safe-map-get state k false))])
                                  [:subnet-id-overridden? :require-pqc-identity? :require-pqc?
                                   :require-pqc-validator-qc? :validator-pqc-qc-ready?
                                   :enable-peer-devops-admin?])))))
@@ -119,12 +117,12 @@
 (defn- normalize-lock-status
   [lock-state]
   (let [ls (when (map? lock-state) lock-state)
-        role (kw-or-str->name (or (safe-map-get ls :role) (safe-map-get ls "role")) "unlocked")
-        lock-id (or (safe-map-get ls :lock-id) (safe-map-get ls "lock_id"))
-        holder-pid (or (safe-map-get ls :holder-pid) (safe-map-get ls "holder_pid"))
-        gen (max 0 (long (or (safe-map-get ls :generation) (safe-map-get ls "generation") 0)))
-        reclaimed? (boolean (or (safe-map-get ls :reclaimed-stale-lock?)
-                                (safe-map-get ls "reclaimed_stale_lock")
+        role (kw-or-str->name (or (schema/safe-map-get ls :role) (schema/safe-map-get ls "role")) "unlocked")
+        lock-id (or (schema/safe-map-get ls :lock-id) (schema/safe-map-get ls "lock_id"))
+        holder-pid (or (schema/safe-map-get ls :holder-pid) (schema/safe-map-get ls "holder_pid"))
+        gen (max 0 (long (or (schema/safe-map-get ls :generation) (schema/safe-map-get ls "generation") 0)))
+        reclaimed? (boolean (or (schema/safe-map-get ls :reclaimed-stale-lock?)
+                                (schema/safe-map-get ls "reclaimed_stale_lock")
                                 false))]
     {"role" role
      "lock_id" lock-id
@@ -135,48 +133,48 @@
 (defn- normalize-sync-status
   [state sync-state]
   (let [ss (when (map? sync-state) sync-state)
-        st-net-gen (long (or (safe-map-get state :network-generation) 1))
-        ss-net-gen (long (or (safe-map-get ss :network-generation) 1))
+        st-net-gen (long (or (schema/safe-map-get state :network-generation) 1))
+        ss-net-gen (long (or (schema/safe-map-get ss :network-generation) 1))
         eff-ss (when (and ss (not (> st-net-gen ss-net-gen))) ss)
-        tracker (safe-map-get state :auto-sync-stall-tracker)
-        st-diags (safe-map-get state :diagnostics)
-        ss-diags (safe-map-get ss :diagnostics)
-        enabled? (if (and ss (contains? ss :enabled?)) (boolean (safe-map-get ss :enabled?)) true)
+        tracker (schema/safe-map-get state :auto-sync-stall-tracker)
+        st-diags (schema/safe-map-get state :diagnostics)
+        ss-diags (schema/safe-map-get ss :diagnostics)
+        enabled? (if (and ss (contains? ss :enabled?)) (boolean (schema/safe-map-get ss :enabled?)) true)
         interval-ms (max sync-core/min-sync-interval-ms
                          (long (or (when ss (sync-core/effective-interval-ms ss))
                                    sync-core/default-sync-interval-ms)))
-        in-flight? (boolean (safe-map-get ss :in-flight? false))
-        sync-gen (max 0 (long (or (safe-map-get ss :generation) 0)))
-        fin-ep (max 0 (long (or (safe-map-get eff-ss :last-finalized-epoch)
-                                (safe-map-get tracker :last-finalized-epoch)
-                                (safe-map-get (safe-map-get state :account) :finalized-epoch)
-                                (safe-map-get state :epoch)
+        in-flight? (boolean (schema/safe-map-get ss :in-flight? false))
+        sync-gen (max 0 (long (or (schema/safe-map-get ss :generation) 0)))
+        fin-ep (max 0 (long (or (schema/safe-map-get eff-ss :last-finalized-epoch)
+                                (schema/safe-map-get tracker :last-finalized-epoch)
+                                (schema/safe-map-get (schema/safe-map-get state :account) :finalized-epoch)
+                                (schema/safe-map-get state :epoch)
                                 0)))
         stalled? (if (and eff-ss (contains? eff-ss :stalled?))
-                   (boolean (safe-map-get eff-ss :stalled?))
-                   (boolean (safe-map-get tracker :stalled? false)))
+                   (boolean (schema/safe-map-get eff-ss :stalled?))
+                   (boolean (schema/safe-map-get tracker :stalled? false)))
         stall-dur (max 0 (long (or (when (and eff-ss (contains? eff-ss :stall-duration-ms))
-                                     (safe-map-get eff-ss :stall-duration-ms))
-                                   (safe-map-get tracker :stall-duration-ms)
+                                     (schema/safe-map-get eff-ss :stall-duration-ms))
+                                   (schema/safe-map-get tracker :stall-duration-ms)
                                    0)))
-        stall-thresh (max 1 (long (or (safe-map-get ss :stall-threshold-ms)
+        stall-thresh (max 1 (long (or (schema/safe-map-get ss :stall-threshold-ms)
                                       sync-core/default-stall-threshold-ms)))
-        stalled-cnt (max 0 (long (max (long (or (safe-map-get ss-diags :auto-sync-stalled)
-                                                (safe-map-get ss-diags :finalized-epoch-stalled)
+        stalled-cnt (max 0 (long (max (long (or (schema/safe-map-get ss-diags :auto-sync-stalled)
+                                                (schema/safe-map-get ss-diags :finalized-epoch-stalled)
                                                 0))
-                                      (long (or (safe-map-get st-diags :auto-sync-stalled)
-                                                (safe-map-get st-diags :finalized-epoch-stalled)
+                                      (long (or (schema/safe-map-get st-diags :auto-sync-stalled)
+                                                (schema/safe-map-get st-diags :finalized-epoch-stalled)
                                                 0)))))
-        last-err (or (safe-map-get eff-ss :last-error)
-                     (safe-map-get state :auto-sync-last-error)
-                     (safe-map-get st-diags :auto-sync-last-error))
-        last-adv (or (safe-map-get eff-ss :last-advanced-ms)
-                     (safe-map-get tracker :last-advanced-ms))
-        sleep-wake-gap? (boolean (or (safe-map-get eff-ss :sleep-wake-gap-detected?)
-                                     (safe-map-get tracker :sleep-wake-gap-detected?)
+        last-err (or (schema/safe-map-get eff-ss :last-error)
+                     (schema/safe-map-get state :auto-sync-last-error)
+                     (schema/safe-map-get st-diags :auto-sync-last-error))
+        last-adv (or (schema/safe-map-get eff-ss :last-advanced-ms)
+                     (schema/safe-map-get tracker :last-advanced-ms))
+        sleep-wake-gap? (boolean (or (schema/safe-map-get eff-ss :sleep-wake-gap-detected?)
+                                     (schema/safe-map-get tracker :sleep-wake-gap-detected?)
                                      false))
-        last-gap-ms (or (safe-map-get eff-ss :last-sleep-wake-gap-ms)
-                        (safe-map-get tracker :last-sleep-wake-gap-ms))]
+        last-gap-ms (or (schema/safe-map-get eff-ss :last-sleep-wake-gap-ms)
+                        (schema/safe-map-get tracker :last-sleep-wake-gap-ms))]
     {"enabled" enabled?
      "interval_ms" interval-ms
      "in_flight" in-flight?
@@ -193,44 +191,44 @@
 
 (defn- normalize-diagnostics
   [state runtime-ctx phase-str eff-gen last-err]
-  (let [st-diags (or (safe-map-get state :diagnostics) {})
-        conn (safe-map-get runtime-ctx :conn)
-        conn-diags (or (safe-map-get conn :diagnostics)
-                       (safe-map-get state :conn-diagnostics)
+  (let [st-diags (or (schema/safe-map-get state :diagnostics) {})
+        conn (schema/safe-map-get runtime-ctx :conn)
+        conn-diags (or (schema/safe-map-get conn :diagnostics)
+                       (schema/safe-map-get state :conn-diagnostics)
                        {})
-        sync-diags (or (safe-map-get (safe-map-get runtime-ctx :sync-state) :diagnostics) {})
-        lock-diags (or (safe-map-get (safe-map-get runtime-ctx :lock-state) :diagnostics) {})
-        mesh-summary (safe-map-get runtime-ctx :mesh-summary)
+        sync-diags (or (schema/safe-map-get (schema/safe-map-get runtime-ctx :sync-state) :diagnostics) {})
+        lock-diags (or (schema/safe-map-get (schema/safe-map-get runtime-ctx :lock-state) :diagnostics) {})
+        mesh-summary (schema/safe-map-get runtime-ctx :mesh-summary)
         extra-merged (merge (map->snake-str-map st-diags)
                             (map->snake-str-map conn-diags)
                             (map->snake-str-map sync-diags)
                             (map->snake-str-map lock-diags))
-        dropped (+ (long (or (safe-map-get mesh-summary :dropped)
-                             (safe-map-get conn-diags :dropped)
+        dropped (+ (long (or (schema/safe-map-get mesh-summary :dropped)
+                             (schema/safe-map-get conn-diags :dropped)
                              0))
-                   (long (or (safe-map-get st-diags :dropped) 0)))
-        ignored-stale (+ (long (or (safe-map-get mesh-summary :ignored-stale)
-                                   (safe-map-get conn-diags :ignored-stale)
+                   (long (or (schema/safe-map-get st-diags :dropped) 0)))
+        ignored-stale (+ (long (or (schema/safe-map-get mesh-summary :ignored-stale)
+                                   (schema/safe-map-get conn-diags :ignored-stale)
                                    0))
-                         (long (or (safe-map-get sync-diags :ignored-stale) 0))
-                         (long (or (safe-map-get lock-diags :ignored-stale) 0))
-                         (long (or (safe-map-get st-diags :ignored-stale) 0)))
-        auto-sync-stalled (max (long (or (safe-map-get sync-diags :auto-sync-stalled) 0))
-                               (long (or (safe-map-get st-diags :auto-sync-stalled) 0))
-                               (long (or (safe-map-get st-diags :finalized-epoch-stalled) 0)))
-        fin-ep-stalled (max (long (or (safe-map-get sync-diags :finalized-epoch-stalled) 0))
-                            (long (or (safe-map-get st-diags :finalized-epoch-stalled) 0))
-                            (long (or (safe-map-get conn-diags :finalized-epoch-stalled) 0))
+                         (long (or (schema/safe-map-get sync-diags :ignored-stale) 0))
+                         (long (or (schema/safe-map-get lock-diags :ignored-stale) 0))
+                         (long (or (schema/safe-map-get st-diags :ignored-stale) 0)))
+        auto-sync-stalled (max (long (or (schema/safe-map-get sync-diags :auto-sync-stalled) 0))
+                               (long (or (schema/safe-map-get st-diags :auto-sync-stalled) 0))
+                               (long (or (schema/safe-map-get st-diags :finalized-epoch-stalled) 0)))
+        fin-ep-stalled (max (long (or (schema/safe-map-get sync-diags :finalized-epoch-stalled) 0))
+                            (long (or (schema/safe-map-get st-diags :finalized-epoch-stalled) 0))
+                            (long (or (schema/safe-map-get conn-diags :finalized-epoch-stalled) 0))
                             auto-sync-stalled)
-        auto-sync-failed (max (long (or (safe-map-get sync-diags :auto-sync-failed) 0))
-                              (long (or (safe-map-get conn-diags :auto-sync-failed) 0))
-                              (long (or (safe-map-get st-diags :auto-sync-failed) 0)))
-        dup-rejected (max (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                          (long (or (safe-map-get st-diags :duplicate-serve-instance-rejected) 0)))
-        stale-reclaimed (max (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))
-                             (long (or (safe-map-get st-diags :stale-serve-lock-reclaimed) 0)))
-        tab-handoff (max (long (or (safe-map-get lock-diags :browser-tab-leader-handoff) 0))
-                         (long (or (safe-map-get st-diags :browser-tab-leader-handoff) 0)))]
+        auto-sync-failed (max (long (or (schema/safe-map-get sync-diags :auto-sync-failed) 0))
+                              (long (or (schema/safe-map-get conn-diags :auto-sync-failed) 0))
+                              (long (or (schema/safe-map-get st-diags :auto-sync-failed) 0)))
+        dup-rejected (max (long (or (schema/safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
+                          (long (or (schema/safe-map-get st-diags :duplicate-serve-instance-rejected) 0)))
+        stale-reclaimed (max (long (or (schema/safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))
+                             (long (or (schema/safe-map-get st-diags :stale-serve-lock-reclaimed) 0)))
+        tab-handoff (max (long (or (schema/safe-map-get lock-diags :browser-tab-leader-handoff) 0))
+                         (long (or (schema/safe-map-get st-diags :browser-tab-leader-handoff) 0)))]
     (merge extra-merged
            {"phase" phase-str
             "generation" (max 0 (long eff-gen))
@@ -284,7 +282,7 @@
   [sessions-map]
   (if (map? sessions-map)
     (count (filter (fn [[_ s]]
-                     (let [st-val (safe-map-get s :state)
+                     (let [st-val (schema/safe-map-get s :state)
                            st-name (kw-or-str->name st-val "")]
                        (contains? #{"open" "established" "active"} st-name)))
                    sessions-map))
@@ -295,7 +293,7 @@
    `:last-error` on an auto-updater telemetry map after each poll tick or fetch attempt."
   [au-map now-ms error-str]
   (let [base (if (map? au-map) au-map {})
-        prev-ms (long (or (safe-map-get base :last-check-ms) 0))
+        prev-ms (long (or (schema/safe-map-get base :last-check-ms) 0))
         cur-ms (if (number? now-ms) (long now-ms) prev-ms)
         err-val (when (and (some? error-str) (not (str/blank? (str error-str))))
                   (str error-str))]
@@ -306,29 +304,29 @@
 (defn normalize-auto-update-wire
   "Pure helper (BIP-033 Item 5). Builds the explicit `auto_update` visibility block for `ctl status`."
   [st rctx]
-  (let [au (or (safe-map-get rctx :auto-update)
-               (safe-map-get st :auto-update)
+  (let [au (or (schema/safe-map-get rctx :auto-update)
+               (schema/safe-map-get st :auto-update)
                {})
-        pointer (or (safe-map-get au :pointer)
-                    (safe-map-get au "pointer")
-                    (safe-map-get st :auto-update-pointer))
+        pointer (or (schema/safe-map-get au :pointer)
+                    (schema/safe-map-get au "pointer")
+                    (schema/safe-map-get st :auto-update-pointer))
         enabled? (boolean (if (contains? au :enabled?)
-                            (safe-map-get au :enabled?)
+                            (schema/safe-map-get au :enabled?)
                             (if (contains? au "enabled")
-                              (safe-map-get au "enabled")
+                              (schema/safe-map-get au "enabled")
                               (boolean (and (string? pointer) (not (str/blank? pointer)))))))
-        auth-count (max 0 (long (or (safe-map-get au :trusted-authorities-count)
-                                    (safe-map-get au "trusted_authorities_count")
-                                    (count (or (safe-map-get au :trusted-authorities)
-                                               (safe-map-get st :trusted-deploy-authorities)
+        auth-count (max 0 (long (or (schema/safe-map-get au :trusted-authorities-count)
+                                    (schema/safe-map-get au "trusted_authorities_count")
+                                    (count (or (schema/safe-map-get au :trusted-authorities)
+                                               (schema/safe-map-get st :trusted-deploy-authorities)
                                                [])))))
-        last-check (or (safe-map-get au :last-check-ms)
-                       (safe-map-get au "last_check_ms"))
-        last-err (or (safe-map-get au :last-error)
-                     (safe-map-get au "last_error"))
+        last-check (or (schema/safe-map-get au :last-check-ms)
+                       (schema/safe-map-get au "last_check_ms"))
+        last-err (or (schema/safe-map-get au :last-error)
+                     (schema/safe-map-get au "last_error"))
         disabled-reason (when-not enabled?
-                          (or (safe-map-get au :disabled-reason)
-                              (safe-map-get au "disabled_reason")
+                          (or (schema/safe-map-get au :disabled-reason)
+                              (schema/safe-map-get au "disabled_reason")
                               "opt-in-flags-not-set"))]
     {"enabled" enabled?
      "pointer" pointer
@@ -344,8 +342,8 @@
   (if (map? peers-map)
     (vec (keep (fn [[k v]]
                  (let [pid (kw-or-str->name k nil)
-                       v-phase (when (map? v) (safe-map-get v :phase))
-                       open-flag (if (map? v) (safe-map-get v :open? ::missing) ::missing)
+                       v-phase (when (map? v) (schema/safe-map-get v :phase))
+                       open-flag (if (map? v) (schema/safe-map-get v :open? ::missing) ::missing)
                        v-open? (if (not= ::missing open-flag)
                                  (boolean open-flag)
                                  (or (nil? v-phase)
@@ -363,14 +361,14 @@
    while preserving historical `:last-error` for Rule 5 diagnostics."
   [{:keys [conn p2p-peers ingress-peers]}]
   (let [c (when (map? conn) conn)
-        raw-phase (safe-map-get c :phase)
-        conn-open? (boolean (or (true? (safe-map-get c :ok?))
+        raw-phase (schema/safe-map-get c :phase)
+        conn-open? (boolean (or (true? (schema/safe-map-get c :ok?))
                                 (= :open raw-phase)
                                 (= :connected raw-phase)
                                 (= "open" raw-phase)
                                 (= "connected" raw-phase)))
-        vid-raw (safe-map-get c :validator-id)
-        tr-raw (safe-map-get c :transport)
+        vid-raw (schema/safe-map-get c :validator-id)
+        tr-raw (schema/safe-map-get c :transport)
         vid-str (or (kw-or-str->name vid-raw nil)
                     (kw-or-str->name tr-raw nil))
         relay-conn? (boolean (and conn-open?
@@ -398,16 +396,16 @@
                               (not (str/blank? vid-str)))
                        [vid-str]
                        [])
-        diag (safe-map-get c :diagnostics)
-        last-err (or (safe-map-get c :last-error)
-                     (safe-map-get diag :last-error)
-                     (safe-map-get diag :last_error))
+        diag (schema/safe-map-get c :diagnostics)
+        last-err (or (schema/safe-map-get c :last-error)
+                     (schema/safe-map-get diag :last-error)
+                     (schema/safe-map-get diag :last_error))
         eff-phase (or raw-phase (if (seq open-peers) :open :down))]
     {:phase eff-phase
-     :generation (max 0 (long (or (safe-map-get c :generation) 0)))
+     :generation (max 0 (long (or (schema/safe-map-get c :generation) 0)))
      :last-error last-err
-     :dropped (max 0 (long (or (safe-map-get c :dropped) 0)))
-     :ignored-stale (max 0 (long (or (safe-map-get c :ignored-stale) 0)))
+     :dropped (max 0 (long (or (schema/safe-map-get c :dropped) 0)))
+     :ignored-stale (max 0 (long (or (schema/safe-map-get c :ignored-stale) 0)))
      :open-peers open-peers
      :dialing-peers dialing-peers
      :closed-peers closed-peers
@@ -423,67 +421,67 @@
   [state runtime-ctx]
   (let [st (or state {})
         rctx (or runtime-ctx {})
-        runtime-str (kw-or-str->name (safe-map-get rctx :runtime) "nodejs")
-        now-ms (long (or (safe-map-get rctx :now-ms) (safe-map-get st :now-ms) 0))
-        conn (safe-map-get rctx :conn)
-        mesh-summary (or (safe-map-get rctx :mesh-summary)
+        runtime-str (kw-or-str->name (schema/safe-map-get rctx :runtime) "nodejs")
+        now-ms (long (or (schema/safe-map-get rctx :now-ms) (schema/safe-map-get st :now-ms) 0))
+        conn (schema/safe-map-get rctx :conn)
+        mesh-summary (or (schema/safe-map-get rctx :mesh-summary)
                          (when (and conn (not= "browser" runtime-str))
                            (derive-node-mesh-summary {:conn conn
-                                                      :p2p-peers (safe-map-get rctx :p2p-peers)
-                                                      :ingress-peers (safe-map-get rctx :ingress-peers)})))
-        lock-state (safe-map-get rctx :lock-state)
-        sync-state (safe-map-get rctx :sync-state)
+                                                      :p2p-peers (schema/safe-map-get rctx :p2p-peers)
+                                                      :ingress-peers (schema/safe-map-get rctx :ingress-peers)})))
+        lock-state (schema/safe-map-get rctx :lock-state)
+        sync-state (schema/safe-map-get rctx :sync-state)
         lock-wire (normalize-lock-status lock-state)
         sync-wire (normalize-sync-status st sync-state)
         is-secondary? (= "secondary" (get lock-wire "role"))
         has-live-ctx? (boolean (or conn mesh-summary))
-        mesh-open-peers (vec (or (safe-map-get mesh-summary :open-peers) []))
+        mesh-open-peers (vec (or (schema/safe-map-get mesh-summary :open-peers) []))
         p2p-rctx-peers (vec (keep (fn [p]
                                     (cond
                                       (string? p) p
-                                      (map? p) (or (safe-map-get p :peer) (safe-map-get p "peer"))
+                                      (map? p) (or (schema/safe-map-get p :peer) (schema/safe-map-get p "peer"))
                                       :else nil))
-                                  (or (safe-map-get rctx :p2p-open-peers) [])))
-        user-disconnected? (true? (or (safe-map-get rctx :user-disconnected?)
-                                      (safe-map-get mesh-summary :user-disconnected?)))
+                                  (or (schema/safe-map-get rctx :p2p-open-peers) [])))
+        user-disconnected? (true? (or (schema/safe-map-get rctx :user-disconnected?)
+                                      (schema/safe-map-get mesh-summary :user-disconnected?)))
         p2p-sess-peers (if user-disconnected?
                          []
                          (vec (keep (fn [[_ s]]
-                                      (when (true? (safe-map-get (safe-map-get s :p2p) :connected?))
-                                        (safe-map-get s :peer)))
-                                    (or (safe-map-get st :sessions) {}))))
+                                      (when (true? (schema/safe-map-get (schema/safe-map-get s :p2p) :connected?))
+                                        (schema/safe-map-get s :peer)))
+                                    (or (schema/safe-map-get st :sessions) {}))))
         open-peers (if user-disconnected?
                      []
                      (vec (distinct (concat mesh-open-peers p2p-rctx-peers p2p-sess-peers))))
         dialing-peers (if user-disconnected?
                         []
-                        (vec (or (safe-map-get mesh-summary :dialing-peers) [])))
-        closed-peers (vec (or (safe-map-get mesh-summary :closed-peers) []))
+                        (vec (or (schema/safe-map-get mesh-summary :dialing-peers) [])))
+        closed-peers (vec (or (schema/safe-map-get mesh-summary :closed-peers) []))
         open-count (if user-disconnected?
                      0
                      (if (or (some? mesh-summary) (seq open-peers))
                        (count open-peers)
-                       (long (or (safe-map-get rctx :mesh-open-peers)
-                                 (safe-map-get st :mesh-open-peers)
+                       (long (or (schema/safe-map-get rctx :mesh-open-peers)
+                                 (schema/safe-map-get st :mesh-open-peers)
                                  0))))
         relay-fallback? (if user-disconnected?
                           false
                           (if (some? mesh-summary)
-                            (boolean (safe-map-get mesh-summary :relay-fallback-active? false))
-                            (boolean (or (safe-map-get rctx :relay-fallback-active?)
-                                         (safe-map-get st :relay-fallback-active?)
+                            (boolean (schema/safe-map-get mesh-summary :relay-fallback-active? false))
+                            (boolean (or (schema/safe-map-get rctx :relay-fallback-active?)
+                                         (schema/safe-map-get st :relay-fallback-active?)
                                          false))))
-        sessions-map (or (safe-map-get st :sessions) {})
+        sessions-map (or (schema/safe-map-get st :sessions) {})
         session-open-count (if user-disconnected? 0 (count-open-sessions sessions-map))
         degraded? (and (not user-disconnected?)
-                       (boolean (or (safe-map-get mesh-summary :degraded?)
-                                    (= :degraded (safe-map-get conn :phase))
+                       (boolean (or (schema/safe-map-get mesh-summary :degraded?)
+                                    (= :degraded (schema/safe-map-get conn :phase))
                                     false)))
         raw-phase-base (cond
                          user-disconnected? :closed
                          is-secondary? :standby
-                         (some? (safe-map-get mesh-summary :phase)) (safe-map-get mesh-summary :phase)
-                         (some? (safe-map-get conn :phase)) (safe-map-get conn :phase)
+                         (some? (schema/safe-map-get mesh-summary :phase)) (schema/safe-map-get mesh-summary :phase)
+                         (some? (schema/safe-map-get conn :phase)) (schema/safe-map-get conn :phase)
                          (and has-live-ctx? (pos? open-count)) :open
                          :else :idle)
         raw-phase (if (and (not user-disconnected?)
@@ -494,37 +492,37 @@
                     :open
                     raw-phase-base)
         phase-str (kw-or-str->name raw-phase "idle")
-        eff-gen (max 0 (long (or (safe-map-get mesh-summary :generation)
-                                 (safe-map-get conn :generation)
+        eff-gen (max 0 (long (or (schema/safe-map-get mesh-summary :generation)
+                                 (schema/safe-map-get conn :generation)
                                  (get lock-wire "generation")
                                  0)))
         diag-last-err (if has-live-ctx?
-                        (or (safe-map-get mesh-summary :last-error)
-                            (safe-map-get (safe-map-get conn :diagnostics) :last-error)
-                            (safe-map-get (safe-map-get conn :diagnostics) :last_error)
-                            (safe-map-get conn :last-error))
-                        (safe-map-get st :connection-error))
+                        (or (schema/safe-map-get mesh-summary :last-error)
+                            (schema/safe-map-get (schema/safe-map-get conn :diagnostics) :last-error)
+                            (schema/safe-map-get (schema/safe-map-get conn :diagnostics) :last_error)
+                            (schema/safe-map-get conn :last-error))
+                        (schema/safe-map-get st :connection-error))
         connected? (cond
                      user-disconnected? false
                      is-secondary? false
-                     (contains? rctx :connected?) (boolean (safe-map-get rctx :connected?))
+                     (contains? rctx :connected?) (boolean (schema/safe-map-get rctx :connected?))
                      has-live-ctx? (boolean (or (pos? open-count)
                                                 relay-fallback?
                                                 (pos? session-open-count)
                                                 (= :open raw-phase)
                                                 (= :connected raw-phase)))
-                     :else (boolean (safe-map-get st :connected? false)))
+                     :else (boolean (schema/safe-map-get st :connected? false)))
         conn-err (if has-live-ctx?
                    (if (and (not degraded?)
                             (or connected? (= :open raw-phase) (= :connected raw-phase)))
                      nil
-                     (or (safe-map-get conn :error)
+                     (or (schema/safe-map-get conn :error)
                          diag-last-err))
-                   (safe-map-get st :connection-error))
+                   (schema/safe-map-get st :connection-error))
         sync-stalled? (boolean (get sync-wire "stalled"))
         transport-healthy? (cond
                              is-secondary? false
-                             (contains? rctx :transport-healthy?) (boolean (safe-map-get rctx :transport-healthy?))
+                             (contains? rctx :transport-healthy?) (boolean (schema/safe-map-get rctx :transport-healthy?))
                              has-live-ctx? (compute-transport-healthy?
                                             {:connected? connected?
                                              :degraded? degraded?
@@ -533,98 +531,98 @@
                                              :relay-fallback? relay-fallback?
                                              :phase raw-phase})
                              :else (if (contains? st :transport-healthy?)
-                                     (boolean (safe-map-get st :transport-healthy?))
+                                     (boolean (schema/safe-map-get st :transport-healthy?))
                                      (and connected? (nil? conn-err))))
         diagnostics (normalize-diagnostics st rctx phase-str eff-gen diag-last-err)
-        inbox-items (or (safe-map-get st :inbox) [])
+        inbox-items (or (schema/safe-map-get st :inbox) [])
         sessions-summary (vec (for [[_ s] sessions-map
-                                    :let [peer (safe-map-get s :peer)
+                                    :let [peer (schema/safe-map-get s :peer)
                                           pname (pubkey->petname st peer)]]
                                 (cond-> (select-keys s [:session-id :peer :role :state :tx-seq :epoch :acked-seq :rx-high-seq :replays-deduped :outbox-evicted])
-                                  true (assoc :unacked-count (count (or (safe-map-get s :outbox) {})))
+                                  true (assoc :unacked-count (count (or (schema/safe-map-get s :outbox) {})))
                                   pname (assoc :peer-petname pname :peer_petname pname))))
         sessions-detail (vec (for [[sid s] sessions-map
-                                   :let [p2p (or (safe-map-get s :p2p) {})
-                                         p2p-conn? (boolean (safe-map-get p2p :connected? false))
-                                         transport (or (safe-map-get p2p :transport)
-                                                       (safe-map-get p2p :remote-transport)
-                                                       (safe-map-get (safe-map-get s :p2p-meta) :preferred-transport)
+                                   :let [p2p (or (schema/safe-map-get s :p2p) {})
+                                         p2p-conn? (boolean (schema/safe-map-get p2p :connected? false))
+                                         transport (or (schema/safe-map-get p2p :transport)
+                                                       (schema/safe-map-get p2p :remote-transport)
+                                                       (schema/safe-map-get (schema/safe-map-get s :p2p-meta) :preferred-transport)
                                                        "mesh")]]
                                {"session_id" sid
-                                "peer" (safe-map-get s :peer)
-                                "subnet_id" (or (safe-map-get s :subnet-id) (safe-map-get st :subnet-id) "global")
-                                "status" (safe-map-get s :state)
+                                "peer" (schema/safe-map-get s :peer)
+                                "subnet_id" (or (schema/safe-map-get s :subnet-id) (schema/safe-map-get st :subnet-id) "global")
+                                "status" (schema/safe-map-get s :state)
                                 "p2p_connected" p2p-conn?
                                 "p2p_transport" transport
-                                "acked_seq" (long (or (safe-map-get s :acked-seq) 0))
-                                "unacked_count" (count (or (safe-map-get s :outbox) {}))
-                                "outbox_evicted" (long (or (safe-map-get s :outbox-evicted) 0))
-                                "tx_tainted" (boolean (safe-map-get s :tx-tainted? false))
-                                "rekey_required" (boolean (safe-map-get s :rekey-required? false))
-                                "reoffer_recommended" (boolean (safe-map-get s :reoffer-recommended? false))}))
-        petnames-raw (or (safe-map-get st :petnames) {})
+                                "acked_seq" (long (or (schema/safe-map-get s :acked-seq) 0))
+                                "unacked_count" (count (or (schema/safe-map-get s :outbox) {}))
+                                "outbox_evicted" (long (or (schema/safe-map-get s :outbox-evicted) 0))
+                                "tx_tainted" (boolean (schema/safe-map-get s :tx-tainted? false))
+                                "rekey_required" (boolean (schema/safe-map-get s :rekey-required? false))
+                                "reoffer_recommended" (boolean (schema/safe-map-get s :reoffer-recommended? false))}))
+        petnames-raw (or (schema/safe-map-get st :petnames) {})
         petnames-sorted (try
                           (into (sorted-map) (map (fn [[k v]] [(str k) v]) petnames-raw))
                           (catch #?(:clj Exception :cljs :default) _
                             (sorted-map)))
-        dt (or (safe-map-get st :delivery-telemetry) {})
+        dt (or (schema/safe-map-get st :delivery-telemetry) {})
         unacked-aged (compute-unacked-aged-count st now-ms)
-        delivery-telemetry-resp {"sent" (long (or (safe-map-get dt :sent) 0))
-                                 "acked" (long (or (safe-map-get dt :acked) 0))
+        delivery-telemetry-resp {"sent" (long (or (schema/safe-map-get dt :sent) 0))
+                                 "acked" (long (or (schema/safe-map-get dt :acked) 0))
                                  "unacked_aged" unacked-aged
-                                 "unacked_age_threshold_ms" (long (or (safe-map-get st :unacked-age-threshold-ms)
+                                 "unacked_age_threshold_ms" (long (or (schema/safe-map-get st :unacked-age-threshold-ms)
                                                                       default-unacked-age-threshold-ms))
-                                 "evicted_by_reason" (map->snake-str-map (safe-map-get dt :evicted-by-reason))
-                                 "received_but_not_emitted" (map->snake-str-map (safe-map-get dt :received-but-not-emitted))
-                                 "fanout" (map->snake-str-map (safe-map-get dt :fanout))
-                                 "ring_buffer_count" (count (or (safe-map-get dt :ring-buffer) []))
+                                 "evicted_by_reason" (map->snake-str-map (schema/safe-map-get dt :evicted-by-reason))
+                                 "received_but_not_emitted" (map->snake-str-map (schema/safe-map-get dt :received-but-not-emitted))
+                                 "fanout" (map->snake-str-map (schema/safe-map-get dt :fanout))
+                                 "ring_buffer_count" (count (or (schema/safe-map-get dt :ring-buffer) []))
                                  "ring_buffer_max" default-delivery-ring-max-entries}
-        acct (safe-map-get st :account)
+        acct (schema/safe-map-get st :account)
         fin-ep (get sync-wire "finalized_epoch")
-        epoch (max 0 (long (or (safe-map-get st :epoch) fin-ep 0)))
-        balance (max 0 (long (or (safe-map-get acct :balance) (safe-map-get st :balance) 0)))
-        spendable (max 0 (long (or (safe-map-get acct :spendable) balance 0)))
-        wire-diag (or (safe-map-get st :wire-version-diagnostics) {})
-        wire-proto (or (safe-map-get rctx :wire-protocol)
+        epoch (max 0 (long (or (schema/safe-map-get st :epoch) fin-ep 0)))
+        balance (max 0 (long (or (schema/safe-map-get acct :balance) (schema/safe-map-get st :balance) 0)))
+        spendable (max 0 (long (or (schema/safe-map-get acct :spendable) balance 0)))
+        wire-diag (or (schema/safe-map-get st :wire-version-diagnostics) {})
+        wire-proto (or (schema/safe-map-get rctx :wire-protocol)
                        {"version" 2
                         "min_supported" 1
                         "max_supported" 2
-                        "unsupported_dropped" (long (or (safe-map-get wire-diag :unsupported-dropped) 0))
-                        "last_unsupported_version" (safe-map-get wire-diag :last-unsupported-version)
+                        "unsupported_dropped" (long (or (schema/safe-map-get wire-diag :unsupported-dropped) 0))
+                        "last_unsupported_version" (schema/safe-map-get wire-diag :last-unsupported-version)
                         "wire_format" "fressian-v1"
                         "supported_formats" ["fressian-v1"]
-                        "unsupported_format_dropped" (long (or (safe-map-get wire-diag :unsupported-format-dropped) 0))
-                        "last_unsupported_format" (safe-map-get wire-diag :last-unsupported-format)})
-        ver (str (or (safe-map-get rctx :version) config/version))
+                        "unsupported_format_dropped" (long (or (schema/safe-map-get wire-diag :unsupported-format-dropped) 0))
+                        "last_unsupported_format" (schema/safe-map-get wire-diag :last-unsupported-format)})
+        ver (str (or (schema/safe-map-get rctx :version) config/version))
         defense-wire (normalize-defense-summary-wire
-                      (or (safe-map-get rctx :defense)
-                          (safe-map-get st :defense-summary)))
-        os-wire (build-os-telemetry (or (safe-map-get rctx :os)
-                                        (safe-map-get st :os)))
-        wire-kem (when-let [rk (or (safe-map-get st :kem-keys)
-                                   (safe-map-get st "kem_keys")
-                                   (safe-map-get rctx :kem-keys)
-                                   (safe-map-get rctx "kem_keys"))]
+                      (or (schema/safe-map-get rctx :defense)
+                          (schema/safe-map-get st :defense-summary)))
+        os-wire (build-os-telemetry (or (schema/safe-map-get rctx :os)
+                                        (schema/safe-map-get st :os)))
+        wire-kem (when-let [rk (or (schema/safe-map-get st :kem-keys)
+                                   (schema/safe-map-get st "kem_keys")
+                                   (schema/safe-map-get rctx :kem-keys)
+                                   (schema/safe-map-get rctx "kem_keys"))]
                    (sb/kem-keys->wire-map rk))
-        raw-bin-sha (or (safe-map-get rctx :binary-sha256)
-                        (safe-map-get rctx "binary_sha256")
-                        (safe-map-get st :binary-sha256)
-                        (safe-map-get st "binary_sha256"))
+        raw-bin-sha (or (schema/safe-map-get rctx :binary-sha256)
+                        (schema/safe-map-get rctx "binary_sha256")
+                        (schema/safe-map-get st :binary-sha256)
+                        (schema/safe-map-get st "binary_sha256"))
         norm-bin-sha (when (and (string? raw-bin-sha)
                                 (re-matches #"(?i)[0-9a-f]{64}" (str/trim raw-bin-sha)))
                        (str/lower-case (str/trim raw-bin-sha)))
-        raw-commit (or (safe-map-get rctx :build-commit)
-                       (safe-map-get rctx "build_commit")
-                       (safe-map-get st :build-commit)
-                       (safe-map-get st "build_commit"))
+        raw-commit (or (schema/safe-map-get rctx :build-commit)
+                       (schema/safe-map-get rctx "build_commit")
+                       (schema/safe-map-get st :build-commit)
+                       (schema/safe-map-get st "build_commit"))
         norm-commit (when (and (string? raw-commit) (not (str/blank? raw-commit)))
                       (str/trim raw-commit))
-        net-gen (max 1 (long (or (safe-map-get st :network-generation)
-                                 (safe-map-get rctx :network-generation)
+        net-gen (max 1 (long (or (schema/safe-map-get st :network-generation)
+                                 (schema/safe-map-get rctx :network-generation)
                                  1)))
-        raw-gcid (or (safe-map-get st :network-genesis-cid)
-                     (safe-map-get (safe-map-get st :bootstrap) :network-genesis-cid)
-                     (safe-map-get rctx :network-genesis-cid))
+        raw-gcid (or (schema/safe-map-get st :network-genesis-cid)
+                     (schema/safe-map-get (schema/safe-map-get st :bootstrap) :network-genesis-cid)
+                     (schema/safe-map-get rctx :network-genesis-cid))
         net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
                    (str/lower-case (str/trim raw-gcid)))]
     (cond-> (merge
@@ -632,9 +630,9 @@
                       "schema_version" status-schema-version
                       "version" ver
                       "runtime" runtime-str
-                      "pubkey" (safe-map-get st :pubkey)
-                      "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
-                      "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
+                      "pubkey" (schema/safe-map-get st :pubkey)
+                      "subnet_id" (str (or (schema/safe-map-get st :subnet-id) "global"))
+                      "subscribed_subnets" (vec (sort (map str (or (schema/safe-map-get st :subscribed-subnets) #{}))))
                       "connected" connected?
                       "transport_healthy" transport-healthy?
                       "phase" phase-str
@@ -671,20 +669,20 @@
                       "epoch" epoch
                       "balance" balance
                       "spendable" spendable
-                      "unread_events" (count (or (safe-map-get st :event-queue) []))
+                      "unread_events" (count (or (schema/safe-map-get st :event-queue) []))
                       "inbox_count" (count inbox-items)
                       "petnames" petnames-sorted
                       "wire_protocol" wire-proto
-                      "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
-                      "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+                      "storage" (build-storage-telemetry (or (schema/safe-map-get rctx :storage) (schema/safe-map-get st :storage)))
+                      "latency" (build-latency-telemetry (or (schema/safe-map-get rctx :latency) (schema/safe-map-get st :latency)))}
                norm-bin-sha (assoc "binary_sha256" norm-bin-sha)
                norm-commit (assoc "build_commit" norm-commit))
-             (when-let [raw-mem (or (safe-map-get rctx :memory) (safe-map-get st :memory))]
+             (when-let [raw-mem (or (schema/safe-map-get rctx :memory) (schema/safe-map-get st :memory))]
                {"memory" (if (map? raw-mem)
                            (let [nn-m (fn [& ks]
-                                        (when-let [v (some #(let [x (safe-map-get raw-mem %)] (when (number? x) x)) ks)]
+                                        (when-let [v (some #(let [x (schema/safe-map-get raw-mem %)] (when (number? x) x)) ks)]
                                           (max 0 (long v))))
-                                 hs (or (safe-map-get raw-mem :heap_spaces) (safe-map-get raw-mem "heap_spaces"))]
+                                 hs (or (schema/safe-map-get raw-mem :heap_spaces) (schema/safe-map-get raw-mem "heap_spaces"))]
                              (cond-> {}
                                (nn-m :rss_bytes :rss-bytes "rss_bytes" "rss-bytes")
                                (assoc "rss_bytes" (nn-m :rss_bytes :rss-bytes "rss_bytes" "rss-bytes"))
@@ -700,9 +698,9 @@
                                (assoc "heap_spaces" hs)))
                            raw-mem)})
              (when-let [oha (normalize-off-heap-attribution-wire
-                             (or (safe-map-get rctx :off-heap-attribution)
-                                 (safe-map-get st :off_heap_attribution)
-                                 (safe-map-get st "off_heap_attribution")))]
+                             (or (schema/safe-map-get rctx :off-heap-attribution)
+                                 (schema/safe-map-get st :off_heap_attribution)
+                                 (schema/safe-map-get st "off_heap_attribution")))]
                {"off_heap_attribution" oha}))
       (some? os-wire) (assoc "os" os-wire)
       (some? defense-wire) (assoc "defense" defense-wire))))
@@ -713,41 +711,41 @@
   [defense-summary]
   (when (map? defense-summary)
     {"enabled" (boolean (if (contains? defense-summary :enabled)
-                          (safe-map-get defense-summary :enabled)
-                          (safe-map-get defense-summary "enabled" true)))
-     "policy_generation" (max 0 (long (or (safe-map-get defense-summary :policy-generation)
-                                          (safe-map-get defense-summary :policy_generation)
-                                          (safe-map-get defense-summary "policy_generation")
+                          (schema/safe-map-get defense-summary :enabled)
+                          (schema/safe-map-get defense-summary "enabled" true)))
+     "policy_generation" (max 0 (long (or (schema/safe-map-get defense-summary :policy-generation)
+                                          (schema/safe-map-get defense-summary :policy_generation)
+                                          (schema/safe-map-get defense-summary "policy_generation")
                                           0)))
-     "tracked_sources" (max 0 (long (or (safe-map-get defense-summary :tracked-sources)
-                                        (safe-map-get defense-summary :tracked_sources)
-                                        (safe-map-get defense-summary "tracked_sources")
+     "tracked_sources" (max 0 (long (or (schema/safe-map-get defense-summary :tracked-sources)
+                                        (schema/safe-map-get defense-summary :tracked_sources)
+                                        (schema/safe-map-get defense-summary "tracked_sources")
                                         0)))
-     "max_tracked_sources" (max 1 (long (or (safe-map-get defense-summary :max-tracked-sources)
-                                            (safe-map-get defense-summary :max_tracked_sources)
-                                            (safe-map-get defense-summary "max_tracked_sources")
+     "max_tracked_sources" (max 1 (long (or (schema/safe-map-get defense-summary :max-tracked-sources)
+                                            (schema/safe-map-get defense-summary :max_tracked_sources)
+                                            (schema/safe-map-get defense-summary "max_tracked_sources")
                                             4096)))
-     "active_bans" (max 0 (long (or (safe-map-get defense-summary :active-bans)
-                                    (safe-map-get defense-summary :active_bans)
-                                    (safe-map-get defense-summary "active_bans")
+     "active_bans" (max 0 (long (or (schema/safe-map-get defense-summary :active-bans)
+                                    (schema/safe-map-get defense-summary :active_bans)
+                                    (schema/safe-map-get defense-summary "active_bans")
                                     0)))
-     "relay_legs_active" (max 0 (long (or (safe-map-get defense-summary :relay-legs-active)
-                                          (safe-map-get defense-summary :relay_legs_active)
-                                          (safe-map-get defense-summary "relay_legs_active")
+     "relay_legs_active" (max 0 (long (or (schema/safe-map-get defense-summary :relay-legs-active)
+                                          (schema/safe-map-get defense-summary :relay_legs_active)
+                                          (schema/safe-map-get defense-summary "relay_legs_active")
                                           0)))
-     "relay_legs_max" (max 1 (long (or (safe-map-get defense-summary :relay-legs-max)
-                                       (safe-map-get defense-summary :relay_legs_max)
-                                       (safe-map-get defense-summary "relay_legs_max")
+     "relay_legs_max" (max 1 (long (or (schema/safe-map-get defense-summary :relay-legs-max)
+                                       (schema/safe-map-get defense-summary :relay_legs_max)
+                                       (schema/safe-map-get defense-summary "relay_legs_max")
                                        128)))
-     "pressure_state" (kw-or-str->name (or (safe-map-get defense-summary :pressure-state)
-                                           (safe-map-get defense-summary :pressure_state)
-                                           (safe-map-get defense-summary "pressure_state"))
+     "pressure_state" (kw-or-str->name (or (schema/safe-map-get defense-summary :pressure-state)
+                                           (schema/safe-map-get defense-summary :pressure_state)
+                                           (schema/safe-map-get defense-summary "pressure_state"))
                                        "nominal")
-     "counters" (map->snake-str-map (or (safe-map-get defense-summary :counters)
-                                        (safe-map-get defense-summary "counters")
+     "counters" (map->snake-str-map (or (schema/safe-map-get defense-summary :counters)
+                                        (schema/safe-map-get defense-summary "counters")
                                         {}))
-     "phase2" (map->snake-str-map (or (safe-map-get defense-summary :phase2)
-                                      (safe-map-get defense-summary "phase2")
+     "phase2" (map->snake-str-map (or (schema/safe-map-get defense-summary :phase2)
+                                      (schema/safe-map-get defense-summary "phase2")
                                       {}))}))
 
 (def default-latency-ring-max
@@ -801,20 +799,20 @@
   "BIP-025 §5.3: Normalizes optional storage metrics into canonical snake_case wire map."
   [storage-ctx]
   (let [s (or storage-ctx {})
-        by-tier (or (safe-map-get s :cache-entries-by-tier)
-                    (safe-map-get s "cache_entries_by_tier")
+        by-tier (or (schema/safe-map-get s :cache-entries-by-tier)
+                    (schema/safe-map-get s "cache_entries_by_tier")
                     {})]
-    {"state_bytes" (max 0 (long (or (safe-map-get s :state-bytes) (safe-map-get s "state_bytes") 0)))
-     "cache_bytes" (max 0 (long (or (safe-map-get s :cache-bytes) (safe-map-get s "cache_bytes") 0)))
-     "cache_index_bytes" (max 0 (long (or (safe-map-get s :cache-index-bytes) (safe-map-get s "cache_index_bytes") 0)))
-     "cache_entries" (max 0 (long (or (safe-map-get s :cache-entries) (safe-map-get s "cache_entries") 0)))
-     "cache_entries_by_tier" {"pinned" (max 0 (long (or (safe-map-get by-tier :pinned) (safe-map-get by-tier "pinned") 0)))
-                              "active_pointer" (max 0 (long (or (safe-map-get by-tier :active-pointer) (safe-map-get by-tier "active_pointer") 0)))
-                              "historical_unreferenced" (max 0 (long (or (safe-map-get by-tier :historical-unreferenced) (safe-map-get by-tier "historical_unreferenced") 0)))}
-     "cache_budget_bytes" (max 0 (long (or (safe-map-get s :cache-budget-bytes) (safe-map-get s "cache_budget_bytes") 0)))
-     "events_log_bytes" (max 0 (long (or (safe-map-get s :events-log-bytes) (safe-map-get s "events_log_bytes") 0)))
-     "events_log_max_bytes" (max 0 (long (or (safe-map-get s :events-log-max-bytes) (safe-map-get s "events_log_max_bytes") 0)))
-     "host_free_disk_bytes" (let [hf (or (safe-map-get s :host-free-disk-bytes) (safe-map-get s "host_free_disk_bytes"))]
+    {"state_bytes" (max 0 (long (or (schema/safe-map-get s :state-bytes) (schema/safe-map-get s "state_bytes") 0)))
+     "cache_bytes" (max 0 (long (or (schema/safe-map-get s :cache-bytes) (schema/safe-map-get s "cache_bytes") 0)))
+     "cache_index_bytes" (max 0 (long (or (schema/safe-map-get s :cache-index-bytes) (schema/safe-map-get s "cache_index_bytes") 0)))
+     "cache_entries" (max 0 (long (or (schema/safe-map-get s :cache-entries) (schema/safe-map-get s "cache_entries") 0)))
+     "cache_entries_by_tier" {"pinned" (max 0 (long (or (schema/safe-map-get by-tier :pinned) (schema/safe-map-get by-tier "pinned") 0)))
+                              "active_pointer" (max 0 (long (or (schema/safe-map-get by-tier :active-pointer) (schema/safe-map-get by-tier "active_pointer") 0)))
+                              "historical_unreferenced" (max 0 (long (or (schema/safe-map-get by-tier :historical-unreferenced) (schema/safe-map-get by-tier "historical_unreferenced") 0)))}
+     "cache_budget_bytes" (max 0 (long (or (schema/safe-map-get s :cache-budget-bytes) (schema/safe-map-get s "cache_budget_bytes") 0)))
+     "events_log_bytes" (max 0 (long (or (schema/safe-map-get s :events-log-bytes) (schema/safe-map-get s "events_log_bytes") 0)))
+     "events_log_max_bytes" (max 0 (long (or (schema/safe-map-get s :events-log-max-bytes) (schema/safe-map-get s "events_log_max_bytes") 0)))
+     "host_free_disk_bytes" (let [hf (or (schema/safe-map-get s :host-free-disk-bytes) (schema/safe-map-get s "host_free_disk_bytes"))]
                               (when (number? hf) (max 0 (long hf))))}))
 
 (defn build-latency-telemetry
@@ -822,11 +820,11 @@
   [latency-ctx]
   (let [l (or latency-ctx {})
         norm (fn [k-kw k-str]
-               (let [v (or (safe-map-get l k-kw) (safe-map-get l k-str))]
+               (let [v (or (schema/safe-map-get l k-kw) (schema/safe-map-get l k-str))]
                  (if (map? v)
-                   {"last" (max 0 (long (or (safe-map-get v "last") (safe-map-get v :last) 0)))
-                    "p95" (max 0 (long (or (safe-map-get v "p95") (safe-map-get v :p95) 0)))
-                    "max" (max 0 (long (or (safe-map-get v "max") (safe-map-get v :max) 0)))}
+                   {"last" (max 0 (long (or (schema/safe-map-get v "last") (schema/safe-map-get v :last) 0)))
+                    "p95" (max 0 (long (or (schema/safe-map-get v "p95") (schema/safe-map-get v :p95) 0)))
+                    "max" (max 0 (long (or (schema/safe-map-get v "max") (schema/safe-map-get v :max) 0)))}
                    (summarize-latency-ring v))))]
     {"state_save_latency_ms" (norm :state-save-ms "state_save_latency_ms")
      "ctl_latency_ms" (norm :ctl-ms "ctl_latency_ms")
@@ -1032,9 +1030,9 @@
    (let [cfg (merge default-os-thresholds thresholds)
          thresh (double (:fd-utilization-high-pct cfg 75.0))
          s (or os-sample {})
-         fds (or (safe-map-get s :open_fds) (safe-map-get s "open_fds"))
-         fd-limit (or (safe-map-get s :fd_limit_soft) (safe-map-get s "fd_limit_soft"))
-         util (or (let [u (or (safe-map-get s :fd_utilization_pct) (safe-map-get s "fd_utilization_pct"))]
+         fds (or (schema/safe-map-get s :open_fds) (schema/safe-map-get s "open_fds"))
+         fd-limit (or (schema/safe-map-get s :fd_limit_soft) (schema/safe-map-get s "fd_limit_soft"))
+         util (or (let [u (or (schema/safe-map-get s :fd_utilization_pct) (schema/safe-map-get s "fd_utilization_pct"))]
                     (when (number? u) (max 0.0 (double u))))
                   (compute-fd-utilization-pct fds fd-limit))]
      (when (and (number? util) (>= util thresh))
@@ -1075,21 +1073,21 @@
          cfg (merge default-os-thresholds thresholds)
          hyst (max 1 (long (:hysteresis-ticks cfg 2)))
          s (or os-sample {})
-         cw (long (or (safe-map-get s :close_wait)
-                      (safe-map-get (safe-map-get s :sockets) :close_wait)
+         cw (long (or (schema/safe-map-get s :close_wait)
+                      (schema/safe-map-get (schema/safe-map-get s :sockets) :close_wait)
                       0))
-         steal (double (or (safe-map-get s :cpu_steal_pct)
-                           (safe-map-get (safe-map-get s :cpu) :steal_pct)
+         steal (double (or (schema/safe-map-get s :cpu_steal_pct)
+                           (schema/safe-map-get (schema/safe-map-get s :cpu) :steal_pct)
                            0.0))
-         fds (or (safe-map-get s :open_fds) (safe-map-get s "open_fds"))
-         fd-limit (or (safe-map-get s :fd_limit_soft) (safe-map-get s "fd_limit_soft"))
-         fd-util (or (let [u (or (safe-map-get s :fd_utilization_pct) (safe-map-get s "fd_utilization_pct"))]
+         fds (or (schema/safe-map-get s :open_fds) (schema/safe-map-get s "open_fds"))
+         fd-limit (or (schema/safe-map-get s :fd_limit_soft) (schema/safe-map-get s "fd_limit_soft"))
+         fd-util (or (let [u (or (schema/safe-map-get s :fd_utilization_pct) (schema/safe-map-get s "fd_utilization_pct"))]
                        (when (number? u) (max 0.0 (double u))))
                      (compute-fd-utilization-pct fds fd-limit))
-         disk-free (or (safe-map-get s :disk_free_bytes)
-                       (safe-map-get (safe-map-get s :disk) :free_bytes))
-         swap-used (or (safe-map-get s :swap_used_bytes)
-                       (safe-map-get (safe-map-get s :swap) :used_bytes))
+         disk-free (or (schema/safe-map-get s :disk_free_bytes)
+                       (schema/safe-map-get (schema/safe-map-get s :disk) :free_bytes))
+         swap-used (or (schema/safe-map-get s :swap_used_bytes)
+                       (schema/safe-map-get (schema/safe-map-get s :swap) :used_bytes))
          cw-breach? (> cw (long (:close-wait-high cfg)))
          cw-streak (if cw-breach? (inc (long (get-in st [:streaks :close_wait_high] 0))) 0)
          cw-fire? (>= cw-streak hyst)
@@ -1141,26 +1139,26 @@
   "BIP-027 S4: Normalizes host OS telemetry into canonical `bitecho.status/v1` `os` wire map."
   [os-ctx]
   (when (map? os-ctx)
-    (let [socks (or (safe-map-get os-ctx :sockets) (safe-map-get os-ctx "sockets") {})
-          cpu (or (safe-map-get os-ctx :cpu) (safe-map-get os-ctx "cpu") {})
-          mem (or (safe-map-get os-ctx :memory) (safe-map-get os-ctx "memory") {})
-          swp (or (safe-map-get os-ctx :swap) (safe-map-get os-ctx "swap") {})
-          dsk (or (safe-map-get os-ctx :disk) (safe-map-get os-ctx "disk") {})
-          fds (or (safe-map-get os-ctx :open_fds) (safe-map-get os-ctx "open_fds"))
-          fd-limit (or (safe-map-get os-ctx :fd_limit_soft) (safe-map-get os-ctx "fd_limit_soft"))
-          fd-util (or (let [u (or (safe-map-get os-ctx :fd_utilization_pct) (safe-map-get os-ctx "fd_utilization_pct"))]
+    (let [socks (or (schema/safe-map-get os-ctx :sockets) (schema/safe-map-get os-ctx "sockets") {})
+          cpu (or (schema/safe-map-get os-ctx :cpu) (schema/safe-map-get os-ctx "cpu") {})
+          mem (or (schema/safe-map-get os-ctx :memory) (schema/safe-map-get os-ctx "memory") {})
+          swp (or (schema/safe-map-get os-ctx :swap) (schema/safe-map-get os-ctx "swap") {})
+          dsk (or (schema/safe-map-get os-ctx :disk) (schema/safe-map-get os-ctx "disk") {})
+          fds (or (schema/safe-map-get os-ctx :open_fds) (schema/safe-map-get os-ctx "open_fds"))
+          fd-limit (or (schema/safe-map-get os-ctx :fd_limit_soft) (schema/safe-map-get os-ctx "fd_limit_soft"))
+          fd-util (or (let [u (or (schema/safe-map-get os-ctx :fd_utilization_pct) (schema/safe-map-get os-ctx "fd_utilization_pct"))]
                         (when (number? u) (max 0.0 (double u))))
                       (compute-fd-utilization-pct fds fd-limit))
-          thresh (or (safe-map-get os-ctx :thresholds) (safe-map-get os-ctx "thresholds"))
+          thresh (or (schema/safe-map-get os-ctx :thresholds) (schema/safe-map-get os-ctx "thresholds"))
           fd-pressure (cond
-                        (some? (safe-map-get os-ctx :fd_pressure)) (boolean (safe-map-get os-ctx :fd_pressure))
-                        (some? (safe-map-get os-ctx "fd_pressure")) (boolean (safe-map-get os-ctx "fd_pressure"))
-                        (and (map? thresh) (some? (safe-map-get thresh :fd_pressure_high))) (boolean (safe-map-get thresh :fd_pressure_high))
-                        (and (map? thresh) (some? (safe-map-get thresh "fd_pressure_high"))) (boolean (safe-map-get thresh "fd_pressure_high"))
+                        (some? (schema/safe-map-get os-ctx :fd_pressure)) (boolean (schema/safe-map-get os-ctx :fd_pressure))
+                        (some? (schema/safe-map-get os-ctx "fd_pressure")) (boolean (schema/safe-map-get os-ctx "fd_pressure"))
+                        (and (map? thresh) (some? (schema/safe-map-get thresh :fd_pressure_high))) (boolean (schema/safe-map-get thresh :fd_pressure_high))
+                        (and (map? thresh) (some? (schema/safe-map-get thresh "fd_pressure_high"))) (boolean (schema/safe-map-get thresh "fd_pressure_high"))
                         (number? fd-util) (>= (double fd-util) (double (:fd-utilization-high-pct default-os-thresholds)))
                         :else nil)
-          nn-long (fn [m k1 k2] (max 0 (long (or (safe-map-get m k1) (safe-map-get m k2) 0))))
-          nn-dbl (fn [m k1 k2] (max 0.0 (double (or (safe-map-get m k1) (safe-map-get m k2) 0.0))))]
+          nn-long (fn [m k1 k2] (max 0 (long (or (schema/safe-map-get m k1) (schema/safe-map-get m k2) 0))))
+          nn-dbl (fn [m k1 k2] (max 0.0 (double (or (schema/safe-map-get m k1) (schema/safe-map-get m k2) 0.0))))]
       (cond-> {"sockets" {"established" (nn-long socks :established "established")
                           "close_wait" (nn-long socks :close_wait "close_wait")
                           "time_wait" (nn-long socks :time_wait "time_wait")
@@ -1173,9 +1171,9 @@
                          "available_bytes" (nn-long mem :available_bytes "available_bytes")}
                "swap" {"total_bytes" (nn-long swp :total_bytes "total_bytes")
                        "used_bytes" (nn-long swp :used_bytes "used_bytes")}
-               "disk" {"free_bytes" (let [v (or (safe-map-get dsk :free_bytes) (safe-map-get dsk "free_bytes"))]
+               "disk" {"free_bytes" (let [v (or (schema/safe-map-get dsk :free_bytes) (schema/safe-map-get dsk "free_bytes"))]
                                       (when (number? v) (max 0 (long v))))
-                       "total_bytes" (let [v (or (safe-map-get dsk :total_bytes) (safe-map-get dsk "total_bytes"))]
+                       "total_bytes" (let [v (or (schema/safe-map-get dsk :total_bytes) (schema/safe-map-get dsk "total_bytes"))]
                                        (when (number? v) (max 0 (long v))))}
                "open_fds" (when (number? fds) (max 0 (long fds)))
                "fd_limit_soft" (when (number? fd-limit) (max 0 (long fd-limit)))
@@ -1188,16 +1186,16 @@
   [raw]
   (when (map? raw)
     (let [nn-opt (fn [k1 k2]
-                   (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                   (let [v (or (schema/safe-map-get raw k1) (schema/safe-map-get raw k2))]
                      (when (number? v) (max 0 (long v)))))
           dbl-opt (fn [k1 k2]
-                    (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                    (let [v (or (schema/safe-map-get raw k1) (schema/safe-map-get raw k2))]
                       (when (number? v) (max 0.0 (double v)))))
           signed-opt (fn [k1 k2]
-                       (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                       (let [v (or (schema/safe-map-get raw k1) (schema/safe-map-get raw k2))]
                          (when (number? v) (long v))))
-          missing (or (safe-map-get raw :missing-sources) (safe-map-get raw "missing_sources"))
-          gc-mode (or (safe-map-get raw :gc-attribution-mode) (safe-map-get raw "gc_attribution_mode"))]
+          missing (or (schema/safe-map-get raw :missing-sources) (schema/safe-map-get raw "missing_sources"))
+          gc-mode (or (schema/safe-map-get raw :gc-attribution-mode) (schema/safe-map-get raw "gc_attribution_mode"))]
       (cond-> {"agent_conns_count" (nn-opt :agent-conns-count "agent_conns_count")
                "peer_ice_pwds_count" (nn-opt :peer-ice-pwds-count "peer_ice_pwds_count")
                "passthrough_active_pairs" (nn-opt :passthrough-active-pairs "passthrough_active_pairs")
@@ -1227,10 +1225,10 @@
    CLJS `sorted-map`-safe via `safe-map-get`."
   [m]
   (when (map? m)
-    (let [raw-mode (or (safe-map-get m :mode) (safe-map-get m "mode"))
+    (let [raw-mode (or (schema/safe-map-get m :mode) (schema/safe-map-get m "mode"))
           mode-str (if (or (= raw-mode :enforce) (= raw-mode "enforce")) "enforce" "shadow")
           nn (fn [k1 k2]
-               (let [v (or (safe-map-get m k1) (safe-map-get m k2))]
+               (let [v (or (schema/safe-map-get m k1) (schema/safe-map-get m k2))]
                  (max 0 (long (if (number? v) v 0)))))]
       (into {"mode" mode-str "enforce_enabled" (= mode-str "enforce")}
             (map (fn [k] [k (nn (keyword k) k)]))
@@ -1247,8 +1245,8 @@
   (let [base (or base-statusz {})
         rctx (or runtime-ctx {})
         kw-keys? (boolean (some keyword? (keys base)))
-        sec-flags (or (safe-map-get base :security_flags)
-                      (safe-map-get base "security_flags")
+        sec-flags (or (schema/safe-map-get base :security_flags)
+                      (schema/safe-map-get base "security_flags")
                       (normalize-security-flags {} rctx))
         sec-flags-norm (if (map? sec-flags)
                          (assoc sec-flags
@@ -1259,50 +1257,50 @@
                                                     (get sec-flags "keystore_security_tier")
                                                     "ephemeral-memory"))
                          (normalize-security-flags {} rctx))
-        lock-wire (normalize-lock-status (safe-map-get rctx :lock-state))
-        existing-diag (or (safe-map-get base :diagnostics)
-                          (safe-map-get base "diagnostics")
+        lock-wire (normalize-lock-status (schema/safe-map-get rctx :lock-state))
+        existing-diag (or (schema/safe-map-get base :diagnostics)
+                          (schema/safe-map-get base "diagnostics")
                           {})
-        lock-diags (or (safe-map-get (safe-map-get rctx :lock-state) :diagnostics) {})
-        os-thresh-counts (safe-map-get rctx :os-threshold-counts)
+        lock-diags (or (schema/safe-map-get (schema/safe-map-get rctx :lock-state) :diagnostics) {})
+        os-thresh-counts (schema/safe-map-get rctx :os-threshold-counts)
         key-fn (if kw-keys? keyword name)
         merged-diag (cond-> (merge existing-diag
-                                   {(key-fn :duplicate_serve_instance_rejected) (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                                    (key-fn :stale_serve_lock_reclaimed) (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))})
+                                   {(key-fn :duplicate_serve_instance_rejected) (long (or (schema/safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
+                                    (key-fn :stale_serve_lock_reclaimed) (long (or (schema/safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))})
                       (map? os-thresh-counts)
-                      (merge (into {} (map (fn [k] [(key-fn k) (long (or (safe-map-get os-thresh-counts k) 0))])
+                      (merge (into {} (map (fn [k] [(key-fn k) (long (or (schema/safe-map-get os-thresh-counts k) 0))])
                                            [:close_wait_high :open_fds_high :fd_pressure_high
                                             :disk_free_low :cpu_steal_high :swap_used_high]))))
-        storage-wire (build-storage-telemetry (or (safe-map-get rctx :storage)
-                                                  (safe-map-get base :storage)
-                                                  (safe-map-get base "storage")))
-        latency-wire (build-latency-telemetry (or (safe-map-get rctx :latency)
-                                                  (safe-map-get base :latency)
-                                                  (safe-map-get base "latency")))
-        os-wire (build-os-telemetry (or (safe-map-get rctx :os)
-                                        (safe-map-get base :os)
-                                        (safe-map-get base "os")))
+        storage-wire (build-storage-telemetry (or (schema/safe-map-get rctx :storage)
+                                                  (schema/safe-map-get base :storage)
+                                                  (schema/safe-map-get base "storage")))
+        latency-wire (build-latency-telemetry (or (schema/safe-map-get rctx :latency)
+                                                  (schema/safe-map-get base :latency)
+                                                  (schema/safe-map-get base "latency")))
+        os-wire (build-os-telemetry (or (schema/safe-map-get rctx :os)
+                                        (schema/safe-map-get base :os)
+                                        (schema/safe-map-get base "os")))
         off-heap-wire (normalize-off-heap-attribution-wire
-                       (or (safe-map-get rctx :off-heap-attribution)
-                           (safe-map-get base :off_heap_attribution)
-                           (safe-map-get base "off_heap_attribution")))
-        raw-mem (or (safe-map-get base :memory) (safe-map-get base "memory"))
+                       (or (schema/safe-map-get rctx :off-heap-attribution)
+                           (schema/safe-map-get base :off_heap_attribution)
+                           (schema/safe-map-get base "off_heap_attribution")))
+        raw-mem (or (schema/safe-map-get base :memory) (schema/safe-map-get base "memory"))
         enriched-mem (when (map? raw-mem)
-                       (let [ab (or (safe-map-get raw-mem :array_buffers_bytes)
-                                    (safe-map-get raw-mem :array-buffers-bytes)
-                                    (safe-map-get raw-mem "array_buffers_bytes"))
-                             ext (or (safe-map-get raw-mem :external_bytes)
-                                     (safe-map-get raw-mem :external-bytes)
-                                     (safe-map-get raw-mem "external_bytes"))
-                             max-old (or (safe-map-get raw-mem :max_old_space_mb)
-                                         (safe-map-get raw-mem "max_old_space_mb")
-                                         (safe-map-get rctx :max-old-space-mb))
-                             heap-spaces (or (safe-map-get raw-mem :heap_spaces)
-                                             (safe-map-get raw-mem "heap_spaces")
-                                             (safe-map-get rctx :heap-spaces))
-                             jvm-pools (or (safe-map-get raw-mem :jvm_buffer_pools)
-                                           (safe-map-get raw-mem "jvm_buffer_pools")
-                                           (safe-map-get rctx :jvm-buffer-pools))]
+                       (let [ab (or (schema/safe-map-get raw-mem :array_buffers_bytes)
+                                    (schema/safe-map-get raw-mem :array-buffers-bytes)
+                                    (schema/safe-map-get raw-mem "array_buffers_bytes"))
+                             ext (or (schema/safe-map-get raw-mem :external_bytes)
+                                     (schema/safe-map-get raw-mem :external-bytes)
+                                     (schema/safe-map-get raw-mem "external_bytes"))
+                             max-old (or (schema/safe-map-get raw-mem :max_old_space_mb)
+                                         (schema/safe-map-get raw-mem "max_old_space_mb")
+                                         (schema/safe-map-get rctx :max-old-space-mb))
+                             heap-spaces (or (schema/safe-map-get raw-mem :heap_spaces)
+                                             (schema/safe-map-get raw-mem "heap_spaces")
+                                             (schema/safe-map-get rctx :heap-spaces))
+                             jvm-pools (or (schema/safe-map-get raw-mem :jvm_buffer_pools)
+                                           (schema/safe-map-get raw-mem "jvm_buffer_pools")
+                                           (schema/safe-map-get rctx :jvm-buffer-pools))]
                          (cond-> raw-mem
                            (number? ab) (assoc (key-fn :array_buffers_bytes) (max 0 (long ab)))
                            (number? ext) (assoc (key-fn :external_bytes) (max 0 (long ext)))
@@ -1310,21 +1308,21 @@
                            (some? heap-spaces) (assoc (key-fn :heap_spaces) heap-spaces)
                            (some? jvm-pools) (assoc (key-fn :jvm_buffer_pools) jvm-pools))))
         defense-wire (normalize-defense-summary-wire
-                      (or (safe-map-get rctx :defense)
-                          (safe-map-get base :defense)
-                          (safe-map-get base "defense")))
+                      (or (schema/safe-map-get rctx :defense)
+                          (schema/safe-map-get base :defense)
+                          (schema/safe-map-get base "defense")))
         metering-wire (normalize-storage-rpc-metering-wire
-                       (or (safe-map-get rctx :storage-rpc-metering)
-                           (safe-map-get base :storage_rpc_metering)
-                           (safe-map-get base "storage_rpc_metering")))
-        raw-net-gen (or (safe-map-get rctx :network-generation)
-                        (safe-map-get base :network_generation)
-                        (safe-map-get base "network_generation")
+                       (or (schema/safe-map-get rctx :storage-rpc-metering)
+                           (schema/safe-map-get base :storage_rpc_metering)
+                           (schema/safe-map-get base "storage_rpc_metering")))
+        raw-net-gen (or (schema/safe-map-get rctx :network-generation)
+                        (schema/safe-map-get base :network_generation)
+                        (schema/safe-map-get base "network_generation")
                         1)
         net-gen (max 1 (long (if (number? raw-net-gen) raw-net-gen 1)))
-        raw-gcid (or (safe-map-get rctx :network-genesis-cid)
-                     (safe-map-get base :network_genesis_cid)
-                     (safe-map-get base "network_genesis_cid"))
+        raw-gcid (or (schema/safe-map-get rctx :network-genesis-cid)
+                     (schema/safe-map-get base :network_genesis_cid)
+                     (schema/safe-map-get base "network_genesis_cid"))
         net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
                    (str/lower-case (str/trim raw-gcid)))]
     (cond-> (assoc base
@@ -1623,14 +1621,14 @@
        {size-key (raw-len v)}
 
        (map? v)
-       (let [raw-bs (or (safe-map-get v :blob/bytes)
-                        (safe-map-get v :bytes)
-                        (safe-map-get v "blob/bytes")
-                        (safe-map-get v "bytes"))]
+       (let [raw-bs (or (schema/safe-map-get v :blob/bytes)
+                        (schema/safe-map-get v :bytes)
+                        (schema/safe-map-get v "blob/bytes")
+                        (schema/safe-map-get v "bytes"))]
          (if (and (some? raw-bs) (raw-bytes? raw-bs))
-           (let [cid-val (or (safe-map-get v :blob/cid) (safe-map-get v :cid) (safe-map-get v "cid"))
-                 mt-val (or (safe-map-get v :blob/media-type) (safe-map-get v :media-type)
-                            (safe-map-get v :media_type) (safe-map-get v "media_type"))]
+           (let [cid-val (or (schema/safe-map-get v :blob/cid) (schema/safe-map-get v :cid) (schema/safe-map-get v "cid"))
+                 mt-val (or (schema/safe-map-get v :blob/media-type) (schema/safe-map-get v :media-type)
+                            (schema/safe-map-get v :media_type) (schema/safe-map-get v "media_type"))]
              (cond-> {size-key (raw-len raw-bs)}
                cid-val (assoc cid-key cid-val)
                mt-val (assoc media-type-key mt-val)))

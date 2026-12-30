@@ -22,7 +22,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.shell.browser :as browser]
-            [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -3151,8 +3150,8 @@
                       st-rej (:state rej-res)
 
           ;; 3. mesh envelope helpers
-                      valid-env? (mesh/valid-agent-envelope-version? supported-msg)
-                      invalid-env? (mesh/valid-agent-envelope-version? unsupported-msg)
+                      valid-env? (core-mesh/valid-agent-envelope-version? supported-msg)
+                      invalid-env? (core-mesh/valid-agent-envelope-version? unsupported-msg)
                       sample-event {:type :refund-intent :escrow-id "escrow-1" :epoch 1 :seq 1}
                       wrapped (env2-h/wrap-v2 sample-event user-pub user-priv)
                       unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wrapped))]

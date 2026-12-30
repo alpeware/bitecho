@@ -11,7 +11,6 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -35,10 +34,6 @@
 ;; =============================================================================
 ;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
 ;; =============================================================================
-
-(def reconcile-network-genesis-cid
-  "Pure Sans-IO Option B genesis-CID cache reconciler (delegates to `hub-pers/reconcile-network-genesis-cid`)."
-  hub-pers/reconcile-network-genesis-cid)
 
 (defn hydrate-startup-state
   "Pure startup state hydration shared by `run-serve!` and `run-one-shot!` across
@@ -113,9 +108,9 @@
              dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                           (:trusted-dac-anchors-spec opts)
                                                           (:trusted-dac-anchors bootstrap))
-             gen-rec (reconcile-network-genesis-cid (:state dac-rec)
-                                                    (or (:network-genesis-cid opts)
-                                                        (:network-genesis-cid bootstrap)))
+             gen-rec (hub-pers/reconcile-network-genesis-cid (:state dac-rec)
+                                                             (or (:network-genesis-cid opts)
+                                                                 (:network-genesis-cid bootstrap)))
              st (:state gen-rec)
              sec-echo (flags/security-flags->wire
                        (flags/build-security-flags-echo
@@ -154,10 +149,6 @@
     (when (schema/non-blank-str? raw)
       (relay/normalize-relay-base-url raw))))
 
-(def effective-artifact-domain-verb
-  "Delegates to `cli/effective-artifact-domain-verb` (single-source CLI alias resolution)."
-  cli/effective-artifact-domain-verb)
-
 (def shuttle-verbs
   "Set of offline shuttle/airgap CLI verbs."
   #{"export-offer" "export-poll" "export-ack" "export-reveal"
@@ -181,7 +172,7 @@
   [verb cmd-map opts effective-relay-url]
   (let [v (str (or verb ""))
         m (if (map? cmd-map) cmd-map {})
-        eff-domain-verb (effective-artifact-domain-verb v m)
+        eff-domain-verb (cli/effective-artifact-domain-verb v m)
         local-only? (boolean (schema/kget-some m "local_only" "local-only" :local-only))
         shuttle-verb? (contains? shuttle-verbs v)
         sync-explicit? (boolean (or (:sync? opts) (schema/kget-some m "sync" :sync?)))
@@ -278,8 +269,6 @@
                  (and (some? explicit) (not (str/blank? (str explicit))))
                  (conj (str/trim (str explicit))))]
     (vec (sort merged))))
-
-(def build-node-spawn-args "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/build-node-spawn-args)
 
 ;; =============================================================================
 ;; 3. P2P Candidate Filtering, mDNS Query Planning & Envelope Routing (`dial-p2p-peer!` + `route-net-envelope!`)
@@ -700,12 +689,6 @@
    :rpc_unknown_or_settled (long (get-in rt [:diagnostics :rpc-unknown-or-settled] 0))
    :rpc_duplicate_register (long (get-in rt [:diagnostics :rpc-duplicate-register] 0))
    :unexpected_runtime_phase (long (get-in rt [:diagnostics :unexpected-runtime-phase] 0))})
-
-(def derive-cold-boot-mldsa65-signer
-  "Pure helper deriving a deterministic ephemeral ML-DSA-65 transport signer for unrotated
-   cold-boot unlocked identities (no rotated `echp1` `:principal-id`), matching browser
-   `hydrate-browser-live-mldsa65!`. Returns `nil` when locked or rotated without ML-DSA-65 SK."
-  kp/derive-cold-boot-mldsa65-signer)
 
 (defn upgrade-outbound-agent-envelope-v2
   "Gate G-A (Wave 49b): Upgrades an internal agent envelope `{:agent-pubkey ... :event ...}`

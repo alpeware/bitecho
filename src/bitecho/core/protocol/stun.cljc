@@ -69,8 +69,6 @@
        :cljs (let [n (.-length bs)]
                (mapv #(bit-and (aget bs %) 0xff) (range n))))))
 
-(def vec->bytes "Re-export of `fressian/to-byte-array`." fressian/to-byte-array)
-
 (defn- u16-be [v idx]
   (bit-or (bit-shift-left (nth v idx) 8)
           (nth v (inc idx))))
@@ -162,7 +160,7 @@
     (when-not (= 12 (count tx))
       (throw (ex-info "STUN transaction ID must be exactly 12 bytes"
                       {:tx-id-length (count tx)})))
-    (vec->bytes
+    (fressian/to-byte-array
      (concat [0x00 0x01 0x00 0x00]
              magic-cookie-bytes
              tx))))
@@ -206,7 +204,7 @@
                              [0x00 0x01]
                              (put-u16-be xport)
                              xaddr)
-                resp (vec->bytes
+                resp (fressian/to-byte-array
                       (concat (put-u16-be msg-type-binding-response)
                               (put-u16-be (count attr))
                               magic-cookie-bytes
@@ -227,7 +225,7 @@
                              [0x00 0x02]
                              (put-u16-be xport)
                              xaddr)
-                resp (vec->bytes
+                resp (fressian/to-byte-array
                       (concat (put-u16-be msg-type-binding-response)
                               (put-u16-be (count attr))
                               magic-cookie-bytes

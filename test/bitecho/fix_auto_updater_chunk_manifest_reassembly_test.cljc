@@ -12,6 +12,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -107,10 +108,10 @@
                                  :full-node full-m
                                  :jvm-jar jvm-m
                                  :browser browser-m)]
-                  (and (= expected (deploy/resolve-bundle-manifest-cid ptr role))
-                       (= generic-m (deploy/resolve-bundle-manifest-cid {:chunk-manifest-cid generic-m} role))
-                       (nil? (deploy/resolve-bundle-manifest-cid {:light-node-manifest-cid "not-a-64-hex"} :light-node))
-                       (nil? (deploy/resolve-bundle-manifest-cid {} role))))))
+                  (and (= expected (state-root/resolve-bundle-manifest-cid ptr role))
+                       (= generic-m (state-root/resolve-bundle-manifest-cid {:chunk-manifest-cid generic-m} role))
+                       (nil? (state-root/resolve-bundle-manifest-cid {:light-node-manifest-cid "not-a-64-hex"} :light-node))
+                       (nil? (state-root/resolve-bundle-manifest-cid {} role))))))
 
 (deftest direct-chunk-manifest-blob-response-reassembles-and-stages-test
   (testing "When :blob-fetched returns a valid BIP-017a chunk manifest matching :target-cid, reducer fetches all chunks, verifies SHA-256, and stages exact reassembled bundle"

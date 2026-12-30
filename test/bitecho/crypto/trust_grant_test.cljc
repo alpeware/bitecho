@@ -50,11 +50,11 @@
 (deftest prop-identity-alias-threshold-conservation-test
   (testing "P2 canonical SPKI constants, normalization across 64/88/ech1/echp1, and retired 64-hex protection"
     (is (= "302a300506032b6570032100" principal/ed25519-spki-prefix-hex))
-    (is (= "302e020100300506032b657004220420" principal/ed25519-pkcs8-prefix-hex))
+    (is (= "302e020100300506032b657004220420" pqc/ed25519-pkcs8-prefix-hex))
     (is (= "308207b2300b0609608648016503040312038207a100" principal/mldsa65-spki-prefix-hex))
-    (is (= "308204b2300b0609608648016503040402038204a100" principal/mlkem768-spki-prefix-hex))
-    (is (= "302a300506032b656e032100" principal/x25519-spki-prefix-hex))
-    (is (= "3059301306072a8648ce3d020106082a8648ce3d03010703420004" principal/ec2-p256-spki-prefix-hex))
+    (is (= "308204b2300b0609608648016503040402038204a100" pqc/mlkem768-spki-prefix-hex))
+    (is (= "302a300506032b656e032100" pqc/x25519-spki-prefix-hex))
+    (is (= "3059301306072a8648ce3d020106082a8648ce3d03010703420004" pqc/ec2-p256-spki-prefix-hex))
     (let [k1 (env2-h/kp-from-seed 11)
           k2 (env2-h/kp-from-seed 29)
           dsa-prov (pqc/default-mldsa65-provider)
