@@ -87,7 +87,7 @@
                             :ref "refs/heads/main"
                             :base-rev "base-root"
                             :base-manifest-cid (:manifest-blob-cid root-art)
-                            :base-bundle-cid (-> root-art :manifest :bundle-cid)
+                            :base-bundle-cid (get-in root-art [:manifest :bundle-cid])
                             :cas-dir (str cas-dir)
                             :signers [s1 s2]})
                   _ (is (true? (:ok? tip-art)))
@@ -147,7 +147,7 @@
                           "--owner-pubkey" (:pubkey s2)
                           "--privkey-hex" (basalt/bytes->hex (:privkey s2))])]
             (is (true? (:ok? pub-res)))
-            (is (= 2 (count (-> pub-res :manifest :sigs))))
+            (is (= 2 (count (get-in pub-res [:manifest :sigs]))))
             (let [fetch-res (repo-fetch/run-cli
                              ["fetch"
                               "--manifest-cid" (:manifest-blob-cid pub-res)
@@ -170,7 +170,7 @@
                           "--cas-dir" (str cas-dir)
                           "--signers-edn" (str signers-file)])]
             (is (true? (:ok? edn-pub)))
-            (is (= 2 (count (-> edn-pub :manifest :sigs))))
+            (is (= 2 (count (get-in edn-pub [:manifest :sigs]))))
             (let [fetch-res (repo-fetch/run-cli
                              ["fetch"
                               "--manifest-cid" (:manifest-blob-cid edn-pub)

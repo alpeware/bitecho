@@ -1,7 +1,6 @@
 (ns bitecho.shell.jvm-state-and-rollout-test
   "Canonical domain test suite: JVM state diet, Gentoo host and unified rollout, and storage/state wave regressions."
   (:require [bitecho.config :as config]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -14,9 +13,8 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.murmur.core :as murmur]
             [bitecho.shell.browser :as browser]
-            [bitecho.shell.jvm :as jvm-shell]
+            [bitecho.shell.light-node :as light-shell]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -72,7 +70,7 @@
           bob-recv (hub-dispatch/handle-wire-payload (:state bob)
                                                      (fressian/encode-wire offer-gossip)
                                                      (:privkey bob))
-          _ (is (contains? (-> bob-recv :state :pending-offers) sid)
+          _ (is (contains? (get-in bob-recv [:state :pending-offers]) sid)
                 "Bob must have Alice's offer in :pending-offers")
           ;; Bob accepts using the cmd-file syntax: {"cmd":"offer","action":"accept","peer":<alice>}
           bob-acc (hub-dispatch/handle-command (:state bob-recv)
@@ -85,7 +83,7 @@
           (str "Expected ok accept response, got: " (:response bob-acc)))
       (is (= "open" (get-in bob-acc [:response "state"])))
       (is (= "open" (:state bob-sess)))
-      (is (= 1 (count (-> bob-acc :state :sessions)))
+      (is (= 1 (count (get-in bob-acc [:state :sessions])))
           "Must have exactly 1 session on Bob (zero counter-offers)")
       ;; Deliver Bob's accept envelope back to Alice
       (let [acc-env (env2-h/upgrade-env (first (:net-envelopes bob-acc)) (:privkey bob))
@@ -94,7 +92,7 @@
                                                          (:privkey alice))
             alice-sess (get-in alice-recv [:state :sessions sid])]
         (is (= "open" (:state alice-sess)))
-        (is (= 1 (count (-> alice-recv :state :sessions)))
+        (is (= 1 (count (get-in alice-recv [:state :sessions])))
             "Must have exactly 1 session on Alice (zero counter-offers)"))))
 
   (testing "Unknown action on cmd=offer fails loudly with zero burn and zero counter-offers (generative)"
@@ -167,7 +165,7 @@
       (is (some #(= :subscribe-subnets-invalid (:reason %)) (:effects rec)))))
 
   (testing "JVM light-node parse-light-node-args extracts --subscribe-subnets"
-    (let [opts (jvm-shell/parse-light-node-args ["serve" "--subscribe-subnets" "hive/poc,bitecho.org/dev"])]
+    (let [opts (light-shell/parse-light-node-args ["serve" "--subscribe-subnets" "hive/poc,bitecho.org/dev"])]
       (is (= "hive/poc,bitecho.org/dev" (:subscribe-subnets opts))))))
 
 ;; ---------------------------------------------------------------------------
@@ -186,7 +184,7 @@
                               pname gen-pname]
                              (let [node (make-test-node)
                                    peer (make-test-node)
-                                   cmd-map (jvm-shell/build-one-shot-cmd-map "petname-set" [flag pname "--pubkey" (:pubkey peer)])
+                                   cmd-map (light-shell/build-one-shot-cmd-map "petname-set" [flag pname "--pubkey" (:pubkey peer)])
                                    out (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
                                (and (true? (get-in out [:response "ok"]))
                                     (= (str/lower-case pname) (get-in out [:response "petname"]))))))]
@@ -242,9 +240,9 @@
           recv-res (hub-dispatch/handle-wire-payload (:state receiver)
                                                      (fressian/encode-wire env)
                                                      (:privkey receiver))]
-      (is (= 1 (count (-> recv-res :state :broadcast-inbox))))
-      (is (= "hello browser circle" (:text (first (-> recv-res :state :broadcast-inbox)))))
-      (is (= "chat/simon-nexus-axiom" (:subnet-id (first (-> recv-res :state :broadcast-inbox))))))))
+      (is (= 1 (count (get-in recv-res [:state :broadcast-inbox]))))
+      (is (= "hello browser circle" (:text (first (get-in recv-res [:state :broadcast-inbox])))))
+      (is (= "chat/simon-nexus-axiom" (:subnet-id (first (get-in recv-res [:state :broadcast-inbox]))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; S6.8 — Web app reuses existing open session (zero extra channel-opened)
@@ -675,12 +673,12 @@
       (is (= "default/linux/arm64/23.0/no-multilib/hardened" (:profile profile-arm64)))
       (is (= :openrc (:init profile-amd64)))
       (is (= :supervise-daemon (:supervisor profile-amd64)))
-      (is (= "@bitecho-state" (-> profile-amd64 :subvolumes :state)))
+      (is (= "@bitecho-state" (get-in profile-amd64 [:subvolumes :state])))
       (is (true? (:reproducible? repro)))
-      (is (= (-> build-1 :subtree-roots :os-subtree)
-             (-> build-2 :subtree-roots :os-subtree)))
-      (is (= (-> build-1 :subtree-roots :runtime-subtree)
-             (-> build-2 :subtree-roots :runtime-subtree)))
+      (is (= (get-in build-1 [:subtree-roots :os-subtree])
+             (get-in build-2 [:subtree-roots :os-subtree])))
+      (is (= (get-in build-1 [:subtree-roots :runtime-subtree])
+             (get-in build-2 [:subtree-roots :runtime-subtree])))
       (is (= (:system-merkle-root build-1) (:system-merkle-root build-2)))
       (is (false? (:reproducible? non-repro-res)))
       (is (= [:os-subtree] (:divergent-subtrees non-repro-res)))
@@ -729,7 +727,7 @@
           ;; Stage & activate config pointer at epoch 20
           staged (deploy/stage-config-pointer node-st cfg-ptr)
           activated (deploy/apply-epoch-boundary-configs (:state staged) 20)
-          audit-check (deploy/reconstruct-cluster-history-from-audit-trail (-> activated :state :audit-trail) 20)]
+          audit-check (deploy/reconstruct-cluster-history-from-audit-trail (get-in activated [:state :audit-trail]) 20)]
       (is (false? (:ok? tampered-res)))
       (is (some #(= :binpkg-verification-failed (:reason %)) (:effects tampered-res)))
       (is (false? (:ok? unsigned-res)))
@@ -860,10 +858,10 @@
       (is (true? (:valid? (host/verify-layer-proof app-proof claimed-root))))
       (is (false? (:match? div)))
       (is (= [:os-subtree] (:divergent-subtrees div)))
-      (is (= (-> expected-manifest :subtree-roots :runtime-subtree)
-             (-> drifted-manifest :subtree-roots :runtime-subtree)))
-      (is (= (-> expected-manifest :subtree-roots :app-subtree)
-             (-> drifted-manifest :subtree-roots :app-subtree))))))
+      (is (= (get-in expected-manifest [:subtree-roots :runtime-subtree])
+             (get-in drifted-manifest [:subtree-roots :runtime-subtree])))
+      (is (= (get-in expected-manifest [:subtree-roots :app-subtree])
+             (get-in drifted-manifest [:subtree-roots :app-subtree]))))))
 
 (deftest s-d37-6-kexec-kernel-update-and-fallback-gate-test
   (testing "S-D37-6: Kernel bump with :reboot-required? true completes via kexec inside downtime budget; failure falls back to cold reboot and two consecutive failures trip stage gate"
@@ -1028,7 +1026,7 @@
       (is (= :watching (:phase w3)))
       (is (= v15-cid (:current-code-cid w3)))
       (is (= (:system-merkle-root v15-manifest) (:current-merkle-root w3)))
-      (is (= 2 (-> w3 :current-pointer :seq)))
+      (is (= 2 (get-in w3 [:current-pointer :seq])))
       (is (some #(= :audit-record (:op %)) effs3))
       (is (true? (:chain-valid? (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail w3) 58))))
       ;; Combined rollback assertions (host + node consistent on v14, @bitecho-state untouched)
@@ -1126,7 +1124,7 @@
                                :epoch ep}))
                           (range receipts-per-epoch))
              ;; Stage receipts
-              st1 (reduce (fn [s r] (:state (contagion/stage-receipt s r))) st rcpts)
+              st1 (reduce (fn [s r] (:state (sm/stage-receipt s r))) st rcpts)
              ;; Create block for ep
               blk (streamlet/->Block ep parent rcpts (nth voters (mod ep (count voters))) (make-hex-id "" (+ 900000 ep)))
               bh (streamlet/hash-block blk)
@@ -1254,11 +1252,11 @@
                                          :last-executed-finalized-epoch fin-epoch))
                       ;; Stage all 4 receipts with their epochs
                       st-staged (reduce (fn [s [rid ep]]
-                                          (:state (contagion/stage-receipt s {:receipt-id rid
-                                                                              :type :burn
-                                                                              :sender "node-a"
-                                                                              :amount 10
-                                                                              :epoch ep})))
+                                          (:state (sm/stage-receipt s {:receipt-id rid
+                                                                       :type :burn
+                                                                       :sender "node-a"
+                                                                       :amount 10
+                                                                       :epoch ep})))
                                         base-st
                                         [[rid-older older-ep]
                                          [rid-boundary boundary-ep]
@@ -1270,11 +1268,11 @@
                                          :executed-receipt-order [rid-older rid-boundary rid-inside rid-newer]))
                       pruned (sm/prune-epoch-state st-exec (+ fin-epoch 2) cfg)
                       ;; Attempt replay of the receipt just inside the horizon
-                      replay-inside (contagion/stage-receipt pruned {:receipt-id rid-inside
-                                                                     :type :burn
-                                                                     :sender "node-a"
-                                                                     :amount 10
-                                                                     :epoch inside-ep})
+                      replay-inside (sm/stage-receipt pruned {:receipt-id rid-inside
+                                                              :type :burn
+                                                              :sender "node-a"
+                                                              :amount 10
+                                                              :epoch inside-ep})
                       known-ord (:known-receipt-order pruned)
                       exec-ord (:executed-receipt-order pruned)
                       known-ids (:known-receipt-ids pruned)
@@ -1330,11 +1328,11 @@
                       ;; Immediately pruning at fin-epoch must keep all legacy receipts
                       pruned-now (sm/prune-epoch-state hydrated (+ fin-epoch 2) cfg)
                       ;; Immediate replay must be rejected
-                      replay-res (contagion/stage-receipt pruned-now {:receipt-id (first legacy-rids)
-                                                                      :type :burn
-                                                                      :sender "alice"
-                                                                      :amount 10
-                                                                      :epoch fin-epoch})
+                      replay-res (sm/stage-receipt pruned-now {:receipt-id (first legacy-rids)
+                                                               :type :burn
+                                                               :sender "alice"
+                                                               :amount 10
+                                                               :epoch fin-epoch})
                       ;; At fin-epoch + safety - 1, still retained
                       near-ep (+ fin-epoch (dec safety))
                       pruned-near (sm/prune-epoch-state
@@ -1427,7 +1425,7 @@
 (deftest test-s1-2-buffer-future-vote-drops-at-or-below-finalized-epoch
   (testing "Incoming :receive-vote for unknown block with epoch <= finalized-epoch is not buffered in :future-votes"
     (let [kp (crypto/generate-keypair)
-          pk-hex (fressian/bytes->hex (:public kp))
+          pk-hex (streamlet/bytes->hex (:public kp))
           lfb (streamlet/->Block 20 "genesis" [] pk-hex "aa")
           lfb-hash (streamlet/hash-block lfb)
           state {:epoch 22
@@ -1438,8 +1436,8 @@
                  :validators [pk-hex]
                  :peers-map {pk-hex (:public kp)}
                  :future-votes {}}
-          stale-sig (fressian/bytes->hex (crypto/sign (:private kp) (fressian/utf8->bytes "unknown-old-bh")))
-          fut-sig (fressian/bytes->hex (crypto/sign (:private kp) (fressian/utf8->bytes "unknown-fut-bh")))
+          stale-sig (streamlet/bytes->hex (crypto/sign (:private kp) (fressian/utf8->bytes "unknown-old-bh")))
+          fut-sig (streamlet/bytes->hex (crypto/sign (:private kp) (fressian/utf8->bytes "unknown-fut-bh")))
           stale-vote (streamlet/->Vote "unknown-old-bh" 20 stale-sig)
           fut-vote (streamlet/->Vote "unknown-fut-bh" 21 fut-sig)
           st1 (:state (streamlet/handle-streamlet-event state {:type :receive-vote
@@ -1492,7 +1490,7 @@
                                        :block-vote-proofs proofs))
                       pruned (streamlet/prune-block-vote-proofs (streamlet/prune-streamlet-state state))
                       pruned-proofs (:block-vote-proofs pruned)
-                      checkpoint (murmur/build-checkpoint-snapshot pruned)]
+                      checkpoint (sm/build-checkpoint-snapshot pruned)]
                   (and
                    ;; All older finalized block proofs are pruned
                    (every? #(not (contains? pruned-proofs %)) older-fin)
@@ -1516,8 +1514,8 @@
         "Block retention must be >= default-max-ancestor-sync-depth")
     (is (<= streamlet/default-streamlet-retention-epochs 64)
         "Block retention tightened to catchup horizon (64 epochs) to keep snapshot < 1 MB")
-    (is (pos-int? contagion/default-receipt-replay-safety-epochs))
-    (is (> contagion/default-receipt-replay-safety-epochs contagion/max-receipt-age-epochs)
+    (is (pos-int? sm/default-receipt-replay-safety-epochs))
+    (is (> sm/default-receipt-replay-safety-epochs sm/max-receipt-age-epochs)
         "Receipt replay safety window must strictly exceed max-receipt-age-epochs (64)")))
 
 ;; =============================================================================

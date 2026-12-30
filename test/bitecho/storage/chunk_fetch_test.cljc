@@ -358,7 +358,7 @@
           ;; ZERO redundant network fetches for cached chunks 0..3 during resume
           (is (= [4 5 6 7] (vec (sort resumed-fetched-indices))))
           (is (= 4 (- (:network-fetches st-done) fetches-before-resume)))
-          (is (= (-> st-done :diagnostics :dropped) (causes-sum st-done))))))))
+          (is (= (get-in st-done [:diagnostics :dropped]) (causes-sum st-done))))))))
 
 (deftest test-fault-injection-and-diagnostics-invariants
   (let [manifest (make-valid-manifest {:total-bytes 131072 :chunk-size 65536})
@@ -390,7 +390,7 @@
                                           :size 1234})]
           (is (= :failed (:phase st3)))
           (is (= 1 (get-in st3 [:diagnostics :causes :chunk-size-mismatch])))
-          (is (= (-> st3 :diagnostics :dropped) (causes-sum st3))))))
+          (is (= (get-in st3 [:diagnostics :dropped]) (causes-sum st3))))))
 
     (testing "HTTP 410 emits :chunk-gone and :grace-expired, NEVER blacklists mirror, NEVER counts :chunk-fetch-failed"
       (let [[st1 effs1] (cf/transition st0 {:type :start :generation 1})
@@ -408,7 +408,7 @@
         (is (= 1 (get-in st2 [:diagnostics :causes :grace-expired])))
         (is (some #(= :chunk-gone (:kind %)) effs2))
         (is (some #(= :grace-expired (:kind %)) effs2))
-        (is (= (-> st2 :diagnostics :dropped) (causes-sum st2)))))
+        (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "OPFS cache eviction emits :cache-evicted and re-queues chunk"
       (let [[st1 _] (cf/transition st0 {:type :start :generation 1 :cached-indices #{0}})
@@ -416,7 +416,7 @@
         (is (= 1 (get-in st2 [:diagnostics :causes :cache-evicted])))
         (is (not (contains? (:staged-chunks st2) 0)))
         (is (some #(and (= :fetch-chunk (:type %)) (= 0 (:index %))) effs2))
-        (is (= (-> st2 :diagnostics :dropped) (causes-sum st2)))))
+        (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "Stale-generation callback emits :ignored-stale-chunk with zero operational state mutation"
       (let [[st1 _] (cf/transition st0 {:type :start :generation 2})
@@ -429,7 +429,7 @@
         (is (= (dissoc st1 :diagnostics) (dissoc st2 :diagnostics)))
         (is (= 1 (get-in st2 [:diagnostics :causes :ignored-stale-chunk])))
         (is (some #(= :ignored-stale-chunk (:kind %)) effs2))
-        (is (= (-> st2 :diagnostics :dropped) (causes-sum st2)))))
+        (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "Staged chunk corruption during hashing emits :staged-chunk-corrupt and re-queues; total SHA-256 mismatch emits :total-sha256-mismatch"
       (let [[st1 _] (cf/transition st0 {:type :start :generation 1 :cached-indices #{0 1}})
@@ -444,7 +444,7 @@
           (is (= :failed (:phase sc)))
           (is (= 1 (get-in sc [:diagnostics :causes :total-sha256-mismatch])))
           (is (some #(= :total-sha256-mismatch (:kind %)) effs-c))
-          (is (= (-> sc :diagnostics :dropped) (causes-sum sc))))))))
+          (is (= (get-in sc [:diagnostics :dropped]) (causes-sum sc))))))))
 
 ;; =============================================================================
 ;; 5. Generative & Model-Based Command-Sequence Property Tests (Rule 1)
@@ -550,5 +550,5 @@
                        (<= (:hash-cursor final-state) n-chunks)
                        (= (:bytes-at-rest final-state)
                           (+ (:hashed-bytes final-state) (:staged-unhashed-bytes final-state)))
-                       (= (-> final-state :diagnostics :dropped)
+                       (= (get-in final-state [:diagnostics :dropped])
                           (causes-sum final-state))))))

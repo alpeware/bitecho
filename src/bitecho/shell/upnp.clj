@@ -6,7 +6,7 @@
      (`discover-gateway!`, `get-external-ip!`, `add-port-mapping!`, `delete-port-mapping!`)
      emitting counted `:diagnose` effects on timeout, CGNAT, or SOAP faults (Rule 5)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
+            [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str]
             [clojure.xml :as xml])
   (:import [java.io ByteArrayInputStream]
@@ -532,8 +532,8 @@
          diagnose-fn (or (:diagnose-fn opts) (fn [_] nil))
          renew-fn (or (:renew-fn opts) (fn [] (ensure-ingress-port-mappings! (merge config opts))))
          lease-root-atom (atom {:stopped? false :last-result nil})
-         stopped? (rt-adapter/make-atom-cursor lease-root-atom [:stopped?])
-         last-result (rt-adapter/make-atom-cursor lease-root-atom [:last-result])
+         stopped? (server-shared/make-atom-cursor lease-root-atom [:stopped?])
+         last-result (server-shared/make-atom-cursor lease-root-atom [:last-result])
          thread (Thread.
                  (fn []
                    (while (not @stopped?)

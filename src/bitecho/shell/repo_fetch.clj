@@ -12,9 +12,9 @@
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.light-node.conn :as conn-core]
             [bitecho.shell.infra :as blob-fs]
-            [bitecho.shell.jvm :as jvm-shell]
+            [bitecho.shell.light-node :as ln-jvm]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -180,13 +180,13 @@
           can-rpc? (and (string? pubkey-hex)
                         (not (str/blank? pubkey-hex))
                         (some? privkey-bytes))
-          rpc-sender (or send-http-rpc! jvm-shell/jvm-http-rpc-sender!)]
+          rpc-sender (or send-http-rpc! ln-jvm/jvm-http-rpc-sender!)]
       (if (and local-bs (= cid (data/compute-cid local-bs)))
         local-bs
         (reduce (fn [_ rurl]
                   (let [rpc-res (when can-rpc?
                                   (let [p (promise)]
-                                    (conn-core/storage-rpc-get-blob!
+                                    (ln-shared/storage-rpc-get-blob!
                                      state-atom
                                      {:cid cid
                                       :subnet (or subnet "bitecho.org/dev")
@@ -209,7 +209,7 @@
                                                         :blob/bytes bs}))
                         (reduced bs))
 
-                      (and (map? rpc-res) (conn-core/storage-rpc-payment-or-enforce-error? rpc-res))
+                      (and (map? rpc-res) (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res))
                       (do
                         (when state-atom
                           (swap! state-atom fx/record-diag :repo-fetch-storage-rpc-payment-required))

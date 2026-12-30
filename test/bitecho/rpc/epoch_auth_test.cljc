@@ -63,8 +63,8 @@
                                  :now-ms now-ms
                                  :req-ts-ms req-ts})]
                   (and (= :execute-peer-rpc (:op (first fx)))
-                       (= 1 (-> st1 :diagnostics :allowed))
-                       (nil? (-> st1 :diagnostics :peer-rpc-wallclock-fallback))
+                       (= 1 (get-in st1 [:diagnostics :allowed]))
+                       (nil? (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback]))
                        (not-any? #(= :peer-rpc-wallclock-fallback (:reason %)) fx)))))
 
 (defspec ^{:doc "epoch-anchored peer-RPC FAILS CLOSED (:peer-rpc-stale-epoch) when |local-epoch - req-epoch| > max-epoch-skew even if wall-clock timestamps match"}
@@ -90,9 +90,9 @@
                   (and (pos? req-ep)
                        (= :fx/diagnose (:fx/type (first fx)))
                        (= :peer-rpc-stale-epoch (:reason (first fx)))
-                       (= :peer-rpc-stale-epoch (-> st1 :diagnostics :last-error))
-                       (= 1 (-> st1 :diagnostics :replayed))
-                       (= 0 (-> st1 :diagnostics :allowed))))))
+                       (= :peer-rpc-stale-epoch (get-in st1 [:diagnostics :last-error]))
+                       (= 1 (get-in st1 [:diagnostics :replayed]))
+                       (= 0 (get-in st1 [:diagnostics :allowed]))))))
 
 (deftest peer-rpc-legacy-wallclock-fallback-counted-diagnose-test
   (testing "peer-RPC without :epoch enforces bounded timestamp skew without retired :peer-rpc-wallclock-fallback diag"
@@ -766,10 +766,10 @@
                      :server-epoch 336000})]
       (is (false? (:ok? blob-res)))
       (is (= :legacy-wallclock-auth-retired (:error blob-res)))
-      (is (= :fx/diagnose (-> blob-res :diagnose :fx/type)))
+      (is (= :fx/diagnose (get-in blob-res [:diagnose :fx/type])))
       (is (false? (:ok? read-res)))
       (is (= :legacy-wallclock-auth-retired (:error read-res)))
-      (is (= :fx/diagnose (-> read-res :diagnose :fx/type))))))
+      (is (= :fx/diagnose (get-in read-res [:diagnose :fx/type]))))))
 
 (deftest malformed-and-out-of-range-epoch-headers-fail-closed-test
   (testing "Negative, zero, non-numeric, and huge BigInt epoch strings fail closed without throwing"
@@ -814,7 +814,7 @@
                             :cid sample-cid :server-epoch 336200}))]
                   (and (false? (:ok? r))
                        (= :legacy-wallclock-auth-retired (:error r))
-                       (= :fx/diagnose (-> r :diagnose :fx/type))))))
+                       (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))
 
 (deftest http-auth-v1-retired-fail-closed-test
   (testing "BIP-060 Wave 3A: sign-http-read-auth and sign-http-blob-auth strictly emit v2 epoch headers and never emit legacy v1 Ts headers"
@@ -1100,7 +1100,7 @@
           (true? (:ok? res))
           (if should-expire?
             (and (empty? (:matches res))
-                 (= 1 (-> res :denied-counts :capability-expired)))
+                 (= 1 (get-in res [:denied-counts :capability-expired])))
             (= 1 (count (:matches res))))))))
 
 (deftest datalog-and-hub-storage-cap-expires-epoch-roundtrip-test
@@ -1122,7 +1122,7 @@
                          :now-ms 1797900000000})]
       (is (true? (:ok? res)))
       (is (empty? (:matches res)))
-      (is (= 1 (-> res :denied-counts :missing-current-epoch-for-expiring-capability)))))
+      (is (= 1 (get-in res [:denied-counts :missing-current-epoch-for-expiring-capability])))))
 
   (testing "hub/storage exec-capability-publish & exec-capability-query round-trip expires_epoch"
     (let [st0 {:pubkey shared-pub-hex
@@ -1206,7 +1206,7 @@
                   (faucet/register-faucet-invite {:invite-code "INV-NIL"})
                   :state)
           ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} 1000000)
-          n1 (or (-> ch1 :challenge :nonce) (:nonce ch1))
+          n1 (or (get-in ch1 [:challenge :nonce]) (:nonce ch1))
           b1 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n1
                       :network-uri net-uri
@@ -1221,7 +1221,7 @@
                   :epoch 4800}
           res-ep (faucet/reduce-faucet-spend-dac-issue (:state ch1) req-ep 1001000)
           ch2 (faucet/issue-faucet-challenge (:state res-ep) {:network-uri net-uri} 1002000)
-          n2 (or (-> ch2 :challenge :nonce) (:nonce ch2))
+          n2 (or (get-in ch2 [:challenge :nonce]) (:nonce ch2))
           b2 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n2
                       :network-uri net-uri

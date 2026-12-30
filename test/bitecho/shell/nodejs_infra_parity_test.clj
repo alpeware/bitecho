@@ -17,7 +17,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.infra :as jvm-infra]
             [bitecho.shell.light-node :as light-node]
@@ -241,7 +240,7 @@
          raw-ev {:type :signaling-burn :sender agent-pk :burn burn-amt}
          wrapped (env2-h/wrap-v2 raw-ev agent-pk agent-sk)
          wire-ev (fressian/encode-wire wrapped)
-         unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wire-ev))
+         unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-ev))
          ;; Test build-validator-chain-state-snapshot -> verify-chain-state-snapshot-signature
          nonce (str "nonce-" seed)
          snap (core-mesh/build-validator-chain-state-snapshot rebound ident agent-pk nonce)]
@@ -736,7 +735,7 @@
                 (is (map? (edn/read-string (.body cz))))
                 (is (map? (edn/read-string (.body bz))))
                 (is (= 777000 (:spendable az-map)))
-                (is (= 2 (-> az-map :account :seq)))
+                (is (= 2 (get-in az-map [:account :seq])))
                 (is (true? (relay/verify-chain-state-snapshot-signature (:snapshot az-map)))))
 
               ;; 2. Verify infra-node with embedded :validator returns signed snapshot on /relay/v1/chain-state AND validator /statusz on diag_port

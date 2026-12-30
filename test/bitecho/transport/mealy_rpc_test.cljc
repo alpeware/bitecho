@@ -12,7 +12,6 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.schema :as schema]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
@@ -149,8 +148,8 @@
           [st-sub fx-sub] (mealy-rpc/transition (enabled-state) (assoc launch-ev :member-subnets ["bitecho.org/welcome-01"]))
           r-unsb (reply-of (mealy-rpc/transition (enabled-state {:sandbox-mode :none :allow-unsandboxed? false}) (assoc-in launch-ev [:payload :harness] :agy)))
           clean-env (mealy-rpc/scrub-child-env {"PATH" "/usr/bin:/bin" "HOME" "/home/simonpure" "XDG_RUNTIME_DIR" "/run/user/1000" "DBUS_SESSION_BUS_ADDRESS" "unix:path=/run/user/1000/bus" "BITECHO_KEYSTORE_PASS" "s" "GEMINI_API_KEY" "k" "AWS_SECRET_ACCESS_KEY" "a"})]
-      (is (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-off))) (-> st-off :diagnostics :denied)]))
-      (is (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-sub))) (-> st-sub :diagnostics :subnet-denied)]))
+      (is (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-off))) (get-in st-off [:diagnostics :denied])]))
+      (is (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-sub))) (get-in st-sub [:diagnostics :subnet-denied])]))
       (is (= :mealy-unsandboxed-opt-in-required (:error r-unsb)))
       (is (= ["/usr/bin:/bin" "/home/simonpure" "/run/user/1000" nil nil nil]
              (mapv #(get clean-env %) ["PATH" "HOME" "XDG_RUNTIME_DIR" "BITECHO_KEYSTORE_PASS" "GEMINI_API_KEY" "AWS_SECRET_ACCESS_KEY"])))
@@ -270,5 +269,5 @@
       (is (= [:html-sandbox true [(str "bitecho-app://" alice-pk "/plans/mealy-studio.html") sample-cid]] [(:renderer p-html) (:rpc-grant-eligible? p-html) (:grant-key p-html)]))
       (is (= :artifact-cid-mismatch (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid-2 :display-media-type "text/html" :size-bytes 100}))))
       (is (= :artifact-too-large (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes 900000}))))
-      (is (some #{"--req-id"} schema/known-command-flags))
+      (is (some #{"--req-id"} cli/known-command-flags))
       (is (= [true "text/html" false] [(get-in get-res [:response "ok"]) (get-in get-res [:response "media_type"]) (get-in get-res [:response "signature_verified"])])))))

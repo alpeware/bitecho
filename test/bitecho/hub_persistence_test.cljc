@@ -45,7 +45,7 @@
                       decoded (hub-pers/decode-light-state encoded)]
                   (and (= [{:fx/type :fx/diagnose :reason :core-state-inline-blob-stripped}] diags)
                        (= epoch (:epoch decoded))
-                       (= burn (-> decoded :local-accounting :burned-ech))
+                       (= burn (get-in decoded [:local-accounting :burned-ech]))
                        (= {:public-key bak-pub} (:backup-key decoded))
                        (= "tx-keep" (get-in decoded [:sessions "s1" :tx-key]))
                        (= "rx-keep" (get-in decoded [:sessions "s1" :rx-key]))

@@ -3,6 +3,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
@@ -23,36 +24,28 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.net.relay-pool :as relay-pool]
-            [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
-            [bitecho.schema :as schema]
-            #?(:clj [bitecho.shell.light-node :as jvm-light]
-               :cljs [bitecho.node-main :as node-main])
+            [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer [deftest is testing async]])
             [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
-                      [clojure.data.json :as json]])
-            #?@(:cljs [[bitecho.browser-cli :as browser-cli]
-                       [bitecho.browser-main :as browser-main]
-                       [bitecho.light-node.args :as light-args]
-                       [bitecho.shell.browser-shell :as browser-shell]
-                       [bitecho.transport.mealy-rpc :as mealy-rpc]
-                       [bitecho.webauthn :as webauthn]
-                       [goog.object :as gobj]]))
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            #?(:clj [bitecho.shell.light-node :as jvm-light]
+               :cljs [bitecho.node-main :as node-main])
+            #?(:clj [clojure.data.json :as json])
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer [deftest is testing async]])
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [goog.object :as gobj])
+            #?(:cljs [bitecho.webauthn :as webauthn]))
   #?(:clj (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
                    [java.net InetSocketAddress]
                    [java.nio.charset StandardCharsets]
@@ -402,13 +395,13 @@
                                          :connected? true
                                          :connection-error nil
                                          :account {:balance 1000 :spendable 1000}))
-                 conn-atom (atom (jvm-shell/init-conn-state))
+                 conn-atom (atom (jvm-light/init-conn-state))
                  conn-opts {:relay-url url :state-atom state-atom}
                  ;; Connect to mock relay using real JVM connect-validators!
-                 _ (jvm-shell/apply-conn-event! conn-atom {:type :dial-started :generation 1} conn-opts)
+                 _ (jvm-light/apply-conn-event! conn-atom {:type :dial-started :generation 1} conn-opts)
                  conn-res (jvm-light/connect-validators! ident {} conn-opts)
                  _ (is (true? (:ok? conn-res)))
-                 _ (jvm-shell/apply-conn-event! conn-atom (assoc conn-res :type :dial-ok :generation 1) conn-opts)
+                 _ (jvm-light/apply-conn-event! conn-atom (assoc conn-res :type :dial-ok :generation 1) conn-opts)
                  _ (is (= :open (:phase @conn-atom)))
                  out-sw (java.io.StringWriter.)
                  ctx {:state-atom state-atom
@@ -902,14 +895,14 @@
                                           :not-found (max local-prev existing-rem)
                                           :failed (max local-prev existing-rem))]
                      (and (true? (:ok? prep))
-                          (= (inc expected-floor) (-> prep :publish-intent :seq))
+                          (= (inc expected-floor) (get-in prep [:publish-intent :seq]))
                           (case outcome
                             :found
                             (and (true? (:ok? merged))
                                  (= (max existing-rem remote-seq) (get (:cmd-map merged) "min_remote_seq"))
                                  (if (> remote-seq local-prev)
                                    (and (= 1 (get-in (:state merged) [:diagnostics :artifact-put-remote-seq-synced]))
-                                        (= :artifact-put-remote-seq-synced (-> merged :diagnose :reason)))
+                                        (= :artifact-put-remote-seq-synced (get-in merged [:diagnose :reason])))
                                    (and (zero? (long (or (get-in (:state merged) [:diagnostics :artifact-put-remote-seq-synced]) 0)))
                                         (nil? (:diagnose merged))))
                                  (zero? (long (or (get-in (:state merged) [:diagnostics :artifact-put-remote-seq-lookup-failed]) 0))))
@@ -925,7 +918,7 @@
                             (and (false? (:ok? merged))
                                  (= (get cmd0 "min_remote_seq") (get (:cmd-map merged) "min_remote_seq"))
                                  (= 1 (get-in (:state merged) [:diagnostics :artifact-put-remote-seq-lookup-failed]))
-                                 (= :artifact-put-remote-seq-lookup-failed (-> merged :diagnose :reason))))))))))
+                                 (= :artifact-put-remote-seq-lookup-failed (get-in merged [:diagnose :reason]))))))))))
 
 ;; =============================================================================
 ;; 4. CLI Flags & Rule 6 Inventory (`--no-sync` and `--local-only`)
@@ -933,14 +926,14 @@
 
 (deftest cli-artifact-get-no-sync-and-local-only-flags-test
   (testing "Rule 6: --no-sync and --local-only are in known-command-flags, pass ctl validation, and parse on artifact-get & get"
-    (let [flags (set schema/known-command-flags)]
+    (let [flags (set cli/known-command-flags)]
       (is (contains? flags "--no-sync"))
       (is (contains? flags "--local-only"))
-      (is (contains? schema/ctl-allowed-flags-set "--no-sync"))
-      (is (contains? schema/ctl-allowed-flags-set "--local-only")))
+      (is (contains? cli/ctl-allowed-flags-set "--no-sync"))
+      (is (contains? cli/ctl-allowed-flags-set "--local-only")))
     (doseq [verb ["artifact-get" "get"]]
-      (let [v-no-sync (schema/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--no-sync"])
-            v-local (schema/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--local-only"])
+      (let [v-no-sync (cli/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--no-sync"])
+            v-local (cli/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--local-only"])
             m-no-sync (cli/build-cmd-map verb ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--no-sync"])
             m-local (cli/build-cmd-map verb ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--local-only"])
             m-def (cli/build-cmd-map verb ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md"])]
@@ -1233,7 +1226,7 @@
 
              ;; 7. JVM fetch-relay-pointer-seq-result prefers authenticated Storage RPC :pointer-get first
              (let [hits-before @ptr-hits]
-               (with-redefs [conn-core/storage-rpc-pointer-get!
+               (with-redefs [ln-shared/storage-rpc-pointer-get!
                              (fn [_sa _req _opts _io on-done]
                                (on-done {:ok? true :transport :http :data {:pointer (:pointer a5)}}))]
                  (let [r-rpc (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
@@ -1241,7 +1234,7 @@
                    (is (true? (:found? r-rpc)))
                    (is (= 5 (:seq r-rpc)))
                    (is (= hits-before @ptr-hits) "Must not hit HTTP fallback when Storage RPC succeeds")))
-               (with-redefs [conn-core/storage-rpc-pointer-get!
+               (with-redefs [ln-shared/storage-rpc-pointer-get!
                              (fn [_sa _req _opts _io on-done]
                                (on-done {:ok? false :transport :http :error :not-found}))]
                  (let [r-nf (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
@@ -1249,7 +1242,7 @@
                    (is (false? (:found? r-nf)))
                    (is (= 0 (:seq r-nf)))
                    (is (= hits-before @ptr-hits) "Clean RPC :not-found must not hit HTTP fallback")))
-               (with-redefs [conn-core/storage-rpc-pointer-get!
+               (with-redefs [ln-shared/storage-rpc-pointer-get!
                              (fn [_sa _req _opts _io on-done]
                                (on-done {:ok? true :transport :http :data {:pointer (assoc (:pointer a5) :pointer/seq 999)}}))]
                  (let [r-tamp (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
@@ -1282,16 +1275,16 @@
              rpc-blob-map (atom {(:cid a5) (:bytes a5) (:cid a2) (:bytes a2)})
              rpc-ptr-calls (atom 0)
              legacy-ptr-calls (atom 0)]
-         (with-redefs [conn-core/storage-rpc-pointer-get!
+         (with-redefs [ln-shared/storage-rpc-pointer-get!
                        (fn [_sa _req _opts _io on-done]
                          (swap! rpc-ptr-calls inc)
                          (on-done @rpc-ptr-reply))
-                       conn-core/storage-rpc-get-blob!
+                       ln-shared/storage-rpc-get-blob!
                        (fn [_sa {:keys [cid]} _opts _io on-done]
                          (if-let [bs (get @rpc-blob-map cid)]
                            (on-done {:ok? true :bytes bs})
                            (on-done {:ok? false :error :not-found})))
-                       mealy-rpc/node-http-get-string-signed!
+                       node-main/node-http-get-string-signed!
                        (fn [_sa _url _timeout _auth-ctx cb]
                          (swap! legacy-ptr-calls inc)
                          (cb nil))]
@@ -1356,16 +1349,16 @@
              rpc-reply (atom {:ok? true :data {:pointer (:pointer a7)}})
              http-reply (atom {:ok? false :status 404})
              seen-http (atom [])]
-         (with-redefs [conn-core/storage-rpc-pointer-get!
+         (with-redefs [ln-shared/storage-rpc-pointer-get!
                        (fn [_sa _req _opts _io on-done]
                          (on-done @rpc-reply))
-                       light-args/http-get-bytes!
+                       node-main/http-get-bytes!
                        (fn [url _proxy _timeout extra-opts cb]
                          (swap! seen-http conj {:url url :headers (:headers extra-opts)})
                          (cb @http-reply))]
            ;; 1. RPC verified pointer -> {:ok? true :found? true :seq 7}
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (true? (:ok? @out)))
              (is (true? (:found? @out)))
              (is (= 7 (:seq @out)))
@@ -1374,7 +1367,7 @@
            ;; 2. RPC clean :not-found -> {:ok? true :found? false :seq 0} without HTTP fallback
            (reset! rpc-reply {:ok? false :error :not-found})
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (true? (:ok? @out)))
              (is (false? (:found? @out)))
              (is (= 0 (:seq @out)))
@@ -1383,7 +1376,7 @@
            ;; 3. RPC tampered pointer fails closed immediately (no HTTP fallback)
            (reset! rpc-reply {:ok? true :data {:pointer (assoc (:pointer a7) :pointer/seq 999)}})
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (false? (:ok? @out)))
              (is (empty? @seen-http)))
 
@@ -1391,7 +1384,7 @@
            (reset! rpc-reply {:ok? false :error :rpc-transport-failed})
            (reset! http-reply {:ok? false :status 404})
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (true? (:ok? @out)))
              (is (false? (:found? @out)))
              (is (= 0 (:seq @out)))
@@ -1403,7 +1396,7 @@
            ;; 5. HTTP fallback 200 signed pointer -> verified seq 7
            (reset! http-reply {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:ok true :pointer (:pointer a7)}))})
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (true? (:ok? @out)))
              (is (true? (:found? @out)))
              (is (= 7 (:seq @out))))
@@ -1411,7 +1404,7 @@
            ;; 6. HTTP fallback 403 -> fail-closed {:ok? false :status 403}
            (reset! http-reply {:ok? false :status 403})
            (let [out (atom nil)]
-             (mealy-rpc/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
+             (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
              (is (false? (:ok? @out)))
              (is (= 403 (:status @out)))))))))
 
@@ -1547,16 +1540,16 @@
                                             :spend-dacs {existing-dac-id existing-dac}
                                             :diagnostics {}}})
                     orig-fetch (gobj/get js/globalThis "fetch")
-                    orig-rpc-get conn-core/storage-rpc-get-blob!
+                    orig-rpc-get ln-shared/storage-rpc-get-blob!
                     seen-state-snap (atom nil)
                     restore! (fn []
-                               (set! conn-core/storage-rpc-get-blob! orig-rpc-get)
+                               (set! ln-shared/storage-rpc-get-blob! orig-rpc-get)
                                (if orig-fetch
                                  (gobj/set js/globalThis "fetch" orig-fetch)
                                  (js-delete js/globalThis "fetch")))]
                 ;; Mock js/fetch presence so get-artifact-v1 takes the Storage-RPC fetch branch
                 (gobj/set js/globalThis "fetch" (fn [& _] (js/Promise.reject (js/Error. "unexpected-raw-fetch"))))
-                (set! conn-core/storage-rpc-get-blob!
+                (set! ln-shared/storage-rpc-get-blob!
                       (fn [_sa _req opts _io on-done]
                         (reset! seen-state-snap (:state-snapshot opts))
                         (on-done {:ok? true
@@ -1564,9 +1557,9 @@
                                   :bytes payload
                                   :media-type "text/plain"
                                   :transport :http})))
-                (-> (browser-shell/get-artifact-v1 {:cid cid
-                                                    :baseUrl "https://ns1.bitecho.org"
-                                                    :node-atom na})
+                (-> (browser-main/get-artifact-v1 {:cid cid
+                                                   :baseUrl "https://ns1.bitecho.org"
+                                                   :node-atom na})
                     (.then (fn [res-js]
                              (let [dacs (get-in @na [:light-state :spend-dacs])
                                    snap-dacs (:spend-dacs @seen-state-snap)
@@ -1608,10 +1601,10 @@
         hyb-pid (:principal-id (principal/derive-principal-id
                                 :hybrid-ed25519-mldsa65
                                 {:ed25519-pk ed-hex
-                                 :mldsa65-pk (-> k1 :live :mldsa65-pk-hex)}))]
+                                 :mldsa65-pk (get-in k1 [:live :mldsa65-pk-hex])}))]
     (testing "Unrotated legacy account (nil or v0 principal-id) continues allowing ephemeral :live-mldsa65"
-      (let [r-nil (relay-pool/verify-live-mldsa65-principal-binding nil (:live k1) ed-hex)
-            r-v0 (relay-pool/verify-live-mldsa65-principal-binding ed-hex (:live k1) ed-hex)]
+      (let [r-nil (browser/verify-live-mldsa65-principal-binding nil (:live k1) ed-hex)
+            r-v0 (browser/verify-live-mldsa65-principal-binding ed-hex (:live k1) ed-hex)]
         (is (true? (:ok? r-nil)))
         (is (false? (:bound? r-nil)))
         (is (= (:live k1) (:live r-nil)))
@@ -1619,47 +1612,47 @@
         (is (false? (:bound? r-v0)))))
 
     (testing "Matching rotated :mldsa65 OR :hybrid-ed25519-mldsa65 principal-id binds cleanly"
-      (let [r-dsa (relay-pool/verify-live-mldsa65-principal-binding (:principal-id k1) (:live k1) ed-hex)
-            r-hyb (relay-pool/verify-live-mldsa65-principal-binding hyb-pid (:live k1) ed-hex)]
+      (let [r-dsa (browser/verify-live-mldsa65-principal-binding (:principal-id k1) (:live k1) ed-hex)
+            r-hyb (browser/verify-live-mldsa65-principal-binding hyb-pid (:live k1) ed-hex)]
         (is (true? (:ok? r-dsa)))
         (is (true? (:bound? r-dsa)))
-        (is (= (:principal-id k1) (-> r-dsa :live :principal-id)))
+        (is (= (:principal-id k1) (get-in r-dsa [:live :principal-id])))
         (is (true? (:ok? r-hyb)))
         (is (true? (:bound? r-hyb)))
-        (is (= hyb-pid (-> r-hyb :live :principal-id)))))
+        (is (= hyb-pid (get-in r-hyb [:live :principal-id])))))
 
     (testing "Divergent rotated principal-id fails closed with counted :diagnose and strips :live-mldsa65"
       (let [node {:light-state {:pubkey ed-hex
                                 :principal-id (:principal-id k2)
                                 :diagnostics {}}
                   :live-mldsa65 (:live k1)}
-            v (relay-pool/verify-live-mldsa65-principal-binding (:principal-id k2) (:live k1) ed-hex)
-            guarded (relay-pool/guard-browser-live-mldsa65-node node (:live k1))]
+            v (browser/verify-live-mldsa65-principal-binding (:principal-id k2) (:live k1) ed-hex)
+            guarded (browser/guard-browser-live-mldsa65-node node (:live k1))]
         (is (false? (:ok? v)))
         (is (= :live-mldsa65-principal-divergence (:error v)))
-        (is (= :fx/diagnose (-> v :diagnose :fx/type)))
-        (is (= :live-mldsa65-principal-divergence (-> v :diagnose :reason)))
-        (is (= (:principal-id k2) (-> v :diagnose :expected-principal-id)))
-        (is (= (:principal-id k1) (-> v :diagnose :derived-principal-id)))
+        (is (= :fx/diagnose (get-in v [:diagnose :fx/type])))
+        (is (= :live-mldsa65-principal-divergence (get-in v [:diagnose :reason])))
+        (is (= (:principal-id k2) (get-in v [:diagnose :expected-principal-id])))
+        (is (= (:principal-id k1) (get-in v [:diagnose :derived-principal-id])))
         (is (false? (:ok? guarded)))
         (is (nil? (:live guarded)))
-        (is (nil? (-> guarded :node :live-mldsa65)))
+        (is (nil? (get-in guarded [:node :live-mldsa65])))
         (is (= 1 (get-in guarded [:node :light-state :diagnostics :live-mldsa65-principal-divergence])))))
 
     (testing "Malformed echp1..., non-string principal-id, and invalid/malformed ML-DSA-65 public keys fail closed"
-      (let [bad-pid (relay-pool/verify-live-mldsa65-principal-binding "echp1invalidchecksum" (:live k1) ed-hex)
-            num-pid (relay-pool/verify-live-mldsa65-principal-binding 12345 (:live k1) ed-hex)
-            kw-pid (relay-pool/verify-live-mldsa65-principal-binding :bad-pid (:live k1) ed-hex)
-            map-pid (relay-pool/verify-live-mldsa65-principal-binding {:bad true} (:live k1) ed-hex)
-            bad-pk (relay-pool/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex "00"} ed-hex)
-            num-pk (relay-pool/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex 12345} ed-hex)
-            vec-pk (relay-pool/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex [:bad]} 999)]
+      (let [bad-pid (browser/verify-live-mldsa65-principal-binding "echp1invalidchecksum" (:live k1) ed-hex)
+            num-pid (browser/verify-live-mldsa65-principal-binding 12345 (:live k1) ed-hex)
+            kw-pid (browser/verify-live-mldsa65-principal-binding :bad-pid (:live k1) ed-hex)
+            map-pid (browser/verify-live-mldsa65-principal-binding {:bad true} (:live k1) ed-hex)
+            bad-pk (browser/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex "00"} ed-hex)
+            num-pk (browser/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex 12345} ed-hex)
+            vec-pk (browser/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex [:bad]} 999)]
         (is (false? (:ok? bad-pid)))
-        (is (= :fx/diagnose (-> bad-pid :diagnose :fx/type)))
+        (is (= :fx/diagnose (get-in bad-pid [:diagnose :fx/type])))
         (doseq [res [num-pid kw-pid map-pid]]
           (is (false? (:ok? res)))
           (is (= :invalid-expected-principal-id (:error res)))
-          (is (= :fx/diagnose (-> res :diagnose :fx/type))))
+          (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))
         (doseq [res [bad-pk num-pk vec-pk]]
           (is (false? (:ok? res)))
           (is (= :live-mldsa65-principal-divergence (:error res))))))))
@@ -1691,8 +1684,8 @@
                                                     {:subnet-id "global" :epoch 10 :require-pqc? false})
                          (assoc-in [:account :balance] 5000)
                          (assoc-in [:account :spendable] 5000))
-        pqc-opts {:mldsa65-pk-hex (-> k1 :live :mldsa65-pk-hex)
-                  :mldsa65-privkey-bytes (-> k1 :live :mldsa65-privkey-bytes)}]
+        pqc-opts {:mldsa65-pk-hex (get-in k1 [:live :mldsa65-pk-hex])
+                  :mldsa65-privkey-bytes (get-in k1 [:live :mldsa65-privkey-bytes])}]
     (testing "Rotated echp1 prepare-broadcast and handle-command reject nil PQC opts on encrypted subnet even when :require-pqc? false (no Ed25519 downgrade, zero burn deducted)"
       (let [prep-fail (env2-h/native->compat
                        (hub-msg/prepare-broadcast st-rot-enc
@@ -1765,8 +1758,8 @@
                                        :sig-alg "mldsa65"
                                        :subnet-id "devnet.bitecho.org"
                                        :diagnostics {}}})
-               live (browser-cli/hydrate-browser-live-mldsa65! na)
-               st-js (browser-shell/get-status na)]
+               live (browser-main/hydrate-browser-live-mldsa65! na)
+               st-js (browser-main/get-status na)]
            (is (nil? live) "Divergent seed-v2 ML-DSA-65 key MUST NOT be hydrated when principal-id belongs to rotated PRF key")
            (is (nil? (:live-mldsa65 @na)))
            (is (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence])))
@@ -1785,8 +1778,8 @@
                                        :sig-alg "mldsa65"
                                        :subnet-id "devnet.bitecho.org"
                                        :diagnostics {}}})
-               st-before (browser-shell/get-status na)
-               live-after (browser-cli/hydrate-browser-live-mldsa65! na)]
+               st-before (browser-main/get-status na)
+               live-after (browser-main/hydrate-browser-live-mldsa65! na)]
            (is (false? (gobj/get st-before "hybrid_broadcast_pqc")))
            (is (nil? live-after))
            (is (nil? (:live-mldsa65 @na)))
@@ -1802,8 +1795,8 @@
                                        :sig-alg "mldsa65"
                                        :subnet-id "devnet.bitecho.org"
                                        :diagnostics {}}})
-               live (browser-cli/hydrate-browser-live-mldsa65! na)
-               st-js (browser-shell/get-status na)]
+               live (browser-main/hydrate-browser-live-mldsa65! na)
+               st-js (browser-main/get-status na)]
            (is (map? live))
            (is (= seed-v2-pk-hex (:mldsa65-pk-hex live)))
            (is (= seed-v2-pid (:principal-id live)))
@@ -1875,13 +1868,13 @@
                       node {:light-state {:principal-id (:principal-id b)
                                           :diagnostics {}}
                             :live-mldsa65 (:live a)}
-                      res (relay-pool/guard-browser-live-mldsa65-node node (:live a))]
+                      res (browser/guard-browser-live-mldsa65-node node (:live a))]
                   (if (= (:principal-id a) (:principal-id b))
                     (and (true? (:ok? res))
                          (= (:principal-id b) (get-in res [:node :live-mldsa65 :principal-id])))
                     (and (false? (:ok? res))
                          (nil? (:live res))
-                         (nil? (-> res :node :live-mldsa65))
+                         (nil? (get-in res [:node :live-mldsa65]))
                          (= 1 (get-in res [:node :light-state :diagnostics :live-mldsa65-principal-divergence])))))))
 
 ;; =============================================================================
@@ -1934,14 +1927,14 @@
                                  :ed-raw ed-raw
                                  :v0-pid v0-pid
                                  :v1-pid v1-pid)
-                      m0 (incident/init-server-env2-metrics)
+                      m0 (server-shared/init-server-env2-metrics)
                       m1 (server-shared/record-server-env2-metric
                           m0 {:type :rx-v2 :peer-id v1-pid :authenticated? true} {:epoch 500})
                       r2 (server-shared/record-server-env2-metric-detailed
                           m1 {:type :rx-v1 :peer-id v1-alias :authenticated? true} {:epoch 501})
-                      s2 (incident/server-env2-metrics->statusz-map (:metrics r2))]
+                      s2 (server-shared/server-env2-metrics->statusz-map (:metrics r2))]
                   (and (true? (:downgrade-rejected? r2))
-                       (= :env2-v1-wire-retired (-> r2 :downgrade-diag :reason))
+                       (= :env2-v1-wire-retired (get-in r2 [:downgrade-diag :reason]))
                        (= 1 (get s2 "env2_rx_count"))
                        (= 1 (get s2 "env2_rejected_count"))
                        (= 1 (get s2 "env2_v1_wire_retired_count"))))))
@@ -1966,9 +1959,9 @@
             node0 {:light-state {:epoch 600 :rotation-registry rot-reg}}
             b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
             b-unicast {:type :sealed-message :from ed-spki}
-            n1 (relay-pool/record-browser-inbound-env2-event node0 b-gossip :v1 nil {:authenticated? true})
-            n2 (relay-pool/record-browser-inbound-env2-event n1 b-unicast :v1 nil {:authenticated? true})
-            c2 (relay-pool/build-browser-env2-counters (:light-state n2))]
+            n1 (browser/record-browser-inbound-env2-event node0 b-gossip :v1 nil {:authenticated? true})
+            n2 (browser/record-browser-inbound-env2-event n1 b-unicast :v1 nil {:authenticated? true})
+            c2 (browser/build-browser-env2-counters (:light-state n2))]
         (is (= 2 (get st2-resp "env2_rejected_count")))
         (is (= 2 (get st2-resp "env2_v1_wire_retired_count")))
         (is (= 2 (get c2 "env2_rejected_count")))
@@ -2017,8 +2010,8 @@
                       :env2-state e2-st
                       :peer-id relay-url
                       :epoch epoch}
-           w-res (env2/wrap-agent-event-detailed ev ed-hex (:private ed-kp) nil wrap-opts)
-           wire (env2/encode-agent-envelope-wire (:envelope w-res))
+           w-res (core-mesh/wrap-agent-event-detailed ev ed-hex (:private ed-kp) nil wrap-opts)
+           wire (core-mesh/encode-agent-envelope-wire (:envelope w-res))
            in-res (env2/decode-envelope-v2-wire wire {:envelope-v2-read? true :channel :http})
            inner-ev (get-in in-res [:envelope :body :payload :event])
            rpc-probe (rpc/try-dispatch-relay-rpc-envelope wire {:envelope-v2-read? true})
@@ -2064,8 +2057,8 @@
                          :peer-id relay-url
                          :subnet-subscriber-ids nil
                          :epoch 650}
-           u-res (env2/wrap-agent-event-detailed (:event u-env) ed-hex (:private ed-kp) nil opts-no-subs)
-           b-res (env2/wrap-agent-event-detailed (:event b-env) ed-hex (:private ed-kp) nil opts-no-subs)]
+           u-res (core-mesh/wrap-agent-event-detailed (:event u-env) ed-hex (:private ed-kp) nil opts-no-subs)
+           b-res (core-mesh/wrap-agent-event-detailed (:event b-env) ed-hex (:private ed-kp) nil opts-no-subs)]
        (and (= :v2 (:wire-version u-res))
             (= :v2 (:wire-version b-res)))))))
 
@@ -2092,8 +2085,8 @@
         cli-opts {:envelope-v2-emit? true :relay-url relay-url}]
 
     (testing "Leak #8: build-outbound-env2-opts resolves :http-url in extra-opts & cli-opts"
-      (let [o1 (conn-core/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true} {:http-url "https://ns1.bitecho.org/"})
-            o2 (conn-core/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true :http-url "https://ns1.bitecho.org/"})]
+      (let [o1 (ln-shared/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true} {:http-url "https://ns1.bitecho.org/"})
+            o2 (ln-shared/build-outbound-env2-opts base-st ident {:envelope-v2-emit? true :http-url "https://ns1.bitecho.org/"})]
         (is (= "https://ns1.bitecho.org" (:peer-id o1)))
         (is (= "https://ns1.bitecho.org" (:peer-id o2)))))
 
@@ -2129,7 +2122,7 @@
                  (mapv #(select-keys % [:v :t :event]) @sent-envs)))))
 
     (testing "Leaks #1 & #2: make-chain-state-query-callbacks & make-statusz-query-callbacks emit :v 2 wire bytes"
-      (let [env2-wrap (conn-core/build-outbound-env2-opts base-st ident cli-opts {:peer-id relay-origin})
+      (let [env2-wrap (ln-shared/build-outbound-env2-opts base-st ident cli-opts {:peer-id relay-origin})
             q-sent (atom nil)
             s-sent (atom nil)
             q-cbs (ln-shared/make-chain-state-query-callbacks
@@ -2151,7 +2144,7 @@
       (let [st-atom (atom base-st)
             ptr-sent (atom nil)
             put-sent (atom nil)]
-        (conn-core/fetch-remote-pointer-seq!
+        (ln-shared/fetch-remote-pointer-seq!
          st-atom ident relay-url "bitecho.org/dev" "patches/test.txt"
          {:bytes-pred fressian/bytes?
           :conn-opts cli-opts
@@ -2197,7 +2190,7 @@
          {:apply-conn-event! (fn [_ _ _] nil)
           :connect-validators! (fn [_ _ _ cb] (cb {:ok? true :node {:id "ns1"} :send-fn :mock-send}))
           :sync-conn-diagnostics! (fn [_ _] nil)
-          :build-recovery-envelopes light-rt/build-reconnect-recovery-envelopes
+          :build-recovery-envelopes ln-shared/build-reconnect-recovery-envelopes
           :send-all-envelopes! (fn [_ envs] (swap! sent into envs) true)}
          (fn [_] nil))
         (is (= 2 (count @sent)))
@@ -2205,16 +2198,16 @@
             "run-serve-reconnect! MUST upgrade recovery home-set envelopes to :v 2")))
 
     (testing "Gate G-A: server_shared unconditionally rejects :rx-v1 with :env2-v1-wire-retired & bounded :downgrade-diag"
-      (let [m0 (-> (incident/init-server-env2-metrics)
+      (let [m0 (-> (server-shared/init-server-env2-metrics)
                    (server-shared/record-server-env2-metric {:type :rx-v2 :peer-id (:pid dsa) :authenticated? true} {:epoch 362400}))
             r1 (server-shared/record-server-env2-metric-detailed
                 m0 {:type :rx-v1 :peer-id (:pid dsa) :authenticated? true :event-type :register-home-set} {:epoch 362400})
-            sz (incident/server-env2-metrics->statusz-map (:metrics r1))]
+            sz (server-shared/server-env2-metrics->statusz-map (:metrics r1))]
         (is (true? (:downgrade-rejected? r1)))
-        (is (= :env2-v1-wire-retired (-> r1 :downgrade-diag :reason)))
+        (is (= :env2-v1-wire-retired (get-in r1 [:downgrade-diag :reason])))
         (is (= 1 (get sz "env2_rejected_count")))
         (is (= 1 (get sz "env2_v1_wire_retired_count")))
-        (is (string? (-> r1 :downgrade-diag :peer-hash)))))))
+        (is (string? (get-in r1 [:downgrade-diag :peer-hash])))))))
 
 ;; =============================================================================
 ;; Wave 45c (Finding D — Strict TDD RED-first):
@@ -2360,7 +2353,7 @@
                         :rotation-registry-fn (constantly rot-reg)
                         :current-epoch-fn (constantly 362850)
                         :now-ms-fn (constantly 1798225000000)
-                        :meter-step-fn #(rt-adapter/step-atom-pair! meter-atom %)
+                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
                         :meter-read-fn #(deref meter-atom)
                         :submit-event-fn (fn [ev]
                                            (let [ev' (if (= :publish-blob (:type ev)) (assoc ev :type :put-blob) ev)
@@ -2383,9 +2376,9 @@
         (is (:ok? p-res) (str "server_ctx :pointer-put with rotated echp1... MUST succeed: " p-res))))
 
     (testing "Finding D3: server_shared/resolve-rotation-registry & verified state precedence over event :rotation-registry"
-      (is (= rot-reg (incident/resolve-rotation-registry nil {:rotation-registry rot-reg} nil nil)))
-      (is (= rot-reg (incident/resolve-rotation-registry nil nil nil {:rotation-registry rot-reg})))
-      (is (nil? (incident/resolve-rotation-registry nil {} {} {})))
+      (is (= rot-reg (server-shared/resolve-rotation-registry nil {:rotation-registry rot-reg} nil nil)))
+      (is (= rot-reg (server-shared/resolve-rotation-registry nil nil nil {:rotation-registry rot-reg})))
+      (is (nil? (server-shared/resolve-rotation-registry nil {} {} {})))
       (let [inst-with-reg (assoc (:instance (subnet/init-subnet-instance dev-policy)) :rotation-registry rot-reg)
             forged-reg (assoc (principal/init-rotation-registry)
                               :prev->new {ed-spki {:v1-id rogue-pid :epoch 10}}
@@ -2442,13 +2435,13 @@
                      (update-in [:sessions sid :outbox]
                                 (fn [ob] (into {} (map (fn [[k v]] [k (assoc v :last-sent-ms 0 :sent-at 0)]) ob))))
                      (assoc :security-flags {:envelope-v2-emit? true :envelope-v2-pin-persist? true}
-                            :env2-state {:peer-caps {(conn-core/normalize-env2-peer-key relay-url)
+                            :env2-state {:peer-caps {(ln-shared/normalize-env2-peer-key relay-url)
                                                      {:max-v 2 :supports-v2? true :source :probe}}}))
         bob-send (hub-dispatch/handle-command (:state acc) {"cmd" "send" "session_id" sid "text" (str "hi-alice-" seed-str)} bob-sk)
         bob-env (first (:net-envelopes bob-send))
         bob-dsa (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "bob-dsa-" seed-str))))
         bob-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key bob-dsa)))
-        bob-v2-signed (env2/wrap-agent-event-detailed
+        bob-v2-signed (core-mesh/wrap-agent-event-detailed
                        (:event bob-env) bob-pub bob-sk nil
                        {:envelope-v2-emit? true
                         :mldsa65-signer {:signer-alg :mldsa65 :principal-id bob-pid
@@ -2457,7 +2450,7 @@
                         :env2-state {:peer-caps {relay-url {:min-v 1 :max-v 2}}}
                         :peer-id relay-url
                         :epoch 363500})
-        bob-wire (env2/encode-agent-envelope-wire (:envelope bob-v2-signed))
+        bob-wire (core-mesh/encode-agent-envelope-wire (:envelope bob-v2-signed))
         alice-identity {:pubkey-hex alice-pub
                         :privkey-bytes alice-sk
                         :principal-id alice-pid
@@ -2484,7 +2477,7 @@
                                                  (every? #(= 2 (:v %)) emitted-envs)
                                                  (every?
                                                   (fn [e]
-                                                    (let [wb (env2/encode-agent-envelope-wire e)
+                                                    (let [wb (core-mesh/encode-agent-envelope-wire e)
                                                           res (env2/decode-envelope-v2-wire
                                                                wb {:envelope-v2-read? true :channel :http :allow-v0? false})]
                                                       (and (:ok? res)
@@ -2667,7 +2660,7 @@
                                      :pubkey-hex (:pubkey-hex alice-identity)
                                      :privkey-bytes (:privkey-bytes alice-identity)}
                       ;; 1. fetch-and-hydrate-artifact-pointer! with origin URL + bare rpc-opts (no CLI env2 flags!)
-                      _ (conn-core/fetch-and-hydrate-artifact-pointer!
+                      _ (ln-shared/fetch-and-hydrate-artifact-pointer!
                          sa [origin-url] "bitecho.org/dev" "reviews/probe.edn" bare-rpc-opts
                          {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
                           :legacy-get-pointer! (fn [_ _ cb] (cb nil))}
@@ -2675,7 +2668,7 @@
                       ;; 2. fetch-and-hydrate-artifact-blob! with origin URL + bare rpc-opts
                       dummy-bytes (fressian/utf8->bytes (str "blob-" seed-n))
                       dummy-cid (basalt/bytes->hex (crypto/sha256 dummy-bytes))
-                      _ (conn-core/fetch-and-hydrate-artifact-blob!
+                      _ (ln-shared/fetch-and-hydrate-artifact-blob!
                          nil sa origin-url dummy-cid bare-rpc-opts
                          {:bytes-pred fressian/bytes? :send-http-rpc! capture-http-rpc!
                           :legacy-get-blob! (fn [_ _ cb] (cb {:ok? false}))}
@@ -2690,7 +2683,7 @@
                                       :pointer/target dummy-cid
                                       :pointer/leader-term 1
                                       :pointer/proof {:proof/type :self}}))
-                      snap (select-keys @sa conn-core/env2-snapshot-keys)
+                      snap (select-keys @sa ln-shared/env2-snapshot-keys)
                       _ (ln-shared/post-artifact-to-relay!
                          origin-url "artifact-put"
                          {"ok" true
@@ -2714,9 +2707,9 @@
                                                            :envelope-v2-explicit-cli-keys #{:envelope-v2-pin-enforce?}}))
                                                  :config-pointer-env2-override {:envelope-v2-pin-enforce? true})
                       st-ptr-true (assoc st-default-off :config-pointer-env2-override {:envelope-v2-pin-enforce? true})
-                      pol-default (conn-core/resolve-light-node-effective-env2-policy st-default-off nil)
-                      pol-cli-false (conn-core/resolve-light-node-effective-env2-policy st-cli-false-vs-ptr nil)
-                      pol-ptr-true (conn-core/resolve-light-node-effective-env2-policy st-ptr-true nil)]
+                      pol-default (ln-shared/resolve-light-node-effective-env2-policy st-default-off nil)
+                      pol-cli-false (ln-shared/resolve-light-node-effective-env2-policy st-cli-false-vs-ptr nil)
+                      pol-ptr-true (ln-shared/resolve-light-node-effective-env2-policy st-ptr-true nil)]
                   (and (= 3 (count @captured-vers))
                        (every? #(= 2 %) @captured-vers)
                        (false? (:envelope-v2-pin-enforce? pol-default))

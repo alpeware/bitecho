@@ -259,7 +259,7 @@
                              (= price (+ (:burn-ech rcpt) (:provider-credit-ech rcpt)))
                              (>= (:burn-ech rcpt) min-burn)))
                       (and (false? (:ok? comp))
-                           (empty? (-> comp :gateway :active-leases))
+                           (empty? (get-in comp [:gateway :active-leases]))
                            (= 0 (long (get-in comp [:gateway :channel-hwm "ch-gen" :spent] 0)))))))))
 
 ;; =============================================================================
@@ -317,7 +317,7 @@
             rcpt (:settlement-receipt send-fx)
             [st3 fx-retry] (pipeline/admit-call st2 ev {})
             cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-retry))]
-        (is (and (some? disp) (= :reserve (-> wal-res :record :kind))))
+        (is (and (some? disp) (= :reserve (get-in wal-res [:record :kind]))))
         (is (false? (pipeline/can-refund-escrow? st1 "ch-1" 500)))
         (is (contains? (diag-codes (second (pipeline/admit-call st1 ev2 {}))) :rpc-hwm-channel-busy))
         (is (= [100 25 75] [(:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt)]))
@@ -449,8 +449,8 @@
           res-dec (peer-rpc/decode-peer-rpc-v2-bytes res-wire)]
       (is (every? #(and (fressian/bytes? %) (<= (fressian/count-bytes %) peer-rpc/max-peer-rpc-wire-bytes)) [req-wire res-wire]))
       (is (= [{:a 10 :b 20} 50 "dac-1" 50]
-             [(:payload req-dec) (-> req-dec :payment :max-price-ech) (-> req-dec :dac :dac-id)
-              (-> res-dec :settlement-receipt :actual-charge-ech)]))))
+             [(:payload req-dec) (get-in req-dec [:payment :max-price-ech]) (get-in req-dec [:dac :dac-id])
+              (get-in res-dec [:settlement-receipt :actual-charge-ech])]))))
 
   (testing "Paid plugin billing, TTL cap, E2E SCI flow, cached-response release, JSON payment normalization & boot reload/rollback overrides"
     (let [prov-kp (crypto/generate-keypair)
@@ -680,8 +680,8 @@
           [reg-priv _] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
           [reg-pub _] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :advertise? true :now-ms 1002})]
       (is (and (true? (:ok? packed)) (true? (:ok? unpacked))
-               (= :capability/rpc-service (-> unpacked :capability :capability/type))))
-      (is (= :capability-descriptor-too-large (:error over-packed) (-> over-packed :diagnose :reason) (:error unp-big)))
+               (= :capability/rpc-service (get-in unpacked [:capability :capability/type]))))
+      (is (= :capability-descriptor-too-large (:error over-packed) (get-in over-packed [:diagnose :reason]) (:error unp-big)))
       (is (= ["remote-calc"] (mapv :service-id resolved)))
       (is (= [true 1 "remote-calc"] [(get-in ls-res [:response "ok"]) (get-in ls-res [:response "count"]) (get-in ls-res [:response "services" 0 "service_id"])]))
       (is (= [true 88 (:descriptor-hash bob-spec)]
@@ -801,7 +801,7 @@
       (is (and (true? (:cached? retry1)) (= rcpt (:settlement-receipt retry1))))
       (is (= 100 (get-in (:gateway comp1) [:channel-hwm "dac-dl-1" :spent])))
       (is (and (true? (:ok? wire-res)) (true? (:ok? http-res))))
-      (is (= [100 100] [(-> wire-res :settlement-receipt :actual-charge-ech) (-> http-res :settlement-receipt :actual-charge-ech)]))
+      (is (= [100 100] [(get-in wire-res [:settlement-receipt :actual-charge-ech]) (get-in http-res [:settlement-receipt :actual-charge-ech])]))
       (is (some? (get (transport-rpc/rpc-res->json-map http-res) "settlement_receipt")))
       (is (= :rpc-unverified-sender (:error no-sender))))))
 
@@ -843,11 +843,11 @@
                        (env2-h/wrap-v2 (mk-req "live-exp" 2 q-exp) caller-pk (:private caller-kp)) rpc-ctx)
              late-res (transport-rpc/dispatch-rpc-request :http (mk-req "live-late" 3 (:quote q-500))
                                                           (assoc rpc-ctx :verified-sender caller-pk :now-ms 1000 :complete-now-ms 90000))]
-         (is (and (true? (:ok? ok-res)) (= 500 (-> ok-res :settlement-receipt :epoch))
-                  (= 100 (-> ok-res :settlement-receipt :actual-charge-ech))))
+         (is (and (true? (:ok? ok-res)) (= 500 (get-in ok-res [:settlement-receipt :epoch]))
+                  (= 100 (get-in ok-res [:settlement-receipt :actual-charge-ech]))))
          (is (some #(= :wal-append-fsync (:op %)) @wal-log))
-         (is (and (false? (-> exp-http :rpc-res :ok?))
-                  (= :rpc-quote-expired (-> exp-http :rpc-res :error))
+         (is (and (false? (get-in exp-http [:rpc-res :ok?]))
+                  (= :rpc-quote-expired (get-in exp-http [:rpc-res :error]))
                   (= 402 (:status exp-http))))
          (is (and (false? (:ok? late-res)) (= :rpc-late-commit-dropped (:error late-res))
                   (nil? (:settlement-receipt late-res))))))))

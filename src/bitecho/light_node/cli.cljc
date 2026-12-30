@@ -14,9 +14,11 @@
 ;; 1. Canonical Supported CLI Verbs Inventory (Rule 6)
 ;; =============================================================================
 
+(def supported-cli-verbs "Re-exported from `bitecho.schema`." schema/supported-cli-verbs)
+
 (def supported-cli-verbs-set
   "Set of all 73 legacy/domain CLI verbs for O(1) membership check."
-  (set schema/supported-cli-verbs))
+  (set supported-cli-verbs))
 
 (def canonical-cli-verbs
   "Canonical sorted vector of the 13 unified CLI verbs (BIP-005 + BIP-039 Wave B `query`)."
@@ -80,6 +82,10 @@
 (def all-recognized-cli-verbs-set
   "Union of all legacy verbs, 13 canonical verbs, shell/runner aliases, and domain verbs."
   (into #{} (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v)) schema/cli-verb-catalog)))
+
+(def known-command-flags "Re-exported from `bitecho.schema`." schema/known-command-flags)
+(def ctl-allowed-flags-set "Re-exported from `bitecho.schema`." schema/ctl-allowed-flags-set)
+(def validate-ctl-flags "Re-exported from `bitecho.schema`." schema/validate-ctl-flags)
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -216,7 +222,7 @@
                 (if (and (seq (rest toks))
                          (or (not (str/starts-with? (str nxt) "--"))
                              (and (= flag "--patch")
-                                  (not (contains? schema/ctl-allowed-flags-set (first (str/split (str nxt) #"=" 2)))))))
+                                  (not (contains? ctl-allowed-flags-set (first (str/split (str nxt) #"=" 2)))))))
                   nxt
                   default-val))
 
@@ -369,7 +375,7 @@
   (let [raw (extract-flag-value tokens "--relay-urls" nil)]
     (cond
       (sequential? raw) (vec (remove str/blank? (map #(str/trim (str %)) raw)))
-      (schema/non-blank-str? raw)
+      (and (string? raw) (not (str/blank? raw)))
       (vec (remove str/blank? (map str/trim (str/split raw #","))))
       :else nil)))
 
@@ -1206,7 +1212,7 @@
                (and (not (contains? flags/unwired-envelope-v2-pin-flags f))
                     (or (not (contains? all-reg-set f))
                         (contains? active-set f))))
-             schema/known-command-flags)))
+             known-command-flags)))
 
 (defn validate-top-level-cli-verb
   "Pure Sans-IO top-level CLI `argv[0]` verb validator (Gate G-B2a, Rules 2, 5, 6).
@@ -1329,7 +1335,7 @@
 (defn parse-cli-command
   "Parses a CLI command from string, vector of token strings, or map.
    Returns {:ok? true :verb ... :cmd ... :args [...] :opts {...} :cmd-map {...} :deprecated? ... :diagnostics [...]}
-   or {:ok? false :error :invalid-verb :verb ... :supported-verbs schema/supported-cli-verbs} (Rule 5 & 6)."
+   or {:ok? false :error :invalid-verb :verb ... :supported-verbs supported-cli-verbs} (Rule 5 & 6)."
   [input]
   (cond
     (map? input)
@@ -1354,7 +1360,7 @@
         {:ok? false
          :error :invalid-verb
          :verb verb
-         :supported-verbs schema/supported-cli-verbs}))
+         :supported-verbs supported-cli-verbs}))
 
     (or (string? input) (vector? input) (sequential? input))
     (let [tokens (if (string? input)
@@ -1395,12 +1401,12 @@
             {:ok? false
              :error :invalid-verb
              :verb verb
-             :supported-verbs schema/supported-cli-verbs}))))
+             :supported-verbs supported-cli-verbs}))))
 
     :else
     {:ok? false
      :error :invalid-input
-     :supported-verbs schema/supported-cli-verbs}))
+     :supported-verbs supported-cli-verbs}))
 
 ;; =============================================================================
 ;; 7. BIP-025 Pure Bounded Rotate-1 Events Log & Inode-Aware Tail Model (V1)
@@ -1572,7 +1578,7 @@
 ;; =============================================================================
 
 (defn- cli-non-blank-str? [x]
-  (schema/non-blank-str? x))
+  (and (string? x) (not (str/blank? x))))
 
 (defn- cli-resp-ok? [resp]
   (if (map? resp)

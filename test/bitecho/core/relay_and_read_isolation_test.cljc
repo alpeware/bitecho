@@ -15,7 +15,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -29,23 +28,21 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.memento.constants :as mem-const]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.browser :as browser]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.set :as set]
             [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [async deftest is testing]])
             [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop :include-macros true]
-            #?@(:cljs [[bitecho.browser-cli :as browser-cli]
-                       [bitecho.browser-main :as browser-main]
-                       [bitecho.crypto.key-provider :as kp]
-                       [goog.object :as gobj]])))
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [bitecho.crypto.key-provider :as kp])
+            #?(:cljs [goog.object :as gobj])
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
 
 ;; =============================================================================
 ;; Section: bip_a_wave1b_relay_hardening
@@ -256,7 +253,7 @@
                               {:type :cold-root-recovery :nonce 1}
                               {:type :sieve-echo :nonce 1}]))]
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
-          (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (-> env :event :type)))
+          (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (get-in env [:event :type])))
           (is (contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:error r)))
           (is (not-any? #(= :forward-to-validators (:op %)) (:effects r)))
           (is (not-any? #(= :forward-to-agents (:op %)) (:effects r)))
@@ -306,12 +303,12 @@
           (is (some #(= :forward-to-validators (:op %)) (:effects r)))
           (is (not-any? #(= :forward-to-agents (:op %)) (:effects r)))))))
 
-  (testing "U7-2c (Axiom M1): relay/allowed-relay-event-types is a strict superset of non-DataChannel-only env2/allowed-agent-events"
+  (testing "U7-2c (Axiom M1): relay/allowed-relay-event-types is a strict superset of non-DataChannel-only core-mesh/allowed-agent-events"
     (let [dc-only-events #{:receive-summary :receive-pull-request :artifact-blob-chunk-req}
-          expected-relay-agent-events (set/difference env2/allowed-agent-events dc-only-events)
+          expected-relay-agent-events (set/difference core-mesh/allowed-agent-events dc-only-events)
           missing (set/difference expected-relay-agent-events relay/allowed-relay-event-types)]
       (is (empty? missing)
-          (str "Drift between env2/allowed-agent-events and relay/allowed-relay-event-types: " (pr-str missing)))))
+          (str "Drift between core-mesh/allowed-agent-events and relay/allowed-relay-event-types: " (pr-str missing)))))
 
   (testing "U7-2d: Gossip-wrapped :p2p-encrypted-broadcast enforces Circle speak-admission fail-closed"
     (let [stranger (env2-h/make-relay-identity "u7-2d-stranger")
@@ -716,7 +713,7 @@
                         :read-auth-ok? true})]
           (is (false? (:admitted? unauth)))
           (is (= 403 (:status unauth)))
-          (is (true? (-> unauth :diagnose :unpointed?)))
+          (is (true? (get-in unauth [:diagnose :unpointed?])))
           (is (false? (:admitted? str-res)))
           (is (= 403 (:status str-res)))))
       (testing "Public web pointers and public-blob-cids remain readable without auth"
@@ -738,7 +735,7 @@
                                    :light-state {:pubkey (:pubkey-hex id) :epoch 336000}
                                    :keypair {:public-key (:pubkey-bytes (:identity id))
                                              :private-key (:privkey-bytes id)}})
-             fetch-opts (browser-cli/browser-read-auth-fetch-opts
+             fetch-opts (browser-main/browser-read-auth-fetch-opts
                          live-node-atom "GET" "/artifact/v1/pointer" "bitecho.org/dev")
              hdrs (js->clj (.-headers fetch-opts))
              v (core-infra/verify-http-read-auth
@@ -756,7 +753,7 @@
        (testing "Locked browser node (no :private-key) cleanly falls back to unsigned fetch opts"
          (let [locked-atom (atom {:light-state {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
                                   :keypair {:public-key (js/Uint8Array. 32)}})
-               fetch-opts (browser-cli/browser-read-auth-fetch-opts
+               fetch-opts (browser-main/browser-read-auth-fetch-opts
                            locked-atom "GET" "/artifact/v1/pointer" "bitecho.org/dev")]
            (is (= "GET" (.-method fetch-opts)))
            (is (nil? (.-headers fetch-opts))))))))
@@ -922,7 +919,7 @@
                                           :subnet-id "devnet.bitecho.org"
                                           :petnames (sorted-map "nexus" pet-pk)
                                           :backup-seq 0}})
-                  orig-node @browser-cli/active-node-atom
+                  orig-node @browser-main/active-node-atom
                   orig-fetch (gobj/get js/globalThis "fetch")
                   captured (atom {:blob-headers nil
                                   :blob-bytes nil
@@ -930,7 +927,7 @@
                                   :read-list-ok? false
                                   :read-blob-ok? false})
                   restore-env! (fn []
-                                 (reset! browser-cli/active-node-atom orig-node)
+                                 (reset! browser-main/active-node-atom orig-node)
                                  (if (some? orig-fetch)
                                    (gobj/set js/globalThis "fetch" orig-fetch)
                                    (js-delete js/globalThis "fetch")))
@@ -941,7 +938,7 @@
                                           (when (= (.toLowerCase hk) (.toLowerCase k))
                                             (gobj/get headers hk)))
                                         (js/Object.keys headers)))))]
-              (reset! browser-cli/active-node-atom na)
+              (reset! browser-main/active-node-atom na)
               (gobj/set js/globalThis "fetch"
                         (fn [url init]
                           (let [u (str url)
@@ -1013,7 +1010,7 @@
 
                               :else
                               (js/Promise.resolve #js {:ok false :status 404})))))
-              (-> (browser-cli/browser-read-auth-fetch-opts-async
+              (-> (browser-main/browser-read-auth-fetch-opts-async
                    na "GET" "/artifact/v1/pointer" "bitecho.org/dev")
                   (.then (fn [ropts]
                            (let [hdrs (js->clj (gobj/get ropts "headers"))
@@ -1068,7 +1065,7 @@
                            :mldsa65-pk-hex (:mldsa65-pk-hex signer)
                            :mldsa65-privkey-bytes (:mldsa65-privkey-bytes signer)}
                   na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
-                            :keypair {:public-key (-> sender-id :identity :pubkey-bytes)
+                            :keypair {:public-key (get-in sender-id [:identity :pubkey-bytes])
                                       :private-key (:privkey-bytes sender-id)}
                             :live-mldsa65 live-ml
                             :active-channels {"node1" (make-open-dc "node1")
@@ -1078,7 +1075,7 @@
                             :p2p-channels {}
                             :light-state {:pubkey (:pubkey-hex sender-id) :diagnostics {}}})
                   na-no-dc (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
-                                  :keypair {:public-key (-> sender-id :identity :pubkey-bytes)
+                                  :keypair {:public-key (get-in sender-id [:identity :pubkey-bytes])
                                             :private-key (:privkey-bytes sender-id)}
                                   :live-mldsa65 live-ml
                                   :active-channels {}
@@ -1222,11 +1219,11 @@
                        (false? (:ok? r-hijack))
                        (= 403 (:status r-hijack))
                        (= :directory-owner-mismatch (:error r-hijack))
-                       (= :directory-owner-mismatch (-> r-hijack :diagnose :reason))
+                       (= :directory-owner-mismatch (get-in r-hijack [:diagnose :reason]))
                        (false? (:ok? r-mismatch))
                        (= 400 (:status r-mismatch))
                        (= :directory-pop-path-mismatch (:error r-mismatch))
-                       (= :directory-pop-path-mismatch (-> r-mismatch :diagnose :reason))))))
+                       (= :directory-pop-path-mismatch (get-in r-mismatch [:diagnose :reason]))))))
 
 (deftest test-directory-reserved-names-and-principal-rotation-continuity
   (let [stranger (env2-h/make-ed-id "u1-res-stranger")
@@ -1258,7 +1255,7 @@
           (is (false? (:ok? r-stranger)) (str "Stranger registered reserved name: " reserved))
           (is (= 403 (:status r-stranger)))
           (is (= :directory-name-reserved (:error r-stranger)))
-          (is (= :directory-name-reserved (-> r-stranger :diagnose :reason)))
+          (is (= :directory-name-reserved (get-in r-stranger [:diagnose :reason])))
           (is (true? (:ok? r-member)) (str "Allowlisted member blocked on reserved name: " reserved)))))
 
     (testing "Valid signed principal-rotation-record allows owner key migration on existing directory name"
@@ -1487,13 +1484,13 @@
             (= :p2p-encrypted-broadcast (:bitecho/type env))
             (not (str/includes? (pr-str env) secret-marker))
             (true? (:ok? open-ok))
-            (= secret-marker (-> open-ok :inner :text))
-            (= sub (-> open-ok :inner :subnet-id))
-            (= (:pubkey-hex alice) (-> open-ok :inner :sender))
-            (= sender-seq (-> open-ok :inner :seq))
+            (= secret-marker (get-in open-ok [:inner :text]))
+            (= sub (get-in open-ok [:inner :subnet-id]))
+            (= (:pubkey-hex alice) (get-in open-ok [:inner :sender]))
+            (= sender-seq (get-in open-ok [:inner :seq]))
             (false? (:ok? open-wrong-key))
             (= :encrypted-broadcast-decrypt-failed (:error open-wrong-key))
-            (= :encrypted-broadcast-decrypt-failed (-> open-wrong-key :diagnose :reason))
+            (= :encrypted-broadcast-decrypt-failed (get-in open-wrong-key [:diagnose :reason]))
             (false? (:ok? open-bad-ct))
             (= :encrypted-broadcast-decrypt-failed (:error open-bad-ct))
             (false? (:ok? open-bad-aad))
@@ -1528,7 +1525,7 @@
                                 master-key)})]
       (is (false? (:ok? res)))
       (is (= :broadcast-sig-invalid (:error res)))
-      (is (= :broadcast-sig-invalid (-> res :diagnose :reason)))
+      (is (= :broadcast-sig-invalid (get-in res [:diagnose :reason])))
       (is (false? @resolver-called?) "Key lookup / AEAD MUST NOT run when outer signature is invalid"))))
 
 ;; =============================================================================
@@ -1662,7 +1659,7 @@
         ;; Stale key-epoch 1 message rejected when min-key-epoch = 2
       (let [stale-msg (sb/seal-subnet-broadcast
                        {:subnet-id sub :key-epoch 1 :suite-id sb/mti-cipher-suite
-                        :sender (:member-id alice) :privkey (-> alice :ed :privkey-bytes)
+                        :sender (:member-id alice) :privkey (get-in alice [:ed :privkey-bytes])
                         :seq 7 :text "stale epoch 1" :epoch 200 :burn-amount 0
                         :epoch-master-key mk-e1})
             r-stale (sb/open-subnet-broadcast (:envelope stale-msg)
@@ -1688,8 +1685,8 @@
                     :seq 2 :text (apply str (repeat 60 "a")) :epoch 10 :burn-amount 0 :epoch-master-key master-key})]
         (is (true? (:ok? r-short)))
         (is (true? (:ok? r-med)))
-        (is (= (count (-> r-short :envelope :ciphertext-hex))
-               (count (-> r-med :envelope :ciphertext-hex)))
+        (is (= (count (get-in r-short [:envelope :ciphertext-hex]))
+               (count (get-in r-med [:envelope :ciphertext-hex])))
             "Messages in same 256B bucket must have identical ciphertext byte length")))
 
     (testing "T-ENC-5: Oversized plaintext exceeding 192 KiB padded ceiling fails closed"
@@ -1711,7 +1708,7 @@
         (is (false? (:duplicate? r1)))
         (is (true? (:duplicate? r2)))
         (is (= 1 (get-in (:state r2) [:diagnostics :broadcast-duplicates-dropped])))
-        (is (= :broadcast-duplicates-dropped (-> r2 :diagnose :reason)))))
+        (is (= :broadcast-duplicates-dropped (get-in r2 [:diagnose :reason])))))
 
     (testing "Axiom M2 & Vector L2: malformed non-integer fields never throw, oversized ciphertext-hex rejected pre-decode, bad msg-salt rejected"
       (let [r-malformed (sb/open-subnet-broadcast
@@ -1824,7 +1821,7 @@
                       tampered-env (if (= alg-mode :hybrid-ed25519-mldsa65)
                                      (assoc env :mldsa65-sig (flip-first-hex-byte (:mldsa65-sig env)))
                                      (assoc-in env [:principal-proof :sig]
-                                               (flip-first-hex-byte (basalt/bytes->hex (-> env :principal-proof :sig)))))
+                                               (flip-first-hex-byte (basalt/bytes->hex (get-in env [:principal-proof :sig])))))
                       r-tampered (sb/open-subnet-broadcast
                                   tampered-env
                                   {:require-pqc? true
@@ -1837,7 +1834,7 @@
                   (and (true? (:ok? seal-res))
                        (= alg-mode (:sig-alg env))
                        (true? (:ok? open-ok))
-                       (= (str "pqc-msg-" seq-n) (-> open-ok :inner :text))
+                       (= (str "pqc-msg-" seq-n) (get-in open-ok [:inner :text]))
                        (false? (:ok? r-downgrade))
                        (= :pqc-sig-required (:error r-downgrade))
                        (false? (:ok? r-tampered))
@@ -1878,7 +1875,7 @@
         (is (false? (:ok? r-seal-deny)))
         (is (= :pqc-sig-required (:error r-seal-deny)))
         (is (true? (:ok? open-ok)) (pr-str open-ok))
-        (is (= "quorum-msg" (-> open-ok :inner :text)))
+        (is (= "quorum-msg" (get-in open-ok [:inner :text])))
         (is (false? (:ok? open-short)))
         (is (= :broadcast-sig-invalid (:error open-short)))))))
 
@@ -1942,7 +1939,7 @@
       (is (true? (:ok? r3)) (pr-str r3))
       (is (= 3 (:min-key-epoch r3)))
       (is (= 2 (:purged-count r3)) "Revocation at E=3 MUST immediately purge both scheduled grace epochs 1 and 2")
-      (is (= 2 (-> kr3 :diagnostics :keybox-purged-on-revocation)))
+      (is (= 2 (get-in kr3 [:diagnostics :keybox-purged-on-revocation])))
       (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 1))))
       (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 2))))
       (is (true? (:ok? (sb/resolve-decrypt-epoch-key kr3 sub 3))))
@@ -1973,10 +1970,10 @@
           k-bad-alg (sb/validate-kem-keys {:kem/seq 1 :kem/alg "classical-x25519"
                                            :x25519-pub x-spki :mlkem768-ek (:mlkem768-ek m)})]
       (is (true? (:ok? k1)) (pr-str k1))
-      (is (= 32 (fressian/count-bytes (-> k1 :kem-keys :x25519-pub-bytes))))
-      (is (= 1184 (fressian/count-bytes (-> k1 :kem-keys :mlkem768-ek-bytes))))
+      (is (= 32 (fressian/count-bytes (get-in k1 [:kem-keys :x25519-pub-bytes]))))
+      (is (= 1184 (fressian/count-bytes (get-in k1 [:kem-keys :mlkem768-ek-bytes]))))
       (is (true? (:ok? k2)) (pr-str k2))
-      (is (= 2 (-> k2 :kem-keys :kem/seq)))
+      (is (= 2 (get-in k2 [:kem-keys :kem/seq])))
       (is (false? (:ok? k-stale)))
       (is (= :stale-kem-seq (:error k-stale)))
       (is (false? (:ok? k-bad-alg)))
@@ -2110,11 +2107,11 @@
                                         :member-signers [m1 m2]}
                      :seq 1 :text "signed-seal" :epoch 10 :burn-amount 0 :epoch-master-key mk})]
       (is (true? (:admitted? kr-neg)))
-      (is (= 1 (count (-> kr-neg :state :fetch-attempts))))
+      (is (= 1 (count (get-in kr-neg [:state :fetch-attempts]))))
       (is (true? (:admitted? after4)))
       (is (false? (:admitted? denied5)))
       (is (= :keybox-fetch-rate-limited (:error denied5)))
-      (is (= :global (-> denied5 :diagnose :scope)))
+      (is (= :global (get-in denied5 [:diagnose :scope])))
       (is (false? (:ok? r-forged)))
       (is (= :broadcast-sig-invalid (:error r-forged)))
       (is (true? (:ok? r-direct)) (pr-str r-direct))
@@ -2152,7 +2149,7 @@
       (is (= "23d37eb28e039a12326fa7ae350d8b4c9ce2cd94164fa1c5106105475334ef93"
              (sb/keybox-bundle-cid bundle)))
       (is (true? (:ok? opened)))
-      (is (= "golden-vector-v1" (-> opened :inner :text))))))
+      (is (= "golden-vector-v1" (get-in opened [:inner :text]))))))
 
 (deftest test-phase1b-prism-l1-and-l2-hardening
   (testing "Prism seq 8 L1 & L2: keybox-bundle-cid normalizes BigInt epochs to Long, and seal-subnet-broadcast rejects empty multisig :member-proofs by default"
@@ -2385,12 +2382,12 @@
                       sign-root (fn [tuple]
                                   {(:spki-hex k1) (basalt/bytes->hex (crypto/sign-canonical (:private k1) tuple))
                                    (:spki-hex k2) (basalt/bytes->hex (crypto/sign-canonical (:private k2) tuple))})
-                      st0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                                             :network-genesis-cid test-genesis-cid
-                                                             :genesis-custody-supply (+ initial-bal 1002000)
-                                                             :root-unallocated (+ initial-bal 1002000)
-                                                             :chartered-vaults #{"vault:devnet.bitecho.org/root"
-                                                                                 "vault:devnet.bitecho.org/root/protocol"}})
+                      st0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                                           :network-genesis-cid test-genesis-cid
+                                                           :genesis-custody-supply (+ initial-bal 1002000)
+                                                           :root-unallocated (+ initial-bal 1002000)
+                                                           :chartered-vaults #{"vault:devnet.bitecho.org/root"
+                                                                               "vault:devnet.bitecho.org/root/protocol"}})
                                  :root-owner-multisig root-ms)
                       c-root-p {:vault-id "vault:devnet.bitecho.org/root"
                                 :entity-uri "devnet.bitecho.org/root"
@@ -2401,7 +2398,7 @@
                                 :funding-source :root-unallocated}
                       c-root (vault/create-vault st0 (assoc c-root-p
                                                             :root-signatures
-                                                            (sign-root (account/vault-create-signing-tuple
+                                                            (sign-root (vault/vault-create-signing-tuple
                                                                         (assoc c-root-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
                       c-child-p {:vault-id "vault:devnet.bitecho.org/root/protocol"
                                  :entity-uri "devnet.bitecho.org/root/protocol"
@@ -2413,7 +2410,7 @@
                       c-child (vault/create-vault (:state c-root)
                                                   (assoc c-child-p
                                                          :root-signatures
-                                                         (sign-root (account/vault-create-signing-tuple
+                                                         (sign-root (vault/vault-create-signing-tuple
                                                                      (assoc c-child-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
                       st1 (:state c-child)
                       relock-amt (- initial-bal release-amt alloc-amt)
@@ -2467,7 +2464,7 @@
                       ;; MUT-10: :refund-intent on vault MUST be forbidden
                       refund-res (vault/reject-vault-refund st2 "vault:devnet.bitecho.org/root")
                       ;; Full 7-bucket INV-C1 conservation check
-                      cons-res (account/verify-7-bucket-conservation st2)]
+                      cons-res (vault/verify-7-bucket-conservation st2)]
                   (and (:ok? c-root)
                        (:ok? c-child)
                        (:ok? spend-res)
@@ -2495,13 +2492,13 @@
           sign-root (fn [tuple]
                       {(:spki-hex k1) (basalt/bytes->hex (crypto/sign-canonical (:private k1) tuple))
                        (:spki-hex k2) (basalt/bytes->hex (crypto/sign-canonical (:private k2) tuple))})
-          st0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                                 :network-genesis-cid test-genesis-cid
-                                                 :max-vaults 2
-                                                 :min-vault-balance-ech 1000
-                                                 :genesis-custody-supply 100000
-                                                 :root-unallocated 100000
-                                                 :chartered-vaults #{"vault:root"}})
+          st0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                               :network-genesis-cid test-genesis-cid
+                                               :max-vaults 2
+                                               :min-vault-balance-ech 1000
+                                               :genesis-custody-supply 100000
+                                               :root-unallocated 100000
+                                               :chartered-vaults #{"vault:root"}})
                      :root-owner-multisig root-ms)
           ;; Dust floor rejected
           dust-res (vault/create-vault st0 {:vault-id "vault:dust"
@@ -2518,7 +2515,7 @@
                 :funding-source :root-unallocated}
           c1 (vault/create-vault st0 (assoc c1-p
                                             :root-signatures
-                                            (sign-root (account/vault-create-signing-tuple
+                                            (sign-root (vault/vault-create-signing-tuple
                                                         (assoc c1-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           c2-p {:vault-id "vault:leaf"
                 :entity-uri "devnet.bitecho.org/id/leaf"
@@ -2529,7 +2526,7 @@
                 :funding-source :root-unallocated}
           c2 (vault/create-vault (:state c1) (assoc c2-p
                                                     :root-signatures
-                                                    (sign-root (account/vault-create-signing-tuple
+                                                    (sign-root (vault/vault-create-signing-tuple
                                                                 (assoc c2-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           ;; Max vaults cap exceeded
           c3 (vault/create-vault (:state c2) {:vault-id "vault:overflow"
@@ -2547,19 +2544,19 @@
           dac-res (vault/issue-vault-spend-dac (:state c2)
                                                (assoc dac-p
                                                       :root-signatures
-                                                      (sign-root (account/dac-issue-signing-tuple
+                                                      (sign-root (vault/dac-issue-signing-tuple
                                                                   (assoc dac-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           sign-dac-spend (fn [amt ep]
                            (basalt/bytes->hex
                             (crypto/sign-canonical
                              (:private holder)
-                             (account/dac-spend-signing-tuple {:network-uri "devnet.bitecho.org"
-                                                               :network-genesis-cid test-genesis-cid
-                                                               :dac-id "vdac-1"
-                                                               :vault-id "vault:root"
-                                                               :receiver (:spki-hex recv)
-                                                               :amount amt
-                                                               :epoch ep}))))
+                             (vault/dac-spend-signing-tuple {:network-uri "devnet.bitecho.org"
+                                                             :network-genesis-cid test-genesis-cid
+                                                             :dac-id "vdac-1"
+                                                             :vault-id "vault:root"
+                                                             :receiver (:spki-hex recv)
+                                                             :amount amt
+                                                             :epoch ep}))))
           ;; Spend within 500 bps succeeds
           dac-spend-ok (vault/spend-via-vault-dac (:state dac-res)
                                                   {:dac-id "vdac-1"
@@ -2575,10 +2572,10 @@
                                                      :epoch 10
                                                      :signature (sign-dac-spend 1000 10)})
           ;; Atomic revocation on explicit revoke
-          rev-sig (sign-root (account/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org"
-                                                                :network-genesis-cid test-genesis-cid
-                                                                :dac-id "vdac-1"
-                                                                :vault-id "vault:root"}))
+          rev-sig (sign-root (vault/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org"
+                                                              :network-genesis-cid test-genesis-cid
+                                                              :dac-id "vdac-1"
+                                                              :vault-id "vault:root"}))
           rev-res (vault/revoke-vault-spend-dac (:state dac-spend-ok) "vdac-1" {:root-signatures rev-sig})
           dac-spend-after-rev (vault/spend-via-vault-dac (:state rev-res)
                                                          {:dac-id "vdac-1"
@@ -2600,7 +2597,7 @@
       (is (= :vault-dac-revoked (:error dac-spend-after-rev)))
       (is (nil? (cell-shadow/get-vault (:state sunset-res) "vault:root")))
       (is (= 50000 (:balance (cell-shadow/get-vault (:state sunset-res) "vault:leaf"))))
-      (is (:ok? (account/verify-7-bucket-conservation (:state sunset-res)))))))
+      (is (:ok? (vault/verify-7-bucket-conservation (:state sunset-res)))))))
 
 ;; =============================================================================
 ;; 3. Blocker 4: In-Band Validator-Set Rotation, Historical Catchup & Cold-Root Recovery
@@ -2713,7 +2710,7 @@
                                          :drip-amount-ech 1000
                                          :epoch-drip-cap-ech 2000})
           ch-res (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org" :rng rng} 10000)
-          nonce (-> ch-res :challenge :nonce)
+          nonce (get-in ch-res [:challenge :nonce])
           ;; Omitting attestation / passing client-supplied :authenticator-verified? true MUST FAIL CLOSED!
           forged-res (faucet/reduce-faucet-claim
                       (:state ch-res)
@@ -2725,7 +2722,7 @@
                       10100)
           ;; fmt="none" inside real CBOR attestationObject MUST be rejected in production (F1)
           ch2 (faucet/issue-faucet-challenge (:state forged-res) {:network-uri "devnet.bitecho.org" :rng rng} 10200)
-          n2 (-> ch2 :challenge :nonce)
+          n2 (get-in ch2 [:challenge :nonce])
           hw-kp (gen-kp)
           att-none (faucet/build-test-hardware-attestation
                     {:hw-privkey (:private hw-kp)
@@ -2746,7 +2743,7 @@
                         10300)
           ;; Valid CBOR attestationObject + real X.509 x5c chain + attStmt.sig + claimant PoP + pinned root succeeds (F1)
           ch3 (faucet/issue-faucet-challenge (:state fmt-none-res) {:network-uri "devnet.bitecho.org" :rng rng} 10400)
-          n3 (-> ch3 :challenge :nonce)
+          n3 (get-in ch3 [:challenge :nonce])
           att-payload (faucet/build-test-hardware-attestation
                        {:hw-privkey (:private hw-kp)
                         :hw-pubkey (:spki-hex hw-kp)
@@ -2771,7 +2768,7 @@
           ch3b (faucet/issue-faucet-challenge (assoc (:state untrusted-root-res)
                                                      :trusted-root-fingerprints #{(:trusted-root-fingerprint att-payload)})
                                               {:network-uri "devnet.bitecho.org" :rng rng} 10460)
-          n3b (-> ch3b :challenge :nonce)
+          n3b (get-in ch3b [:challenge :nonce])
           att-payload-b (faucet/build-test-hardware-attestation
                          {:hw-privkey (:private hw-kp)
                           :hw-pubkey (:spki-hex hw-kp)
@@ -2794,7 +2791,7 @@
                   10500)
           ;; Same hardware key trying a DIFFERENT credential-id-hash -> blocked by hardware nullifier!
           ch4 (faucet/issue-faucet-challenge (:state ok-res) {:network-uri "devnet.bitecho.org" :rng rng} 10600)
-          n4 (-> ch4 :challenge :nonce)
+          n4 (get-in ch4 [:challenge :nonce])
           att-payload-2 (faucet/build-test-hardware-attestation
                          {:hw-privkey (:private hw-kp)
                           :hw-pubkey (:spki-hex hw-kp)
@@ -3042,7 +3039,7 @@
       (is (= :missing-nonce-bytes (try (circle/encrypt-shared-descriptor desc-no-consent gk) nil
                                        (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) ex (:error (ex-data ex))))))
       (is (= [false :unauthorized-recovery-cancel] [(:ok? c-unauth) (:error c-unauth)]))
-      (is (= [true :cancelled] [(:ok? c-auth) (-> c-auth :pending-recovery :status)]))))
+      (is (= [true :cancelled] [(:ok? c-auth) (get-in c-auth [:pending-recovery :status])]))))
 
   (testing "MUT-12: :pointer/expires-epoch is strictly compared against :current-epoch and NEVER :now-ms"
     (let [auth-kp (gen-kp)
@@ -3083,7 +3080,7 @@
                                          :drip-amount-ech 1000})
           ;; 1. COSE key-substitution attack: genuine YubiKey attestation replayed with substituted attacker hw-pubkey
           ch1 (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org" :rng rng} 20000)
-          n1 (-> ch1 :challenge :nonce)
+          n1 (get-in ch1 [:challenge :nonce])
           att1 (faucet/build-test-hardware-attestation
                 {:hw-privkey (:private genuine-hw)
                  :hw-pubkey (:spki-hex genuine-hw)
@@ -3108,7 +3105,7 @@
                        20100)
           ;; 2. cred-hash mismatch attack: client supplies arbitrary cred-hash != sha256(authData.credentialId)
           ch2 (faucet/issue-faucet-challenge (:state key-sub-res) {:network-uri "devnet.bitecho.org" :rng rng} 20200)
-          n2 (-> ch2 :challenge :nonce)
+          n2 (get-in ch2 [:challenge :nonce])
           att2 (faucet/build-test-hardware-attestation
                 {:hw-privkey (:private genuine-hw)
                  :hw-pubkey (:spki-hex genuine-hw)
@@ -3127,7 +3124,7 @@
                              20300)
           ;; 3. clientDataHash mismatch attack: client supplies tampered clientDataHash
           ch3 (faucet/issue-faucet-challenge (:state cred-mismatch-res) {:network-uri "devnet.bitecho.org" :rng rng} 20400)
-          n3 (-> ch3 :challenge :nonce)
+          n3 (get-in ch3 [:challenge :nonce])
           att3 (faucet/build-test-hardware-attestation
                 {:hw-privkey (:private genuine-hw)
                  :hw-pubkey (:spki-hex genuine-hw)
@@ -3168,7 +3165,7 @@
                                          :drip-amount-ech 2500
                                          :faucet-balance 10000})
           ch (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org" :rng rng} 30000)
-          n (-> ch :challenge :nonce)
+          n (get-in ch [:challenge :nonce])
           att (faucet/build-test-hardware-attestation
                {:hw-privkey (:private hw-kp)
                 :hw-pubkey (:spki-hex hw-kp)

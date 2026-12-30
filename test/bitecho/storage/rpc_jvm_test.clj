@@ -58,10 +58,10 @@
               out2 (rpc/try-dispatch-relay-rpc-envelope put-env rpc-ctx {})
               out-st (rpc/try-dispatch-relay-rpc-envelope st-env rpc-ctx {})
               m-sum (get-in out-st [:rpc-res :data :storage_rpc_metering])]
-          (is (and (true? (:handled? out1)) (= 200 (:status out1)) (true? (-> out1 :rpc-res :ok?))
+          (is (and (true? (:handled? out1)) (= 200 (:status out1)) (true? (get-in out1 [:rpc-res :ok?]))
                    (= cid (get-in out1 [:rpc-res :data :cid])) (= rpc/max-blob-chunk-bytes (get-in out1 [:rpc-res :data :bytes_received]))))
           (is (= (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) (:sender (first @submitted))))
-          (is (and (true? (-> out2 :rpc-res :ok?)) (= 1 (get-in @meter-atom [:diagnostics :shadow-logged])) (= 1 (get-in @meter-atom [:diagnostics :idempotent-hits]))))
+          (is (and (true? (get-in out2 [:rpc-res :ok?])) (= 1 (get-in @meter-atom [:diagnostics :shadow-logged])) (= 1 (get-in @meter-atom [:diagnostics :idempotent-hits]))))
           (is (and (= "shadow" (:mode m-sum)) (false? (:enforce_enabled m-sum)) (= 2 (:total_requests m-sum)) (= 1 (:would_charge_count m-sum)) (= 0 (:rejected_unpaid_count m-sum)))))))
 
     ;; :storage-rpc-enforce? true -> HTTP 402 unpaid, HTTP 200 paid + dedupe
@@ -89,11 +89,11 @@
               out-paid1 (rpc/try-dispatch-relay-rpc-envelope paid-env rpc-ctx {})
               out-paid2 (rpc/try-dispatch-relay-rpc-envelope unpaid-env rpc-ctx {})
               m-sum (get-in (rpc/try-dispatch-relay-rpc-envelope st-env rpc-ctx {}) [:rpc-res :data :storage_rpc_metering])]
-          (is (and (= 402 (:status out-unpaid)) (false? (-> out-unpaid :rpc-res :ok?))
-                   (= :storage-voucher-insufficient (-> out-unpaid :rpc-res :error))
+          (is (and (= 402 (:status out-unpaid)) (false? (get-in out-unpaid [:rpc-res :ok?]))
+                   (= :storage-voucher-insufficient (get-in out-unpaid [:rpc-res :error]))
                    (= :fx/diagnose (get-in out-unpaid [:rpc-res :diagnose :fx/type]))))
           (is (and (= 200 (:status out-paid1) (:status out-paid2))
-                   (true? (-> out-paid1 :rpc-res :ok?)) (true? (-> out-paid2 :rpc-res :ok?))))
+                   (true? (get-in out-paid1 [:rpc-res :ok?])) (true? (get-in out-paid2 [:rpc-res :ok?]))))
           (is (= ["enforce" true 1 1 1 10]
                  (mapv m-sum [:mode :enforce_enabled :rejected_unpaid_count :charged_count :dedupe_hits :total_ech_metered]))))))
 
@@ -117,8 +117,8 @@
         (let [rpc-ctx (jvm-http/build-jvm-rpc-ctx (atom (relay/init-relay-state)) {:subnet-atom subnet-atom} cfg)
               out-att (rpc/try-dispatch-relay-rpc-envelope env-att rpc-ctx {})
               out-nexus (rpc/try-dispatch-relay-rpc-envelope env-nexus rpc-ctx {})]
-          (is (and (false? (-> out-att :rpc-res :ok?)) (= :unauthorized-pointer-sender (-> out-att :rpc-res :error))))
-          (is (and (true? (-> out-nexus :rpc-res :ok?)) (= 1 (count @submitted))
+          (is (and (false? (get-in out-att [:rpc-res :ok?])) (= :unauthorized-pointer-sender (get-in out-att [:rpc-res :error]))))
+          (is (and (true? (get-in out-nexus [:rpc-res :ok?])) (= 1 (count @submitted))
                    (= (:principal-id (env2-h/signer-for-key (:privkey-bytes nexus))) (:sender (first @submitted))))))))))
 
 (deftest jvm-http-statusz-and-artifact-enforcement-integration-test

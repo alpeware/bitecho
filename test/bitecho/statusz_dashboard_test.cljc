@@ -13,8 +13,8 @@
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?@(:clj [[clojure.java.io :as io]
-                      [clojure.string :as str]])))
+            #?(:clj [clojure.java.io :as io])
+            #?(:clj [clojure.string :as str])))
 
 (def ^:private gen-node-telemetry
   (gen/let [idx (gen/choose 1 9)
@@ -155,8 +155,8 @@
       (is (= :read-only (:safety cls)))
       (is (true? (:ok? dec)))
       (is (= :execute-rpc (:action dec)))
-      (is (= 280368 (-> sanitized :statusz :epoch)))
-      (is (= "[REDACTED]" (-> sanitized :statusz :privkey_hex)))
+      (is (= 280368 (get-in sanitized [:statusz :epoch])))
+      (is (= "[REDACTED]" (get-in sanitized [:statusz :privkey_hex])))
       (is (= "[REDACTED]" (get-in sanitized [:statusz :instance_lock :lock_id])))
       (doseq [bad-args [{"cmd" "statusz" "url" "https://169.254.169.254/latest"}
                         {"cmd" "statusz" "relay_url" "https://evil.example"}

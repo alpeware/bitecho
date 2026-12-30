@@ -223,7 +223,7 @@
                               [])
                       all-entries (vec (concat valid-entries bad-entries extra))
                       res (hub-storage/hydrate-fetched-artifact-list (:state cold-node) "bitecho.org/dev" all-entries)
-                      diags (-> res :state :diagnostics)
+                      diags (get-in res [:state :diagnostics])
                       expected-hydrated (if overflow?
                                           (- hub-storage/max-artifact-list-readthrough-entries bad-n)
                                           valid-n)]

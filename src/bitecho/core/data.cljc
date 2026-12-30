@@ -8,6 +8,7 @@
       `:quorum`, `:acme-key-auth`, `:cert`, `:zone`, `:dac`, `:home-set`), clock-free
       `:pointer/leader-term` lexicographic fencing, and per-type expiry skew tolerance.
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.core.delta :as delta]
@@ -22,6 +23,7 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
+(def ^:private bytes? fressian/bytes?)
 (def ^:private inc0 (fnil inc 0))
 
 (def default-max-hot-bytes
@@ -249,7 +251,7 @@
    (let [raw-cid (:blob/cid blob)
          bs (:blob/bytes blob)
          media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
-     (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (fressian/bytes? bs)))
+     (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (bytes? bs)))
        (let [diag {:fx/type :fx/diagnose :reason :malformed-blob}
              st' (fx/record-diag store :cid-mismatch)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
@@ -1026,7 +1028,7 @@
               blob-entry (when (and target (:blobs ctx))
                            (get-in (:blobs ctx) [:entries target]))
               blob-bs (when blob-entry (:bytes blob-entry))
-              blob-ka (when (fressian/bytes? blob-bs)
+              blob-ka (when (bytes? blob-bs)
                         (if (= "application/fressian" (:media-type blob-entry))
                           (let [d (:value (fressian/decode-wire-bounded blob-bs))]
                             (when (map? d) (:key-auth d)))
@@ -1058,12 +1060,12 @@
                   blob-bs (or (when blob-entry (or (:bytes blob-entry) (:blob/bytes blob-entry)))
                               (get-in ctx [:blob :blob/bytes])
                               (get-in ctx [:blob :bytes]))]
-              (if-not (fressian/bytes? blob-bs)
+              (if-not (bytes? blob-bs)
                 {:ok? false :error :missing-cert-blob}
                 (let [decoded (when (and blob-entry (= "application/fressian" (:media-type blob-entry)))
                                 (:value (fressian/decode-wire-bounded blob-bs)))
                       cert-der (cond
-                                 (and (map? decoded) (fressian/bytes? (:cert-der decoded)))
+                                 (and (map? decoded) (bytes? (:cert-der decoded)))
                                  (:cert-der decoded)
 
                                  (and (map? decoded) (string? (:cert-pem decoded)))
@@ -1075,7 +1077,7 @@
                                  :else
                                  (or (fressian/extract-pem-cert-der (fressian/bytes->utf8 blob-bs))
                                      blob-bs))
-                      actual-fp (when (fressian/bytes? cert-der)
+                      actual-fp (when (bytes? cert-der)
                                   (str/lower-case (basalt/bytes->hex (crypto/sha256 cert-der))))]
                   (if (and actual-fp (= norm-fp actual-fp))
                     {:ok? true}
@@ -1101,7 +1103,7 @@
               blob-entry (when (and target (:blobs ctx))
                            (get-in (:blobs ctx) [:entries target]))
               blob-bs (when blob-entry (:bytes blob-entry))
-              decoded (when (and (fressian/bytes? blob-bs) (= "application/fressian" (:media-type blob-entry)))
+              decoded (when (and (bytes? blob-bs) (= "application/fressian" (:media-type blob-entry)))
                         (:value (fressian/decode-wire-bounded blob-bs)))
               blob-scopes (when (and (map? decoded) (seq (:scopes decoded)))
                             (set (map norm-cap (:scopes decoded))))
@@ -1159,7 +1161,7 @@
                   blob-bs (or (when blob-entry (or (:bytes blob-entry) (:blob/bytes blob-entry)))
                               (get-in ctx [:blob :blob/bytes])
                               (get-in ctx [:blob :bytes]))]
-              (if-not (fressian/bytes? blob-bs)
+              (if-not (bytes? blob-bs)
                 {:ok? false :error :missing-anchor-blob}
                 (let [decoded (:value (fressian/decode-wire-bounded blob-bs))]
                   (if-not (and (map? decoded)

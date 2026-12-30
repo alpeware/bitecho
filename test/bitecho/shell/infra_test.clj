@@ -1,10 +1,10 @@
 (ns bitecho.shell.infra-test
   "Unit and integration tests for co-located infra-node + validator and port separation (A-U2-3, A-CARB-1,3,5)."
   (:require [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.main :as main]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.mesh :as mesh]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]))
 
@@ -71,7 +71,7 @@
         (is (= 42 (infra/current-runtime-epoch rt)))
 
         ;; Ingest a direct chain state snapshot
-        (let [snap (core-mesh/build-validator-chain-state-snapshot
+        (let [snap (mesh/build-validator-chain-state-snapshot
                     @val-state ident (:pubkey-hex ident) "nonce-123")
               ingest-res (infra/ingest-validator-chain-state! rt snap)]
           (is (:ok? ingest-res))
@@ -91,7 +91,7 @@
           (is (false? (:ok? reg-res)))
           (is (= :validator-epoch-regressive (:error reg-res)))
           (is (= 55 (:epoch reg-res)))
-          (is (= 1 (-> status :diagnostics-counts :validator-epoch-regressive)))
+          (is (= 1 (get-in status [:diagnostics-counts :validator-epoch-regressive])))
           (is (some? diag))
           (is (= 55 (:current diag)))
           (is (= 10 (:proposed diag))))
@@ -124,6 +124,6 @@
         (is (= :ns1 (:node-id (:validator stack))))
         (is (= (:pubkey stack) (:pubkey-hex (:identity (:validator stack)))))
         (is (fn? (:stop! stack)))
-        (is (fn? (-> stack :runtime :epoch-fn)))
+        (is (fn? (get-in stack [:runtime :epoch-fn])))
         (finally
           ((:stop! stack)))))))

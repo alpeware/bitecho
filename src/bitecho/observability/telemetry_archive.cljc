@@ -774,7 +774,7 @@
     (if-let [s (safe-clean-str (name x) 64)]
       (keyword s)
       :unknown)
-    (schema/non-blank-str? x)
+    (and (string? x) (not (str/blank? x)))
     (let [clean (-> (str/trim x)
                     (str/replace #"^:+" "")
                     (str/lower-case)
@@ -872,7 +872,7 @@
                    norm-sub (when-let [s (or subnet-id
                                              (map-get-alias clean-digest [:subnet :subnet-id :subnet_id "subnet" "subnet_id"]))]
                               (sb/normalize-subnet-id s))
-                   norm-snap (when (schema/non-blank-str? snapshot-cid)
+                   norm-snap (when (and (string? snapshot-cid) (not (str/blank? snapshot-cid)))
                                (let [c (str/lower-case (str/trim snapshot-cid))]
                                  (when (schema/valid-cid64? c) c)))
                    head-ep (safe-nonneg-long (map-get-alias clean-digest [:head-epoch :head_epoch "head_epoch" "head-epoch"]) 0)

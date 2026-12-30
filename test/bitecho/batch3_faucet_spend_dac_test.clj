@@ -76,7 +76,7 @@
                             :treasury-pubkey faucet-pk
                             :treasury-privkey (:private faucet-kp)})
                       ch-res (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org"} now-ms)
-                      nonce (-> ch-res :challenge :nonce)
+                      nonce (get-in ch-res [:challenge :nonce])
                       pop-sig (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
                       res (faucet/reduce-faucet-spend-dac-issue
                            (:state ch-res)
@@ -138,7 +138,7 @@
 
           ;; 1. Valid holder PoP + valid invite -> issues holder-bound Spend-DAC
                       ch1 (faucet/issue-faucet-challenge st-ready {:network-uri net-uri} now-ms)
-                      nonce1 (-> ch1 :challenge :nonce)
+                      nonce1 (get-in ch1 [:challenge :nonce])
                       pop1 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
                       res1 (faucet/reduce-faucet-spend-dac-issue
                             (:state ch1)
@@ -167,7 +167,7 @@
 
           ;; 2. Replay same invite with a fresh challenge -> :invite-already-claimed
                       ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
-                      nonce2 (-> ch2 :challenge :nonce)
+                      nonce2 (get-in ch2 [:challenge :nonce])
                       pop2 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
                       res-replay (faucet/reduce-faucet-spend-dac-issue
                                   (:state ch2)
@@ -177,7 +177,7 @@
 
           ;; 3. Pre-claim revoked invite -> :invite-revoked
                       ch3 (faucet/issue-faucet-challenge (:state res-replay) {:network-uri net-uri} (+ now-ms 2000))
-                      nonce3 (-> ch3 :challenge :nonce)
+                      nonce3 (get-in ch3 [:challenge :nonce])
                       pop3 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce3 holder-pk)
                       res-revoked (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch3)
@@ -187,7 +187,7 @@
 
           ;; 4. Expired invite -> :invite-expired
                       ch4 (faucet/issue-faucet-challenge (:state res-revoked) {:network-uri net-uri} (+ now-ms 3000))
-                      nonce4 (-> ch4 :challenge :nonce)
+                      nonce4 (get-in ch4 [:challenge :nonce])
                       pop4 (hub-sync/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce4 holder-pk)
                       res-expired (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch4)
@@ -197,7 +197,7 @@
 
           ;; 5. Wrong holder PoP signature (signed by other-kp for holder-pk) -> :invalid-holder-pop
                       ch5 (faucet/issue-faucet-challenge (:state res-expired) {:network-uri net-uri} (+ now-ms 4000))
-                      nonce5 (-> ch5 :challenge :nonce)
+                      nonce5 (get-in ch5 [:challenge :nonce])
                       bad-pop (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce5 holder-pk)
                       res-bad-pop (faucet/reduce-faucet-spend-dac-issue
                                    (:state ch5)
@@ -208,7 +208,7 @@
           ;; 6. Over-policy cap (> 100,000) -> :invalid-spend-dac-cap
                       reg4 (faucet/register-faucet-invite (:state res-bad-pop) {:invite-code (str "INV-CAP-" seed-int) :expires-epoch 500})
                       ch6 (faucet/issue-faucet-challenge (:state reg4) {:network-uri net-uri} (+ now-ms 5000))
-                      nonce6 (-> ch6 :challenge :nonce)
+                      nonce6 (get-in ch6 [:challenge :nonce])
                       pop6 (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce6 other-pk)
                       res-over-cap (faucet/reduce-faucet-spend-dac-issue
                                     (:state ch6)
@@ -219,7 +219,7 @@
 
           ;; 7. Non-integer cap (Lumen L1) -> fail closed :invalid-spend-dac-cap (no ClassCastException)
                       ch7 (faucet/issue-faucet-challenge (:state res-over-cap) {:network-uri net-uri} (+ now-ms 6000))
-                      nonce7 (-> ch7 :challenge :nonce)
+                      nonce7 (get-in ch7 [:challenge :nonce])
                       pop7 (hub-sync/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce7 other-pk)
                       res-non-int-cap (faucet/reduce-faucet-spend-dac-issue
                                        (:state ch7)
@@ -247,8 +247,8 @@
                        (= holder-pk (get-in v-res [:state :vault-spend-dacs (:dac-id res1) :holder-pubkey]))
            ;; Off-chain Spend-DAC voucher verifies cleanly AND matches vault expiry (Axiom M1)!
                        (true? (spend-dac/verify-spend-dac-signature (:signed-spend-dac res1)))
-                       (= holder-pk (-> res1 :signed-spend-dac :holder))
-                       (= (+ cur-ep ttl) (-> res1 :signed-spend-dac :expiry-epoch))
+                       (= holder-pk (get-in res1 [:signed-spend-dac :holder]))
+                       (= (+ cur-ep ttl) (get-in res1 [:signed-spend-dac :expiry-epoch]))
            ;; All fail-closed negative cases
                        (false? (:ok? res-replay)) (= :invite-already-claimed (:error res-replay))
                        (false? (:ok? res-revoked)) (= :invite-revoked (:error res-revoked))
@@ -276,7 +276,7 @@
                            (faucet/init-faucet-state {:network-uri net-uri})
                            {:network-uri net-uri}
                            now-ms)
-                      nonce1 (-> ch0 :challenge :nonce)
+                      nonce1 (get-in ch0 [:challenge :nonce])
                       att-bundle (faucet/build-test-hardware-attestation
                                   {:network-uri net-uri
                                    :nonce nonce1
@@ -306,7 +306,7 @@
                             (+ now-ms 500))
           ;; Second attempt with same hardware key (fresh nonce & fresh credential-id) MUST fail closed
                       ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
-                      nonce2 (-> ch2 :challenge :nonce)
+                      nonce2 (get-in ch2 [:challenge :nonce])
                       att-bundle2 (faucet/build-test-hardware-attestation
                                    {:network-uri net-uri
                                     :nonce nonce2

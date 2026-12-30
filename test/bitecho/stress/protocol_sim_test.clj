@@ -23,15 +23,15 @@
                   (and (:reproduced? r1)
                        (= (:metrics r1) (:metrics r2))
                        (= (:demand-trace-digest r1) (:demand-trace-digest r2))
-                       (-> r1 :metrics :supply-conserved?)))))
+                       (get-in r1 [:metrics :supply-conserved?])))))
 
 (deftest bip001-in-memory-e2e-fast-sim-test
   (testing "Track A fast E2E simulation blocks flawed draft via paramount objection and ratifies BIP-001 (A-CARB-D21-1)"
     (let [res (bip001/run-bip001-in-memory-e2e-sim {:fast? true :horizon-epochs 60 :mc-epochs 48})
           md (bip001/render-bip001-report-md res)]
       ;; Attempt 1: Flawed whale-heavy draft blocked by reproducible paramount objection
-      (is (= :blocked-by-paramount-objection (-> res :attempt-1-flawed :status)))
-      (is (false? (-> res :attempt-1-flawed :ratified?)))
+      (is (= :blocked-by-paramount-objection (get-in res [:attempt-1-flawed :status])))
+      (is (false? (get-in res [:attempt-1-flawed :ratified?])))
       (is (true? (get-in res [:attempt-1-flawed :regression-replay :reproduced?])))
       ;; Attempt 2: Pareto-optimal BIP-001 (theta-12) ratified across all 4 governance layers
       (is (true? (get-in res [:attempt-2-bip001 :layer-1-lab-subnet :anchor-ok?])))

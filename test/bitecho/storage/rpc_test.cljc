@@ -9,11 +9,11 @@
      public-web & authenticated keybox pointer targets, and browser auto-voucher provisioning."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.infra :as infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.light-node-shared :as shared]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -94,7 +94,7 @@
   (prop/for-all [sz (gen/elements [1 128 4096 196608 196609 400000])
                  fill (gen/choose 0 255)]
                 (let [orig (make-patterned-bytes sz fill)
-                      chunks (conn-core/split-bytes-into-rpc-chunks orig)
+                      chunks (shared/split-bytes-into-rpc-chunks orig)
                       reassembled (concat-byte-arrays (mapv :bytes chunks))]
                   (and (pos? (count chunks))
                        (every? #(and (<= (:size-bytes %) rpc/max-blob-chunk-bytes)
@@ -106,7 +106,7 @@
   prop-relay-endpoint-normalization 50
   (prop/for-all [host (gen/elements ["https://bitecho.org" "https://ns1.bitecho.org" "http://127.0.0.1:8080"])
                  suffix (gen/elements ["" "/" "/relay/v1" "/relay/v1/" "/relay/v1///"])]
-                (let [ep (conn-core/storage-rpc-relay-endpoint (str host suffix))]
+                (let [ep (shared/storage-rpc-relay-endpoint (str host suffix))]
                   (and (= ep (str host "/relay/v1/send"))
                        (not (str/includes? ep "/relay/v1/relay/v1"))))))
 
@@ -120,13 +120,13 @@
                                 (rpc/make-rpc-res "req-rt" true {:cid cid :bytes raw :total-bytes (bytes-len raw)} nil)
                                 (rpc/make-rpc-res "req-rt" false {} :blob-not-found))
                       hex-str (basalt/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))
-                      decoded (conn-core/decode-http-rpc-response {:status 200 :body-map {"ok" ok? "rpc_res_hex" hex-str}})]
+                      decoded (shared/decode-http-rpc-response {:status 200 :body-map {"ok" ok? "rpc_res_hex" hex-str}})]
                   (and (:ok? decoded)
-                       (= (:ok? rpc-res) (-> decoded :rpc-res :ok?))
-                       (= (:req-id rpc-res) (-> decoded :rpc-res :req-id))
+                       (= (:ok? rpc-res) (get-in decoded [:rpc-res :ok?]))
+                       (= (:req-id rpc-res) (get-in decoded [:rpc-res :req-id]))
                        (if ok?
                          (= (byte-seq raw) (byte-seq (get-in decoded [:rpc-res :data :bytes])))
-                         (= :blob-not-found (-> decoded :rpc-res :error)))))))
+                         (= :blob-not-found (get-in decoded [:rpc-res :error])))))))
 
 (defspec ^{:doc "Storage rpc get blob multi slice reassembly."}
   prop-storage-rpc-get-blob-multi-slice-reassembly 15
@@ -150,7 +150,7 @@
                                                                 {:cid cid :offset start :length (bytes-len chunk)
                                                                  :total-bytes n :bytes chunk} nil)})))
                             :send-http-rpc! (fn [_ _ _ cb] (swap! http-calls inc) (cb {:ok? false :error :should-not-call-http}))}]
-                    (conn-core/storage-rpc-get-blob!
+                    (shared/storage-rpc-get-blob!
                      state-atom {:cid cid :subnet "bitecho.org/dev"}
                      (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true) io #(reset! out-box %))
                     (and (true? (:ok? @out-box)) (zero? @http-calls) (pos? @wire-calls)
@@ -235,7 +235,7 @@
                   (and (true? (:ok? sr1)) (true? (:ok? sr2)) (true? (:idempotent-hit? sr2))
                        (= [1 1 cost] [(:would_charge_count ssum) (:dedupe_hits ssum) (:total_ech_metered ssum)])
                        (false? (:ok? er1)) (= :storage-voucher-insufficient (:error er1))
-                       (= :fx/diagnose (-> er1 :diagnose :fx/type))
+                       (= :fx/diagnose (get-in er1 [:diagnose :fx/type]))
                        (true? (:ok? er2)) (= cost (:charged-ech er2))
                        (true? (:ok? er3)) (true? (:idempotent-hit? er3))
                        (= [1 1 1 cost] [(:rejected_unpaid_count esum) (:charged_count esum) (:dedupe_hits esum) (:total_ech_metered esum)])))))
@@ -334,13 +334,13 @@
                   [(rpc/validate-rpc-req (rpc/make-rpc-req "emp" :blob-put-chunk {:cid (crypto/sha256-hex empty-b) :bytes empty-b})) :invalid-chunk-bytes]
                   [(rpc/validate-rpc-req (rpc/make-rpc-req "str" :blob-put-chunk {:cid (crypto/sha256-hex good-b) :bytes "not-bytes"})) :invalid-chunk-bytes]]]
       (doseq [[r exp] checks]
-        (is (and (false? (:ok? r)) (= exp (:error r)) (= :fx/diagnose (-> r :diagnose :fx/type))))))
+        (is (and (false? (:ok? r)) (= exp (:error r)) (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))
     (let [agent (env2-h/gen-kp-hex)
           chunk-192k (env2-h/make-filled-bytes rpc/max-blob-chunk-bytes 0xab)
           cid (crypto/sha256-hex chunk-192k)
           req (rpc/make-rpc-req "sctp-192k" :blob-put-chunk {:cid cid :bytes chunk-192k :media-type "application/octet-stream"})
           signer (env2-h/signer-for-key (:privkey-bytes agent))
-          encoded (env2/encode-agent-envelope-wire (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent) nil {:mldsa65-signer signer}))
+          encoded (core-mesh/encode-agent-envelope-wire (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent) nil {:mldsa65-signer signer}))
           seen-auth (atom nil)
           out (rpc/try-dispatch-relay-rpc-envelope
                encoded
@@ -349,7 +349,7 @@
                                      {:ok? true :data {:cid (:cid payload) :stored? true :bytes-received (bytes-len (:bytes payload))}})}
                {})]
       (is (<= (bytes-len encoded) 262144))
-      (is (and (true? (:handled? out)) (= 200 (:status out)) (true? (-> out :rpc-res :ok?))
+      (is (and (true? (:handled? out)) (= 200 (:status out)) (true? (get-in out [:rpc-res :ok?]))
                (= cid (get-in out [:rpc-res :data :cid]))
                (= rpc/max-blob-chunk-bytes (get-in out [:rpc-res :data :bytes-received]))
                (= (:principal-id signer) (:sender @seen-auth)) (= :http (:transport @seen-auth))))))
@@ -381,10 +381,10 @@
                                      {:pattern "foo*" :principal {:type :allowlist :signers #{"bad"}}}]}
           opts {:signers-by-path {"circles/inc/signers" {:signers #{"inc-1" "inc-2"} :threshold 2}}}]
       (is (and (= :rpc-unverified-sender (:error r-unv-put) (:error r-unv-ptr))
-               (= :fx/diagnose (-> r-unv-put :diagnose :fx/type) (-> r-unv-ptr :diagnose :fx/type))))
+               (= :fx/diagnose (get-in r-unv-put [:diagnose :fx/type]) (get-in r-unv-ptr [:diagnose :fx/type]))))
       (is (and (true? (:ok? r-ok)) (= ["v-pk" "echp1v" :wire 1700000000000]
                                       (mapv #(get-in @captured [:auth %]) [:sender :principal-id :transport :now-ms]))))
-      (is (= 1 (-> r-1arity :data :epoch)))
+      (is (= 1 (get-in r-1arity [:data :epoch])))
       (is (true? (rpc/pointer-sender-authorized? {:pointer/authority (str/upper-case auth-pk) :pointer/proof {:proof/type :self}} auth-pk {})))
       (is (every? false? (map #(rpc/pointer-sender-authorized? {:pointer/authority auth-pk :pointer/proof {:proof/type :self}} % {}) [other-pk "aabbcc" nil "   "])))
       (is (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}})))
@@ -419,9 +419,9 @@
           kw-stz (status-core/merge-full-node-statusz-contract {:node_id "ns3" :role "validator"} {:storage-rpc-metering summary})
           str-stz (status-core/merge-full-node-statusz-contract {"node_id" "ns3" "role" "validator"} {:storage-rpc-metering summary})]
       (is (and (true? (:ok? r-sh1)) (= 0 (:charged-ech r-sh1)) (= 6 (:would-charge-ech r-sh1))
-               (= :storage-rpc-meter-shadow (-> r-sh1 :diagnose :reason))
-               (every? nil? [(-> r-sh1 :diagnose :voucher) (-> r-sh1 :diagnose :signature) (-> r-sh1 :diagnose :dac-id)])))
-      (is (and (true? (:idempotent-hit? r-sh2)) (= 0 (:would-charge-ech r-sh2)) (= 1 (-> sh2 :diagnostics :idempotent-hits))))
+               (= :storage-rpc-meter-shadow (get-in r-sh1 [:diagnose :reason]))
+               (every? nil? [(get-in r-sh1 [:diagnose :voucher]) (get-in r-sh1 [:diagnose :signature]) (get-in r-sh1 [:diagnose :dac-id])])))
+      (is (and (true? (:idempotent-hit? r-sh2)) (= 0 (:would-charge-ech r-sh2)) (= 1 (get-in sh2 [:diagnostics :idempotent-hits]))))
       (is (= [10 0 0 0 0 0] [(rpc/remaining-voucher-balance {:cap 15 :spent 5}) (rpc/remaining-voucher-balance {:cap 10 :spent 15})
                              (rpc/remaining-voucher-balance {:cap "100" :spent 0}) (rpc/remaining-voucher-balance {:cap 100 :spent "5"})
                              (rpc/remaining-voucher-balance {:cap 100 :spent 5} "2") (rpc/remaining-voucher-balance nil)]))
@@ -469,7 +469,7 @@
           req (rpc/make-rpc-req "w-1" :blob-put-chunk {:cid cid :bytes chunk})
           st-w (atom {:diagnostics {}})
           w-calls (atom 0) h-calls (atom 0) res-w (atom nil)
-          _ (conn-core/execute-storage-rpc-wire-first!
+          _ (shared/execute-storage-rpc-wire-first!
              st-w req (assoc id :wire-available? true :http-url "https://ns1.bitecho.org")
              {:send-wire-rpc! (fn [sb _ cb]
                                 (swap! w-calls inc)
@@ -479,7 +479,7 @@
               :send-http-rpc! (fn [_ _ _ cb] (swap! h-calls inc) (cb {:ok? false :error :no-http}))}
              #(reset! res-w %))
           st-f (atom {:diagnostics {}}) res-f (atom nil)
-          _ (conn-core/execute-storage-rpc-wire-first!
+          _ (shared/execute-storage-rpc-wire-first!
              st-f req (assoc id :wire-available? true :http-url "https://ns1.bitecho.org")
              {:send-wire-rpc! (fn [_ _ cb] (cb {:ok? false :error :wire-disconnected}))
               :send-http-rpc! (fn [url sb _ cb]
@@ -492,9 +492,9 @@
       (is (and (true? (:ok? @res-f)) (= :http (:transport @res-f)) (true? (:fallback? @res-f))
                (= 1 (get-in @st-f [:diagnostics :rpc-http-fallback]))))
       ;; Relay endpoint nil/blank & decode-http-rpc-response fail-closed
-      (is (and (nil? (conn-core/storage-rpc-relay-endpoint nil)) (nil? (conn-core/storage-rpc-relay-endpoint "   "))))
+      (is (and (nil? (shared/storage-rpc-relay-endpoint nil)) (nil? (shared/storage-rpc-relay-endpoint "   "))))
       (doseq [bad [{:error "ECONNREFUSED"} {:status 503 :body-map {}} {:status 200 :body-map {"rpc_res_hex" "zz-not-hex"}} {:status 200 :body-map {"unexpected" true}}]]
-        (is (false? (:ok? (conn-core/decode-http-rpc-response bad)))))
+        (is (false? (:ok? (shared/decode-http-rpc-response bad)))))
       ;; Media-type bad inputs & propagation across slices
       (doseq [bad [nil "" "   " 123 "text/html\r\nX: 1" "text/plain\nfoo" "text/plain\u0000bar" (apply str (repeat 129 "a"))]]
         (is (= "application/octet-stream" (rpc/normalize-blob-media-type bad))))
@@ -507,7 +507,7 @@
                                   ["total_bytes" :media_type "text/markdown; charset=utf-8"]
                                   [:total-bytes nil "application/octet-stream"]]]
           (let [sa (atom {:diagnostics {}}) wc (atom 0) ob (atom nil)]
-            (conn-core/storage-rpc-get-blob!
+            (shared/storage-rpc-get-blob!
              sa {:cid rcid :subnet "bitecho.org/dev"} (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
              {:send-wire-rpc! (fn [_ r cb]
                                 (swap! wc inc)
@@ -528,21 +528,21 @@
             oversize (make-bytes-seq (repeat (inc rpc/max-blob-chunk-bytes) 9))
             ocid (crypto/sha256-hex oversize)
             sa2 (atom {:diagnostics {}}) d2 (atom []) ob2 (atom nil)]
-        (conn-core/storage-rpc-get-blob! sa1 {:cid cid64} (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
-                                         {:emit-diagnose! #(swap! d1 conj %)
-                                          :send-wire-rpc! (fn [_ r cb] (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:cid cid64 :offset 0 :length 64 :total-bytes 64 :bytes tamp} nil)}))}
-                                         #(reset! ob1 %))
-        (conn-core/storage-rpc-get-blob! sa2 {:cid ocid} (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
-                                         {:emit-diagnose! #(swap! d2 conj %)
-                                          :send-wire-rpc! (fn [_ r cb] (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:cid ocid :offset 0 :length (bytes-len oversize) :total-bytes (bytes-len oversize) :bytes oversize} nil)}))}
-                                         #(reset! ob2 %))
+        (shared/storage-rpc-get-blob! sa1 {:cid cid64} (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+                                      {:emit-diagnose! #(swap! d1 conj %)
+                                       :send-wire-rpc! (fn [_ r cb] (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:cid cid64 :offset 0 :length 64 :total-bytes 64 :bytes tamp} nil)}))}
+                                      #(reset! ob1 %))
+        (shared/storage-rpc-get-blob! sa2 {:cid ocid} (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+                                      {:emit-diagnose! #(swap! d2 conj %)
+                                       :send-wire-rpc! (fn [_ r cb] (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:cid ocid :offset 0 :length (bytes-len oversize) :total-bytes (bytes-len oversize) :bytes oversize} nil)}))}
+                                      #(reset! ob2 %))
         (is (and (= :blob-cid-mismatch (:error @ob1)) (= 1 (get-in @sa1 [:diagnostics :blob-cid-mismatch])) (some #(= :blob-cid-mismatch (:reason %)) @d1)))
         (is (and (= :blob-slice-exceeds-mtu (:error @ob2)) (= 1 (get-in @sa2 [:diagnostics :blob-slice-exceeds-mtu])) (some #(= :blob-slice-exceeds-mtu (:reason %)) @d2))))
       ;; storage-rpc-put-artifact! wire-first, fallback & oversize guard
       (let [raw4 (make-bytes-seq [10 20 30 40]) cid4 (crypto/sha256-hex raw4)
             ops (atom []) ob-w (atom nil) ob-f (atom nil) eps (atom []) sa-f (atom {:diagnostics {}})
             over (make-bytes-seq (repeat (inc rpc/max-blob-chunk-bytes) 7)) sa-o (atom {:diagnostics {}}) ob-o (atom nil)]
-        (conn-core/storage-rpc-put-artifact!
+        (shared/storage-rpc-put-artifact!
          (atom {:diagnostics {}})
          {:blob {:blob/cid cid4 :blob/bytes raw4 :blob/media-type "text/plain"}
           :pointer {:pointer/subnet "bitecho.org/dev" :pointer/path "test/item.txt" :pointer/cid cid4 :pointer/seq 1 :pointer/authority (:pubkey-hex id)}
@@ -550,13 +550,13 @@
          (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
          {:send-wire-rpc! (fn [_ r cb] (swap! ops conj (:op r)) (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:stored true} nil)}))}
          #(reset! ob-w %))
-        (conn-core/storage-rpc-put-artifact!
+        (shared/storage-rpc-put-artifact!
          sa-f {:blob {:blob/cid cid4 :blob/bytes raw4 :blob/media-type "application/octet-stream"}}
          (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
          {:send-wire-rpc! (fn [_ _ cb] (cb {:ok? false :error :wire-closed}))
           :send-http-rpc! (fn [ep _ r cb] (swap! eps conj ep) (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id r) true {:stored true} nil)}))}
          #(reset! ob-f %))
-        (conn-core/storage-rpc-put-artifact!
+        (shared/storage-rpc-put-artifact!
          sa-o {:blob {:blob/cid (crypto/sha256-hex over) :blob/bytes over :blob/media-type "application/octet-stream"}}
          (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true :single-chunk-only? true)
          {:send-wire-rpc! (fn [_ _ cb] (cb {:ok? true}))} #(reset! ob-o %))
@@ -566,7 +566,7 @@
       ;; Auto-voucher missing keys / epoch <= 0 fail closed
       (let [r-no-sk (rpc/ensure-self-signed-storage-voucher {:epoch 300000} {:op :blob-get-chunk :pubkey-hex (:pubkey-hex id) :privkey-bytes nil})
             r-no-ep (rpc/ensure-self-signed-storage-voucher {:epoch 0 :finalized-epoch 0} {:op :blob-get-chunk :pubkey-hex (:pubkey-hex id) :privkey-bytes (:privkey-bytes id)})]
-        (is (= :storage-voucher-auto-provision-skipped (-> r-no-sk :diagnose :reason) (-> r-no-ep :diagnose :reason))))))
+        (is (= :storage-voucher-auto-provision-skipped (get-in r-no-sk [:diagnose :reason]) (get-in r-no-ep [:diagnose :reason]))))))
 
   (testing "Public-web HTTP read allowlist, /artifact/v1/blob enforcement gate & hydrate-infra-subnet-instance chat keybox"
     (let [pub-cid (apply str (repeat 64 "1"))
@@ -574,7 +574,7 @@
           opts {:public-blob-cids #{pub-cid} :allow-unauthenticated-blob-get? false}]
       (doseq [p ["/../etc/passwd" "/dist/%2e%2e/secret" "/app/.env" "/artifact/v1/blob/../../etc/hosts" "/dist/foo\u0000bar"]]
         (let [r (infra/public-web-http-read-allowed? p {:allow-unauthenticated-blob-get? true})]
-          (is (and (false? (:allowed? r)) (= :invalid-public-web-path (:reason r)) (= :fx/diagnose (-> r :diagnose :fx/type))))))
+          (is (and (false? (:allowed? r)) (= :invalid-public-web-path (:reason r)) (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))
       (doseq [p ["/" "/app/index.html" "/dist/install-macos-mcp.sh" "/config/devnet/active.edn" "/devnet/bootstrap.txt"
                  "/skill" "/skill/SKILL.md" "/incidents/index.edn" "/docs/README.md" "/healthz" "/statusz" "/bootstrap.txt"
                  (str "/artifact/v1/blob/" pub-cid)]]
@@ -608,9 +608,9 @@
                  {:cluster {:nodes {:ns1 {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
                   :publish-policy {:hosted-subnets #{"chat/custom-room"}}}
                  :ns1 "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" nil)
-            pol (-> res :instance :policy)
+            pol (get-in res [:instance :policy])
             keys-rule (first (filter #(= "keys/*" (:pattern %)) (:subnet/path-acl pol)))]
-        (is (true? (-> res :policy-boot :ok?)))
+        (is (true? (get-in res [:policy-boot :ok?])))
         (is (and (contains? (:subnet/hosted-subnets pol) "chat/simon-nexus-axiom")
                  (contains? (:subnet/hosted-subnets pol) "chat/custom-room")
-                 (= :allowlist (-> keys-rule :principal :type))))))))
+                 (= :allowlist (get-in keys-rule [:principal :type]))))))))

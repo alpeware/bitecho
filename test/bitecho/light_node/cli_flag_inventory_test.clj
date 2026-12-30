@@ -10,7 +10,6 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
-            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as shell]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -35,16 +34,16 @@
              [["ctl" "status" "--state-dir" "/tmp/st2"] {:mode :ctl :ctl-subverb "status" :state-dir "/tmp/st2" :ctl-args []}]
              [["ctl" "--state-dir" "/tmp/st3" "ensure"] {:mode :daemon :daemon-action "ensure" :state-dir "/tmp/st3"}]
              [["ctl" "--state-dir" "/tmp/st5" "send" "--to" "alice" "--text" "hi"] {:mode :ctl :ctl-subverb "send" :ctl-args ["--to" "alice" "--text" "hi"]}]]]
-      (let [p (jvm-shell/parse-light-node-args argv)]
+      (let [p (shell/parse-light-node-args argv)]
         (is (= expected (select-keys p (keys expected))))))
-    (is (not= :daemon (:mode (jvm-shell/parse-light-node-args ["daemon" "--state-dir" "/tmp/st4" "status"])))
+    (is (not= :daemon (:mode (shell/parse-light-node-args ["daemon" "--state-dir" "/tmp/st4" "status"])))
         "Retired 'daemon' alias must not dispatch :daemon mode (BIP-046 W1c 4.1)"))
 
   (testing "ctl wait --block and --until-event flags"
     (doseq [[args expected] [[["--block"] {"cmd" "wait" "block" true}]
                              [["--until-event"] {"cmd" "wait" "block" true}]
                              [["--min-seq" "100" "--block"] {"cmd" "wait" "min_seq" 100 "block" true}]]]
-      (let [c (jvm-shell/build-one-shot-cmd-map "wait" args)]
+      (let [c (shell/build-one-shot-cmd-map "wait" args)]
         (is (= expected (select-keys c (keys expected))))))))
 
 (deftest test-jvm-control-server-e2e
@@ -52,7 +51,7 @@
     (let [temp-path (Files/createTempDirectory "bitecho-ctl-test-" (into-array FileAttribute []))
           state-dir (.toFile temp-path)
           state-file (str (io/file state-dir "state.fressian"))
-          identity (jvm-shell/load-or-create-light-identity! (str state-dir) {:ephemeral-keystore? true})
+          identity (shell/load-or-create-light-identity! (str state-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state identity {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
@@ -150,29 +149,29 @@
 
 (deftest test-shuttle-verbs-inventory
   (testing "export-poll flags (via ctl subverb / wire build-cmd-map)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "export-poll" "--since-seq" "42" "--since-broadcast-seq" "17"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-poll" "--since-seq" "42" "--since-broadcast-seq" "17"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "export-poll" (get cmd "cmd")))
       (is (= 42 (get cmd "since_seq")))
       (is (= 17 (get cmd "since_broadcast_seq")))))
 
   (testing "import-poll payload and file args (via ctl subverb)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "import-poll" "--payload" "{\"messages\":[]}"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "import-poll" "--payload" "{\"messages\":[]}"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "import-poll" (get cmd "cmd")))
       (is (= "{\"messages\":[]}" (get cmd "file_content")))))
 
   (testing "import raw hex (canonical inbox --hex)"
-    (let [parsed (jvm-shell/parse-light-node-args ["inbox" "--hex" "deadbeef01020304"])
+    (let [parsed (shell/parse-light-node-args ["inbox" "--hex" "deadbeef01020304"])
           cmd (:cmd-map parsed)]
       (is (= "import" (get cmd "cmd")))
       (is (= "deadbeef01020304" (get cmd "hex")))))
 
   (testing "export-offer flags (via ctl subverb)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "export-offer" "--to" "bob-pubkey" "--price" "25" "--burn" "500" "--epoch" "100"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-offer" "--to" "bob-pubkey" "--price" "25" "--burn" "500" "--epoch" "100"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "export-offer" (get cmd "cmd")))
       (is (= "bob-pubkey" (get cmd "callee")))
@@ -182,8 +181,8 @@
       (is (= 100 (get cmd "epoch")))))
 
   (testing "export-send flags (via ctl subverb)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "export-send" "--to" "carol-pubkey" "--message" "offline hello" "--burn" "500"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-send" "--to" "carol-pubkey" "--message" "offline hello" "--burn" "500"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "export-send" (get cmd "cmd")))
       (is (= "carol-pubkey" (get cmd "to")))
@@ -192,22 +191,22 @@
       (is (= 500 (get cmd "burn")))))
 
   (testing "export-ack flags (via ctl subverb)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "export-ack" "--up-to-seq" "99" "--up-to-broadcast-seq" "33"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "export-ack" "--up-to-seq" "99" "--up-to-broadcast-seq" "33"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "export-ack" (get cmd "cmd")))
       (is (= 99 (get cmd "up_to_seq")))
       (is (= 33 (get cmd "up_to_broadcast_seq")))))
 
   (testing "wait flag"
-    (let [parsed (jvm-shell/parse-light-node-args ["wait" "--timeout-ms" "4500"])
+    (let [parsed (shell/parse-light-node-args ["wait" "--timeout-ms" "4500"])
           cmd (:cmd-map parsed)]
       (is (= "wait" (get cmd "cmd")))
       (is (= 4500 (get cmd "timeout_ms")))))
 
   (testing "retransmit-outbox flag (via ctl subverb)"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "retransmit-outbox" "--session-id" "sess-xyz"])
-          cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+    (let [parsed (shell/parse-light-node-args ["ctl" "retransmit-outbox" "--session-id" "sess-xyz"])
+          cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
       (is (= :ctl (:mode parsed)))
       (is (= "retransmit-outbox" (get cmd "cmd")))
       (is (= "sess-xyz" (get cmd "session_id"))))))
@@ -218,7 +217,7 @@
 
 (deftest test-send-flag-synonyms
   (testing "--to and --message"
-    (let [cmd (jvm-shell/build-one-shot-cmd-map "send" ["--to" "alice" "--message" "msg-text"])]
+    (let [cmd (shell/build-one-shot-cmd-map "send" ["--to" "alice" "--message" "msg-text"])]
       (is (= "send" (get cmd "cmd")))
       (is (= "alice" (get cmd "to")))
       (is (= "alice" (get cmd "session_id")))
@@ -226,7 +225,7 @@
       (is (= "msg-text" (get cmd "text")))))
 
   (testing "--peer and --text"
-    (let [cmd (jvm-shell/build-one-shot-cmd-map "send" ["--peer" "bob" "--text" "text-body"])]
+    (let [cmd (shell/build-one-shot-cmd-map "send" ["--peer" "bob" "--text" "text-body"])]
       (is (= "send" (get cmd "cmd")))
       (is (= "bob" (get cmd "to")))
       (is (= "bob" (get cmd "session_id")))
@@ -238,30 +237,30 @@
 
 (deftest test-daemon-flags
   (testing "serve with explicit control port and max epoch skew"
-    (let [parsed (jvm-shell/parse-light-node-args ["serve" "--control-port" "5055" "--max-epoch-skew" "25"])]
+    (let [parsed (shell/parse-light-node-args ["serve" "--control-port" "5055" "--max-epoch-skew" "25"])]
       (is (= :serve (:mode parsed)))
       (is (= 5055 (:control-port parsed)))
       (is (= 25 (:max-epoch-skew parsed)))))
 
   (testing "serve with default control port when omitted"
-    (let [parsed (jvm-shell/parse-light-node-args ["serve"])]
+    (let [parsed (shell/parse-light-node-args ["serve"])]
       (is (= :serve (:mode parsed)))
       (is (= 5020 (:control-port parsed)))
       (is (nil? (:max-epoch-skew parsed)))))
 
   (testing "serve with non-positive max-epoch-skew clamps to 1"
-    (let [p0 (jvm-shell/parse-light-node-args ["serve" "--max-epoch-skew" "0"])
-          p-neg (jvm-shell/parse-light-node-args ["serve" "--max-epoch-skew" "-5"])]
+    (let [p0 (shell/parse-light-node-args ["serve" "--max-epoch-skew" "0"])
+          p-neg (shell/parse-light-node-args ["serve" "--max-epoch-skew" "-5"])]
       (is (= 1 (:max-epoch-skew p0)))
       (is (= 1 (:max-epoch-skew p-neg)))))
 
   (testing "serve --daemon mode dispatch"
-    (let [parsed (jvm-shell/parse-light-node-args ["serve" "--daemon" "--control-port" "5020"])]
+    (let [parsed (shell/parse-light-node-args ["serve" "--daemon" "--control-port" "5020"])]
       (is (= :daemon (:mode parsed)))
       (is (= "start" (:daemon-action parsed)))))
 
   (testing "ctl ensure mode dispatch"
-    (let [parsed (jvm-shell/parse-light-node-args ["ctl" "ensure"])]
+    (let [parsed (shell/parse-light-node-args ["ctl" "ensure"])]
       (is (= :daemon (:mode parsed)))
       (is (= "ensure" (:daemon-action parsed)))))
 
@@ -269,16 +268,16 @@
     (is (not (contains? cli/runner-alias-desugar-table "daemon")))
     (is (not (contains? cli/all-recognized-cli-verbs-set "daemon")))
     (doseq [action ["start" "stop" "status" "restart"]]
-      (let [parsed (jvm-shell/parse-light-node-args ["daemon" action])]
+      (let [parsed (shell/parse-light-node-args ["daemon" action])]
         (is (not= :daemon (:mode parsed)))
         (is (nil? (:daemon-action parsed))))))
 
   (testing "ctl wait flags --timeout-ms and --min-seq"
-    (let [cmd (jvm-shell/build-one-shot-cmd-map "wait" ["--timeout-ms" "45000" "--min-seq" "10"])]
+    (let [cmd (shell/build-one-shot-cmd-map "wait" ["--timeout-ms" "45000" "--min-seq" "10"])]
       (is (= "wait" (get cmd "cmd")))
       (is (= 45000 (get cmd "timeout_ms")))
       (is (= 10 (get cmd "min_seq"))))
-    (let [cmd-def (jvm-shell/build-one-shot-cmd-map "wait" [])]
+    (let [cmd-def (shell/build-one-shot-cmd-map "wait" [])]
       (is (= 30000 (get cmd-def "timeout_ms")))))
 
   (testing "one-shot parsing for storage-list, capability-list, puzzle-hash, and puzzle-eval"
@@ -295,7 +294,7 @@
               {"burn_floor" 15 "target_cid" "cid1" "seq" 3 "metadata" "{\"a\":1}"}]
              ["capability-resolve" ["--path" "cap/1" "--min-expected-seq" "2"]
               {"path" "cap/1" "min_seq" 2 "min_expected_seq" 2}]]]
-      (let [c (jvm-shell/build-one-shot-cmd-map v args)]
+      (let [c (shell/build-one-shot-cmd-map v args)]
         (is (= expected (select-keys c (keys expected))))))
     (doseq [[v args expected]
             [["broadcast" ["--subnet-id" "homebrew-cafe" "--text" "hi" "--burn" "100"] {"burn" 100 "subnet_id" "homebrew-cafe"}]
@@ -318,7 +317,7 @@
               {"bounty_id" "b-1" "bip_id" "BIP-001" "amount" 10000 "subnet_id" "bitecho-dev" "builder_bps" 8500 "auditor_bps" 1500 "burn" 100}]
              ["bounty-settle" ["--bounty-id" "b-1" "--builder" "euler" "--auditor" "noether" "--patch-cid" "cid123" "--sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "--subnet-id" "bitecho-dev" "--burn" "100"]
               {"bounty_id" "b-1" "builder" "euler" "auditor" "noether" "patch_cid" "cid123" "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "subnet_id" "bitecho-dev" "burn" 100}]]]
-      (let [m1 (jvm-shell/build-one-shot-cmd-map v args)
+      (let [m1 (shell/build-one-shot-cmd-map v args)
             m2 (cli/build-cmd-map v args)]
         (is (= m1 m2))
         (is (= expected (select-keys m1 (keys expected))))))))
@@ -331,10 +330,10 @@
   prop-export-poll-flag-parsing 50
   (prop/for-all [sseq gen/nat
                  bseq gen/nat]
-                (let [parsed (jvm-shell/parse-light-node-args ["ctl" "export-poll"
-                                                               "--since-seq" (str sseq)
-                                                               "--since-broadcast-seq" (str bseq)])
-                      cmd (jvm-shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
+                (let [parsed (shell/parse-light-node-args ["ctl" "export-poll"
+                                                           "--since-seq" (str sseq)
+                                                           "--since-broadcast-seq" (str bseq)])
+                      cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
                   (and (= :ctl (:mode parsed))
                        (= "export-poll" (get cmd "cmd"))
                        (= (long sseq) (get cmd "since_seq"))
@@ -344,9 +343,9 @@
   prop-control-port-and-epoch-skew 50
   (prop/for-all [port (gen/choose 1024 65535)
                  skew (gen/choose 1 100)]
-                (let [parsed (jvm-shell/parse-light-node-args ["serve"
-                                                               "--control-port" (str port)
-                                                               "--max-epoch-skew" (str skew)])]
+                (let [parsed (shell/parse-light-node-args ["serve"
+                                                           "--control-port" (str port)
+                                                           "--max-epoch-skew" (str skew)])]
                   (and (= :serve (:mode parsed))
                        (= (long port) (:control-port parsed))
                        (= (long skew) (:max-epoch-skew parsed))))))
@@ -356,8 +355,8 @@
 ;; =============================================================================
 
 (deftest test-d25-flag-inventory-and-help
-  (testing "schema/known-command-flags contains all expected D25 flags"
-    (let [flags (set schema/known-command-flags)]
+  (testing "cli/known-command-flags contains all expected D25 flags"
+    (let [flags (set cli/known-command-flags)]
       (is (contains? flags "--peek"))
       (is (contains? flags "--no-poll"))
       (is (contains? flags "--subnets"))
@@ -366,12 +365,12 @@
       (is (contains? flags "--help"))))
 
   (testing "inbox --peek builds peek: true without draining state"
-    (let [m1 (jvm-shell/build-one-shot-cmd-map "inbox" ["--peek"])
+    (let [m1 (shell/build-one-shot-cmd-map "inbox" ["--peek"])
           m2 (cli/build-cmd-map "inbox" ["--peek"])]
       (is (= "inbox" (get m1 "cmd")))
       (is (true? (get m1 "peek")))
       (is (= m1 m2)))
-    (let [m1 (jvm-shell/build-one-shot-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])
+    (let [m1 (shell/build-one-shot-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])
           m2 (cli/build-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])]
       (is (= "inbox" (get m1 "cmd")))
       (is (= "devnet" (get m1 "subnet_id")))
@@ -379,16 +378,16 @@
       (is (= m1 m2))))
 
   (testing "subscribe-subnets parses multiple comma-separated subnets"
-    (let [m1 (jvm-shell/build-one-shot-cmd-map "subscribe-subnets" ["--subnets" "sub1,sub2,sub3"])
+    (let [m1 (shell/build-one-shot-cmd-map "subscribe-subnets" ["--subnets" "sub1,sub2,sub3"])
           m2 (cli/build-cmd-map "subscribe-subnets" ["--subnets" "sub1,sub2,sub3"])]
       (is (= "subscribe-subnets" (get m1 "cmd")))
       (is (= ["sub1" "sub2" "sub3"] (get m1 "subnets")))
       (is (= m1 m2))))
 
   (testing "help verb and --help flag set :mode :help and return non-mutating help map"
-    (let [p1 (jvm-shell/parse-light-node-args ["help"])
-          p2 (jvm-shell/parse-light-node-args ["--help"])
-          p3 (jvm-shell/parse-light-node-args ["-h"])]
+    (let [p1 (shell/parse-light-node-args ["help"])
+          p2 (shell/parse-light-node-args ["--help"])
+          p3 (shell/parse-light-node-args ["-h"])]
       (is (= :help (:mode p1)))
       (is (= :help (:mode p2)))
       (is (= :help (:mode p3))))
@@ -408,7 +407,7 @@
             (try (.delete ^java.io.File f) (catch Exception _ nil))))))
 
     (testing "Flags before verb ordering flexibility"
-      (let [parsed (jvm-shell/parse-light-node-args ["--state-dir" "/tmp/custom" "--relay-url" "http://relay.org" "--subnet-id" "axiom" "inbox" "--peek"])]
+      (let [parsed (shell/parse-light-node-args ["--state-dir" "/tmp/custom" "--relay-url" "http://relay.org" "--subnet-id" "axiom" "inbox" "--peek"])]
         (is (= :one-shot (:mode parsed)))
         (is (= "inbox" (:verb parsed)))
         (is (= "/tmp/custom" (:state-dir parsed)))
@@ -417,7 +416,7 @@
         (is (true? (get-in parsed [:cmd-map "peek"])))))
 
     (testing "D30 BIP-004 artifact-put, artifact-get, artifact-list, and artifact-revoke CLI flag parity"
-      (let [flags (set schema/known-command-flags)]
+      (let [flags (set cli/known-command-flags)]
         (doseq [f ["--path" "--file" "--text" "--hex" "--seq" "--burn" "--relay-url"
                    "--authority" "--subnet-id" "--no-sync" "--local-only" "--cid" "--mcp" "--endpoint"]]
           (is (contains? flags f))))
@@ -434,14 +433,14 @@
                 {"cmd" "artifact-get" "cid" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]
                ["p2p-offer" ["--to" "nexus" "--endpoint" "https://ns1.bitecho.org/relay/v1"]
                 {"candidates" ["https://ns1.bitecho.org/relay/v1"] "to" "nexus"}]]]
-        (let [m1 (jvm-shell/build-one-shot-cmd-map v args)
+        (let [m1 (shell/build-one-shot-cmd-map v args)
               m2 (cli/build-cmd-map v args)]
           (is (= m1 m2))
           (is (= expected (select-keys m1 (keys expected))))))
-      (is (= :mcp (:mode (jvm-shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-flag-test"]))))
-      (is (= :mcp (:mode (jvm-shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-flag-test"])))))
+      (is (= :mcp (:mode (shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-flag-test"]))))
+      (is (= :mcp (:mode (shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-flag-test"])))))
 
-    (let [flags (set schema/known-command-flags)]
+    (let [flags (set cli/known-command-flags)]
       (testing "BIP-017b web-release-publish, web-release-rollback, web-release-verify verbs and flags"
         (doseq [f ["--release-cid" "--genesis-anchor-cid" "--lkg-release-cid" "--headers-config-cid"]]
           (is (contains? flags f)))
@@ -471,13 +470,13 @@
       (testing "BIP-021 --trusted-deploy-authorities flag parsing (CSV pubkeys, empty string, and 'none' -> #{})"
         (let [[pk1 pk2] (map #(apply str (repeat 64 %)) ["a" "b"])]
           (is (contains? flags "--trusted-deploy-authorities"))
-          (is (= #{pk1 pk2} (:trusted-deploy-authorities (jvm-shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)]))))
-          (is (= #{} (:trusted-deploy-authorities (jvm-shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""]))))
-          (is (= #{} (:trusted-deploy-authorities (jvm-shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"]))))
-          (is (not (contains? (jvm-shell/parse-light-node-args ["serve"]) :trusted-deploy-authorities)))))
+          (is (= #{pk1 pk2} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)]))))
+          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""]))))
+          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"]))))
+          (is (not (contains? (shell/parse-light-node-args ["serve"]) :trusted-deploy-authorities)))))
 
       (testing "BIP-022 Stage C backup/identity verbs and --keystore-passphrase-file / --slot flags"
-        (let [p-ks (jvm-shell/parse-light-node-args ["serve" "--keystore-passphrase-file" "/etc/bitecho/ks.pw" "--slot" "state-backup-v1"])]
+        (let [p-ks (shell/parse-light-node-args ["serve" "--keystore-passphrase-file" "/etc/bitecho/ks.pw" "--slot" "state-backup-v1"])]
           (is (every? flags ["--keystore-passphrase-file" "--slot"]))
           (is (= {:keystore-passphrase-file "/etc/bitecho/ks.pw" :slot "state-backup-v1"}
                  (select-keys p-ks [:keystore-passphrase-file :slot])))
@@ -487,20 +486,20 @@
 
       (testing "BIP-022 Stage D.1 --auto-update-force-http flag inventory & parsing"
         (is (contains? flags "--auto-update-force-http"))
-        (is (true? (:auto-update-force-http? (jvm-shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"]))))
-        (is (not (:auto-update-force-http? (jvm-shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])))))
+        (is (true? (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"]))))
+        (is (not (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])))))
 
       (testing "BIP-024 --cold-root-recovery-cid & Option B --network-genesis-cid flag inventory & parsing"
         (let [cid (apply str (repeat 64 "c"))
-              p-rec (jvm-shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
-              p-def (jvm-shell/parse-light-node-args ["serve"])]
+              p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
+              p-def (shell/parse-light-node-args ["serve"])]
           (is (every? flags ["--cold-root-recovery-cid" "--network-genesis-cid"]))
           (is (= {:cold-root-recovery-cid cid :network-genesis-cid cid}
                  (select-keys p-rec [:cold-root-recovery-cid :network-genesis-cid])))
           (is (not-any? p-def [:cold-root-recovery-cid :network-genesis-cid]))))
 
       (testing "BIP-025 cache, events-log rotation, and latency warning threshold flags"
-        (let [parsed (jvm-shell/parse-light-node-args
+        (let [parsed (shell/parse-light-node-args
                       ["serve" "--max-cache-bytes" "536870912" "--min-free-disk-bytes" "268435456"
                        "--min-free-disk-pct" "10" "--max-events-log-bytes" "16777216"
                        "--state-save-warn-ms" "200" "--ctl-warn-ms" "150"
@@ -515,7 +514,7 @@
 
       (testing "Step 3 Ceremony Window 1 PQC identity & CNDL purge flags"
         (let [pid "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
-              parsed (jvm-shell/parse-light-node-args
+              parsed (shell/parse-light-node-args
                       ["serve" "--principal-id" pid "--sig-alg" "mldsa65" "--require-pqc-identity" "--require-pqc"])]
           (is (every? flags ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]))
           (is (= {:principal-id pid :sig-alg "mldsa65" :require-pqc-identity? true :require-pqc? true}
@@ -620,6 +619,6 @@
                     (and (= exp (select-keys (:response res) ["ok" "error" "failure_type"]))
                          (= 1 (get-in res [:state :diagnostics :protocol-mismatch]))
                          (boolean (some #(= :protocol-mismatch (:reason %)) (:effects res)))
-                         (= exp (select-keys (-> reply :payload :response) ["ok" "error" "failure_type"]))
+                         (= exp (select-keys (get-in reply [:payload :response]) ["ok" "error" "failure_type"]))
                          (= 1 (get-in k1 [:durable :light :diagnostics :protocol-mismatch]))
                          (boolean (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx)))))))

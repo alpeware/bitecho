@@ -2,18 +2,14 @@
   "Tests for the pure state machine integrating Basalt, Murmur, Sieve, and Contagion."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
-            [bitecho.fressian :as fressian]
-            [bitecho.murmur.core :as murmur]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -1491,18 +1487,18 @@
   derive-epoch-entropy-test
   (testing "extracts :latest-finalized-block-hash directly"
     (let [state {:latest-finalized-block-hash "deadbeef0123456789abcdef"}
-          entropy (contagion/derive-epoch-entropy state {})]
+          entropy (sm/derive-epoch-entropy state {})]
       (is (= "deadbeef0123456789abcdef" entropy))))
 
   (testing "extracts :latest-finalized-block when string hash"
     (let [state {:latest-finalized-block "cafebabe0123456789abcdef"}
-          entropy (contagion/derive-epoch-entropy state {})]
+          entropy (sm/derive-epoch-entropy state {})]
       (is (= "cafebabe0123456789abcdef" entropy))))
 
   (testing "hashes Block map/record when present in :latest-finalized-block"
     (let [block (streamlet/->Block 5 "genesis" [] "proposer-pubkey")
           state {:latest-finalized-block block}
-          entropy (contagion/derive-epoch-entropy state {})]
+          entropy (sm/derive-epoch-entropy state {})]
       (is (string? entropy))
       (is (= 64 (count entropy)))
       (is (not (.contains entropy "{")))
@@ -1513,15 +1509,15 @@
     (let [b1 (streamlet/->Block 1 "genesis" [] "p1")
           b2 (streamlet/->Block 2 (streamlet/hash-block b1) [] "p2")
           state {:finalized-blocks [b1 b2]}
-          entropy (contagion/derive-epoch-entropy state {})]
+          entropy (sm/derive-epoch-entropy state {})]
       (is (string? entropy))
       (is (= 64 (count entropy)))
       (is (= (streamlet/hash-block b2) entropy))))
 
   (testing "falls back to :epoch-entropy in state, cfg, or genesis"
-    (is (= "state-entropy" (contagion/derive-epoch-entropy {:epoch-entropy "state-entropy"} {})))
-    (is (= "cfg-entropy" (contagion/derive-epoch-entropy {} {:epoch-entropy "cfg-entropy"})))
-    (is (= "genesis" (contagion/derive-epoch-entropy {} {})))))
+    (is (= "state-entropy" (sm/derive-epoch-entropy {:epoch-entropy "state-entropy"} {})))
+    (is (= "cfg-entropy" (sm/derive-epoch-entropy {} {:epoch-entropy "cfg-entropy"})))
+    (is (= "genesis" (sm/derive-epoch-entropy {} {})))))
 
 (defspec ^{:doc "Property: derive-epoch-entropy strictly outputs non-empty hash string, never a stringified Clojure map"}
   prop-derive-epoch-entropy-never-stringifies-maps 50
@@ -1530,7 +1526,7 @@
                 (let [block (streamlet/->Block epoch "genesis" [] proposer)
                       state {:finalized-blocks #{block}
                              :latest-finalized-block block}
-                      entropy (contagion/derive-epoch-entropy state {})]
+                      entropy (sm/derive-epoch-entropy state {})]
                   (and (string? entropy)
                        (not (string/blank? entropy))
                        (= 64 (count entropy))
@@ -2375,8 +2371,8 @@
               (is (contains? (:finalized-blocks s1-notarized3) h1))
 
               ;; Epoch entropy is derived from finalized blocks
-              (let [entropy0 (contagion/derive-epoch-entropy s0-notarized3 cfg)
-                    entropy1 (contagion/derive-epoch-entropy s1-notarized3 cfg)]
+              (let [entropy0 (sm/derive-epoch-entropy s0-notarized3 cfg)
+                    entropy1 (sm/derive-epoch-entropy s1-notarized3 cfg)]
                 (is (not= "genesis" entropy0))
                 (is (= entropy0 entropy1))
                 (is (contains? (:finalized-blocks s0-notarized3) entropy0))))))))))
@@ -2417,12 +2413,12 @@
                       s1 (:state res-prop)
                       sybil-kp (crypto/generate-keypair)
                       sybil-pub (basalt/bytes->hex (:public sybil-kp))
-                      sybil-sig (fressian/bytes->hex (crypto/sign (:private sybil-kp) (.getBytes ^String b-hash "UTF-8")))
+                      sybil-sig (streamlet/bytes->hex (crypto/sign (:private sybil-kp) (.getBytes ^String b-hash "UTF-8")))
                       sybil-vote (streamlet/->Vote b-hash epoch-num sybil-sig)
                       s-sybil (:state (sm/handle-event s1 {:type :receive-vote :vote sybil-vote :sender sybil-pub}))
-                      corrupted-vote (streamlet/->Vote b-hash epoch-num (fressian/bytes->hex (byte-array 64)))
+                      corrupted-vote (streamlet/->Vote b-hash epoch-num (streamlet/bytes->hex (byte-array 64)))
                       s-corrupt (:state (sm/handle-event s1 {:type :receive-vote :vote corrupted-vote :sender other-pub}))
-                      valid-sig (fressian/bytes->hex (crypto/sign (:private other-kp) (.getBytes ^String b-hash "UTF-8")))
+                      valid-sig (streamlet/bytes->hex (crypto/sign (:private other-kp) (.getBytes ^String b-hash "UTF-8")))
                       valid-vote (streamlet/->Vote b-hash epoch-num valid-sig)
                       s2 (:state (sm/handle-event s1 {:type :receive-vote :vote valid-vote :sender other-pub}))]
                   (and (= obs-state s-unsigned)
@@ -2500,14 +2496,14 @@
           st1 (:state res1)]
       (is (= 9500 (get-in st1 [:ledger sender :balance])))
       (is (contains? (:contagion-known-ids st1) msg-id))
-      (is (contains? (-> st1 :murmur-cache :set) msg-id))
+      (is (contains? (get-in st1 [:murmur-cache :set]) msg-id))
       (is (contains? (:messages st1) msg-id))
       ;; Part A (F-D28-2): Once TTL-pruned into :expired-gossip-ids, zombie gossip is neither re-pulled nor re-accepted
       (let [st-pruned (reduce (fn [s _] (:state (sm/handle-event s {:type :tick}))) st1 (range 3))]
         (is (> (:epoch st-pruned) 2))
         (is (not (contains? (:messages st-pruned) msg-id)))
         (is (not (contains? (:contagion-known-ids st-pruned) msg-id)))
-        (is (not (contains? (-> st-pruned :murmur-cache :set) msg-id)))
+        (is (not (contains? (get-in st-pruned [:murmur-cache :set]) msg-id)))
         (is (contains? (:expired-gossip-ids st-pruned) msg-id))
         (let [res-summary (sm/handle-event st-pruned {:type :receive-summary :sender "peer-remote" :summary #{msg-id}})]
           (is (empty? (filter (fn [cmd]
@@ -2520,9 +2516,9 @@
           (is (nil? (get-in st2 [:epoch-burns (:epoch st2)])))
           (is (not (contains? (:messages st2) msg-id)))
           (is (not (contains? (:contagion-known-ids st2) msg-id)))
-          (is (not (contains? (-> st2 :murmur-cache :set) msg-id)))
+          (is (not (contains? (get-in st2 [:murmur-cache :set]) msg-id)))
           (is (empty? (:commands res2)))
-          (is (= 1 (-> st2 :diagnostics :expired-gossip-dropped)))))
+          (is (= 1 (get-in st2 [:diagnostics :expired-gossip-dropped])))))
       ;; Part B (F-D27-13): When burn receipt arrived via Streamlet block before the gossip payload (not in :expired-gossip-ids),
       ;; :receive-summary DOES emit :send-pull-request and :receive-gossip accepts the payload once without double-burning.
       (let [burn-rid (str "gossip-burn:" msg-id)
@@ -2570,13 +2566,13 @@
                   (and (= (- initial-balance burn-amt) bal-after-1)
                        (not (contains? (:messages st-pruned) msg-id))
                        (not (contains? (:contagion-known-ids st-pruned) msg-id))
-                       (not (contains? (-> st-pruned :murmur-cache :set) msg-id))
+                       (not (contains? (get-in st-pruned [:murmur-cache :set]) msg-id))
                        (contains? (:expired-gossip-ids st-pruned) msg-id)
                        (empty? pull-commands)
                        (= bal-after-1 bal-after-2)
                        (not (contains? (:messages st2) msg-id))
                        (not (contains? (:contagion-known-ids st2) msg-id))
-                       (not (contains? (-> st2 :murmur-cache :set) msg-id))
+                       (not (contains? (get-in st2 [:murmur-cache :set]) msg-id))
                        (empty? (:commands res-gossip2))))))
 
 (defn- exchange-block-and-votes
@@ -2699,11 +2695,11 @@
                           (:last-executed-finalized-epoch s1-final)
                           (:last-executed-finalized-epoch s2-final))
                        (> (:last-executed-finalized-epoch s0-final) 0)
-                       (= (contagion/compute-burn-map-digest s0-final)
-                          (contagion/compute-burn-map-digest s1-final)
-                          (contagion/compute-burn-map-digest s2-final))
-                       (string? (contagion/compute-burn-map-digest s0-final))
-                       (= 16 (count (contagion/compute-burn-map-digest s0-final)))))))
+                       (= (sm/compute-burn-map-digest s0-final)
+                          (sm/compute-burn-map-digest s1-final)
+                          (sm/compute-burn-map-digest s2-final))
+                       (string? (sm/compute-burn-map-digest s0-final))
+                       (= 16 (count (sm/compute-burn-map-digest s0-final)))))))
 
 (deftest test-finality-stall-queues-receipts-and-heals-on-finalization
   (testing "receipts are queued during finality stall without mutating ledger or mint, overspending rejected, and executed in order on finality"
@@ -2749,18 +2745,18 @@
               (is (= 1000 (:balance (get-in s1 [:ledger client-pub]))))
               (is (empty? (:epoch-settlement-takes s1)))
               ;; Spendable balance reflects pending debit
-              (is (= 400 (murmur/spendable-balance s1 client-pub))))
+              (is (= 400 (sm/spendable-balance s1 client-pub))))
           ;; 2. Overspending beyond spendable balance (400) is rejected fail-closed
           res-fail (sm/handle-event s1 {:type :settle-intent :payer client-pub :receiver receiver-pub :amount 500})
           _ (do
               (is (= (count (:pending-receipts s1)) (count (:pending-receipts (:state res-fail)))))
-              (is (= 400 (murmur/spendable-balance (:state res-fail) client-pub))))
+              (is (= 400 (sm/spendable-balance (:state res-fail) client-pub))))
           ;; 3. Stage a signaling burn within spendable balance (100 <= 400)
           res2 (sm/handle-event s1 {:type :signaling-burn :sender client-pub :burn 100})
           s2 (:state res2)]
       (is (= 2 (count (:pending-receipts s2))))
       (is (= 1000 (:balance (get-in s2 [:ledger client-pub]))))
-      (is (= 300 (murmur/spendable-balance s2 client-pub)))
+      (is (= 300 (sm/spendable-balance s2 client-pub)))
       (is (empty? (:epoch-burns s2)))
       ;; 4. Stall Phase (Epochs 1 and 2): Drive all 3 nodes through :tick without delivering proposals or votes
       (let [init-s1 (sm/init-state [] pub1 (assoc cfg :keypair (nth sorted-kps 1)))
@@ -2816,7 +2812,7 @@
                                   :sender pub
                                   :amount 100})
                          (range 7))
-          s-staged (reduce (fn [st r] (:state (contagion/stage-receipt st r))) s0 receipts)]
+          s-staged (reduce (fn [st r] (:state (sm/stage-receipt st r))) s0 receipts)]
       ;; :known-receipt-ids must only contain r2..r6
       (is (= 5 (count (:known-receipt-ids s-staged))))
       (is (= (mapv #(str "burn:r" %) (range 2 7)) (:known-receipt-order s-staged)))
@@ -3163,7 +3159,7 @@
           res2 (sm/handle-event s1 {:type :on-deliver :payload payload2 :message-id "tx2"})
           s2 (:state res2)]
       (is (= 2 (count (:pending-receipts s2))))
-      (is (= 700 (murmur/spendable-balance s2 sender-pub)))
+      (is (= 700 (sm/spendable-balance s2 sender-pub)))
       ;; Both transfers execute upon block finalization
       (let [block {:epoch 1
                    :parent-hash "genesis"
@@ -3210,7 +3206,7 @@
         (is (= 20 (:cumulative-debit r)))
         (is (= 2 (:seq r)))))
     (testing "Spendable balance reflects staged voucher debit"
-      (is (= 980 (murmur/spendable-balance s2 callee-pub))))
+      (is (= 980 (sm/spendable-balance s2 callee-pub))))
     (testing "Finalized block execution executes voucher debit and credit"
       (let [b1 {:epoch 1
                 :parent-hash "genesis"
@@ -3307,7 +3303,7 @@
           (is (empty? (:pending-receipts s1)))
           (is (empty? (:pending-vouchers s1)))
           (is (= 1000 (:balance (get-in s1 [:ledger callee-pub]))))
-          (is (= 1000 (murmur/spendable-balance s1 callee-pub)))))
+          (is (= 1000 (sm/spendable-balance s1 callee-pub)))))
 
       ;; Layer 2: execute-finalized-blocks fails closed when voucher is injected directly into finalized block payload
       (testing "Layer 2: execute-finalized-blocks fails closed on unregistered voucher in block payload"
@@ -3345,7 +3341,7 @@
 
       ;; Layer 3: settle-single-voucher fails closed with :reason :unregistered-home-set
       (testing "Layer 3: settle-single-voucher fails closed on missing registration"
-        (let [s-settled (#'murmur/settle-single-voucher s0 ack 1 0)]
+        (let [s-settled (#'sm/settle-single-voucher s0 ack 1 0)]
           (is (= 1000 (:balance (get-in s-settled [:ledger callee-pub]))))
           (is (= 0 (or (:balance (get-in s-settled [:ledger "node1"])) 0)))
           (is (= 1 (count (:failed-vouchers s-settled))))
@@ -3960,7 +3956,7 @@
           s1 (:state lock-res)]
       ;; 1. Pending receipt stages cleanly and spendable-balance is reduced
       (is (= 1 (count (:pending-receipts s1))))
-      (is (= 600 (murmur/spendable-balance s1 pub)))
+      (is (= 600 (sm/spendable-balance s1 pub)))
       ;; 2. Attempting to lock another 700 fails closed because spendable is only 600
       (let [bad-lock (sm/handle-event s1 {:type :lock-intent
                                           :payer pub
@@ -4437,8 +4433,8 @@
                                :validators ["node1" "node2" "node3"]}
                       sh (cell/init-shadow-state {:mode :shadow-read-only})
                       st-shadow (assoc base-st :cell-shadow sh)
-                      d-off (deploy/compute-checkpoint-state-digest base-st)
-                      d-on (deploy/compute-checkpoint-state-digest st-shadow)
+                      d-off (sm/compute-checkpoint-state-digest base-st)
+                      d-on (sm/compute-checkpoint-state-digest st-shadow)
                       stripped (core-mesh/strip-unserializable-state st-shadow)]
                   (and (= d-off d-on)
                        (not (contains? stripped :cell-shadow))))))

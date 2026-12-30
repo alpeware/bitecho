@@ -88,7 +88,7 @@
   (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
         tier (cond
                (keyword? raw-tier) raw-tier
-               (schema/non-blank-str? raw-tier) (keyword (str/trim raw-tier))
+               (and (string? raw-tier) (not (str/blank? raw-tier))) (keyword (str/trim raw-tier))
                :else :keystore-locked)
         tier-str (name tier)
         hint (case tier
@@ -584,7 +584,7 @@
                           vd-vec (if (map? raw-vd) (vals raw-vd) (vec raw-vd))]
                       (into {} (keep (fn [d]
                                        (let [did (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id"))]
-                                         (when (schema/non-blank-str? did)
+                                         (when (and (string? did) (not (str/blank? did)))
                                            [did d])))
                                      vd-vec)))))))))
 
@@ -631,7 +631,7 @@
                   (get-in parsed [:challenge :nonce])
                   (get parsed "nonce")
                   (:nonce parsed))]
-      (when (schema/non-blank-str? raw)
+      (when (and (string? raw) (not (str/blank? raw)))
         (str/trim raw)))))
 
 (defn holder-spend-dac-pop-tuple
@@ -664,13 +664,13 @@
                  :effects [{:fx/type :fx/diagnose
                             :reason err
                             :detail detail}]})
-        net-uri (if (schema/non-blank-str? network-uri)
+        net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
                   (str/trim network-uri)
                   "devnet.bitecho.org")
         norm-pk (principal/normalize-spki-pubkey holder-pubkey)
-        clean-nonce (when (schema/non-blank-str? nonce)
+        clean-nonce (when (and (string? nonce) (not (str/blank? nonce)))
                       (str/trim nonce))
-        clean-invite (when (schema/non-blank-str? invite-code)
+        clean-invite (when (and (string? invite-code) (not (str/blank? invite-code)))
                        (str/trim invite-code))]
     (cond
       (nil? holder-privkey)
@@ -717,7 +717,7 @@
                          :ok? false)))
         faucet-base (normalize-faucet-base-url (schema/kget cmd-map "faucet_url" "faucet-url" :faucet-url))
         raw-invite (schema/kget cmd-map "invite_code" "invite-code" :invite-code)
-        invite-code (when (schema/non-blank-str? raw-invite) (str/trim raw-invite))
+        invite-code (when (and (string? raw-invite) (not (str/blank? raw-invite))) (str/trim raw-invite))
         net-uri (let [s (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state) "devnet.bitecho.org")]
                   (if (or (nil? s) (str/blank? (str s)) (= "global" (str s)))
                     "devnet.bitecho.org"
@@ -784,7 +784,7 @@
             vault-id (or (get parsed "vault_id") (get-in parsed ["spend_dac" "vault_id"]))
             cap-val (or (get parsed "cap") (get parsed "cap_ech") (get-in parsed ["spend_dac" "cap"]))
             spend-dac-map (get parsed "spend_dac")
-            st' (if (schema/non-blank-str? dac-id)
+            st' (if (and (string? dac-id) (not (str/blank? dac-id)))
                   (assoc-in state [:faucet-spend-dacs dac-id]
                             (cond-> {:dac-id dac-id
                                      :vault-id vault-id
@@ -860,7 +860,7 @@
   [v]
   (cond
     (map? v) v
-    (schema/non-blank-str? v)
+    (and (string? v) (not (str/blank? v)))
     (try (edn/read-string v) (catch #?(:clj Exception :cljs :default) _ nil))
     :else nil))
 
@@ -881,7 +881,7 @@
             title (str (or (schema/kget effective-map "title" :title) (:title spec-map) bip-id))
             act-ep (or (common/parse-long-safe (schema/kget effective-map "activate_at_epoch" "activate-at-epoch" :activate-at-epoch) nil)
                        (:activate-at-epoch spec-map))
-            defspec-vec (when (schema/non-blank-str? defspec-csv)
+            defspec-vec (when (and (string? defspec-csv) (not (str/blank? defspec-csv)))
                           (vec (remove str/blank? (map str/trim (str/split defspec-csv #",")))))
             jurisdiction-map (or (parse-edn-safe (schema/kget effective-map "jurisdiction_map" "jurisdiction-map" :jurisdiction-map))
                                  (:jurisdiction-map spec-map))
@@ -1335,7 +1335,7 @@
            (keep (fn [k]
                    (cond
                      (keyword? k) k
-                     (schema/non-blank-str? k)
+                     (and (string? k) (not (str/blank? k)))
                      (keyword (str/replace (str/trim k) #"^:+" ""))
                      :else nil)))
            distinct

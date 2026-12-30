@@ -16,7 +16,8 @@
   (:require [bitecho.core.data :as data]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.schema :as schema]))
+            [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Contract Constants & Canonical Code-as-CID (#6)
@@ -174,7 +175,7 @@
             req-cid (:behavior-cid req)
             env-ctx (or (:env req) {})
             solution (or (:message req) {})]
-        (if-not (schema/non-blank-str? src)
+        (if-not (and (string? src) (not (str/blank? src)))
           (make-error-outcome :missing-behavior-source req-cid budget 0 {})
           (if-not (puzzle/sci-loaded?)
             (make-error-outcome :sci-runtime-not-loaded req-cid budget 0 {})

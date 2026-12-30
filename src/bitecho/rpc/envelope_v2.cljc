@@ -939,7 +939,7 @@
         :t :chain/consensus
         :id safe-id
         :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
-        :to {:kind :validator :id (if (schema/non-blank-str? to-id) to-id "peers")}
+        :to {:kind :validator :id (if (and (string? to-id) (not (str/blank? to-id))) to-id "peers")}
         :body {:epoch ep :view view :kind kind :block-cid bcid :payload msg}}))))
 
 (defn encode-dtls-consensus-v2
@@ -1118,7 +1118,7 @@
           base-outer (fn [family id to subnet]
                        (cond-> {:v 2 :t family :id id :net net-uri
                                 :to (or (:to opts) to) :cap eff-cap}
-                         (schema/non-blank-str? subnet) (assoc :subnet subnet)
+                         (and (string? subnet) (not (str/blank? subnet))) (assoc :subnet subnet)
                          (schema/nat-int-val? epoch) (assoc :epoch (long epoch))
                          (schema/nat-int-val? ts-ms) (assoc :ts-ms (long ts-ms))))]
       (cond
@@ -1563,7 +1563,7 @@
       (fail :env2-pqc-signer-required)
       :else
       (let [from-pid (or (:from opts-m) (:principal-id (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))))]
-        (if-not (schema/non-blank-str? from-pid)
+        (if-not (and (string? from-pid) (not (str/blank? from-pid)))
           (fail :env2-invalid-signer-principal)
           (let [sres (sign-envelope-v2 (assoc (:envelope conv) :from from-pid) signer opts-m)]
             (if-not (:ok? sres)
@@ -1663,7 +1663,7 @@
               tx-sig-bytes (cond
                              (fressian/bytes? sig) sig
                              (and (sequential? sig) (seq sig)) (seq->bytes sig)
-                             (schema/non-blank-str? sig)
+                             (and (string? sig) (not (str/blank? sig)))
                              (if (re-matches #"^[0-9a-fA-F]+$" sig)
                                (basalt/hex->bytes sig)
                                (fressian/utf8->bytes sig))
@@ -1780,7 +1780,7 @@
 
         :refund-intent
         (let [escrow-id (:escrow-id base-event)]
-          (when (schema/non-blank-str? escrow-id)
+          (when (and (string? escrow-id) (not (str/blank? escrow-id)))
             (finalize base-event verified-sender)))
 
         :bounty-create
@@ -1840,7 +1840,7 @@
         :query-chain-state
         (let [q-pk (or (:pubkey base-event) verified-sender)
               trimmed (when (string? q-pk) (str/trim q-pk))
-              norm (when (schema/non-blank-str? trimmed)
+              norm (when (and (string? trimmed) (not (str/blank? trimmed)))
                      (principal/normalize-principal trimmed {:allow-v0? true}))]
           (when (and (:ok? norm) (not= :bech32m-v0 (:format norm)))
             (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
@@ -1904,7 +1904,7 @@
               norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
                               (mapv (fn [v]
                                       (let [hn (rendezvous/normalize-home-node (:home-node v))]
-                                        (when (schema/non-blank-str? hn)
+                                        (when (and (string? hn) (not (str/blank? hn)))
                                           (assoc v :home-node hn))))
                                     vouchers))]
           (when (and (sequential? norm-vouchers)

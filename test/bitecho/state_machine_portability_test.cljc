@@ -21,8 +21,9 @@
             [bitecho.rendezvous.core :as rdv]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.streamlet.core :as streamlet]
+            #?(:cljs [bitecho.light-node.conn :as conn-core])
+            #?(:cljs [bitecho.node-main :as node-main])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -39,9 +40,7 @@
             [datachannel.sdp :as dc-sdp]
             [datachannel.stun :as dc-stun]
             [datachannel.tcp :as dc-tcp]
-            [datachannel.turn :as dc-turn]
-            #?@(:cljs [[bitecho.light-node.args :as light-args]
-                       [bitecho.light-node.conn :as conn-core]])))
+            [datachannel.turn :as dc-turn]))
 
 (defn- make-peer [i]
   (let [kp (crypto/generate-keypair)
@@ -154,7 +153,7 @@
           priv (:private kp)
           ;; 1. Deferred signing from light-node.core (no private key inside reducer)
           deferred-env (hub-sync/build-chain-state-query-envelope pub-hex :defer-crypto {:epoch 7 :nonce "n-7"})
-          _ (is (= :sign-and-emit (-> deferred-env :crypto-effect :op)))
+          _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :op])))
           _ (is (nil? (:signature deferred-env)))
           ;; Fulfill :sign-and-emit at the shell boundary
           signed-env (crypto/sign-and-emit boundary (assoc deferred-env :private-key priv))
@@ -408,7 +407,7 @@
           pre-res (crypto/pre-verify-envelope (crypto/make-crypto-boundary) bad-envelope)
           _ (is (false? (:crypto/verified? pre-res)))
           _ (is (= :failed (:crypto/verification-status pre-res)))
-          _ (is (= :pre-verify-failed (-> pre-res :diagnose :reason)))
+          _ (is (= :pre-verify-failed (get-in pre-res [:diagnose :reason])))
 
           ;; 11. state-machine/handle-event rejects forged gossip
           sm-st (sm/init-state [] pub-hex config/default-config)
@@ -429,19 +428,19 @@
       (let [res (crypto/sign-and-emit boundary {:payload {:data 123}})]
         (is (false? (:ok? res)))
         (is (= :missing-private-key-or-payload (:error res)))
-        (is (= :sign-and-emit-invalid-input (-> res :diagnose :reason))))
+        (is (= :sign-and-emit-invalid-input (get-in res [:diagnose :reason]))))
 
       ;; 2. seal-and-emit missing seal-fn
       (let [res (crypto/seal-and-emit boundary {:plaintext "secret"})]
         (is (false? (:ok? res)))
         (is (= :missing-seal-fn (:error res)))
-        (is (= :seal-and-emit-missing-seal-fn (-> res :diagnose :reason))))
+        (is (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason]))))
 
       ;; 3. seal-and-emit missing plaintext/data
       (let [res (crypto/seal-and-emit boundary {:seal-fn #(str "sealed:" %)})]
         (is (false? (:ok? res)))
         (is (= :missing-seal-fn (:error res)))
-        (is (= :seal-and-emit-missing-seal-fn (-> res :diagnose :reason)))))))
+        (is (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason])))))))
 
 (defspec ^{:doc "Property: M2a state.fressian encode-light-state / decode-light-state round-trips cleanly across JVM and CLJS while stripping sensitive/transient keys."}
   prop-light-state-fressian-persistence-roundtrip 30
@@ -470,8 +469,8 @@
                   (and (= pub-hex (:pubkey decoded))
                        (= epoch (:epoch decoded))
                        (= autonomous? (:autonomous? decoded))
-                       (= bal (-> decoded :account :balance))
-                       (= burned (-> decoded :local-accounting :burned-ech))
+                       (= bal (get-in decoded [:account :balance]))
+                       (= burned (get-in decoded [:local-accounting :burned-ech]))
                        (= :established (get-in decoded [:sessions session-id :state]))
                        (nil? (get-in decoded [:sessions session-id :ephemeral-priv]))
                        (not (contains? decoded :connected?))
@@ -547,15 +546,15 @@
             unwrapped (:bytes (dc-dtls/unwrap-packet eng-b wrapped))
             node (dc-api/create-node {:port 0 :cert-data cert-a :setup "active"})]
         (is (= "m2b-dtls-payload" (dc-buf/bytes->utf8 unwrapped)))
-        (is (string? (-> node :cert-data :fingerprint)))
+        (is (string? (get-in node [:cert-data :fingerprint])))
         (dc-api/close! node)))
     #?(:cljs
-       (let [c0 (conn-core/init-conn-state)
+       (let [c0 (node-main/init-conn-state)
              [c1 eff1] (conn-core/transition-conn c0 {:type :dial-started})
              [c2 _] (conn-core/transition-conn c1 {:type :dial-ok :generation 1 :validator-id :ns1})
              [c3 eff3] (conn-core/transition-conn c2 {:type :on-close :generation 0})
-             parsed-serve (light-args/node-parse-light-node-args ["serve" "--autonomous" "--transport" "connect" "--proxy" "http://127.0.0.1:8888"])
-             parsed-send (light-args/node-parse-light-node-args ["send" "--session-id" "s-1" "--text" "hi" "--burn" "500"])]
+             parsed-serve (node-main/parse-light-node-args ["serve" "--autonomous" "--transport" "connect" "--proxy" "http://127.0.0.1:8888"])
+             parsed-send (node-main/parse-light-node-args ["send" "--session-id" "s-1" "--text" "hi" "--burn" "500"])]
          (is (empty? eff1))
          (is (= :open (:phase c2)))
          (is (= 1 (:ignored-stale c3)))
@@ -602,10 +601,10 @@
                       :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
                       :author-pubkey ms-id}
                      fields)
-        canon (state-root/canonical-config-pointer-map draft)
+        canon (deploy/canonical-config-pointer-map draft)
         cfg-hash (deploy/sha256-hex canon)
         base (assoc canon :config-hash cfg-hash)
-        payload-bytes (crypto/canonical-signing-bytes (state-root/canonical-config-pointer-signing-payload base))
+        payload-bytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload base))
         proofs (mapv (fn [kp]
                        (let [r (principal/sign-principal-proof
                                 {:signer-alg :mldsa65
@@ -779,9 +778,9 @@
                       live-1 (sm/execute-finalized-blocks st-init [b-stage])
                       live-ticked-premature (:state (sm/handle-event (assoc live-1 :epoch (dec e1))
                                                                      {:type :tick :rng (crypto/make-random 7)}))
-                      premature-activated? (= :v3 (-> live-ticked-premature :config :tokenomics-version))
+                      premature-activated? (= :v3 (get-in live-ticked-premature [:config :tokenomics-version]))
                       live-pre (sm/execute-finalized-blocks live-1 [b-pre])
-                      pre-activated? (= :v3 (-> live-pre :config :tokenomics-version))
+                      pre-activated? (= :v3 (get-in live-pre [:config :tokenomics-version]))
                       live-final (sm/execute-finalized-blocks live-pre [b-act])
                       ;; Lagged/replaying node: local wall-clock :epoch AND chain-tip [:streamlet :finalized-epoch]
                       ;; are already (+ e1 50) BEFORE replaying [b-stage b-pre b-act] (Vector 1666 H1 replay-fork proof!).
@@ -794,8 +793,8 @@
                        (false? premature-activated?)
                        (false? pre-activated?)
                        ;; Both live & lagged nodes activated exact BIP-058 v3 params at finalized boundary
-                       (= :v3 (-> live-final :config :tokenomics-version))
-                       (= :v3 (-> lagged-final :config :tokenomics-version))
+                       (= :v3 (get-in live-final [:config :tokenomics-version]))
+                       (= :v3 (get-in lagged-final [:config :tokenomics-version]))
                        (= (:config-hash ptr) (:active-config-hash live-final))
                        (= (:active-config-hash live-final) (:active-config-hash lagged-final))
                        (= 42 (:active-config-seq live-final))
@@ -806,10 +805,10 @@
                        (= (:record-hash (peek (:audit-trail live-final)))
                           (:record-hash (peek (:audit-trail lagged-final))))
                        (= 0 (long (or (:failed-receipts-count lagged-final) 0)))
-                       (= 9900 (-> live-final :config :k-max-bps))
-                       (= 3300 (-> live-final :config :validator-stake-saturation-bps))
+                       (= 9900 (get-in live-final [:config :k-max-bps]))
+                       (= 3300 (get-in live-final [:config :validator-stake-saturation-bps]))
                        (= {:burn-bps 2500 :validator-bps 0 :operator-bps 7500 :subnet-bps 0}
-                          (-> live-final :config :paid-rpc-split))
+                          (get-in live-final [:config :paid-rpc-split]))
                        ;; Strict conservation: balances, escrows, and supply 100% unchanged
                        (= (:ledger st-init) (:ledger live-final))
                        (= (:ledger live-final) (:ledger lagged-final))

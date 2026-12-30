@@ -15,7 +15,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
-            [bitecho.schema :as schema]
+            [bitecho.light-node.cli :as cli]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -54,14 +54,14 @@
                        (:ok? res1)
                        (empty? (:effects res1))
                        (:ok? res2)
-                       (= (-> res1 :store :unpinned-bytes)
-                          (-> res2 :store :unpinned-bytes))
+                       (= (get-in res1 [:store :unpinned-bytes])
+                          (get-in res2 [:store :unpinned-bytes]))
                        (false? (:ok? res-bad))
                        (= :blob-cid-mismatch (get-in (first (:effects res-bad)) [:reason]))
                        (= 1 (get-in res-bad [:store :diagnostics :cid-mismatch]))
                        (:hit? got)
                        (= (fressian/bytes->hex payload)
-                          (fressian/bytes->hex (-> got :blob :blob/bytes)))))))
+                          (fressian/bytes->hex (get-in got [:blob :blob/bytes])))))))
 
 (defspec ^{:doc "Property: Pinned Blobs survive unpinned LRU eviction; cold-evicted Blobs emit pure counted :fetch-blob effect"}
   prop-blob-pinning-lru-and-hot-eviction-cache-miss 50
@@ -238,16 +238,16 @@
                                                                      :fingerprint (:blob/cid blob2)}})
                       r-recreated (data/apply-pointer (:state r-tomb) p-recreate ctx-t2)]
                   (and (:applied? r1)
-                       (data/blob-pinned? (-> r1 :state :blobs) (:blob/cid blob1))
+                       (data/blob-pinned? (get-in r1 [:state :blobs]) (:blob/cid blob1))
                        (false? (:applied? r-fenced))
                        (= (:blob/cid blob1) (:pointer/target (data/resolve-pointer (:state r-fenced) "bitecho.org/infra" "tls/current-cert")))
                        (:applied? r-tomb)
                        (nil? (data/resolve-pointer (:state r-tomb) "bitecho.org/infra" "tls/current-cert"))
                        (or (= (:blob/cid blob1) (:blob/cid blob2))
-                           (false? (data/blob-pinned? (-> r-tomb :state :blobs) (:blob/cid blob1))))
+                           (false? (data/blob-pinned? (get-in r-tomb [:state :blobs]) (:blob/cid blob1))))
                        (:applied? r-recreated)
                        (= (:blob/cid blob2) (:pointer/target (data/resolve-pointer (:state r-recreated) "bitecho.org/infra" "tls/current-cert")))
-                       (data/blob-pinned? (-> r-recreated :state :blobs) (:blob/cid blob2))))))
+                       (data/blob-pinned? (get-in r-recreated [:state :blobs]) (:blob/cid blob2))))))
 
 (deftest test-pointer-pop-rotation-quorum-and-acme-expiry-skew
   (testing "G4 & G7: :pop with rotation signature, :quorum 2-of-3 threshold, and ACME 60s vs default 5m expiry skew"
@@ -604,8 +604,8 @@
                     (case mode
                       :persisted-valid (and (true? (:ok? res)) (= 2 (:policy-seq-floor res)))
                       :persisted-rollback (and (false? (:ok? res)) (= :policy-seq-rollback-rejected (:error res)))
-                      :missing (and (false? (:ok? res)) (= :missing-or-invalid-policy-pointer (:error res)) (= 1 (-> res :diagnose :dropped)))
-                      :seeded (and (true? (:ok? res)) (= :genesis-policy-seeded (-> res :diagnose :reason))))))))
+                      :missing (and (false? (:ok? res)) (= :missing-or-invalid-policy-pointer (:error res)) (= 1 (get-in res [:diagnose :dropped])))
+                      :seeded (and (true? (:ok? res)) (= :genesis-policy-seeded (get-in res [:diagnose :reason]))))))))
 
 (defspec ^{:doc "BIP-040 C1b: validate-operational-params accepts valid positive params and fails closed on invalid/missing fields."}
   prop-c1b-operational-params-validation 40
@@ -700,7 +700,7 @@
       (is (false? (:ok? r1)))
       (is (= :legacy-global-subnet-retired (:error r1)))
       (is (false? (:ok? r2)))
-      (is (= "bitecho.org/dev" (-> r2 :state :subnet-id)))))
+      (is (= "bitecho.org/dev" (get-in r2 [:state :subnet-id])))))
 
   (testing "wave-c quorum signing bytes parity, default-trusted-deploy-authorities, and hydrate-infra-subnet-instance"
     (let [kp (env2-h/make-kp-pub-priv "c2-bytes-parity")
@@ -720,12 +720,12 @@
       (is (pos? (fressian/count-bytes bytes)))
       (is (= (get-in proof [:signatures (:pub kp)]) sig-hex))
       (is (= #{config/devnet-w4-pqc-deploy-authority-principal} config/default-trusted-deploy-authorities))
-      (is (false? (-> missing-res :policy-boot :ok?)))
-      (is (true? (-> seeded-res :policy-boot :ok?)))
-      (is (true? (-> persisted-res :policy-boot :ok?)))
-      (is (false? (-> rollback-res :policy-boot :ok?)))
+      (is (false? (get-in missing-res [:policy-boot :ok?])))
+      (is (true? (get-in seeded-res [:policy-boot :ok?])))
+      (is (true? (get-in persisted-res [:policy-boot :ok?])))
+      (is (false? (get-in rollback-res [:policy-boot :ok?])))
       (is (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry))
-      (is (some #{"--seed-genesis-policy"} schema/known-command-flags)))))
+      (is (some #{"--seed-genesis-policy"} cli/known-command-flags)))))
 
 ;; Graduated from test/bitecho/p4_b_blob_manifest_cid_unification_test.cljc (Wave 9B)
 

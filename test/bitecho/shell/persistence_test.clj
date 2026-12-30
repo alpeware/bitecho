@@ -6,7 +6,6 @@
             [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.browser :as browser]
-            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as persistence]
             [bitecho.snapshot.core :as snap]
@@ -27,18 +26,18 @@
 (deftest ^{:doc "Tests that strip-unserializable-state converts PersistentQueue to vector"}
   strip-unserializable-state-test
   (let [stripped (persistence/strip-unserializable-state {:murmur-cache {:queue sample-q :set #{1 2 3}} :other "data"})]
-    (is (= [1 2 3] (-> stripped :murmur-cache :queue)))
-    (is (vector? (-> stripped :murmur-cache :queue)))
-    (is (= #{1 2 3} (-> stripped :murmur-cache :set)))
+    (is (= [1 2 3] (get-in stripped [:murmur-cache :queue])))
+    (is (vector? (get-in stripped [:murmur-cache :queue])))
+    (is (= #{1 2 3} (get-in stripped [:murmur-cache :set])))
     (is (= "data" (:other stripped)))))
 
 (deftest ^{:doc "Tests that restore-unserializable-state converts vector back to PersistentQueue"}
   restore-unserializable-state-test
   (let [restored (persistence/restore-unserializable-state {:murmur-cache {:queue [1 2 3] :set #{1 2 3}} :other "data"})
-        queue (-> restored :murmur-cache :queue)]
+        queue (get-in restored [:murmur-cache :queue])]
     (is (instance? clojure.lang.PersistentQueue queue))
     (is (= '(1 2 3) (seq queue)))
-    (is (= #{1 2 3} (-> restored :murmur-cache :set)))
+    (is (= #{1 2 3} (get-in restored [:murmur-cache :set])))
     (is (= "data" (:other restored)))))
 
 (deftest ^{:doc "Tests that round-trip save and load to disk preserves state"}
@@ -52,9 +51,9 @@
             :contagion-known-ids #{"a" "b"}
             :channels {"chan1" {:pubkey-a "a" :balance-a 100}}})
         loaded (persistence/load-state-from-disk filepath)]
-    (is (instance? clojure.lang.PersistentQueue (-> loaded :murmur-cache :queue)))
-    (is (= '(1 2 3) (seq (-> loaded :murmur-cache :queue))))
-    (is (= #{1 2 3} (-> loaded :murmur-cache :set)))
+    (is (instance? clojure.lang.PersistentQueue (get-in loaded [:murmur-cache :queue])))
+    (is (= '(1 2 3) (seq (get-in loaded [:murmur-cache :queue]))))
+    (is (= #{1 2 3} (get-in loaded [:murmur-cache :set])))
     (is (= #{{:pubkey "abc"}} (:basalt-view loaded)))
     (is (= #{"a" "b"} (:contagion-known-ids loaded)))
     (is (= 100 (get-in loaded [:channels "chan1" :balance-a])))
@@ -68,9 +67,9 @@
                    :events-in (async/chan)
                    :rng rand
                    :nested {:more-rand rand :data "data"}})]
-    (is (vector? (-> stripped :murmur-cache :queue)))
-    (is (= [1 2 3] (-> stripped :murmur-cache :queue)))
-    (is (= #{1 2 3} (-> stripped :murmur-cache :set)))
+    (is (vector? (get-in stripped [:murmur-cache :queue])))
+    (is (= [1 2 3] (get-in stripped [:murmur-cache :queue])))
+    (is (= #{1 2 3} (get-in stripped [:murmur-cache :set])))
     (is (every? nil? [(:events-in stripped) (:rng stripped) (:more-rand (:nested stripped))]))
     (is (= "data" (:data (:nested stripped))))))
 
@@ -88,7 +87,7 @@
                           (is (some? (load-fn path)))))]
         (run-race! (.getAbsolutePath temp-snap) persistence/save-state-to-disk persistence/load-state-from-disk
                    #(hash-map :index % :payload (str "data-" %)))
-        (run-race! (.getAbsolutePath temp-light) jvm-shell/save-light-state! light-node/load-light-state!
+        (run-race! (.getAbsolutePath temp-light) light-node/save-light-state! light-node/load-light-state!
                    #(hash-map :index % :identity {:pubkey (str "pk-" %)})))
       (finally
         (.shutdown pool)
@@ -127,7 +126,7 @@
                          [bitecho.streamlet.core.Vote (get-in loaded [:block-vote-proofs "bh1" "v1"])]
                          [bitecho.rendezvous.core.DeliveryAck (first (:pending-vouchers loaded))]
                          [bitecho.basalt.core.Peer (get-in loaded [:basalt-view 0 :peer])]
-                         [clojure.lang.PersistentQueue (-> loaded :murmur-cache :queue)]]]
+                         [clojure.lang.PersistentQueue (get-in loaded [:murmur-cache :queue])]]]
           (is (instance? cls v)))
         (is (every? set? [(get-in loaded [:block-votes "bh1"])
                           (:notarized-blocks loaded)
@@ -282,8 +281,8 @@
                                (let [g (if (:stale? raw-cmd)
                                          (dec (max 0 curr-gen))
                                          curr-gen)
-                                     ep (or (-> st :in-flight :epoch) 1)
-                                     fnm (or (-> st :in-flight :filename)
+                                     ep (or (get-in st [:in-flight :epoch]) 1)
+                                     fnm (or (get-in st [:in-flight :filename])
                                              (snap/snapshot-filename "node1" ep))]
                                  (-> raw-cmd
                                      (dissoc :stale?)
@@ -343,32 +342,32 @@
                           stale? (and (some? (:generation ev))
                                       (< (long (:generation ev)) (long curr-gen)))
                           stale-ok? (if stale?
-                                      (and (= (inc (-> conn :diagnostics :ignored-stale))
-                                              (-> conn' :diagnostics :ignored-stale))
-                                           (= (-> conn :diagnostics :last-ice-state)
-                                              (-> conn' :diagnostics :last-ice-state))
-                                           (= (-> conn :diagnostics :ice-disconnects)
-                                              (-> conn' :diagnostics :ice-disconnects))
-                                           (= (-> conn :diagnostics :ice-reconnects)
-                                              (-> conn' :diagnostics :ice-reconnects))
+                                      (and (= (inc (get-in conn [:diagnostics :ignored-stale]))
+                                              (get-in conn' [:diagnostics :ignored-stale]))
+                                           (= (get-in conn [:diagnostics :last-ice-state])
+                                              (get-in conn' [:diagnostics :last-ice-state]))
+                                           (= (get-in conn [:diagnostics :ice-disconnects])
+                                              (get-in conn' [:diagnostics :ice-disconnects]))
+                                           (= (get-in conn [:diagnostics :ice-reconnects])
+                                              (get-in conn' [:diagnostics :ice-reconnects]))
                                            (some #(and (= :fx/diagnose (:fx/type %))
                                                        (= :ignored-stale (:kind %)))
                                                  effs))
                                       true)
                           ice-ok? (if (and (= :ice-state-change (:type ev)) (not stale?))
-                                    (let [prev-ice (-> conn :diagnostics :last-ice-state)
+                                    (let [prev-ice (get-in conn [:diagnostics :last-ice-state])
                                           nxt-ice (:ice-state ev)
                                           kind (browser/classify-ice-transition prev-ice nxt-ice)]
-                                      (and (= nxt-ice (-> conn' :diagnostics :last-ice-state))
+                                      (and (= nxt-ice (get-in conn' [:diagnostics :last-ice-state]))
                                            (case kind
                                              (:ice-disconnected :ice-failed)
-                                             (and (= (inc (-> conn :diagnostics :ice-disconnects))
-                                                     (-> conn' :diagnostics :ice-disconnects))
+                                             (and (= (inc (get-in conn [:diagnostics :ice-disconnects]))
+                                                     (get-in conn' [:diagnostics :ice-disconnects]))
                                                   (some #(and (= :fx/diagnose (:fx/type %)) (= kind (:kind %))) effs))
 
                                              :ice-reconnected
-                                             (and (= (inc (-> conn :diagnostics :ice-reconnects))
-                                                     (-> conn' :diagnostics :ice-reconnects))
+                                             (and (= (inc (get-in conn [:diagnostics :ice-reconnects]))
+                                                     (get-in conn' [:diagnostics :ice-reconnects]))
                                                   (some #(and (= :fx/diagnose (:fx/type %)) (= :ice-reconnected (:kind %))) effs))
 
                                              true)))
@@ -436,7 +435,7 @@
       (is (empty? eff2))
       (is (= 1 (:coalesced-count st3)))
       (is (= :snapshot-write-coalesced (:reason (first eff3))))
-      (is (= 102 (-> st3 :pending :epoch)))
+      (is (= 102 (get-in st3 [:pending :epoch])))
       ;; Stale gen rejected
       (is (= 1 (:ignored-stale st4)))
       (is (= :stale-snapshot-callback (:reason (first eff4))))

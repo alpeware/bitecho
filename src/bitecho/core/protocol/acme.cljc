@@ -2,9 +2,12 @@
   "Pure Sans-IO `.cljc` RFC 8555 (ACME v2), RFC 7515 (JWS), RFC 7638 (JWK Thumbprint),
    RFC 4648 §5 (Base64URL), PEM DER extractor, and PKCS#10 DER CSR codec.
    Zero I/O or platform-specific imports — runs identically on JVM and ClojureScript."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
+
+(def ^:private bytes? fressian/bytes?)
 
 (defn- ubyte-at
   [bs ^long idx]
@@ -34,7 +37,7 @@
 (defn- encode-b64-with-alphabet
   [data ^String alphabet pad?]
   (let [bs (cond
-             (fressian/bytes? data) data
+             (bytes? data) data
              (string? data) (fressian/utf8->bytes data)
              :else (fressian/to-byte-array data))
         len (fressian/count-bytes bs)]
@@ -97,7 +100,7 @@
 (defn cert-der-sha256-hex
   "Computes lowercase 64-character SHA-256 hex fingerprint over leaf certificate DER bytes."
   [cert-der]
-  (when (fressian/bytes? cert-der)
+  (when (bytes? cert-der)
     (crypto/sha256-hex cert-der)))
 
 ;; =============================================================================
@@ -251,7 +254,7 @@
 (defn der-tlv
   "Encodes an ASN.1 DER Tag-Length-Value byte array."
   [^long tag val-bytes]
-  (let [v (if (fressian/bytes? val-bytes) (bytes->uvec val-bytes) (vec val-bytes))
+  (let [v (if (bytes? val-bytes) (bytes->uvec val-bytes) (vec val-bytes))
         hdr (into [(bit-and tag 0xff)] (der-length (count v)))]
     (fressian/to-byte-array (into hdr v))))
 

@@ -87,7 +87,7 @@
   "Resolves a configured ring peer spec (exact hex pubkey or case-insensitive petname)
    against `(:petnames state)`. CLJS-safe on string-keyed sorted-maps."
   [state peer-spec]
-  (when (schema/non-blank-str? peer-spec)
+  (when (and (string? peer-spec) (not (str/blank? peer-spec)))
     (let [t (str/trim peer-spec)]
       (if (pubkey-hex? t)
         (str/lower-case t)

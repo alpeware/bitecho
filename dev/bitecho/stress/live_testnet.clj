@@ -9,11 +9,11 @@
    3. `run-live-gcp-cluster-e2e!` (`--live-network`) to execute the 6-stage workload over real UDP WebRTC
       DataChannels (`:5010`) against the live 6-node GCP cluster (`node1..3` + `ns1..3`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.identity :as identity]
+            [bitecho.state-machine :as sm]
             [bitecho.stress.e2e-workload :as workload]
             [bitecho.stress.harness :as harness]
             [clojure.edn :as edn]
@@ -278,7 +278,7 @@
                 eff-ep (long (or effective-epoch (when live-ep (inc (long live-ep))) 1))
                 rid (str "reconfig:" (name action) ":" (name node-kw) ":" eff-ep)
                 sig (when (and (string? t-priv-hex) (not (str/blank? t-priv-hex)))
-                      (contagion/sign-reconfigure-membership
+                      (sm/sign-reconfigure-membership
                        (basalt/hex->bytes t-priv-hex)
                        rid
                        eff-ep

@@ -9,6 +9,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
@@ -18,29 +19,24 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.net.relay-pool :as relay-pool]
-            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.state.root :as state-root]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
             [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [async deftest is testing]])
             [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
             #?(:clj [datachannel.dtls :as dtls])
-            #?@(:cljs [[bitecho.browser-main :as browser-main]
-                       [bitecho.shell.browser-shell :as browser-shell]
-                       [goog.object :as gobj]])))
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [goog.object :as gobj])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
 
 ;; =============================================================================
 ;; Section: d86_bip037_wave8_shared_helpers
@@ -51,24 +47,24 @@
     (let [desc {:nodes {:node-c {:id :node-c :host "c"}
                         :node-a {:id :node-a :host "a"}
                         :node-b {:id :node-b :host "b"}}}]
-      (is (= [] (light-rt/ordered-validator-candidates {} [] 0)))
+      (is (= [] (ln-shared/ordered-validator-candidates {} [] 0)))
       (is (= [:node-a :node-b :node-c]
-             (mapv :node-id (light-rt/ordered-validator-candidates desc [] 0))))
+             (mapv :node-id (ln-shared/ordered-validator-candidates desc [] 0))))
       (is (= [:node-b :node-a :node-c]
-             (mapv :node-id (light-rt/ordered-validator-candidates desc ["node-b" {:node-id :unknown}] 0))))
+             (mapv :node-id (ln-shared/ordered-validator-candidates desc ["node-b" {:node-id :unknown}] 0))))
       (is (= [:node-a :node-c :node-b]
-             (mapv :node-id (light-rt/ordered-validator-candidates desc [:node-b] 1))))
+             (mapv :node-id (ln-shared/ordered-validator-candidates desc [:node-b] 1))))
       (is (= [:node-b :node-a :node-c]
-             (mapv :node-id (light-rt/ordered-validator-candidates desc [:node-b] 3)))))))
+             (mapv :node-id (ln-shared/ordered-validator-candidates desc [:node-b] 3)))))))
 
 (deftest wave8-validate-node-fingerprints-test
   (testing "accepts normalized SHA-256 DTLS fingerprints and rejects missing/malformed ones"
     (let [fp (apply str (interpose ":" (repeat 32 "aa")))]
-      (is (nil? (light-rt/validate-node-fingerprints {:nodes {:v1 {:fingerprint (str "sha-256: " fp)}}})))
+      (is (nil? (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint (str "sha-256: " fp)}}})))
       (is (= {:ok? false :error "bad-fingerprint"}
-             (light-rt/validate-node-fingerprints {:nodes {:v1 {:fingerprint "not-a-fp"}}})))
+             (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint "not-a-fp"}}})))
       (is (= {:ok? false :error "bad-fingerprint"}
-             (light-rt/validate-node-fingerprints {:nodes {:v1 {}}}))))))
+             (ln-shared/validate-node-fingerprints {:nodes {:v1 {}}}))))))
 
 (deftest wave8-build-reconnect-recovery-envelopes-test
   (testing "builds home-set + unacked replay envelopes when privkey is present and [] when nil"
@@ -80,8 +76,8 @@
                     :home-set [:v1 :v2]
                     :rendezvous-policy {:price 15}
                     :ice-creds {:ufrag "u1" :pwd "p1"})]
-      (is (= [] (light-rt/build-reconnect-recovery-envelopes st nil)))
-      (let [envs (light-rt/build-reconnect-recovery-envelopes st sk)]
+      (is (= [] (ln-shared/build-reconnect-recovery-envelopes st nil)))
+      (let [envs (ln-shared/build-reconnect-recovery-envelopes st sk)]
         (is (= 2 (count envs)))
         (is (= #{:register-home-set} (set (map #(get-in % [:event :type]) envs))))
         (is (= #{42 nil} (set (map #(get-in % [:event :epoch]) envs))))))))
@@ -100,7 +96,7 @@
                 :last-diagnostic {:tag :test}
                 :dtls-version "1.3"
                 :dtls-group "X25519MLKEM768"}
-          diag (light-rt/conn-diagnostics-summary conn)]
+          diag (ln-shared/conn-diagnostics-summary conn)]
       (is (= "open" (:phase diag)))
       (is (= 3 (:generation diag)))
       (is (= 2 (:dropped diag)))
@@ -115,7 +111,7 @@
          (let [cert (dtls/generate-cert)
                ctx (dtls/create-ssl-context (:cert cert) (:key cert))
                eng (dtls/create-engine ctx true {:dtls-version :auto})
-               eng-diag (light-rt/conn-diagnostics-summary
+               eng-diag (ln-shared/conn-diagnostics-summary
                          {:phase :open
                           :node {:state-atom (atom {:dtls/engine eng})}}
                          (fn [e]
@@ -136,7 +132,7 @@
               :write-utf8! #(swap! files assoc %1 %2)}]
       (ln-shared/load-transport-floor! conn-atom "/state" {:opt 1} io)
       (is (= [{:type :disco/floor-loaded :generation 5 :cold? true} {:opt 1}] (first @events)))
-      (let [save-res (light-rt/save-transport-floor! conn-atom "/state" io)]
+      (let [save-res (ln-shared/save-transport-floor! conn-atom "/state" io)]
         (is (true? (:ok? save-res)))
         (is (= "/state/transport-floor.edn" (:path save-res)))
         (ln-shared/load-transport-floor! conn-atom "/state" nil io)
@@ -149,11 +145,11 @@
 
 (deftest wave8-artifact-helpers-test
   (testing "artifact URL normalization, effective domain verbs, cmd enrichment, and atomic --out handling"
-    (is (nil? (conn-core/artifact-endpoint-base-url "   ")))
+    (is (nil? (ln-shared/artifact-endpoint-base-url "   ")))
     (is (= "https://ns1.bitecho.org"
-           (conn-core/artifact-endpoint-base-url " https://ns1.bitecho.org/relay/v1/ ")))
+           (ln-shared/artifact-endpoint-base-url " https://ns1.bitecho.org/relay/v1/ ")))
     (is (= "https://ns2.bitecho.org"
-           (conn-core/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1")))
+           (ln-shared/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1")))
     (is (= "artifact-put"
            (cli/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"})))
     (let [files {"payload.bin" "616263" "dac.json" "{\"ok\":true}"}
@@ -284,7 +280,7 @@
                        (= 2 (:v env))
                        (= :principal-rotate (get-in env [:body :payload :event :type]))
                        (map? (:proof env))
-                       (some? (-> env :proof :sig))))))
+                       (some? (get-in env [:proof :sig]))))))
 
 (deftest test-prf-mldsa65-rotation-fail-closed-guards
   (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "d89-guard-ed-seed"))
@@ -312,10 +308,10 @@
                  :epoch 42})]
         (is (false? (:ok? r1)))
         (is (= :identity-not-unlocked (:error r1)))
-        (is (= :identity-not-unlocked (-> r1 :diagnose :reason)))
+        (is (= :identity-not-unlocked (get-in r1 [:diagnose :reason])))
         (is (false? (:ok? r2)))
         (is (= :identity-not-unlocked (:error r2)))
-        (is (= :identity-not-unlocked (-> r2 :diagnose :reason)))
+        (is (= :identity-not-unlocked (get-in r2 [:diagnose :reason])))
         (is (false? (:ok? r3)))
         (is (= :identity-not-unlocked (:error r3)))))
 
@@ -335,7 +331,7 @@
         (let [r (kp/validate-browser-mldsa65-rotation-preconditions opts)]
           (is (false? (:ok? r)) (pr-str r))
           (is (= :yubikey-prf-required (:error r)))
-          (is (= :yubikey-prf-required (-> r :diagnose :reason)))
+          (is (= :yubikey-prf-required (get-in r [:diagnose :reason])))
           (is (string? (:message r))))))
 
     (testing "Unsynced epoch (<= 0 or nil) fails closed with :epoch-not-synced"
@@ -348,7 +344,7 @@
                   :epoch bad-epoch})]
           (is (false? (:ok? r)))
           (is (= :epoch-not-synced (:error r)))
-          (is (= :epoch-not-synced (-> r :diagnose :reason))))))
+          (is (= :epoch-not-synced (get-in r [:diagnose :reason]))))))
 
     (testing "Missing or failed PRF derivation fails closed with :prf-output-missing"
       (doseq [bad-prf [nil {:ok? false :error :prf-output-missing} {}]]
@@ -360,7 +356,7 @@
                   :epoch 10})]
           (is (false? (:ok? r)))
           (is (= :prf-output-missing (:error r)))
-          (is (= :prf-output-missing (-> r :diagnose :reason))))))
+          (is (= :prf-output-missing (get-in r [:diagnose :reason]))))))
 
     (testing "Tampered async :prev-sig-bytes is rejected fail-closed by verify-rotation-record"
       (let [bad-sig #?(:clj (byte-array 64) :cljs (js/Uint8Array. 64))
@@ -388,12 +384,12 @@
                                     :sig-alg "mldsa65"
                                     :current-epoch 123}}
           sanitized (browser/sanitize-state-for-persistence node-state)]
-      (is (= (:principal-id derived) (-> sanitized :light-state :principal-id)))
-      (is (= "mldsa65" (-> sanitized :light-state :sig-alg)))
+      (is (= (:principal-id derived) (get-in sanitized [:light-state :principal-id])))
+      (is (= "mldsa65" (get-in sanitized [:light-state :sig-alg])))
       (is (nil? (:live-mldsa65 sanitized)))
       (is (nil? (:keypair sanitized)))
-      (is (nil? (-> sanitized :light-state :mldsa65-privkey-bytes)))
-      (is (nil? (-> sanitized :light-state :mldsa65-seed-hex))))))
+      (is (nil? (get-in sanitized [:light-state :mldsa65-privkey-bytes])))
+      (is (nil? (get-in sanitized [:light-state :mldsa65-seed-hex]))))))
 
 #?(:cljs
    (deftest test-browser-rotate-principal-runtime-and-fail-closed
@@ -416,7 +412,7 @@
                                             :current-epoch 77
                                             :diagnostics {}}})]
                 ;; 1. Locked identity -> fail closed with :identity-not-unlocked, zero crash
-                (-> (browser-shell/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})
+                (-> (browser-main/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})
                     (.then (fn [res-locked]
                              (is (false? (gobj/get res-locked "ok")))
                              (is (= "identity-not-unlocked" (gobj/get res-locked "error")))
@@ -426,7 +422,7 @@
                                     :key-provider (kp/make-memory-key-provider ed-seed :webcrypto-non-extractable)
                                     :keystore-security-tier :webcrypto-non-extractable
                                     :webauthn {})
-                             (browser-shell/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
+                             (browser-main/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
                     (.then (fn [res-webcrypto]
                              (is (false? (gobj/get res-webcrypto "ok")))
                              (is (= "yubikey-prf-required" (gobj/get res-webcrypto "error")))
@@ -438,13 +434,13 @@
                                     :keypair {:public-key (:public ed-kp) :private-key (:private ed-kp)}
                                     :webauthn {:hardware-unlocked? true :recovery-source :user-handle})
                              (swap! na assoc-in [:light-state :current-epoch] 0)
-                             (browser-shell/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
+                             (browser-main/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
                     (.then (fn [res-epoch0]
                              (is (false? (gobj/get res-epoch0 "ok")))
                              (is (= "epoch-not-synced" (gobj/get res-epoch0 "error")))
                              ;; 4. YubiKey unlocked + synced epoch -> succeeds, honest mesh_submitted=false offline
                              (swap! na assoc-in [:light-state :current-epoch] 77)
-                             (browser-shell/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
+                             (browser-main/rotate-principal! #js {:nodeAtom na :prfAssertion {:prfOutput prf-out}})))
                     (.then (fn [res-ok]
                              (is (true? (gobj/get res-ok "ok")) (js/JSON.stringify res-ok))
                              (is (= (:principal-id expected-prf) (gobj/get res-ok "principal_id")))
@@ -456,7 +452,7 @@
                              (is (= "mldsa65" (get-in @na [:light-state :sig-alg])))
                              (is (some? (get-in @na [:live-mldsa65 :mldsa65-privkey-bytes])))
                              ;; Verify status projection surfaces principal_id & sig_alg
-                             (let [st-js (browser-shell/get-status na)]
+                             (let [st-js (browser-main/get-status na)]
                                (is (= (:principal-id expected-prf) (gobj/get st-js "principal_id")))
                                (is (= "mldsa65" (gobj/get st-js "sig_alg"))))
                              ;; 5. Async IAsyncKeyProvider (:webauthn-prf-non-extractable, raw private-key = nil!)
@@ -469,7 +465,7 @@
                                                                  :subnet-id "devnet.bitecho.org"
                                                                  :finalized-epoch 286797
                                                                  :diagnostics {}}})]
-                               (browser-shell/rotate-principal! #js {:nodeAtom na-async :prfAssertion {:prfOutput prf-out}}))))
+                               (browser-main/rotate-principal! #js {:nodeAtom na-async :prfAssertion {:prfOutput prf-out}}))))
                     (.then (fn [res-async]
                              (is (true? (gobj/get res-async "ok")) (js/JSON.stringify res-async))
                              (is (= (:principal-id expected-prf) (gobj/get res-async "principal_id")))
@@ -501,9 +497,9 @@
                   (and (= expected-locked? (:hardware-locked? view))
                        (= expected-locked? (:hardware-locked view))
                        (= (not expected-locked?) (:unlocked? view))
-                       (= expected-locked? (-> view :identity :hardware-locked?))
-                       (= expected-locked? (-> view :identity :hardware-locked))
-                       (= (not expected-locked?) (-> view :identity :unlocked?))))))
+                       (= expected-locked? (get-in view [:identity :hardware-locked?]))
+                       (= expected-locked? (get-in view [:identity :hardware-locked]))
+                       (= (not expected-locked?) (get-in view [:identity :unlocked?]))))))
 
 #?(:cljs
    (deftest test-browser-anchor-ui-tier-lock-and-live-mldsa65-projection
@@ -527,11 +523,11 @@
                                          :subnet-id "devnet.bitecho.org"
                                          :account {:balance 1000 :spendable 1000 :seq 0 :deps []}
                                          :diagnostics {}}})]
-         (is (true? (browser-shell/browser-hardware-locked? @na-locked)))
-         (is (true? (gobj/get (browser-shell/get-status na-locked) "hardwareLocked")))
-         (is (false? (browser-shell/browser-hardware-locked? @na-prf)))
-         (let [live (browser-cli/hydrate-browser-live-mldsa65! na-prf)
-               st-js (browser-shell/get-status na-prf)
+         (is (true? (browser-main/browser-hardware-locked? @na-locked)))
+         (is (true? (gobj/get (browser-main/get-status na-locked) "hardwareLocked")))
+         (is (false? (browser-main/browser-hardware-locked? @na-prf)))
+         (let [live (browser-main/hydrate-browser-live-mldsa65! na-prf)
+               st-js (browser-main/get-status na-prf)
                sanitized (browser/sanitize-state-for-persistence @na-prf)
                tx-res (hub-dispatch/handle-command (:light-state @na-prf)
                                                    {"cmd" "transfer"
@@ -590,7 +586,7 @@
                                    rt-resolved (light-rt/resolve-effective-relay-url
                                                 {:relay-urls urls} {} env-url)
                                    conn-box (atom nil)
-                                   _ (conn-core/connect-validators!
+                                   _ (ln-shared/connect-validators!
                                       id
                                       {:nodes [{:node-id :v1 :host "127.0.0.1" :port 5010}]}
                                       (select-keys parsed [:relay-url :relay-urls])
@@ -628,7 +624,7 @@
                            "--relay-urls" "ftp://bad.org,not a url,"]
                           {:default-state-dir "/tmp/ln-test"})
           conn-bad (atom nil)
-          _ (conn-core/connect-validators!
+          _ (ln-shared/connect-validators!
              id
              {:nodes []}
              {:relay-urls ["ftp://bad.org" "not-a-url"]}
@@ -811,16 +807,16 @@
                                               "nickname" nick
                                               "pubkey" "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                               "pop_signature" "deadbeef"}}
-                                   post-plan (relay-pool/build-directory-http-post-request eff relay-url {})
-                                   bad-post-origin (relay-pool/build-directory-http-post-request
+                                   post-plan (browser/build-directory-http-post-request eff relay-url {})
+                                   bad-post-origin (browser/build-directory-http-post-request
                                                     eff "https://evil.attacker.invalid"
                                                     {:explicit-base? true})
-                                   bad-post-pop (relay-pool/build-directory-http-post-request
+                                   bad-post-pop (browser/build-directory-http-post-request
                                                  (dissoc eff :pop) relay-url {})
                                    cmd-map (if qualified?
                                              {"cmd" "directory-lookup" "name" (str domain "/" nick)}
                                              {"cmd" "directory-lookup" "nickname" nick "domain" domain})
-                                   get-plan (relay-pool/build-directory-http-get-candidates
+                                   get-plan (browser/build-directory-http-get-candidates
                                              cmd-map
                                              {:relay-url relay-url
                                               :light-state {:subnet-id "devnet.bitecho.org"}}
@@ -833,7 +829,7 @@
                                     (= {"pop" (:pop eff)} (:body-map post-plan))
                                     (false? (:ok? bad-post-origin))
                                     (= :untrusted-directory-origin (:error bad-post-origin))
-                                    (= :untrusted-directory-origin (-> bad-post-origin :diagnose :reason))
+                                    (= :untrusted-directory-origin (get-in bad-post-origin [:diagnose :reason]))
                                     (false? (:ok? bad-post-pop))
                                     (= :missing-relay-url-or-pop (:error bad-post-pop))
                                     (true? (:ok? get-plan))
@@ -845,11 +841,11 @@
       (is (:pass? res) (pr-str res))))
 
   (testing "Invalid nickname and untrusted explicit relay_url fail closed on GET candidate planning with counted :diagnose"
-    (let [r (relay-pool/build-directory-http-get-candidates
+    (let [r (browser/build-directory-http-get-candidates
              {"cmd" "directory-lookup" "nickname" "../etc/passwd" "domain" "bitecho.org"}
              {:relay-url "https://ns2.bitecho.org"}
              {})
-          r-untrusted (relay-pool/build-directory-http-get-candidates
+          r-untrusted (browser/build-directory-http-get-candidates
                        {"cmd" "directory-lookup"
                         "nickname" "alice"
                         "domain" "bitecho.org"
@@ -858,10 +854,10 @@
                        {})]
       (is (false? (:ok? r)))
       (is (= :invalid-nickname (:error r)))
-      (is (= :invalid-nickname (-> r :diagnose :reason)))
+      (is (= :invalid-nickname (get-in r [:diagnose :reason])))
       (is (false? (:ok? r-untrusted)))
       (is (= :untrusted-directory-origin (:error r-untrusted)))
-      (is (= :untrusted-directory-origin (-> r-untrusted :diagnose :reason))))))
+      (is (= :untrusted-directory-origin (get-in r-untrusted [:diagnose :reason]))))))
 
 (defspec ^{:doc "Generative (Rule 1): valid authority-signed descriptors verify & cache; tampered/untrusted/HTTP errors fail closed with counted diagnostics"}
   prop-browser-directory-lookup-http-commit-verifies-fail-closed
@@ -889,14 +885,14 @@
                                :expires-epoch (+ epoch 1000)})
                         wire-desc (hub-identity/directory-descriptor->wire-map desc)
                         cmd-map {"cmd" "directory-lookup" "domain" domain "nickname" nick}
-                        ok-res (relay-pool/commit-directory-lookup-http-outcome
+                        ok-res (browser/commit-directory-lookup-http-outcome
                                 st0 cmd-map
                                 {:ok? true :status 200 :descriptor wire-desc :url (str "https://ns2.bitecho.org/directory/v1/" domain "/" nick)})
                         tampered-desc (assoc wire-desc "pubkey" (str "302a300506032b6570032100" (apply str (repeat 64 "0"))))
-                        bad-sig-res (relay-pool/commit-directory-lookup-http-outcome
+                        bad-sig-res (browser/commit-directory-lookup-http-outcome
                                      st0 cmd-map
                                      {:ok? true :status 200 :descriptor tampered-desc})
-                        http-err-res (relay-pool/commit-directory-lookup-http-outcome
+                        http-err-res (browser/commit-directory-lookup-http-outcome
                                       st0 cmd-map
                                       {:ok? false :status 404 :error "directory-entry-not-found"})]
                     (and (some? desc)
@@ -1128,8 +1124,8 @@
                        (= ns? (boolean (:no-stdio? parsed)))))))
 
 (deftest serve-flags-in-inventory-and-canonical-status-no-legacy-count-test
-  (testing "Rule 6: --foreground, --no-stdio, and --keep-alive-eof are registered in schema/known-command-flags"
-    (let [known (set schema/known-command-flags)]
+  (testing "Rule 6: --foreground, --no-stdio, and --keep-alive-eof are registered in cli/known-command-flags"
+    (let [known (set cli/known-command-flags)]
       (is (contains? known "--foreground"))
       (is (contains? known "--no-stdio"))
       (is (contains? known "--keep-alive-eof"))))
@@ -1238,7 +1234,7 @@
                                               "min_broadcast_seq" 5
                                               "cursor" 0})
             resp2 (:payload (first fx2))
-            sup (-> st2 :delivery-telemetry :received-but-not-emitted)]
+            sup (get-in st2 [:delivery-telemetry :received-but-not-emitted])]
         (is (= 1 (count (get resp2 "events"))))
         (is (= "live-match" (get (first (get resp2 "events")) "text")))
         (is (= 1 (:after-ts-filter sup)))
@@ -1362,8 +1358,8 @@
                               err-str gen/string-alphanumeric]
                              (let [r1 {"ok" ok? "error" err-str}
                                    r2 {:ok ok? :error err-str}]
-                               (and (= (if ok? 0 1) (light-rt/response->exit-code r1))
-                                    (= (if ok? 0 1) (light-rt/response->exit-code r2))))))]
+                               (and (= (if ok? 0 1) (ln-shared/response->exit-code r1))
+                                    (= (if ok? 0 1) (ln-shared/response->exit-code r2))))))]
       (is (true? (:pass? res)) (pr-str res))))
 
   (testing "run-one-shot! passes exit code 1 to :finish-exit! when command returns {\"ok\" false \"error\" \"untrusted-directory-authority\"}"
@@ -1407,9 +1403,9 @@
                               block? gen/boolean]
                              (let [cm (cond-> {"cmd" subverb "timeout_ms" timeout-ms}
                                         block? (assoc "block" true))
-                                   t-wait (light-rt/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
-                                   t-we (light-rt/compute-ctl-timeout-ms subverb cm)
-                                   t-cmd (light-rt/compute-ctl-timeout-ms nil cm)
+                                   t-wait (ln-shared/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
+                                   t-we (ln-shared/compute-ctl-timeout-ms subverb cm)
+                                   t-cmd (ln-shared/compute-ctl-timeout-ms nil cm)
                                    r-wait (cli/compute-ctl-request-timeout-ms "wait" (assoc cm "cmd" "wait"))
                                    r-we (cli/compute-ctl-request-timeout-ms subverb cm)]
                                (and (= t-wait t-we t-cmd)
@@ -1434,18 +1430,18 @@
                      :http-post-ctl! (fn [_port _token _cm timeout-ms on-res]
                                        (swap! seen-timeouts conj timeout-ms)
                                        (on-res {:ok? true :status 200 :body {"ok" true}}))})]
-      (light-rt/run-ctl! {:state-dir "/tmp/ctl-we-test"
-                          :ctl-subverb "wait-event"
-                          :ctl-args ["--after-ts" "1000" "--timeout-ms" "480000"]}
-                         (make-io))
-      (light-rt/run-ctl! {:state-dir "/tmp/ctl-we-test"
-                          :ctl-subverb "wait-event"
-                          :ctl-args ["--block"]}
-                         (make-io))
-      (light-rt/run-ctl! {:state-dir "/tmp/ctl-we-test"
-                          :ctl-subverb nil
-                          :ctl-cmd-map {"cmd" "wait-event" "timeout_ms" 45000}}
-                         (make-io))
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb "wait-event"
+                           :ctl-args ["--after-ts" "1000" "--timeout-ms" "480000"]}
+                          (make-io))
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb "wait-event"
+                           :ctl-args ["--block"]}
+                          (make-io))
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb nil
+                           :ctl-cmd-map {"cmd" "wait-event" "timeout_ms" 45000}}
+                          (make-io))
       (is (= [485000 (* 365 24 3600 1000) 50000] @seen-timeouts)))))
 
 ;; =============================================================================
@@ -1465,7 +1461,7 @@
                            block? (assoc "block" true)
                            (some? until-ev) (assoc "until_event" until-ev))
                       expected (max 0 (long timeout-val))]
-                  (= expected (light-rt/compute-ctl-wait-server-timeout-ms cm)))))
+                  (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm)))))
 
 (defspec ^{:doc "Generative (Rule 1): omitted timeout_ms returns 365d when --block or non-blank --until-event is set, else 30000ms"}
   prop-ctl-wait-server-timeout-ms-test-2
@@ -1481,25 +1477,25 @@
                              (some? until-val) (assoc until-key until-val))
                         eff-block? (or (true? block-val)
                                        (= "true" block-val)
-                                       (schema/non-blank-str? until-val))
+                                       (and (string? until-val) (not (str/blank? until-val))))
                         expected (if eff-block? year-ms 30000)]
-                    (= expected (light-rt/compute-ctl-wait-server-timeout-ms cm))))))
+                    (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm))))))
 
 (deftest ctl-wait-server-timeout-unit-and-wiring-test
   (let [year-ms (* 365 24 3600 1000)]
     (testing "Unit edge cases for compute-ctl-wait-server-timeout-ms"
-      (is (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true})))
-      (is (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait-event" "until_event" "broadcast-received"})))
-      (is (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" :until-event "message-received"})))
-      (is (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait"})))
-      (is (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" false})))
-      (is (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "until_event" "   "})))
-      (is (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms nil)))
-      (is (= 15000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 15000})))
-      (is (= 0 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 0})))
-      (is (= 0 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" -50})))
-      (is (= 45000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" "45000"})))
-      (is (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait-event" "until_event" "broadcast-received"})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" :until-event "message-received"})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait"})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" false})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "until_event" "   "})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms nil)))
+      (is (= 15000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 15000})))
+      (is (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 0})))
+      (is (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" -50})))
+      (is (= 45000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" "45000"})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
 
   #?(:clj
      (testing "Both JVM light_node.clj and Node node_main.cljs wire ln-shared wait loops delegating to compute-ctl-wait-server-timeout-ms"
@@ -1512,18 +1508,18 @@
 
 (deftest ctl-non-wait-explicit-timeout-test
   (testing "Non-wait ctl verbs honor explicit timeout_ms/timeout-ms while preserving transfer floors and defaults"
-    (is (= 10000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send"})))
-    (is (= 10000 (light-rt/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout_ms" "not-a-num"})))
-    (is (= 60000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"})))
-    (is (= 26000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000})))
-    (is (= 46000 (light-rt/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout-ms" "45000"})))
-    (is (= 60000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"})))
-    (is (= 121000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "120000"})))
-    (is (= 6000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000})))
-    (is (= 60000 (light-rt/compute-ctl-timeout-ms "put" {"cmd" "put"})))
-    (is (= 121000 (light-rt/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000})))
-    (is (= 30000 (light-rt/compute-ctl-timeout-ms "export-state" {"cmd" "export-state"})))
-    (is (= 46000 (light-rt/compute-ctl-timeout-ms "import-state" {"cmd" "import-state" "timeout-ms" 45000})))))
+    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send"})))
+    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout_ms" "not-a-num"})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"})))
+    (is (= 26000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000})))
+    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout-ms" "45000"})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"})))
+    (is (= 121000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "120000"})))
+    (is (= 6000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put"})))
+    (is (= 121000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000})))
+    (is (= 30000 (ln-shared/compute-ctl-timeout-ms "export-state" {"cmd" "export-state"})))
+    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "import-state" {"cmd" "import-state" "timeout-ms" 45000})))))
 
 ;; =============================================================================
 ;; Section: v02322_hotfix
@@ -1575,8 +1571,8 @@
                (some? code-target-cid) (assoc :code-target-cid code-target-cid)
                (some? target-cid) (assoc :target-cid target-cid)
                (some? light-node-cid) (assoc :light-node-cid light-node-cid))
-        canon (state-root/canonical-config-pointer-map base)
-        pbytes (crypto/canonical-signing-bytes (state-root/canonical-config-pointer-signing-payload canon))
+        canon (deploy/canonical-config-pointer-map base)
+        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
         sign-m (fn [s]
                  (:proof (principal/sign-principal-proof
                           {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
@@ -1606,7 +1602,7 @@
                       actual-persisted (:subnet-id st0)
                       res (hub-dispatch/reconcile-startup-subnet-id st0 explicit-sub [extra-sub])
                       st1 (:state res)
-                      trimmed (when (schema/non-blank-str? explicit-sub)
+                      trimmed (when (and (string? explicit-sub) (not (str/blank? explicit-sub)))
                                 (str/trim explicit-sub))
                       explicit-global? (= "global" trimmed)
                       override? (and (some? trimmed) (not explicit-global?) (not= trimmed actual-persisted))
@@ -1630,14 +1626,14 @@
                                 (= trimmed (:subnet-id st1))
                                 (= trimmed (get resp "subnet_id"))
                                 (contains? (:subscribed-subnets st1) trimmed)
-                                (= 1 (-> st1 :diagnostics :subnet-id-reconciled))
+                                (= 1 (get-in st1 [:diagnostics :subnet-id-reconciled]))
                                 (some #(and (= :fx/diagnose (:fx/type %))
                                             (= :subnet-id-reconciled (:reason %)))
                                       (:effects res)))
                            (and (false? (:reconciled? res))
                                 (= actual-persisted (:subnet-id st1))
                                 (= actual-persisted (get resp "subnet_id"))
-                                (zero? (long (or (-> st1 :diagnostics :subnet-id-reconciled) 0)))
+                                (zero? (long (or (get-in st1 [:diagnostics :subnet-id-reconciled]) 0)))
                                 (empty? (:effects res)))))))))
 
 ;; =============================================================================
@@ -1706,21 +1702,21 @@
                       ptr (make-signed-pointer auth {:seq ptr-seq
                                                      :target-version target-ver
                                                      :code-target-cid new-cid})
-                      st0 (state-root/init-light-updater-state {:node-id "v02322-test-node"
-                                                                :artifact-role :light-node
-                                                                :current-version cur-ver
-                                                                :current-cid cur-cid
-                                                                :last-applied-seq last-seq
-                                                                :trusted-deploy-authorities #{pub-hex}})
-                      [st1 effs1] (state-root/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                            :pointer ptr
-                                                                            :generation 1})]
+                      st0 (deploy/init-light-updater-state {:node-id "v02322-test-node"
+                                                            :artifact-role :light-node
+                                                            :current-version cur-ver
+                                                            :current-cid cur-cid
+                                                            :last-applied-seq last-seq
+                                                            :trusted-deploy-authorities #{pub-hex}})
+                      [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
+                                                                        :pointer ptr
+                                                                        :generation 1})]
                   (cond
         ;; Lower :seq -> strict downgrade refusal with :light-update-non-monotonic-seq
                     (< ptr-seq last-seq)
                     (and (= :watching (:phase st1))
                          (not (some #(= :fetch-bundle-blob (:op %)) effs1))
-                         (= 1 (-> st1 :diagnostics :light-update-non-monotonic-seq))
+                         (= 1 (get-in st1 [:diagnostics :light-update-non-monotonic-seq]))
                          (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :light-update-non-monotonic-seq (:reason %)))
                                effs1))
@@ -1760,19 +1756,19 @@
           pub-hex (:ms-pid auth)
           cur-cid (make-cid-64 111)
           new-cid (make-cid-64 222)
-          st0 (state-root/init-light-updater-state {:node-id "legacy-test"
-                                                    :artifact-role :light-node
-                                                    :current-version "0.23.21"
-                                                    :current-cid cur-cid
-                                                    :trusted-deploy-authorities #{pub-hex}})
+          st0 (deploy/init-light-updater-state {:node-id "legacy-test"
+                                                :artifact-role :light-node
+                                                :current-version "0.23.21"
+                                                :current-cid cur-cid
+                                                :trusted-deploy-authorities #{pub-hex}})
           ptr-up (make-signed-pointer auth {:include-seq? false
                                             :target-version "0.23.22"
                                             :code-target-cid new-cid})
           ptr-down (make-signed-pointer auth {:include-seq? false
                                               :target-version "0.23.20"
                                               :code-target-cid new-cid})
-          [st-up effs-up] (state-root/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
-          [st-down effs-down] (state-root/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
+          [st-up effs-up] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
+          [st-down effs-down] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
       (is (= :fetching-https (:phase st-up)))
       (is (some #(= :fetch-bundle-blob (:op %)) effs-up))
       (is (= :watching (:phase st-down)))

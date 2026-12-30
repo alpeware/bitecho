@@ -24,7 +24,6 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
-            [bitecho.net.relay-pool :as relay-pool]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.state.root :as state-root]
@@ -33,19 +32,18 @@
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.set :as set]
             [clojure.string :as str]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop :include-macros true]
+            #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop :include-macros true]
-            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
-                      [bitecho.shell.http :as shell-http]
-                      [bitecho.shell.identity :as shell-identity]
-                      [bitecho.shell.infra :as shell-infra]
-                      [bitecho.shell.light-node :as shell-light]
-                      [clojure.data.json :as json]
-                      [clojure.java.io :as io]]))
+            #?(:clj [bitecho.shell.http :as shell-http])
+            #?(:clj [bitecho.shell.identity :as shell-identity])
+            #?(:clj [bitecho.shell.infra :as shell-infra])
+            #?(:clj [bitecho.shell.light-node :as shell-light])
+            #?(:clj [clojure.data.json :as json]))
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute]
                    [java.net HttpURLConnection URL]
@@ -480,12 +478,12 @@
 (deftest bip021-browser-liveness-projection-and-autosync-test
   (testing "project-light-state-liveness reports connected/transport_healthy honestly and never mutates persisted state"
     (let [{:keys [state]} (make-node-state 501 {:subnet-id "bitecho.org/dev"})
-          live-mesh (relay-pool/project-light-state-liveness state {:mesh-open-peers 2
-                                                                    :relay-fallback-active? false
-                                                                    :connection-error nil})
-          degraded-relay (relay-pool/project-light-state-liveness state {:mesh-open-peers 0
-                                                                         :relay-fallback-active? true
-                                                                         :connection-error "webrtc-ice-failed"})
+          live-mesh (browser/project-light-state-liveness state {:mesh-open-peers 2
+                                                                 :relay-fallback-active? false
+                                                                 :connection-error nil})
+          degraded-relay (browser/project-light-state-liveness state {:mesh-open-peers 0
+                                                                      :relay-fallback-active? true
+                                                                      :connection-error "webrtc-ice-failed"})
           st-mesh (:payload (first (second (hub-ops/exec-status live-mesh))))
           st-relay (:payload (first (second (hub-ops/exec-status degraded-relay))))]
       (is (true? (get st-mesh "connected")))
@@ -575,8 +573,8 @@
     {:pid pid
      :sign (fn [ptr]
              (let [full-ptr (assoc ptr :author-pubkey pid)
-                   canon (state-root/canonical-config-pointer-map full-ptr)
-                   pbytes (crypto/canonical-signing-bytes (state-root/canonical-config-pointer-signing-payload canon))
+                   canon (deploy/canonical-config-pointer-map full-ptr)
+                   pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
                    pf (:proof (principal/sign-principal-proof
                                {:signer-alg :mldsa65
                                 :signer-pk (:public-key kp)
@@ -593,8 +591,8 @@
                {:seq 1
                 :target-version "0.23.22"
                 :light-node-cid (deploy/sha256-hex (fressian/utf8->bytes "bundle"))})
-          v-empty (state-root/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
-          v-trusted (state-root/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
+          v-empty (deploy/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
+          v-trusted (deploy/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
       (is (false? (:ok? v-empty)) "Empty :trusted-deploy-authorities MUST fail closed")
       (is (= :no-trusted-deploy-authorities (:error v-empty)))
       (is (true? (:ok? v-trusted)))))
@@ -608,43 +606,43 @@
                 :target-version "0.23.22"
                 :light-node-cid target-cid
                 :artifact-size-bytes (* 2 1024 1024)})
-          st0 (state-root/init-light-updater-state {:node-id "light-1"
-                                                    :artifact-role :light-node
-                                                    :deploy-channel :canary
-                                                    :current-version "0.23.21"
-                                                    :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
-                                                    :trusted-deploy-authorities #{(:pid signer)}})
+          st0 (deploy/init-light-updater-state {:node-id "light-1"
+                                                :artifact-role :light-node
+                                                :deploy-channel :canary
+                                                :current-version "0.23.21"
+                                                :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
+                                                :trusted-deploy-authorities #{(:pid signer)}})
           ;; 1. Pointer seen while mesh connected -> :fetching-mesh with chunked BIP-017a params
-          [st1 effs1] (state-root/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                :pointer ptr
-                                                                :mesh-connected? true
-                                                                :generation 1})
-          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
-          ;; 2. Poll tick while :fetching-mesh MUST be suppressed (zero generation livelock!)
-          [st1-poll effs1-poll] (state-root/reduce-light-update-tick st1 {:type :poll-tick :generation (:generation st1)})
-          ;; 3. Mesh fetch fails (e.g. probe timeout / :mesh-cid-mismatch) -> counted fallback to :fetching-https
-          [st2 effs2] (state-root/reduce-light-update-tick st1-poll {:type :mesh-fetch-failed
-                                                                     :reason :mesh-cid-mismatch
-                                                                     :generation (:generation st1-poll)})
-          ;; 4. HTTPS blob succeeds -> :health-checking -> fails -> LKG rollback + CID quarantine
-          [st3 _] (state-root/reduce-light-update-tick st2 {:type :blob-fetched
-                                                            :bytes payload
-                                                            :generation (:generation st2)})
-          [st4 effs4] (state-root/reduce-light-update-tick st3 {:type :health-check-result
-                                                                :healthy? false
-                                                                :generation (:generation st3)})
-          ;; 5. Re-seeing quarantined CID is refused (zero boot-loop)
-          [st5 effs5] (state-root/reduce-light-update-tick (assoc st4 :phase :watching)
-                                                           {:type :pointer-seen
+          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
                                                             :pointer ptr
                                                             :mesh-connected? true
-                                                            :generation (:generation st4)})]
+                                                            :generation 1})
+          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
+          ;; 2. Poll tick while :fetching-mesh MUST be suppressed (zero generation livelock!)
+          [st1-poll effs1-poll] (deploy/reduce-light-update-tick st1 {:type :poll-tick :generation (:generation st1)})
+          ;; 3. Mesh fetch fails (e.g. probe timeout / :mesh-cid-mismatch) -> counted fallback to :fetching-https
+          [st2 effs2] (deploy/reduce-light-update-tick st1-poll {:type :mesh-fetch-failed
+                                                                 :reason :mesh-cid-mismatch
+                                                                 :generation (:generation st1-poll)})
+          ;; 4. HTTPS blob succeeds -> :health-checking -> fails -> LKG rollback + CID quarantine
+          [st3 _] (deploy/reduce-light-update-tick st2 {:type :blob-fetched
+                                                        :bytes payload
+                                                        :generation (:generation st2)})
+          [st4 effs4] (deploy/reduce-light-update-tick st3 {:type :health-check-result
+                                                            :healthy? false
+                                                            :generation (:generation st3)})
+          ;; 5. Re-seeing quarantined CID is refused (zero boot-loop)
+          [st5 effs5] (deploy/reduce-light-update-tick (assoc st4 :phase :watching)
+                                                       {:type :pointer-seen
+                                                        :pointer ptr
+                                                        :mesh-connected? true
+                                                        :generation (:generation st4)})]
       (is (= :fetching-mesh (:phase st1)))
       (is (some? mesh-eff))
       (is (<= (:chunk-size-bytes mesh-eff) 262144) "Chunk size must respect WebRTC SCTP 256 KiB cap")
       (is (<= 2500 (:probe-timeout-ms mesh-eff) 3000))
       (is (= 5000 (:chunk-timeout-ms mesh-eff)))
-      (is (= (state-root/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff)))
+      (is (= (deploy/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff)))
 
       ;; Livelock guard
       (is (= (:generation st1) (:generation st1-poll)) "Poll during active fetch must NOT bump generation")
@@ -653,7 +651,7 @@
 
       ;; HTTPS fallback
       (is (= :fetching-https (:phase st2)))
-      (is (= 1 (-> st2 :diagnostics :auto-update-mesh-fallback)))
+      (is (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback])))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-update-mesh-fallback (:reason %))) effs2))
       (is (some #(= :fetch-bundle-blob (:op %)) effs2))
 
@@ -676,30 +674,30 @@
                 :target-version "0.23.23"
                 :light-node-cid target-cid
                 :artifact-size-bytes payload-len})
-          st0 (state-root/init-light-updater-state {:node-id "light-mesh-5a"
-                                                    :artifact-role :light-node
-                                                    :deploy-channel :canary
-                                                    :current-version "0.23.21"
-                                                    :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
-                                                    :trusted-deploy-authorities #{(:pid signer)}})
-          [st1 effs1] (state-root/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                :pointer ptr
-                                                                :mesh-connected? true
-                                                                :generation 1})
+          st0 (deploy/init-light-updater-state {:node-id "light-mesh-5a"
+                                                :artifact-role :light-node
+                                                :deploy-channel :canary
+                                                :current-version "0.23.21"
+                                                :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
+                                                :trusted-deploy-authorities #{(:pid signer)}})
+          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
+                                                            :pointer ptr
+                                                            :mesh-connected? true
+                                                            :generation 1})
           mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
           ;; Execute pure multi-chunk request/serve/reassemble loop over mock mesh peer
-          loop-res (loop [asm (state-root/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
-                          req (state-root/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
+          loop-res (loop [asm (deploy/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
+                          req (deploy/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
                           chunks-served 0]
-                     (let [srv-resp (state-root/serve-mesh-blob-chunk payload req)
-                           step (state-root/reduce-mesh-chunk-response asm srv-resp)]
+                     (let [srv-resp (deploy/serve-mesh-blob-chunk payload req)
+                           step (deploy/reduce-mesh-chunk-response asm srv-resp)]
                        (if (:done? step)
                          (assoc step :chunks-served (inc chunks-served))
                          (recur (:state step) (:next-req step) (inc chunks-served)))))
-          [st2 effs2] (state-root/reduce-light-update-tick st1 {:type :blob-fetched
-                                                                :cid target-cid
-                                                                :bytes (:bytes loop-res)
-                                                                :generation (:generation st1)})]
+          [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :blob-fetched
+                                                            :cid target-cid
+                                                            :bytes (:bytes loop-res)
+                                                            :generation (:generation st1)})]
       (is (= :fetching-mesh (:phase st1)))
       (is (true? (:ok? loop-res)))
       (is (= 3 (:chunks-served loop-res)) "400+ KiB blob must be fetched in 3 chunks <= 192 KiB each")
@@ -713,11 +711,11 @@
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
           target-cid (deploy/sha256-hex payload)
-          req (state-root/build-mesh-chunk-request target-cid 0 state-root/default-mesh-chunk-size-bytes "req-miss")
-          miss-resp (state-root/serve-mesh-blob-chunk nil req)
-          miss-step (state-root/reduce-mesh-chunk-response (state-root/init-mesh-chunk-assembly target-cid) miss-resp)
-          bad-resp (state-root/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
-          bad-step (state-root/reduce-mesh-chunk-response (state-root/init-mesh-chunk-assembly target-cid) bad-resp)]
+          req (deploy/build-mesh-chunk-request target-cid 0 state-root/default-mesh-chunk-size-bytes "req-miss")
+          miss-resp (deploy/serve-mesh-blob-chunk nil req)
+          miss-step (deploy/reduce-mesh-chunk-response (deploy/init-mesh-chunk-assembly target-cid) miss-resp)
+          bad-resp (deploy/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
+          bad-step (deploy/reduce-mesh-chunk-response (deploy/init-mesh-chunk-assembly target-cid) bad-resp)]
       (is (false? (:ok? miss-resp)))
       (is (= :not-found (:error miss-resp)))
       (is (true? (:done? miss-step)))
@@ -726,24 +724,24 @@
       (is (false? (:ok? bad-step)))
       (is (= :mesh-cid-mismatch (:error bad-step)))))
 
-  (testing "Gate 5(a) exact return-map shape of state-root/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
+  (testing "Gate 5(a) exact return-map shape of deploy/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
     (let [chunk-sz 64
           payload (fressian/utf8->bytes (apply str (repeat 150 "Z")))
           target-cid (deploy/sha256-hex payload)
-          asm0 (state-root/init-mesh-chunk-assembly target-cid chunk-sz)
-          req0 (state-root/build-mesh-chunk-request target-cid 0 chunk-sz "shape-0")
-          step0 (state-root/reduce-mesh-chunk-response asm0 (state-root/serve-mesh-blob-chunk payload req0))
-          step1 (state-root/reduce-mesh-chunk-response (:state step0) (state-root/serve-mesh-blob-chunk payload (:next-req step0)))
-          step2 (state-root/reduce-mesh-chunk-response (:state step1) (state-root/serve-mesh-blob-chunk payload (:next-req step1)))
-          err-step (state-root/reduce-mesh-chunk-response asm0 (state-root/serve-mesh-blob-chunk nil req0))]
+          asm0 (deploy/init-mesh-chunk-assembly target-cid chunk-sz)
+          req0 (deploy/build-mesh-chunk-request target-cid 0 chunk-sz "shape-0")
+          step0 (deploy/reduce-mesh-chunk-response asm0 (deploy/serve-mesh-blob-chunk payload req0))
+          step1 (deploy/reduce-mesh-chunk-response (:state step0) (deploy/serve-mesh-blob-chunk payload (:next-req step0)))
+          step2 (deploy/reduce-mesh-chunk-response (:state step1) (deploy/serve-mesh-blob-chunk payload (:next-req step1)))
+          err-step (deploy/reduce-mesh-chunk-response asm0 (deploy/serve-mesh-blob-chunk nil req0))]
       (is (false? (:done? step0)))
       (is (true? (:ok? step0)))
       (is (nil? (:status step0)) "reduce-mesh-chunk-response uses :done?/:ok?, never :status")
       (is (map? (:state step0)))
-      (is (= 64 (-> step0 :next-req :offset)))
-      (is (= 64 (-> step0 :next-req :length)))
+      (is (= 64 (get-in step0 [:next-req :offset])))
+      (is (= 64 (get-in step0 [:next-req :length])))
       (is (false? (:done? step1)))
-      (is (= 128 (-> step1 :next-req :offset)))
+      (is (= 128 (get-in step1 [:next-req :offset])))
       (is (true? (:done? step2)))
       (is (true? (:ok? step2)))
       (is (= target-cid (deploy/sha256-hex (:bytes step2))))
@@ -766,23 +764,23 @@
                     {:seq 3
                      :target-version "0.23.23"
                      :light-node-cid good-cid})
-          st0 (state-root/init-light-updater-state {:node-id "light-rollback-recovery"
-                                                    :artifact-role :light-node
-                                                    :deploy-channel :canary
-                                                    :current-version "0.23.21"
-                                                    :current-cid old-cid
-                                                    :trusted-deploy-authorities #{(:pid signer)}})
-          [st1 _] (state-root/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-bad :generation (:generation st0)})
-          [st2 _] (state-root/reduce-light-update-tick st1 {:type :blob-fetched :cid bad-cid :bytes bad-bytes :generation (:generation st1)})
-          [st-rb effs-rb] (state-root/reduce-light-update-tick st2 {:type :health-check-result :healthy? false :generation (:generation st2)})
+          st0 (deploy/init-light-updater-state {:node-id "light-rollback-recovery"
+                                                :artifact-role :light-node
+                                                :deploy-channel :canary
+                                                :current-version "0.23.21"
+                                                :current-cid old-cid
+                                                :trusted-deploy-authorities #{(:pid signer)}})
+          [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-bad :generation (:generation st0)})
+          [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetched :cid bad-cid :bytes bad-bytes :generation (:generation st1)})
+          [st-rb effs-rb] (deploy/reduce-light-update-tick st2 {:type :health-check-result :healthy? false :generation (:generation st2)})
           ;; Poll tick right after rollback must NOT be suppressed
-          [st-poll effs-poll] (state-root/reduce-light-update-tick st-rb {:type :poll-tick})
+          [st-poll effs-poll] (deploy/reduce-light-update-tick st-rb {:type :poll-tick})
           ;; Re-seeing quarantined bad CID A must emit :light-update-quarantined-cid
-          [st-q effs-q] (state-root/reduce-light-update-tick st-poll {:type :pointer-seen :pointer ptr-bad :generation (:generation st-poll)})
+          [st-q effs-q] (deploy/reduce-light-update-tick st-poll {:type :pointer-seen :pointer ptr-bad :generation (:generation st-poll)})
           ;; Seeing fixed CID B must transition out of :watching and apply cleanly
-          [st-b1 effs-b1] (state-root/reduce-light-update-tick st-q {:type :pointer-seen :pointer ptr-good :generation (:generation st-q)})
-          [st-b2 effs-b2] (state-root/reduce-light-update-tick st-b1 {:type :blob-fetched :cid good-cid :bytes good-bytes :generation (:generation st-b1)})
-          [st-b3 _] (state-root/reduce-light-update-tick st-b2 {:type :health-check-result :healthy? true :generation (:generation st-b2)})]
+          [st-b1 effs-b1] (deploy/reduce-light-update-tick st-q {:type :pointer-seen :pointer ptr-good :generation (:generation st-q)})
+          [st-b2 effs-b2] (deploy/reduce-light-update-tick st-b1 {:type :blob-fetched :cid good-cid :bytes good-bytes :generation (:generation st-b1)})
+          [st-b3 _] (deploy/reduce-light-update-tick st-b2 {:type :health-check-result :healthy? true :generation (:generation st-b2)})]
       (is (= :watching (:phase st-rb)) "Rollback must return :phase to :watching so future updates are never wedged")
       (is (= bad-cid (:last-rollback-cid st-rb)))
       (is (= 1 (:rollback-count st-rb)))
@@ -876,11 +874,11 @@
 ;;        --trusted-dac-anchors Explicit Clearance, & artifact-get --out
 ;; =============================================================================
 
-(defspec ^{:doc "Row 3 Property: Every entry in bitecho.config.flags/flag-registry has valid schema and is present in schema/known-command-flags."}
+(defspec ^{:doc "Row 3 Property: Every entry in bitecho.config.flags/flag-registry has valid schema and is present in cli/known-command-flags."}
   prop-row3-flag-registry-schema-and-parity 30
   (prop/for-all [idx (gen/choose 0 (dec (count flags/flag-registry)))]
                 (let [spec (nth flags/flag-registry idx)
-                      known-set (set schema/known-command-flags)]
+                      known-set (set cli/known-command-flags)]
                   (and (string? (:flag spec))
                        (str/starts-with? (:flag spec) "--")
                        (keyword? (:config-key spec))
@@ -1243,7 +1241,7 @@
         (is (true? (get-in st-on ["security_flags" "peer_devops_admin_enabled"])))))
     (testing "N4 (Simon Decision 2): --envelope-v2-emit is removed from registry/CLI and rejected fail-closed; maybe-upgrade-command-envelopes is unconditional"
       (is (nil? (get reg "--envelope-v2-emit")))
-      (is (not (some #{"--envelope-v2-emit"} schema/known-command-flags)))
+      (is (not (some #{"--envelope-v2-emit"} cli/known-command-flags)))
       (let [r-false (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"])
             r-bare (flags/parse-envelope-v2-flags ["--envelope-v2-emit"])
             upgraded (hub-dispatch/maybe-upgrade-command-envelopes
@@ -1792,7 +1790,7 @@
           ;; Verify stale generation callback is ignored without mutating state
                       [st-stale stale-effs] (lock-core/transition-lock st0 {:type :create-exclusive-ok :generation 1 :now-ms 100})
                       stale-ok? (and (= :unlocked (:role st-stale))
-                                     (= 1 (-> st-stale :diagnostics :stale-lock-callback))
+                                     (= 1 (get-in st-stale [:diagnostics :stale-lock-callback]))
                                      (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-lock-callback (:reason %))) stale-effs))
                       [st1 eff1] (lock-core/transition-lock st-stale {:type :acquire-requested :now-ms 200})
                       gen1 (:generation st1)
@@ -1821,8 +1819,8 @@
                                rej (first (filter #(= :reject-duplicate (:op %)) eff2))]
                            (and (= :rejected (:role st2))
                                 (not (some #(= :activate-leader (:op %)) eff2))
-                                (= :duplicate-instance (-> rej :error :error))
-                                (= 1 (-> st2 :diagnostics :duplicate-serve-instance-rejected))
+                                (= :duplicate-instance (get-in rej [:error :error]))
+                                (= 1 (get-in st2 [:diagnostics :duplicate-serve-instance-rejected]))
                                 (some #(and (= :fx/diagnose (:fx/type %))
                                             (= :duplicate-serve-instance-rejected (:reason %)))
                                       eff2)))
@@ -1841,7 +1839,7 @@
                            (and reclaim-eff?
                                 (= :single (:role st3))
                                 (true? (:reclaimed-stale-lock? st3))
-                                (= 1 (-> st3 :diagnostics :stale-serve-lock-reclaimed))
+                                (= 1 (get-in st3 [:diagnostics :stale-serve-lock-reclaimed]))
                                 (some #(= :activate-leader (:op %)) eff3)
                                 (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-serve-lock-reclaimed (:reason %))) eff3)))
 
@@ -1909,7 +1907,7 @@
                        (= :unlocked (:role t1-s3))
                        (= :leader (:role t2-s3))
                        (> (:generation t2-s3) (:generation t2-s2))
-                       (= 1 (-> t2-s3 :diagnostics :browser-tab-leader-handoff))
+                       (= 1 (get-in t2-s3 [:diagnostics :browser-tab-leader-handoff]))
                        (some #(and (= :fx/diagnose (:fx/type %)) (= :browser-tab-leader-handoff (:reason %))) t2-e3)
                        (some #(= :activate-leader (:op %)) t2-e3)))))
 
@@ -1931,20 +1929,20 @@
                                                                 :pid-alive-fn (constantly false)})]
          (try
            (is (true? (:ok? acq1)))
-           (is (= :single (-> acq1 :lock-state :role)))
+           (is (= :single (get-in acq1 [:lock-state :role])))
            (is (false? (:ok? dup)))
-           (is (= :duplicate-instance (-> dup :canonical-error :error)))
-           (is (= :duplicate-serve-instance-rejected (-> dup :diagnose :reason)))
+           (is (= :duplicate-instance (get-in dup [:canonical-error :error])))
+           (is (= :duplicate-serve-instance-rejected (get-in dup [:diagnose :reason])))
            (is (= "{\"port\":5020,\"pid\":11111}" (slurp ctrl-file)))
            (is (true? (:ok? reclaim)))
            (is (true? (:reclaimed-stale-lock? reclaim)))
            (is (= 11111 (:stale-pid reclaim)))
            (is (some #(= :stale-serve-lock-reclaimed (:reason %)) (:effects reclaim)))
            ;; Wrong token must not unlink owner's lock
-           (jvm-shell/release-serve-lock! dir-path 33333 "wrong-token")
+           (shell-light/release-serve-lock! dir-path 33333 "wrong-token")
            (is (.exists (io/file dir-path "serve.lock")))
            ;; Matching PID + token unlinks cleanly
-           (jvm-shell/release-serve-lock! dir-path 33333 "tok-reclaim-3")
+           (shell-light/release-serve-lock! dir-path 33333 "tok-reclaim-3")
            (is (not (.exists (io/file dir-path "serve.lock"))))
            (finally
              (doseq [f (reverse (file-seq (io/file dir-path)))]
@@ -2349,7 +2347,7 @@
                        (= observed-hwm (:tx-seq s-stale))
                        (= 1 (count q-diags))
                        (= "sess-stale" (:session-id (first q-diags)))
-                       (= 1 (-> st :diagnostics :session-rollback-quarantined))
+                       (= 1 (get-in st [:diagnostics :session-rollback-quarantined]))
                        (= "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                           (get-in st [:petnames "alice"]))
                        (not (contains? st :connected?))
@@ -2492,7 +2490,7 @@
              strict-policy (assoc strict-base :subnet/genesis-policy-cid (subnet/policy-cid strict-base))
              inst (:instance (subnet/init-subnet-instance strict-policy))
              rt {:subnet-atom (atom inst)
-                 :shell-atom (atom (core-infra/init-shell-state :test-infra))
+                 :shell-atom (atom (shell-infra/init-shell-state :test-infra))
                  :state-dir (.getAbsolutePath temp-dir)
                  :default-sender nil
                  :diagnostics-atom (atom {})}
@@ -2587,7 +2585,7 @@
          (is (= 1 @pointer-called))
          (is (false? (:ok? res-503)))
          (is (= :storage-publish-failed (:error res-503)))
-         (is (= 4 (-> res-503 :state :backup-seq)))
+         (is (= 4 (get-in res-503 [:state :backup-seq])))
          (is (some #(= :backup-publish-failed (:reason %)) (:effects res-503))))
        ;; F3: Garbage bytes in state.fressian must not crash and must emit :local-state-corrupt-fallback
        (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-stagec-corrupt-" (into-array FileAttribute [])))
@@ -2659,9 +2657,9 @@
           merged (backup/merge-restored-state {} restored-payload js-keywordized-hwm)
           s1 (get-in merged [:state :sessions "sess-s1-healthy"])
           s2 (get-in merged [:state :sessions "sess-s2-stale"])]
-      (is (= 1 (-> merged :summary :quarantined-sessions)))
-      (is (= 1 (-> merged :summary :healthy-sessions)))
-      (is (= ["sess-s2-stale"] (-> merged :summary :quarantined-session-ids)))
+      (is (= 1 (get-in merged [:summary :quarantined-sessions])))
+      (is (= 1 (get-in merged [:summary :healthy-sessions])))
+      (is (= ["sess-s2-stale"] (get-in merged [:summary :quarantined-session-ids])))
       (is (true? (:quarantined? s2)))
       (is (true? (:rekey-required? s2)))
       (is (true? (:tx-tainted? s2)))
@@ -2675,7 +2673,7 @@
           raw-json-hwm {"sess-s2-stale" {"local_tx_seq" 9}}
           merged (backup/merge-restored-state {} restored-payload raw-json-hwm)
           s2 (get-in merged [:state :sessions "sess-s2-stale"])]
-      (is (= 1 (-> merged :summary :quarantined-sessions)))
+      (is (= 1 (get-in merged [:summary :quarantined-sessions])))
       (is (true? (:quarantined? s2)))
       (is (true? (:rekey-required? s2)))
       (is (= 9 (:tx-seq s2))))))

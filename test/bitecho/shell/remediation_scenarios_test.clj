@@ -2,7 +2,6 @@
   "Canonical domain test suite: JVM remediation, publishing, autosync/p2p ack, and artifact publishing integration scenarios."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -23,12 +22,10 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as bootstrap-codec]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.upnp :as upnp]
@@ -147,8 +144,8 @@
 
 (deftest test-scenario-s1-p2p-answer-candidate-fallback-and-persistence
   (testing "Responder handles p2p-offer, persists state, restores, and answers with identical candidate"
-    (let [alice-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
-          bob-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [alice-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -219,7 +216,7 @@
   (prop/for-all [cand (gen/elements ["connect://ns1.bitecho.org:443"
                                      "connect://nexus.ingress.bitecho.org:443"
                                      "udp://35.212.129.138:5010"])]
-                (let [id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+                (let [id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
                       peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
                       sid (hub-msg/compute-session-id (or (:pubkey-hex id) (:pubkey id)) peer-pk "test-eph")
                       st (-> (hub-pers/init-light-state id {})
@@ -305,8 +302,8 @@
 
 (deftest test-scenario-s3-cross-subnet-relay-and-early-sealed-buffering
   (testing "Rendezvous across global and devnet.bitecho.org over reduce-relay with out-of-order sealed message"
-    (let [alice-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
-          bob-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [alice-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -365,7 +362,7 @@
           ;; 6. OUT-OF-ORDER TEST: Deliver msg-env (seq 1) to Bob BEFORE reveal-env
           bob-msg-early (hub-dispatch/handle-wire-payload st-bob msg-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           st-bob (:state bob-msg-early)
-          _ (is (= 1 (-> st-bob :diagnostics :early-sealed-message-buffered))
+          _ (is (= 1 (get-in st-bob [:diagnostics :early-sealed-message-buffered]))
                 "Early sealed message MUST be buffered when session is not open yet")
           _ (is (= 1 (count (get-in st-bob [:early-sealed-messages sid])))
                 "Buffered message MUST reside in :early-sealed-messages")
@@ -392,11 +389,11 @@
 
 (deftest test-scenario-s4-now-ms-injection-and-offline-shuttle
   (testing "now_ms injection on export-poll passes relay verification"
-    (let [id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {})
-          cli-map (jvm-shell/build-one-shot-cmd-map "export-poll" [])
+          cli-map (light-shell/build-one-shot-cmd-map "export-poll" [])
           _ (is (pos? (get cli-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-poll")
-          ack-map (jvm-shell/build-one-shot-cmd-map "export-ack" ["--seq" "5"])
+          ack-map (light-shell/build-one-shot-cmd-map "export-ack" ["--seq" "5"])
           _ (is (pos? (get ack-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-ack")
           now (get cli-map "now_ms")
           res (hub-dispatch/handle-command st cli-map (:privkey-bytes id))
@@ -407,7 +404,7 @@
 
   (testing "export-offer executes offline by default without dialing network"
     (let [tmp-dir (str (env2-h/make-tmp-dir!))
-          _id (jvm-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
+          _id (light-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           start-t (System/currentTimeMillis)
           fix (ensure-bootstrap-fixtures!)
@@ -490,7 +487,7 @@
   (testing "F-P0-2: 16 concurrent threads executing /ctl commands maintain strict serialization"
     (let [tmp-dir (str (env2-h/make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
-          id (jvm-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (hub-pers/init-light-state id {}))
           conn-atom (atom {:phase :disconnected})
           cmd-lock (Object.)
@@ -563,7 +560,7 @@
     (let [tmp-file (File/createTempFile "bitecho-cmd-" ".jsonl")]
       (try
         (spit tmp-file "{\"cmd\":\"status\"}{\"cmd\":\"identity\"}")
-        (let [res (jvm-shell/read-new-cmd-file-lines! (.getAbsolutePath tmp-file) 0)]
+        (let [res (light-shell/read-new-cmd-file-lines! (.getAbsolutePath tmp-file) 0)]
           (is (= 2 (count (:lines res))))
           (is (= "{\"cmd\":\"status\"}" (first (:lines res))))
           (is (= "{\"cmd\":\"identity\"}" (second (:lines res))))
@@ -574,7 +571,7 @@
   (testing "Concurrent ctl wait --peek never steals events from blocking ctl wait"
     (let [tmp-dir (str (env2-h/make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
-          id (jvm-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (-> (hub-pers/init-light-state id {})
                             (assoc :event-queue [{"event" "message-received" "seq" 1 "event_id" 1}])))
           cmd-lock (Object.)
@@ -679,7 +676,7 @@
   "Predicate to detect gossip network envelopes (including Gate G-A :v 2 envelopes)."
   [env]
   (or (= :receive-gossip (:type env))
-      (= :receive-gossip (-> env :event :type))
+      (= :receive-gossip (get-in env [:event :type]))
       (and (map? env) (= 2 (:v env)))))
 
 ;; =============================================================================
@@ -689,7 +686,7 @@
 (deftest test-scenario-s9-handle-serve-line-state-commit-and-sequential-p2p-dial
   (testing "handle-serve-line! commits state via swap! before any downstream side-effect"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :economy-enabled? false}))
           state-file (io/file tmp-dir "state.fressian")
           p2p-peers-atom (atom {})
@@ -713,7 +710,7 @@
 
   (testing "dial-p2p-peer! sequential candidate dialing closes failed client-node"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           sid "test-session-s9"
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           state-atom (atom (-> (hub-pers/init-light-state id {})
@@ -737,8 +734,8 @@
 (deftest test-scenario-s10-relay-poll-ingest-ordering-and-no-poll-escape-hatch
   (testing "poll-and-ingest-relay-once! follows ingest -> save -> ack ordering"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
-          sender-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {:subscribed-subnets #{"chat/simon-nexus-axiom"}}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)
@@ -761,7 +758,7 @@
                         (reset! ack-called? true)
                         (reset! state-saved-before-ack? (.exists state-file))
                         true)]
-      (with-redefs [light-shell/save-light-state-async! (fn [sf st] (jvm-shell/save-light-state! sf st))
+      (with-redefs [light-shell/save-light-state-async! (fn [sf st] (light-shell/save-light-state! sf st))
                     light-shell/poll-relay-envelopes! (fn [relay-url pubkey privkey-bytes poll-opts]
                                                         (mock-poll-fn relay-url pubkey privkey-bytes poll-opts))
                     light-shell/ack-relay-envelopes! (fn [relay-url pubkey privkey-bytes since-seq ack-opts]
@@ -778,7 +775,7 @@
 
   (testing "poll-and-ingest-relay-once! with peek? does not mutate or save state"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           state-atom (atom (hub-pers/init-light-state id {}))
           state-file (io/file tmp-dir "state.fressian")
           ack-called? (atom false)]
@@ -812,8 +809,8 @@
   (testing "One-shot offer -> accept -> send -> inbox across separate state.fressian round-trips"
     (let [tmp-alice (env2-h/make-tmp-dir!)
           tmp-bob (env2-h/make-tmp-dir!)
-          alice-id (jvm-shell/load-or-create-light-identity! (str tmp-alice) {:ephemeral-keystore? true})
-          bob-id (jvm-shell/load-or-create-light-identity! (str tmp-bob) {:ephemeral-keystore? true})
+          alice-id (light-shell/load-or-create-light-identity! (str tmp-alice) {:ephemeral-keystore? true})
+          bob-id (light-shell/load-or-create-light-identity! (str tmp-bob) {:ephemeral-keystore? true})
           _alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -877,7 +874,7 @@
             msg-env (first (filter gossip-env? (:net-envelopes send-res)))
             _ (is (some? msg-env) "Alice must emit message envelope")
             bob-rx-res (hub-dispatch/handle-wire-payload bob-st1 msg-env bob-priv)
-            bob-inbox (-> bob-rx-res :state :inbox)]
+            bob-inbox (get-in bob-rx-res [:state :inbox])]
         (is (seq bob-inbox) "Bob must receive message in inbox")
         (is (= "Secret stateless continuity payload" (:text (first bob-inbox))))))))
 
@@ -888,7 +885,7 @@
 (deftest test-scenario-s12-inbox-peek-and-dual-key-broadcast-normalization
   (testing "inbox --peek performs non-destructive read without draining messages"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           initial-st (-> (hub-pers/init-light-state id {})
                          (assoc :inbox [{:session-id "s1" :sender "peer1" :text "msg1" :msg-seq 1}])
                          (assoc :broadcast-inbox [{:msg-id "b1" :sender "peer2" :text "bcast1" :subnet-id "devnet"}]))
@@ -896,30 +893,30 @@
       (is (true? (get-in peek-res [:response "ok"])))
       (is (= 1 (count (get-in peek-res [:response "messages"]))))
       (is (= 1 (count (get-in peek-res [:response "broadcasts"]))))
-      (is (= 1 (count (-> peek-res :state :inbox))) "Inbox MUST NOT be drained when peek? is true")
-      (is (= 1 (count (-> peek-res :state :broadcast-inbox))) "Broadcast inbox MUST NOT be drained when peek? is true")
+      (is (= 1 (count (get-in peek-res [:state :inbox]))) "Inbox MUST NOT be drained when peek? is true")
+      (is (= 1 (count (get-in peek-res [:state :broadcast-inbox]))) "Broadcast inbox MUST NOT be drained when peek? is true")
 
       ;; When peek is false, messages are drained
       (let [drain-res (hub-dispatch/handle-command initial-st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
-        (is (= 0 (count (-> drain-res :state :inbox))))
-        (is (= 0 (count (-> drain-res :state :broadcast-inbox)))))))
+        (is (= 0 (count (get-in drain-res [:state :inbox]))))
+        (is (= 0 (count (get-in drain-res [:state :broadcast-inbox])))))))
 
   (testing "inbox selective subnet draining only drains specified subnet"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {})
                  (assoc :broadcast-inbox [{:msg-id "b1" :text "alpha" :subnet-id "chat/alpha" :subnet_id "chat/alpha"}
                                           {:msg-id "b2" :text "beta" :subnet-id "chat/beta" :subnet_id "chat/beta"}]))
           res (hub-dispatch/handle-command st {"cmd" "inbox" "subnet_id" "chat/alpha"} (:privkey-bytes id))]
       (is (= 1 (count (get-in res [:response "broadcasts"]))))
       (is (= "alpha" (:text (first (get-in res [:response "broadcasts"])))))
-      (is (= 1 (count (-> res :state :broadcast-inbox))) "Only chat/alpha should be drained")
-      (is (= "beta" (:text (first (-> res :state :broadcast-inbox)))) "chat/beta remains in inbox")))
+      (is (= 1 (count (get-in res [:state :broadcast-inbox]))) "Only chat/alpha should be drained")
+      (is (= "beta" (:text (first (get-in res [:state :broadcast-inbox])))) "chat/beta remains in inbox")))
 
   (testing "handle-wire-broadcast accepts string keys and normalizes dual snake/kebab keys"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
-          sender-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           sender-pub (or (:pubkey-hex sender-id) (:pubkey sender-id))
           sub-id "chat/simon-nexus-axiom"
           seq-num 1
@@ -935,7 +932,7 @@
                     "signature" sig}
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-msg/handle-wire-broadcast st wire-map)
-          bcast (first (-> res :state :broadcast-inbox))]
+          bcast (first (get-in res [:state :broadcast-inbox]))]
       (is (some? bcast))
       (is (= msg-id (:msg-id bcast)))
       (is (= msg-id (:msg_id bcast)))
@@ -1002,8 +999,8 @@
 
   (testing "handle-wire-payload filters out unsubscribed subnets"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
-          sender-id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          sender-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           sender-pub (or (:pubkey-hex sender-id) (:pubkey sender-id))
           sig (basalt/bytes->hex (crypto/sign (:privkey-bytes sender-id) (fressian/utf8->bytes "filtered-sub-test")))
           bcast-unsub {:bitecho/type :broadcast
@@ -1016,18 +1013,18 @@
           wire-bytes (fressian/encode-wire bcast-unsub)
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-dispatch/handle-wire-payload st wire-bytes (:privkey-bytes id))]
-      (is (empty? (-> res :state :broadcast-inbox))
+      (is (empty? (get-in res [:state :broadcast-inbox]))
           "Broadcast on unsubscribed subnet MUST NOT be accepted into broadcast inbox")))
 
   (testing "subscribe-subnets verb adds new subnets to subscription set"
     (let [tmp-dir (env2-h/make-tmp-dir!)
-          id (jvm-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
+          id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
       (is (true? (get-in res [:response "ok"])))
-      (is (contains? (-> res :state :subscribed-subnets) "chat/alpha"))
-      (is (contains? (-> res :state :subscribed-subnets) "chat/beta"))
-      (is (contains? (-> res :state :subscribed-subnets) "chat/simon-nexus-axiom")))))
+      (is (contains? (get-in res [:state :subscribed-subnets]) "chat/alpha"))
+      (is (contains? (get-in res [:state :subscribed-subnets]) "chat/beta"))
+      (is (contains? (get-in res [:state :subscribed-subnets]) "chat/simon-nexus-axiom")))))
 
 ;; =============================================================================
 ;; Scenario S14: Flag-Before-Verb CLI Parsing and Help Mode Isolation
@@ -1049,7 +1046,7 @@
       (is (true? (or (:help cli-res) (get cli-res "help"))))
       (is (pos? (count (or (:verbs cli-res) (get cli-res "verbs")))))
       (is (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "serve"))
-      (is (contains? (set schema/supported-cli-verbs) "subscribe-subnets"))
+      (is (contains? (set cli/supported-cli-verbs) "subscribe-subnets"))
       (is (= (count cli/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags")))))
       (is (not (.exists non-existent-dir)) "Help mode MUST NOT create state directory on disk")))
 
@@ -1097,17 +1094,17 @@
   prop-inbox-peek-non-destructive-invariant 50
   (prop/for-all [num-msgs (gen/choose 1 10)
                  num-bcasts (gen/choose 1 10)]
-                (let [id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+                (let [id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
                       inbox-items (vec (map (fn [i] {:session-id (str "s" i) :sender "alice" :text (str "msg" i) :msg-seq i}) (range num-msgs)))
                       bcast-items (vec (map (fn [i] {:msg-id (str "b" i) :msg_id (str "b" i) :sender "bob" :text (str "bcast" i) :subnet-id "devnet"}) (range num-bcasts)))
                       st (-> (hub-pers/init-light-state id {})
                              (assoc :inbox inbox-items :broadcast-inbox bcast-items))
                       peek-res (hub-dispatch/handle-command st {"cmd" "inbox" "peek" true} (:privkey-bytes id))
                       drain-res (hub-dispatch/handle-command st {"cmd" "inbox" "peek" false} (:privkey-bytes id))]
-                  (and (= (count (-> peek-res :state :inbox)) num-msgs)
-                       (= (count (-> peek-res :state :broadcast-inbox)) num-bcasts)
-                       (= (count (-> drain-res :state :inbox)) 0)
-                       (= (count (-> drain-res :state :broadcast-inbox)) 0)))))
+                  (and (= (count (get-in peek-res [:state :inbox])) num-msgs)
+                       (= (count (get-in peek-res [:state :broadcast-inbox])) num-bcasts)
+                       (= (count (get-in drain-res [:state :inbox])) 0)
+                       (= (count (get-in drain-res [:state :broadcast-inbox])) 0)))))
 
 ;; =============================================================================
 ;; Section: d26_remediation_scenarios
@@ -1120,7 +1117,7 @@
 (defn- fresh-d26-node
   ([] (fresh-d26-node nil))
   ([bal]
-   (let [id (jvm-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+   (let [id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})]
      {:id id :st (if bal (-> st (assoc-in [:account :balance] bal) (assoc-in [:account :spendable] bal)) st)})))
 
@@ -1237,7 +1234,7 @@
                                                     :recipient callee-pub :subnet-id "devnet.bitecho.org")}
                                    caller-pub (:private caller-kp))
           res (hub-dispatch/handle-wire-payload st (fressian/encode-wire wire-env) (:privkey-bytes id))]
-      (is (empty? (-> res :state :pending-offers)))
+      (is (empty? (get-in res [:state :pending-offers])))
       (is (pos? (long (get-in res [:state :diagnostics :network-replay-rejected] 0)))))))
 
 ;; =============================================================================
@@ -1282,7 +1279,7 @@
                          (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
                          :state)
             peer-res (hub-dispatch/handle-wire-payload peer-st0 (fressian/encode-wire rep-env) (:privkey-bytes peer-id))]
-        (let [w (-> rep-env :body :weight)]
+        (let [w (get-in rep-env [:body :weight])]
           (is (and (integer? w) (= 12 w))))
         (is (zero? (long (get-in peer-res [:state :diagnostics :governance-replication-rejected] 0))))))))
 
@@ -1328,8 +1325,8 @@
 ;; =============================================================================
 
 (deftest test-scenario-s22-wait-event-broadcast-and-min-balance-guard
-  (testing "schema/known-command-flags includes --min-broadcast-seq and --min-balance"
-    (is (every? (set schema/known-command-flags) ["--min-broadcast-seq" "--min-balance"])))
+  (testing "cli/known-command-flags includes --min-broadcast-seq and --min-balance"
+    (is (every? (set cli/known-command-flags) ["--min-broadcast-seq" "--min-balance"])))
 
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
     (let [{:keys [id st]} (fresh-d26-node 150)
@@ -1364,7 +1361,7 @@
     (let [st (faucet/init-faucet-state {:network-uri "devnet.bitecho.org"})
           c-res (faucet/issue-faucet-challenge st {:network-uri "devnet.bitecho.org"} 1000000)
           st' (:state c-res)
-          nonce (-> c-res :challenge :nonce)
+          nonce (get-in c-res [:challenge :nonce])
           claim-req {:nonce nonce
                      :network-uri "devnet.bitecho.org"
                      :claimant-pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1388,7 +1385,7 @@
           run-claim (fn [f-st cl-kp t-iss t-claim]
                       (let [cl-pk (basalt/bytes->hex (:public cl-kp))
                             c-res (faucet/issue-faucet-challenge f-st {:network-uri "devnet.bitecho.org"} t-iss)
-                            nonce (-> c-res :challenge :nonce)
+                            nonce (get-in c-res [:challenge :nonce])
                             att (faucet/build-test-hardware-attestation
                                  {:network-uri "devnet.bitecho.org" :nonce nonce :claimant-pubkey cl-pk
                                   :claimant-privkey (:private cl-kp) :hw-pubkey hw-pk :hw-privkey (:private hw-kp) :cred-id cred-bytes})
@@ -1398,7 +1395,7 @@
           res1 (run-claim st cl1-kp 1000000 1010000)
           res2 (run-claim (:state res1) cl2-kp 1020000 1025000)]
       (is (true? (:ok? res1)))
-      (is (= 1000000 (-> res1 :transfer-intent :amount)))
+      (is (= 1000000 (get-in res1 [:transfer-intent :amount])))
       (is (string? (:nullifier-path res1)))
       (is (false? (:ok? res2)))
       (is (contains? #{:faucet-credential-already-claimed :faucet-hardware-already-claimed} (:error res2)))
@@ -1428,7 +1425,7 @@
 
   (testing "skill/SKILL.md documents v0.23.4 additions"
     (let [skill-md (slurp "skill/SKILL.md")
-          verbs (set schema/supported-cli-verbs)]
+          verbs (set cli/supported-cli-verbs)]
       (doseq [s ["--min-broadcast-seq" "--min-balance" "bip-status"]] (is (str/includes? skill-md s)))
       (doseq [v ["bip-submit" "bip-consent"]] (is (contains? verbs v))))))
 
@@ -1561,7 +1558,7 @@
           res (hub-sync/verify-chain-state-quorum all-snaps opts)]
       (is (true? (:ok? res)) (str "Expected quorum verification to succeed, got: " res))
       (is (= 5 (:quorum-count res)))
-      (is (= 10000 (-> res :snapshot :balance)))))
+      (is (= 10000 (get-in res [:snapshot :balance])))))
 
   (testing "3-3 split at same epoch: fails with validator-state-disagreement"
     (let [target-kp (test-keypair)
@@ -1597,7 +1594,7 @@
                                                                          :quorum-size 4
                                                                          :max-epoch-skew 15})]
                   (and (true? (:ok? res))
-                       (= bal-a (-> res :snapshot :balance))
+                       (= bal-a (get-in res [:snapshot :balance]))
                        (= agree-count (:quorum-count res))))))
 
 ;; -----------------------------------------------------------------------------
@@ -1619,7 +1616,7 @@
           st-applied (hub-sync/apply-verified-chain-state-snapshot initial-state snapshot)]
       (is (contains? (:credited-tx-ids st-applied) "tx-hash-alpha"))
       (is (contains? (:credited-tx-ids st-applied) "tx-hash-beta"))
-      (is (= 25000 (-> st-applied :account :balance)))))
+      (is (= 25000 (get-in st-applied [:account :balance])))))
 
   (testing "handle-wire-transfer ignores transfer already in :credited-tx-ids"
     (let [sender-kp (test-keypair)
@@ -1664,17 +1661,17 @@
 
   (testing "foreign-network-replay? treats 'global' as equivalent on non-strict devnet/testnet"
     (let [dev-state {:network :devnet :network-uri "devnet.bitecho.org" :config {:network :devnet}}]
-      (is (false? (contagion/foreign-network-replay? dev-state {:network-uri "global"}))
+      (is (false? (sm/foreign-network-replay? dev-state {:network-uri "global"}))
           "devnet must treat 'global' as equivalent to devnet.bitecho.org")
-      (is (false? (contagion/foreign-network-replay? dev-state {:network-uri "devnet.bitecho.org"})))
-      (is (true? (contagion/foreign-network-replay? dev-state {:network-uri "testnet.bitecho.org"}))
+      (is (false? (sm/foreign-network-replay? dev-state {:network-uri "devnet.bitecho.org"})))
+      (is (true? (sm/foreign-network-replay? dev-state {:network-uri "testnet.bitecho.org"}))
           "testnet.bitecho.org is foreign to devnet")))
 
   (testing "foreign-network-replay? strictly isolates on mainnet"
     (let [main-state {:network :mainnet :network-uri "mainnet.bitecho.org" :strict-network-uri? true}]
-      (is (true? (contagion/foreign-network-replay? main-state {:network-uri "global"}))
+      (is (true? (sm/foreign-network-replay? main-state {:network-uri "global"}))
           "mainnet strictly requires exact URI match")
-      (is (false? (contagion/foreign-network-replay? main-state {:network-uri "mainnet.bitecho.org"}))))))
+      (is (false? (sm/foreign-network-replay? main-state {:network-uri "mainnet.bitecho.org"}))))))
 
 (deftest test-f-d27-12-recipient-first-unicast-filter-before-epoch-skew
   (testing "Third-party node drops unicast offer without emitting epoch-skew-dropped"
@@ -1769,8 +1766,8 @@
                      :signature sig}
           res (hub-msg/handle-wire-p2p-offer st0 offer-msg local-sk)]
       (is (some? (:p2p-dial res)) "Must emit :p2p-dial effect to redial fresh listener")
-      (is (true? (-> res :p2p-dial :force-redial?)) "Must flag :force-redial? true")
-      (is (= cands (-> res :p2p-dial :remote-candidates))))))
+      (is (true? (get-in res [:p2p-dial :force-redial?])) "Must flag :force-redial? true")
+      (is (= cands (get-in res [:p2p-dial :remote-candidates]))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Lumen Onboarding: exec-status auto_sync_last_error & status fields
@@ -1965,22 +1962,22 @@
           id-map {:node-id :node-1
                   :pubkey-hex (first three-pks)
                   :keypair (first kps)}
-          rebound (core-mesh/rebind-restored-state loaded-state static-cfg id-map)
+          rebound (mesh/rebind-restored-state loaded-state static-cfg id-map)
           via-build (core-mesh/build-initial-node-state static-cfg id-map loaded-state)]
       (is (= pks (:validators rebound)))
-      (is (= pks (-> rebound :config :validators)))
+      (is (= pks (get-in rebound [:config :validators])))
       (is (= 6 (count (:mesh-nodes rebound))))
-      (is (= 6 (count (-> rebound :config :mesh-nodes))))
+      (is (= 6 (count (get-in rebound [:config :mesh-nodes]))))
       (is (= [{:receipt-id "r-still-pending" :type :burn :amount 100}]
              (:pending-receipts rebound)))
       (is (= pks (:validators via-build)))
-      (is (= pks (-> via-build :config :validators)))
+      (is (= pks (get-in via-build [:config :validators])))
 
       (testing "When [:cluster :force-config-validators? true] is set, static config validators take precedence"
         (let [forced-cfg (assoc-in static-cfg [:cluster :force-config-validators?] true)
-              forced-rebound (core-mesh/rebind-restored-state loaded-state forced-cfg id-map)]
+              forced-rebound (mesh/rebind-restored-state loaded-state forced-cfg id-map)]
           (is (= three-pks (:validators forced-rebound)))
-          (is (= three-pks (-> forced-rebound :config :validators))))))))
+          (is (= three-pks (get-in forced-rebound [:config :validators]))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. F-D28-2: Zombie Gossip Never Resurrects (:expired-gossip-ids Tombstone)
@@ -2037,7 +2034,7 @@
                        (empty? (:commands gos-res))
                        (not (contains? (:messages st-b11-after) (:id sample-expired-msg)))
                        (not (contains? (:contagion-known-ids st-b11-after) (:id sample-expired-msg)))
-                       (= 1 (-> st-b11-after :diagnostics :expired-gossip-dropped))))))
+                       (= 1 (get-in st-b11-after [:diagnostics :expired-gossip-dropped]))))))
 
 (deftest test-f-d28-2-three-node-lagging-peer-zombie-gossip-e2e
   (testing "3-node, 14-epoch in-memory E2E scenario with 1-epoch lagging peer (node3): epoch 0..2 gossip expires and never resurrects, and validator chain-state snapshot remains non-empty and valid"
@@ -2143,7 +2140,7 @@
       (let [st0 (assoc (first final-nodes') :last-executed-finalized-epoch 14)
             v-id {:pubkey-hex (nth pubs 0)
                   :keypair (get kp-by-pub (nth pubs 0))}
-            snap (core-mesh/build-validator-chain-state-snapshot st0 v-id sender-pk "nonce-e2e-14")]
+            snap (mesh/build-validator-chain-state-snapshot st0 v-id sender-pk "nonce-e2e-14")]
         (is (map? snap))
         (is (= 14 (:finalized-epoch snap)))
         (is (pos? (:balance snap)))
@@ -2383,10 +2380,10 @@
                          "web/index.html" (= :anchor role)
                          false))]
      (try
-       (with-redefs [core-infra/k-cold-root-pubkey k-cold
-                     core-infra/k-nexus-builder-pubkey k-nexus
-                     core-infra/k-axiom-steward-pubkey k-axiom
-                     core-infra/k-lumen-researcher-pubkey k-lumen]
+       (with-redefs [infra/k-cold-root-pubkey k-cold
+                     infra/k-nexus-builder-pubkey k-nexus
+                     infra/k-axiom-steward-pubkey k-axiom
+                     infra/k-lumen-researcher-pubkey k-lumen]
          (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                 :trust-anchors [k-anchor]
                                                 :cold-pubkey k-cold})
@@ -2426,7 +2423,7 @@
                                             (if denied?
                                               (true? (:denied? resolved))
                                               (and (:ok? resolved)
-                                                   (= (:blob/cid blob) (-> resolved :blob :blob/cid)))))
+                                                   (= (:blob/cid blob) (get-in resolved [:blob :blob/cid])))))
                                   :seqs (assoc (:seqs model) path next-seq)
                                   :history (update (:history model) path (fnil conj []) (:blob/cid blob))
                                   :tombstoned (disj (:tombstoned model) path)))
@@ -2457,7 +2454,7 @@
                                             (if denied?
                                               (true? (:denied? resolved))
                                               (and (:ok? resolved)
-                                                   (= prev-cid (-> resolved :blob :blob/cid)))))
+                                                   (= prev-cid (get-in resolved [:blob :blob/cid])))))
                                   :seqs (assoc (:seqs model) path next-seq)
                                   :tombstoned (disj (:tombstoned model) path)))))
 
@@ -2651,8 +2648,8 @@
           k-cold (env2-h/kp->pk-hex cold-kp)
           k-nexus (env2-h/kp->pk-hex nexus-kp)]
       (try
-        (with-redefs [core-infra/k-cold-root-pubkey k-cold
-                      core-infra/k-nexus-builder-pubkey k-nexus]
+        (with-redefs [infra/k-cold-root-pubkey k-cold
+                      infra/k-nexus-builder-pubkey k-nexus]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})
@@ -2846,10 +2843,10 @@
           k-lumen (env2-h/kp->pk-hex lumen-kp)
           k-anchor (env2-h/kp->pk-hex anchor-kp)]
       (try
-        (with-redefs [core-infra/k-cold-root-pubkey k-cold
-                      core-infra/k-nexus-builder-pubkey k-nexus
-                      core-infra/k-axiom-steward-pubkey k-axiom
-                      core-infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [infra/k-cold-root-pubkey k-cold
+                      infra/k-nexus-builder-pubkey k-nexus
+                      infra/k-axiom-steward-pubkey k-axiom
+                      infra/k-lumen-researcher-pubkey k-lumen]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-anchor]
                                                  :cold-pubkey k-cold})
@@ -2921,9 +2918,9 @@
           k-nexus (env2-h/kp->pk-hex nexus-kp)
           k-lumen (env2-h/kp->pk-hex lumen-kp)]
       (try
-        (with-redefs [core-infra/k-cold-root-pubkey k-cold
-                      core-infra/k-nexus-builder-pubkey k-nexus
-                      core-infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [infra/k-cold-root-pubkey k-cold
+                      infra/k-nexus-builder-pubkey k-nexus
+                      infra/k-lumen-researcher-pubkey k-lumen]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})
@@ -2931,7 +2928,7 @@
                                                  :state-dir (.getAbsolutePath state-dir)
                                                  :node-id k-cold
                                                  :all-nodes #{k-cold}})
-                shell-atom (atom (core-infra/init-shell-state :http-test))
+                shell-atom (atom (infra/init-shell-state :http-test))
                 cfg {:http {:dist-dir (.getAbsolutePath dist-dir)
                             :content-root (.getAbsolutePath content-root)}}
                 ctx {:config cfg :rt rt}]
@@ -3021,8 +3018,8 @@
           k-cold (env2-h/kp->pk-hex cold-kp)
           k-nexus (env2-h/kp->pk-hex nexus-kp)]
       (try
-        (with-redefs [core-infra/k-cold-root-pubkey k-cold
-                      core-infra/k-nexus-builder-pubkey k-nexus]
+        (with-redefs [infra/k-cold-root-pubkey k-cold
+                      infra/k-nexus-builder-pubkey k-nexus]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})
@@ -3122,8 +3119,8 @@
           ans-env (first (:net-envelopes ans-res))
           sm-ans-rx (hub-dispatch/handle-wire-payload simon-st1 ans-env (env2-h/kp->sk simon-kp))]
       ;; Both Nexus and Simon must preserve shared-relay in :p2p-dial!
-      (is (= [shared-relay] (-> ans-res :p2p-dial :remote-candidates)))
-      (is (= [shared-relay] (-> sm-ans-rx :p2p-dial :remote-candidates)))
+      (is (= [shared-relay] (get-in ans-res [:p2p-dial :remote-candidates])))
+      (is (= [shared-relay] (get-in sm-ans-rx [:p2p-dial :remote-candidates])))
 
       ;; 2. Verify dial-p2p-peer! loopback fallback to http://127.0.0.1:18080/relay/v1 when external hairpin fails
       (let [nx-atom (atom nexus-st2)

@@ -7,6 +7,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.args :as args]
+            [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.state.root :as sroot]
             [bitecho.storage.app-release :as ar]
@@ -320,10 +321,10 @@
         (is (= :active (:phase st1)))
         (is (= 1 (:current-seq st1)))
         (is (= 1 (:generation st1)))
-        (is (= (:release-cid fix1) (-> st1 :active-release :release-cid)))
+        (is (= (:release-cid fix1) (get-in st1 [:active-release :release-cid])))
         (is (= (:release-cid fix1) (:lkg-release-cid st1)))
         (is (some #(= :persist-release-floor (:type %)) effs1))
-        (is (= 0 (-> st1 :diagnostics :dropped)))
+        (is (= 0 (get-in st1 [:diagnostics :dropped])))
 
         ;; seq <= current-seq -> :release-seq-non-monotonic, zero mutation
         (let [[st-eq effs-eq] (ar/transition st1 {:type :apply-release
@@ -335,7 +336,7 @@
           (is (= 1 (:current-seq st-eq)))
           (is (= :release-seq-non-monotonic (:kind (first effs-eq))))
           (is (= 1 (get-in st-eq [:diagnostics :causes :release-seq-non-monotonic])))
-          (is (= (-> st-eq :diagnostics :dropped) (causes-sum st-eq))))
+          (is (= (get-in st-eq [:diagnostics :dropped]) (causes-sum st-eq))))
 
         ;; gen < current-gen -> :ignored-stale-release, zero mutation
         (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
@@ -348,7 +349,7 @@
           (is (= 1 (:current-seq st-stale)))
           (is (= :ignored-stale-release (:kind (first effs-stale))))
           (is (= 1 (get-in st-stale [:diagnostics :causes :ignored-stale-release])))
-          (is (= (-> st-stale :diagnostics :dropped) (causes-sum st-stale))))
+          (is (= (get-in st-stale [:diagnostics :dropped]) (causes-sum st-stale))))
 
         ;; Missing asset -> :release-asset-missing, previous generation stays active
         (let [fix2 (build-release-fixture {:seq 2 :raw-assets (make-hive-assets "0.23.20")})
@@ -560,7 +561,7 @@
                          remaining ops
                          step 1]
                     (if (empty? remaining)
-                      (= (-> st :diagnostics :dropped) (causes-sum st))
+                      (= (get-in st [:diagnostics :dropped]) (causes-sum st))
                       (let [op (first remaining)
                             cur-seq (:current-seq st)
                             cur-gen (:generation st)
@@ -653,7 +654,7 @@
                             invariants-ok?
                             (and (>= (:current-seq st') cur-seq)
                                  (>= (:generation st') cur-gen)
-                                 (= (-> st' :diagnostics :dropped) (causes-sum st'))
+                                 (= (get-in st' [:diagnostics :dropped]) (causes-sum st'))
                                  (or (nil? (:lkg-release-cid st))
                                      (= (:lkg-release-cid st) (:lkg-release-cid st'))))]
                         (if invariants-ok?
@@ -792,17 +793,17 @@
                (nil? persisted-gen)
                (and (true? (:ok? res))
                     (true? (:reseed-required? res))
-                    (= active-gen (-> res :floors :release-generation))
+                    (= active-gen (get-in res [:floors :release-generation]))
                     (= :mode-b-floors-missing-rebootstrap (get-in res [:effects 0 :code])))
 
                (<= persisted-gen active-gen)
                ;; Prism L2: persisted-gen <= active-gen MUST keep valid floors & NEVER reset even if --lkg-recovery passed
                (and (true? (:ok? res))
                     (= :preserved (:action res))
-                    (= floor-ep (-> res :floors :floor-epoch))
+                    (= floor-ep (get-in res [:floors :floor-epoch]))
                     (= {["s/1" "p/a"] {:seq 9 :leader-term 2 :floor-epoch floor-ep}}
-                       (-> res :floors :known-head-floors))
-                    (= active-gen (-> res :floors :release-generation))
+                       (get-in res [:floors :known-head-floors]))
+                    (= active-gen (get-in res [:floors :release-generation]))
                     (if lkg-flag?
                       (= :lkg-recovery-ignored-not-rollback (get-in res [:effects 0 :code]))
                       (empty? (:effects res))))
@@ -817,12 +818,12 @@
                (and (true? (:ok? res))
                     (= :lkg-reset (:action res))
                     (true? (:consume-marker? res))
-                    (= "0600" (-> res :marker-spec :mode))
-                    (true? (-> res :marker-spec :fsync-file?))
-                    (true? (-> res :marker-spec :fsync-parent-dir?))
-                    (= {} (-> res :floors :known-head-floors))
-                    (= (- qc-ep 8) (-> res :floors :floor-epoch))
-                    (= active-gen (-> res :floors :release-generation))
+                    (= "0600" (get-in res [:marker-spec :mode]))
+                    (true? (get-in res [:marker-spec :fsync-file?]))
+                    (true? (get-in res [:marker-spec :fsync-parent-dir?]))
+                    (= {} (get-in res [:floors :known-head-floors]))
+                    (= (- qc-ep 8) (get-in res [:floors :floor-epoch]))
+                    (= active-gen (get-in res [:floors :release-generation]))
                     (= :mode-b-lkg-floor-reset (get-in res [:effects 0 :code]))))))
           tc-res (tc/quick-check 80 prop-fn)]
       (is (:pass? tc-res) (pr-str tc-res))))
@@ -907,8 +908,8 @@
       (is (some? flag-spec))
       (is (= :boolean (:type flag-spec)))
       (is (true? (:security-relevant? flag-spec)))
-      (is (contains? (set schema/known-command-flags) "--lkg-recovery"))
-      (is (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] schema/ctl-allowed-flags-set))))
+      (is (contains? (set cli/known-command-flags) "--lkg-recovery"))
+      (is (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] cli/ctl-allowed-flags-set))))
       (is (true? (:lkg-recovery? parsed))))))
 
 (deftest s-bip050-wave1a-hardening-l1-l2-l3-test

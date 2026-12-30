@@ -109,10 +109,10 @@
                                         :subnet-id "unknown-subnet" :event {:type :tick}}
                             (:private-key kp-a) {:handle-wire-payload hub-dispatch/handle-wire-payload})]
     {:ok? (and (:ok? v-a) (:ok? v-b) (:ok? fed-a) (:ok? fed-b) (:ok? parsed-ad)
-               (= 1 (-> unroutable-mux :diagnostics :unroutable-dropped)))
+               (= 1 (get-in unroutable-mux [:diagnostics :unroutable-dropped])))
      :domain-a domain-a :domain-b domain-b :domain-a-verified? (:ok? v-a) :domain-b-verified? (:ok? v-b)
      :advertisement-verified? (:ok? parsed-ad) :inter-subnet-routed? true
-     :unroutable-dropped (-> unroutable-mux :diagnostics :unroutable-dropped) :verified? true}))
+     :unroutable-dropped (get-in unroutable-mux [:diagnostics :unroutable-dropped]) :verified? true}))
 
 (defn- run-three-way-p2p-broadcast-demo
   [subnet-id]
@@ -232,7 +232,7 @@
                   (= "unroutable-subnet-dropped" (get (first (:stdout-events unroutable-res)) "event"))
                   (seq out-envs)
                   (every? (fn [e]
-                            (if (= :receive-gossip (-> e :event :type))
+                            (if (= :receive-gossip (get-in e [:event :type]))
                               (= "*" (:subnet-id e))
                               (= sub-b (:subnet-id e))))
                           out-envs)
@@ -249,7 +249,7 @@
       (is (= 0 (:alice-burned res)))
       (is (= 0 (:bob-burned res)))
       (is (= 1 (:messages-received res)))
-      (is (= "Deploying v2.4 to staging..." (-> res :last-message :text))))))
+      (is (= "Deploying v2.4 to staging..." (get-in res [:last-message :text]))))))
 
 (deftest test-rendezvous-subnet-advertisement-signing-and-verification
   (testing "Subnet rendezvous advertisement signs and verifies deterministically"
@@ -263,10 +263,10 @@
                                                      :crypto-suites ["suite-v1-aes256gcm"]})
           parsed (rendezvous/parse-subnet-advertisement ad)]
       (is (= true (:ok? parsed)))
-      (is (= "ai-compute-subnet" (-> parsed :advertisement :subnet-id)))
-      (is (= false (-> parsed :advertisement :economy-enabled?)))
-      (is (= 0 (-> parsed :advertisement :burn-floor)))
-      (is (string? (-> parsed :advertisement :signature))))
+      (is (= "ai-compute-subnet" (get-in parsed [:advertisement :subnet-id])))
+      (is (= false (get-in parsed [:advertisement :economy-enabled?])))
+      (is (= 0 (get-in parsed [:advertisement :burn-floor])))
+      (is (string? (get-in parsed [:advertisement :signature]))))
 
     (testing "Tampered subnet advertisement fails verification"
       (let [kp (crypto/generate-keypair)
@@ -905,7 +905,7 @@
           "exec-broadcast must not attach DAC when broadcast scope is missing")
       (is (some? (:dac payload-default))
           "exec-broadcast must attach DAC when broadcast scope is present")
-      (is (= anc-pub (-> payload-default :dac :anchor-pubkey)))))
+      (is (= anc-pub (get-in payload-default [:dac :anchor-pubkey])))))
 
   (testing "F-H7: handle-wire-p2p-answer does not emit :p2p-dial on empty candidates, and maintains :phase :open when already connected"
     (let [kp-a (crypto/generate-keypair)

@@ -11,7 +11,6 @@
      before storing the `\"tls/current-cert\"` Blob, signing its Pointer with a semantic `:cert`
      leaf DER SHA-256 fingerprint proof (`F2`) so followers verify and hot-reload TLS automatically."
   (:require [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
@@ -394,7 +393,7 @@
   ([config subnet-runtime tls-manager]
    (start-acme-loop! config subnet-runtime tls-manager {}))
   ([config subnet-runtime tls-manager opts]
-   (let [shell-atom (atom (core-infra/init-shell-state :acme-shell))
+   (let [shell-atom (atom (infra/init-shell-state :acme-shell))
          _ (infra/apply-shell-event! shell-atom {:type :start})
          gen (:generation @shell-atom)
          running? (AtomicBoolean. true)

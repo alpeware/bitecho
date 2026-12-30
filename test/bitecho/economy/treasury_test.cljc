@@ -1221,7 +1221,7 @@
       (is (<= (get (:mesh-shares res) (:pubkey v0) 0) (quot (* (:m-mesh res) 3300) 10000)))
       (is (nil? (get (:all-mint-shares res) (:pubkey passive-kp))))
       (is (= (:epoch-mint res) (:actual-minted res)))
-      (is (= :lower (-> res :fee-controller :action)))
+      (is (= :lower (get-in res [:fee-controller :action])))
       (is (< (:fee-scale-bps res) 10000))
       (is (contains? (:minted-epochs st1) 7))
       (is (<= (treasury/total-supply-ech st1) treasury/hard-cap)))

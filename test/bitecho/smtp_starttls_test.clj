@@ -79,5 +79,5 @@
       (is (str/includes? d-body ":pointer/leader-term 1")
           "deliver-smtp-mail! must set :pointer/leader-term 1 on mail/* pointers")
       (is (some? mail-rule) "default-infra-policy must include mail/* ACL rule")
-      (is (= :allowlist (-> mail-rule :principal :type)))
-      (is (contains? (-> mail-rule :principal :signers) anchor-pk)))))
+      (is (= :allowlist (get-in mail-rule [:principal :type])))
+      (is (contains? (get-in mail-rule [:principal :signers]) anchor-pk)))))

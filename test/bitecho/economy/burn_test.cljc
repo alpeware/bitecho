@@ -8,7 +8,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.murmur.core :as murmur]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.state-machine :as sm]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -198,8 +197,8 @@
                 {:effect :forward-to-validators :wire-bytes (fressian/utf8->bytes "wire") :envelope-id "env-2"}
                 {:local-validator? false})]
       (is (= :unconfigured (:mode plan)))
-      (is (= :fx/diagnose (-> plan :diagnose :fx/type)))
-      (is (= :relay-validator-forward-unconfigured (-> plan :diagnose :reason)))))
+      (is (= :fx/diagnose (get-in plan [:diagnose :fx/type])))
+      (is (= :relay-validator-forward-unconfigured (get-in plan [:diagnose :reason])))))
 
   (testing "resolves validator URLs from [:validator :cluster :validators] maps and :validator-bootstrap-urls (M1)"
     (let [plan (relay/plan-upstream-validator-forwards
@@ -273,7 +272,7 @@
                    (:urls plan)))
           ;; 4. Upstream validator receives forwarded wire-bytes, stages consensus :burn receipt, debits spendable balance
           decoded-env (fressian/decode-wire (:wire-bytes plan))
-          gossip-msg (or (-> decoded-env :body :body) (-> decoded-env :event :message))
+          gossip-msg (or (get-in decoded-env [:body :body]) (get-in decoded-env [:event :message]))
           val-st0 (-> (sm/init-state []
                                      val-pk
                                      (merge config/default-config
@@ -285,7 +284,7 @@
                                              :genesis-ledger {dave-pk {:balance 1500 :seq 0 :deps #{}}}}))
                       (assoc :epoch 10 :peers-map {:node1 val-pk}))
           val-res (sm/handle-event val-st0 {:type :receive-gossip
-                                            :subnet-id (or (-> decoded-env :event :subnet-id) "global")
+                                            :subnet-id (or (get-in decoded-env [:event :subnet-id]) "global")
                                             :message gossip-msg
                                             :sender dave-pk
                                             :rng (crypto/make-random)})
@@ -294,7 +293,7 @@
       (is (= 1 (count burn-receipts)) "validator must stage consensus :burn receipt for offer gossip")
       (is (= 100 (:amount (first burn-receipts))))
       (is (= dave-pk (:sender (first burn-receipts))))
-      (is (= 1400 (murmur/spendable-balance val-st1 dave-pk))
+      (is (= 1400 (sm/spendable-balance val-st1 dave-pk))
           "projected validator spendable balance must immediately reflect -100 ECH offer burn"))))
 
 #?(:clj

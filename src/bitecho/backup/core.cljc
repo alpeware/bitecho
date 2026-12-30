@@ -48,7 +48,7 @@
                    (let [r (bech32m/bech32m->principal (str/lower-case s))]
                      (when (:ok? r) (:principal-id r)))
                    (or (kp/normalize-pubkey-hex pubkey-hex) (str pubkey-hex)))
-         slot-str (if (schema/non-blank-str? slot)
+         slot-str (if (and (string? slot) (not (str/blank? slot)))
                     (str/trim slot)
                     default-backup-slot)]
      (when norm-pk
@@ -177,7 +177,7 @@
            :error (:error sym-key)
            :effects [{:fx/type :fx/diagnose :reason (:error sym-key) :stage :backup-derive-key}]}
           (let [sub-id (str (or subnet-id "bitecho.org/infra"))
-                slot-name (if (schema/non-blank-str? slot) slot default-backup-slot)
+                slot-name (if (and (string? slot) (not (str/blank? slot))) slot default-backup-slot)
                 seq-num (max 1 (long (or seq 1)))
                 term-num (max 1 (long (or leader-term 1)))
                 path (backup-pointer-path own-pk slot-name)
@@ -271,7 +271,7 @@
   [{:keys [key-provider blob pointer slot min-expected-seq]}]
   (let [own-pk (when key-provider (kp/normalize-pubkey-hex (kp/public-key key-provider)))
         ptr-auth (kp/normalize-pubkey-hex (:pointer/authority pointer))
-        expected-slot (if (schema/non-blank-str? slot) slot default-backup-slot)
+        expected-slot (if (and (string? slot) (not (str/blank? slot))) slot default-backup-slot)
         expected-path (when own-pk (backup-pointer-path own-pk expected-slot))
         ptr-path (:pointer/path pointer)
         matched-path (when ptr-path (data/match-path-pattern "storage/<pubkey>/*" ptr-path))

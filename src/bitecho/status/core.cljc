@@ -24,7 +24,7 @@
   (cond
     (keyword? v) (name v)
     (symbol? v) (name v)
-    (schema/non-blank-str? v) v
+    (and (string? v) (not (str/blank? v))) v
     :else default-str))
 
 (defn- kw-or-str->snake
@@ -314,7 +314,7 @@
                             (schema/safe-map-get au :enabled?)
                             (if (contains? au "enabled")
                               (schema/safe-map-get au "enabled")
-                              (boolean (schema/non-blank-str? pointer)))))
+                              (boolean (and (string? pointer) (not (str/blank? pointer)))))))
         auth-count (max 0 (long (or (schema/safe-map-get au :trusted-authorities-count)
                                     (schema/safe-map-get au "trusted_authorities_count")
                                     (count (or (schema/safe-map-get au :trusted-authorities)
@@ -376,7 +376,7 @@
                                       (= :http-relay tr-raw)
                                       (= "http-relay" vid-str))))
         conn-peer (when conn-open?
-                    (if (schema/non-blank-str? vid-str)
+                    (if (and (string? vid-str) (not (str/blank? vid-str)))
                       vid-str
                       "validator"))
         p2p-ids (extract-open-peer-ids p2p-peers)
@@ -615,7 +615,7 @@
                        (schema/safe-map-get rctx "build_commit")
                        (schema/safe-map-get st :build-commit)
                        (schema/safe-map-get st "build_commit"))
-        norm-commit (when (schema/non-blank-str? raw-commit)
+        norm-commit (when (and (string? raw-commit) (not (str/blank? raw-commit)))
                       (str/trim raw-commit))
         net-gen (max 1 (long (or (schema/safe-map-get st :network-generation)
                                  (schema/safe-map-get rctx :network-generation)
@@ -623,7 +623,7 @@
         raw-gcid (or (schema/safe-map-get st :network-genesis-cid)
                      (schema/safe-map-get (schema/safe-map-get st :bootstrap) :network-genesis-cid)
                      (schema/safe-map-get rctx :network-genesis-cid))
-        net-gcid (when (schema/non-blank-str? raw-gcid)
+        net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
                    (str/lower-case (str/trim raw-gcid)))]
     (cond-> (merge
              (cond-> {"ok" true
@@ -1323,7 +1323,7 @@
         raw-gcid (or (schema/safe-map-get rctx :network-genesis-cid)
                      (schema/safe-map-get base :network_genesis_cid)
                      (schema/safe-map-get base "network_genesis_cid"))
-        net-gcid (when (schema/non-blank-str? raw-gcid)
+        net-gcid (when (and (string? raw-gcid) (not (str/blank? raw-gcid)))
                    (str/lower-case (str/trim raw-gcid)))]
     (cond-> (assoc base
                    (key-fn :schema_version) status-schema-version

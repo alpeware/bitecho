@@ -1,6 +1,7 @@
 (ns bitecho.streamlet.core
   "Streamlet core data structures and pure functions.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
@@ -29,6 +30,9 @@
   "Maximum allowed forward epoch jump from a single message or ancestor step."
   64)
 
+(def ^{:doc "Portable byte array predicate."} bytes? fressian/bytes?)
+(def ^{:doc "Converts byte array to hex string."} bytes->hex basalt/bytes->hex)
+
 (defn valid-hex-string?
   "Returns true if s is a non-empty, even-length hex string."
   [s]
@@ -46,7 +50,7 @@
   "Signs a block with proposer's private key bytes, attaching the hex signature."
   [block private-key]
   (let [sig-bytes (crypto/sign-canonical private-key [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)])]
-    (assoc block :signature (fressian/bytes->hex sig-bytes))))
+    (assoc block :signature (bytes->hex sig-bytes))))
 
 (defn sign-block-hybrid
   "BIP-047 Phase 2C: Signs a Streamlet block with BOTH Ed25519 (`:signature`, N+1 compatible)
@@ -59,13 +63,13 @@
         _ (when-not (:ok? hyb-sig)
             (throw (ex-info "Hybrid block signing failed" hyb-sig)))
         ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
-        dsa-pk-hex (str/lower-case (fressian/bytes->hex (:mldsa65-pk hyb-pk)))
-        bind-sig-hex (str/lower-case (fressian/bytes->hex (kp/sign hybrid-provider
-                                                                   (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+        dsa-pk-hex (str/lower-case (bytes->hex (:mldsa65-pk hyb-pk)))
+        bind-sig-hex (str/lower-case (bytes->hex (kp/sign hybrid-provider
+                                                          (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
     (assoc block
-           :signature (str/lower-case (fressian/bytes->hex (:ed25519-sig hyb-sig)))
+           :signature (str/lower-case (bytes->hex (:ed25519-sig hyb-sig)))
            :sig-alg :hybrid-ed25519-mldsa65
-           :mldsa65-sig (str/lower-case (fressian/bytes->hex (:mldsa65-sig hyb-sig)))
+           :mldsa65-sig (str/lower-case (bytes->hex (:mldsa65-sig hyb-sig)))
            :mldsa65-pk dsa-pk-hex
            :mldsa65-pk-sig bind-sig-hex)))
 
@@ -80,7 +84,7 @@
    - Any other `:sig-alg` fails closed (`false`)."
   [entry pk-bytes msg-bytes opts]
   (let [sig-alg (:sig-alg entry)
-        norm-ed64 (kp/normalize-pubkey-hex (fressian/bytes->hex pk-bytes))
+        norm-ed64 (kp/normalize-pubkey-hex (bytes->hex pk-bytes))
         pinned-dsa (some (fn [[k v]]
                            (when (and norm-ed64
                                       (= norm-ed64 (kp/normalize-pubkey-hex k))
@@ -152,14 +156,14 @@
   (boolean
    (when (and (map? kdesc)
               (= :mldsa65 (:alg kdesc))
-              (fressian/bytes? (:pk-bytes kdesc))
+              (bytes? (:pk-bytes kdesc))
               (map? proof)
               (= :mldsa65 (:signer-alg proof)))
      (let [pk-bytes (:pk-bytes kdesc)
            supplied-pk (:signer-pk proof)
            pk-match? (if (some? supplied-pk)
-                       (and (fressian/bytes? supplied-pk)
-                            (= (fressian/bytes->hex pk-bytes) (fressian/bytes->hex supplied-pk)))
+                       (and (bytes? supplied-pk)
+                            (= (bytes->hex pk-bytes) (bytes->hex supplied-pk)))
                        true)
            eff-proof (if (some? supplied-pk)
                        proof
@@ -194,7 +198,7 @@
    (boolean
     (when (and (map? block)
                (valid-hex-string? (:signature block))
-               (fressian/bytes? proposer-pubkey-bytes))
+               (bytes? proposer-pubkey-bytes))
       (try
         (let [proposer-id (:proposer block)
               msg-bytes (block-signing-bytes block)
@@ -257,11 +261,11 @@
           (let [pk-bytes (if (string? voter-pubkey-bytes)
                            (basalt/hex->bytes voter-pubkey-bytes)
                            voter-pubkey-bytes)
-                pk-hex-lookup (or v-id (when (fressian/bytes? pk-bytes) (str/lower-case (fressian/bytes->hex pk-bytes))))
+                pk-hex-lookup (or v-id (when (bytes? pk-bytes) (str/lower-case (bytes->hex pk-bytes))))
                 kdesc (lookup-validator-kdesc pk-hex-lookup opts)
                 proof (:principal-proof vote)
                 strict-pqc? (boolean (:require-pqc-validator-qc? opts))]
-            (when (fressian/bytes? pk-bytes)
+            (when (bytes? pk-bytes)
               (try
                 (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
                       msg-bytes (fressian/utf8->bytes (:block-hash vote))
@@ -283,7 +287,7 @@
 (defn hash-block
   "Serializes a block to canonical bytes, hashes via SHA-256, and returns a hex string."
   [block]
-  (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical (into {} block)))))
+  (bytes->hex (crypto/sha256 (fressian/encode-canonical (into {} block)))))
 
 (defn- attach-mldsa65-principal-proof
   "Attaches an ML-DSA-65 `:principal-proof` (under `:context :vote`) and `:principal-id`
@@ -292,8 +296,8 @@
   [entry state msg-bytes]
   (let [dsa-kp (:mldsa65-keypair state)]
     (if (and (map? dsa-kp)
-             (fressian/bytes? (:public-key dsa-kp))
-             (fressian/bytes? (:private-key dsa-kp)))
+             (bytes? (:public-key dsa-kp))
+             (bytes? (:private-key dsa-kp)))
       (let [pres (principal/sign-principal-proof
                   {:signer-alg :mldsa65
                    :signer-pk (:public-key dsa-kp)
@@ -560,7 +564,7 @@
             msg-bytes (fressian/utf8->bytes b-hash)
             private-key (get-in state [:keypair :private])
             sig-bytes (crypto/sign private-key msg-bytes)
-            base-vote (->Vote b-hash epoch (fressian/bytes->hex sig-bytes))]
+            base-vote (->Vote b-hash epoch (bytes->hex sig-bytes))]
         (attach-mldsa65-principal-proof base-vote state msg-bytes)))))
 
 (defn cast-vote-hybrid
@@ -580,12 +584,12 @@
             _ (when-not (:ok? hyb-sig)
                 (throw (ex-info "Hybrid vote signing failed" hyb-sig)))
             ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
-            dsa-pk-hex (str/lower-case (fressian/bytes->hex (:mldsa65-pk hyb-pk)))
-            bind-sig-hex (str/lower-case (fressian/bytes->hex (kp/sign hybrid-provider
-                                                                       (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
-        (assoc (->Vote b-hash epoch (str/lower-case (fressian/bytes->hex (:ed25519-sig hyb-sig))))
+            dsa-pk-hex (str/lower-case (bytes->hex (:mldsa65-pk hyb-pk)))
+            bind-sig-hex (str/lower-case (bytes->hex (kp/sign hybrid-provider
+                                                              (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+        (assoc (->Vote b-hash epoch (str/lower-case (bytes->hex (:ed25519-sig hyb-sig))))
                :sig-alg :hybrid-ed25519-mldsa65
-               :mldsa65-sig (str/lower-case (fressian/bytes->hex (:mldsa65-sig hyb-sig)))
+               :mldsa65-sig (str/lower-case (bytes->hex (:mldsa65-sig hyb-sig)))
                :mldsa65-pk dsa-pk-hex
                :mldsa65-pk-sig bind-sig-hex)))))
 
@@ -617,8 +621,8 @@
     (if (and b-hash (verify-vote-signature vote voter-pubkey-bytes (state-pqc-opts state)))
       (let [pubkey-hex (if (map? voter-pubkey-bytes)
                          (or (when (string? (:voter vote)) (str/lower-case (str/trim (:voter vote))))
-                             (fressian/bytes->hex (:pk-bytes voter-pubkey-bytes)))
-                         (fressian/bytes->hex voter-pubkey-bytes))
+                             (bytes->hex (:pk-bytes voter-pubkey-bytes)))
+                         (bytes->hex voter-pubkey-bytes))
             v-epoch (or (:epoch vote) (get-in state [:blocks b-hash :epoch]))
             prev-b-hash (when v-epoch (get-in state [:epoch-voters v-epoch pubkey-hex]))]
         (if (and prev-b-hash (not= prev-b-hash b-hash))
@@ -1052,7 +1056,7 @@
                   (and raw-64 (contains? pm raw-64)) (get pm raw-64)
                   :else nil)]
       (cond
-        (fressian/bytes? entry) entry
+        (bytes? entry) entry
         (string? entry) (try (basalt/hex->bytes entry) (catch #?(:clj Exception :cljs :default) _ nil))
         :else nil))))
 
@@ -1130,7 +1134,7 @@
                sender (:sender event)
                sender-hex (cond
                             (string? sender) sender
-                            (fressian/bytes? sender) (fressian/bytes->hex sender)
+                            (bytes? sender) (bytes->hex sender)
                             :else nil)]
            (when (and (seq (:peers-map state))
                       (seq validator-hexes)
@@ -1171,8 +1175,8 @@
   (let [sender (:sender event)
         sender-hex (cond
                      (string? sender) sender
-                     (fressian/bytes? sender) (fressian/bytes->hex sender)
-                     (fressian/bytes? (:sender-pubkey-bytes event)) (fressian/bytes->hex (:sender-pubkey-bytes event))
+                     (bytes? sender) (bytes->hex sender)
+                     (bytes? (:sender-pubkey-bytes event)) (bytes->hex (:sender-pubkey-bytes event))
                      :else nil)]
     (when sender-hex
       (resolve-peer-pubkey-bytes state sender-hex))))
@@ -1868,7 +1872,7 @@
           max-delta (long (or (:max-epoch-catchup-delta state) max-epoch-catchup-delta))]
       (if (> (long (:epoch block)) (+ curr-epoch max-delta))
         (let [sender-pk (extract-sender-pubkey-bytes state event)
-              sender-hex (when sender-pk (fressian/bytes->hex sender-pk))
+              sender-hex (when sender-pk (bytes->hex sender-pk))
               {:keys [jump-to-epoch state diagnose]}
               (record-out-of-horizon-witness state sender-hex (:epoch block) curr-epoch max-delta
                                              :proposal-exceeds-catchup-delta (:ancestors event) (:now-ms event))]
@@ -1906,7 +1910,7 @@
   [state event]
   (let [vote (:vote event)
         sender-pk (extract-sender-pubkey-bytes state event)
-        sender-hex (when sender-pk (fressian/bytes->hex sender-pk))
+        sender-hex (when sender-pk (bytes->hex sender-pk))
         b-hash (when (map? vote) (:block-hash vote))
         sig (when (map? vote) (:voter-signature vote))
         epoch (when (map? vote) (:epoch vote))

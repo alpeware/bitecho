@@ -8,10 +8,13 @@
    3. Pure per-subnet (`/24` IPv4, `/64` IPv6) token-bucket rate limiter & monthly egress tracker.
    4. Pure Gap G17 port `:443` stream classifier (`extract-tls-sni`, `ingress-stream?`, `parse-http-connect-request`).
    Zero I/O or platform-specific socket imports — runs identically on JVM and ClojureScript."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
+
+(def ^:private bytes? fressian/bytes?)
 
 (defn- u8
   [buf ^long idx]
@@ -287,7 +290,7 @@
   "Decodes an RFC 1035 binary DNS packet (`byte[]` or `Uint8Array`) into a Clojure map.
    Throws `ex-info` with `{:type :dns/formerr}` on malformed input."
   [buf]
-  (let [len (if (fressian/bytes? buf) (fressian/count-bytes buf) 0)
+  (let [len (if (bytes? buf) (fressian/count-bytes buf) 0)
         id (when (>= len 2) (fressian/read-u16-be buf 0))]
     (when (< len 12)
       (throw (ex-info "Packet too short for DNS header (min 12 bytes)"
@@ -490,7 +493,7 @@
                   (append-bytes val-bs))]
       [out comp-map])
 
-    [(if (fressian/bytes? rdata) (append-bytes [] rdata) []) comp-map]))
+    [(if (bytes? rdata) (append-bytes [] rdata) []) comp-map]))
 
 (defn- encode-packet-vec
   [pkt]
@@ -1268,7 +1271,7 @@
   "Purely extracts lowercase TLS ClientHello SNI `host_name` from `buf` (`<= len` bytes), or `nil`."
   [buf ^long len]
   (try
-    (when (and (fressian/bytes? buf) (>= len 44)
+    (when (and (bytes? buf) (>= len 44)
                (= (u8 buf 0) 0x16)
                (= (u8 buf 1) 0x03)
                (= (u8 buf 5) 0x01))
@@ -1303,7 +1306,7 @@
   "Purely extracts lowercase STUN target remote-ufrag from an RFC 4571 STUN Binding Request, or `nil`."
   [buf ^long len]
   (try
-    (when (and (fressian/bytes? buf) (>= len 22)
+    (when (and (bytes? buf) (>= len 22)
                (= (u8 buf 2) 0x00)
                (= (u8 buf 3) 0x01)
                (= (u8 buf 6) 0x21)
@@ -1333,7 +1336,7 @@
   "Purely detects and parses an initial `CONNECT <host>:<port> HTTP/1.x` request in `buf` (`<= len` bytes).
    Returns `{:host <lowercase-host> :port <int>}` or `nil`."
   [buf ^long len]
-  (when (and (fressian/bytes? buf) (>= len 18)
+  (when (and (bytes? buf) (>= len 18)
              (= (u8 buf 0) 67) ;; 'C'
              (= (u8 buf 1) 79) ;; 'O'
              (= (u8 buf 2) 78) ;; 'N'
@@ -1357,7 +1360,7 @@
   [buf ^long len domain]
   (try
     (cond
-      (or (not (fressian/bytes? buf)) (< len 4))
+      (or (not (bytes? buf)) (< len 4))
       false
 
       (and (>= len 4)

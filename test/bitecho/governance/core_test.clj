@@ -7,7 +7,6 @@
             [bitecho.governance.core :as gov]
             [bitecho.governance.integrity :as integrity]
             [bitecho.light-node.cli :as cli]
-            [bitecho.schema :as schema]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -98,8 +97,8 @@
                   (if should-pass?
                     (and (:ok? res)
                          (string? (:cid res))
-                         (= "bip/BIP-0042" (-> res :pointer :pointer/path))
-                         (= "bitecho.org/dev" (-> res :pointer :pointer/subnet)))
+                         (= "bip/BIP-0042" (get-in res [:pointer :pointer/path]))
+                         (= "bitecho.org/dev" (get-in res [:pointer :pointer/subnet])))
                     (and (false? (:ok? res))
                          (seq (:missing-gates res))
                          (= :bip-admission-rejected (get-in res [:effects 0 :reason]))
@@ -446,9 +445,9 @@
 
 (defspec ^{:doc "S-D41-2 Property: Dropping any live CLI flag from SKILL.md is always detected as drift."}
   prop-skill-flag-inventory-drift-detection 30
-  (prop/for-all [idx (gen/choose 0 (dec (count schema/known-command-flags)))]
-                (let [omitted-flag (nth schema/known-command-flags idx)
-                      kept-flags (remove #(= % omitted-flag) schema/known-command-flags)
+  (prop/for-all [idx (gen/choose 0 (dec (count cli/known-command-flags)))]
+                (let [omitted-flag (nth cli/known-command-flags idx)
+                      kept-flags (remove #(= % omitted-flag) cli/known-command-flags)
                       synthetic-md (str "# SKILL\n"
                                         (str/join " " (map #(str "`" % "`") cli/canonical-cli-verbs)) "\n"
                                         (str/join " " kept-flags) "\n"

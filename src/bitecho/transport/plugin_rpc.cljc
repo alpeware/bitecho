@@ -472,7 +472,7 @@
                  (if-not (:ok? ast-res)
                    ast-res
                    (let [dag-res (check-acyclic-call-graph (:graph ast-res))
-                         req-sym (when (schema/non-blank-str? handler-symbol)
+                         req-sym (when (and (string? handler-symbol) (not (str/blank? handler-symbol)))
                                    (symbol handler-symbol))]
                      (cond
                        (not (:ok? dag-res)) dag-res
@@ -864,7 +864,7 @@
         eff-subs (set/intersection op-subs caller-subs)
         prefixes (vec (or (:allowed-prefixes operator-artifact-policy) []))
         has-cid? (some? (chunk-const/normalize-cid64 cid))
-        has-path? (schema/non-blank-str? path)]
+        has-path? (and (string? path) (not (str/blank? path)))]
     (cond
       (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
       (fail-diag :plugin-artifact-ro-ambiguous-ref {:has-cid? has-cid? :has-path? has-path?})

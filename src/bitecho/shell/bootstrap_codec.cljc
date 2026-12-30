@@ -16,7 +16,7 @@
   "Local §5.7-acyclic mirror of `relay/normalize-relay-base-url` so `bootstrap-codec`
    never requires `bitecho.core.protocol.relay` (which requires `bitecho.rpc.envelope-v2`)."
   [relay-url]
-  (when (schema/non-blank-str? relay-url)
+  (when (and (string? relay-url) (not (str/blank? relay-url)))
     (-> relay-url
         str/trim
         (str/replace #"/+$" "")

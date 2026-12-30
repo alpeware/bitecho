@@ -132,7 +132,7 @@
   [x]
   (cond
     (keyword? x) x
-    (schema/non-blank-str? x) (keyword (str/lower-case (str/trim x)))
+    (and (string? x) (not (str/blank? x))) (keyword (str/lower-case (str/trim x)))
     :else nil))
 
 (defn normalize-state
@@ -158,7 +158,7 @@
   [b]
   (cond
     (keyword? b) (name b)
-    (schema/non-blank-str? b) (str/trim b)
+    (and (string? b) (not (str/blank? b))) (str/trim b)
     :else nil))
 
 (defn normalize-ech-cost
@@ -202,7 +202,7 @@
     (map? ev) (count ev)
     (sequential? ev) (count ev)
     (set? ev) (count ev)
-    (schema/non-blank-str? ev) 1
+    (and (string? ev) (not (str/blank? ev))) 1
     :else 0))
 
 (defn closed-valid?
@@ -368,7 +368,7 @@
   [k]
   (cond
     (fressian/bytes? k) k
-    (schema/non-blank-str? k) (fressian/hex->bytes (str/lower-case (str/trim k)))
+    (and (string? k) (not (str/blank? k))) (fressian/hex->bytes (str/lower-case (str/trim k)))
     :else nil))
 
 (defn sign-epoch-marker
@@ -435,7 +435,7 @@
              _ (when-not (:ok? pid-res)
                  (throw (ex-info "Failed to derive ML-DSA-65 principal-id for epoch marker" pid-res)))
              derived-auth (str/lower-case (:principal-id pid-res))
-             norm-auth (if (schema/non-blank-str? authority)
+             norm-auth (if (and (string? authority) (not (str/blank? authority)))
                          (str/lower-case (str/trim authority))
                          derived-auth)
              _ (when-not (= norm-auth derived-auth)
@@ -604,7 +604,7 @@
 
 (defn- normalize-authority-str
   [s]
-  (when (schema/non-blank-str? s)
+  (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
 (defn- lookup-pinned-authority
@@ -1149,7 +1149,7 @@
                    :feature-commits feat
                    :threshold threshold
                    :total-commits total}
-            (schema/non-blank-str? baseline)
+            (and (string? baseline) (not (str/blank? baseline)))
             (assoc :baseline-ledger-cid baseline)))))))
 
 (defn waiting-on-simon
@@ -1272,7 +1272,7 @@
                             (str "## Sweep counter (BIP-037, threshold " thresh " feature commits): **"
                                  feat "/" thresh "** feature commits (" total " total) across " repos
                                  " repos since the Dec 4 baseline."
-                                 (when (schema/non-blank-str? baseline)
+                                 (when (and (string? baseline) (not (str/blank? baseline)))
                                    (str " Baseline ledger `" baseline "`.")))]))
          {:keys [actionable blocked awaiting-simon-go]} (actionable-queue snapshot)
          milestones (milestone-summaries snapshot)

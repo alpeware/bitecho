@@ -11,7 +11,6 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.murmur.core :as murmur]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.mesh :as persistence]
             [bitecho.state-machine :as sm]
@@ -101,7 +100,7 @@
                            (set? (:finalized-blocks loaded))
                            (set? (:minted-epochs loaded))
                            (set? (get-in loaded [:block-votes b-hash]))
-                           (instance? clojure.lang.PersistentQueue (-> loaded :murmur-cache :queue))))
+                           (instance? clojure.lang.PersistentQueue (get-in loaded [:murmur-cache :queue]))))
                     (finally
                       (.delete tmp-file))))))
 
@@ -281,12 +280,12 @@
                                      [vid {:ip "127.0.0.1" :port 5000 :pubkey (:pubkey-hex v)}])
                                    (:validators-by-id topo)))
               boot-data {:cluster {:network :devnet
-                                   :treasury-pubkey (-> topo :treasury :pubkey-hex)
+                                   :treasury-pubkey (get-in topo [:treasury :pubkey-hex])
                                    :validators [:node1 :node2 :node3]
                                    :mesh-nodes {:node1 1.0 :node2 1.0 :node3 1.0}
                                    :nodes nodes-cfg}}
-              keys-data {:treasury {:public (-> topo :treasury :pubkey-hex)
-                                    :private (-> topo :treasury :privkey-hex)}}]
+              keys-data {:treasury {:public (get-in topo [:treasury :pubkey-hex])
+                                    :private (get-in topo [:treasury :privkey-hex])}}]
           (spit tmp-boot (with-out-str (pprint/pprint boot-data)))
           (spit tmp-keys (with-out-str (pprint/pprint keys-data)))
           (let [add-res (live-testnet/reconfigure-live-validator!
@@ -305,9 +304,9 @@
                           :effective-epoch 6})]
             (is (:ok? add-res))
             (is (contains? (:mesh-nodes add-res) :ns1))
-            (is (seq (-> add-res :receipt :new-peers-map)))
-            (is (murmur/verify-reconfigure-membership?
-                 {:treasury-pubkey (-> topo :treasury :pubkey-hex)}
+            (is (seq (get-in add-res [:receipt :new-peers-map])))
+            (is (sm/verify-reconfigure-membership?
+                 {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
                  (:receipt add-res)))
             (is (:ok? rem-res))
             (is (not (contains? (:mesh-nodes rem-res) :ns1)))))
@@ -325,13 +324,13 @@
                                      [vid {:ip "127.0.0.1" :port 5000 :agent-port 5010 :pubkey (:pubkey-hex v)}])
                                    (:validators-by-id topo)))
               top-boot-data {:network :devnet
-                             :treasury-pubkey (-> topo :treasury :pubkey-hex)
-                             :custody-pubkey (-> topo :custody :pubkey-hex)
+                             :treasury-pubkey (get-in topo [:treasury :pubkey-hex])
+                             :custody-pubkey (get-in topo [:custody :pubkey-hex])
                              :validators [:node1 :node2 :node3]
                              :mesh-nodes {:node1 1.0 :node2 1.0 :node3 1.0}
                              :nodes nodes-cfg}
-              ssh-keys-data {:pubkey-hex (-> topo :treasury :pubkey-hex)
-                             :privkey-hex (-> topo :treasury :privkey-hex)}]
+              ssh-keys-data {:pubkey-hex (get-in topo [:treasury :pubkey-hex])
+                             :privkey-hex (get-in topo [:treasury :privkey-hex])}]
           (spit tmp-boot (with-out-str (pprint/pprint top-boot-data)))
           (spit tmp-keys (with-out-str (pprint/pprint ssh-keys-data)))
           (let [add-bft (live-testnet/reconfigure-live-validator!
@@ -347,8 +346,8 @@
             (is (some #{:ns1} (:validators saved-boot)))
             (is (contains? (:mesh-nodes saved-boot) :ns1))
             (is (nil? (:cluster saved-boot)) "Top-level bootstrap.edn layout must be preserved")
-            (is (murmur/verify-reconfigure-membership?
-                 {:treasury-pubkey (-> topo :treasury :pubkey-hex)}
+            (is (sm/verify-reconfigure-membership?
+                 {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
                  (:receipt add-bft)))))
         (finally
           (.delete tmp-boot)

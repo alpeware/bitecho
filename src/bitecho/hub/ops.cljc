@@ -109,14 +109,14 @@
           after-ts (when-let [at (or (:after-ts opts) (get opts "after_ts") (get opts "after-ts"))]
                      (common/parse-long-safe at nil))
           until-ev (let [ue (or (:until-event opts) (get opts "until_event") (get opts "until-event"))]
-                     (when (schema/non-blank-str? ue)
+                     (when (and (string? ue) (not (str/blank? ue)))
                        (str/trim ue)))
           allowed-types (let [raw (or (:types opts) (get opts "types"))]
                           (cond
                             (set? raw) (when (seq raw) raw)
                             (sequential? raw) (let [s (into #{} (comp (map str) (map str/trim) (remove str/blank?)) raw)]
                                                 (when (seq s) s))
-                            (schema/non-blank-str? raw)
+                            (and (string? raw) (not (str/blank? raw)))
                             (let [s (into #{} (comp (map str/trim) (remove str/blank?)) (str/split raw #","))]
                               (when (seq s) s))
                             :else nil))
@@ -313,7 +313,7 @@
         sid-filter (schema/kget cmd-map "session_id" "session-id" :session-id)
         after-ts (some-> (schema/kget cmd-map "after_ts" "after-ts" :after-ts) (common/parse-long-safe nil))
         until-ev (when-let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
-                   (when (schema/non-blank-str? ue) (str/trim ue)))
+                   (when (and (string? ue) (not (str/blank? ue))) (str/trim ue)))
         net-uri (or (:network-uri state)
                     (config/resolve-network-uri (:bootstrap state))
                     "devnet.bitecho.org")
@@ -465,7 +465,7 @@
                     (get-in state [:bootstrap :relay-url])
                     (get-in state [:bootstrap :relay :url])
                     "https://ns1.bitecho.org")
-        http-url (when (schema/non-blank-str? raw-url) (str/trim raw-url))
+        http-url (when (and (string? raw-url) (not (str/blank? raw-url))) (str/trim raw-url))
         raw-peer (or (schema/kget cmd-map "peer" "node_id" :peer :node-id) (:node-id opts))
         node-id (when (and (some? raw-peer) (not (str/blank? (str raw-peer)))) (str/trim (str raw-peer)))
         relay-only? (boolean (or (schema/kget cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
@@ -479,7 +479,7 @@
 
 (defn- infer-statusz-peer-id-from-url
   [url]
-  (when (schema/non-blank-str? url)
+  (when (and (string? url) (not (str/blank? url)))
     (let [raw (str/lower-case (str/trim url))
           no-scheme (str/replace raw #"^https?://" "")
           host (first (str/split no-scheme #"[/:?#]"))
@@ -514,7 +514,7 @@
                       (get-in opts [:bootstrap :nodes]))
         nodes (normalize-bootstrap-node-maps raw-nodes)
         find-by-id (fn [id-str]
-                     (when (schema/non-blank-str? id-str)
+                     (when (and (string? id-str) (not (str/blank? id-str)))
                        (let [want (str/lower-case (str/trim id-str))]
                          (first (filter #(= want (:node-id %)) nodes)))))
         explicit-peer (:node-id prep)
@@ -980,7 +980,7 @@
                                           :blob/media-type "application/octet-stream"}))))
             ordered-blobs (cond-> file-blob-vec
                             (map? tree-blob) (conj tree-blob))]
-        (if-not (schema/non-blank-str? ptr-path)
+        (if-not (and (string? ptr-path) (not (str/blank? ptr-path)))
           {:ok? true
            :state state
            :write-intent {:op op
@@ -1293,7 +1293,7 @@
   [raw-op]
   (cond
     (keyword? raw-op) raw-op
-    (schema/non-blank-str? raw-op)
+    (and (string? raw-op) (not (str/blank? raw-op)))
     (let [s (str/trim raw-op)
           s (if (str/starts-with? s ":") (subs s 1) s)
           idx (str/index-of s "/")]
@@ -1307,7 +1307,7 @@
   (cond
     (set? raw-allow) (set (keep parse-peer-rpc-op-keyword raw-allow))
     (sequential? raw-allow) (set (keep parse-peer-rpc-op-keyword raw-allow))
-    (schema/non-blank-str? raw-allow)
+    (and (string? raw-allow) (not (str/blank? raw-allow)))
     (set (keep parse-peer-rpc-op-keyword (str/split raw-allow #",")))
     :else #{}))
 
@@ -1315,10 +1315,10 @@
   [state cmd-map]
   (let [explicit (or (get cmd-map "session_id") (get cmd-map "session-id")
                      (:session-id cmd-map) (:session_id cmd-map))]
-    (if (schema/non-blank-str? explicit)
+    (if (and (string? explicit) (not (str/blank? explicit)))
       (str/trim explicit)
       (let [raw-peer (or (get cmd-map "peer") (:peer cmd-map) (get cmd-map "to") (:to cmd-map))
-            resolved-pk (when (schema/non-blank-str? raw-peer)
+            resolved-pk (when (and (string? raw-peer) (not (str/blank? raw-peer)))
                           (common/normalize-pubkey-hex
                            (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
                                raw-peer)))]
@@ -1399,7 +1399,7 @@
   "Pure lookup of a sanitized peer-RPC response cached by `req_id`."
   [state effective-map]
   (let [req-id (or (get effective-map "req_id") (get effective-map "req-id") (:req-id effective-map))
-        entry (when (schema/non-blank-str? req-id)
+        entry (when (and (string? req-id) (not (str/blank? req-id)))
                 (get-in state [:peer-rpc-responses (str/trim req-id)]))]
     (common/hub-ok state
                    (if (some? entry)
@@ -1451,7 +1451,7 @@
          raw-payload (gv "payload" :payload)
          payload (cond
                    (map? raw-payload) raw-payload
-                   (schema/non-blank-str? raw-payload)
+                   (and (string? raw-payload) (not (str/blank? raw-payload)))
                    (try (edn/read-string {:readers {}} raw-payload)
                         (catch #?(:clj Exception :cljs :default) _ {:raw raw-payload}))
                    :else nil)
@@ -1460,7 +1460,7 @@
                           0))
          next-seq (inc (long (or (:peer-rpc-req-seq state) 0)))
          req-id (or (when-let [r (gv "req_id" :req-id)]
-                      (when (schema/non-blank-str? r) (str/trim r)))
+                      (when (and (string? r) (not (str/blank? r))) (str/trim r)))
                     (str "rpc-" next-seq "-" now-ms))]
      (cond
        (not (and session (= "open" (:state session))))
@@ -1604,7 +1604,7 @@
    (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
          gv #(or (get cmd-map %1) (get cmd-map %2))
          raw-peer (gv "peer" :peer)
-         resolved-peer (when (schema/non-blank-str? raw-peer)
+         resolved-peer (when (and (string? raw-peer) (not (str/blank? raw-peer)))
                          (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
                              (str/trim raw-peer)))
          revoke? (boolean (gv "revoke" :revoke))

@@ -13,12 +13,11 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
-            [bitecho.schema :as schema]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.state-machine :as sm]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.core.async :as async]
@@ -40,11 +39,11 @@
 
 (deftest test-supported-verbs-inventory
   (testing "Exact 77 canonical verbs in supported-cli-verbs"
-    (is (= 77 (count schema/supported-cli-verbs)))
-    (is (= (count (distinct schema/supported-cli-verbs)) (count schema/supported-cli-verbs)))
-    (is (= schema/supported-cli-verbs (vec (sort schema/supported-cli-verbs))))
-    (is (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) schema/supported-cli-verbs))
-    (is (= (set schema/supported-cli-verbs) cli/supported-cli-verbs-set)))
+    (is (= 77 (count cli/supported-cli-verbs)))
+    (is (= (count (distinct cli/supported-cli-verbs)) (count cli/supported-cli-verbs)))
+    (is (= cli/supported-cli-verbs (vec (sort cli/supported-cli-verbs))))
+    (is (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) cli/supported-cli-verbs))
+    (is (= (set cli/supported-cli-verbs) cli/supported-cli-verbs-set)))
 
   (testing "Presence of Milestone 2, 3, 4, D22, D29, and D30 governance/bounty/artifact verbs"
     (is (contains? cli/supported-cli-verbs-set "artifact-put"))
@@ -236,8 +235,8 @@
 
 (defspec ^{:doc "Property: All supported verbs parse cleanly from vector and string format"}
   prop-all-supported-verbs-parse 55
-  (prop/for-all [idx (gen/choose 0 (dec (count schema/supported-cli-verbs)))]
-                (let [verb (nth schema/supported-cli-verbs idx)
+  (prop/for-all [idx (gen/choose 0 (dec (count cli/supported-cli-verbs)))]
+                (let [verb (nth cli/supported-cli-verbs idx)
                       res-vec (cli/parse-cli-command [verb])
                       res-str (cli/parse-cli-command verb)]
                   (and (true? (:ok? res-vec))
@@ -300,8 +299,8 @@
           opt (mcp/validate-mcp-http-request {:method "OPTIONS" :path "/mcp" :origin "http://localhost:3000" :body-bytes 0})
           bad-path (mcp/validate-mcp-http-request {:method "GET" :path "/unknown" :body-bytes 0})
           snip (mcp/build-claude-mcp-config-snippet {:host "127.0.0.1" :port 7878 :binary-path "/Applications/bitecho-mcp-darwin-arm64"})
-          parsed (jvm-shell/parse-light-node-args ["light-node" "mcp" "--mcp-port" "7878" "--mcp-host" "127.0.0.1" "--state-dir" "/tmp/dave"]
-                                                  {:default-state-dir "/tmp/dave"})
+          parsed (light-args/parse-light-node-args ["light-node" "mcp" "--mcp-port" "7878" "--mcp-host" "127.0.0.1" "--state-dir" "/tmp/dave"]
+                                                   {:default-state-dir "/tmp/dave"})
           flag-names (set (map :flag flags/flag-registry))]
       (is (false? (:ok? neg)))
       (is (= :invalid-mcp-port (:error neg)))
@@ -316,7 +315,7 @@
       (is (= :mcp (:mode parsed)))
       (is (= 7878 (:mcp-port parsed)))
       (is (= "127.0.0.1" (:mcp-host parsed)))
-      (is (contains? (set schema/known-command-flags) "--mcp-port"))
+      (is (contains? (set cli/known-command-flags) "--mcp-port"))
       (is (contains? flag-names "--mcp-port"))
       (is (contains? flag-names "--mcp-host")))))
 
@@ -750,7 +749,7 @@
                                          "--revoked-epoch" "50"
                                          "--signature" "beef"
                                          "--anchor-pubkey" "cafe"])
-          known (set schema/known-command-flags)]
+          known (set cli/known-command-flags)]
       (is (= "/tmp/d.json" (get attach-cmd "dac_file"))
           "S5.3: dac-attach MUST parse --dac-file")
       (is (= "d1" (get revoke-cmd "dac_id"))

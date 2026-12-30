@@ -127,7 +127,7 @@
           _ (is (:ok? std-opened))
           _ (is (not (:legacy-salsa20-ctr? std-opened)))
           ;; Now construct a legacy-JS-ctr ciphertext of the EXACT same plaintext
-          salt (fressian/hex->bytes (-> std-ks :kdf :salt-hex))
+          salt (fressian/hex->bytes (get-in std-ks [:kdf :salt-hex]))
           nonce (fressian/hex->bytes (:nonce-hex std-ks))
           kek (kp/derive-passphrase-kek pass salt {:iterations 1000})
           pt-bytes (crypto/secretbox-open kek nonce (fressian/hex->bytes (:ciphertext-hex std-ks)))
@@ -139,7 +139,7 @@
           opened (kp/open-keystore-edn legacy-ks pass)]
       (is (:ok? opened))
       (is (true? (:legacy-salsa20-ctr? opened)))
-      (is (= :keystore-legacy-salsa20-ctr-opened (-> opened :diagnose :reason)))
+      (is (= :keystore-legacy-salsa20-ctr-opened (get-in opened [:diagnose :reason])))
       (is (= (:pubkey std-opened) (:pubkey opened)))
       (is (= meta-m (:metadata opened)))
       (let [mldsa-opened (kp/open-keystore-mldsa65 opened)]
@@ -183,7 +183,7 @@
       (is (:ok? unpacked))
       (is (= state-data (:data unpacked)))
       (is (true? (:legacy-salsa20-ctr? unpacked)))
-      (is (= :storage-legacy-salsa20-ctr-opened (-> unpacked :diagnose :reason))))
+      (is (= :storage-legacy-salsa20-ctr-opened (get-in unpacked [:diagnose :reason]))))
 
     (let [group-key (fressian/hex->bytes "2222222222222222222222222222222222222222222222222222222222222222")
           nonce-24 (fressian/hex->bytes "1112131415161718191a1b1c1d1e1f202122232425262728")
@@ -195,9 +195,9 @@
                :ciphertext-hex (fressian/bytes->hex legacy-ct)}
           dec-res (circle/decrypt-shared-descriptor env group-key)]
       (is (:ok? dec-res))
-      (is (= "test-circle-legacy" (-> dec-res :descriptor :name)))
+      (is (= "test-circle-legacy" (get-in dec-res [:descriptor :name])))
       (is (true? (:legacy-salsa20-ctr? dec-res)))
-      (is (= :circle-legacy-salsa20-ctr-opened (-> dec-res :diagnose :reason))))))
+      (is (= :circle-legacy-salsa20-ctr-opened (get-in dec-res [:diagnose :reason]))))))
 
 (deftest test-legacy-js-ctr-backup-restore-fallback
   (testing "backup/unpack-encrypted-backup opens legacy CLJS-written >32B backups with :diagnose and fails closed on corrupt payloads"
@@ -214,7 +214,7 @@
                                                 :now-ms 1797250000000})
           _ (is (:ok? packed))
           sym-key (kp/derive-domain-key provider backup/backup-domain-context)
-          std-dec (storage/decrypt-storage-payload sym-key (-> packed :blob :blob/bytes))
+          std-dec (storage/decrypt-storage-payload sym-key (get-in packed [:blob :blob/bytes]))
           _ (is (:ok? std-dec))
           pt-bytes (:plaintext std-dec)
           _ (is (> (fressian/count-bytes pt-bytes) 64))
@@ -234,7 +234,7 @@
       (is (:ok? unpacked))
       (is (true? (:legacy-salsa20-ctr? unpacked)))
       (is (= :backup-legacy-salsa20-ctr-opened (get-in unpacked [:effects 0 :reason])))
-      (is (= (:petnames state) (-> unpacked :payload :petnames)))
+      (is (= (:petnames state) (get-in unpacked [:payload :petnames])))
       ;; Corrupt non-Fressian payload (valid AEAD tag) MUST fail closed with :corrupt-backup-payload
       (let [bad-pt (fressian/hex->bytes "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
             bad-enc (storage/encrypt-storage-payload sym-key nonce-24 bad-pt)

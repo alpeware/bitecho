@@ -7,14 +7,11 @@
    3. Dynamic Zero-Reset Membership Mode (3 -> 6 -> 5 validators with QC checkpoint catch-up)"
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.murmur.core :as murmur]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
@@ -813,10 +810,10 @@
         fin-ep (long (:last-executed-finalized-epoch n1-post-add))
         fin-hash (:latest-finalized-block-hash n1-post-add)
         fin-block (get-in n1-post-add [:blocks fin-hash])
-        snapshot (murmur/build-checkpoint-snapshot n1-post-add)
-        digest (deploy/compute-checkpoint-state-digest snapshot)
-        sig-n1 (contagion/sign-checkpoint-attestation (get-in vals-by-id [:node1 :private]) fin-ep fin-hash digest)
-        sig-n2 (contagion/sign-checkpoint-attestation (get-in vals-by-id [:node2 :private]) fin-ep fin-hash digest)
+        snapshot (sm/build-checkpoint-snapshot n1-post-add)
+        digest (sm/compute-checkpoint-state-digest snapshot)
+        sig-n1 (sm/sign-checkpoint-attestation (get-in vals-by-id [:node1 :private]) fin-ep fin-hash digest)
+        sig-n2 (sm/sign-checkpoint-attestation (get-in vals-by-id [:node2 :private]) fin-ep fin-hash digest)
         valid-qc {n1 sig-n1 n2 sig-n2}
 
          ;; Verify fail-closed rejection on tampered digest or 1-of-3 insufficient quorum

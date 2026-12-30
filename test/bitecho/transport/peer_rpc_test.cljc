@@ -1,8 +1,7 @@
 (ns bitecho.transport.peer-rpc-test
   "Canonical E2EE Peer-RPC, DevOps Admin Idempotency, PQC Grant-v1, and Sandboxed SCI REPL
    test suite (graduated from BIP-053 M1, PR 1 & PR 2)."
-  (:require #?(:clj [bitecho.shell.jvm :as jvm-shell])
-            [bitecho.config.flags :as flags]
+  (:require [bitecho.config.flags :as flags]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -15,6 +14,7 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.registry :as rpc-reg]
+            #?(:clj [bitecho.shell.light-node :as light-node])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -91,8 +91,8 @@
           (false? (:ok? plan-false)) (= :devops-admin-disabled (:error plan-false))
           (nil? (some #(when (= :execute-peer-rpc (:op %)) %) fx1))
           (= :devops-admin-disabled (:reason diag))
-          (= 1 (-> st1 :diagnostics :devops-admin-disabled))
-          (= :devops-admin-disabled (-> st1 :diagnostics :last-error))))))
+          (= 1 (get-in st1 [:diagnostics :devops-admin-disabled]))
+          (= :devops-admin-disabled (get-in st1 [:diagnostics :last-error]))))))
 
 (defspec ^{:doc "Shell-injection args, traversal paths, unknown services, and unknown ops fail closed."}
   prop-devops-shell-injection-and-invalid-ops-fail-closed 60
@@ -210,14 +210,14 @@
       (is (= :mealy/chat (:op (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-admin :op "mealy/chat"}))))
       (is (= :peer-rpc-sender-mismatch (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-stranger :inner-sender pk-admin :op :peer-diag}))))
       (is (= :peer-rpc-unauthenticated (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender nil :op :peer-diag}))))
-      (is (= [true "mealy-ui" "pubkey://abc/index.html"] [(:ok? val-mealy) (-> val-mealy :req :app-id) (-> val-mealy :req :app-origin)]))
+      (is (= [true "mealy-ui" "pubkey://abc/index.html"] [(:ok? val-mealy) (get-in val-mealy [:req :app-id]) (get-in val-mealy [:req :app-origin])]))
       (is (= :peer-rpc-devops-admin-disabled (:error (peer-rpc/authorize-peer-rpc pol-off {:authenticated-sender pk-admin :op :sci-eval}))))
       (is (= :devops-admin (:sci-tier (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 400}))))
       (is (= :peer-rpc-grant-expired (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 501}))))
       (is (= [:execute-peer-rpc :peer-rpc-replay-detected :peer-rpc-stale-timestamp :execute-peer-rpc :peer-rpc-rate-limited]
              [(:op (first fx1)) (:reason (first fx2)) (:reason (first fx3)) (:op (first fx4)) (:reason (first fx5))]))
       (is (not (str/includes? (str (get-in (second fx2) [:record :expr-preview])) "super-secret-xyz")))
-      (is (= [2 2 1] [(-> st5 :diagnostics :allowed) (-> st5 :diagnostics :replayed) (-> st5 :diagnostics :rate-limited)]))
+      (is (= [2 2 1] [(get-in st5 [:diagnostics :allowed]) (get-in st5 [:diagnostics :replayed]) (get-in st5 [:diagnostics :rate-limited])]))
       (is (= :execute-peer-rpc (:op (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g1" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 5000)}))))))
       (is (= :peer-rpc-grant-expired (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g2" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 61000)}))))))
       (is (= :peer-rpc-op-denied (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt2 {:type :admit-req :req-id "g3" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 6000)}))))))
@@ -254,9 +254,9 @@
           [st4 r4] (peer-rpc/check-and-record-devops-idempotency st3 "k4" :devops/service-restart 1006 {:peer pk-admin})]
       (is (= [:peer-rpc-req "req-1" :status 12345] [(:bitecho/type decoded) (:req-id decoded) (:op decoded) (:ts-ms decoded)]))
       (is (= [nil nil] (mapv peer-rpc/decode-peer-rpc-v2-bytes ["Hello normal chat message!" "BPR1:{:not-a-valid-type true}"])))
-      (is (= [:devops-idempotency-key-required 1] [(:error r-miss) (-> st-miss :diagnostics :devops-idempotency-key-required)]))
+      (is (= [:devops-idempotency-key-required 1] [(:error r-miss) (get-in st-miss [:diagnostics :devops-idempotency-key-required])]))
       (is (true? (:duplicate? r1-dup)))
-      (is (not (str/includes? (str (-> r1-dup :cached-response :output)) "LEAKME")))
+      (is (not (str/includes? (str (get-in r1-dup [:cached-response :output])) "LEAKME")))
       (is (= [3 :devops-idempotency-ring-full] [(count (:devops-admin-idempotency st4)) (:error r4)]))))
 
   (testing "Sandboxed SCI REPL: forbidden symbols, snapshot redaction, step/output bounds & unloaded fail-closed"
@@ -280,7 +280,7 @@
           r-log (sci-repl/eval-repl {:expr "(repl/log-tail 50)" :tier :devops-ro :snapshot {} :bounds {:max-output-bytes 1024}
                                      :host-ops {:log-tail (fn [_] (apply str (repeat 2000 "token=SUPERSECRET1234567890 line ")))}})]
       (is (every? #(not (contains? clean %)) [:token "token" :control-token :passphrase :privkey-bytes]))
-      (is (= 316999 (-> r-ro :result :ep)))
+      (is (= 316999 (get-in r-ro [:result :ep])))
       (is (not (str/includes? (:result-str r-ro) "secret-x25519")))
       (is (= {:open-peers 6} (:result r-browser)))
       (is (false? (:ok? (puzzle-ops/eval-repl {:expr "(repl/webrtc-stats)" :tier :readonly :snapshot dirty-snap}))))
@@ -439,10 +439,10 @@
 
   #?(:clj
      (testing "JVM run-bounded-devops-process!: drains >128 KiB without deadlock, scrubs env & finishes < 4s with grandchild FD open"
-       (let [r-big (jvm-shell/run-bounded-devops-process! {:bin "/usr/bin/head" :argv ["-c" "131072" "/dev/zero"] :timeout-ms 5000 :max-bytes 4096})
-             r-env (jvm-shell/run-bounded-devops-process! {:bin "/usr/bin/env" :argv [] :timeout-ms 5000 :max-bytes 4096})
+       (let [r-big (light-node/run-bounded-devops-process! {:bin "/usr/bin/head" :argv ["-c" "131072" "/dev/zero"] :timeout-ms 5000 :max-bytes 4096})
+             r-env (light-node/run-bounded-devops-process! {:bin "/usr/bin/env" :argv [] :timeout-ms 5000 :max-bytes 4096})
              t0 (System/currentTimeMillis)
-             r-gc (jvm-shell/run-bounded-devops-process! {:bin "/bin/sh" :argv ["-c" "echo parent-done; (sleep 5) &"] :timeout-ms 5000 :max-bytes 4096})
+             r-gc (light-node/run-bounded-devops-process! {:bin "/bin/sh" :argv ["-c" "echo parent-done; (sleep 5) &"] :timeout-ms 5000 :max-bytes 4096})
              elapsed (- (System/currentTimeMillis) t0)]
          (is (and (true? (:ok? r-big)) (= 4096 (count (:output r-big)))))
          (is (and (true? (:ok? r-env)) (str/includes? (:output r-env) "PATH=") (not (str/includes? (:output r-env) "BITECHO_"))))

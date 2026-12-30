@@ -5,12 +5,12 @@
             [bitecho.bridge.htlc :as htlc]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            #?(:clj [bitecho.crypto.key-provider :as kp])
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
@@ -24,13 +24,13 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as datalog]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.murmur.core :as murmur]
-            [bitecho.net.relay-pool :as relay-pool]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
-            [bitecho.schema :as schema]
+            [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.identity :as shell-identity])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
@@ -38,6 +38,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
+            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -45,11 +46,7 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
-                      [bitecho.crypto.key-provider :as kp]
-                      [bitecho.shell.identity :as shell-identity]
-                      [clojure.java.io :as io]]))
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.io File]
                    [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
@@ -249,11 +246,11 @@
                       pqc-live (:pqc-live res)
                       kem-live (:kem-live res)
                       fake-ident (merge pqc-live kem-live {:mldsa65-keypair (:mldsa65-keypair res)})
-                      ln-signer (conn-core/identity->mldsa65-signer fake-ident)
+                      ln-signer (ln-shared/identity->mldsa65-signer fake-ident)
                       srv-signer (id-shared/identity->server-mldsa65-signer fake-ident)
                       ed (make-ed-actor (str "lgb1-ed-" tag))
                       wrapped-v2 (when ln-signer
-                                   (env2/wrap-agent-event-detailed
+                                   (core-mesh/wrap-agent-event-detailed
                                     {:type :query-chain-state :epoch 1}
                                     (:pubkey-hex ed)
                                     (:privkey-bytes ed)
@@ -263,7 +260,7 @@
                                      :net-uri net-uri
                                      :dsa-provider dsa-prov}))
                       unwrapped-v2 (when (= :v2 (:wire-version wrapped-v2))
-                                     (:event (env2/unwrap-authenticated-agent-event-detailed
+                                     (:event (core-mesh/unwrap-authenticated-agent-event-detailed
                                               (:envelope wrapped-v2)
                                               {:net-uri net-uri
                                                :dsa-provider dsa-prov})))]
@@ -288,8 +285,8 @@
        (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-lgb1-eph-" (into-array FileAttribute [])))]
          (try
            (let [id-res (shell-identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:ephemeral-keystore? true})
-                 ln-id (jvm-shell/load-or-create-light-identity! (.getAbsolutePath tmp-dir) {:ephemeral-keystore? true})
-                 ln-signer (conn-core/identity->mldsa65-signer ln-id)
+                 ln-id (jvm-ln/load-or-create-light-identity! (.getAbsolutePath tmp-dir) {:ephemeral-keystore? true})
+                 ln-signer (ln-shared/identity->mldsa65-signer ln-id)
                  srv-signer (id-shared/identity->server-mldsa65-signer id-res)]
              (is (true? (:ok? id-res)))
              (is (= :ephemeral-memory (:keystore-security-tier id-res)))
@@ -305,7 +302,7 @@
              (is (some? (:kem-member-keys @(:live-kem-keys-atom id-res))))
              (is (= :mldsa65 (:signer-alg ln-signer)))
              (is (= :mldsa65 (:signer-alg srv-signer)))
-             (let [wrapped (env2/wrap-agent-event-detailed
+             (let [wrapped (core-mesh/wrap-agent-event-detailed
                             {:type :query-chain-state :epoch 1}
                             (:pubkey-hex ln-id)
                             (:privkey-bytes ln-id)
@@ -314,7 +311,7 @@
                              :mldsa65-signer ln-signer
                              :net-uri net-uri
                              :dsa-provider dsa-prov})
-                   unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed
+                   unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
                                       (:envelope wrapped) {:net-uri net-uri :dsa-provider dsa-prov}))]
                (is (= :v2 (:wire-version wrapped)))
                (is (= 2 (:envelope-version unwrapped)))
@@ -547,13 +544,13 @@
           lock-res (hub-dispatch/handle-command alice-ln lock-cmd (:privkey-bytes alice) alice-opts)
           lock-env (first (:net-envelopes lock-res))
           _ (is (true? (get-in lock-res [:response "ok"])))
-          _ (is (= :htlc-lock (-> lock-env :event :type)))
+          _ (is (= :htlc-lock (get-in lock-env [:event :type])))
           ;; Wrap into Envelope v2 (which injects :envelope-version 2 on unwrap!)
           alice-signer {:signer-alg :mldsa65
                         :signer-pk (:public-key (:mldsa-kp alice))
                         :signer-sk (:private-key (:mldsa-kp alice))
                         :principal-id (:principal-id alice)}
-          lock-v2 (:envelope (env2/wrap-agent-event-detailed
+          lock-v2 (:envelope (core-mesh/wrap-agent-event-detailed
                               (:event lock-env)
                               (:pubkey-hex alice)
                               (:privkey-bytes alice)
@@ -562,7 +559,7 @@
                                :mldsa65-signer alice-signer
                                :net-uri net-uri
                                :dsa-provider dsa-prov}))
-          lock-unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed
+          lock-unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
                                   lock-v2 {:current-epoch 10 :net-uri net-uri :dsa-provider dsa-prov}))
           _ (is (= 2 (:envelope-version lock-unwrapped)))
           ;; Consensus state with Streamlet enabled (single-validator quorum for deterministic block finality)
@@ -602,7 +599,7 @@
                         :signer-pk (:public-key (:mldsa-kp bob))
                         :signer-sk (:private-key (:mldsa-kp bob))
                         :principal-id (:principal-id bob)}
-            claim-v2 (:envelope (env2/wrap-agent-event-detailed
+            claim-v2 (:envelope (core-mesh/wrap-agent-event-detailed
                                  (:event claim-env)
                                  (:pubkey-hex bob)
                                  (:privkey-bytes bob)
@@ -611,7 +608,7 @@
                                   :mldsa65-signer bob-signer
                                   :net-uri net-uri
                                   :dsa-provider dsa-prov}))
-            claim-unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed
+            claim-unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
                                      claim-v2 {:current-epoch 11 :net-uri net-uri :dsa-provider dsa-prov}))
             sm-direct2 (:state (sm/handle-event (assoc sm-direct1 :epoch 11) claim-unwrapped))
             sz-end (cell/shadow-status-summary (:cell-shadow sm-direct2) :shadow-read-only)]
@@ -637,7 +634,7 @@
                    {:mldsa65-seed-bytes (make-bytes-n "ed-v2-eph-pqc" 32)
                     :x25519-seed-bytes (make-bytes-n "ed-v2-eph-x25" 32)
                     :mlkem768-seed-bytes (make-bytes-n "ed-v2-eph-kem" 64)})
-          eph-signer (conn-core/identity->mldsa65-signer (:pqc-live eph-pqc))
+          eph-signer (ln-shared/identity->mldsa65-signer (:pqc-live eph-pqc))
           ed-ln (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex ed-alice)} {:network-uri net-uri})
                     (assoc :epoch 20 :chain-epoch 20
                            :account {:balance 1000 :spendable 1000 :seq 0 :deps []}))
@@ -651,7 +648,7 @@
                                         "--hashlock" hl
                                         "--timelock-epoch" "25"])
                     (:privkey-bytes ed-alice))
-          lock-v2 (:envelope (env2/wrap-agent-event-detailed
+          lock-v2 (:envelope (core-mesh/wrap-agent-event-detailed
                               (:event (first (:net-envelopes lock-res)))
                               (:pubkey-hex ed-alice)
                               (:privkey-bytes ed-alice)
@@ -660,12 +657,12 @@
                                :mldsa65-signer eph-signer
                                :net-uri net-uri
                                :dsa-provider dsa-prov}))
-          lock-u (:event (env2/unwrap-authenticated-agent-event-detailed lock-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
+          lock-u (:event (core-mesh/unwrap-authenticated-agent-event-detailed lock-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
           ref-res (hub-dispatch/handle-command
                    (assoc ed-ln :epoch 25 :chain-epoch 25)
                    (cli/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
                    (:privkey-bytes ed-alice))
-          ref-v2 (:envelope (env2/wrap-agent-event-detailed
+          ref-v2 (:envelope (core-mesh/wrap-agent-event-detailed
                              (:event (first (:net-envelopes ref-res)))
                              (:pubkey-hex ed-alice)
                              (:privkey-bytes ed-alice)
@@ -674,7 +671,7 @@
                               :mldsa65-signer eph-signer
                               :net-uri net-uri
                               :dsa-provider dsa-prov}))
-          ref-u (:event (env2/unwrap-authenticated-agent-event-detailed ref-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
+          ref-u (:event (core-mesh/unwrap-authenticated-agent-event-detailed ref-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
           sm0 (make-shadow-sm-state
                {(:pubkey-hex ed-alice) (account/map->AccountState {:balance 1000 :seq 0 :deps []})
                 (:pubkey-hex ed-bob) (account/map->AccountState {:balance 0 :seq 0 :deps []})}
@@ -696,7 +693,7 @@
 (deftest ^:fast test-lc1b2-cli-ctl-flags-allowlists-and-inventory
   (testing "L-C1B-2 Rule 6: htlc-lock/htlc-claim/htlc-refund registered in CLI, flag validator, browser-cli, mesh, relay, and env2 allowlists"
     (doseq [ev [:htlc-lock :htlc-claim :htlc-refund]]
-      (is (contains? env2/allowed-agent-events ev))
+      (is (contains? core-mesh/allowed-agent-events ev))
       (is (contains? core-mesh/allowed-network-events ev))
       (is (contains? relay/validator-only-relay-event-types ev))
       (is (contains? env2/v2-generic-agent-event-types ev)))
@@ -704,18 +701,18 @@
       (is (contains? cli/all-recognized-cli-verbs-set verb))
       (is (contains? browser-cli/browser-cli-verb-inventory verb))
       (is (true? (get (cli/public-help-payload verb) "ok"))))
-    (is (true? (:ok? (schema/validate-ctl-flags
+    (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-lock"
                       ["--htlc-id" "h1" "--receiver" "echp1abc" "--amount" "200"
                        "--hashlock" (apply str (repeat 64 "a")) "--timelock-epoch" "50"
                        "--asset-id" "ECHO" "--pair-role" "initiator"]))))
-    (is (true? (:ok? (schema/validate-ctl-flags
+    (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-claim"
                       ["--htlc-id" "h1" "--preimage" (apply str (repeat 64 "b"))]))))
-    (is (true? (:ok? (schema/validate-ctl-flags
+    (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-claim"
                       ["--htlc-id" "h1" "--preimage-hex" (apply str (repeat 64 "b"))]))))
-    (is (true? (:ok? (schema/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"]))))
+    (is (true? (:ok? (cli/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"]))))
     (let [m-lock (cli/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
           m-claim (cli/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
           m-ref (cli/build-cmd-map "htlc-refund" ["--htlc-id" "h1"])]
@@ -844,7 +841,7 @@
                                       :meta {:operator (or (:operator r) (:provider r))
                                              :subnet-id (:subnet-id r) :genesis-cid (:genesis-cid r)
                                              :cap cap :settlement-grace-epochs (:settlement-grace-epochs r)}}))))
-                      s4 (or (-> opts :rollup-ledger :escrows) {}))
+                      s4 (or (get-in opts [:rollup-ledger :escrows]) {}))
         s5-clean (-> s5
                      (update :rollup-ledger #(if (map? %) (dissoc % :escrows) {:channels {}}))
                      (update-in [:durable :bridge/htlc] #(if (map? %) (dissoc % :htlcs) {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}})))
@@ -993,7 +990,7 @@
                      :to-generation 2
                      :preserved-accounts-cid (:cid preserved-blob)
                      :network-genesis-cid fx-gen2-cid
-                     :policy-theta config/ratified-theta-star
+                     :policy-theta deploy/ratified-theta-star
                      :ratified-bip-cid (det-cid64 "bip-059-gc2a")}
                     extra-spec)]
     (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
@@ -1116,7 +1113,7 @@
       (is (= 95000 (get-in st2 [:ledger (:pubkey alice) :balance])))
       (is (nil? (get-in st2 [:escrows "esc-cap-2"])))
       (is (= (:cells st1) (:cells st2)))
-      (is (= 1 (-> st2 :diagnostics :cell-cutover-rejected)))
+      (is (= 1 (get-in st2 [:diagnostics :cell-cutover-rejected])))
       (is (some #(= :cell-active-cap-exceeded (:code %)) (:commands r2)))
       (is (= 110000 (treasury/total-supply-ech st2))))))
 
@@ -1180,10 +1177,10 @@
       (is (= 47000 (get-in st1 [:ledger (:pubkey alice) :balance])))
       (is (= 46000 (get-in st1 [:ledger (:pubkey carol) :balance])))
       (is (= 1 (long (or (:failed-receipts-count st1) 0))))
-      (is (= 1 (-> st1 :diagnostics :cell-cutover-receipt-rejected)))
+      (is (= 1 (get-in st1 [:diagnostics :cell-cutover-receipt-rejected])))
       (is (some #(= :cell-active-cap-exceeded (:code %)) (:_cell-cutover-receipt-fx st1)))
       (is (= 110000 (treasury/total-supply-ech st1)))
-      (is (true? (-> st1 :cell-shadow :healthy?))))))
+      (is (true? (get-in st1 [:cell-shadow :healthy?]))))))
 
 (deftest gate-c2a-schema-v2-digest-checkpoint-and-boot-rehydration-test
   (testing "Schema v2 checkpoint digest changes on Cell mutations, round-trips via :receive-checkpoint and Fressian + rebind-restored-state, and fails closed on missing Schema v2 / CID / tampered cells"
@@ -1206,7 +1203,7 @@
                 :latest-finalized-block-hash bh
                 :blocks {bh blk}
                 :block-depths {bh 12}})
-          d0 (deploy/compute-checkpoint-state-digest st0)
+          d0 (sm/compute-checkpoint-state-digest st0)
           ;; Mutate via finalized block with :lock-intent in :active-cutover
           lock-rcpt {:type :lock-intent
                      :receipt-id "chk-rcpt-1"
@@ -1229,8 +1226,8 @@
                          :latest-finalized-block-hash bh1)
                   sm/execute-finalized-blocks
                   (dissoc :_cell-cutover-committed? :_cell-cutover-receipt-fx))
-          d1 (deploy/compute-checkpoint-state-digest st1)
-          snap (murmur/build-checkpoint-snapshot st1)
+          d1 (sm/compute-checkpoint-state-digest st1)
+          snap (sm/build-checkpoint-snapshot st1)
           ;; Peer receiving checkpoint at epoch 5 in :active-cutover mode
           peer0 (assoc st0 :epoch 5 :last-executed-finalized-epoch 5 :latest-finalized-block-hash nil :blocks {})
           recv-res (sm/handle-event peer0 {:type :receive-checkpoint :checkpoint snap})
@@ -1246,13 +1243,13 @@
       (is (= 1 (count (:cells peer1))))
       (is (= (:cells st1) (:cells peer1)))
       (is (= (:rev-by-origin st1) (:rev-by-origin peer1)))
-      (is (true? (-> peer1 :cell-shadow :healthy?)))
-      (is (= :active-cutover (-> peer1 :cell-shadow :mode)))
+      (is (true? (get-in peer1 [:cell-shadow :healthy?])))
+      (is (= :active-cutover (get-in peer1 [:cell-shadow :mode])))
       ;; Rehydration from disk snapshot
       (is (not (contains? disk-st :cell-shadow)))
       (is (= (:cells st1) (:cells booted)))
-      (is (= :active-cutover (-> booted :cell-shadow :mode)))
-      (is (true? (-> booted :cell-shadow :healthy?)))
+      (is (= :active-cutover (get-in booted [:cell-shadow :mode])))
+      (is (true? (get-in booted [:cell-shadow :healthy?])))
       (is (= 100000 (treasury/total-supply-ech booted)))
       ;; Fail-closed boot checks:
       ;; 1. Schema v1 rejected on :active-cutover and :genesis-reserved
@@ -1293,7 +1290,7 @@
         ;; First run without :lifted-cells-cid to verify determinism & get canonical lifted-cells-cid
         ptr-base (sign-option-b-pointer preserved-blob {})
         res-a (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
-        pre-supply (-> res-a :summary :total-supply-pre)
+        pre-supply (get-in res-a [:summary :total-supply-pre])
         res-b (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
         lifted-cid (:lifted-cells-cid res-a)
         ;; GC2A-3: Quorum-signed pointer committing to :lifted-cells-cid
@@ -1312,19 +1309,19 @@
       (is (= 64 (count lifted-cid)))
       ;; Exact supply conservation (pre == post, excluding chartered vault)
       (is (= pre-supply (treasury/total-supply-ech gen2-st)))
-      (is (= pre-supply (-> res-bound :summary :total-supply-pre)))
-      (is (= pre-supply (-> res-bound :summary :total-supply-post)))
+      (is (= pre-supply (get-in res-bound [:summary :total-supply-pre])))
+      (is (= pre-supply (get-in res-bound [:summary :total-supply-post])))
       (is (= pre-supply (:genesis-custody-supply gen2-st)))
       (is (= 2 (:network-generation gen2-st)))
       (is (= 0 (:epoch gen2-st)))
       (is (= :active-cutover (:cell-shadow-mode gen2-st)))
-      (is (= :active-cutover (-> gen2-st :config :cell-shadow-mode)))
-      (is (= 3 (-> gen2-st :config :snapshot-schema-version)))
+      (is (= :active-cutover (get-in gen2-st [:config :cell-shadow-mode])))
+      (is (= 3 (get-in gen2-st [:config :snapshot-schema-version])))
       ;; Schema v3: all 5 legacy maps stripped cleanly!
       (is (nil? (:escrows gen2-st)))
       (is (nil? (:bounty-escrows gen2-st)))
       (is (nil? (:vaults gen2-st)))
-      (is (nil? (-> gen2-st :rollup-ledger :escrows)))
+      (is (nil? (get-in gen2-st [:rollup-ledger :escrows])))
       (is (nil? (get-in gen2-st [:durable :bridge/htlc :htlcs])))
       (is (contains? (:chartered-vaults gen2-st) "vlt-chartered-1"))
       ;; GC2A-1: active vault-spend-dac carried & rebased, revoked DAC dropped
@@ -1346,17 +1343,17 @@
         (is (= (:cell-id c-esc)
                (cell/derive-cell-id {:network-uri net-uri :network-genesis-cid fx-gen2-cid
                                      :origin-kind :escrow :origin-id "esc-dev-live" :shadow-rev 0})))
-        (is (= (:pubkey bob) (-> c-esc :meta :receiver)))
-        (is (= fx-deliverable-1 (-> c-esc :meta :deliverable-hash)))
-        (is (= 5000 (-> c-bnt :meta :gross-amount)))
-        (is (= "circle://ecosystem" (-> c-vlt :meta :entity-uri)))
-        (is (= 2 (-> c-vlt :meta :threshold)))
-        (is (= :ecosystem (-> c-vlt :meta :custody-bucket)))
+        (is (= (:pubkey bob) (get-in c-esc [:meta :receiver])))
+        (is (= fx-deliverable-1 (get-in c-esc [:meta :deliverable-hash])))
+        (is (= 5000 (get-in c-bnt [:meta :gross-amount])))
+        (is (= "circle://ecosystem" (get-in c-vlt [:meta :entity-uri])))
+        (is (= 2 (get-in c-vlt [:meta :threshold])))
+        (is (= :ecosystem (get-in c-vlt [:meta :custody-bucket])))
         (is (true? (:chartered? c-ch)))
-        (is (= (:pubkey bob) (-> c-htlc :meta :receiver)))
-        (is (= (det-cid64 "devnet-htlc-hl1") (-> c-htlc :meta :hashlock)))
-        (is (= (:pubkey bob) (-> c-vc :meta :operator)))
-        (is (= net-uri (-> c-vc :meta :subnet-id)))
+        (is (= (:pubkey bob) (get-in c-htlc [:meta :receiver])))
+        (is (= (det-cid64 "devnet-htlc-hl1") (get-in c-htlc [:meta :hashlock])))
+        (is (= (:pubkey bob) (get-in c-vc [:meta :operator])))
+        (is (= net-uri (get-in c-vc [:meta :subnet-id])))
         ;; GC2A-2: Epoch & expiry rebasing on lifted cells!
         (is (= 0 (:epoch c-esc)))
         (is (= 50 (:expires-epoch c-esc)))
@@ -1472,7 +1469,7 @@
         (is (nil? (:bounty-escrows st6)))
         (is (nil? (:vaults st6)))
         (is (nil? (get-in st6 [:durable :bridge/htlc :htlcs])))
-        (is (nil? (-> st6 :rollup-ledger :escrows)))
+        (is (nil? (get-in st6 [:rollup-ledger :escrows])))
         (is (nil? (cell/cell-by-origin st6 :escrow "gen2-esc-new")))
         (is (some? (cell/cell-by-origin st6 :bounty-escrow "gen2-bnt-new")))
         (is (some? (cell/cell-by-origin st6 :htlc "gen2-htlc-new")))
@@ -1485,7 +1482,7 @@
         (is (= 50 (:total-burned st6)))
         ;; Persisted Fressian restore in :active-cutover preserves exact cells & supply!
         (is (= :active-cutover (:cell-shadow-mode rolled-back)))
-        (is (= :active-cutover (-> rolled-back :config :cell-shadow-mode)))
+        (is (= :active-cutover (get-in rolled-back [:config :cell-shadow-mode])))
         (is (= :active-cutover (:mode rb-sh)))
         (is (true? (:healthy? rb-sh)))
         (is (= supply-before-rollback supply-after-rollback))
@@ -1548,8 +1545,8 @@
                       burned (long (or (:total-burned s6) 0))
                       sup-active (treasury/total-supply-ech s6)
                       [sh-rb fx-rb] (cell/rehydrate-shadow-from-consensus-cells s6 {:mode :active-cutover :network-uri net-uri :network-genesis-cid fx-gen2-cid})
-                      d-a (deploy/compute-checkpoint-state-digest s6)
-                      d-b (deploy/compute-checkpoint-state-digest (dissoc s6 :cell-shadow))]
+                      d-a (sm/compute-checkpoint-state-digest s6)
+                      d-b (sm/compute-checkpoint-state-digest (dissoc s6 :cell-shadow))]
                   (and (= init-sup (+ sup-active burned))
                        (= 2 (count (:cells s6)))
                        (= 2 (count (:cell-nullifiers s6)))
@@ -1649,13 +1646,13 @@
           blob (deploy/make-preserved-accounts-blob ledger)
           ptr (sign-option-b-pointer blob {})
           res-eq (deploy/apply-option-b-genesis-reset-snapshot gen1-eq ptr blob {:target-mode :active-cutover})
-          by-orig (into {} (map (fn [[_ c]] [[(:origin-kind c) (:origin-id c)] c])) (-> res-eq :state :cells))
+          by-orig (into {} (map (fn [[_ c]] [[(:origin-kind c) (:origin-id c)] c])) (get-in res-eq [:state :cells]))
           gen1-bal (assoc-in gen1-eq [:durable :bridge/htlc :balances] {alice 50})
           res-bal (deploy/apply-option-b-genesis-reset-snapshot gen1-bal ptr blob {:target-mode :active-cutover})]
       (is (true? (:ok? res-eq)))
       (is (= 1 (:expires-epoch (get by-orig [:escrow "e-eq"]))))
       (is (= 0 (:expires-epoch (get by-orig [:escrow "e-lt"]))))
-      (is (nil? (-> res-eq :state :escrows)))
+      (is (nil? (get-in res-eq [:state :escrows])))
       (is (nil? (get by-orig [:vault "v-burned"])))
       (is (false? (:ok? res-bal)))
       (is (= :non-zero-bridge-htlc-balances (:error res-bal))))))
@@ -1720,8 +1717,8 @@
       (is (= 2 (:network-generation rebound)))
       (is (= fx-gen2-cid (:network-genesis-cid rebound)))
       (is (= (count (:cells gen2-st)) (count (:cells rebound))))
-      (is (nil? (-> rebound :cell-shadow :cells)))
-      (is (= (count (:cells gen2-st)) (count (-> rebound :cell-shadow :by-origin)))))))
+      (is (nil? (get-in rebound [:cell-shadow :cells])))
+      (is (= (count (:cells gen2-st)) (count (get-in rebound [:cell-shadow :by-origin])))))))
 
 (defn- sign-ed-tuple
   [ed tuple]
@@ -1834,7 +1831,7 @@
                       p-vlt (cell/project-vault-from-cell c-vlt)
                       p-htlc (cell/project-htlc-from-cell c-htlc)
                       p-vc (cell/project-voucher-channel-from-cell c-vc)]
-                  (and (true? (-> st :cell-shadow :healthy?))
+                  (and (true? (get-in st [:cell-shadow :healthy?]))
                        (every? #(<= (count (:meta %)) cell/default-max-meta-keys) [c-esc c-bnt c-vlt c-htlc c-vc])
                        (every? #(nil? (:owner-multisig %)) [c-esc c-bnt c-htlc c-vc])
                        (true? (cell/valid-owner-multisig? (:owner-multisig c-vlt)))
@@ -1862,7 +1859,7 @@
                        (= (:auditor-net bnt-entry) (:auditor-net p-bnt))
                        ;; Vault parity (:vault-seq -> :seq, :payer distinct from :owner-principal-id, :owner-multisig)
                        (= vlt-seq (:seq c-vlt) (:vault-seq p-vlt))
-                       (= carol (-> c-vlt :meta :payer) (:payer p-vlt))
+                       (= carol (get-in c-vlt [:meta :payer]) (:payer p-vlt))
                        (= alice (:owner-principal-id p-vlt))
                        (= oms (:owner-multisig p-vlt))
                        (= vlt-bucket (:custody-bucket p-vlt))
@@ -1907,7 +1904,7 @@
                    {:epoch 20
                     :root-unallocated 500000
                     :root-owner-multisig root-ms-1})
-          create-tuple (account/vault-create-signing-tuple
+          create-tuple (vault/vault-create-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid fx-gen2-cid
                          :vault-id "vlt-rot-1"
@@ -1931,7 +1928,7 @@
           _ (is (true? (:ok? c-res)))
           ;; Rotate :root-owner-multisig -> root-ms-2 with zero legacy :vaults!
           st-rotated (assoc (:state c-res) :root-owner-multisig root-ms-2)
-          issue-tuple (account/dac-issue-signing-tuple
+          issue-tuple (vault/dac-issue-signing-tuple
                        {:network-uri net-uri
                         :network-genesis-cid fx-gen2-cid
                         :dac-id "dac-rot-1"
@@ -1962,7 +1959,7 @@
                      :expires-epoch 200
                      :owner-signatures {(:pubkey r1a) (sign-ed-tuple r1a issue-tuple)
                                         (:pubkey r1b) (sign-ed-tuple r1b issue-tuple)}})
-          revoke-tuple (account/dac-revoke-signing-tuple
+          revoke-tuple (vault/dac-revoke-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid fx-gen2-cid
                          :dac-id "dac-rot-1"
@@ -2126,7 +2123,7 @@
                        (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
                        (= :active-cutover (:cell-shadow-mode st-auto))
                        mismatch?
-                       (:ok? ok-cu) (= :active-cutover (-> ok-cu :state :cell-shadow-mode))
+                       (:ok? ok-cu) (= :active-cutover (get-in ok-cu [:state :cell-shadow-mode]))
                        (not (:ok? bad-cu)) (= :cell-mode-consensus-mismatch (:error bad-cu))
                        (pos? (long (get-in st1 [:diagnostics :cell-conservation-mismatch] 0)))
                        (some #(= :cell-conservation-mismatch (or (:code %) (:reason %))) (:_cell-cutover-receipt-fx st1))
@@ -2155,7 +2152,7 @@
        (nil? (:bounty-escrows st))
        (nil? (:vaults st))
        (nil? (get-in st [:durable :bridge/htlc :htlcs]))
-       (nil? (-> st :rollup-ledger :escrows))))
+       (nil? (get-in st [:rollup-ledger :escrows]))))
 
 (defn- mk-v3-cutover-state
   "Builds a clean Schema v3 `:active-cutover` state with ZERO legacy maps."
@@ -2228,7 +2225,7 @@
                                                       :epoch 25}))
                       st2 (:state end-res)
                       post-supply (+ (treasury/total-supply-ech st2) (long (or (:total-burned st2) 0)))
-                      cons-7 (account/verify-7-bucket-conservation st2)
+                      cons-7 (vault/verify-7-bucket-conservation st2)
                       cons-8 (vault/verify-8-bucket-conservation st2)]
                   (and (assert-zero-legacy-maps? st1)
                        (assert-zero-legacy-maps? st2)
@@ -2297,7 +2294,7 @@
                       pre-supply (treasury/total-supply-ech st0)
           ;; Create parent & child vaults in :bootstrap bucket
                       sign-create (fn [vid cb b]
-                                    (let [tup (account/vault-create-signing-tuple
+                                    (let [tup (vault/vault-create-signing-tuple
                                                {:network-uri net-uri :network-genesis-cid gen2-cid
                                                 :vault-id vid :entity-uri (str "org/" vid)
                                                 :custody-bucket cb :puzzle-hash phash
@@ -2313,7 +2310,7 @@
                                                           :signature (sign-create "v-child" :bootstrap bal)})
                       st2 (:state c2)
           ;; Issue & spend via Vault Spend-DAC
-                      iss-tup (account/dac-issue-signing-tuple
+                      iss-tup (vault/dac-issue-signing-tuple
                                {:network-uri net-uri :network-genesis-cid gen2-cid
                                 :dac-id "dac-1" :vault-id "v-parent" :holder-pubkey holder-spki
                                 :max-per-epoch-bps 500 :issued-epoch 10 :expires-epoch 50})
@@ -2323,7 +2320,7 @@
                                                                 :issuer-pubkey owner-spki
                                                                 :max-per-epoch-bps 500 :issued-epoch 10
                                                                 :expires-epoch 50 :signature iss-sig})
-                      sp-tup (account/dac-spend-signing-tuple
+                      sp-tup (vault/dac-spend-signing-tuple
                               {:network-uri net-uri :network-genesis-cid gen2-cid
                                :dac-id "dac-1" :vault-id "v-parent" :receiver (:pub-hex rec)
                                :amount dac-spend :epoch 10})
@@ -2447,7 +2444,7 @@
                        (= pre-supply (treasury/total-supply-ech st1) post-supply)
                        (= (- cap charge) (:amount (cell/cell-by-origin st2 :voucher-channel dac-id)))
                        (nil? (cell/cell-by-origin st3 :voucher-channel dac-id))
-                       (seq (-> st3 :rollup-ledger :channels))
+                       (seq (get-in st3 [:rollup-ledger :channels]))
                        (:ok? (vault/verify-8-bucket-conservation st3))))))
 
 (defspec ^{:doc "G-C2b-2: Schema v3 digest is deterministic, invariant to deleted legacy maps, and tamper-evident on active cells."}
@@ -2511,14 +2508,14 @@
       (is (true? (:ok? up-res)))
       (is (= 12 (count (:cells st-v3))))
       (is (= 3 (:snapshot-schema-version st-v3)))
-      (is (= 3 (-> st-v3 :config :snapshot-schema-version)))
-      (is (= 3 (-> st-v3 :config :min-snapshot-schema-version)))
+      (is (= 3 (get-in st-v3 [:config :snapshot-schema-version])))
+      (is (= 3 (get-in st-v3 [:config :min-snapshot-schema-version])))
       (is (assert-zero-legacy-maps? st-v3))
       (is (= pre-supply (treasury/total-supply-ech st-v3)))
       (is (= #{"v-1" "v-2"} (:chartered-vaults st-v3)))
       (is (= {"d-1" {:dac-id "d-1" :vault-id "v-1"}} (:vault-spend-dacs st-v3)))
       (is (= #{"old-settled-1"} (:settled-escrow-ids st-v3)))
-      (is (= {[:ch1] {:settled-seq 3 :settled-amt 50}} (-> st-v3 :rollup-ledger :channels)))
+      (is (= {[:ch1] {:settled-seq 3 :settled-amt 50}} (get-in st-v3 [:rollup-ledger :channels])))
       (is (= #{d-hash-1} (get-in st-v3 [:durable :bridge/htlc :used-hashlocks])))
       ;; Fail closed when not :active-cutover
       (let [bad-res (deploy/upgrade-v2-state-to-v3 (assoc st-v2 :cell-shadow-mode :shadow-read-only
@@ -2547,8 +2544,8 @@
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
         sign-pqc (fn [ptr]
                    (let [full-ptr (assoc ptr :author-pubkey pid)
-                         canon (state-root/canonical-config-pointer-map full-ptr)
-                         pbytes (crypto/canonical-signing-bytes (state-root/canonical-config-pointer-signing-payload canon))
+                         canon (deploy/canonical-config-pointer-map full-ptr)
+                         pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
                          pf (:proof (principal/sign-principal-proof
                                      {:signer-alg :mldsa65
                                       :signer-pk (:public-key kp)
@@ -2556,7 +2553,7 @@
                                       :context :pointer}
                                      pbytes
                                      dsa-prov))
-                         man-cid (-> canon :artifacts :light-node-manifest-cid)]
+                         man-cid (get-in canon [:artifacts :light-node-manifest-cid])]
                      (cond-> (merge full-ptr canon {:principal-proof pf})
                        man-cid (assoc :light-node-manifest-cid man-cid))))]
     (prop/for-all [code-cid gen-hex-64
@@ -2576,35 +2573,35 @@
                           signed (sign-pqc base)
                           st {:trusted-deploy-authorities #{pid}
                               :deploy-channel :canary}
-                          ok-res (state-root/verify-config-pointer st signed {:check-seq? false})
+                          ok-res (deploy/verify-config-pointer st signed {:check-seq? false})
                        ;; Tamper 1: mutate top-level :light-node-manifest-cid only
-                          tamper-top (state-root/verify-config-pointer
+                          tamper-top (deploy/verify-config-pointer
                                       st (assoc signed :light-node-manifest-cid alt-cid) {:check-seq? false})
                        ;; Tamper 2: mutate both top-level and [:artifacts :light-node-manifest-cid]
-                          tamper-both (state-root/verify-config-pointer
+                          tamper-both (deploy/verify-config-pointer
                                        st (-> signed
                                               (assoc :light-node-manifest-cid alt-cid)
                                               (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
                                        {:check-seq? false})
                        ;; Tamper 3 (M1): sign WITHOUT manifest CID, then tack unsigned :light-node-manifest-cid or :manifest-cid
                           signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
-                          tamper-inject (state-root/verify-config-pointer
+                          tamper-inject (deploy/verify-config-pointer
                                          st (assoc signed-no-man :light-node-manifest-cid alt-cid)
                                          {:check-seq? false})
-                          tamper-inject-generic (state-root/verify-config-pointer
+                          tamper-inject-generic (deploy/verify-config-pointer
                                                  st (assoc signed-no-man :manifest-cid alt-cid)
                                                  {:check-seq? false})
                        ;; M3: string-keyed :artifacts + top-level manifest CID fails closed (no ClassCastException!)
-                          mixed-keys-res (state-root/verify-config-pointer
+                          mixed-keys-res (deploy/verify-config-pointer
                                           st (assoc base :artifacts {"light-node" "abcd"})
                                           {:check-seq? false})
                        ;; L1: sign-pqc emits self-consistent top-level + :artifacts
                           l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
-                          l1-ok (state-root/verify-config-pointer st l1-signed {:check-seq? false})]
+                          l1-ok (deploy/verify-config-pointer st l1-signed {:check-seq? false})]
                       (and (true? (:ok? ok-res))
                            (= man-cid (:light-node-manifest-cid signed))
-                           (= man-cid (-> signed :artifacts :light-node-manifest-cid))
-                           (= man-cid (get-in (state-root/canonical-config-pointer-map signed)
+                           (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
+                           (= man-cid (get-in (deploy/canonical-config-pointer-map signed)
                                               [:artifacts :light-node-manifest-cid]))
                            (= man-cid (state-root/resolve-bundle-manifest-cid signed :light-node))
                            (false? (:ok? tamper-top))
@@ -2638,12 +2635,12 @@
                   (and (true? (:healthy? sh-sunset))
                        (zero? (:divergence-count sh-sunset))
                        (zero? (:conservation-error-count sh-sunset))
-                       (= burn-amt (-> sh-sunset :burn-totals :sunset-burn))
+                       (= burn-amt (get-in sh-sunset [:burn-totals :sunset-burn]))
                        (= rem-amt (get-in sh-sunset [:totals-by-origin [:vault :ECHO]]))
                        (true? (:healthy? sh-spend))
                        (zero? (:divergence-count sh-spend))
                        (zero? (:conservation-error-count sh-spend))
-                       (zero? (-> sh-spend :burn-totals :sunset-burn))
+                       (zero? (get-in sh-spend [:burn-totals :sunset-burn]))
                        (= rem-amt (get-in sh-spend [:totals-by-origin [:vault :ECHO]]))))))
 
 (defspec ^{:doc "Generative property: prop-e2b-same-epoch-bootstrap-release-alongside-sunset."}
@@ -2667,7 +2664,7 @@
                        (zero? (:conservation-error-count sh3))
                        (zero? (:mirror-error-count sh3))
                        (empty? (:cells sh3))
-                       (= bal-a (-> sh3 :burn-totals :sunset-burn))))))
+                       (= bal-a (get-in sh3 [:burn-totals :sunset-burn]))))))
 
 (defspec ^{:doc "Generative property: prop-e2c-equal-balance-metadata-skip-vs-cell-field-update."}
   prop-e2c-equal-balance-metadata-skip-vs-cell-field-update 40
@@ -2691,8 +2688,8 @@
                        (= :partners (:custody-bucket new-cell))
                        (= "echp1owner2" (:owner new-cell))
                        (= new-exp (:expires-epoch new-cell))
-                       (= bal (-> sh-reclass :totals-by-custody :partners))
-                       (zero? (-> sh-reclass :totals-by-custody :ecosystem))))))
+                       (= bal (get-in sh-reclass [:totals-by-custody :partners]))
+                       (zero? (get-in sh-reclass [:totals-by-custody :ecosystem]))))))
 
 (deftest prop-e3-p2p-link-bind-outer-from-matches-inner-sender
   (let [res (tc/quick-check
@@ -2704,24 +2701,24 @@
                              true
                              (let [alias-reg {:aliases {pk-a root-a}}]
                                (and ;; Exact match (case & trim insensitive)
-                                (true? (relay-pool/p2p-link-bind-outer-from-matches?
+                                (true? (browser/p2p-link-bind-outer-from-matches?
                                         true (str " " (str/upper-case pk-a) " ") pk-a nil))
                     ;; Canonical alias match via :rotation-registry
-                                (true? (relay-pool/p2p-link-bind-outer-from-matches?
+                                (true? (browser/p2p-link-bind-outer-from-matches?
                                         true root-a pk-a alias-reg))
-                                (true? (relay-pool/p2p-link-bind-outer-from-matches?
+                                (true? (browser/p2p-link-bind-outer-from-matches?
                                         true pk-a root-a alias-reg))
                     ;; Cross-principal spoof rejected fail-closed!
-                                (false? (relay-pool/p2p-link-bind-outer-from-matches?
+                                (false? (browser/p2p-link-bind-outer-from-matches?
                                          true pk-b pk-a alias-reg))
                     ;; Missing/blank outer :from or inner :sender rejected when v2?
-                                (false? (relay-pool/p2p-link-bind-outer-from-matches? true nil pk-a alias-reg))
-                                (false? (relay-pool/p2p-link-bind-outer-from-matches? true "" pk-a alias-reg))
-                                (false? (relay-pool/p2p-link-bind-outer-from-matches? true pk-a nil alias-reg))
+                                (false? (browser/p2p-link-bind-outer-from-matches? true nil pk-a alias-reg))
+                                (false? (browser/p2p-link-bind-outer-from-matches? true "" pk-a alias-reg))
+                                (false? (browser/p2p-link-bind-outer-from-matches? true pk-a nil alias-reg))
                     ;; Non-v2 frame passes through cleanly
-                                (true? (relay-pool/p2p-link-bind-outer-from-matches? false nil pk-a nil)))))))]
+                                (true? (browser/p2p-link-bind-outer-from-matches? false nil pk-a nil)))))))]
     (is (:pass? res) (pr-str res)))
   #?(:clj
      (testing "browser_main.cljs wires p2p-link-bind-outer-from-matches? before pinning or opening P2P"
        (let [src (slurp (io/file "src/bitecho/browser_main.cljs"))]
-         (is (str/includes? src "relay-pool/p2p-link-bind-outer-from-matches?"))))))
+         (is (str/includes? src "browser/p2p-link-bind-outer-from-matches?"))))))

@@ -270,7 +270,7 @@
             cc-hdr (get lower-lookup "cache-control")
             csp (get lower-lookup "content-security-policy")
             cc-tokens (when cc-hdr (set (map #(str/lower-case (str/trim %)) (str/split cc-hdr #","))))
-            csp-dirs (when (schema/non-blank-str? csp) (parse-csp-directives csp))
+            csp-dirs (when (and (string? csp) (not (str/blank? csp))) (parse-csp-directives csp))
             script-src (get csp-dirs "script-src")
             connect-src (get csp-dirs "connect-src")
             any-unsafe-eval? (some #(contains? % "'unsafe-eval'") (vals csp-dirs))]

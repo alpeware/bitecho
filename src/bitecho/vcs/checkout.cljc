@@ -541,7 +541,7 @@
                         raw-exp (get opts "--expected-result-tree-cid")
                         patch-str (get opts "--patch")
                         patch-file (get opts "--patch-file")
-                        has-patch-str? (schema/non-blank-str? patch-str)
+                        has-patch-str? (and (string? patch-str) (not (str/blank? patch-str)))
                         has-patch-file? (and (string? patch-file)
                                              (not (str/blank? patch-file))
                                              (not (str/includes? patch-file "\u0000")))]

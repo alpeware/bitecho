@@ -3,6 +3,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
    - Mounted into `bitecho.kernel` at `[:durable :hub/messaging]` via `bitecho.fx/mount`."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
@@ -16,6 +17,8 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
+
+(def ^:private bytes? common/bytes?)
 
 (def broadcast-seen-max-entries
   "e2-micro bound: max entries retained in :broadcast-seen FIFO/LRU set (1024)."
@@ -778,7 +781,7 @@
               ep-k (when (and (integer? cur-ep) (pos? (long cur-ep))) (long cur-ep))
               raw-entry (when ep-k (or (get-in sub-st [:keys ep-k]) (get-in sub-st [:keys (str ep-k)])))
               ep-key (if (map? raw-entry) (:epoch-master-key raw-entry) raw-entry)]
-          (if (and ep-k (common/bytes? ep-key) (= 32 (fressian/count-bytes ep-key)))
+          (if (and ep-k (bytes? ep-key) (= 32 (fressian/count-bytes ep-key)))
             {:status :ready
              :key-epoch ep-k
              :epoch-master-key ep-key}
@@ -1365,7 +1368,7 @@
                                                   (= :open (get-in session [:p2p :phase])))
                            effective-sk (or privkey-bytes
                                             (when-let [pk (:privkey state)]
-                                              (try (if (common/bytes? pk) pk (basalt/hex->bytes pk)) (catch #?(:clj Exception :cljs :default) _ nil)))
+                                              (try (if (bytes? pk) pk (basalt/hex->bytes pk)) (catch #?(:clj Exception :cljs :default) _ nil)))
                                             (when-let [pk-b (get-in state [:identity :privkey-bytes])] pk-b))
                            auto-answer? (or already-connected?
                                             (and (boolean (:autonomous? state))

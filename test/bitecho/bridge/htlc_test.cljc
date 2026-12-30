@@ -152,15 +152,15 @@
              [k1 _] (kernel/step-one k0 {:op :bridge/escrow-lock :genesis-cid genesis-cid :maker maker :asset-id token-asset :amount out-gross})
              [k2 fx2] (kernel/step-one k1 swap-ev)
              [k3 fx3] (kernel/step-one k2 (assoc swap-ev :current-epoch 101))
-             fx-ledger (-> k2 :durable :bridge/fx)]
+             fx-ledger (get-in k2 [:durable :bridge/fx])]
          (and (= :fx-escrow-insufficient (:code (first fx-no-esc)))
-              (= init-echo (total-fx-supply (-> k-no-esc :durable :bridge/fx) :ECHO))
+              (= init-echo (total-fx-supply (get-in k-no-esc [:durable :bridge/fx]) :ECHO))
               (= :fx/emit (:fx/type (first fx2)))
               (= init-echo (total-fx-supply fx-ledger :ECHO))
               (= init-tok (total-fx-supply fx-ledger token-asset))
               (= in-amt (get-in fx-ledger [:balances [maker :ECHO]]))
               (= :fx-quote-already-consumed (:code (first fx3)))
-              (= 1 (-> k3 :diagnostics :dropped))))))))
+              (= 1 (get-in k3 [:diagnostics :dropped]))))))))
 
 ;; =============================================================================
 ;; 2. FX Math, Quotes, HTLC Boundaries & Persistence / Generation Fence
@@ -214,9 +214,9 @@
       (is (false? (browser-shell/allowed-persistence-key? "bridge-preimages")))
       (is (= 2 (:generation c2)))
       (is (= :stale-generation-ignored (:code (first fx-stale))))
-      (is (= 1 (-> c3 :diagnostics :dropped)))
+      (is (= 1 (get-in c3 [:diagnostics :dropped])))
       (is (= :stale-generation-ignored (:code (first fx-future))))
-      (is (= 2 (-> c4 :diagnostics :dropped))))))
+      (is (= 2 (get-in c4 [:diagnostics :dropped]))))))
 
 ;; =============================================================================
 ;; 3. Two-Domain Cross-Ledger HTLC Trace, Verb Registry & Wave 2 Hardening
@@ -239,12 +239,12 @@
           [k-a3 fx-a3] (kernel/step-one k-a2 {:op :bridge/htlc-refund :genesis-cid genesis-cid :htlc-id "domA-1" :current-epoch 150})
           [k-sec fx-sec] (kernel/step-one k-a3 {:op :persist/save :genesis-cid genesis-cid :payload {:bridge-preimages {"domA-1" preimage}}})]
       (is (= [:fx/emit :fx/emit :fx/emit :fx/emit] (mapv #(:fx/type (first %)) [fx-a1 fx-b1 fx-b2 fx-a2])))
-      (is (= [:fx/diagnose :htlc-already-settled 1] [(:fx/type (first fx-a3)) (:code (first fx-a3)) (-> k-a3 :diagnostics :dropped)]))
-      (is (= [4000 1000 5000] [(get-in k-a2 [:durable :bridge/htlc :balances [alice :ECHO]]) (get-in k-a2 [:durable :bridge/htlc :balances [bob :ECHO]]) (total-htlc-supply (-> k-a2 :durable :bridge/htlc) :ECHO)]))
-      (is (= [6500 1500 8000] [(get-in k-b2 [:durable :bridge/htlc :balances [bob subnet-b-asset]]) (get-in k-b2 [:durable :bridge/htlc :balances [alice subnet-b-asset]]) (total-htlc-supply (-> k-b2 :durable :bridge/htlc) subnet-b-asset)]))
+      (is (= [:fx/diagnose :htlc-already-settled 1] [(:fx/type (first fx-a3)) (:code (first fx-a3)) (get-in k-a3 [:diagnostics :dropped])]))
+      (is (= [4000 1000 5000] [(get-in k-a2 [:durable :bridge/htlc :balances [alice :ECHO]]) (get-in k-a2 [:durable :bridge/htlc :balances [bob :ECHO]]) (total-htlc-supply (get-in k-a2 [:durable :bridge/htlc]) :ECHO)]))
+      (is (= [6500 1500 8000] [(get-in k-b2 [:durable :bridge/htlc :balances [bob subnet-b-asset]]) (get-in k-b2 [:durable :bridge/htlc :balances [alice subnet-b-asset]]) (total-htlc-supply (get-in k-b2 [:durable :bridge/htlc]) subnet-b-asset)]))
       (is (empty? (schema/find-forbidden-persist-keys (:durable k-a2))))
       (is (empty? (schema/find-forbidden-persist-keys (:durable k-b2))))
-      (is (= [:secret-persist-rejected 2] [(:code (first fx-sec)) (-> k-sec :diagnostics :dropped)]))))
+      (is (= [:secret-persist-rejected 2] [(:code (first fx-sec)) (get-in k-sec [:diagnostics :dropped])]))))
 
   (testing "Hardening: malformed quote/min-out/TTL, overflow, active caps, case-normalization, pruning & anti-spoof :bridge/config"
     (let [maker-kp (make-kp)

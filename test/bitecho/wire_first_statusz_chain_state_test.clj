@@ -62,7 +62,7 @@
                       (and (= [:http] (:order res))
                            (nil? (:diagnose res)))
                       (and (= [] (:order res))
-                           (= :no-transport-available (-> res :diagnose :reason))))
+                           (= :no-transport-available (get-in res [:diagnose :reason]))))
 
                     wire-avail?
                     (and (= (if has-http? [:wire :http] [:wire]) (:order res))
@@ -70,11 +70,11 @@
 
                     has-http?
                     (and (= [:http] (:order res))
-                         (= expected-fb-reason (-> res :diagnose :reason)))
+                         (= expected-fb-reason (get-in res [:diagnose :reason])))
 
                     :else
                     (and (= [] (:order res))
-                         (= :no-transport-available (-> res :diagnose :reason)))))))
+                         (= :no-transport-available (get-in res [:diagnose :reason])))))))
 
 (defn- make-signed-chain-state-snapshots
   [val-kps pubkey nonce epoch balance]

@@ -4,7 +4,6 @@
             [bitecho.bridge.htlc :as htlc]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.bip043 :as bip043]
             [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
@@ -26,9 +25,8 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.args :as light-args]
+            [bitecho.light-node.cli :as light-cli]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.murmur.core :as murmur]
-            [bitecho.net.relay-pool :as relay-pool]
             [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.browser :as browser]
@@ -40,12 +38,12 @@
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop :include-macros true]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop :include-macros true]))
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
 
 ;; =============================================================================
 ;; Section: option_b_genesis_reset
@@ -229,7 +227,7 @@
                    :to-generation 2
                    :preserved-accounts-cid (:cid preserved-blob)
                    :network-genesis-cid (str/upper-case gen2-cid)
-                   :policy-theta config/ratified-theta-star
+                   :policy-theta deploy/ratified-theta-star
                    :ratified-bip-cid (det-cid64 "bip-059-ratified")}
         st-base (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)
                                          (:principal-id fx-ms-1of3)
@@ -253,7 +251,7 @@
         (is (= :genesis-reset-executed (:event-type audit-rec)))
         (is (true? (:valid? (deploy/verify-audit-record audit-rec (:record-hash (peek (:audit-trail st-base)))))))
         (is (= gen2-cid (:network-genesis-cid st')))
-        (is (= gen2-cid (-> st' :config :network-genesis-cid)))))
+        (is (= gen2-cid (get-in st' [:config :network-genesis-cid])))))
 
     (testing "OB-4 PASS/FAIL: :principal-proofs map with 2 distinct trusted 0x03 ML-DSA-65 signers passes, 1 fails closed"
       (let [payload-bytes (crypto/canonical-signing-bytes (deploy/canonical-genesis-reset-payload base-spec))
@@ -416,7 +414,7 @@
                           :to-generation 2
                           :preserved-accounts-cid (:cid preserved-blob)
                           :network-genesis-cid gen2-cid
-                          :policy-theta config/ratified-theta-star
+                          :policy-theta deploy/ratified-theta-star
                           :ratified-bip-cid (det-cid64 "ob5-bip")}))
           res (deploy/execute-balance-preserving-genesis-reset st0 ptr preserved-blob)
           st1 (:state res)
@@ -436,7 +434,7 @@
       (is (= {} (:cells st1)))
       (is (= {} (:cell-nullifiers st1)))
       (is (= {} (:rev-by-origin st1)))
-      (is (= (htlc/init-htlc-ledger) (-> st1 :durable :bridge/htlc)))
+      (is (= (htlc/init-htlc-ledger) (get-in st1 [:durable :bridge/htlc])))
       (is (nil? (:cell-shadow st1)))
       ;; All Gen-1 BFT consensus caches & epoch/FIFO trackers cleanly zeroed (H1 r2)
       (is (= {} (:blocks st1)))
@@ -497,7 +495,7 @@
       (is (= {} (:epoch-to-message-roles st1)))
       ;; :network-genesis-cid stamped at BOTH top-level and :config
       (is (= gen2-cid (:network-genesis-cid st1)))
-      (is (= gen2-cid (-> st1 :config :network-genesis-cid)))
+      (is (= gen2-cid (get-in st1 [:config :network-genesis-cid])))
       ;; 100% preserved storage, pointers, audit-log, audit-trail, authorities, validators, other :durable keys
       (is (= (:storage st0) (:storage st1)))
       (is (= (:subnet-pointers st0) (:subnet-pointers st1)))
@@ -505,23 +503,23 @@
       (is (= (inc (count (:audit-trail st0))) (count (:audit-trail st1))))
       (is (= (:trusted-deploy-authorities st0) (:trusted-deploy-authorities st1)))
       (is (= (:validators st0) (:validators st1)))
-      (is (= {:keep true} (-> st1 :durable :custom-preserved)))
+      (is (= {:keep true} (get-in st1 [:durable :custom-preserved])))
       ;; Exact 4.2e15 supply conservation with 0 gen-1 lock leakage
       (is (= expected-supply (reduce + 0 (map (comp :balance val) (:ledger st1)))))
       (is (true? (:ok? cons-check)))
-      (is (= expected-supply (-> cons-check :buckets :liquid)))
-      (is (zero? (-> cons-check :buckets :escrows)))
-      (is (zero? (-> cons-check :buckets :bounties)))
-      (is (zero? (-> cons-check :buckets :vaults)))
-      (is (zero? (-> cons-check :buckets :rollup-escrows)))
+      (is (= expected-supply (get-in cons-check [:buckets :liquid])))
+      (is (zero? (get-in cons-check [:buckets :escrows])))
+      (is (zero? (get-in cons-check [:buckets :bounties])))
+      (is (zero? (get-in cons-check [:buckets :vaults])))
+      (is (zero? (get-in cons-check [:buckets :rollup-escrows])))
       ;; reserve-genesis-v2-cell-state initializes missing [:durable :bridge/htlc], stamps valid 64-hex, and ignores invalid CID (L2 r2)
       (let [bare (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})
             bad-cid (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid "not-a-valid-64-hex-cid"})]
-        (is (= (htlc/init-htlc-ledger) (-> bare :durable :bridge/htlc)))
+        (is (= (htlc/init-htlc-ledger) (get-in bare [:durable :bridge/htlc])))
         (is (= gen2-cid (:network-genesis-cid bare)))
-        (is (= gen2-cid (-> bare :config :network-genesis-cid)))
+        (is (= gen2-cid (get-in bare [:config :network-genesis-cid])))
         (is (nil? (:network-genesis-cid bad-cid)))
-        (is (nil? (-> bad-cid :config :network-genesis-cid))))))
+        (is (nil? (get-in bad-cid [:config :network-genesis-cid]))))))
 
   (testing "H1 r2: Gen-2 epoch-1 apply-epoch-treasury-boundary executes minting AND fee-controller stepping cleanly (not frozen by Gen-1 epoch 371400)"
     (let [v0-kp (crypto/generate-keypair "ob5-r2-v0")
@@ -534,7 +532,7 @@
                       v0   (account/map->AccountState {:balance 4500000000 :seq 8 :deps ["d1"]})}
           blob (deploy/make-preserved-accounts-blob pre-ledger)
           gen2-cid (det-cid64 "ob5-r2-gen2-cid")
-          optb-theta (merge config/ratified-theta-star
+          optb-theta (merge deploy/ratified-theta-star
                             config/bip058-testnet-genesis-defaults
                             {:custody-pubkeys #{cust}
                              :emission-mode :burn-and-recycle
@@ -564,16 +562,16 @@
                              :validator-attested-work {v0 10}
                              :mesh-nodes [{:pubkey v0 :weight 1}]
                              :mesh-attested-work {v0 10}))
-          st-ep1 (murmur/apply-epoch-treasury-boundary st-gen2 1)]
+          st-ep1 (sm/apply-epoch-treasury-boundary st-gen2 1)]
       (is (true? (:ok? reset-res)))
       (is (= -1 (:last-pruned-mint-epoch st-reset)))
       (is (= {} (:treasury st-reset)))
       (is (= 10000 (:fee-scale-bps st-reset)))
       ;; Fee controller stepped cleanly at Gen-2 epoch 1 (NOT frozen at Gen-1 371400!)
-      (is (= 1 (-> st-ep1 :treasury :last-fee-controller-epoch)))
-      (is (some? (-> st-ep1 :treasury :fee-controller)))
+      (is (= 1 (get-in st-ep1 [:treasury :last-fee-controller-epoch])))
+      (is (some? (get-in st-ep1 [:treasury :fee-controller])))
       (is (< (:fee-scale-bps st-ep1) 10000))
-      (is (= 7450 (-> st-ep1 :treasury :last-k-bps)))
+      (is (= 7450 (get-in st-ep1 [:treasury :last-k-bps])))
       ;; Epoch-1 treasury minting executed cleanly (NOT frozen by :last-pruned-mint-epoch 371400!)
       (is (contains? (:minted-epochs st-ep1) 1))
       (is (pos? (:total-minted st-ep1))))))
@@ -670,7 +668,7 @@
                        (= {} (:cells st2))
                        (= {} (:cell-nullifiers st2))
                        (= {} (:rev-by-origin st2))
-                       (= (htlc/init-htlc-ledger) (-> st2 :durable :bridge/htlc))
+                       (= (htlc/init-htlc-ledger) (get-in st2 [:durable :bridge/htlc]))
                        (nil? (:cell-shadow st2))
                        (= {} (:blocks st2))
                        (= #{} (:notarized-blocks st2))
@@ -697,7 +695,7 @@
                        (= [] (:pending-vouchers st2))
                        (= {} (:messages st2))
                        (= gen2-cid (:network-genesis-cid st2))
-                       (= gen2-cid (-> st2 :config :network-genesis-cid))
+                       (= gen2-cid (get-in st2 [:config :network-genesis-cid]))
                        (= (:storage st0) (:storage st2))
                        (= (:subnet-pointers st0) (:subnet-pointers st2))
                        (= (:audit-log st0) (:audit-log st2))
@@ -888,7 +886,7 @@
                        ;; All user/identity/petnames/E2EE keyboxes/subscriptions/sessions/inbox/outbox/pins strictly preserved
                        (= (select-keys st preserved-user-keys)
                           (select-keys st' preserved-user-keys))
-                       (= 4 (-> st' :diagnostics :env2-rx-count))
+                       (= 4 (get-in st' [:diagnostics :env2-rx-count]))
                        ;; Rule 5 counted :diagnose effect + status diagnostics surfacing
                        (= 1 (count (:effects res)))
                        (= :fx/diagnose (:fx/type diag))
@@ -897,7 +895,7 @@
                        (= old-cid (:prev-genesis-cid diag))
                        (= new-cid (:new-genesis-cid diag))
                        (= fin-ep (:prev-finalized-epoch diag))
-                       (= 1 (-> st' :diagnostics :genesis-cid-cache-cleared))
+                       (= 1 (get-in st' [:diagnostics :genesis-cid-cache-cleared]))
                        (= 1 (get-in status ["diagnostics" "genesis_cid_cache_cleared"]))
                        (= "genesis-cid-cache-cleared" (get (first (:stdout-events res)) "event"))))))
 
@@ -928,7 +926,7 @@
                       ls (:light-state sanitized)]
                   (and (= new-cid (:network-genesis-cid ls))
                        (= old-cid (:prev-network-genesis-cid ls))
-                       (= 1 (-> ls :diagnostics :genesis-cid-cache-cleared))
+                       (= 1 (get-in ls [:diagnostics :genesis-cid-cache-cleared]))
                        (= (:petnames st0) (:petnames ls))
                        (= (:keybox-known-epochs st0) (:keybox-known-epochs ls))
                        (= (:subscribed-subnets st0) (:subscribed-subnets ls))
@@ -950,9 +948,9 @@
     (testing "Live devnet without :network-genesis-cid in bootstrap/opts does NOT clear cache"
       (let [hyd (light-rt/hydrate-startup-state loaded id {:network :devnet :nodes {}} {})]
         (is (true? (:ok? hyd)))
-        (is (= 371500 (-> hyd :state :epoch)))
+        (is (= 371500 (get-in hyd [:state :epoch])))
         (is (= 371500 (get-in hyd [:state :account :finalized-epoch])))
-        (is (= old-cid (-> hyd :state :network-genesis-cid)))
+        (is (= old-cid (get-in hyd [:state :network-genesis-cid])))
         (is (nil? (get-in hyd [:state :diagnostics :genesis-cid-cache-cleared])))))
 
     (testing "Updated bootstrap :network-genesis-cid triggers Option B cache clear + :needs-save? true"
@@ -960,16 +958,16 @@
                  loaded id {:network :devnet :network-genesis-cid new-cid :nodes {}} {})]
         (is (true? (:ok? hyd)))
         (is (true? (:needs-save? hyd)))
-        (is (= new-cid (-> hyd :state :network-genesis-cid)))
-        (is (= old-cid (-> hyd :state :prev-network-genesis-cid)))
-        (is (= 0 (-> hyd :state :epoch)))
-        (is (= 0 (-> hyd :state :finalized-epoch)))
-        (is (nil? (-> hyd :state :account)))
-        (is (= {} (-> hyd :state :chain-state-snapshots)))
-        (is (= {} (-> hyd :state :validator-set-history)))
-        (is (= (:petnames loaded) (-> hyd :state :petnames)))
-        (is (= (:keybox-known-epochs loaded) (-> hyd :state :keybox-known-epochs)))
-        (is (= (:sessions loaded) (-> hyd :state :sessions)))
+        (is (= new-cid (get-in hyd [:state :network-genesis-cid])))
+        (is (= old-cid (get-in hyd [:state :prev-network-genesis-cid])))
+        (is (= 0 (get-in hyd [:state :epoch])))
+        (is (= 0 (get-in hyd [:state :finalized-epoch])))
+        (is (nil? (get-in hyd [:state :account])))
+        (is (= {} (get-in hyd [:state :chain-state-snapshots])))
+        (is (= {} (get-in hyd [:state :validator-set-history])))
+        (is (= (:petnames loaded) (get-in hyd [:state :petnames])))
+        (is (= (:keybox-known-epochs loaded) (get-in hyd [:state :keybox-known-epochs])))
+        (is (= (:sessions loaded) (get-in hyd [:state :sessions])))
         (is (= 1 (get-in hyd [:state :diagnostics :genesis-cid-cache-cleared])))
         (is (some #(= "genesis-cid-cache-cleared" (get % "event")) (:stdout-events hyd)))
         (is (some #(= :genesis-cid-cache-cleared (:reason %)) (:effects hyd)))))
@@ -981,7 +979,7 @@
             decoded (hub-pers/decode-light-state encoded)]
         (is (= new-cid (:network-genesis-cid decoded)))
         (is (= old-cid (:prev-network-genesis-cid decoded)))
-        (is (= 1 (-> decoded :diagnostics :genesis-cid-cache-cleared)))
+        (is (= 1 (get-in decoded [:diagnostics :genesis-cid-cache-cleared])))
         (is (= 0 (:epoch decoded)))
         (is (= (:petnames loaded) (:petnames decoded)))))))
 
@@ -1019,7 +1017,7 @@
     (testing "Unchanged or nil observed genesis preserves restored epoch"
       (is (= 371999 (:epoch norm-same)))
       (is (= 371999 (:epoch norm-nil)))
-      (is (nil? (-> norm-nil :diagnostics :genesis-cid-cache-cleared))))
+      (is (nil? (get-in norm-nil [:diagnostics :genesis-cid-cache-cleared]))))
     (testing "Changed genesis clears stale epoch/snapshots BEFORE best-ep calculation and preserves petnames/keyboxes"
       (is (= 0 (:epoch norm-reset)))
       (is (= 0 (:finalized-epoch norm-reset)))
@@ -1029,7 +1027,7 @@
       (is (= {} (:validator-set-history norm-reset)))
       (is (= new-cid (:network-genesis-cid norm-reset)))
       (is (= old-cid (:prev-network-genesis-cid norm-reset)))
-      (is (= 1 (-> norm-reset :diagnostics :genesis-cid-cache-cleared)))
+      (is (= 1 (get-in norm-reset [:diagnostics :genesis-cid-cache-cleared])))
       (is (= (:petnames restored-stale) (:petnames norm-reset)))
       (is (= (:keybox-known-epochs restored-stale) (:keybox-known-epochs norm-reset)))
       (is (contains? (:subscribed-subnets norm-reset) "devnet.bitecho.org")))))
@@ -1072,14 +1070,14 @@
             synced (hub-sync/apply-verified-chain-state-snapshot cleared-st (:snapshot q-after))]
         (is (true? (:ok? q-after)))
         (is (= 1 (:epoch synced)))
-        (is (= 1 (-> synced :account :finalized-epoch)))
-        (is (= 75000 (-> synced :account :balance)))
+        (is (= 1 (get-in synced [:account :finalized-epoch])))
+        (is (= 75000 (get-in synced [:account :balance])))
         (is (= (:petnames st-stale) (:petnames synced)))
         (is (= new-cid (:network-genesis-cid synced)))))))
 
 (deftest ^:fast test-cli-network-genesis-cid-flag-inventory-and-parsing
   (let [cid (apply str (repeat 64 "f"))]
-    (is (contains? (set schema/known-command-flags) "--network-genesis-cid"))
+    (is (contains? (set light-cli/known-command-flags) "--network-genesis-cid"))
     (is (contains? schema/value-taking-cli-flags "--network-genesis-cid"))
     (let [parsed (light-args/parse-light-node-args ["serve" "--network-genesis-cid" cid] {})
           omitted (light-args/parse-light-node-args ["serve"] {})]
@@ -1125,7 +1123,7 @@
                        (false? (:fresh? r-down))
                        (= :relay-chain-state-stale-quorum (:reason r-down))
                        (= :network-generation-regression (:detail r-down))
-                       (= :fx/diagnose (-> r-down :diagnose :fx/type))
+                       (= :fx/diagnose (get-in r-down [:diagnose :fx/type]))
                        (false? (:fresh? r-same-reg))
                        (= :epoch-regression (:detail r-same-reg))))))
 
@@ -1174,7 +1172,7 @@
                   (and (= next-gen (:network-generation st-up))
                        (= new-ep (:epoch st-up))
                        (= new-ep (:finalized-epoch st-up))
-                       (= new-ep (-> st-up :account :finalized-epoch))
+                       (= new-ep (get-in st-up [:account :finalized-epoch]))
                        ;; Stale gen-1 escrows replaced (NOT merged)
                        (= #{"esc-gen2"} (set (keys (:escrows st-up))))
                        ;; M2 parity: validator-set-history, validator-set-mirror & chain-state-snapshots cleared
@@ -1194,8 +1192,8 @@
                        ;; Genesis CID updated & counted diagnostics bumped
                        (= new-cid (:network-genesis-cid st-up))
                        (= old-cid (:prev-network-genesis-cid st-up))
-                       (= 1 (-> st-up :diagnostics :network-generation-cache-cleared))
-                       (= 1 (-> st-up :diagnostics :genesis-cid-cache-cleared))
+                       (= 1 (get-in st-up [:diagnostics :network-generation-cache-cleared]))
+                       (= 1 (get-in st-up [:diagnostics :genesis-cid-cache-cleared]))
                        ;; Identity/petnames/sessions/keyboxes/env2 strictly preserved
                        (= (select-keys base preserved-user-keys)
                           (select-keys st-up preserved-user-keys))
@@ -1238,7 +1236,7 @@
                   :trusted-validators #{v1-pk v2-pk v3-pk}
                   :min-finalized-epoch 0})]
         (is (true? (:ok? res)))
-        (is (= 2 (-> res :snapshot :network-generation)))
+        (is (= 2 (get-in res [:snapshot :network-generation])))
         (is (= 2 (:quorum-count res)))
         (is (= (sort [v2-pk v3-pk]) (:validators res)))))
     (testing "OB-1/OB-3: verify-chain-state-snapshot rejects snap-gen < min-network-generation fail-closed"
@@ -1423,8 +1421,8 @@
     (is (= 2 (:network-generation g2-relay)))
     (is (= gcid (:network-genesis-cid g2-relay)))
     (is (true? (:ok? g2-verified)))
-    (is (= 2 (-> g2-verified :snapshot :network-generation)))
-    (is (= gcid (-> g2-verified :snapshot :network-genesis-cid)))))
+    (is (= 2 (get-in g2-verified [:snapshot :network-generation])))
+    (is (= gcid (get-in g2-verified [:snapshot :network-genesis-cid])))))
 
 ;; =============================================================================
 ;; Gen-2 Light-Node & /statusz Telemetry Polish (Strict TDD)
@@ -1556,7 +1554,7 @@
                  {:pubkey "pk-sdac" :network-generation 2 :network-genesis-cid new-cid
                   :finalized-epoch 5 :balance 100 :spendable 100 :seq 1 :deps [] :escrows []})
             status-wire (status-core/render-status st' {:runtime :nodejs-light})]
-        (is (= 2 (-> st' :diagnostics :spend-dacs-cleared-on-generation-reset)))
+        (is (= 2 (get-in st' [:diagnostics :spend-dacs-cleared-on-generation-reset])))
         (is (= 2 (get-in status-wire ["diagnostics" "spend_dacs_cleared_on_generation_reset"])))
         (is (contains? (:spend-dacs st') "sdac-fresh"))
         (is (not (contains? (:spend-dacs st') "sdac-old-1")))
@@ -1577,7 +1575,7 @@
     (testing "Browser persistence sanitizer preserves spend-dacs-cleared-on-generation-reset diagnostic"
       (let [san (browser/sanitize-state-for-persistence
                  {:diagnostics {:spend-dacs-cleared-on-generation-reset 2}})]
-        (is (= 2 (-> san :diagnostics :spend-dacs-cleared-on-generation-reset)))))))
+        (is (= 2 (get-in san [:diagnostics :spend-dacs-cleared-on-generation-reset])))))))
 
 ;; =============================================================================
 ;; Section: phase2_schema_v2_digest_and_fee_controller
@@ -1711,12 +1709,12 @@
                                  (assoc :fee-scale-bps fee-scale
                                         :treasury {:fee-scale-bps fee-scale
                                                    :fee-controller {:direction :down :direction-flips 2}}))
-                      snap0 (murmur/build-checkpoint-snapshot st0)
-                      snap-mut (murmur/build-checkpoint-snapshot st-mut)]
-                  (and (= (deploy/compute-checkpoint-state-digest st0)
-                          (deploy/compute-checkpoint-state-digest st-mut))
-                       (= (deploy/compute-checkpoint-state-digest snap0)
-                          (deploy/compute-checkpoint-state-digest snap-mut))
+                      snap0 (sm/build-checkpoint-snapshot st0)
+                      snap-mut (sm/build-checkpoint-snapshot st-mut)]
+                  (and (= (sm/compute-checkpoint-state-digest st0)
+                          (sm/compute-checkpoint-state-digest st-mut))
+                       (= (sm/compute-checkpoint-state-digest snap0)
+                          (sm/compute-checkpoint-state-digest snap-mut))
                        (= (:state-digest snap0) (:state-digest snap-mut))
                        (not (contains? snap-mut :snapshot-schema-version))
                        (not (contains? snap-mut :durable))
@@ -1750,9 +1748,9 @@
                                                                    :action :lower
                                                                    :direction :down
                                                                    :direction-flips 1}}))
-                      snap (murmur/build-checkpoint-snapshot st-v2)
+                      snap (sm/build-checkpoint-snapshot st-v2)
                       d0 (:state-digest snap)
-                      att (contagion/sign-checkpoint-attestation priv pub 12 block-hash d0)
+                      att (sm/sign-checkpoint-attestation priv pub 12 block-hash d0)
                       cp (assoc snap :checkpoint-qc [att])
                       cid-a (first (sort (keys (:cells cell-part))))
                       nf1 (first (sort (keys (:cell-nullifiers cell-part))))
@@ -1779,10 +1777,10 @@
                        (assoc-in cp [:treasury :fee-controller :action] :raise)
                        (assoc-in cp [:treasury :fee-controller :direction] :up)
                        (assoc-in cp [:treasury :fee-controller :direction-flips] (+ 1 bump))]]
-                  (and (= d0 (deploy/compute-checkpoint-state-digest st-v2))
+                  (and (= d0 (sm/compute-checkpoint-state-digest st-v2))
                        (true? (sm/verify-checkpoint-qc? st-v2 cp))
                        (every? (fn [m]
-                                 (and (not= d0 (deploy/compute-checkpoint-state-digest m))
+                                 (and (not= d0 (sm/compute-checkpoint-state-digest m))
                                       (false? (sm/verify-checkpoint-qc? st-v2 m))))
                                mutations)))))
 
@@ -1869,8 +1867,8 @@
                                             :balances (build-array-map-from-pairs [[[bob [cid :USDC]] amt2] [[alice :ECHO] amt1]])
                                             :used-hashlocks (set [hl3 hl2 hl1])
                                             :used-hashlock-expiries (build-array-map-from-pairs [[hl2 60] [hl1 50]])}))]
-                  (= (deploy/compute-checkpoint-state-digest st-fwd)
-                     (deploy/compute-checkpoint-state-digest st-rev)))))
+                  (= (sm/compute-checkpoint-state-digest st-fwd)
+                     (sm/compute-checkpoint-state-digest st-rev)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Schema v2 Checkpoint Roundtrip (build -> verify -> restore -> live HTLC claim)
@@ -1927,9 +1925,9 @@
                                                   :fee-controller {:fee-scale-bps fee-scale
                                                                    :direction :down
                                                                    :direction-flips flips}}))
-                      snap (murmur/build-checkpoint-snapshot st-v2)
+                      snap (sm/build-checkpoint-snapshot st-v2)
                       d-orig (:state-digest snap)
-                      att (contagion/sign-checkpoint-attestation priv pub 12 block-hash d-orig)
+                      att (sm/sign-checkpoint-attestation priv pub 12 block-hash d-orig)
                       cp (assoc snap :checkpoint-qc [att])
                       ;; Fresh v2 node with stale local fee-scale-bps catches up via handle-receive-checkpoint
                       fresh-v2 (-> (sm/init-state [] pub (assoc config/default-config
@@ -1950,14 +1948,14 @@
                   (and (true? (:ok? lock-res))
                        (true? (:ok? lifted))
                        (true? (sm/verify-checkpoint-qc? fresh-v2 cp))
-                       (= (-> st-v2 :durable :bridge/htlc)
-                          (-> restored :durable :bridge/htlc))
+                       (= (get-in st-v2 [:durable :bridge/htlc])
+                          (get-in restored [:durable :bridge/htlc]))
                        (= (:cells st-v2) (:cells restored))
                        (= (:cell-nullifiers st-v2) (:cell-nullifiers restored))
                        (= (:rev-by-origin st-v2) (:rev-by-origin restored))
                        (= fee-scale (:fee-scale-bps restored))
                        (= (:treasury st-v2) (:treasury restored))
-                       (= d-orig (deploy/compute-checkpoint-state-digest restored))
+                       (= d-orig (sm/compute-checkpoint-state-digest restored))
                        (true? (:ok? claim-res))
                        (nil? (cell-shadow/get-htlc (:state claim-res) "htlc-rt-1"))
                        (= (+ 1000 lock-amt) (get-in (:state claim-res) [:ledger bob :balance]))))))
@@ -1979,9 +1977,9 @@
                                                 :treasury-trailing-epochs 1))
                     (assoc :ledger base-ledger
                            :epoch-burns {1 10000000}))
-            st1 (murmur/apply-epoch-treasury-boundary st0 2)]
+            st1 (sm/apply-epoch-treasury-boundary st0 2)]
         (is (nil? (:fee-scale-bps st1)))
-        (is (nil? (-> st1 :treasury :fee-controller)))
+        (is (nil? (get-in st1 [:treasury :fee-controller])))
         (is (= 100 (burn/effective-signaling-burn-floor st1)))))
 
     (testing "Option B opt-in wires fee-controller through apply-epoch-treasury-boundary, burn floor, hysteresis, idempotency, and /statusz (whole-ECH & 4.2e15 atomic scale)"
@@ -1999,21 +1997,21 @@
             st0 (-> (sm/init-state [] v0 optb-cfg)
                     (assoc :ledger base-ledger
                            :epoch-burns {1 10000000}))
-            st1 (murmur/apply-epoch-treasury-boundary st0 2)
+            st1 (sm/apply-epoch-treasury-boundary st0 2)
             ;; Calling again for the same epoch 2 MUST be strictly idempotent (no double step!)
-            st1-dup (murmur/apply-epoch-treasury-boundary st1 2)
+            st1-dup (sm/apply-epoch-treasury-boundary st1 2)
             ;; Next epoch with 0 burn -> controller raises :fee-scale-bps & increments :direction-flips!
             st2 (-> st1
                     (assoc :epoch-burns {2 0})
-                    (murmur/apply-epoch-treasury-boundary 3))
+                    (sm/apply-epoch-treasury-boundary 3))
             summary1 (deploy/statusz-config-pointer-summary st1)]
         (is (= :lower (get-in st1 [:treasury :fee-controller :action])))
         (is (= :down (get-in st1 [:treasury :fee-controller :direction])))
         (is (= 0 (get-in st1 [:treasury :fee-controller :direction-flips])))
         (is (< (:fee-scale-bps st1) 10000))
-        (is (= (:fee-scale-bps st1) (-> st1 :treasury :fee-scale-bps)))
+        (is (= (:fee-scale-bps st1) (get-in st1 [:treasury :fee-scale-bps])))
         ;; S_circ = 4.5B -> recycle-floor-k-bps = 7450 recorded in [:treasury :last-k-bps]
-        (is (= 7450 (-> st1 :treasury :last-k-bps)))
+        (is (= 7450 (get-in st1 [:treasury :last-k-bps])))
         ;; Live :fee-scale-bps overrides initial genesis [:config :fee-scale-bps] 10000 in burn floor!
         (is (= (:fee-scale-bps st1) (burn/resolve-fee-scale-bps st1)))
         (is (< (burn/effective-signaling-burn-floor st1) 100))
@@ -2027,8 +2025,8 @@
         ;; Stale epoch replay (< last-fee-controller-epoch) MUST NOT overwrite :last-k-bps or :fee-scale-bps (L1)
         (let [st-stale (-> st1
                            (assoc-in [:ledger v0 :balance] 3000000000)
-                           (murmur/apply-epoch-treasury-boundary 1))]
-          (is (= 7450 (-> st-stale :treasury :last-k-bps)))
+                           (sm/apply-epoch-treasury-boundary 1))]
+          (is (= 7450 (get-in st-stale [:treasury :last-k-bps])))
           (is (= (:fee-scale-bps st1) (:fee-scale-bps st-stale))))
         ;; Hysteresis carried into epoch 3: :down -> :up increments :direction-flips to 1!
         (is (= :raise (get-in st2 [:treasury :fee-controller :action])))
@@ -2094,7 +2092,7 @@
             st-atom0 (-> (sm/init-state [] v0 atomic-cfg)
                          (assoc :ledger atomic-ledger
                                 :epoch-burns {1 1000000000000}))
-            st-atom1 (murmur/apply-epoch-treasury-boundary st-atom0 2)
+            st-atom1 (sm/apply-epoch-treasury-boundary st-atom0 2)
             ;; Near-cap atomic test: total = 4.2e15 - 500 across ledger + locked vault -> mint capped at <= 500!
             st-near-cap (-> (sm/init-state [] v0 atomic-cfg)
                             (assoc :ledger {cust (account/map->AccountState {:balance 1890000000000000 :seq 0 :deps []})
@@ -2102,7 +2100,7 @@
                                    :cells {"c-v-lock" {:cell-id "c-v-lock" :origin-kind :vault :origin-id "v-lock"
                                                        :status :live :asset-id :ECHO :amount 500}}
                                    :epoch-burns {1 10000000}))
-            st-near-cap1 (murmur/apply-epoch-treasury-boundary st-near-cap 2)]
+            st-near-cap1 (sm/apply-epoch-treasury-boundary st-near-cap 2)]
         (is (= 4200000000000000 (treasury/effective-hard-cap atomic-cfg)))
         (is (= 42000000000 (treasury/effective-hard-cap {})))
         ;; At S_circ = 4.5e14 (4.5B ECH in atomic units), recycle-floor-k-bps MUST equal 7450 bps!
@@ -2110,7 +2108,7 @@
         (is (= 5000 (treasury/recycle-floor-k-bps 600000000000000 atomic-cfg)))
         (is (= 9900 (treasury/recycle-floor-k-bps 300000000000000 atomic-cfg)))
         ;; Epoch boundary minting succeeds at 2.34e15 atomic supply (NOT frozen at 4.2e10!)
-        (is (= 7450 (-> st-atom1 :treasury :last-k-bps)))
+        (is (= 7450 (get-in st-atom1 [:treasury :last-k-bps])))
         (is (= 745000000000 (:total-minted st-atom1)))
         (is (= :lower (get-in st-atom1 [:treasury :fee-controller :action])))
         (is (< (:fee-scale-bps st-atom1) 10000))
@@ -2137,17 +2135,17 @@
                                               v0 (account/map->AccountState {:balance 4500000000 :seq 0 :deps []})}
                                      :epoch-burns {4 burn-amt})
                               (cond-> enabled? (assoc :fee-scale-bps init-scale)))
-                      st1 (murmur/apply-epoch-treasury-boundary st0 5)
-                      st1-again (murmur/apply-epoch-treasury-boundary st1 5)
+                      st1 (sm/apply-epoch-treasury-boundary st0 5)
+                      st1-again (sm/apply-epoch-treasury-boundary st1 5)
                       floor1 (burn/effective-signaling-burn-floor st1)]
                   (if-not enabled?
                     (and (nil? (:fee-scale-bps st1))
-                         (nil? (-> st1 :treasury :fee-controller))
+                         (nil? (get-in st1 [:treasury :fee-controller]))
                          (= 100 floor1))
                     (let [sc (:fee-scale-bps st1)
-                          fc (-> st1 :treasury :fee-controller)]
+                          fc (get-in st1 [:treasury :fee-controller])]
                       (and (map? fc)
-                           (= 5 (-> st1 :treasury :last-fee-controller-epoch))
+                           (= 5 (get-in st1 [:treasury :last-fee-controller-epoch]))
                            (integer? sc)
                            (>= sc treasury/min-fee-scale-bps)
                            (<= sc treasury/max-fee-scale-bps)
@@ -2219,10 +2217,10 @@
       (let [r-v2 (bip043/validate-repo-manifest valid-v2)
             r-bg (bip043/validate-repo-manifest valid-bitecho-git)]
         (is (true? (:ok? r-v2)))
-        (is (= {:experimental true} (-> r-v2 :manifest :future/custom-ext)))
-        (is (some? (-> r-v2 :manifest :deps-manifest-cid)))
+        (is (= {:experimental true} (get-in r-v2 [:manifest :future/custom-ext])))
+        (is (some? (get-in r-v2 [:manifest :deps-manifest-cid])))
         (is (true? (:ok? r-bg)))
-        (is (= :bitecho-git-v1 (-> r-bg :manifest :storage-format)))))
+        (is (= :bitecho-git-v1 (get-in r-bg [:manifest :storage-format])))))
 
     (testing "Fail-closed rejection of unknown formats, missing fields, bad CIDs, and invalid sigs"
       (let [r-fmt (bip043/validate-repo-manifest (assoc valid-v2 :storage-format :svn-legacy))
@@ -2242,7 +2240,7 @@
                                                             :deps-manifest-cid nil))]
         (is (false? (:ok? r-fmt)))
         (is (= :unsupported-storage-format (:error r-fmt)))
-        (is (= :fx/diagnose (-> r-fmt :diagnose :fx/type)))
+        (is (= :fx/diagnose (get-in r-fmt [:diagnose :fx/type])))
         (is (false? (:ok? r-no-ver)))
         (is (= :missing-required-field (:error r-no-ver)))
         (is (false? (:ok? r-no-bundle)))
@@ -2402,7 +2400,7 @@
         (is (= :unsupported-storage-format-backend (:error res)))
         (is (= :bitecho-git-v1 (:storage-format res)))
         (is (true? (:verified-quorum? res)))
-        (is (= :fx/diagnose (-> res :diagnose :fx/type)))))))
+        (is (= :fx/diagnose (get-in res [:diagnose :fx/type])))))))
 
 (deftest test-glep74-manifest-and-option-a-layout
   (let [files-a {"deps.edn" (fressian/utf8->bytes "{:paths [\"src\"]}")
@@ -2666,7 +2664,7 @@
                          :ts-ms (+ 1795000000000 i)}))
                      alice-state
                      (range 300))
-          ring (-> st-filled :delivery-telemetry :ring-buffer)]
+          ring (get-in st-filled [:delivery-telemetry :ring-buffer])]
       (is (= 256 (count ring)))
       (is (= "m-44" (:msg-id (first ring))))
       (is (= "m-299" (:msg-id (last ring))))
@@ -2723,11 +2721,11 @@
                                                   :mesh-submit-failed 0}
                                          :ring-buffer [{:msg-id "m1" :kind :broadcast :state :fanned-out :route :mesh+p2p :ts-ms 1795000000000}]}}
          sanitized (browser/sanitize-state-for-persistence raw-state)]
-     (and (= sent-cnt (-> sanitized :delivery-telemetry :sent))
-          (= acked-cnt (-> sanitized :delivery-telemetry :acked))
+     (and (= sent-cnt (get-in sanitized [:delivery-telemetry :sent]))
+          (= acked-cnt (get-in sanitized [:delivery-telemetry :acked]))
           (= 2 (get-in sanitized [:delivery-telemetry :evicted-by-reason :capacity-overflow]))
           (= 3 (get-in sanitized [:delivery-telemetry :received-but-not-emitted :foreign-unicast]))
-          (= 1 (count (-> sanitized :delivery-telemetry :ring-buffer)))
+          (= 1 (count (get-in sanitized [:delivery-telemetry :ring-buffer])))
           (not (contains? sanitized :connected?))
           (not (contains? sanitized :connection-error))
           (not (contains? sanitized :conn))
@@ -2889,16 +2887,16 @@
                              (let [[m1 _] (browser/transition-mesh-peer m pid {:type :dial :generation 1 :timestamp-ms 1000})
                                    [m2 _] (browser/transition-mesh-peer m1 pid {:type :open :generation 1 :channel :dc :transport :webrtc :timestamp-ms 1100})]
                                m2))
-                           (relay-pool/initial-mesh-conns-state)
+                           (browser/initial-mesh-conns-state)
                            peers)
-         open-summary (relay-pool/summarize-mesh-diagnostics mesh-open)
+         open-summary (browser/summarize-mesh-diagnostics mesh-open)
          ;; Cascade ICE failure across all 6 peers BEFORE DataChannel.onclose fires
          mesh-failed (reduce (fn [m [pid ice-st]]
                                (let [[m1 _] (browser/transition-mesh-peer m pid {:type :ice-state-change :generation 1 :ice-state ice-st :timestamp-ms 2000})]
                                  m1))
                              mesh-open
                              (map vector peers fail-states))
-         failed-summary (relay-pool/summarize-mesh-diagnostics mesh-failed)
+         failed-summary (browser/summarize-mesh-diagnostics mesh-failed)
          ;; Dial gen 2 on node1, then inject stale gen 1 :open callback
          [mesh-g2 _] (browser/transition-mesh-peer mesh-failed "node1" {:type :dial :generation 2 :timestamp-ms 3000})
          [mesh-stale stale-effs] (browser/transition-mesh-peer mesh-g2 "node1" {:type :open :generation 1 :channel :stale-dc :timestamp-ms 3100})]

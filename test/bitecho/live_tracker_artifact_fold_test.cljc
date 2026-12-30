@@ -1,5 +1,7 @@
 (ns bitecho.live-tracker-artifact-fold-test
-  (:require [bitecho.index.tracker :as tracker]
+  (:require #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            #?(:clj [clojure.java.shell :as sh])
+            [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as td]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.shell.browser :as browser]
@@ -8,9 +10,7 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.shell.tracker-fold :as tracker-fold]
-                      [clojure.java.shell :as sh]])))
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private pinned-pks tracker/canonical-actor-pubkeys)
 
@@ -67,7 +67,7 @@
                         direct-open-ids (set (map :item-id (remove #(contains? td/terminal-states (:state %)) (:items direct))))
                         queried-ids (set (map first (:query-rows live)))]
                     (and (true? (:ok? live))
-                         (= (count (:items direct)) (count (-> live :snapshot :items)))
+                         (= (count (:items direct)) (count (get-in live [:snapshot :items])))
                          (= direct-open-ids queried-ids)
                          (= 4 (count (:actor-freshness live)))
                          (every? :verified? (vals (:actor-freshness live)))
@@ -98,7 +98,7 @@
                {:pinned-pubkeys pinned-pks
                 :prev-seqs {:axiom 10}
                 :now-ms 1797350000000})
-          item-ids (set (map :item-id (-> res :snapshot :items)))
+          item-ids (set (map :item-id (get-in res [:snapshot :items])))
           diag-reasons (set (map :reason (:diagnostics res)))]
       (is (true? (:ok? res)))
       (is (= #{"GOOD-ITEM"} item-ids) "only verified non-rolled-back actor logs may enter the fold")
@@ -135,7 +135,7 @@
           next-hw (td/advance-actor-high-water-seqs prev fresh)
           sanitized (browser/sanitize-state-for-persistence
                      {:light-state {:tracker-actor-high-water-seqs next-hw}})
-          persisted-hw (-> sanitized :light-state :tracker-actor-high-water-seqs)
+          persisted-hw (get-in sanitized [:light-state :tracker-actor-high-water-seqs])
           rollback-entry (make-fetched-actor-entry
                           :vector 30
                           [{:event-id "vector-rb" :ts-ms 1797350000000 :op :upsert :item-id "RB-1" :fields {:state :open}}])
@@ -213,7 +213,7 @@
       (is (true? (:ok? res-pub)))
       (is (empty? (:diagnostics res-pub)))
       (is (true? (get-in res-pub [:actor-freshness :prism :verified?])))
-      (is (= #{"REQ-1" "PRISM-1"} (set (map :item-id (-> res-pub :snapshot :items)))))
+      (is (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items])))))
       (is (= :optional-actor-tolerance-expired
              (get-in res-expired [:actor-freshness :prism :error])))
       (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-expired)))

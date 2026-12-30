@@ -266,8 +266,8 @@
           s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (env2-h/kp->sk (nth kps 2)))
           res (hub-sync/verify-chain-state-quorum [s0 s1 s2] opts)]
       (is (true? (:ok? res)))
-      (is (= 5000 (-> res :snapshot :balance)))
-      (is (<= (-> res :snapshot :spendable) 5000)))))
+      (is (= 5000 (get-in res [:snapshot :balance])))
+      (is (<= (get-in res [:snapshot :spendable]) 5000)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Scenario 4: Bounded P2P Reoffer Backoff & Peer Silence Watch
@@ -348,10 +348,10 @@
           state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
           res (env2-h/native->compat (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp)))]
-      (is (empty? (-> res :state :pending-offers)) "Unscoped global offer rejected by default on devnet")
+      (is (empty? (get-in res [:state :pending-offers])) "Unscoped global offer rejected by default on devnet")
       (let [state-allow (assoc state :allow-legacy-global-offers? true)
             res-allow (env2-h/native->compat (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp)))]
-        (is (= 1 (count (-> res-allow :state :pending-offers))) "Accepted when allow-legacy-global-offers? is true"))))
+        (is (= 1 (count (get-in res-allow [:state :pending-offers]))) "Accepted when allow-legacy-global-offers? is true"))))
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"
     (let [cand (hub-msg/parse-p2p-candidate "https://nexus.ingress.bitecho.org/relay/v1")]
@@ -618,7 +618,7 @@
                                         :local-candidates ["udp://127.0.0.1:9000"]}}
                       final-st (reduce (fn [st _idx]
                                          (let [cur-sess (get-in st [:sessions "s-gen"] sess0)
-                                               now-ms (+ (long (or (-> cur-sess :p2p-meta :next-reconnect-ms) 0)) 100)]
+                                               now-ms (+ (long (or (get-in cur-sess [:p2p-meta :next-reconnect-ms]) 0)) 100)]
                                            (if (hub-dispatch/should-auto-reoffer? st cur-sess now-ms)
                                              (hub-dispatch/record-reoffer-attempt st cur-sess now-ms)
                                              st)))
@@ -679,7 +679,7 @@
         total-minted (or (:total-minted state) 0)
         total-burned (compute-total-burned state)
         expected-total (- (+ initial-supply total-minted) total-burned)
-        custody-pub (-> state :config :custody-pubkey)
+        custody-pub (get-in state [:config :custody-pubkey])
         remaining-custody (or (:balance (get ledger custody-pub)) 0)]
     (is (= expected-total total-ledger)
         "Total ledger balance must strictly equal initial-supply + total-minted - total-burned")

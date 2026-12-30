@@ -2,23 +2,29 @@
   "The pure root reducer that integrates Basalt, Murmur, Sieve, and Contagion.
    Accepts `state` and `event` inputs and emits a map of `{:state new-state :commands [...]}`.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as htlc]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
+            [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
+            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.rollup :as rollup]
+            [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
@@ -27,10 +33,162 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.sieve.core :as sieve]
             [bitecho.streamlet.core :as streamlet]
+            [clojure.edn :as edn]
             [clojure.set :as set]
             [clojure.string :as string]))
 
-(declare  execute-finalized-blocks)
+(def ^:private bytes? fressian/bytes?)
+
+(def ^:private empty-queue
+  #?(:clj clojure.lang.PersistentQueue/EMPTY
+     :cljs (.-EMPTY cljs.core/PersistentQueue)))
+
+(def ^:private empty-bytes
+  #?(:clj (byte-array 0)
+     :cljs (js/Uint8Array. 0)))
+
+(declare apply-payload-to-ledger execute-finalized-blocks derive-authoritative-roles htlc-apply-tx try-delivery-ack valid-voucher-home-set?)
+
+(def max-receipt-age-epochs
+  "Maximum epoch age for executable/gossiped receipts before rejection as stale (F-D29-10, A-CARB-D29-1)."
+  64)
+
+(def default-receipt-replay-safety-epochs
+  "Default number of finalized epochs to retain receipt dedup entries beyond finalization (BIP-027 S1.1).
+   Strictly exceeds `max-receipt-age-epochs` (64) and `gossip-ttl-epochs` (10/20) so no admissible
+   gossip or block replay can bypass deduplication."
+  72)
+
+(defn effective-finalized-epoch
+  "Returns the highest known finalized epoch for `state` from `:last-executed-finalized-epoch`,
+   `:finalized-epoch`, and the epoch of `:latest-finalized-block-hash` in `:blocks` (or 0)."
+  [state]
+  (streamlet/finalized-epoch state))
+
+(defn receipt-signing-bytes
+  "Returns the canonical Fressian bytes of a receipt for signing/verification
+   with :signature / \"signature\" / :principal-proof / :envelope-version omitted."
+  [receipt]
+  (fressian/encode-canonical (dissoc receipt :sender :sender-pubkey-bytes :rng :protocol-version :dac
+                                     :signature "signature" :principal-proof "principal_proof"
+                                     :envelope-version "envelope-version" "envelope_version")))
+
+(defn verify-receipt-sig?
+  "Verifies that :signature on receipt is a valid Ed25519 signature over
+   the canonical bytes using expected-pubkey."
+  [receipt expected-pubkey]
+  (try
+    (let [sig (or (:signature receipt) (get receipt "signature"))
+          sig-bytes (cond
+                      (fressian/bytes? sig) sig
+                      (string? sig) (fressian/hex->bytes sig)
+                      :else nil)
+          pk-bytes (cond
+                     (fressian/bytes? expected-pubkey) expected-pubkey
+                     (string? expected-pubkey) (fressian/hex->bytes expected-pubkey)
+                     :else nil)]
+      (if (and sig-bytes pk-bytes)
+        (crypto/verify pk-bytes (receipt-signing-bytes receipt) sig-bytes)
+        false))
+    (catch #?(:clj Exception :cljs :default) _ false)))
+
+(defn- pqc-receipt-signing-bytes
+  "Canonical Fressian bytes for ML-DSA-65 `:principal-proof` verification on receipts/events,
+   matching `light-node.core/attach-event-principal-proof` byte-for-byte."
+  [receipt]
+  (fressian/encode-canonical
+   (reduce-kv assoc (sorted-map)
+              (fressian/strip-untrusted-crypto-tags
+               (dissoc receipt :sender :sender-pubkey-bytes :rng :signature "signature"
+                       :principal-proof "principal_proof" :protocol-version :dac
+                       :envelope-version "envelope-version" "envelope_version")))))
+
+(defn- receipt-sig-valid-or-exempt?
+  "Returns true if the receipt signature (or ML-DSA-65 `:principal-proof`) is valid for
+   `expected-pubkey`, or if unsigned receipts are permitted by state config / gossip-burn exemption.
+   Enforces `principal/check-dual-identity-write` for value-moving receipts so retired Ed25519 keys
+   cannot drain migrated `echp1...` balances via `:settle-intent`, `:lock-intent`, `:bounty-create`,
+   `:bounty-settle`, or non-gossip `:burn`.
+   For rotated `echp1...` principals, unsigned non-`gossip-burn` receipts are NEVER exempt.
+   Documented Window 1 -> Window 2 transition residuals:
+   - `gossip-burn:` (`:type :burn` with `gossip-burn:` prefix): transport-layer signaling burn.
+   - `:register-home-set`: zero-value rendezvous candidate advertisement keyed by Ed25519 peer ID."
+  [state receipt expected-pubkey]
+  (let [sig (or (:signature receipt) (get receipt "signature"))
+        pproof (or (:principal-proof receipt) (get receipt "principal_proof"))
+        gossip-burn? (and (= (:type receipt) :burn)
+                          (string/starts-with? (str (:receipt-id receipt)) "gossip-burn:"))
+        non-debiting-rendezvous? (= (:type receipt) :register-home-set)
+        rot-reg (:rotation-registry state)
+        pk-str (when expected-pubkey
+                 (if (string? expected-pubkey) expected-pubkey (basalt/bytes->hex expected-pubkey)))
+        norm-pk (when (string? pk-str) (principal/normalize-id pk-str {:allow-v0? true}))
+        canon-pk (if (:ok? norm-pk)
+                   (:principal-id norm-pk)
+                   (when (string? pk-str) (string/lower-case (string/trim pk-str))))
+        v1-principal? (and (string? canon-pk) (string/starts-with? canon-pk "echp1"))
+        retired? (boolean (and (not gossip-burn?)
+                               (not non-debiting-rendezvous?)
+                               rot-reg
+                               (string? canon-pk)
+                               (not (:ok? (principal/check-dual-identity-write rot-reg canon-pk)))))
+        exempt? (or (true? (:allow-unsigned-legacy-receipts? state))
+                    gossip-burn?
+                    (and (not v1-principal?)
+                         (not (true? (:require-signed-receipts? state)))
+                         (nil? sig)
+                         (nil? pproof)))]
+    (cond
+      retired? false
+      (and v1-principal? (not gossip-burn?))
+      (if (map? pproof)
+        (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+              ver (principal/verify-principal-proof canon-pk (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+                                                    {:context :tx :allow-v0? false})]
+          (true? (:ok? ver)))
+        false)
+      (map? pproof) (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+                          ver (principal/verify-principal-proof canon-pk (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+                                                                {:context :tx :allow-v0? false})]
+                      (true? (:ok? ver)))
+      (and (nil? sig) exempt?) true
+      (nil? sig) false
+      :else (verify-receipt-sig? receipt expected-pubkey))))
+
+(defn- peer-hex
+  "Normalizes a peer's pubkey to a hex string."
+  [peer]
+  (let [pk (:pubkey peer)]
+    (if (string? pk) pk (basalt/bytes->hex pk))))
+
+(defn- attach-control-frame-signature
+  "If node private key is present in state, signs the control frame and attaches :sender and :signature.
+   When :defer-crypto? is true (Decision A(i)), attaches a :sign-and-emit :crypto-effect descriptor."
+  [state cmd frame-type message-id]
+  (let [pub (:node-pubkey state)
+        priv (or (:node-private-key state)
+                 (get-in state [:config :node-private-key])
+                 (get-in state [:keypair :private])
+                 (get-in state [:keys :private]))
+        defer? (or (:defer-crypto? state)
+                   (get-in state [:config :defer-crypto?]))]
+    (cond
+      priv
+      (let [signed (sieve/sign-control-frame frame-type message-id priv pub)]
+        (assoc cmd :sender pub :signature (:signature signed)))
+
+      defer?
+      (assoc cmd
+             :sender pub
+             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                             :sender pub
+                             :signing-payload {:type frame-type :message-id message-id}
+                             :signature-field :signature})
+
+      :else
+      cmd)))
+
+(declare normalize-validator-keys)
 
 (defn init-state
   "Initializes the pure Bitecho state map.
@@ -48,7 +206,7 @@
          view-size (:basalt-max-view-size cfg)]
      {:node-pubkey node-pubkey
       :config cfg
-      :validator-keys (contagion/normalize-validator-keys (:validator-keys cfg))
+      :validator-keys (normalize-validator-keys (:validator-keys cfg))
       :require-pqc-validator-qc? (boolean (:require-pqc-validator-qc? cfg))
       :epoch 0
       :epoch-entropy epoch-entropy
@@ -56,7 +214,7 @@
       :epoch-settlement-takes {}
       :basalt-index 0
       :basalt-view (basalt/init-view initial-peers view-size epoch-entropy node-pubkey)
-      :murmur-cache {:set #{} :queue contagion/empty-queue}
+      :murmur-cache {:set #{} :queue empty-queue}
       :contagion-known-ids #{}
       :expired-gossip-ids #{}
       :expired-gossip-order []
@@ -114,6 +272,941 @@
                            :network-replay-rejected 0}
                           (:diagnostics cfg))})))
 
+(defn- state-network-uri
+  [state]
+  (or (:network-uri state)
+      (config/resolve-network-uri (:config state))
+      (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
+        (str (:subnet-id state)))
+      "devnet.bitecho.org"))
+
+(defn- with-state-network-uri
+  "Ensures `:network-uri` and `:require-pqc-identity?` are populated from `state` / `:config`
+   before delegating to `vault/*` and `faucet/*`, aligning persisted legacy snapshots with
+   light-node signing tuples (Axiom L4 / Window 2 Prep H3)."
+  [state]
+  (let [with-uri (if (and (string? (:network-uri state))
+                          (not (string/blank? (:network-uri state))))
+                   state
+                   (assoc state :network-uri (state-network-uri state)))
+        req-pqc-id? (boolean (or (:require-pqc-identity? with-uri)
+                                 (get-in with-uri [:config :require-pqc-identity?])))]
+    (if (and req-pqc-id? (not (true? (:require-pqc-identity? with-uri))))
+      (assoc with-uri :require-pqc-identity? true)
+      with-uri)))
+
+(defn transfer-validation-opts
+  "Builds transfer validation options from `state`, plumbing `:network-uri`, `:strict-network-uri?`,
+   `:rotation-registry` (single-authoritative-account guard), and `:allow-v0?` (governed by `:require-pqc-identity?`)."
+  [state]
+  (let [net-uri (state-network-uri state)
+        require-pqc? (boolean (or (:require-pqc-identity? state)
+                                  (get-in state [:config :require-pqc-identity?])))]
+    (cond-> {:network-uri net-uri
+             :strict-network-uri? (boolean (or (:strict-network-uri? state)
+                                               (get-in state [:config :strict-network-uri?])
+                                               (= net-uri "mainnet.bitecho.org")
+                                               (= (:network state) :mainnet)
+                                               (= (get-in state [:config :network]) :mainnet)))
+             :allow-v0? (not require-pqc?)}
+      (:rotation-registry state)
+      (assoc :rotation-registry (:rotation-registry state)))))
+
+(defn normalize-validator-keys
+  "Pure helper normalizing epoch `:validator-keys` maps (`{id -> {:alg :mldsa65 :pk-bytes ... :pk-hex ...}}`)
+   so config-file hex strings (`:pk-hex` or hex-encoded `:pk-bytes`) become raw byte arrays in `:pk-bytes`."
+  [validator-keys]
+  (if (and (map? validator-keys) (seq validator-keys))
+    (into {}
+          (keep (fn [[k desc]]
+                  (when (and (some? k) (map? desc))
+                    (let [raw-pk (or (:pk-bytes desc) (:pk-hex desc) (:mldsa65-pubkey-hex desc))
+                          pk-b (cond
+                                 (fressian/bytes? raw-pk) raw-pk
+                                 (string? raw-pk)
+                                 (try (fressian/hex->bytes (string/trim raw-pk))
+                                      (catch #?(:clj Exception :cljs :default) _ nil))
+                                 :else nil)
+                          norm-desc (cond-> desc
+                                      pk-b (assoc :pk-bytes pk-b)
+                                      (string? (:alg desc)) (assoc :alg (keyword (:alg desc))))]
+                      [(str k) norm-desc]))))
+          validator-keys)
+    {}))
+
+(defn merge-validator-keys
+  "Pure helper merging epoch `:validator-keys` descriptors (`{principal-id -> kdesc}`)
+   into both `[:validator-keys]` and `[:config :validator-keys]` for Streamlet ML-DSA-65
+   vote & checkpoint QC verification (Phase 1 / Wave 1D follow-up)."
+  [state validator-keys]
+  (let [norm-new (normalize-validator-keys validator-keys)]
+    (if (seq norm-new)
+      (let [merged (merge (normalize-validator-keys (:validator-keys state))
+                          (normalize-validator-keys (get-in state [:config :validator-keys]))
+                          norm-new)]
+        (-> state
+            (assoc :validator-keys merged)
+            (assoc-in [:config :validator-keys] merged)))
+      state)))
+
+(defn resolve-ledger-id
+  "Resolves `id` through `(:rotation-registry state)` to its sole authoritative
+   principal ID ONLY when `id` has an active rotation binding; otherwise returns
+   `id` unchanged (preserving 88-char DER vs 64-char hex ledger key format)."
+  [state id]
+  (let [reg (:rotation-registry state)
+        prev->new (:prev->new reg)]
+    (if (and (string? id) (seq prev->new))
+      (let [norm (principal/normalize-id id {:allow-v0? true})
+            start-id (if (:ok? norm) (:principal-id norm) id)]
+        (if (contains? prev->new start-id)
+          (principal/resolve-authoritative-id reg start-id)
+          id))
+      id)))
+
+(defn- canonical-bounty-party-id
+  "Canonicalizes an identity across `ech1`/`ECH1`, 88-hex Ed25519 SPKI, 64-hex raw key,
+   and `echp1`/`ECHP1` via `principal/normalize-id`, then resolves any rotation binding
+   via `resolve-ledger-id`. Returns nil on blank or malformed/bad-checksum inputs."
+  [state id]
+  (let [raw (cond
+              (string? id) (string/trim id)
+              (some? id) (basalt/bytes->hex id)
+              :else nil)]
+    (when (and (string? raw) (not (string/blank? raw)))
+      (let [norm-in (if (re-matches #"[0-9a-fA-F]{64}" raw)
+                      (str principal/ed25519-spki-prefix-hex (string/lower-case raw))
+                      raw)
+            norm (principal/normalize-id norm-in {:allow-v0? true})
+            canon (when (:ok? norm) (:principal-id norm))]
+        (when canon
+          (let [resolved (resolve-ledger-id state canon)]
+            (if (string? resolved)
+              (let [rn (principal/normalize-id resolved {:allow-v0? true})]
+                (if (:ok? rn) (:principal-id rn) resolved))
+              resolved)))))))
+
+(defn- bounty-role-aliases
+  "Computes the union of `principal/identity-alias-set` across one or more role identifiers
+   using `(:rotation-registry state)`."
+  [state & ids]
+  (let [reg (:rotation-registry state)]
+    (reduce (fn [acc id]
+              (let [s (cond
+                        (string? id) id
+                        (some? id) (basalt/bytes->hex id)
+                        :else nil)]
+                (if-let [als (when s (principal/identity-alias-set s reg))]
+                  (into acc als)
+                  acc)))
+            #{}
+            ids)))
+
+(defn migrate-rotated-ledger-accounts
+  "Pure, idempotent ledger migration folding every rotated `prev-id` entry in
+   `(:ledger state)` into its sole authoritative `v1-id` from `(:rotation-registry state)`.
+   Preserves 7-bucket INV-C1 supply conservation (Δ = 0):
+     balance = sum, seq = max, deps = winning seq's deps, dissoc prev-id."
+  [state]
+  (let [reg (:rotation-registry state)
+        prev->new (:prev->new reg)
+        ledger (:ledger state)]
+    (if (and (map? ledger) (seq prev->new))
+      (let [migrated
+            (reduce-kv
+             (fn [acc id acct-raw]
+               (let [auth-id (resolve-ledger-id state id)]
+                 (if (= auth-id id)
+                   acc
+                   (let [prev-acct (if (record? acct-raw) acct-raw (account/map->AccountState acct-raw))
+                         cur-raw (get acc auth-id)
+                         cur-acct (when cur-raw
+                                    (if (record? cur-raw) cur-raw (account/map->AccountState cur-raw)))
+                         merged (if cur-acct
+                                  (let [prev-seq (long (or (:seq prev-acct) 0))
+                                        cur-seq (long (or (:seq cur-acct) 0))
+                                        prev-deps (vec (or (:deps prev-acct) []))
+                                        cur-deps (vec (or (:deps cur-acct) []))
+                                        win-deps (cond
+                                                   (> prev-seq cur-seq) prev-deps
+                                                   (> cur-seq prev-seq) cur-deps
+                                                   (seq cur-deps) cur-deps
+                                                   :else prev-deps)]
+                                    (account/map->AccountState
+                                     {:balance (+ (long (or (:balance cur-acct) 0))
+                                                  (long (or (:balance prev-acct) 0)))
+                                      :seq (max cur-seq prev-seq)
+                                      :deps win-deps}))
+                                  prev-acct)]
+                     (-> acc
+                         (dissoc id)
+                         (assoc auth-id merged))))))
+             ledger
+             ledger)]
+        (if (= migrated ledger)
+          state
+          (assoc state :ledger migrated)))
+      state)))
+
+(defn apply-principal-rotation
+  "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`
+   and atomically migrating any ledger balance from `prev-id` into `new-id` (INV-C1 Δ=0).
+   Once bound, the retired v0/prior ID is rejected on writes by `account/validate-transfer`.
+   On failure, increments `[:diagnostics :principal-rotation-rejected]` and guarantees a
+   non-nil counted `:diagnose` command map (Axiom Wave 1D L3)."
+  ([state record]
+   (apply-principal-rotation state record (pqc/default-mldsa65-provider)))
+  ([state record dsa-provider]
+   (let [reg (or (:rotation-registry state) (principal/init-rotation-registry))
+         res (principal/apply-rotation-binding reg record dsa-provider)]
+     (if-not (:ok? res)
+       (let [reason (or (:error res) :principal-rotation-rejected)
+             diag (merge {:fx/type :fx/diagnose :reason reason}
+                         (when (map? (:diagnose res)) (:diagnose res)))]
+         (assoc res
+                :diagnose diag
+                :state (fx/record-diag state :principal-rotation-rejected)))
+       (let [next-state (-> state
+                            (assoc :rotation-registry (:registry res))
+                            (migrate-rotated-ledger-accounts))]
+         {:ok? true
+          :prev-principal-id (:prev-principal-id res)
+          :new-principal-id (:new-principal-id res)
+          :epoch (:epoch res)
+          :state next-state})))))
+
+(defn foreign-network-replay?
+  "Returns true if `item` (an event, message, payload map, or Transfer) carries an explicit
+   non-blank `:network-uri` that disagrees with `(state-network-uri state)`, OR if `state` enforces
+   `:strict-network-uri?` (Mainnet) and `item` is a transfer missing `:network-uri`."
+  [state item]
+  (when (or (map? item) (record? item))
+    (let [expected-uri (state-network-uri state)
+          item-uri (or (:network-uri item) (get item "network-uri") (get item "network_uri"))
+          strict? (:strict-network-uri? (transfer-validation-opts state))
+          is-transfer? (and (contains? item :sender)
+                            (contains? item :receiver)
+                            (contains? item :amount)
+                            (contains? item :seq))]
+      (boolean
+       (or (and (string? expected-uri)
+                (not (string/blank? expected-uri))
+                (string? item-uri)
+                (not (string/blank? item-uri))
+                (if strict?
+                  (not= expected-uri item-uri)
+                  (not (config/equivalent-subnet-id? item-uri expected-uri expected-uri))))
+           (and strict?
+                is-transfer?
+                (or (not (string? item-uri))
+                    (string/blank? item-uri))))))))
+
+(defn fifo-track
+  "Maintains a bounded set and order vector with deterministic FIFO eviction.
+   Returns [new-set new-order]."
+  [set-val order-vec item max-tracked]
+  (let [s (or set-val #{})
+        ord (or order-vec [])
+        max-cap (long (max 1 (or max-tracked 10000)))]
+    (if (contains? s item)
+      [s ord]
+      (let [next-set (conj s item)
+            next-order (conj ord item)]
+        (if (> (count next-order) max-cap)
+          (let [overflow (- (count next-order) max-cap)
+                evicted (subvec next-order 0 overflow)
+                kept (subvec next-order overflow)]
+            [(reduce disj next-set evicted) kept])
+          [next-set next-order])))))
+
+(defn consensus-mode?
+  "Returns true if the node is operating in Streamlet BFT consensus mode with configured peers."
+  [state]
+  (boolean (seq (:peers-map state))))
+
+(defn spendable-balance
+  "Computes spendable balance for pubkey in consensus mode by subtracting unfinalized pending debits."
+  [state pubkey]
+  (let [raw-pk (if (string? pubkey) pubkey (when pubkey (basalt/bytes->hex pubkey)))
+        pk (resolve-ledger-id state raw-pk)
+        auth-bal (long (or (get-in state [:ledger pk :balance])
+                           (when (not= pk raw-pk) (get-in state [:ledger raw-pk :balance]))
+                           0))
+        pending (or (:pending-receipts state) [])
+        burn-debit (reduce (fn [acc r]
+                             (if (and (= (:type r) :burn) (= (resolve-ledger-id state (:sender r)) pk))
+                               (+ acc (long (or (:amount r) 0)))
+                               acc))
+                           0 pending)
+        transfer-debit (reduce (fn [acc r]
+                                 (if (and (= (:type r) :transfer) (= (resolve-ledger-id state (:sender r)) pk))
+                                   (+ acc (long (or (:amount r) 0)))
+                                   acc))
+                               0 pending)
+        intent-debit (reduce (fn [acc r]
+                               (if (and (= (:type r) :settle-intent) (= (resolve-ledger-id state (:payer r)) pk))
+                                 (+ acc (long (or (:amount r) 0)))
+                                 acc))
+                             0 pending)
+        lock-debit (reduce (fn [acc r]
+                             (if (and (contains? #{:lock-intent :htlc-lock} (:type r))
+                                      (= (resolve-ledger-id state (or (:payer r) (:sender r))) pk))
+                               (+ acc (long (or (:amount r) 0)) (long (or (:burn-amount r) 0)))
+                               acc))
+                           0 pending)
+        voucher-tuples (reduce (fn [acc v]
+                                 (let [c (resolve-ledger-id state (let [c' (:callee v)] (if (string? c') c' (when c' (basalt/bytes->hex c')))))]
+                                   (if (= c pk)
+                                     (let [caller (or (:caller v) (when-let [hn (:home-node v)] (rendezvous/normalize-home-node hn)) (:sender v))
+                                           s-id (or (:session-id v) (:session_id v) (:offer-hash v) (:epoch v))
+                                           k [caller s-id]
+                                           prev (get acc k 0)
+                                           curr (long (or (:cumulative-debit v) (:amount v) (:debit v) 0))]
+                                       (assoc acc k (max prev curr)))
+                                     acc)))
+                               {}
+                               (concat (or (:pending-vouchers state) [])
+                                       pending))
+        voucher-debit (reduce + 0 (vals voucher-tuples))
+        total-debit (+ burn-debit transfer-debit intent-debit lock-debit voucher-debit)]
+    (- auth-bal total-debit)))
+
+(defn stage-receipt
+  "Stages a receipt into :pending-receipts bounded by :max-pending-receipts.
+   Returns {:ok? true/false :newly-staged? true/false :receipt receipt :state state}."
+  [state receipt]
+  (let [max-cap (long (or (get-in state [:config :max-pending-receipts]) 4096))
+        max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
+        rid (:receipt-id receipt)]
+    (cond
+      (or (contains? (or (:known-receipt-ids state) #{}) rid)
+          (contains? (or (:executed-receipt-ids state) #{}) rid))
+      {:ok? true :newly-staged? false :receipt receipt :state state}
+
+      (>= (count (or (:pending-receipts state) [])) max-cap)
+      {:ok? false :newly-staged? false :receipt receipt :state state}
+
+      :else
+      (let [[next-known next-known-ord] (fifo-track (:known-receipt-ids state)
+                                                    (:known-receipt-order state)
+                                                    rid
+                                                    max-tracked)
+            rec-ep (long (or (when (integer? (:epoch receipt)) (:epoch receipt))
+                             (:epoch state)
+                             (effective-finalized-epoch state)
+                             0))]
+        {:ok? true
+         :newly-staged? true
+         :receipt receipt
+         :state (-> state
+                    (update :pending-receipts (fnil conj []) receipt)
+                    (assoc :known-receipt-ids next-known
+                           :known-receipt-order next-known-ord)
+                    (assoc-in [:receipt-epochs rid] rec-ep)
+                    (update :receipt-seq (fnil inc 0)))}))))
+
+(defn- receipt-gossip-commands
+  "Emits a single-hop :send-receipt command to all peers in :peers-map (excluding self)
+   when a receipt was newly staged in consensus mode (B-CARB-1, A-D15-4)."
+  [state staged]
+  (let [targets (vec (sort (disj (set (keys (:peers-map state))) (:node-pubkey state))))]
+    (if (and (:ok? staged)
+             (:newly-staged? staged)
+             (seq targets)
+             (:receipt staged))
+      [{:type :send-receipt
+        :targets targets
+        :receipt (:receipt staged)}]
+      [])))
+
+(defn extract-burn-window
+  "Extracts the trailing burn and settlement take window up to the authoritative anchor epoch,
+   bounded by at most n entries."
+  [state]
+  (let [anchor-epoch (long (if (consensus-mode? state)
+                             (or (:last-executed-finalized-epoch state) 0)
+                             (or (:epoch state) 0)))
+        n (long (or (get-in state [:config :treasury-trailing-epochs]) 168))
+        start-ep (max 0 (inc (- anchor-epoch (max 1 n))))
+        window (mapv (fn [ep]
+                       [ep
+                        (long (or (get-in state [:epoch-burns ep]) 0))
+                        (long (or (get-in state [:epoch-settlement-takes ep]) 0))])
+                     (range start-ep (inc anchor-epoch)))]
+    {:anchor-epoch anchor-epoch
+     :window window}))
+
+(defn compute-burn-map-digest
+  "Computes a 16-hex-character digest of the trailing burn and settlement take window."
+  [state]
+  (let [w (extract-burn-window state)
+        s (pr-str w)
+        b (fressian/utf8->bytes s)
+        h (basalt/bytes->hex (crypto/sha256 b))]
+    (subs h 0 16)))
+
+(def ^:private treasury-cfg-keys
+  [:emission-mode :fee-controller-enabled? :active-duty-only? :active-duty-weight-fn
+   :validator-stake-saturation-bps :fee-controller-target-annual-bps :fee-controller-max-step-bps
+   :fee-controller-deadband-bps :min-fee-scale-bps :max-fee-scale-bps :epochs-per-year
+   :k-bps :k-base-bps :k-max-bps :supply-floor-ech :supply-ramp-upper-ech
+   :base-k-bps :recycle-max-k-bps :recycle-floor-ech :recycle-glide-band-ech :custody-pubkeys
+   :sub-units-per-ech :hard-cap-atomic :cell-shadow-mode
+   :validators :mesh-nodes :custody-pubkey :custody-privkey :custody-allocations
+   :treasury-pubkey :treasury-privkey])
+
+(def ^:private treasury-state-override-keys
+  [:validators :mesh-nodes :custody-pubkey :custody-privkey :custody-allocations
+   :treasury-pubkey :treasury-privkey :validator-attested-work :mesh-attested-work
+   :bounty-escrows :vaults :chartered-vaults :rollup-ledger :root-unallocated :durable :cells
+   :cell-shadow-mode])
+
+(defn- build-tick-treasury-ctx
+  "Extracts trailing revenues and builds the treasury context for an epoch tick boundary."
+  [state new-epoch cfg]
+  (let [n (or (:treasury-trailing-epochs cfg) 168)
+        tr (:treasury state)
+        fc (:fee-controller tr)
+        fscale (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg))
+        state-ov (into {} (filter (comp some? val)) (select-keys state treasury-state-override-keys))]
+    (cond-> (merge (select-keys cfg treasury-cfg-keys)
+                   state-ov
+                   {:epoch new-epoch
+                    :n-epochs n
+                    :trailing-burns (treasury/extract-trailing-revenues state new-epoch n)
+                    :total-minted (or (:total-minted state) 0)
+                    :ledger (or (:ledger state) {})
+                    :escrows (or (:escrows state) {})
+                    :carry-dust (or (:mint-dust state) 0)
+                    :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
+                                             (or (:bootstrap-sunset-epoch state)
+                                                 (:bootstrap-sunset-epoch cfg))
+                                             (or (:epoch-length-ms cfg)
+                                                 (:tick-interval-ms cfg)))
+                    :sunset-custody-burned (or (:sunset-custody-burned state) 0)})
+      (and (not (contains? cfg :fee-controller-enabled?)) (some? (:fee-controller-enabled? state)))
+      (assoc :fee-controller-enabled? (:fee-controller-enabled? state))
+      (and (not (contains? cfg :emission-mode)) (some? (:emission-mode state)))
+      (assoc :emission-mode (:emission-mode state))
+      (some? fscale) (assoc :fee-scale-bps fscale)
+      (:direction fc) (assoc :direction (:direction fc))
+      (:direction-flips fc) (assoc :direction-flips (:direction-flips fc)))))
+
+(defn- node-in-home-set?
+  "Checks if a home-node is present in the registered home set."
+  [home-node home-set]
+  (let [nodes (or (:home-nodes home-set) (:nodes home-set) (:candidates home-set))
+        norm rendezvous/normalize-home-node]
+    (boolean
+     (some (fn [n]
+             (let [id (cond
+                        (map? n) (or (:node-id n) (:pubkey n) (:id n) (:address n))
+                        :else n)]
+               (= (norm id) (norm home-node))))
+           nodes))))
+
+(defn- settle-single-voucher
+  "Settles a single compacted DeliveryAck voucher against state, updating ledger and settled tuples.
+   Fails closed: requires callee balance >= debit; records failure in :failed-vouchers and queues valid
+   underfunded vouchers in :retry-vouchers for retry in subsequent epochs."
+  [acc ack closing-epoch min-epoch]
+  (let [callee (:callee ack)
+        home-node (rendezvous/normalize-home-node (:home-node ack))
+        ack (if (contains? ack :home-node) (assoc ack :home-node home-node) ack)
+        ack-epoch (:epoch ack)
+        tuple [callee home-node ack-epoch]
+        reg-set (get-in acc [:home-sets [callee ack-epoch]])
+        reg-price (:price reg-set)]
+    (cond
+      (if (some? min-epoch)
+        (or (nil? ack-epoch)
+            (< ack-epoch min-epoch)
+            (and (some? closing-epoch) (> ack-epoch closing-epoch)))
+        (and (some? closing-epoch) (not= ack-epoch closing-epoch)))
+      (update acc :failed-vouchers (fnil conj [])
+              {:voucher ack
+               :epoch ack-epoch
+               :reason :expired-epoch})
+
+      (or (nil? reg-set)
+          (= :rejected (:status reg-set))
+          (not (node-in-home-set? home-node reg-set))
+          (nil? reg-price)
+          (not (integer? reg-price))
+          (neg? (long reg-price)))
+      (update acc :failed-vouchers (fnil conj [])
+              {:voucher ack
+               :epoch ack-epoch
+               :reason :unregistered-home-set})
+
+      :else
+      (let [v-res (rendezvous/verify-ack-for-settlement
+                   ack
+                   {:settlement-epoch closing-epoch
+                    :min-settlement-epoch min-epoch
+                    :registered-price reg-price
+                    :settled-tuples (:settled-voucher-tuples acc)})]
+        (if (:valid? v-res)
+          (let [debit (:debit v-res)
+                ledger (:ledger acc)
+                callee-st (get ledger callee (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                callee-bal (or (:balance callee-st) 0)]
+            (if (>= callee-bal debit)
+              (let [home-st (get ledger home-node (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                    new-callee (assoc callee-st :balance (- callee-bal debit))
+                    new-home (assoc home-st :balance (+ (or (:balance home-st) 0) debit))
+                    new-ledger (assoc ledger callee new-callee home-node new-home)]
+                (-> acc
+                    (assoc :ledger new-ledger)
+                    (update :settled-voucher-tuples conj tuple)))
+              (-> acc
+                  (update :failed-vouchers (fnil conj [])
+                          {:voucher ack
+                           :epoch ack-epoch
+                           :debit debit
+                           :callee-balance callee-bal
+                           :reason :insufficient-callee-balance})
+                  (update :retry-vouchers (fnil conj []) ack))))
+          (update acc :failed-vouchers (fnil conj [])
+                  {:voucher ack
+                   :epoch ack-epoch
+                   :reason (or (:reason v-res) (:error v-res) :invalid-voucher)}))))))
+
+(defn- apply-epoch-voucher-settlement
+  "Compacts pending vouchers from epoch 0 through closing-epoch and settles valid vouchers within [min-epoch, closing-epoch], recording and evicting expired vouchers."
+  [state closing-epoch]
+  (let [pending (or (:pending-vouchers state) [])
+        retention (or (get-in state [:config :frozen-log-retention-epochs]) 168)
+        min-epoch (max 0 (- closing-epoch retention))
+        compacted (bundle/compact-vouchers pending closing-epoch 0)
+        settled-tuples (or (:settled-voucher-tuples state) #{})
+        ledger (or (:ledger state) {})
+        init-acc (assoc state
+                        :settled-voucher-tuples settled-tuples
+                        :ledger ledger
+                        :failed-vouchers []
+                        :retry-vouchers [])
+        final-acc (reduce (fn [acc ack] (settle-single-voucher acc ack closing-epoch min-epoch))
+                          init-acc
+                          compacted)
+        future-pending (filterv #(and (integer? (:epoch %)) (> (:epoch %) closing-epoch)) pending)
+        retained-pending (into (or (:retry-vouchers final-acc) []) future-pending)]
+    (-> final-acc
+        (assoc :pending-vouchers retained-pending)
+        (dissoc :retry-vouchers))))
+
+(defn apply-epoch-treasury-boundary
+  "Executes treasury epoch boundary calculations, applying demand-gated mint
+   and custody drawdowns or sunset burns to the state.
+   Executes `vault/apply-bootstrap-sunset` deterministically BEFORE the `:minted-epochs`
+   early-return (BIP-026 §1.1 P1.2, B3).
+   Rejects minting for epochs already in :minted-epochs or <= :last-pruned-mint-epoch (B-CARB-5)."
+  [state new-epoch]
+  (let [sunset-res (vault/apply-bootstrap-sunset state new-epoch)
+        state (or (:state sunset-res) state)
+        minted-epochs (or (:minted-epochs state) #{})
+        last-pruned (long (or (:last-pruned-mint-epoch state) -1))]
+    (if (or (contains? minted-epochs new-epoch)
+            (<= (long new-epoch) last-pruned))
+      state
+      (let [cfg (:config state)
+            treasury-ctx (build-tick-treasury-ctx state new-epoch cfg)
+            res (treasury/process-treasury-epoch treasury-ctx)
+            actual-minted (or (:actual-minted res) 0)
+            epoch-mint (or (:epoch-mint res) 0)
+            mint-dust (or (:mint-dust res) 0)
+            unclaimed-mint (or (:unclaimed-mint res) 0)
+            all-mint-shares (or (:all-mint-shares res) {})
+            last-fc-ep (long (or (get-in state [:treasury :last-fee-controller-epoch]) -1))
+            step-fc? (and (:fee-controller res) (> (long new-epoch) last-fc-ep))
+            state-with-custody (cond-> (-> (if-let [l (:ledger res)]
+                                             (assoc state :ledger l)
+                                             state)
+                                           (assoc :skipped-custody-allocations
+                                                  (or (:skipped-allocations res) []))
+                                           (assoc :sunset-custody-burned
+                                                  (max (long (or (:sunset-custody-burned res) 0))
+                                                       (long (or (:sunset-custody-burned state) 0)))))
+                                 step-fc?
+                                 (-> (assoc :fee-scale-bps (:fee-scale-bps res))
+                                     (update :treasury merge {:fee-scale-bps (:fee-scale-bps res)
+                                                              :fee-controller (:fee-controller res)
+                                                              :last-fee-controller-epoch (long new-epoch)}))
+                                 (and (:effective-k-bps res) (> (long new-epoch) last-fc-ep))
+                                 (assoc-in [:treasury :last-k-bps] (:effective-k-bps res)))
+            t-priv (or (:treasury-privkey state) (get-in state [:config :treasury-privkey]))
+            t-pub (or (:treasury-pubkey state) (get-in state [:config :treasury-pubkey]))]
+        (cond
+          (and (seq all-mint-shares) (pos? actual-minted) t-priv t-pub)
+          (let [sig (treasury/sign-epoch-mint t-priv new-epoch all-mint-shares mint-dust)]
+            (treasury/apply-epoch-mint state-with-custody
+                                       {:epoch new-epoch
+                                        :epoch-gate epoch-mint
+                                        :mint-dust mint-dust
+                                        :unclaimed-mint unclaimed-mint
+                                        :allocations all-mint-shares
+                                        :treasury-pubkey t-pub
+                                        :signature sig}))
+
+          (and (seq all-mint-shares) (pos? actual-minted) t-pub)
+          ;; JEP-04: Deterministic SMR follower or consensus epoch boundary without local treasury private key
+          (let [total-minted (or (:total-minted state-with-custody) 0)
+                cap-ok? (if (= :burn-and-recycle (or (:emission-mode cfg) (:emission-mode state-with-custody)))
+                          (<= (+ (treasury/total-supply-ech state-with-custody) actual-minted)
+                              (treasury/effective-hard-cap state-with-custody))
+                          (<= (+ total-minted actual-minted) treasury/max-conditional-mint-supply))]
+            (if cap-ok?
+              (let [new-ledger (account/apply-mint (or (:ledger state-with-custody) {}) all-mint-shares)]
+                (-> state-with-custody
+                    (assoc :ledger new-ledger)
+                    (assoc :total-minted (+ total-minted actual-minted))
+                    (update :minted-epochs (fnil conj #{}) new-epoch)
+                    (assoc :mint-dust mint-dust)
+                    (assoc-in [:epoch-mint-dust new-epoch] mint-dust)
+                    (update :unclaimed-mint (fnil + 0) unclaimed-mint)
+                    (assoc-in [:epoch-unclaimed-mint new-epoch] unclaimed-mint)))
+              state-with-custody))
+
+          (and (pos? epoch-mint) t-pub)
+          (-> state-with-custody
+              (assoc :mint-dust mint-dust)
+              (assoc-in [:epoch-mint-dust new-epoch] mint-dust)
+              (update :unclaimed-mint (fnil + 0) unclaimed-mint)
+              (assoc-in [:epoch-unclaimed-mint new-epoch] unclaimed-mint))
+
+          :else
+          state-with-custody)))))
+
+(defn- block->hash-str
+  "Extracts or computes the SHA-256 hash string of a block, hash string, or map."
+  [b]
+  (cond
+    (and (string? b) (not (string/blank? b))) b
+    (bytes? b) (basalt/bytes->hex b)
+    (map? b) (or (when (and (string? (:hash b)) (not (string/blank? (:hash b)))) (:hash b))
+                 (streamlet/hash-block b))
+    :else nil))
+
+(defn derive-epoch-entropy
+  "Derives the epoch entropy string strictly from finalized block hashes, state, or config.
+   Prioritizes :latest-finalized-block-hash, then :latest-finalized-block,
+   then latest from :finalized-blocks (hashing block maps if needed),
+   falling back to :epoch-entropy in state or cfg, or 'genesis'.
+   Guarantees a valid non-empty string is returned without ever stringifying a map."
+  [state cfg]
+  (let [cand (or (when-let [h (:latest-finalized-block-hash state)]
+                   (block->hash-str h))
+                 (when-let [b (:latest-finalized-block state)]
+                   (block->hash-str b))
+                 (when-let [fb (seq (:finalized-blocks state))]
+                   (let [sorted-blocks (sort-by (fn [x]
+                                                  (if (map? x)
+                                                    (or (:epoch x) 0)
+                                                    x))
+                                                fb)]
+                     (block->hash-str (last sorted-blocks))))
+                 (when-let [e (:epoch-entropy state)]
+                   (when-not (and (string? e) (string/blank? e)) (str e)))
+                 (when-let [e (:epoch-entropy cfg)]
+                   (when-not (and (string? e) (string/blank? e)) (str e)))
+                 "genesis")]
+    (if (and (string? cand) (not (string/blank? cand)))
+      cand
+      "genesis")))
+
+(defn effective-sample-threshold
+  "Clamps a configured sample threshold `configured-threshold` (for `configured-sample-size`)
+   to the active sample/view size `active-sample-count` (`|active-sample|`):
+   - When `active-sample-count >= configured-sample-size` (or `configured-sample-size <= 0`),
+     returns `(max 1 (long configured-threshold))`.
+   - When `1 <= active-sample-count < configured-sample-size`, returns
+     `(max 1 (min (long active-sample-count)
+                  (long (Math/ceil (* (/ (double configured-threshold) (double configured-sample-size))
+                                      (double active-sample-count))))))`.
+   - When `active-sample-count <= 0`, returns `(max 1 (long configured-threshold))`."
+  [configured-sample-size configured-threshold active-sample-count]
+  (let [s (long (or configured-sample-size 1))
+        t (max 1 (long (or configured-threshold 1)))
+        v (long (or active-sample-count 0))]
+    (cond
+      (or (<= s 0) (>= v s))
+      t
+
+      (<= v 0)
+      t
+
+      :else
+      (let [scaled #?(:clj (long (Math/ceil (* (/ (double t) (double s)) (double v))))
+                      :cljs (long (js/Math.ceil (* (/ (double t) (double s)) (double v)))))]
+        (max 1 (min v scaled))))))
+
+(defn- sample-peer-roles
+  "Selects background peer samples for echo, ready, and delivery roles deterministically,
+   returning updated sets and subscribe commands."
+  [state cfg epoch-entropy new-epoch extracted-peers]
+  (let [E-size (:echo-sample-size cfg)
+        R-size (:ready-sample-size cfg)
+        D-size (:delivery-sample-size cfg)
+        my-pubkey (:node-pubkey state)
+        peer-hexes (mapv peer-hex extracted-peers)
+        needed-echo (max 0 (- E-size (count (:global-echo-sample state))))
+        needed-ready (max 0 (- R-size (count (:global-ready-sample state))))
+        needed-delivery (max 0 (- D-size (count (:global-delivery-sample state))))
+        exclude-fn (fn [sample-set p-hex]
+                     (or (= p-hex my-pubkey) (contains? sample-set p-hex)))
+        avail-idx-for (fn [sample-set]
+                        (filterv #(not (exclude-fn sample-set (nth peer-hexes %)))
+                                 (range (count extracted-peers))))
+        echo-avail-idxs (avail-idx-for (:global-echo-sample state))
+        echo-avail-peers (mapv #(nth extracted-peers %) echo-avail-idxs)
+        new-echo-peers (basalt/select-peers-deterministic (str epoch-entropy ":echo:" new-epoch) my-pubkey echo-avail-peers needed-echo)
+        new-echo-hexes (set (mapv peer-hex new-echo-peers))
+        ready-avail-idxs (avail-idx-for (:global-ready-sample state))
+        ready-avail-peers (mapv #(nth extracted-peers %) ready-avail-idxs)
+        new-ready-peers (basalt/select-peers-deterministic (str epoch-entropy ":ready:" new-epoch) my-pubkey ready-avail-peers needed-ready)
+        new-ready-hexes (set (mapv peer-hex new-ready-peers))
+        delivery-avail-idxs (avail-idx-for (:global-delivery-sample state))
+        delivery-avail-peers (mapv #(nth extracted-peers %) delivery-avail-idxs)
+        new-delivery-peers (basalt/select-peers-deterministic (str epoch-entropy ":delivery:" new-epoch) my-pubkey delivery-avail-peers needed-delivery)
+        new-delivery-hexes (set (mapv peer-hex new-delivery-peers))
+        updated-echo-sample (set/union (:global-echo-sample state) new-echo-hexes)
+        updated-ready-sample (set/union (:global-ready-sample state) new-ready-hexes)
+        updated-delivery-sample (set/union (:global-delivery-sample state) new-delivery-hexes)
+        new-roles-by-peer (reduce (fn [acc peer] (update acc peer (fnil conj (sorted-set)) :echo)) (sorted-map) updated-echo-sample)
+        new-roles-by-peer (reduce (fn [acc peer] (update acc peer (fnil conj (sorted-set)) :ready)) new-roles-by-peer updated-ready-sample)
+        new-roles-by-peer (reduce (fn [acc peer] (update acc peer (fnil conj (sorted-set)) :delivery)) new-roles-by-peer updated-delivery-sample)
+        subscribe-commands (mapv (fn [[peer roles]]
+                                   {:type :send-subscribe
+                                    :target peer
+                                    :roles (into (sorted-set) roles)})
+                                 new-roles-by-peer)]
+    {:echo-sample updated-echo-sample
+     :ready-sample updated-ready-sample
+     :delivery-sample updated-delivery-sample
+     :subscribe-commands subscribe-commands}))
+
+(defn update-attested-mesh-weights
+  "Updates epoch and windowed attested participation for credited-peers,
+   recomputing mesh-nodes weights using continuous linear stake scaling
+   when any attested participation exists."
+  [state epoch credited-peers role-count]
+  (let [weight-delta (max 1 (long (or role-count 1)))
+        new-epoch-part (reduce (fn [ep-map p]
+                                 (update-in ep-map [epoch p] (fnil + 0) weight-delta))
+                               (or (:epoch-participation state) {})
+                               credited-peers)
+        new-attested (reduce (fn [acc [_ peer-counts]]
+                               (reduce-kv (fn [a p cnt]
+                                            (update a p (fnil + 0) cnt))
+                                          acc
+                                          peer-counts))
+                             {}
+                             new-epoch-part)
+        state' (assoc state
+                      :epoch-participation new-epoch-part
+                      :attested-participation new-attested)
+        base-peers (set/union (set (keys new-attested))
+                              (let [mn (or (:mesh-nodes state') (get-in state' [:config :mesh-nodes]))]
+                                (cond
+                                  (map? mn) (set (keys mn))
+                                  (coll? mn) (set mn)
+                                  :else #{}))
+                              (set (keys (:peers-map state'))))
+        s-min (double (or (get-in state' [:config :min-stake]) attestation/default-min-stake))
+        weights (reduce (fn [acc p]
+                          (let [part (double (get new-attested p 0))
+                                bal (get-in state' [:ledger p :balance])
+                                stake (double (max 1 (long (or bal attestation/default-min-stake))))
+                                w (attestation/calculate-node-weight part stake s-min)]
+                            (assoc acc p w)))
+                        {}
+                        base-peers)]
+    (if (some (fn [[_ w]] (pos? (double w))) weights)
+      (assoc state' :mesh-nodes weights)
+      state')))
+
+(defn- prune-rendezvous-retention-state
+  "Prunes :home-sets, :voucher-seqs, and :settled-voucher-tuples entries strictly older than rdv-cutoff,
+   preserving entries within the active voucher retry window."
+  [state rdv-cutoff]
+  (let [hs (or (:home-sets state) {})
+        vs (or (:voucher-seqs state) {})
+        svt (or (:settled-voucher-tuples state) #{})
+        pruned-hs (reduce-kv (fn [m k v]
+                               (let [ep (second k)]
+                                 (if (and (integer? ep) (< ep rdv-cutoff))
+                                   m
+                                   (assoc m k v))))
+                             {}
+                             hs)
+        pruned-vs (reduce-kv (fn [m k v]
+                               (let [ep (nth k 2 nil)]
+                                 (if (and (integer? ep) (< ep rdv-cutoff))
+                                   m
+                                   (assoc m k v))))
+                             {}
+                             vs)
+        pruned-svt (into #{}
+                         (filter (fn [tuple]
+                                   (let [ep (nth tuple 2 nil)]
+                                     (not (and (integer? ep) (< ep rdv-cutoff)))))
+                                 svt))]
+    (assoc state
+           :home-sets pruned-hs
+           :voucher-seqs pruned-vs
+           :settled-voucher-tuples pruned-svt)))
+
+(defn prune-treasury-epoch-state
+  "Prunes rolling treasury epoch maps (:epoch-mint-dust, :epoch-unclaimed-mint, :epoch-burns,
+   :epoch-settlement-takes, and :minted-epochs) older than treasury-cutoff, and advances
+   monotonic :last-pruned-mint-epoch (INV-D15-2, B-CARB-5)."
+  [state new-epoch cfg]
+  (let [frozen-retention (long (or (:frozen-log-retention-epochs cfg)
+                                   (:frozen-epoch-retention-window cfg)
+                                   168))
+        treasury-retention (long (max frozen-retention
+                                      (or (:treasury-trailing-epochs cfg) 168)
+                                      (or (:streamlet-retention-epochs cfg)
+                                          streamlet/default-streamlet-retention-epochs)))
+        treasury-cutoff (- (long new-epoch) treasury-retention)
+        keep-epoch-kv (fn [m]
+                        (reduce-kv (fn [acc ep v]
+                                     (if (and (integer? ep) (< (long ep) treasury-cutoff))
+                                       acc
+                                       (assoc acc ep v)))
+                                   {}
+                                   (or m {})))
+        pruned-mint-dust (keep-epoch-kv (:epoch-mint-dust state))
+        pruned-unclaimed (keep-epoch-kv (:epoch-unclaimed-mint state))
+        pruned-burns (keep-epoch-kv (:epoch-burns state))
+        pruned-takes (keep-epoch-kv (:epoch-settlement-takes state))
+        pruned-minted (into #{}
+                            (filter #(or (not (integer? %)) (>= (long %) treasury-cutoff))
+                                    (or (:minted-epochs state) #{})))
+        next-last-pruned (if (pos? treasury-cutoff)
+                           (max (long (or (:last-pruned-mint-epoch state) -1))
+                                (dec treasury-cutoff))
+                           (long (or (:last-pruned-mint-epoch state) -1)))]
+    (cond-> (assoc state
+                   :epoch-mint-dust pruned-mint-dust
+                   :epoch-unclaimed-mint pruned-unclaimed
+                   :epoch-burns pruned-burns
+                   :epoch-settlement-takes pruned-takes
+                   :minted-epochs pruned-minted)
+      (or (pos? treasury-cutoff) (contains? state :last-pruned-mint-epoch))
+      (assoc :last-pruned-mint-epoch next-last-pruned))))
+
+(defn- ensure-set
+  "Coerces nil/sequential values to a Clojure set so `clojure.set/difference` and `disj`
+   never throw `ISet.-disjoin` on nil or list-corrupted collections."
+  [x]
+  (cond
+    (set? x) x
+    (nil? x) #{}
+    :else (set x)))
+
+(defn- prune-receipt-vector-by-horizon
+  "Prunes a bare-string receipt-order vector by epoch horizon (`ep <= cutoff`) and
+   secondary count cap `max-tracked`, returning `[next-ids next-ord evicted-set]`.
+   Entries lacking an integer epoch in `ep-map` are never treated as epoch 0 and are
+   preserved (to be stamped with `finalized-epoch` on load/prune)."
+  [ids-set ord ep-map cutoff max-tracked]
+  (let [base-ids (ensure-set ids-set)
+        base-ord (vec (or ord []))
+        [kept-ord evicted-horizon]
+        (reduce (fn [[acc-ord ev] rid]
+                  (let [ep (get ep-map rid)]
+                    (if (and (integer? ep) (<= (long ep) cutoff))
+                      [acc-ord (conj ev rid)]
+                      [(conj acc-ord rid) ev])))
+                [[] #{}]
+                base-ord)
+        [final-ord evicted-cap]
+        (if (> (count kept-ord) max-tracked)
+          (let [overflow (- (count kept-ord) max-tracked)]
+            [(subvec kept-ord overflow) (set (subvec kept-ord 0 overflow))])
+          [kept-ord #{}])
+        evicted-all (set/union evicted-horizon evicted-cap)
+        ;; Also evict any IDs in ids-set whose epoch in ep-map is <= cutoff
+        evicted-extra (reduce (fn [ev rid]
+                                (let [ep (get ep-map rid)]
+                                  (if (and (integer? ep) (<= (long ep) cutoff))
+                                    (conj ev rid)
+                                    ev)))
+                              evicted-all
+                              base-ids)
+        next-ids (reduce disj base-ids evicted-extra)]
+    [next-ids final-ord]))
+
+(defn stamp-legacy-receipt-epochs
+  "Stamps any epoch-less receipt IDs in :known-receipt-order / :executed-receipt-order
+   with `finalized-epoch` (never epoch 0 when finalized-epoch > 0) so legacy v0.23.24
+   snapshots survive the full replay safety window before aging out (BIP-027 S1.1 Preflight-6)."
+  [state]
+  (let [known-ord (:known-receipt-order state)
+        exec-ord (:executed-receipt-order state)]
+    (if (and (empty? known-ord) (empty? exec-ord))
+      state
+      (let [fin-ep (effective-finalized-epoch state)
+            ep-map (if (map? (:receipt-epochs state)) (:receipt-epochs state) {})
+            stamped (reduce (fn [m rid]
+                              (if (and (string? rid) (not (integer? (get m rid))))
+                                (assoc m rid fin-ep)
+                                m))
+                            ep-map
+                            (concat known-ord exec-ord))]
+        (assoc state :receipt-epochs stamped)))))
+
+(defn prune-receipt-tracking
+  "Prunes :known-receipt-order, :executed-receipt-order, :known-receipt-ids,
+   :executed-receipt-ids, and :receipt-epochs against `finalized_epoch - SAFETY`
+   with `max-tracked-receipts` as secondary cap (BIP-027 S1.1).
+   Preserves bare-string vector element shape for rollback compatibility."
+  ([state]
+   (prune-receipt-tracking state (:config state)))
+  ([state cfg]
+   (let [has-tracking? (or (seq (:known-receipt-order state))
+                           (seq (:executed-receipt-order state))
+                           (seq (:known-receipt-ids state))
+                           (seq (:executed-receipt-ids state))
+                           (seq (:receipt-epochs state)))]
+     (if-not has-tracking?
+       state
+       (let [cfg (or cfg (:config state) {})
+             safety (long (or (:receipt-replay-safety-epochs cfg)
+                              (get-in state [:config :receipt-replay-safety-epochs])
+                              default-receipt-replay-safety-epochs))
+             max-tracked (long (or (:max-tracked-receipts cfg)
+                                   (get-in state [:config :max-tracked-receipts])
+                                   10000))
+             fin-ep (effective-finalized-epoch state)
+             cutoff (- fin-ep safety)
+             ;; Stamp any un-stamped entries with fin-ep when fin-ep > 0 (never epoch 0)
+             st-stamped (if (pos? fin-ep)
+                          (stamp-legacy-receipt-epochs state)
+                          state)
+             ep-map (or (:receipt-epochs st-stamped) {})
+             [next-known next-known-ord]
+             (prune-receipt-vector-by-horizon (:known-receipt-ids st-stamped)
+                                              (:known-receipt-order st-stamped)
+                                              ep-map
+                                              cutoff
+                                              max-tracked)
+             [next-exec next-exec-ord]
+             (prune-receipt-vector-by-horizon (:executed-receipt-ids st-stamped)
+                                              (:executed-receipt-order st-stamped)
+                                              ep-map
+                                              cutoff
+                                              max-tracked)
+             live-ids (set/union next-known next-exec (set next-known-ord) (set next-exec-ord))
+             pruned-ep-map (select-keys ep-map live-ids)]
+         (assoc st-stamped
+                :known-receipt-ids next-known
+                :known-receipt-order next-known-ord
+                :executed-receipt-ids next-exec
+                :executed-receipt-order next-exec-ord
+                :receipt-epochs pruned-ep-map))))))
+
 (defn- prune-expired-tick-state
   "Prunes state message and role entries for epochs older than the TTL cutoff,
    and bounds frozen epoch message and role snapshots to frozen-log-retention-epochs."
@@ -124,7 +1217,7 @@
         frozen-cutoff (- new-epoch frozen-retention)
         epoch-to-messages (or (:epoch-to-messages state) {})
         expired-epochs (filterv #(< % cutoff-epoch) (keys epoch-to-messages))
-        expired-from-epoch-map (reduce (fn [acc ep] (set/union acc (contagion/ensure-set (get epoch-to-messages ep))))
+        expired-from-epoch-map (reduce (fn [acc ep] (set/union acc (ensure-set (get epoch-to-messages ep))))
                                        #{} expired-epochs)
         expired-from-msg-epochs (reduce-kv (fn [acc mid ep]
                                              (if (and (integer? ep) (< (long ep) cutoff-epoch))
@@ -144,15 +1237,15 @@
                                 pruned-epoch-to-roles-ttl)
         pruned-epochs (reduce dissoc (or (:message-epochs state) {}) expired-ids)
         pruned-messages (reduce dissoc (:messages state) expired-ids)
-        pruned-known-ids (set/difference (contagion/ensure-set (:contagion-known-ids state)) expired-ids)
+        pruned-known-ids (set/difference (ensure-set (:contagion-known-ids state)) expired-ids)
         pruned-received-echoes (reduce dissoc (or (:received-echoes state) {}) expired-ids)
         pruned-received-readies (reduce dissoc (or (:received-readies state) {}) expired-ids)
         pruned-echo-vote-counts (reduce dissoc (or (:echo-vote-counts state) {}) expired-ids)
         pruned-ready-vote-counts (reduce dissoc (or (:ready-vote-counts state) {}) expired-ids)
         pruned-delivery-vote-counts (reduce dissoc (or (:delivery-vote-counts state) {}) expired-ids)
-        pruned-sieve-delivered-set (set/difference (contagion/ensure-set (:sieve-delivered-set state)) expired-ids)
-        pruned-local-ready-set (set/difference (contagion/ensure-set (:local-ready-set state)) expired-ids)
-        pruned-delivered-set (set/difference (contagion/ensure-set (:delivered-set state)) expired-ids)
+        pruned-sieve-delivered-set (set/difference (ensure-set (:sieve-delivered-set state)) expired-ids)
+        pruned-local-ready-set (set/difference (ensure-set (:local-ready-set state)) expired-ids)
+        pruned-delivered-set (set/difference (ensure-set (:delivered-set state)) expired-ids)
         expired-frozen-epochs (filterv #(< % frozen-cutoff) (keys (or (:frozen-epoch-messages state) {})))
         pruned-frozen-messages (reduce dissoc (or (:frozen-epoch-messages state) {}) expired-frozen-epochs)
         pruned-frozen-roles (reduce dissoc (or (:frozen-epoch-message-roles state) {}) expired-frozen-epochs)
@@ -183,7 +1276,7 @@
                                            {}
                                            (or (:peer-frozen-logs state) {}))
         max-tracked (long (or (:max-tracked-receipts cfg) 10000))
-        st-receipts-pruned (murmur/prune-receipt-tracking state cfg)
+        st-receipts-pruned (prune-receipt-tracking state cfg)
         pruned-tracked-known (:known-receipt-ids st-receipts-pruned)
         pruned-known-ord (:known-receipt-order st-receipts-pruned)
         pruned-tracked-exec (:executed-receipt-ids st-receipts-pruned)
@@ -232,8 +1325,8 @@
         max-expired-gossip (long (or (:max-expired-gossip-ids cfg) 1024))
         [pruned-expired-gossip pruned-expired-gossip-ord]
         (let [[s0 ord0] (reduce (fn [[s ord] mid]
-                                  (contagion/fifo-track s ord mid max-expired-gossip))
-                                [(contagion/ensure-set (:expired-gossip-ids state))
+                                  (fifo-track s ord mid max-expired-gossip))
+                                [(ensure-set (:expired-gossip-ids state))
                                  (vec (or (:expired-gossip-order state) []))]
                                 (sort expired-ids))]
           (if (> (count ord0) max-expired-gossip)
@@ -255,8 +1348,8 @@
                                            (:pending-receipts state))
                                   (or (:pending-receipts state) []))
         pruned-murmur-cache (if (and (:murmur-cache state) (seq expired-ids))
-                              {:set (set/difference (contagion/ensure-set (get-in state [:murmur-cache :set])) expired-ids)
-                               :queue (into contagion/empty-queue
+                              {:set (set/difference (ensure-set (get-in state [:murmur-cache :set])) expired-ids)
+                               :queue (into empty-queue
                                             (remove #(contains? expired-ids %)
                                                     (or (get-in state [:murmur-cache :queue]) [])))}
                               (:murmur-cache state))]
@@ -295,8 +1388,8 @@
                :murmur-cache pruned-murmur-cache)
         (cell-shadow/prune-cell-nullifiers new-epoch)
         (streamlet/prune-executed-root-depths protected-depth-hashes max-exec-root-depths)
-        (contagion/prune-rendezvous-retention-state rdv-cutoff)
-        (contagion/prune-treasury-epoch-state new-epoch cfg))))
+        (prune-rendezvous-retention-state rdv-cutoff)
+        (prune-treasury-epoch-state new-epoch cfg))))
 
 (defn prune-epoch-state
   "Public entry point for pruning expired tick, rendezvous, and treasury epoch state."
@@ -305,17 +1398,133 @@
   ([state new-epoch cfg]
    (prune-expired-tick-state state new-epoch cfg)))
 
+(defn- collect-ancestor-receipt-ids
+  "Collects receipt IDs present in notarized ancestor blocks along the chain back to genesis,
+   stopping at genesis, missing blocks, or executed finalized blocks."
+  [state]
+  (let [blocks (:blocks state)
+        executed-blocks (or (:executed-finalized-blocks state) #{})]
+    (loop [curr (get state :head-hash "genesis")
+           visited #{}
+           acc #{}]
+      (cond
+        (= curr "genesis") acc
+        (contains? visited curr) acc
+        (contains? executed-blocks curr) acc
+        :else
+        (if-let [block (get blocks curr)]
+          (let [payload (:payload block)
+                rids (set (keep (fn [x] (when (and (map? x) (:receipt-id x)) (:receipt-id x)))
+                                (when (sequential? payload) payload)))]
+            (recur (:parent-hash block) (conj visited curr) (into acc rids)))
+          acc)))))
+
+(defn promote-active-validators
+  "Pure BIP-026 §1.2 P2.1 (B4) validator-set promotion helper.
+   Consults `streamlet/committee-at-epoch` on `(:validator-set-history state)` for `epoch`
+   with canonical 64/88-hex normalization. Whenever an entry with `ep-eff <= epoch` yields
+   a committee distinct from `(:validators state)`, atomically updates `:validators`,
+   `[:config :validators]`, `:peers-map`, `:mesh-nodes`, and `:quorum-threshold`, increments
+   `[:diagnostics :validator-set-promoted]`, and emits a `:validator-set-promoted` `:diagnose`
+   effect. Returns `{:state st' :promoted? bool :effects [...]}`."
+  [state epoch]
+  (let [ep (long (or epoch (:epoch state) 0))
+        entry (streamlet/committee-at-epoch (:validator-set-history state) ep)]
+    (if-not (and (map? entry) (seq (:committee entry)))
+      {:state state :promoted? false :effects []}
+      (let [new-vals (vec (sort (distinct (keep streamlet/normalize-validator-hex (:committee entry)))))
+            cur-vals (vec (sort (distinct (keep streamlet/normalize-validator-hex
+                                                (or (:validators state)
+                                                    (get-in state [:config :validators])
+                                                    [])))))
+            new-q (long (or (:quorum-threshold entry)
+                            (streamlet/quorum-threshold (count new-vals))))
+            cur-q (when (some? (:quorum-threshold state)) (long (:quorum-threshold state)))
+            changed? (or (not= cur-vals new-vals)
+                         (and (some? cur-q) (not= cur-q new-q)))]
+        (if-not changed?
+          {:state state :promoted? false :effects []}
+          (let [existing-peers (or (:peers-map state) {})
+                merged-peers (reduce (fn [m pk]
+                                       (if (or (contains? m pk)
+                                               (and (= 88 (count pk))
+                                                    (string/starts-with? pk principal/ed25519-spki-prefix-hex)
+                                                    (contains? m (subs pk 24))))
+                                         (if (contains? m pk)
+                                           m
+                                           (assoc m pk (get m (subs pk 24))))
+                                         (if (and (string? pk)
+                                                  (or (= 64 (count pk)) (= 88 (count pk)))
+                                                  (re-matches #"^[0-9a-fA-F]+$" pk))
+                                           (assoc m pk (fressian/hex->bytes pk))
+                                           m)))
+                                     existing-peers
+                                     new-vals)
+                new-mesh (into {} (map (fn [pk] [pk 1]) new-vals))
+                st' (-> state
+                        (assoc :validators new-vals
+                               :peers-map merged-peers
+                               :mesh-nodes new-mesh
+                               :quorum-threshold new-q)
+                        (assoc-in [:config :validators] new-vals)
+                        (assoc-in [:config :peers-map] merged-peers)
+                        (assoc-in [:config :mesh-nodes] new-mesh)
+                        (fx/record-diag :validator-set-promoted))
+                diag {:fx/type :fx/diagnose
+                      :reason :validator-set-promoted
+                      :epoch ep
+                      :committee new-vals
+                      :quorum-threshold new-q}]
+            {:state st'
+             :promoted? true
+             :effects [diag]}))))))
+
+(defn receipt-block-priority
+  "Returns deterministic intra-block execution priority for receipt `r` under `cfg`.
+   - Schema v1 (`< 2`, default): preserves exact pre-genesis legacy priority order (N/N-1 safe).
+   - Schema v2 (`>= 2` or `:vault-dac-revoke-priority-v2? true`): orders `:vault-spend-dac-revoke`
+     (`2`) strictly before `:vault-spend-dac-spend` (`5`) to eliminate same-block revocation races
+     (`BIP-059-CELL-SHADOW FM-6 / M1`)."
+  ([r]
+   (receipt-block-priority r nil))
+  ([r cfg]
+   (let [v2-prio? (or (>= (long (or (:snapshot-schema-version cfg) 1)) 2)
+                      (true? (:vault-dac-revoke-priority-v2? cfg)))]
+     (case (:type r)
+       :cold-root-recovery -2
+       :rotate-validator-set -1
+       :reconfigure-membership -1
+       :principal-rotate -1
+       :config-pointer-stage -1
+       :register-home-set 0
+       :burn 1
+       :transfer 2
+       :vault-spend-dac-revoke (if v2-prio? 2 9)
+       :settle-intent 3
+       :lock-intent 4
+       :htlc-lock 4
+       :bounty-create 4
+       :release-intent 5
+       :htlc-claim 5
+       :bounty-settle 5
+       :vault-spend-dac-spend (if v2-prio? 5 9)
+       :refund-intent 6
+       :htlc-refund 6
+       :voucher 7
+       :transcript 8
+       9))))
+
 (defn- apply-streamlet-tick
   "Steps Streamlet BFT tick if peers-map is configured, advancing consensus state and commands."
   ([state commands closing-epoch]
    (apply-streamlet-tick state commands closing-epoch nil))
   ([state commands closing-epoch now-ms]
-   (if (contagion/consensus-mode? state)
+   (if (consensus-mode? state)
      (let [next-ep (inc (long (or closing-epoch 0)))
-           pre-prom (contagion/promote-active-validators state next-ep)
+           pre-prom (promote-active-validators state next-ep)
            state (:state pre-prom)
            commands (into (or commands []) (:effects pre-prom))
-           ancestor-rids (contagion/collect-ancestor-receipt-ids state)
+           ancestor-rids (collect-ancestor-receipt-ids state)
            exec-rids (or (:executed-receipt-ids state) #{})
            max-rcpts (long (or (get-in state [:config :max-receipts-per-block])
                                (:max-receipts-per-block state)
@@ -326,7 +1535,7 @@
                                               (or (contains? exec-rids rid)
                                                   (contains? ancestor-rids rid)))))
                                   (sort-by (fn [r]
-                                             [(contagion/receipt-block-priority r (:config state))
+                                             [(receipt-block-priority r (:config state))
                                               (long (or (:seq r) 0))
                                               (str (:receipt-id r))]))
                                   (take max-rcpts)
@@ -340,29 +1549,58 @@
                      (integer? now-ms) (assoc :now-ms (long now-ms)))
            streamlet-res (streamlet/handle-streamlet-event tick-state tick-ev)
            post-exec-state (execute-finalized-blocks (:state streamlet-res))
-           post-prom (contagion/promote-active-validators post-exec-state (long (or (:epoch post-exec-state) next-ep)))]
+           post-prom (promote-active-validators post-exec-state (long (or (:epoch post-exec-state) next-ep)))]
        {:state (:state post-prom)
         :commands (into (into (or commands []) (:commands streamlet-res)) (:effects post-prom))})
      {:state state
       :commands commands})))
 
+(defn- peer-pubkey-hex
+  "Normalizes a Peer record, map, hex string, or byte array into a hex pubkey string."
+  [peer]
+  (let [pk (if (map? peer) (:pubkey peer) peer)]
+    (cond
+      (string? pk) pk
+      (bytes? pk) (basalt/bytes->hex pk)
+      :else nil)))
+
+(defn- exclude-self-peers
+  "Filters out any peer entry matching the state's :node-pubkey."
+  [state peers]
+  (if-let [self-hex (peer-pubkey-hex (:node-pubkey state))]
+    (filterv #(not= (peer-pubkey-hex %) self-hex) peers)
+    (vec peers)))
+
+(defn- sanitize-basalt-view
+  "Strips any slot whose :peer matches (:node-pubkey state) by setting :peer to nil."
+  [state view]
+  (if-let [self-hex (peer-pubkey-hex (:node-pubkey state))]
+    (mapv (fn [slot]
+            (if (= (peer-pubkey-hex (:peer slot)) self-hex)
+              (assoc slot :peer nil)
+              slot))
+          view)
+    view))
+
+(declare maybe-emit-ledger-sync-request)
+
 (defn- handle-tick
   "Handles a periodic tick event to drive Basalt reseeding and Contagion anti-entropy."
   [state event]
-  (if (and (contagion/consensus-mode? state) (streamlet/tick-suppressed? state event))
+  (if (and (consensus-mode? state) (streamlet/tick-suppressed? state event))
     (let [streamlet-res (streamlet/handle-streamlet-event state event)
           post-exec-state (execute-finalized-blocks (:state streamlet-res))]
       {:state post-exec-state
        :commands (:commands streamlet-res)})
     (let [cfg (:config state)
           new-epoch (inc (or (:epoch state) 0))
-          epoch-entropy (contagion/derive-epoch-entropy state cfg)
-          view (contagion/sanitize-basalt-view state (:basalt-view state))
+          epoch-entropy (derive-epoch-entropy state cfg)
+          view (sanitize-basalt-view state (:basalt-view state))
           rng (:rng event)
           reset-result (basalt/reset-slots-deterministic view epoch-entropy (:node-pubkey state) (:basalt-index state) 1)
-          new-view (contagion/sanitize-basalt-view state (:view reset-result))
+          new-view (sanitize-basalt-view state (:view reset-result))
           new-index (:next-r reset-result)
-          extracted-peers (contagion/exclude-self-peers state (basalt/extract-peers new-view))
+          extracted-peers (exclude-self-peers state (basalt/extract-peers new-view))
           push-targets (basalt/select-peers-deterministic (str epoch-entropy ":push:" new-epoch) (:node-pubkey state) new-view 1)
           push-command (when (seq push-targets)
                          {:type :send-push-view
@@ -386,13 +1624,13 @@
                             {:type :send-summary
                              :target (:target summary)
                              :summary (:summary summary)})
-          sampling-res (contagion/sample-peer-roles state cfg epoch-entropy new-epoch extracted-peers)
+          sampling-res (sample-peer-roles state cfg epoch-entropy new-epoch extracted-peers)
           echo-subs (:echo-subscribers state)
-          pending-echo-ids (set/difference (contagion/ensure-set (:contagion-known-ids state))
-                                           (contagion/ensure-set (:sieve-delivered-set state)))
+          pending-echo-ids (set/difference (ensure-set (:contagion-known-ids state))
+                                           (ensure-set (:sieve-delivered-set state)))
           echo-ae-commands (when (seq echo-subs)
                              (mapv (fn [mid]
-                                     (contagion/attach-control-frame-signature
+                                     (attach-control-frame-signature
                                       state
                                       {:type :send-sieve-echo
                                        :targets echo-subs
@@ -421,7 +1659,7 @@
           cfg-act-res (deploy/apply-epoch-boundary-configs base-state new-epoch)
           base-state' (:state cfg-act-res)
           pruned-state (prune-expired-tick-state base-state' new-epoch (:config base-state'))
-          transcript-commands (when (and (contagion/consensus-mode? pruned-state)
+          transcript-commands (when (and (consensus-mode? pruned-state)
                                          (seq closing-messages)
                                          (or (:node-private-key pruned-state)
                                              (get-in pruned-state [:keypair :private])))
@@ -429,7 +1667,7 @@
                                       my-priv (or (:node-private-key pruned-state)
                                                   (get-in pruned-state [:keypair :private]))
                                       auth-roles (attestation/canonicalize-message-roles
-                                                  (contagion/derive-authoritative-roles closing-messages closing-roles))
+                                                  (derive-authoritative-roles closing-messages closing-roles))
                                       my-frozen-log (attestation/sign-frozen-log closing-epoch my-pub closing-messages my-priv)
                                       peer-pubs (sort (disj (set (keys (:peers-map pruned-state))) my-pub))]
                                   (mapv (fn [peer-pub]
@@ -441,12 +1679,39 @@
                                              :frozen-log my-frozen-log}))
                                         peer-pubs)))
           all-commands (into (into commands transcript-commands) (:effects cfg-act-res))
-          tick-res (if (contagion/consensus-mode? pruned-state)
+          tick-res (if (consensus-mode? pruned-state)
                      (apply-streamlet-tick pruned-state all-commands closing-epoch (:now-ms event))
-                     (let [tick-state-settled (murmur/apply-epoch-voucher-settlement pruned-state closing-epoch)
-                           treasury-state (murmur/apply-epoch-treasury-boundary tick-state-settled new-epoch)]
+                     (let [tick-state-settled (apply-epoch-voucher-settlement pruned-state closing-epoch)
+                           treasury-state (apply-epoch-treasury-boundary tick-state-settled new-epoch)]
                        (apply-streamlet-tick treasury-state all-commands closing-epoch (:now-ms event))))]
-      (contagion/maybe-emit-ledger-sync-request (:state tick-res) (:commands tick-res) true))))
+      (maybe-emit-ledger-sync-request (:state tick-res) (:commands tick-res) true))))
+
+(defn- apply-broadcast-burn
+  "Enforces a signaling burn on broadcast. If :economy-enabled? is false or burn-floor is 0,
+   allows 0 burn. Otherwise deducts burn (>= burn-floor) from sender's ledger account.
+   Returns {:state updated-state :burn-amount burn-amt} or nil if deduction failed or burn invalid."
+  [state event current-epoch]
+  (let [econ-enabled? (get-in state [:config :economy-enabled?] (get state :economy-enabled? true))
+        floor (burn/effective-signaling-burn-floor state)
+        burn-spec (if (contains? event :burn)
+                    (:burn event)
+                    (:signaling-burn event))
+        burn-amt (cond
+                   (number? burn-spec) (when (>= burn-spec floor) burn-spec)
+                   (false? burn-spec) nil
+                   :else floor)]
+    (if (and (not econ-enabled?) (zero? (or burn-amt 0)))
+      {:state state :burn-amount 0}
+      (when burn-amt
+        (let [sender (or (:sender event)
+                         (when-let [pk (:public-key event)]
+                           (if (string? pk) pk (basalt/bytes->hex pk)))
+                         (:node-pubkey state))]
+          (when-let [res (burn/deduct-signaling-burn (:ledger state) sender burn-amt)]
+            {:state (-> state
+                        (assoc :ledger (:ledger res))
+                        (update-in [:epoch-burns current-epoch] (fnil + 0) (:burn-amount res)))
+             :burn-amount (:burn-amount res)}))))))
 
 (defn- handle-broadcast
   "Handles an internal request to broadcast a payload.
@@ -465,29 +1730,29 @@
                      (if (string? pk) pk (basalt/bytes->hex pk)))
                    (:node-pubkey state))
         sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))]
-    (if (contagion/consensus-mode? state)
+    (if (consensus-mode? state)
       (if (or (and (not econ-enabled?) (zero? (or burn-amt 0)))
               (and burn-amt
                    sender-hex
                    (get-in state [:ledger sender-hex])
-                   (>= (murmur/spendable-balance state sender-hex) burn-amt)))
+                   (>= (spendable-balance state sender-hex) burn-amt)))
         (let [cfg (:config state)
               murmur-k (:murmur-k cfg)
               murmur-max-cache-size (:murmur-max-cache-size cfg)
               payload (:payload event)
               rng (:rng event)
-              extracted-peers (contagion/exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
+              extracted-peers (exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
               sieve-message (if (and (:private-key event) (:public-key event))
                               (sieve/wrap-message payload (:private-key event) (:public-key event) burn-amt)
-                              {:payload payload :sender "local" :signature contagion/empty-bytes :burn-amount burn-amt})
+                              {:payload payload :sender "local" :signature empty-bytes :burn-amount burn-amt})
               broadcast-result (murmur/initiate-broadcast payload rng extracted-peers murmur-k)
               message-id (:message-id broadcast-result)
               message (assoc sieve-message :message-id message-id :burn-amount burn-amt)
               staged (if (and econ-enabled? (pos? (or burn-amt 0)))
-                       (contagion/stage-receipt state {:receipt-id (str "gossip-burn:" message-id)
-                                                       :type :burn
-                                                       :sender sender-hex
-                                                       :amount burn-amt})
+                       (stage-receipt state {:receipt-id (str "gossip-burn:" message-id)
+                                             :type :burn
+                                             :sender sender-hex
+                                             :amount burn-amt})
                        {:ok? true :state state})]
           (if (:ok? staged)
             (let [staged-state (:state staged)
@@ -523,7 +1788,7 @@
             {:state state :commands []}))
         {:state state :commands []})
       ;; Non-consensus standalone mode
-      (if-let [burn-res (contagion/apply-broadcast-burn state event current-epoch)]
+      (if-let [burn-res (apply-broadcast-burn state event current-epoch)]
         (let [state (:state burn-res)
               burn-amt (:burn-amount burn-res)
               cfg (:config state)
@@ -531,10 +1796,10 @@
               murmur-max-cache-size (:murmur-max-cache-size cfg)
               payload (:payload event)
               rng (:rng event)
-              extracted-peers (contagion/exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
+              extracted-peers (exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
               sieve-message (if (and (:private-key event) (:public-key event))
                               (sieve/wrap-message payload (:private-key event) (:public-key event) burn-amt)
-                              {:payload payload :sender "local" :signature contagion/empty-bytes :burn-amount burn-amt})
+                              {:payload payload :sender "local" :signature empty-bytes :burn-amount burn-amt})
               broadcast-result (murmur/initiate-broadcast payload rng extracted-peers murmur-k)
               message-id (:message-id broadcast-result)
               message (assoc sieve-message :message-id message-id :burn-amount burn-amt)
@@ -586,7 +1851,138 @@
          :commands (into commands (:commands delivery-result))})
       {:state state :commands []})))
 
-(declare  projected-ledger)
+(defn- handle-receive-push-view
+  "Handles an incoming Basalt view exchange."
+  [state event]
+  (let [clean-view (sanitize-basalt-view state (:basalt-view state))
+        received-peers (exclude-self-peers state (:view event))
+        new-view (sanitize-basalt-view state (basalt/update-view clean-view received-peers))]
+    {:state (assoc state :basalt-view new-view)
+     :commands []}))
+
+(defn- handle-receive-summary
+  "Handles an incoming Contagion anti-entropy summary."
+  [state event]
+  (let [remote-summary (:summary event)
+        known-ids (set/union (:contagion-known-ids state)
+                             (get-in state [:murmur-cache :set] #{})
+                             (or (:expired-gossip-ids state) #{}))
+        missing-ids (contagion/lazy-pull known-ids remote-summary)
+        commands (if (seq missing-ids)
+                   [{:type :send-pull-request
+                     :target (:sender event)
+                     :missing-ids missing-ids}]
+                   [])]
+    {:state state
+     :commands commands}))
+
+(defn- handle-receive-subscribe
+  "Handles an incoming subscription request from a peer.
+   Adds the peer to the corresponding subscriber sets."
+  [state event]
+  (let [sender (:sender event)
+        roles (:roles event)
+        new-echo-subscribers (if (contains? roles :echo)
+                               (conj (:echo-subscribers state) sender)
+                               (:echo-subscribers state))
+        new-ready-subscribers (if (contains? roles :ready)
+                                (conj (:ready-subscribers state) sender)
+                                (:ready-subscribers state))
+        new-delivery-subscribers (if (contains? roles :delivery)
+                                   (conj (:delivery-subscribers state) sender)
+                                   (:delivery-subscribers state))]
+    {:state (assoc state
+                   :echo-subscribers new-echo-subscribers
+                   :ready-subscribers new-ready-subscribers
+                   :delivery-subscribers new-delivery-subscribers)
+     :commands []}))
+
+(defn- handle-receive-pull-request
+  "Handles an incoming Contagion lazy pull request.
+   Looks up requested IDs in the local message store and returns
+   individual :send-gossip commands targeting the requester for each found message."
+  [state event]
+  (let [missing-ids (:missing-ids event)
+        requester (:sender event)
+        messages-map (:messages state)
+        found-messages (keep #(get messages-map %) missing-ids)
+        commands (map (fn [msg]
+                        {:type :send-gossip
+                         :target requester
+                         :message msg})
+                      found-messages)]
+    {:state state
+     :commands (vec commands)}))
+
+(defn- record-accepted-gossip
+  "Constructs updated state and outgoing commands for an accepted gossip message."
+  [state message gossip-result new-message? current-epoch]
+  (let [gossip-commands (if (seq (:forward-targets gossip-result))
+                          [{:type :send-gossip
+                            :targets (:forward-targets gossip-result)
+                            :message (:message gossip-result)}]
+                          [])
+        message-id (:message-id message)
+        sieve-targets (:echo-subscribers state)
+        sieve-echo-command (when (and new-message? (seq sieve-targets))
+                             (attach-control-frame-signature
+                              state
+                              {:type :send-sieve-echo
+                               :targets sieve-targets
+                               :message-id message-id}
+                              :sieve-echo
+                              message-id))
+        commands (if new-message?
+                   (filterv some? (into gossip-commands [sieve-echo-command]))
+                   gossip-commands)
+        new-known-ids (if new-message?
+                        (conj (:contagion-known-ids state) message-id)
+                        (:contagion-known-ids state))
+        new-messages (if new-message?
+                       (assoc (:messages state) message-id message)
+                       (:messages state))
+        new-epochs (if new-message?
+                     (assoc (or (:message-epochs state) {}) message-id current-epoch)
+                     (:message-epochs state))
+        new-epoch-to-messages (if new-message?
+                                (update (or (:epoch-to-messages state) {})
+                                        current-epoch (fnil conj #{}) message-id)
+                                (or (:epoch-to-messages state) {}))
+        new-epoch-to-roles (if new-message?
+                             (assoc-in (or (:epoch-to-message-roles state) {})
+                                       [current-epoch message-id] :gossip)
+                             (or (:epoch-to-message-roles state) {}))]
+    {:state (assoc state
+                   :murmur-cache (:cache gossip-result)
+                   :contagion-known-ids new-known-ids
+                   :messages new-messages
+                   :message-epochs new-epochs
+                   :epoch-to-messages new-epoch-to-messages
+                   :epoch-to-message-roles new-epoch-to-roles)
+     :commands commands}))
+
+(defn- thaw-payload-data
+  "Deserializes a payload map, trying canonical Fressian first.
+   If decoding fails or does not yield a map/record, falls back to legacy EDN string parsing.
+   Always recursively strips untrusted shell-boundary crypto tags."
+  [payload-bytes]
+  (let [pb (fressian/to-byte-array payload-bytes)]
+    (or (try
+          (let [v (fressian/decode pb)]
+            (when (or (map? v) (record? v))
+              (fressian/strip-untrusted-crypto-tags v)))
+          (catch #?(:clj Exception :cljs :default) _ nil))
+        (try
+          (let [payload-str (fressian/bytes->utf8 pb)
+                edn-val (edn/read-string {:default tagged-literal
+                                          :readers {'bitecho.economy.account.Transfer account/map->Transfer
+                                                    'bitecho.economy.account.AccountState account/map->AccountState}}
+                                         payload-str)]
+            (when (or (map? edn-val) (record? edn-val))
+              (fressian/strip-untrusted-crypto-tags edn-val)))
+          (catch #?(:clj Exception :cljs :default) _ nil)))))
+
+(declare apply-transfer-payload-to-ledger projected-ledger)
 
 (defn- handle-receive-gossip
   "Handles an incoming Murmur gossip message.
@@ -598,12 +1994,12 @@
         murmur-max-cache-size (:murmur-max-cache-size cfg)
         raw-message (:message event)
         payload (when (map? raw-message) (:payload raw-message))
-        payload-data (when (fressian/bytes? payload) (contagion/thaw-payload-data payload))
+        payload-data (when (bytes? payload) (thaw-payload-data payload))
         inner-transfer (when (map? payload-data) (:transfer payload-data))
-        replay? (or (contagion/foreign-network-replay? state raw-message)
-                    (contagion/foreign-network-replay? state payload-data)
-                    (contagion/foreign-network-replay? state inner-transfer))
-        msg-id (when (fressian/bytes? payload)
+        replay? (or (foreign-network-replay? state raw-message)
+                    (foreign-network-replay? state payload-data)
+                    (foreign-network-replay? state inner-transfer))
+        msg-id (when (bytes? payload)
                  (basalt/bytes->hex (crypto/sha256 payload)))
         message (when msg-id (assoc raw-message :message-id msg-id))
         rng (:rng event)
@@ -618,15 +2014,15 @@
         invalid-transfer-gossip? (boolean
                                   (and (some? inner-transfer)
                                        valid-signature?
-                                       (nil? (murmur/apply-transfer-payload-to-ledger
+                                       (nil? (apply-transfer-payload-to-ledger
                                               (projected-ledger state)
                                               payload
-                                              (contagion/transfer-validation-opts state)))))]
+                                              (transfer-validation-opts state)))))]
     (if replay?
       {:state (fx/record-diag state :network-replay-rejected)
        :commands [{:fx/type :fx/diagnose
                    :reason :network-replay-rejected
-                   :expected-network-uri (contagion/state-network-uri state)}]}
+                   :expected-network-uri (state-network-uri state)}]}
       (if expired-gossip?
         {:state (fx/record-diag state :expired-gossip-dropped)
          :commands []}
@@ -636,47 +2032,47 @@
                        :reason :invalid-transfer-gossip-rejected
                        :message-id msg-id}]}
           (if (and (some? msg-id) valid-burn? valid-signature?)
-            (let [non-self-peers (contagion/exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
-                  hop-sender-hex (contagion/peer-pubkey-hex (:sender event))
+            (let [non-self-peers (exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
+                  hop-sender-hex (peer-pubkey-hex (:sender event))
                   non-sender-peers (if hop-sender-hex
-                                     (filterv #(not= (contagion/peer-pubkey-hex %) hop-sender-hex) non-self-peers)
+                                     (filterv #(not= (peer-pubkey-hex %) hop-sender-hex) non-self-peers)
                                      non-self-peers)
                   extracted-peers non-sender-peers
                   gossip-result (murmur/receive-gossip (:murmur-cache state) message rng extracted-peers murmur-k murmur-max-cache-size)
                   new-message? (some? (:message gossip-result))
                   raw-sender (when-let [s (:sender message)] (if (string? s) s (basalt/bytes->hex s)))
-                  sender (contagion/resolve-ledger-id state raw-sender)
+                  sender (resolve-ledger-id state raw-sender)
                   node-pk (when-let [np (:node-pubkey state)] (if (string? np) np (basalt/bytes->hex np)))
-                  node-auth-pk (contagion/resolve-ledger-id state node-pk)
+                  node-auth-pk (resolve-ledger-id state node-pk)
                   current-epoch (or (:epoch state) 0)]
               (if (or (not econ-enabled?) (zero? (long (or burn-amt 0))))
-                (contagion/record-accepted-gossip state message gossip-result new-message? current-epoch)
-                (if (contagion/consensus-mode? state)
+                (record-accepted-gossip state message gossip-result new-message? current-epoch)
+                (if (consensus-mode? state)
                   (if new-message?
                     (let [burn-rid (str "gossip-burn:" msg-id)
                           already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
                                               (contains? (or (:executed-receipt-ids state) #{}) burn-rid))]
                       (if already-burned?
-                        (contagion/record-accepted-gossip state message gossip-result new-message? current-epoch)
+                        (record-accepted-gossip state message gossip-result new-message? current-epoch)
                         (if (and (not= sender node-auth-pk) sender)
                           (if (and (get-in state [:ledger sender])
-                                   (>= (murmur/spendable-balance state sender) burn-amt))
-                            (let [staged (contagion/stage-receipt state {:receipt-id burn-rid
-                                                                         :type :burn
-                                                                         :sender sender
-                                                                         :amount burn-amt})]
+                                   (>= (spendable-balance state sender) burn-amt))
+                            (let [staged (stage-receipt state {:receipt-id burn-rid
+                                                               :type :burn
+                                                               :sender sender
+                                                               :amount burn-amt})]
                               (if (:ok? staged)
-                                (contagion/record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
+                                (record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
                                 {:state state :commands []}))
                             {:state state :commands []})
-                          (let [staged (contagion/stage-receipt state {:receipt-id burn-rid
-                                                                       :type :burn
-                                                                       :sender sender
-                                                                       :amount burn-amt})]
+                          (let [staged (stage-receipt state {:receipt-id burn-rid
+                                                             :type :burn
+                                                             :sender sender
+                                                             :amount burn-amt})]
                             (if (:ok? staged)
-                              (contagion/record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
+                              (record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
                               {:state state :commands []})))))
-                    (contagion/record-accepted-gossip state message gossip-result new-message? current-epoch))
+                    (record-accepted-gossip state message gossip-result new-message? current-epoch))
                 ;; Standalone non-consensus mode
                   (let [burn-rid (str "gossip-burn:" msg-id)
                         already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
@@ -686,10 +2082,10 @@
                     (if (and new-message? (not already-burned?) (not= sender node-auth-pk) (nil? burn-deduction))
                       {:state state :commands []}
                       (let [state-with-burn (if (and burn-deduction (not already-burned?))
-                                              (let [[next-known next-known-ord] (contagion/fifo-track (:known-receipt-ids state)
-                                                                                                      (:known-receipt-order state)
-                                                                                                      burn-rid
-                                                                                                      (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
+                                              (let [[next-known next-known-ord] (fifo-track (:known-receipt-ids state)
+                                                                                            (:known-receipt-order state)
+                                                                                            burn-rid
+                                                                                            (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
                                                 (-> state
                                                     (assoc :ledger (:ledger burn-deduction))
                                                     (assoc :known-receipt-ids next-known
@@ -697,8 +2093,120 @@
                                                     (assoc-in [:receipt-epochs burn-rid] (long (or current-epoch 0)))
                                                     (update-in [:epoch-burns current-epoch] (fnil + 0) burn-amt)))
                                               state)]
-                        (contagion/record-accepted-gossip state-with-burn message gossip-result new-message? current-epoch)))))))
+                        (record-accepted-gossip state-with-burn message gossip-result new-message? current-epoch)))))))
             {:state state :commands []}))))))
+
+(defn- transition-to-ready
+  "Transitions node to Ready for message-id and emits signed :send-contagion-ready."
+  [state message-id]
+  (if-not (contains? (:local-ready-set state) message-id)
+    (let [ready-targets (set/union (:ready-subscribers state) (:delivery-subscribers state))
+          cmd (when (seq ready-targets)
+                (attach-control-frame-signature
+                 state
+                 {:type :send-contagion-ready
+                  :targets ready-targets
+                  :message-id message-id}
+                 :contagion-ready
+                 message-id))]
+      {:state (update state :local-ready-set (fnil conj #{}) message-id)
+       :commands (filterv some? [cmd])})
+    {:state state :commands []}))
+
+(defn- handle-receive-sieve-echo
+  "Handles an incoming Sieve Echo message.
+   Validates control frame signature before recording vote.
+   Uses integer vote counters instead of set intersection for threshold checks.
+   If E-hat is reached, transitions to Sieve-Delivered and broadcasts Contagion Ready."
+  [state event]
+  (let [cfg (:config state)
+        require-signed? (get cfg :require-signed-control-frames true)
+        valid-frame? (sieve/validate-control-frame event :sieve-echo require-signed?)]
+    (if-not valid-frame?
+      {:state state :commands []}
+      (let [echo-sample (:global-echo-sample state)
+            E-hat (effective-sample-threshold (:echo-sample-size cfg 10)
+                                              (:echo-threshold cfg 7)
+                                              (count echo-sample))
+            sender (:sender event)
+            message-id (:message-id event)
+            received-echoes (get (:received-echoes state) message-id #{})
+            sieve-delivered-set (:sieve-delivered-set state)]
+        (if (and (contains? echo-sample sender)
+                 (not (contains? received-echoes sender)))
+          (let [current-epoch (or (:epoch state) 0)
+                new-received-echoes (conj received-echoes sender)
+                old-count (get-in state [:echo-vote-counts message-id] 0)
+                new-count (inc old-count)
+                state-with-echo (-> state
+                                    (assoc-in [:received-echoes message-id] new-received-echoes)
+                                    (assoc-in [:echo-vote-counts message-id] new-count)
+                                    (assoc-in [:epoch-to-message-roles current-epoch message-id] :echo))]
+            (if (and (>= new-count E-hat)
+                     (not (contains? sieve-delivered-set message-id)))
+              (let [state-sieve-delivered (update state-with-echo :sieve-delivered-set (fnil conj #{}) message-id)]
+                (transition-to-ready state-sieve-delivered message-id))
+              {:state state-with-echo :commands []}))
+          {:state state :commands []})))))
+
+(defn- apply-transfer-payload-to-ledger
+  "Deserializes a transfer from payload-bytes and applies it to ledger if valid.
+   Supports canonical Fressian payload bytes as well as legacy EDN UTF-8 strings.
+   Optional `opts` map (`:network-uri`, `:strict-network-uri?`) enforces cross-network replay protection.
+   Returns the updated ledger map, or nil if invalid/failed."
+  ([ledger payload-bytes]
+   (apply-transfer-payload-to-ledger ledger payload-bytes nil))
+  ([ledger payload-bytes opts]
+   (try
+     (let [pb (fressian/to-byte-array payload-bytes)
+           payload-data (thaw-payload-data pb)
+           transfer-map (cond
+                          (and (map? payload-data) (:transfer payload-data)) (:transfer payload-data)
+                          (record? payload-data) payload-data
+                          :else nil)]
+       (if transfer-map
+         (let [transfer-map (if (tagged-literal? transfer-map)
+                              (:form transfer-map)
+                              (into {} transfer-map))
+               sig (cond
+                     (fressian/bytes? (:signature transfer-map)) (:signature transfer-map)
+                     (vector? (:signature transfer-map)) (fressian/to-byte-array (:signature transfer-map))
+                     (string? (:signature transfer-map)) (if (re-matches #"^[0-9a-fA-F]+$" (:signature transfer-map))
+                                                           (fressian/hex->bytes (:signature transfer-map))
+                                                           (fressian/utf8->bytes (:signature transfer-map)))
+                     (and (seqable? (:signature transfer-map)) (every? number? (:signature transfer-map))) (fressian/to-byte-array (:signature transfer-map))
+                     :else empty-bytes)
+               transfer-map (assoc transfer-map :signature sig)
+               transfer (account/map->Transfer transfer-map)
+               sender (:sender transfer)
+               sender-state (get ledger sender)
+               rot-reg (when (map? opts) (:rotation-registry opts))
+               prev->new (:prev->new rot-reg)
+               raw-receiver (:receiver transfer)
+               receiver (if (and (seq prev->new) (string? raw-receiver))
+                          (let [norm (principal/normalize-id raw-receiver {:allow-v0? true})
+                                start-id (if (:ok? norm) (:principal-id norm) raw-receiver)]
+                            (if (contains? prev->new start-id)
+                              (principal/resolve-authoritative-id rot-reg start-id)
+                              raw-receiver))
+                          raw-receiver)]
+           (if (and sender-state (account/validate-transfer sender-state transfer opts))
+             (let [ledger-with-receiver (if (and receiver (not (contains? ledger receiver)))
+                                          (assoc ledger receiver (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                          ledger)]
+               (account/apply-transfer ledger-with-receiver transfer opts))
+             nil))
+         nil))
+     (catch #?(:clj Exception :cljs :default) _
+       nil))))
+
+(defn- apply-payload-to-ledger
+  "Attempts to parse a payload and apply any transfer to the ledger.
+   Returns the updated state if successful, or the original state on failure."
+  [state payload-bytes]
+  (if-let [new-ledger (apply-transfer-payload-to-ledger (:ledger state) payload-bytes (transfer-validation-opts state))]
+    (assoc state :ledger new-ledger)
+    state))
 
 (defn- projected-ledger
   "Projects pending receipts (:burn, :settle-intent, :transfer) onto (:ledger state)
@@ -712,7 +2220,7 @@
          :burn
          (let [sender (:sender r)
                amt (:amount r)
-               sender-hex (contagion/resolve-ledger-id state (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
+               sender-hex (resolve-ledger-id state (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
            (if-let [res (when (and sender-hex amt) (burn/deduct-signaling-burn ledger sender-hex amt))]
              (:ledger res)
              ledger))
@@ -721,8 +2229,8 @@
          (let [payer (:payer r)
                receiver (:receiver r)
                amount (:amount r)
-               payer-hex (contagion/resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
-               receiver-hex (contagion/resolve-ledger-id state (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
+               payer-hex (resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
+               receiver-hex (resolve-ledger-id state (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                payer-acct (when payer-hex (get ledger payer-hex))
                payer-bal (or (:balance payer-acct) 0)]
            (if (and payer-hex receiver-hex (not= payer-hex receiver-hex) (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
@@ -740,7 +2248,7 @@
 
          :transfer
          (if-let [pb (:payload-bytes r)]
-           (if-let [new-ledger (murmur/apply-transfer-payload-to-ledger ledger (fressian/to-byte-array pb) (contagion/transfer-validation-opts state))]
+           (if-let [new-ledger (apply-transfer-payload-to-ledger ledger (fressian/to-byte-array pb) (transfer-validation-opts state))]
              new-ledger
              ledger)
            ledger)
@@ -750,7 +2258,7 @@
                amount (long (or (:amount r) 0))
                burn-amt (long (or (:burn-amount r) 0))
                total-deduct (+ amount burn-amt)
-               payer-hex (contagion/resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
+               payer-hex (resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
                payer-acct (when payer-hex (get ledger payer-hex))
                payer-bal (or (:balance payer-acct) 0)]
            (if (and payer-hex (pos? total-deduct) payer-acct (>= payer-bal total-deduct))
@@ -761,12 +2269,615 @@
      base-ledger
      pending)))
 
+(defn canonical-unexecuted-finalized-chain
+  "Walks the canonical ancestor chain from :latest-finalized-block-hash backwards via :parent-hash,
+   stopping at genesis or an executed finalized block.
+   Returns unexecuted canonical blocks in oldest-first order."
+  ([state]
+   (let [latest-hash (:latest-finalized-block-hash state)
+         finalized-set (or (:finalized-blocks state) #{})
+         executed-hashes (or (:executed-finalized-blocks state) #{})
+         blocks (or (:blocks state) {})
+         genesis-equiv? (fn [h]
+                          (or (nil? h)
+                              (= h "genesis")
+                              (= h "0000000000000000000000000000000000000000000000000000000000000000")))
+         valid-root? (fn [h]
+                       (or (genesis-equiv? h)
+                           (contains? executed-hashes h)))
+         max-sync-depth (long (or (get-in state [:config :max-ancestor-sync-depth]) 16))
+         last-exec (long (or (:last-executed-finalized-epoch state) 0))
+         walk-rooted-chain (fn [start-hash]
+                             (loop [curr start-hash
+                                    visited #{}
+                                    acc ()]
+                               (cond
+                                 (valid-root? curr)
+                                 (vec acc)
+
+                                 (contains? visited curr)
+                                 []
+
+                                 :else
+                                 (if-let [b (get blocks curr)]
+                                   (recur (:parent-hash b)
+                                          (conj visited curr)
+                                          (cons (assoc b :hash curr) acc))
+                                   (let [oldest-epoch (long (or (:epoch (first acc)) 0))
+                                         newest-epoch (long (or (:epoch (last acc)) oldest-epoch))
+                                         gap-depth (- newest-epoch last-exec)]
+                                     (if (and (seq acc)
+                                              (contains? finalized-set latest-hash)
+                                              (> gap-depth max-sync-depth))
+                                      ;; JEP-03: Healed after partition exceeding max-ancestor-sync-depth
+                                       (assoc-in (vec acc) [0 :gap-jumped?] true)
+                                       []))))))
+         walk-res (when (and latest-hash (get blocks latest-hash))
+                    (walk-rooted-chain latest-hash))
+         rooted-fallback (fn []
+                           (let [pending-hashes (set/difference finalized-set executed-hashes)]
+                             (->> pending-hashes
+                                  (keep (fn [h]
+                                          (let [chain (walk-rooted-chain h)]
+                                            (when (and (seq chain) (not (:gap-jumped? (first chain))))
+                                              (when-let [b (get blocks h)]
+                                                (assoc b :hash h))))))
+                                  (sort-by (juxt (comp long :epoch) :hash))
+                                  vec)))]
+     (cond
+       (and (seq walk-res) (not (:gap-jumped? (first walk-res))))
+       walk-res
+
+       (seq (rooted-fallback))
+       (rooted-fallback)
+
+       (seq walk-res)
+       walk-res
+
+        ;; Fallback if :latest-finalized-block-hash not set or not in :blocks
+       :else
+       (let [pending-hashes (set/difference finalized-set executed-hashes)]
+         (->> pending-hashes
+              (keep (fn [h]
+                      (when (seq (walk-rooted-chain h))
+                        (when-let [b (get blocks h)]
+                          (assoc b :hash h)))))
+              (sort-by (juxt (comp long :epoch) :hash))
+              vec)))))
+  ([blocks finalized-set executed latest-hash]
+   (canonical-unexecuted-finalized-chain {:blocks blocks
+                                          :finalized-blocks finalized-set
+                                          :executed-finalized-blocks executed
+                                          :latest-finalized-block-hash latest-hash})))
+
+(defn reconfigure-membership-signing-bytes
+  "Returns canonical Fressian bytes for signing/verifying a :reconfigure-membership receipt."
+  [receipt-id effective-epoch validators mesh-nodes]
+  (let [canonical-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) validators)))
+        canonical-mesh (deploy/canonical-membership-mesh mesh-nodes)]
+    (fressian/encode-canonical
+     [:reconfigure-membership
+      (str receipt-id)
+      (long effective-epoch)
+      canonical-vals
+      canonical-mesh])))
+
+(defn sign-reconfigure-membership
+  "Signs a :reconfigure-membership receipt payload with treasury-privkey."
+  [treasury-privkey receipt-id effective-epoch validators mesh-nodes]
+  (let [priv-bytes (cond
+                     (fressian/bytes? treasury-privkey) treasury-privkey
+                     (string? treasury-privkey) (fressian/hex->bytes treasury-privkey)
+                     :else (fressian/to-byte-array treasury-privkey))
+        msg-bytes (reconfigure-membership-signing-bytes receipt-id effective-epoch validators mesh-nodes)]
+    (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
+
+(defn verify-reconfigure-membership?
+  "Verifies a :reconfigure-membership receipt.
+   BIP-024 §2.5 (F5): When `:root-owner-multisig` is configured in state/config (or
+   `:require-root-quorum-reconfigure? true`), single-key `:treasury-pubkey` authorization
+   is rejected and `>= threshold` distinct Root Association signatures (`:root-signatures`
+   or `0x04` `:multisig-mldsa65` `:principal-proof` with `:context :tx`) are required
+   (excluding `:advisory-twin-pubkeys`). When `:require-pqc-identity?` is true, classical
+   Ed25519 signatures are rejected fail-closed."
+  [state receipt]
+  (let [root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
+        root-pid-raw (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
+        root-pid (when (and (string? root-pid-raw)
+                            (string/starts-with? (string/lower-case (string/trim root-pid-raw)) "echp1"))
+                   (let [r (principal/normalize-id root-pid-raw {:allow-v0? false})]
+                     (when (:ok? r) (:principal-id r))))
+        require-pqc? (boolean (or (:require-pqc-identity? state)
+                                  (get-in state [:config :require-pqc-identity?])))
+        allow-v0? (not require-pqc?)
+        require-root? (or (map? root-ms)
+                          (boolean root-pid)
+                          (boolean (:require-root-quorum-reconfigure? state))
+                          (boolean (get-in state [:config :require-root-quorum-reconfigure?])))
+        t-pub (or (:treasury-pubkey state) (get-in state [:config :treasury-pubkey]))
+        rid (:receipt-id receipt)
+        eff-ep (:effective-epoch receipt)
+        vals-coll (:validators receipt)
+        mesh-coll (:mesh-nodes receipt)
+        sig (:signature receipt)
+        pproof (or (:principal-proof receipt) (get receipt "principal_proof"))
+        base-ok? (and (string? rid)
+                      (not (string/blank? rid))
+                      (integer? eff-ep)
+                      (>= (long eff-ep) 0)
+                      (coll? vals-coll)
+                      (seq vals-coll)
+                      (some? mesh-coll)
+                      (seq (deploy/canonical-membership-mesh mesh-coll)))]
+    (boolean
+     (when base-ok?
+       (let [msg-bytes (reconfigure-membership-signing-bytes rid eff-ep vals-coll mesh-coll)
+             twins (or (:advisory-twin-pubkeys state) #{})]
+         (if require-root?
+           (let [root-sigs (:root-signatures receipt)
+                 min-root-th (max 2 (long (or (:threshold root-ms) 2)))
+                 pproof-ok? (and (map? pproof)
+                                 (string? root-pid)
+                                 (not (circle/advisory-twin? twins root-pid))
+                                 (let [ver (principal/verify-principal-proof
+                                            root-pid msg-bytes pproof
+                                            (pqc/default-mldsa65-provider)
+                                            {:context :tx :allow-v0? allow-v0?})
+                                       ms-thresh (long (or (get-in pproof [:multisig-descriptor :threshold]) 0))]
+                                   (and (true? (:ok? ver))
+                                        (= :multisig-mldsa65 (:signer-alg ver))
+                                        (>= ms-thresh min-root-th))))
+                 sigs-ok? (when (map? root-sigs)
+                            (let [th (long (or (:threshold root-ms) 2))]
+                              (:ok? (principal/verify-threshold
+                                     (:pubkeys root-ms)
+                                     msg-bytes
+                                     root-sigs
+                                     th
+                                     {:context :tx
+                                      :allow-v0? allow-v0?
+                                      :pqc-only? (not allow-v0?)
+                                      :advisory-twins twins
+                                      :dsa-provider (pqc/default-mldsa65-provider)
+                                      :skip-context-wrap? true}))))]
+             (or pproof-ok? (boolean sigs-ok?)))
+           (let [t-pid (when (and (string? t-pub)
+                                  (string/starts-with? (string/lower-case (string/trim t-pub)) "echp1"))
+                         (let [r (principal/normalize-id t-pub {:allow-v0? false})]
+                           (when (:ok? r) (:principal-id r))))]
+             (cond
+               (and (map? pproof) (string? t-pub) (not (string/blank? t-pub)))
+               (let [signer-id (or t-pid (circle/normalize-spki-pubkey t-pub))
+                     ver (when signer-id
+                           (principal/verify-principal-proof
+                            signer-id msg-bytes pproof
+                            (pqc/default-mldsa65-provider)
+                            {:context :tx :allow-v0? allow-v0?}))]
+                 (and (true? (:ok? ver))
+                      (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+               (and allow-v0?
+                    (nil? t-pid)
+                    (string? t-pub)
+                    (not (string/blank? t-pub))
+                    (some? sig))
+               (try
+                 (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (fressian/to-byte-array t-pub))
+                       sig-bytes (cond
+                                   (fressian/bytes? sig) sig
+                                   (string? sig) (fressian/hex->bytes sig)
+                                   :else (fressian/to-byte-array sig))]
+                   (crypto/verify pub-bytes msg-bytes sig-bytes))
+                 (catch #?(:clj Exception :cljs :default) _
+                   false))
+
+               :else false))))))))
+
+(defn- escrow-conditions-valid?
+  "Returns true iff every condition for a one-shot escrow is permitted:
+   forbids `:allocate` / `:relock` and blank/nil `:receiver` (BIP-026 §1.3 P3.2, B5)."
+  [conditions]
+  (every? (fn [c]
+            (and (not (#{:allocate :relock} (:type c)))
+                 (string? (:receiver c))
+                 (not (string/blank? (:receiver c)))))
+          conditions))
+
+(defn- configured-settlement-floor-bps
+  [state]
+  (max 1 (long (or (:settlement-take-bps state)
+                   (get-in state [:config :settlement-take-bps])
+                   burn/default-settlement-take-bps))))
+
+(defn- valid-bounty-escrow-id-str?
+  [v]
+  (boolean (and (string? v)
+                (not (string/blank? v))
+                (not (re-find #"[\|\r\n]" v)))))
+
+(defn- lock-intent-bounty-opts
+  [state lock-map]
+  (let [has-bid? (contains? lock-map :bounty-id)
+        bid (:bounty-id lock-map)
+        has-tb? (contains? lock-map :take-bps)
+        tb (:take-bps lock-map)
+        floor-bps (configured-settlement-floor-bps state)]
+    (cond
+      (and has-bid? (not (valid-bounty-escrow-id-str? bid)))
+      {:ok? false :error :invalid-bounty-id}
+
+      (and has-tb? (or (not (integer? tb))
+                       (< (long tb) floor-bps)
+                       (> (long tb) burn/max-settlement-take-bps)))
+      {:ok? false :error :invalid-take-bps}
+
+      :else
+      (cond-> {:ok? true}
+        has-bid? (assoc :bounty-id bid)
+        has-tb? (assoc :take-bps (long tb))))))
+
+(defn- resolve-escrow-release-take-bps
+  [state escrow configured-bps]
+  (let [floor-bps (long (max 1 (long (or configured-bps (configured-settlement-floor-bps state)))))]
+    (if-not (contains? escrow :take-bps)
+      {:ok? true :take-bps floor-bps}
+      (let [tb (:take-bps escrow)]
+        (if (and (integer? tb)
+                 (<= floor-bps (long tb) burn/max-settlement-take-bps))
+          {:ok? true :take-bps (long tb)}
+          {:ok? false :error :invalid-take-bps})))))
+
+(defn- release-bounty-replay-safe?
+  [escrow receipt raw-solution]
+  (let [esc-bid (:bounty-id escrow)
+        esc-id (:escrow-id escrow)
+        has-rcpt-bid? (contains? receipt :bounty-id)
+        rcpt-bid (:bounty-id receipt)
+        sol-bid-ok? (if (and (map? raw-solution) (contains? raw-solution :bounty-id))
+                      (and (some? esc-bid) (= (:bounty-id raw-solution) esc-bid))
+                      true)
+        sol-eid-ok? (if (and (map? raw-solution) (contains? raw-solution :escrow-id))
+                      (and (some? esc-id)
+                           (= (escrow/normalize-hex (str (:escrow-id raw-solution)))
+                              (escrow/normalize-hex (str esc-id))))
+                      true)
+        rcpt-bid-ok? (if has-rcpt-bid?
+                       (and (valid-bounty-escrow-id-str? rcpt-bid)
+                            (= rcpt-bid esc-bid))
+                       true)]
+    (boolean (and rcpt-bid-ok? sol-bid-ok? sol-eid-ok?))))
+
+(defn- build-release-puzzle-env
+  [escrow escrow-id amount payer receiver d-hash p-hash current-epoch eff-take-bps]
+  (cond-> {:amount amount
+           :receiver receiver
+           :claimant-pubkey (escrow/normalize-party receiver)
+           :payer payer
+           :deliverable-hash d-hash
+           :puzzle-hash p-hash
+           :epoch current-epoch
+           :escrow-id escrow-id
+           :take-bps (long eff-take-bps)}
+    (:bounty-id escrow) (assoc :bounty-id (:bounty-id escrow))))
+
+(defn- normalize-release-solution
+  [raw-solution]
+  (let [sol1 (if (and (map? raw-solution) (string? (:mode raw-solution)))
+               (assoc raw-solution :mode (keyword (:mode raw-solution)))
+               raw-solution)]
+    (if (and (map? sol1) (contains? sol1 :traces))
+      (update sol1 :traces escrow/normalize-traces-for-eval)
+      sol1)))
+
+(defn- apply-escrow-puzzle-conditions
+  "Applies verified puzzle conditions on a one-shot escrow using Hamilton largest-remainder
+   apportionment for `:release` outputs and 0-take for `:refund`/`:refund-remainder` (BIP-026 P3.1, P3.2)."
+  [ledger conditions configured-bps]
+  (if-not (escrow-conditions-valid? conditions)
+    {:ok? false :error :escrow-vault-condition-forbidden}
+    (let [releases (filter #(= :release (:type %)) conditions)
+          non-releases (remove #(= :release (:type %)) conditions)
+          apportioned (escrow/apportion-settlement-take releases configured-bps)
+          after-releases (reduce (fn [acc c]
+                                   (let [rec (escrow/normalize-party (:receiver c))
+                                         net-amt (long (:net c))
+                                         take-amt (long (:take c))
+                                         rec-acct (get-in (:ledger acc) [rec]
+                                                          (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                         new-rec (assoc rec-acct :balance (+ (or (:balance rec-acct) 0) net-amt))]
+                                     (-> acc
+                                         (assoc-in [:ledger rec] new-rec)
+                                         (update :total-take + take-amt)
+                                         (update :total-net + net-amt))))
+                                 {:ledger ledger :total-take 0 :total-net 0}
+                                 apportioned)
+          after-all (reduce (fn [acc c]
+                              (let [rec (escrow/normalize-party (:receiver c))
+                                    amt (long (:amount c))
+                                    rec-acct (get-in (:ledger acc) [rec]
+                                                     (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                    new-rec (assoc rec-acct :balance (+ (or (:balance rec-acct) 0) amt))]
+                                (-> acc
+                                    (assoc-in [:ledger rec] new-rec)
+                                    (update :total-net + amt))))
+                            after-releases
+                            non-releases)]
+      (assoc after-all :ok? true))))
+
+(defn- apply-bounty-create-state
+  [s r default-ep]
+  (let [bounty-id (:bounty-id r)
+        m-pub (or (:maintainer-pubkey r) (:payer r))
+        m-pub-hex (canonical-bounty-party-id s m-pub)
+        gross (long (or (:gross-amount r) (:amount r) 0))
+        m-acct (when m-pub-hex (get-in s [:ledger m-pub-hex]))
+        m-bal (long (or (:balance m-acct) 0))
+        take-bps (long (or (:take-bps r) 50))
+        builder-bps (long (or (:builder-bps r) 8450))
+        bps-valid? (and (>= take-bps 0) (>= builder-bps 0) (<= (+ take-bps builder-bps) 10000))
+        existing (cell-shadow/get-bounty s bounty-id)
+        created-ep (long (or (:epoch r) default-ep 0))
+        subnet-id (or (:subnet-id r) "global")
+        target-bip (or (:target-bip-cid r) (:bip-cid r))]
+    (if (and (string? bounty-id) (not (string/blank? bounty-id))
+             m-pub-hex (pos? gross) bps-valid? m-acct (>= m-bal gross) (nil? existing))
+      (let [s-deb (assoc-in s [:ledger m-pub-hex] (assoc m-acct :balance (- m-bal gross)))
+            lr (cell-shadow/direct-lock-cell
+                s-deb {:origin-kind :bounty-escrow :origin-id bounty-id :owner m-pub-hex
+                       :amount gross :asset-id :ECHO :epoch created-ep
+                       :meta {:gross-amount gross :subnet-id subnet-id :target-bip-cid target-bip
+                              :take-bps take-bps :builder-bps builder-bps}})]
+        (if (:ok? lr) {:ok? true :state (:state lr)} {:ok? false}))
+      {:ok? false})))
+
+(defn- apply-bounty-settle-state
+  [s r settle-ep allow-same-ba?]
+  (let [bounty-id (:bounty-id r)
+        b-escrow (cell-shadow/get-bounty s bounty-id)
+        m-id (canonical-bounty-party-id s (:maintainer-pubkey r))
+        builder-hex (canonical-bounty-party-id s (:builder-pubkey r))
+        auditor-hex (canonical-bounty-party-id s (:auditor-pubkey r))
+        escrow-m-id (when b-escrow (canonical-bounty-party-id s (:maintainer-pubkey b-escrow)))
+        claim (:claim r)
+        m-als (when m-id (bounty-role-aliases s (:maintainer-pubkey r) (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
+        b-als (when builder-hex (bounty-role-aliases s (:builder-pubkey r) (get-in claim [:builder :pubkey])))
+        a-als (when auditor-hex (bounty-role-aliases s (:auditor-pubkey r) (get-in claim [:auditor :pubkey])))]
+    (if (and b-escrow (= :locked (:status b-escrow))
+             m-id builder-hex auditor-hex escrow-m-id (= m-id escrow-m-id)
+             (principal/identity-aliases-disjoint? m-als b-als)
+             (principal/identity-aliases-disjoint? m-als a-als)
+             (or (and allow-same-ba? (= builder-hex auditor-hex))
+                 (principal/identity-aliases-disjoint? b-als a-als)))
+      (let [b-net (long (or (:builder-net b-escrow) 0))
+            a-net (long (or (:auditor-net b-escrow) 0))
+            proto-take (long (or (:protocol-take b-escrow) 0))
+            created-ep (or (:created-epoch b-escrow) settle-ep)
+            ledger-0 (:ledger s)
+            b-acct (get ledger-0 builder-hex (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+            ledger-1 (assoc ledger-0 builder-hex (assoc b-acct :balance (+ (or (:balance b-acct) 0) b-net)))
+            a-acct (get ledger-1 auditor-hex (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+            ledger-2 (assoc ledger-1 auditor-hex (assoc a-acct :balance (+ (or (:balance a-acct) 0) a-net)))
+            s-paid (-> s
+                       (assoc :ledger ledger-2)
+                       (update :total-burned (fnil + 0) proto-take)
+                       (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))
+            cr (cell-shadow/direct-consume-cell
+                s-paid {:origin-kind :bounty-escrow :origin-id bounty-id :spend-kind :release :epoch settle-ep})]
+        (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false}))
+      {:ok? false})))
+
+(defn- diag-cmd
+  ([reason] (diag-cmd reason nil))
+  ([reason extra] (merge {:fx/type :fx/diagnose :reason reason} extra)))
+
+(defn- diag-reject
+  ([state reason] (diag-reject state reason nil))
+  ([state reason extra]
+   {:state (fx/record-diag state reason)
+    :commands [(diag-cmd reason extra)]}))
+
+(defn check-cell-conservation
+  "Safety Gate 0A (N3): Lightweight 9-bucket conservation check in `:active-cutover`.
+   Emits counted `:cell-conservation-mismatch` if ever violated."
+  [st]
+  (if (or (integer? (:genesis-custody-supply st))
+          (pos? (long (or (:total-minted st) 0))))
+    (let [chk (vault/verify-8-bucket-conservation st)]
+      (if (:ok? chk)
+        {:ok? true :state st :commands []}
+        (assoc (diag-reject st :cell-conservation-mismatch
+                            (select-keys chk [:error :lhs :rhs :live-supply]))
+               :ok? false)))
+    {:ok? true :state st :commands []}))
+
+(defn- fail-rcpt
+  ([s] (update s :failed-receipts-count (fnil inc 0)))
+  ([s dk] (-> s (update :failed-receipts-count (fnil inc 0)) (fx/record-diag dk))))
+
+(defn- stage-and-gossip
+  [state rcpt]
+  (let [staged (stage-receipt state rcpt)]
+    (if (:ok? staged)
+      {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+      {:state state :commands []})))
+
+(defn- reject-non-proof-pqc
+  [state verb dk dv]
+  (diag-reject state :non-proof-preserving-pqc-receipt {:verb verb dk dv}))
+
+(defn- reject-retired-or-noop
+  [state payer-hex verb]
+  (let [rot-reg (:rotation-registry state)]
+    (if (or (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))
+            (boolean (and rot-reg (string? payer-hex)
+                          (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex))))))
+      (diag-reject state :retired-principal-write-rejected {:verb verb :payer payer-hex})
+      {:state state :commands []})))
+
+(defn- apply-settle-intent-state
+  [s payer-hex receiver-hex amount cur-ep track-burn?]
+  (let [payer-acct (get-in s [:ledger payer-hex])
+        payer-bal (or (:balance payer-acct) 0)
+        cfg-bps (or (:settlement-take-bps s) (get-in s [:config :settlement-take-bps]) burn/default-settlement-take-bps)
+        take-amt (burn/calculate-settlement-take amount (max 1 cfg-bps))
+        net-amt (- amount take-amt)
+        l1 (assoc (:ledger s) payer-hex (assoc payer-acct :balance (- payer-bal amount)))
+        r-acct (get l1 receiver-hex (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+        l2 (assoc l1 receiver-hex (assoc r-acct :balance (+ (or (:balance r-acct) 0) net-amt)))]
+    (cond-> (-> s (assoc :ledger l2) (update-in [:epoch-settlement-takes cur-ep] (fnil + 0) take-amt))
+      track-burn? (update :total-burned (fnil + 0) take-amt))))
+
+(defn- apply-escrow-lock-state
+  [s escrow-id payer-hex receiver-hex amount eff-d-hash puzzle-hash created-ep expires-ep bounty-opts]
+  (let [payer-acct (get-in s [:ledger payer-hex])
+        s-deb (assoc-in s [:ledger payer-hex] (assoc payer-acct :balance (- (or (:balance payer-acct) 0) amount)))
+        norm-d (escrow/normalize-hex eff-d-hash)
+        norm-p (when puzzle-hash (escrow/normalize-hex puzzle-hash))]
+    (cell-shadow/direct-lock-cell
+     s-deb {:origin-kind :escrow :origin-id escrow-id :owner payer-hex
+            :amount (long amount) :asset-id :ECHO :puzzle-cid norm-p
+            :epoch (long (or created-ep 0)) :expires-epoch (long (or expires-ep 0))
+            :meta (cond-> {:receiver receiver-hex :deliverable-hash norm-d}
+                    (contains? bounty-opts :bounty-id) (assoc :bounty-id (:bounty-id bounty-opts))
+                    (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts)))})))
+
+(defn- find-live-or-pending-escrow
+  [state escrow-id]
+  (or (cell-shadow/get-escrow state escrow-id)
+      (some (fn [r]
+              (when (and (= (:type r) :lock-intent) (= (:escrow-id r) escrow-id))
+                (cond-> {:escrow-id escrow-id :payer (:payer r) :receiver (:receiver r) :amount (:amount r)
+                         :deliverable-hash (or (:deliverable-hash r) (:puzzle-hash r)) :puzzle-hash (:puzzle-hash r)
+                         :created-epoch (:created-epoch r) :expires-epoch (:expires-epoch r) :status :locked}
+                  (contains? r :bounty-id) (assoc :bounty-id (:bounty-id r))
+                  (contains? r :take-bps) (assoc :take-bps (:take-bps r)))))
+            (or (:pending-receipts state) []))))
+
+(defn- eval-escrow-release-auth
+  [s escrow escrow-id ev cur-ep mode v1-auth-fn]
+  (let [payer (:payer escrow)
+        receiver (:receiver escrow)
+        d-hash (:deliverable-hash escrow)
+        p-hash (:puzzle-hash escrow)
+        expires-ep (long (or (:expires-epoch escrow) 0))
+        amount (if (integer? (:amount escrow)) (long (:amount escrow)) 0)
+        cfg-bps (or (:settlement-take-bps s) (get-in s [:config :settlement-take-bps]) burn/default-settlement-take-bps)
+        tb-res (resolve-escrow-release-take-bps s escrow cfg-bps)
+        raw-sol (:solution ev)
+        sol (normalize-release-solution raw-sol)
+        replay-ok? (release-bounty-replay-safe? escrow ev raw-sol)
+        preimage (:preimage ev)
+        payer-sig (:payer-signature ev)
+        sender (:sender ev)
+        sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))
+        htlc-cid (puzzle/standard-htlc-cid)
+        custom-p? (and (some? p-hash) (not= p-hash htlc-cid))
+        eff-psrc (or (:puzzle-source ev) (when (= p-hash htlc-cid) puzzle/standard-htlc-puzzle-source))
+        eff-bps (if (:ok? tb-res) (:take-bps tb-res) cfg-bps)
+        env-ctx (build-release-puzzle-env escrow escrow-id amount payer receiver d-hash p-hash cur-ep eff-bps)
+        p-res (when (and (:ok? tb-res) replay-ok? (pos? amount) p-hash eff-psrc (some? sol) (<= cur-ep expires-ep))
+                (puzzle/eval-puzzle eff-psrc sol env-ctx))
+        puzzle-auth? (boolean (and p-res (:valid? p-res)
+                                   (or (not= :gossip mode) (escrow-conditions-valid? (:conditions p-res)))))
+        payer-id (resolve-ledger-id s payer)
+        receiver-id (resolve-ledger-id s receiver)
+        sender-id (resolve-ledger-id s sender-hex)
+        payer-v1? (and (string? payer-id) (string/starts-with? payer-id "echp1"))
+        payer-sig-ok? (and (not custom-p?)
+                           (if (and v1-auth-fn payer-v1?)
+                             (and (= sender-id payer-id) (boolean (v1-auth-fn payer-id sender-hex)))
+                             (or (= (if (= :block mode) sender-id sender-hex) (if (= :block mode) payer-id payer))
+                                 (and (string? payer-sig) (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig)))))
+        preimage-sig-ok? (and (not custom-p?) (string? preimage) (<= cur-ep expires-ep)
+                              (or (= :gossip mode) (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
+        base-ok? (and (:ok? tb-res) replay-ok? (pos? amount) (not puzzle-auth?))
+        payer-auth? (and base-ok? payer-sig-ok?
+                         (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
+        preimage-auth? (and base-ok? (not payer-auth?) preimage-sig-ok?
+                            (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]
+    {:amount amount :tb-res tb-res :replay-ok? replay-ok? :eff-take-bps eff-bps
+     :puzzle-res p-res :puzzle-auth? puzzle-auth? :payer-auth? payer-auth? :preimage-auth? preimage-auth?
+     :solution sol :sender-hex sender-hex}))
+
+(defn- apply-escrow-release-state
+  [s escrow escrow-id amount eff-take-bps cur-ep max-tracked puzzle-auth? puzzle-res]
+  (let [commit (fn [ledger take-amt]
+                 (let [[ns-ids ns-ord] (fifo-track (:settled-escrow-ids s) (:settled-escrow-order s) escrow-id max-tracked)
+                       s-paid (-> s
+                                  (assoc :ledger ledger :settled-escrow-ids ns-ids :settled-escrow-order ns-ord)
+                                  (update :total-burned (fnil + 0) take-amt)
+                                  (update-in [:epoch-settlement-takes cur-ep] (fnil + 0) take-amt))
+                       cr (cell-shadow/direct-consume-cell s-paid {:origin-kind :escrow :origin-id escrow-id :spend-kind :release :epoch cur-ep})]
+                   (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false :error (:error cr)})))]
+    (if puzzle-auth?
+      (let [conditions (:conditions puzzle-res)
+            settled-res (apply-escrow-puzzle-conditions (:ledger s) conditions eff-take-bps)]
+        (if-not (:ok? settled-res)
+          {:ok? false :error (or (:error settled-res) :escrow-vault-condition-forbidden)}
+          (commit (:ledger settled-res) (:total-take settled-res))))
+      (let [take-amt (escrow/calculate-escrow-settlement-take amount eff-take-bps)
+            net-amt (- amount take-amt)
+            receiver-id (resolve-ledger-id s (:receiver escrow))
+            r-acct (get-in s [:ledger receiver-id] (account/map->AccountState {:balance 0 :seq 0 :deps []}))]
+        (commit (assoc (:ledger s) receiver-id (assoc r-acct :balance (+ (or (:balance r-acct) 0) net-amt)))
+                take-amt)))))
+
+(defn- apply-escrow-refund-state
+  [s escrow-id payer amount cur-ep max-tracked]
+  (let [payer-id (resolve-ledger-id s payer)
+        p-acct (get-in s [:ledger payer-id] (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+        [ns-ids ns-ord] (fifo-track (:settled-escrow-ids s) (:settled-escrow-order s) escrow-id max-tracked)
+        s-ref (-> s
+                  (assoc-in [:ledger payer-id] (assoc p-acct :balance (+ (or (:balance p-acct) 0) amount)))
+                  (assoc :settled-escrow-ids ns-ids :settled-escrow-order ns-ord))
+        cr (cell-shadow/direct-consume-cell s-ref {:origin-kind :escrow :origin-id escrow-id :spend-kind :refund :epoch cur-ep})]
+    (if (:ok? cr)
+      {:ok? true :state (:state cr)}
+      {:ok? false :error (:error cr) :diag-code :cell-consume-failed :state s})))
+
+(defn- derive-active-peers-map
+  [base-peers extra-peers active-set]
+  (let [merged (if (seq extra-peers)
+                 (merge (or base-peers {})
+                        (into {} (map (fn [[k v]]
+                                        [(if (keyword? k) (name k) (str k))
+                                         (cond (fressian/bytes? v) v
+                                               (string? v) (fressian/hex->bytes v)
+                                               :else (fressian/to-byte-array v))]))
+                              extra-peers))
+                 (or base-peers {}))]
+    (select-keys
+     (reduce (fn [m pk]
+               (if (or (contains? m pk)
+                       (not (and (string? pk) (or (= 64 (count pk)) (= 88 (count pk)))
+                                 (re-matches #"^[0-9a-fA-F]+$" pk))))
+                 m
+                 (assoc m pk (fressian/hex->bytes pk))))
+             merged active-set)
+     active-set)))
+
+(defn- apply-membership-maps
+  [s vals-coll mesh-map peers-map]
+  (-> s
+      (assoc :validators vals-coll :mesh-nodes mesh-map :peers-map peers-map)
+      (assoc-in [:config :validators] vals-coll)
+      (assoc-in [:config :mesh-nodes] mesh-map)
+      (assoc-in [:config :peers-map] peers-map)))
+
+(defn- block-circle-ctx
+  [s state]
+  {:network-uri (or (:network-uri s) (get-in s [:config :network-uri]) (get-in state [:config :network-uri]))
+   :network-genesis-cid (or (:network-genesis-cid s) (get-in s [:config :network-genesis-cid]) (get-in state [:config :network-genesis-cid]))
+   :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))
+   :require-pqc-identity? (boolean (or (:require-pqc-identity? s) (get-in s [:config :require-pqc-identity?])
+                                       (:require-pqc-identity? state) (get-in state [:config :require-pqc-identity?])))})
+
 (defn execute-finalized-blocks
   "Executes finalized Streamlet blocks along the canonical chain in ascending order.
    Applies receipts, advances epoch vouchers, activates finalized-boundary config pointers
    (Wave 16A), and executes treasury boundaries."
   [state & [explicit-blocks]]
-  (let [unexecuted-blocks (or explicit-blocks (murmur/canonical-unexecuted-finalized-chain state))
+  (let [unexecuted-blocks (or explicit-blocks (canonical-unexecuted-finalized-chain state))
         max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))]
     (reduce
      (fn [st b]
@@ -781,12 +2892,12 @@
              closing-ep (max 0 (dec b-epoch))
              st-skipped (if (> b-epoch last-exec)
                           (reduce (fn [s ep]
-                                    (let [s-v (murmur/apply-epoch-voucher-settlement s (dec ep))
+                                    (let [s-v (apply-epoch-voucher-settlement s (dec ep))
                                           cfg-res (deploy/apply-finalized-epoch-configs s-v ep)
                                           s-cfg (cond-> (:state cfg-res)
                                                   (seq (:effects cfg-res))
                                                   (update :_cell-cutover-receipt-fx (fnil into []) (:effects cfg-res)))]
-                                      (murmur/apply-epoch-treasury-boundary s-cfg ep)))
+                                      (apply-epoch-treasury-boundary s-cfg ep)))
                                   st
                                   (range (inc last-exec) b-epoch))
                           st)
@@ -797,7 +2908,7 @@
                            (let [rid (:receipt-id r)
                                  r-ep (:epoch r)
                                  stale? (and (integer? r-ep)
-                                             (> (- (long closing-ep) (long r-ep)) contagion/max-receipt-age-epochs))]
+                                             (> (- (long closing-ep) (long r-ep)) max-receipt-age-epochs))]
                              (cond
                                stale?
                                (-> s
@@ -814,7 +2925,7 @@
                                        :burn
                                        (let [sender (:sender r)
                                              amt (:amount r)
-                                             sender-hex (contagion/resolve-ledger-id s (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
+                                             sender-hex (resolve-ledger-id s (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
                                          (if-let [res (when (and sender-hex amt) (burn/deduct-signaling-burn (:ledger s) sender-hex amt))]
                                            (-> s
                                                (assoc :ledger (:ledger res))
@@ -824,30 +2935,30 @@
 
                                        :transfer
                                        (if-let [pb (:payload-bytes r)]
-                                         (if-let [new-ledger (murmur/apply-transfer-payload-to-ledger (:ledger s) (fressian/to-byte-array pb) (contagion/transfer-validation-opts s))]
+                                         (if-let [new-ledger (apply-transfer-payload-to-ledger (:ledger s) (fressian/to-byte-array pb) (transfer-validation-opts s))]
                                            (assoc s :ledger new-ledger)
                                            (update s :failed-receipts-count (fnil inc 0)))
                                          (update s :failed-receipts-count (fnil inc 0)))
 
                                        :bounty-create
-                                       (let [br (murmur/apply-bounty-create-state s r closing-ep)]
-                                         (if (:ok? br) (:state br) (contagion/fail-rcpt s :invalid-bounty-create)))
+                                       (let [br (apply-bounty-create-state s r closing-ep)]
+                                         (if (:ok? br) (:state br) (fail-rcpt s :invalid-bounty-create)))
 
                                        :bounty-settle
-                                       (let [br (murmur/apply-bounty-settle-state s r closing-ep true)]
-                                         (if (:ok? br) (:state br) (contagion/fail-rcpt s)))
+                                       (let [br (apply-bounty-settle-state s r closing-ep true)]
+                                         (if (:ok? br) (:state br) (fail-rcpt s)))
 
                                        :settle-intent
                                        (let [payer (:payer r)
                                              receiver (:receiver r)
                                              amount (:amount r)
-                                             payer-hex (contagion/resolve-ledger-id s (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
-                                             receiver-hex (contagion/resolve-ledger-id s (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
+                                             payer-hex (resolve-ledger-id s (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
+                                             receiver-hex (resolve-ledger-id s (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                                              payer-acct (when payer-hex (get-in s [:ledger payer-hex]))
                                              payer-bal (or (:balance payer-acct) 0)]
                                          (if (and payer-hex receiver-hex (not= payer-hex receiver-hex) (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
-                                           (contagion/apply-settle-intent-state s payer-hex receiver-hex amount closing-ep true)
-                                           (contagion/fail-rcpt s)))
+                                           (apply-settle-intent-state s payer-hex receiver-hex amount closing-ep true)
+                                           (fail-rcpt s)))
 
                                        :lock-intent
                                        (let [escrow-id (:escrow-id r)
@@ -865,7 +2976,7 @@
                                              payer-bal (or (:balance payer-acct) 0)
                                              already-exists? (or (cell-shadow/get-escrow s escrow-id)
                                                                  (contains? (or (:settled-escrow-ids s) #{}) escrow-id))
-                                             bounty-opts (contagion/lock-intent-bounty-opts s r)]
+                                             bounty-opts (lock-intent-bounty-opts s r)]
                                          (if (and (string? escrow-id)
                                                   (not (string/blank? escrow-id))
                                                   (not already-exists?)
@@ -879,28 +2990,28 @@
                                                   (>= created-epoch (- closing-ep 168))
                                                   (<= (- expires-epoch created-epoch) 168)
                                                   payer-acct (>= payer-bal amount))
-                                           (let [lr (contagion/apply-escrow-lock-state s escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
+                                           (let [lr (apply-escrow-lock-state s escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
                                              (if (:ok? lr)
                                                (:state lr)
                                                (-> s
                                                    (update :failed-receipts-count (fnil inc 0))
                                                    (fx/record-diag :cell-cutover-receipt-rejected)
                                                    (update :_cell-cutover-receipt-fx (fnil into []) (:effects lr)))))
-                                           (contagion/fail-rcpt s)))
+                                           (fail-rcpt s)))
 
                                        :release-intent
                                        (let [escrow-id (:escrow-id r)
                                              escrow (cell-shadow/get-escrow s escrow-id)]
                                          (if (and escrow (= :locked (:status escrow)))
                                            (let [{:keys [amount eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth?]}
-                                                 (murmur/eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
+                                                 (eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
                                              (if (or payer-auth? preimage-auth? puzzle-auth?)
-                                               (let [rel (murmur/apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res)]
-                                                 (if (:ok? rel) (:state rel) (contagion/fail-rcpt s (:error rel))))
-                                               (cond-> (contagion/fail-rcpt s)
+                                               (let [rel (apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res)]
+                                                 (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))))
+                                               (cond-> (fail-rcpt s)
                                                  (and puzzle-res (not (:valid? puzzle-res)))
                                                  (update-in [:diagnostics (or (:error puzzle-res) :invalid-puzzle-conditions)] (fnil inc 0)))))
-                                           (contagion/fail-rcpt s)))
+                                           (fail-rcpt s)))
 
                                        :refund-intent
                                        (let [escrow-id (:escrow-id r)
@@ -911,13 +3022,13 @@
                                              is-vault? (some? (cell-shadow/get-vault s vault-id))]
                                          (if is-vault?
                                            ;; BIP-024 §2.8.2 (MUT-10): :refund-intent is unconditionally forbidden on persistent vaults
-                                           (contagion/fail-rcpt s :vault-refund-forbidden)
+                                           (fail-rcpt s :vault-refund-forbidden)
                                            (if (and escrow (= :locked (:status escrow)))
                                              (let [payer (:payer escrow)
                                                    receiver (:receiver escrow)
-                                                   payer-id (contagion/resolve-ledger-id s payer)
-                                                   receiver-id (contagion/resolve-ledger-id s receiver)
-                                                   sender-id (contagion/resolve-ledger-id s sender-hex)
+                                                   payer-id (resolve-ledger-id s payer)
+                                                   receiver-id (resolve-ledger-id s receiver)
+                                                   sender-id (resolve-ledger-id s sender-hex)
                                                    expires-epoch (long (or (:expires-epoch escrow) 0))
                                                    amount (long (:amount escrow))
                                                    timeout? (and (integer? (:expires-epoch escrow))
@@ -926,10 +3037,10 @@
                                                                  (or (nil? sender-hex) (contains? #{payer-id receiver-id} sender-id)))
                                                    receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id))]
                                                (if (or timeout? receiver-voluntary?)
-                                                 (let [rr (contagion/apply-escrow-refund-state s escrow-id payer amount closing-ep max-tracked)]
-                                                   (if (:ok? rr) (:state rr) (contagion/fail-rcpt s (or (:diag-code rr) :cell-consume-failed))))
-                                                 (contagion/fail-rcpt s)))
-                                             (contagion/fail-rcpt s))))
+                                                 (let [rr (apply-escrow-refund-state s escrow-id payer amount closing-ep max-tracked)]
+                                                   (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))))
+                                                 (fail-rcpt s)))
+                                             (fail-rcpt s))))
 
                                        :register-home-set
                                        (let [tuple [(:callee r) (or (:epoch r) closing-ep)]
@@ -940,7 +3051,7 @@
                                        :voucher
                                        (let [home-node (rendezvous/normalize-home-node (:home-node r))
                                              tuple [(:callee r) home-node (:epoch r)]
-                                             raw-ack (contagion/try-delivery-ack (:ack r))
+                                             raw-ack (try-delivery-ack (:ack r))
                                              ack (when raw-ack
                                                    (if (contains? raw-ack :home-node)
                                                      (assoc raw-ack :home-node (rendezvous/normalize-home-node (:home-node raw-ack)))
@@ -948,10 +3059,10 @@
                                              seq-val (long (or (:seq ack) (:seq r) 0))
                                              debit (long (or (:cumulative-debit ack) (:cumulative-debit r) 0))]
                                          (if (and ack (rendezvous/verify-delivery-ack ack)
-                                                  (contagion/valid-voucher-home-set? (get-in s [:home-sets [(:callee r) (:epoch r)]]) home-node seq-val debit)
+                                                  (valid-voucher-home-set? (get-in s [:home-sets [(:callee r) (:epoch r)]]) home-node seq-val debit)
                                                   (> seq-val (long (get-in s [:voucher-seqs tuple] 0))))
                                            (-> s (assoc-in [:voucher-seqs tuple] seq-val) (update :pending-vouchers (fnil conj []) ack))
-                                           (contagion/fail-rcpt s)))
+                                           (fail-rcpt s)))
 
                                        :transcript
                                        (let [raw-tx (:transcript r)
@@ -980,7 +3091,7 @@
                                                  role-cnt (count (:message-roles tx))]
                                              (-> s
                                                  (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
-                                                 (contagion/update-attested-mesh-weights ep credited role-cnt)))
+                                                 (update-attested-mesh-weights ep credited role-cnt)))
 
                                            (attestation/half-signed? tx)
                                            (let [prover-log (:prover-frozen-log r)
@@ -1010,77 +3121,77 @@
                                                      (-> s
                                                          (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
                                                          (update-in [:fault-strikes strike-peer] (fnil inc 0))
-                                                         (contagion/update-attested-mesh-weights ep credited role-cnt)))
+                                                         (update-attested-mesh-weights ep credited role-cnt)))
                                                    (update s :failed-receipts-count (fnil inc 0))))))
 
                                            :else
                                            (update s :failed-receipts-count (fnil inc 0))))
 
                                        (:htlc-lock :htlc-claim :htlc-refund)
-                                       (let [res (contagion/htlc-apply-tx s r closing-ep)]
-                                         (if (:ok? res) (:state res) (contagion/fail-rcpt s (or (:diag-code res) :htlc-tx-failed))))
+                                       (let [res (htlc-apply-tx s r closing-ep)]
+                                         (if (:ok? res) (:state res) (fail-rcpt s (or (:diag-code res) :htlc-tx-failed))))
 
                                        :vault-create
                                        (let [signed-ep (long (or (:created-epoch r) closing-ep))]
                                          (if (> (abs (- closing-ep signed-ep)) 5)
-                                           (contagion/fail-rcpt s :vault-create-epoch-skew-rejected)
-                                           (let [res (vault/create-vault (contagion/with-state-network-uri s) (assoc r :created-epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (contagion/fail-rcpt (:state res))))))
+                                           (fail-rcpt s :vault-create-epoch-skew-rejected)
+                                           (let [res (vault/create-vault (with-state-network-uri s) (assoc r :created-epoch signed-ep))]
+                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
 
                                        :vault-spend
-                                       (let [res (vault/spend-vault (contagion/with-state-network-uri s) (assoc r :epoch closing-ep))]
-                                         (if (:ok? res) (:state res) (contagion/fail-rcpt (:state res))))
+                                       (let [res (vault/spend-vault (with-state-network-uri s) (assoc r :epoch closing-ep))]
+                                         (if (:ok? res) (:state res) (fail-rcpt (:state res))))
 
                                        :vault-spend-dac-issue
                                        (let [signed-ep (long (or (:issued-epoch r) closing-ep))]
                                          (if (> (abs (- closing-ep signed-ep)) 5)
-                                           (contagion/fail-rcpt s :vault-dac-epoch-skew-rejected)
-                                           (let [res (vault/issue-vault-spend-dac (contagion/with-state-network-uri s) (assoc r :issued-epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (contagion/fail-rcpt (:state res))))))
+                                           (fail-rcpt s :vault-dac-epoch-skew-rejected)
+                                           (let [res (vault/issue-vault-spend-dac (with-state-network-uri s) (assoc r :issued-epoch signed-ep))]
+                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
 
                                        :vault-spend-dac-spend
                                        (let [signed-ep (long (or (:epoch r) closing-ep))
                                              dac (get-in s [:vault-spend-dacs (:dac-id r)])
                                              expired-at-closing? (and dac (>= closing-ep (long (or (:expires-epoch dac) 0))))]
                                          (if (or (> (abs (- closing-ep signed-ep)) 5) expired-at-closing?)
-                                           (contagion/fail-rcpt s (if expired-at-closing? :vault-dac-expired-at-closing :vault-dac-epoch-skew-rejected))
-                                           (let [res (vault/spend-via-vault-dac (contagion/with-state-network-uri s) (assoc r :epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (contagion/fail-rcpt (:state res))))))
+                                           (fail-rcpt s (if expired-at-closing? :vault-dac-expired-at-closing :vault-dac-epoch-skew-rejected))
+                                           (let [res (vault/spend-via-vault-dac (with-state-network-uri s) (assoc r :epoch signed-ep))]
+                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
 
                                        :vault-spend-dac-revoke
-                                       (let [res (vault/revoke-vault-spend-dac (contagion/with-state-network-uri s) r)]
-                                         (if (:ok? res) (:state res) (contagion/fail-rcpt (:state res))))
+                                       (let [res (vault/revoke-vault-spend-dac (with-state-network-uri s) r)]
+                                         (if (:ok? res) (:state res) (fail-rcpt (:state res))))
 
                                        :register-entity-descriptor
                                        (let [desc (:descriptor r)
-                                             c-ctx (contagion/block-circle-ctx s state)]
+                                             c-ctx (block-circle-ctx s state)]
                                          (if (= :directory/encrypted-entity-envelope (:bitecho/type desc))
                                            (let [b-path (:blinded-path desc)
                                                  v-res (circle/verify-encrypted-entity-envelope
                                                         desc (assoc c-ctx :prev-descriptor (when b-path (get-in s [:entity-descriptors b-path]))))]
                                              (if (:ok? v-res)
                                                (assoc-in s [:entity-descriptors b-path] (assoc desc :cid (:cid v-res)))
-                                               (contagion/fail-rcpt s (or (:error v-res) :invalid-encrypted-entity-envelope))))
+                                               (fail-rcpt s (or (:error v-res) :invalid-encrypted-entity-envelope))))
                                            (let [path (:path desc)
                                                  v-res (circle/verify-entity-descriptor
                                                         desc (assoc c-ctx :prev-descriptor (when path (get-in s [:entity-descriptors path]))))]
                                              (if (:ok? v-res)
                                                (assoc-in s [:entity-descriptors path] (assoc desc :cid (:cid v-res)))
-                                               (contagion/fail-rcpt s (or (:error v-res) :invalid-entity-descriptor))))))
+                                               (fail-rcpt s (or (:error v-res) :invalid-entity-descriptor))))))
 
                                        :dissolve-circle
-                                       (let [d-res (circle/dissolve-circle s r (select-keys (contagion/block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?]))]
-                                         (if (:ok? d-res) (:state d-res) (contagion/fail-rcpt s (or (:error d-res) :dissolve-circle-rejected))))
+                                       (let [d-res (circle/dissolve-circle s r (select-keys (block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?]))]
+                                         (if (:ok? d-res) (:state d-res) (fail-rcpt s (or (:error d-res) :dissolve-circle-rejected))))
 
                                        :initiate-recovery
                                        (let [path (:path r)
                                              desc (get-in s [:entity-descriptors path])
                                              i-res (when desc
                                                      (circle/initiate-recovery desc (assoc r :current-epoch b-epoch
-                                                                                           :require-pqc-identity? (:require-pqc-identity? (contagion/block-circle-ctx s state)))))]
+                                                                                           :require-pqc-identity? (:require-pqc-identity? (block-circle-ctx s state)))))]
                                          (if (and i-res (:ok? i-res))
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery i-res))
-                                           (contagion/fail-rcpt s (or (:error i-res) :initiate-recovery-rejected))))
+                                           (fail-rcpt s (or (:error i-res) :initiate-recovery-rejected))))
 
                                        :cancel-recovery
                                        (let [path (:path r)
@@ -1089,20 +3200,20 @@
                                              c-res (when (and desc pending)
                                                      (circle/cancel-recovery
                                                       desc pending
-                                                      (assoc (select-keys (contagion/block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?])
+                                                      (assoc (select-keys (block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?])
                                                              :owner-signatures (:owner-signatures r))))]
                                          (if (and c-res (:ok? c-res))
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery c-res))
-                                           (contagion/fail-rcpt s (or (:error c-res) :unauthorized-recovery-cancel))))
+                                           (fail-rcpt s (or (:error c-res) :unauthorized-recovery-cancel))))
 
                                        :register-advisory-twin
                                        (if-let [pk (circle/normalize-spki-pubkey (:pubkey r))]
                                          (update s :advisory-twin-pubkeys #(circle/register-advisory-twin % pk))
-                                         (contagion/fail-rcpt s :invalid-advisory-twin-pubkey))
+                                         (fail-rcpt s :invalid-advisory-twin-pubkey))
 
                                        :rotate-validator-set
                                        (let [desc (:descriptor r)
-                                             c-ctx (contagion/block-circle-ctx s state)
+                                             c-ctx (block-circle-ctx s state)
                                              net-u (or (:network-uri c-ctx) "devnet.bitecho.org")
                                              v-res (principal/verify-validator-set-descriptor
                                                     desc (assoc c-ctx
@@ -1118,30 +3229,30 @@
                                                          :epoch-effective ep-eff :committee comm
                                                          :supply-merkle-root (data/compute-merkle-root s net-u {:anchor-epoch b-epoch})}
                                                  s1 (-> s (assoc-in [:validator-set-history ep-eff] entry) (assoc :validator-set-mirror mirror))]
-                                             (if (<= ep-eff b-epoch) (:state (contagion/promote-active-validators s1 b-epoch)) s1))
-                                           (contagion/fail-rcpt s (or (:error v-res) :invalid-validator-rotation))))
+                                             (if (<= ep-eff b-epoch) (:state (promote-active-validators s1 b-epoch)) s1))
+                                           (fail-rcpt s (or (:error v-res) :invalid-validator-rotation))))
 
                                        :cold-root-recovery
                                        (let [rec-res (circle/apply-cold-root-recovery
                                                       s (:bundle r)
-                                                      (assoc (contagion/block-circle-ctx s state)
+                                                      (assoc (block-circle-ctx s state)
                                                              :root-owner-multisig (or (:root-owner-multisig s) (get-in s [:config :root-owner-multisig]) (get-in state [:config :root-owner-multisig]))))]
-                                         (if (:ok? rec-res) (:state rec-res) (contagion/fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))))
+                                         (if (:ok? rec-res) (:state rec-res) (fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))))
 
                                        :reconfigure-membership
-                                       (if (and (murmur/verify-reconfigure-membership? s r)
+                                       (if (and (verify-reconfigure-membership? s r)
                                                 (<= (long (:effective-epoch r)) b-epoch))
                                          (let [new-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) (:validators r))))
                                                new-mesh (deploy/canonical-membership-mesh (:mesh-nodes r))
-                                               next-peers (contagion/derive-active-peers-map (:peers-map s) (:new-peers-map r)
-                                                                                             (set/union (set new-vals) (set (keys new-mesh))))]
-                                           (-> (contagion/apply-membership-maps s new-vals new-mesh next-peers)
-                                               (contagion/merge-validator-keys (:validator-keys r))
+                                               next-peers (derive-active-peers-map (:peers-map s) (:new-peers-map r)
+                                                                                   (set/union (set new-vals) (set (keys new-mesh))))]
+                                           (-> (apply-membership-maps s new-vals new-mesh next-peers)
+                                               (merge-validator-keys (:validator-keys r))
                                                (fx/record-diag :membership-reconfigured)))
-                                         (contagion/fail-rcpt s))
+                                         (fail-rcpt s))
 
                                        :principal-rotate
-                                       (let [rot-res (murmur/apply-principal-rotation s (:record r))]
+                                       (let [rot-res (apply-principal-rotation s (:record r))]
                                          (if (:ok? rot-res)
                                            (:state rot-res)
                                            (update (:state rot-res) :failed-receipts-count (fnil inc 0))))
@@ -1155,14 +3266,14 @@
                                        (-> s
                                            (update :failed-receipts-count (fnil inc 0))
                                            (fx/record-diag :unknown-receipt-type)))
-                                     [next-exec next-exec-ord] (contagion/fifo-track (:executed-receipt-ids s-effect)
-                                                                                     (:executed-receipt-order s-effect)
-                                                                                     rid
-                                                                                     max-tracked)
-                                     [next-known next-known-ord] (contagion/fifo-track (:known-receipt-ids s-effect)
-                                                                                       (:known-receipt-order s-effect)
-                                                                                       rid
-                                                                                       max-tracked)
+                                     [next-exec next-exec-ord] (fifo-track (:executed-receipt-ids s-effect)
+                                                                           (:executed-receipt-order s-effect)
+                                                                           rid
+                                                                           max-tracked)
+                                     [next-known next-known-ord] (fifo-track (:known-receipt-ids s-effect)
+                                                                             (:known-receipt-order s-effect)
+                                                                             rid
+                                                                             max-tracked)
                                      rec-ep (long (or (when (integer? (:epoch r)) (:epoch r))
                                                       closing-ep))]
                                  (-> s-effect
@@ -1185,7 +3296,7 @@
                                      (let [rid (:receipt-id r)
                                            r-ep (:epoch r)
                                            stale? (and (integer? r-ep)
-                                                       (> (- (long closing-ep) (long r-ep)) contagion/max-receipt-age-epochs))]
+                                                       (> (- (long closing-ep) (long r-ep)) max-receipt-age-epochs))]
                                        (and (not (contains? exec-rids rid))
                                             (not stale?))))
              st-clean (assoc st-pruned-epochs
@@ -1196,24 +3307,24 @@
                                                   true)
                                                (or (:mempool st-pruned-epochs) [])))
              st-advanced (if (> b-epoch last-exec)
-                           (let [st-settled (murmur/apply-epoch-voucher-settlement st-clean closing-ep)
+                           (let [st-settled (apply-epoch-voucher-settlement st-clean closing-ep)
                                  cfg-res (deploy/apply-finalized-epoch-configs st-settled b-epoch)
                                  st-cfg (cond-> (:state cfg-res)
                                           (seq (:effects cfg-res))
                                           (update :_cell-cutover-receipt-fx (fnil into []) (:effects cfg-res)))
-                                 st-treasury (murmur/apply-epoch-treasury-boundary st-cfg b-epoch)
-                                 st-pruned (contagion/prune-treasury-epoch-state st-treasury b-epoch (:config st-treasury))
-                                 st-promoted (:state (contagion/promote-active-validators st-pruned b-epoch))
-                                 chk-res (contagion/check-cell-conservation st-promoted)
+                                 st-treasury (apply-epoch-treasury-boundary st-cfg b-epoch)
+                                 st-pruned (prune-treasury-epoch-state st-treasury b-epoch (:config st-treasury))
+                                 st-promoted (:state (promote-active-validators st-pruned b-epoch))
+                                 chk-res (check-cell-conservation st-promoted)
                                  st-checked (cond-> (:state chk-res)
                                               (seq (:commands chk-res))
                                               (update :_cell-cutover-receipt-fx (fnil into []) (:commands chk-res)))]
                              (assoc st-checked :last-executed-finalized-epoch b-epoch))
                            st-clean)
-             [next-blocks next-blocks-ord] (contagion/fifo-track (:executed-finalized-blocks st-advanced)
-                                                                 (:executed-finalized-blocks-order st-advanced)
-                                                                 b-hash
-                                                                 max-tracked)]
+             [next-blocks next-blocks-ord] (fifo-track (:executed-finalized-blocks st-advanced)
+                                                       (:executed-finalized-blocks-order st-advanced)
+                                                       b-hash
+                                                       max-tracked)]
          (-> st-advanced
              (streamlet/record-block-depth b-hash)
              (streamlet/record-executed-root-depths [b-hash])
@@ -1251,12 +3362,12 @@
       {:state state :commands []}
       (let [ready-sample (:global-ready-sample state)
             delivery-sample (:global-delivery-sample state)
-            R-hat (contagion/effective-sample-threshold (:ready-sample-size cfg 10)
-                                                        (:ready-threshold cfg 3)
-                                                        (count ready-sample))
-            D-hat (contagion/effective-sample-threshold (:delivery-sample-size cfg 10)
-                                                        (:delivery-threshold cfg 8)
-                                                        (count delivery-sample))
+            R-hat (effective-sample-threshold (:ready-sample-size cfg 10)
+                                              (:ready-threshold cfg 3)
+                                              (count ready-sample))
+            D-hat (effective-sample-threshold (:delivery-sample-size cfg 10)
+                                              (:delivery-threshold cfg 8)
+                                              (count delivery-sample))
             sender (:sender event)
             message-id (:message-id event)
             received-readies (get (:received-readies state) message-id #{})
@@ -1276,7 +3387,7 @@
                                      (assoc-in [:delivery-vote-counts message-id] new-d-votes)
                                      (assoc-in [:epoch-to-message-roles current-epoch message-id] :ready))
                 ready-res (if (>= new-r-votes R-hat)
-                            (contagion/transition-to-ready state-with-ready message-id)
+                            (transition-to-ready state-with-ready message-id)
                             {:state state-with-ready :commands []})
                 delivery-res (check-contagion-delivery (:state ready-res) message-id new-d-votes D-hat)]
             {:state (:state delivery-res)
@@ -1290,7 +3401,7 @@
         payload-bytes (fressian/to-byte-array p)
         message-id (:message-id event)
         event-sender (:sender event)
-        payload-data (contagion/thaw-payload-data payload-bytes)
+        payload-data (thaw-payload-data payload-bytes)
         raw-transfer (or (:transfer event)
                          (when (and (map? payload-data) (:transfer payload-data))
                            (:transfer payload-data)))
@@ -1305,43 +3416,43 @@
                                                               (fressian/hex->bytes (:signature m))
                                                               (fressian/utf8->bytes (:signature m)))
                                    (and (seqable? (:signature m)) (every? number? (:signature m))) (fressian/to-byte-array (:signature m))
-                                   :else contagion/empty-bytes)]
+                                   :else empty-bytes)]
                          (assoc m :signature sig)))
-        replay? (or (contagion/foreign-network-replay? state payload-data)
-                    (contagion/foreign-network-replay? state transfer-map))
+        replay? (or (foreign-network-replay? state payload-data)
+                    (foreign-network-replay? state transfer-map))
         replay-cmd {:fx/type :fx/diagnose
                     :reason :network-replay-rejected
-                    :expected-network-uri (contagion/state-network-uri state)
+                    :expected-network-uri (state-network-uri state)
                     :actual-network-uri (or (:network-uri transfer-map) (:network-uri payload-data))}]
-    (if (contagion/consensus-mode? state)
+    (if (consensus-mode? state)
       (let [transfer (when (and (not replay?) transfer-map) (account/map->Transfer transfer-map))
             sender (when transfer (:sender transfer))
             sender-authorized? (or (nil? event-sender)
                                    (= sender event-sender)
-                                   (= sender (contagion/resolve-ledger-id state event-sender)))
+                                   (= sender (resolve-ledger-id state event-sender)))
             proj-ledger (projected-ledger state)
             sender-state (when (and sender proj-ledger) (get proj-ledger sender))
             valid-transfer? (and transfer
                                  sender-authorized?
                                  sender-state
-                                 (account/validate-transfer sender-state transfer (contagion/transfer-validation-opts state))
-                                 (>= (murmur/spendable-balance state sender) (long (or (:amount transfer) 0))))
+                                 (account/validate-transfer sender-state transfer (transfer-validation-opts state))
+                                 (>= (spendable-balance state sender) (long (or (:amount transfer) 0))))
             staged-transfer (when valid-transfer?
                               (let [rid (str "transfer:" (or (account/transfer-hash transfer)
                                                              message-id
                                                              (basalt/bytes->hex (crypto/sha256 payload-bytes))))]
-                                (contagion/stage-receipt state {:receipt-id rid
-                                                                :type :transfer
-                                                                :sender sender
-                                                                :seq (:seq transfer)
-                                                                :amount (:amount transfer)
-                                                                :payload-bytes (mapv long payload-bytes)})))
+                                (stage-receipt state {:receipt-id rid
+                                                      :type :transfer
+                                                      :sender sender
+                                                      :seq (:seq transfer)
+                                                      :amount (:amount transfer)
+                                                      :payload-bytes (mapv long payload-bytes)})))
             state-staged (cond
                            replay? (fx/record-diag state :network-replay-rejected)
                            (and staged-transfer (:ok? staged-transfer)) (:state staged-transfer)
                            :else state)
             gossip-cmds (if staged-transfer
-                          (contagion/receipt-gossip-commands state staged-transfer)
+                          (receipt-gossip-commands state staged-transfer)
                           [])]
         {:state state-staged
          :commands (cond-> [{:type :app-event :event-name :on-deliver
@@ -1352,7 +3463,7 @@
                                    (= (:sender transfer-map) event-sender))
             state-with-applied-ledger (cond
                                         replay? (fx/record-diag state :network-replay-rejected)
-                                        sender-authorized? (murmur/apply-payload-to-ledger state payload-bytes)
+                                        sender-authorized? (apply-payload-to-ledger state payload-bytes)
                                         :else state)]
         {:state state-with-applied-ledger
          :commands (cond-> [{:type :app-event :event-name :on-deliver
@@ -1370,12 +3481,12 @@
         burn-amt (or (:burn event) (:burn-amount event) floor)]
     (if (and (not econ-enabled?) (zero? (or burn-amt 0)))
       {:state state :commands []}
-      (if (contagion/consensus-mode? state)
+      (if (consensus-mode? state)
         (let [sender-acct (when sender-hex (get-in state [:ledger sender-hex]))]
           (if (and sender-hex sender-acct (number? burn-amt) (>= burn-amt floor)
-                   (>= (murmur/spendable-balance state sender-hex) burn-amt))
-            (contagion/stage-and-gossip state {:receipt-id (or (:receipt-id event) (str "burn:" sender-hex ":" (or (:epoch state) 0) ":" (:receipt-seq state 0)))
-                                               :type :burn :sender sender-hex :amount burn-amt})
+                   (>= (spendable-balance state sender-hex) burn-amt))
+            (stage-and-gossip state {:receipt-id (or (:receipt-id event) (str "burn:" sender-hex ":" (or (:epoch state) 0) ":" (:receipt-seq state 0)))
+                                     :type :burn :sender sender-hex :amount burn-amt})
             {:state state :commands []}))
         (let [ledger (or (:ledger state) {})
               res (when (and sender-hex
@@ -1389,6 +3500,141 @@
                           (update-in [:epoch-burns current-epoch] (fnil + 0) (:burn-amount res)))
                :commands []})
             {:state state :commands []}))))))
+
+(defn- handle-epoch-mint
+  "Handles an authorized epoch mint event, applying demand-gated mint allocations."
+  [state event]
+  (let [new-state (treasury/apply-epoch-mint state event)]
+    {:state new-state :commands []}))
+
+(defn- derive-authoritative-roles
+  "Derives authoritative message-role entries for dispute reconciliation.
+   For each message ID in local-frozen-ids or local-frozen-roles-map, looks up
+   the role in local-frozen-roles-map, defaulting to :gossip if unmapped."
+  [local-frozen-ids local-frozen-roles-map]
+  (let [candidate-ids (set/union (set local-frozen-ids) (set (keys local-frozen-roles-map)))]
+    (attestation/canonicalize-message-roles
+     (reduce (fn [acc mid]
+               (conj acc [mid (get local-frozen-roles-map mid :gossip)]))
+             []
+             candidate-ids))))
+
+(defn- resolve-counterparty-frozen-ids
+  "Resolves counterparty frozen message IDs for transcript submission.
+   Enforces cryptographic verification of :counterparty-frozen-log.
+   Rejects submission if unauthenticated counterparty IDs are provided,
+   or if the signed log is invalid / mismatched.
+   Returns {:ok? true :ids ids} or {:ok? false}."
+  [event transcript state]
+  (let [has-raw? (or (contains? event :counterparty-frozen-ids)
+                     (contains? event :peer-frozen-ids))
+        epoch (:epoch transcript)
+        node-pub (:node-pubkey state)
+        pa (:peer-a transcript)
+        pb (:peer-b transcript)
+        expected-cp (if (= node-pub pb) pa pb)
+        cp-log (or (:counterparty-frozen-log event)
+                   (:peer-frozen-log event)
+                   (get-in state [:peer-frozen-logs [epoch expected-cp]]))]
+    (cond
+      (and has-raw? (nil? cp-log))
+      {:ok? false}
+
+      (some? cp-log)
+      (if (and (attestation/verify-frozen-log cp-log)
+               (= epoch (:epoch cp-log))
+               (if (contains? #{pa pb} node-pub)
+                 (= expected-cp (:peer cp-log))
+                 (contains? #{pa pb} (:peer cp-log))))
+        {:ok? true :ids (set (:frozen-ids cp-log))}
+        {:ok? false})
+
+      :else
+      {:ok? true :ids (or (get-in state [:frozen-epoch-messages epoch])
+                          (get-in state [:epoch-to-messages epoch])
+                          #{})})))
+
+(defn- handle-submit-transcript
+  "Handles bilateral transcript submission and dispute resolution.
+   Evaluates the transcript against the frozen epoch message set,
+   stages consensus receipt or updates standalone state and mesh weights."
+  [state event]
+  (let [raw (or (:transcript event) (:payload event) event)
+        transcript (if (record? raw)
+                     raw
+                     (try (attestation/map->EpochTranscript raw) (catch #?(:clj Exception :cljs :default) _ nil)))
+        event-sender (:sender event)
+        sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
+        pa (when transcript (:peer-a transcript))
+        pb (when transcript (:peer-b transcript))]
+    (if-not (and transcript
+                 (string? pa)
+                 (string? pb)
+                 (not= pa pb)
+                 (seq (:message-roles transcript))
+                 (or (nil? sender-hex) (contains? #{pa pb} sender-hex)))
+      {:state state :commands []}
+      (let [resolved-cp (resolve-counterparty-frozen-ids event transcript state)]
+        (if-not (:ok? resolved-cp)
+          {:state state :commands []}
+          (let [epoch (:epoch transcript)
+                local-frozen-ids (or (get-in state [:frozen-epoch-messages epoch])
+                                     (get-in state [:epoch-to-messages epoch])
+                                     #{})
+                node-pub (:node-pubkey state)
+                local-is-party? (contains? #{pa pb} node-pub)
+                dispute-res (if (and (attestation/mutually-signed? transcript)
+                                     (or (empty? local-frozen-ids) (not local-is-party?)))
+                              {:status :settled :credit #{pa pb} :strike nil}
+                              (let [counterparty-frozen-ids (:ids resolved-cp)
+                                    local-frozen-roles-map (or (get-in state [:frozen-epoch-message-roles epoch])
+                                                               (get-in state [:epoch-to-message-roles epoch])
+                                                               {})
+                                    auth-roles (derive-authoritative-roles local-frozen-ids local-frozen-roles-map)
+                                    frozen-log-roles (attestation/reconcile-message-roles
+                                                      local-frozen-ids
+                                                      counterparty-frozen-ids
+                                                      auth-roles)]
+                                (attestation/evaluate-transcript-dispute transcript frozen-log-roles)))
+                p1 (first (sort [pa pb]))
+                p2 (second (sort [pa pb]))
+                pair-tuple [epoch p1 p2]]
+            (if (contains? (or (:settled-transcript-pairs state) #{}) pair-tuple)
+              {:state state :commands []}
+              (case (:status dispute-res)
+                (:settled :half-signed-fault)
+                (if (consensus-mode? state)
+                  (let [rid (str "transcript:" epoch ":" p1 ":" p2 ":" (:digest transcript))
+                        expected-cp (if (= node-pub pb) pa pb)
+                        cp-log (or (:counterparty-frozen-log event)
+                                   (:peer-frozen-log event)
+                                   (get-in state [:peer-frozen-logs [epoch expected-cp]]))
+                        prover-log (or (:prover-frozen-log event)
+                                       (when-let [priv (or (:node-private-key state) (get-in state [:keypair :private]))]
+                                         (when (and (= node-pub pa) (seq local-frozen-ids))
+                                           (attestation/sign-frozen-log epoch node-pub local-frozen-ids priv))))
+                        rcpt {:receipt-id rid
+                              :type :transcript
+                              :epoch epoch
+                              :peer-a pa
+                              :peer-b pb
+                              :transcript (into {} transcript)
+                              :counterparty-frozen-log cp-log
+                              :prover-frozen-log prover-log}
+                        staged (stage-receipt state rcpt)]
+                    (if (:ok? staged)
+                      {:state (:state staged) :commands []}
+                      {:state state :commands []}))
+                  (let [strike-peer (:strike dispute-res)
+                        s1 (if strike-peer
+                             (update-in state [:fault-strikes strike-peer] (fnil inc 0))
+                             state)
+                        s2 (update s1 :settled-transcript-pairs (fnil conj #{}) pair-tuple)
+                        credited (:credit dispute-res)
+                        role-cnt (count (:message-roles transcript))
+                        s3 (update-attested-mesh-weights s2 epoch credited role-cnt)]
+                    {:state s3 :commands []}))
+                {:state state :commands []}))))))))
 
 (defn- handle-receive-transcript-sig
   "Handles incoming peer transcript signature or cosignature requests."
@@ -1438,10 +3684,10 @@
             (and (attestation/mutually-signed? tx)
                  (contains? #{(:peer-a tx) (:peer-b tx)} my-pub)
                  (contains? #{(:peer-a tx) (:peer-b tx)} sender))
-            (murmur/handle-submit-transcript state-with-log
-                                             {:type :submit-transcript
-                                              :transcript tx
-                                              :counterparty-frozen-log (get-in state-with-log [:peer-frozen-logs [ep sender]])})
+            (handle-submit-transcript state-with-log
+                                      {:type :submit-transcript
+                                       :transcript tx
+                                       :counterparty-frozen-log (get-in state-with-log [:peer-frozen-logs [ep sender]])})
 
             ;; Case 2: Half-signed transcript from sender to my-pub
             (and (attestation/half-signed? tx)
@@ -1454,7 +3700,7 @@
                   local-roles-map (or (get-in state-with-log [:frozen-epoch-message-roles ep])
                                       (get-in state-with-log [:epoch-to-message-roles ep])
                                       {})
-                  auth-roles (contagion/derive-authoritative-roles local-frozen-ids local-roles-map)
+                  auth-roles (derive-authoritative-roles local-frozen-ids local-roles-map)
                   cp-ids (if-let [l (get-in state-with-log [:peer-frozen-logs [ep sender]])]
                            (set (:frozen-ids l))
                            local-frozen-ids)
@@ -1463,10 +3709,10 @@
                 (and (seq reconciled-roles)
                      (attestation/verify-transcript-against-log tx reconciled-roles))
                 (let [cosigned (attestation/cosign-transcript tx my-priv)
-                      sub-res (murmur/handle-submit-transcript state-with-log
-                                                               {:type :submit-transcript
-                                                                :transcript cosigned
-                                                                :counterparty-frozen-log (get-in state-with-log [:peer-frozen-logs [ep sender]])})
+                      sub-res (handle-submit-transcript state-with-log
+                                                        {:type :submit-transcript
+                                                         :transcript cosigned
+                                                         :counterparty-frozen-log (get-in state-with-log [:peer-frozen-logs [ep sender]])})
                       reply-cmd {:type :send-transcript-sig
                                  :target sender
                                  :epoch ep
@@ -1494,6 +3740,69 @@
             :else
             {:state state-with-log :commands []}))))))
 
+(defn- handle-register-home-set
+  "Registers a home set of nodes for Callee B for an epoch.
+   Enforces fixed price p_B per (callee, epoch): mid-epoch re-registration
+   at a different price is rejected unless targeting a new epoch."
+  [state event]
+  (let [callee (:callee event)
+        event-sender (:sender event)
+        sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
+        callee-hex (when callee (if (string? callee) callee (basalt/bytes->hex callee)))]
+    (if-not (or (nil? sender-hex)
+                (= callee-hex sender-hex)
+                (principal/principal-equal? callee-hex sender-hex (:rotation-registry state)))
+      {:state state :commands []}
+      (let [current-epoch (or (:epoch event) (:epoch state) 0)
+            raw-candidates (or (:candidates event) [])
+            candidates (mapv (fn [c] (if (contains? c :node-id) (assoc c :node-id (rendezvous/normalize-home-node (:node-id c))) c)) raw-candidates)
+            p-b (or (:price event) (:p-b event) 0)
+            p-b-max (or (:price-max event) (:p-b-max event) p-b)
+            tuple [callee current-epoch]
+            existing (get-in state [:home-sets tuple])]
+        (if (and existing (some? (:price existing)) (not= (:price existing) p-b))
+          {:state state :commands []}
+          (let [reg-result (rendezvous/register-home-set candidates p-b p-b-max)]
+            (if (consensus-mode? state)
+              (let [rid (str "home-set:" callee ":" current-epoch)
+                    staged (stage-receipt state
+                                          {:receipt-id rid
+                                           :type :register-home-set
+                                           :callee callee
+                                           :epoch current-epoch
+                                           :candidates candidates
+                                           :price p-b
+                                           :price-max p-b-max})]
+                (if (:ok? staged)
+                  {:state (assoc-in (:state staged) [:home-sets tuple] reg-result)
+                   :commands (receipt-gossip-commands state staged)}
+                  {:state state
+                   :commands []}))
+              {:state (assoc-in state [:home-sets tuple] reg-result)
+               :commands []})))))))
+
+(defn- pending-tuple-voucher-max
+  [state tuple k]
+  (let [[callee home-node epoch] tuple
+        norm-tuple [callee (rendezvous/normalize-home-node home-node) epoch]]
+    (reduce (fn [mx r]
+              (if (and (= (:type r) :voucher)
+                       (= [(:callee r) (rendezvous/normalize-home-node (:home-node r)) (:epoch r)] norm-tuple))
+                (max mx (long (or (get r k) 0)))
+                mx))
+            0 (or (:pending-receipts state) []))))
+
+(defn- try-delivery-ack
+  [raw]
+  (when raw
+    (if (record? raw) raw (try (rendezvous/map->DeliveryAck raw) (catch #?(:clj Exception :cljs :default) _ nil)))))
+
+(defn- valid-voucher-home-set?
+  [home-set home-node seq-num debit]
+  (let [p (:price home-set)]
+    (and (some? home-set) (not= :rejected (:status home-set)) (node-in-home-set? home-node home-set)
+         (integer? p) (not (neg? (long p))) (= debit (* seq-num (long p))))))
+
 (defn- handle-receive-offer-header
   "Processes an incoming offer header, validating home set membership and
    sequence monotonicity, and appending the generated DeliveryAck to pending vouchers.
@@ -1509,14 +3818,14 @@
         expected-seq (inc last-seq)]
     (if (or (nil? home-set)
             (= :rejected (:status home-set))
-            (not (contagion/node-in-home-set? home-node home-set))
+            (not (node-in-home-set? home-node home-set))
             (not= seq-num expected-seq))
       {:state state :commands []}
       (let [price (:price home-set)
             cum-debit (* seq-num price)
-            callee-bal (if (contagion/consensus-mode? state)
-                         (+ (murmur/spendable-balance state callee)
-                            (contagion/pending-tuple-voucher-max state tuple :cumulative-debit))
+            callee-bal (if (consensus-mode? state)
+                         (+ (spendable-balance state callee)
+                            (pending-tuple-voucher-max state tuple :cumulative-debit))
                          (or (get-in state [:ledger callee :balance]) 0))]
         (if (< callee-bal cum-debit)
           {:state state :commands []}
@@ -1529,20 +3838,20 @@
                 res (rendezvous/process-offer-header offer-ctx)]
             (if (= :ok (:status res))
               (let [ack (:delivery-ack res)]
-                (if (contagion/consensus-mode? state)
+                (if (consensus-mode? state)
                   (let [rid (str "voucher:" callee ":" home-node ":" current-epoch ":" seq-num)
-                        staged (contagion/stage-receipt state
-                                                        {:receipt-id rid
-                                                         :type :voucher
-                                                         :callee callee
-                                                         :home-node home-node
-                                                         :epoch current-epoch
-                                                         :seq seq-num
-                                                         :cumulative-debit cum-debit
-                                                         :ack ack})]
+                        staged (stage-receipt state
+                                              {:receipt-id rid
+                                               :type :voucher
+                                               :callee callee
+                                               :home-node home-node
+                                               :epoch current-epoch
+                                               :seq seq-num
+                                               :cumulative-debit cum-debit
+                                               :ack ack})]
                     (if (:ok? staged)
                       {:state (assoc-in (:state staged) [:voucher-seqs tuple] seq-num)
-                       :commands (contagion/receipt-gossip-commands state staged)}
+                       :commands (receipt-gossip-commands state staged)}
                       {:state state
                        :commands []}))
                   {:state (-> state
@@ -1559,7 +3868,7 @@
   (let [raw-vouchers (or (:vouchers event) [])
         compacted (->> raw-vouchers
                        (keep (fn [raw]
-                               (when-let [ack (contagion/try-delivery-ack raw)]
+                               (when-let [ack (try-delivery-ack raw)]
                                  (when (rendezvous/verify-delivery-ack ack)
                                    (assoc ack :home-node (rendezvous/normalize-home-node (:home-node ack)))))))
                        (group-by (fn [ack] [(:callee ack) (rendezvous/normalize-home-node (:home-node ack)) (long (or (:epoch ack) 0))]))
@@ -1576,27 +3885,61 @@
                  debit (long (or (:cumulative-debit ack) 0))
                  tuple [callee home-node ack-epoch]
                  last-seq (let [b (long (get-in curr-st [:voucher-seqs tuple] 0))]
-                            (if (contagion/consensus-mode? curr-st) (max b (contagion/pending-tuple-voucher-max curr-st tuple :seq)) b))
+                            (if (consensus-mode? curr-st) (max b (pending-tuple-voucher-max curr-st tuple :seq)) b))
                  settled? (contains? (or (:settled-voucher-tuples curr-st) #{}) tuple)
-                 home-set-ok? (contagion/valid-voucher-home-set? (get-in curr-st [:home-sets [callee ack-epoch]]) home-node seq-num debit)
-                 balance-ok? (>= (if (contagion/consensus-mode? curr-st)
-                                   (+ (murmur/spendable-balance curr-st callee) (contagion/pending-tuple-voucher-max curr-st tuple :cumulative-debit))
+                 home-set-ok? (valid-voucher-home-set? (get-in curr-st [:home-sets [callee ack-epoch]]) home-node seq-num debit)
+                 balance-ok? (>= (if (consensus-mode? curr-st)
+                                   (+ (spendable-balance curr-st callee) (pending-tuple-voucher-max curr-st tuple :cumulative-debit))
                                    (or (get-in curr-st [:ledger callee :balance]) 0))
                                  debit)]
              (if (and (string? callee) (some? home-node) (>= ack-epoch 0) (pos? seq-num) (> seq-num last-seq)
                       (pos? debit) (not settled?) home-set-ok? balance-ok?)
-               (if (contagion/consensus-mode? curr-st)
-                 (let [staged (contagion/stage-receipt curr-st {:receipt-id (str "voucher:" callee ":" home-node ":" ack-epoch ":" seq-num)
-                                                                :type :voucher :callee callee :home-node home-node :epoch ack-epoch
-                                                                :seq seq-num :cumulative-debit debit :ack (into {} ack)})]
+               (if (consensus-mode? curr-st)
+                 (let [staged (stage-receipt curr-st {:receipt-id (str "voucher:" callee ":" home-node ":" ack-epoch ":" seq-num)
+                                                      :type :voucher :callee callee :home-node home-node :epoch ack-epoch
+                                                      :seq seq-num :cumulative-debit debit :ack (into {} ack)})]
                    (if (:ok? staged)
-                     [(:state staged) (into cmds (contagion/receipt-gossip-commands curr-st staged))]
+                     [(:state staged) (into cmds (receipt-gossip-commands curr-st staged))]
                      [curr-st cmds]))
                  [(-> curr-st (assoc-in [:voucher-seqs tuple] seq-num) (update :pending-vouchers (fnil conj []) ack)) cmds])
                [curr-st cmds])))
          [state []]
          compacted)]
     {:state final-state :commands gossip-cmds}))
+
+(defn- payer-write-authorized?
+  "Enforces BIP-032 §2.4 single-authoritative-account write semantics on non-transfer
+   ledger-debiting events (`:settle-intent`, `:lock-intent`).
+   - Rejects any retired `prev-id` in `(:rotation-registry state)`.
+   - When `payer-hex` is a rotated v1 Principal ID (`echp1...`), requires a valid
+     ML-DSA-65 `:principal-proof` over the canonical unsigned event bytes (`:context :tx`)
+     and verifies `sender-hex` (if present) resolves to `payer-hex`.
+   - For unrotated Ed25519 accounts, preserves `(or (nil? sender-hex) (= payer-hex sender-hex))`."
+  [state event payer-hex sender-hex]
+  (let [rot-reg (:rotation-registry state)
+        retired? (boolean (and rot-reg
+                               (string? payer-hex)
+                               (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex)))))
+        v1-payer? (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))]
+    (cond
+      retired? false
+      v1-payer? (let [pproof (or (:principal-proof event) (get event "principal_proof"))
+                      sender-matches? (or (nil? sender-hex)
+                                          (= payer-hex sender-hex)
+                                          (= payer-hex (resolve-ledger-id state sender-hex)))]
+                  (if (and sender-matches? (map? pproof))
+                    (let [ev-bytes (pqc-receipt-signing-bytes event)
+                          dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+                          ver (principal/verify-principal-proof payer-hex ev-bytes pproof dsa-prov
+                                                                {:context :tx :allow-v0? false})]
+                      (true? (:ok? ver)))
+                    false))
+      :else (or (nil? sender-hex)
+                (= payer-hex sender-hex)
+                (and (some? (or (:signature event) (get event "signature")))
+                     (verify-receipt-sig?
+                      (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                      payer-hex))))))
 
 (defn- handle-settle-intent
   "Handles an internal or external request to settle a payment intent with protocol take.
@@ -1612,11 +3955,11 @@
         sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
         payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
         raw-receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
-        receiver-hex (contagion/resolve-ledger-id state raw-receiver-hex)]
-    (if-not (contagion/payer-write-authorized? state event payer-hex sender-hex)
-      (contagion/reject-retired-or-noop state payer-hex :settle-intent)
-      (if (contagion/consensus-mode? state)
-        (let [payer-id (contagion/resolve-ledger-id state payer-hex)
+        receiver-hex (resolve-ledger-id state raw-receiver-hex)]
+    (if-not (payer-write-authorized? state event payer-hex sender-hex)
+      (reject-retired-or-noop state payer-hex :settle-intent)
+      (if (consensus-mode? state)
+        (let [payer-id (resolve-ledger-id state payer-hex)
               payer-acct (when payer-hex (get-in state [:ledger payer-hex]))]
           (if (and payer-hex
                    receiver-hex
@@ -1625,7 +3968,7 @@
                    (integer? amount)
                    (pos? amount)
                    payer-acct
-                   (>= (murmur/spendable-balance state payer-hex) amount))
+                   (>= (spendable-balance state payer-hex) amount))
             (let [rid (or (:receipt-id event)
                           (str "intent:" payer-hex ":" receiver-hex ":" amount ":" (or (:epoch state) 0) ":" (:receipt-seq state 0)))
                   pproof (or (:principal-proof event) (get event "principal_proof"))
@@ -1636,11 +3979,11 @@
                                 :amount amount}
                          (some? (:epoch event)) (assoc :epoch (:epoch event))
                          (map? pproof) (assoc :principal-proof pproof))]
-              (if (and (map? pproof) (not (contagion/receipt-sig-valid-or-exempt? state rcpt payer-hex)))
-                (contagion/reject-non-proof-pqc state :settle-intent :payer payer-hex)
-                (contagion/stage-and-gossip state rcpt)))
+              (if (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
+                (reject-non-proof-pqc state :settle-intent :payer payer-hex)
+                (stage-and-gossip state rcpt)))
             {:state state :commands []}))
-        (let [payer-id (contagion/resolve-ledger-id state payer-hex)
+        (let [payer-id (resolve-ledger-id state payer-hex)
               payer-acct (when payer-hex (get-in state [:ledger payer-hex]))
               payer-bal (or (:balance payer-acct) 0)]
           (if (and payer-hex
@@ -1651,7 +3994,7 @@
                    (pos? amount)
                    payer-acct
                    (>= payer-bal amount))
-            {:state (contagion/apply-settle-intent-state state payer-hex receiver-hex amount (or (:epoch event) (:epoch state) 0) false)
+            {:state (apply-settle-intent-state state payer-hex receiver-hex amount (or (:epoch event) (:epoch state) 0) false)
              :commands []}
             {:state state :commands []}))))))
 
@@ -1670,7 +4013,7 @@
           deliverable-hash (:deliverable-hash event)
           puzzle-hash (:puzzle-hash event)
           effective-d-hash (or deliverable-hash puzzle-hash)
-          current-epoch (long (if (and (contagion/consensus-mode? state) (pos? (long (or (:epoch state) 0))))
+          current-epoch (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
                                 (:epoch state)
                                 (or (:epoch event) (:epoch state) 0)))
           created-epoch (long (or (:created-epoch event) current-epoch))
@@ -1680,8 +4023,8 @@
           sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
           payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
           raw-receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
-          receiver-hex (contagion/resolve-ledger-id state raw-receiver-hex)
-          bounty-opts (contagion/lock-intent-bounty-opts state event)
+          receiver-hex (resolve-ledger-id state raw-receiver-hex)
+          bounty-opts (lock-intent-bounty-opts state event)
           escrow-id (or (:escrow-id event)
                         (when (and payer-hex receiver-hex (integer? amount) (pos? amount)
                                    effective-d-hash (escrow/valid-deliverable-hash? effective-d-hash)
@@ -1689,8 +4032,8 @@
                           (escrow/compute-escrow-id payer-hex receiver-hex amount effective-d-hash created-epoch expires-epoch nonce)))
           already-exists? (or (cell-shadow/get-escrow state escrow-id)
                               (contains? (or (:settled-escrow-ids state) #{}) escrow-id))]
-      (if-not (contagion/payer-write-authorized? state event payer-hex sender-hex)
-        (contagion/reject-retired-or-noop state payer-hex :lock-intent)
+      (if-not (payer-write-authorized? state event payer-hex sender-hex)
+        (reject-retired-or-noop state payer-hex :lock-intent)
         (cond
           (not (:ok? bounty-opts))
           {:state (fx/record-diag state :invalid-bounty-escrow-lock)
@@ -1706,9 +4049,9 @@
               already-exists?)
           {:state state :commands []}
 
-          (contagion/consensus-mode? state)
+          (consensus-mode? state)
           (let [payer-acct (get-in state [:ledger payer-hex])]
-            (if (and payer-acct (>= (murmur/spendable-balance state payer-hex) amount))
+            (if (and payer-acct (>= (spendable-balance state payer-hex) amount))
               (let [rid (or (:receipt-id event) (str "lock:" escrow-id))
                     pproof (or (:principal-proof event) (get event "principal_proof"))
                     sig (or (:signature event) (get event "signature"))
@@ -1723,16 +4066,16 @@
                            (some? sig) (assoc :signature sig)
                            (map? pproof) (assoc :principal-proof pproof))]
                 (if (and (or (map? pproof) (some? sig))
-                         (not (contagion/receipt-sig-valid-or-exempt? state rcpt payer-hex)))
-                  (contagion/reject-non-proof-pqc state :lock-intent :payer payer-hex)
-                  (contagion/stage-and-gossip state rcpt)))
+                         (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
+                  (reject-non-proof-pqc state :lock-intent :payer payer-hex)
+                  (stage-and-gossip state rcpt)))
               {:state state :commands []}))
 
           :else
           (let [payer-acct (get-in state [:ledger payer-hex])
                 payer-bal (or (:balance payer-acct) 0)]
             (if (and payer-acct (>= payer-bal amount))
-              (let [lr (contagion/apply-escrow-lock-state state escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
+              (let [lr (apply-escrow-lock-state state escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
                 (if (:ok? lr)
                   {:state (:state lr) :commands []}
                   {:state (fx/record-diag state :cell-cutover-rejected)
@@ -1745,19 +4088,19 @@
   (if-not (or (nil? (:epoch event)) (integer? (:epoch event)))
     {:state state :commands []}
     (let [escrow-id (:escrow-id event)
-          escrow (contagion/find-live-or-pending-escrow state escrow-id)
+          escrow (find-live-or-pending-escrow state escrow-id)
           preimage (:preimage event)
           payer-sig (:payer-signature event)
           puzzle-src (:puzzle-source event)
-          current-epoch (long (if (and (contagion/consensus-mode? state) (pos? (long (or (:epoch state) 0))))
+          current-epoch (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
                                 (:epoch state)
                                 (or (:epoch event) (:epoch state) 0)))]
       (if-not (and escrow (= :locked (:status escrow)))
         {:state (fx/record-diag state :release-intent-escrow-not-found)
          :commands [{:fx/type :fx/diagnose :reason :release-intent-escrow-not-found :escrow-id escrow-id}]}
         (let [{:keys [amount tb-res replay-ok? eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth? solution sender-hex]}
-              (murmur/eval-escrow-release-auth state escrow escrow-id event current-epoch :event
-                                               #(contagion/payer-write-authorized? state event %1 %2))]
+              (eval-escrow-release-auth state escrow escrow-id event current-epoch :event
+                                        #(payer-write-authorized? state event %1 %2))]
           (cond
             (not replay-ok?)
             {:state (fx/record-diag state :bounty-escrow-replay-rejected)
@@ -1774,7 +4117,7 @@
                           (assoc-in [:diagnostics :last-puzzle-error] (:error puzzle-res))))
              :commands []}
 
-            (contagion/consensus-mode? state)
+            (consensus-mode? state)
             (let [pending-receipts (or (:pending-receipts state) [])
                   conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "refund:" escrow-id))
                                    (some (fn [r] (and (= (:type r) :refund-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
@@ -1786,7 +4129,7 @@
                       rcpt (cond-> {:receipt-id rid
                                     :type :release-intent
                                     :escrow-id escrow-id
-                                    :sender (if (map? pproof) (contagion/resolve-ledger-id state sender-hex) sender-hex)}
+                                    :sender (if (map? pproof) (resolve-ledger-id state sender-hex) sender-hex)}
                              (contains? event :bounty-id) (assoc :bounty-id (:bounty-id event))
                              (some? preimage) (assoc :preimage preimage)
                              (some? payer-sig) (assoc :payer-signature payer-sig)
@@ -1795,17 +4138,75 @@
                              (some? (:epoch event)) (assoc :epoch (:epoch event))
                              (map? pproof) (assoc :principal-proof pproof))]
                   (if (and (map? pproof)
-                           (not (contagion/receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
-                    (contagion/reject-non-proof-pqc state :release-intent :sender (:sender rcpt))
-                    (contagion/stage-and-gossip state rcpt)))))
+                           (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
+                    (reject-non-proof-pqc state :release-intent :sender (:sender rcpt))
+                    (stage-and-gossip state rcpt)))))
 
             :else
             (let [max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
-                  rel (murmur/apply-escrow-release-state state escrow escrow-id amount eff-take-bps current-epoch max-tracked puzzle-auth? puzzle-res)]
+                  rel (apply-escrow-release-state state escrow escrow-id amount eff-take-bps current-epoch max-tracked puzzle-auth? puzzle-res)]
               (if (:ok? rel)
                 {:state (:state rel) :commands []}
-                {:state (contagion/fail-rcpt state (:error rel))
+                {:state (fail-rcpt state (:error rel))
                  :commands [{:fx/type :fx/diagnose :reason (:error rel) :escrow-id escrow-id}]}))))))))
+
+(defn- handle-refund-intent
+  "Handles request to refund escrowed funds on timeout or receiver voluntary refund."
+  [state event]
+  (if-not (or (nil? (:epoch event)) (integer? (:epoch event)))
+    {:state state :commands []}
+    (let [escrow-id (:escrow-id event)
+          escrow (cell-shadow/get-escrow state escrow-id)
+          event-sender (:sender event)
+          sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
+          current-epoch (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
+                                (:epoch state)
+                                (or (:epoch event) (:epoch state) 0)))]
+      (if-not (and escrow (= :locked (:status escrow)))
+        {:state state :commands []}
+        (let [payer (:payer escrow)
+              receiver (:receiver escrow)
+              payer-id (resolve-ledger-id state payer)
+              receiver-id (resolve-ledger-id state receiver)
+              sender-id (resolve-ledger-id state sender-hex)
+              expires-epoch (long (or (:expires-epoch escrow) 0))
+              amount (long (:amount escrow))
+              sender-v1? (and (string? sender-id) (string/starts-with? sender-id "echp1"))
+              sender-auth-ok? (if (and sender-v1? (some? sender-hex))
+                                (payer-write-authorized? state event sender-id sender-hex)
+                                true)
+              timeout? (and (integer? (:expires-epoch escrow))
+                            (or (> current-epoch expires-epoch)
+                                (and (zero? expires-epoch) (>= current-epoch 0)))
+                            (or (nil? sender-hex)
+                                (and (contains? #{payer-id receiver-id} sender-id) sender-auth-ok?)))
+              receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id) sender-auth-ok?)]
+          (if-not (or timeout? receiver-voluntary?)
+            {:state state :commands []}
+            (if (consensus-mode? state)
+              (let [pending-receipts (or (:pending-receipts state) [])
+                    conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "release:" escrow-id))
+                                     (some (fn [r] (and (= (:type r) :release-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
+                (if conflicting?
+                  {:state (fx/record-diag state :conflicting-escrow-intent)
+                   :commands []}
+                  (let [rid (or (:receipt-id event) (str "refund:" escrow-id))
+                        pproof (or (:principal-proof event) (get event "principal_proof"))
+                        rcpt (cond-> {:receipt-id rid
+                                      :type :refund-intent
+                                      :escrow-id escrow-id
+                                      :sender (if (map? pproof) sender-id sender-hex)}
+                               (some? (:epoch event)) (assoc :epoch (:epoch event))
+                               (map? pproof) (assoc :principal-proof pproof))]
+                    (if (and (map? pproof)
+                             (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
+                      (reject-non-proof-pqc state :refund-intent :sender (:sender rcpt))
+                      (stage-and-gossip state rcpt)))))
+              (let [rr (apply-escrow-refund-state state escrow-id payer amount current-epoch
+                                                  (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
+                (if (:ok? rr)
+                  {:state (:state rr) :commands []}
+                  (diag-reject state (or (:diag-code rr) :cell-consume-failed) {:escrow-id escrow-id :error (:error rr)}))))))))))
 
 (defn handle-reconfigure-membership
   "Handles a treasury-authorized :reconfigure-membership intent.
@@ -1823,7 +4224,7 @@
                    (get-in state [:config :treasury-privkey]))
         sig (or (:signature raw-rcpt)
                 (when (and t-priv (seq vals-coll) (seq mesh-map))
-                  (contagion/sign-reconfigure-membership t-priv rid eff-ep vals-coll mesh-map)))
+                  (sign-reconfigure-membership t-priv rid eff-ep vals-coll mesh-map)))
         rcpt (cond-> {:receipt-id rid
                       :type :reconfigure-membership
                       :effective-epoch eff-ep
@@ -1832,13 +4233,13 @@
                       :signature sig}
                (seq (:new-peers-map raw-rcpt))
                (assoc :new-peers-map (:new-peers-map raw-rcpt)))]
-    (if-not (murmur/verify-reconfigure-membership? state rcpt)
-      (contagion/diag-reject state :invalid-reconfigure-membership-rejected {:receipt-id rid})
-      (if (contagion/consensus-mode? state)
-        (contagion/stage-and-gossip state rcpt)
+    (if-not (verify-reconfigure-membership? state rcpt)
+      (diag-reject state :invalid-reconfigure-membership-rejected {:receipt-id rid})
+      (if (consensus-mode? state)
+        (stage-and-gossip state rcpt)
         (let [next-peers (select-keys (merge (or (:peers-map state) {}) (or (:new-peers-map rcpt) {}))
                                       (set/union (set vals-coll) (set (keys mesh-map))))]
-          {:state (update-in (contagion/apply-membership-maps state vals-coll mesh-map next-peers)
+          {:state (update-in (apply-membership-maps state vals-coll mesh-map next-peers)
                              [:diagnostics :membership-reconfigured] (fnil inc 0))
            :commands []})))))
 
@@ -1848,7 +4249,7 @@
   [state receipt]
   (let [cur-ep (long (or (:epoch state) 0))
         r-ep (when-let [e (:epoch receipt)] (long e))
-        stale? (and r-ep (> (- cur-ep r-ep) contagion/max-receipt-age-epochs))]
+        stale? (and r-ep (> (- cur-ep r-ep) max-receipt-age-epochs))]
     (and (not stale?)
          (map? receipt)
          (string? (:receipt-id receipt))
@@ -1863,7 +4264,7 @@
                  existing (get-in state [:home-sets [callee ep]])]
              (and (string? callee)
                   (not (string/blank? callee))
-                  (contagion/receipt-sig-valid-or-exempt? state receipt callee)
+                  (receipt-sig-valid-or-exempt? state receipt callee)
                   (integer? ep)
                   (>= (long ep) 0)
                   (integer? p-b)
@@ -1881,55 +4282,55 @@
                  gossip-burn? (string/starts-with? (str (:receipt-id receipt)) "gossip-burn:")
                  max-gossip-burn (long (or (get-in state [:config :max-gossip-signaling-burn])
                                            (max (* 10 floor) 1000)))
-                 ledger-id (contagion/resolve-ledger-id state sender)]
+                 ledger-id (resolve-ledger-id state sender)]
              (and (string? sender)
-                  (contagion/receipt-sig-valid-or-exempt? state receipt sender)
+                  (receipt-sig-valid-or-exempt? state receipt sender)
                   (integer? amt)
                   (>= (long amt) floor)
                   (or (not gossip-burn?) (<= (long amt) max-gossip-burn))
                   (some? (get-in state [:ledger ledger-id]))
-                  (>= (murmur/spendable-balance state ledger-id) (long amt))))
+                  (>= (spendable-balance state ledger-id) (long amt))))
 
            :transfer
            (if-let [pb (:payload-bytes receipt)]
-             (some? (murmur/apply-transfer-payload-to-ledger (projected-ledger state) (fressian/to-byte-array pb) (contagion/transfer-validation-opts state)))
+             (some? (apply-transfer-payload-to-ledger (projected-ledger state) (fressian/to-byte-array pb) (transfer-validation-opts state)))
              false)
 
            :settle-intent
            (let [payer (:payer receipt)
                  receiver (:receiver receipt)
-                 payer-id (contagion/resolve-ledger-id state payer)
-                 receiver-id (contagion/resolve-ledger-id state receiver)
+                 payer-id (resolve-ledger-id state payer)
+                 receiver-id (resolve-ledger-id state receiver)
                  amt (:amount receipt)]
              (and (string? payer)
-                  (contagion/receipt-sig-valid-or-exempt? state receipt payer)
+                  (receipt-sig-valid-or-exempt? state receipt payer)
                   (string? receiver)
                   (not= payer receiver)
                   (not= payer-id receiver-id)
                   (integer? amt)
                   (pos? (long amt))
                   (some? (get-in state [:ledger payer]))
-                  (>= (murmur/spendable-balance state payer) (long amt))))
+                  (>= (spendable-balance state payer) (long amt))))
 
            :lock-intent
            (let [escrow-id (:escrow-id receipt)
                  payer (:payer receipt)
                  receiver (:receiver receipt)
-                 payer-id (contagion/resolve-ledger-id state payer)
-                 receiver-id (contagion/resolve-ledger-id state receiver)
+                 payer-id (resolve-ledger-id state payer)
+                 receiver-id (resolve-ledger-id state receiver)
                  amt (:amount receipt)
                  d-hash (or (:deliverable-hash receipt) (:puzzle-hash receipt))
                  created-ep (:created-epoch receipt)
                  expires-ep (:expires-epoch receipt)
                  already? (or (cell-shadow/get-escrow state escrow-id)
                               (contains? (or (:settled-escrow-ids state) #{}) escrow-id))
-                 bounty-opts (contagion/lock-intent-bounty-opts state receipt)]
+                 bounty-opts (lock-intent-bounty-opts state receipt)]
              (and (string? escrow-id)
                   (not (string/blank? escrow-id))
                   (not already?)
                   (:ok? bounty-opts)
                   (string? payer)
-                  (contagion/receipt-sig-valid-or-exempt? state receipt payer)
+                  (receipt-sig-valid-or-exempt? state receipt payer)
                   (string? receiver)
                   (not= payer receiver)
                   (not= payer-id receiver-id)
@@ -1941,32 +4342,32 @@
                   (> (long expires-ep) (long created-ep))
                   (<= (- (long expires-ep) (long created-ep)) 168)
                   (some? (get-in state [:ledger payer]))
-                  (>= (murmur/spendable-balance state payer) (long amt))))
+                  (>= (spendable-balance state payer) (long amt))))
 
            :release-intent
            (let [escrow-id (:escrow-id receipt)
-                 escrow (contagion/find-live-or-pending-escrow state escrow-id)
+                 escrow (find-live-or-pending-escrow state escrow-id)
                  current-ep (long (or (:epoch state) 0))]
              (if-not (and escrow (= :locked (:status escrow)))
                false
                (let [{:keys [puzzle-auth? payer-auth? preimage-auth?]}
-                     (murmur/eval-escrow-release-auth state escrow escrow-id receipt current-ep :gossip
-                                                      (fn [pid _] (contagion/receipt-sig-valid-or-exempt? state receipt pid)))]
+                     (eval-escrow-release-auth state escrow escrow-id receipt current-ep :gossip
+                                               (fn [pid _] (receipt-sig-valid-or-exempt? state receipt pid)))]
                  (boolean (or payer-auth? preimage-auth? puzzle-auth?)))))
 
            :refund-intent
            (let [escrow-id (:escrow-id receipt)
-                 escrow (contagion/find-live-or-pending-escrow state escrow-id)
+                 escrow (find-live-or-pending-escrow state escrow-id)
                  current-ep (long (or (:epoch state) 0))
                  sender (:sender receipt)]
              (if-not (and escrow (= :locked (:status escrow)))
                false
-               (let [payer-id (contagion/resolve-ledger-id state (:payer escrow))
-                     receiver-id (contagion/resolve-ledger-id state (:receiver escrow))
-                     sender-id (contagion/resolve-ledger-id state sender)
+               (let [payer-id (resolve-ledger-id state (:payer escrow))
+                     receiver-id (resolve-ledger-id state (:receiver escrow))
+                     sender-id (resolve-ledger-id state sender)
                      sender-v1? (and (string? sender-id) (string/starts-with? sender-id "echp1"))
                      sender-auth-ok? (if (and sender-v1? (some? sender))
-                                       (contagion/receipt-sig-valid-or-exempt? state receipt sender-id)
+                                       (receipt-sig-valid-or-exempt? state receipt sender-id)
                                        true)
                      expires-ep (long (or (:expires-epoch escrow) 0))]
                  (boolean (or (and (integer? (:expires-epoch escrow))
@@ -1975,12 +4376,12 @@
                               (and (some? sender) (= sender-id receiver-id) sender-auth-ok?))))))
 
            :voucher
-           (boolean (when-let [ack (contagion/try-delivery-ack (:ack receipt))] (rendezvous/verify-delivery-ack ack)))
+           (boolean (when-let [ack (try-delivery-ack (:ack receipt))] (rendezvous/verify-delivery-ack ack)))
 
            :bounty-create
            (let [bounty-id (:bounty-id receipt)
                  m-pub (or (:maintainer-pubkey receipt) (:payer receipt))
-                 m-id (contagion/canonical-bounty-party-id state m-pub)
+                 m-id (canonical-bounty-party-id state m-pub)
                  gross (long (or (:gross-amount receipt) (:amount receipt) 0))
                  take-bps (long (or (:take-bps receipt) 50))
                  builder-bps (long (or (:builder-bps receipt) 8450))]
@@ -1992,9 +4393,9 @@
                   (>= take-bps 0)
                   (>= builder-bps 0)
                   (<= (+ take-bps builder-bps) 10000)
-                  (contagion/receipt-sig-valid-or-exempt? state receipt m-id)
+                  (receipt-sig-valid-or-exempt? state receipt m-id)
                   (some? (get-in state [:ledger m-id]))
-                  (>= (murmur/spendable-balance state m-id) gross)))
+                  (>= (spendable-balance state m-id) gross)))
 
            :bounty-settle
            (let [bounty-id (:bounty-id receipt)
@@ -2002,14 +4403,14 @@
                  builder (:builder-pubkey receipt)
                  auditor (:auditor-pubkey receipt)
                  claim (:claim receipt)
-                 m-id (contagion/canonical-bounty-party-id state m-pub)
-                 b-id (contagion/canonical-bounty-party-id state builder)
-                 a-id (contagion/canonical-bounty-party-id state auditor)
+                 m-id (canonical-bounty-party-id state m-pub)
+                 b-id (canonical-bounty-party-id state builder)
+                 a-id (canonical-bounty-party-id state auditor)
                  b-escrow (when (string? bounty-id) (cell-shadow/get-bounty state bounty-id))
-                 escrow-m-id (when b-escrow (contagion/canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
-                 m-als (when m-id (contagion/bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
-                 b-als (when b-id (contagion/bounty-role-aliases state builder (get-in claim [:builder :pubkey])))
-                 a-als (when a-id (contagion/bounty-role-aliases state auditor (get-in claim [:auditor :pubkey])))]
+                 escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
+                 m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
+                 b-als (when b-id (bounty-role-aliases state builder (get-in claim [:builder :pubkey])))
+                 a-als (when a-id (bounty-role-aliases state auditor (get-in claim [:auditor :pubkey])))]
              (and (string? bounty-id)
                   (not (string/blank? bounty-id))
                   (string? m-pub)
@@ -2028,7 +4429,7 @@
                            (some? escrow-m-id)
                            (= m-id escrow-m-id)))
                   (map? claim)
-                  (contagion/receipt-sig-valid-or-exempt? state receipt m-id)))
+                  (receipt-sig-valid-or-exempt? state receipt m-id)))
 
            (:htlc-lock :htlc-claim :htlc-refund)
            (let [t (:type receipt)
@@ -2036,30 +4437,30 @@
                              :htlc-claim (or (:caller receipt) (:sender receipt)) nil)]
              (boolean
               (and (or (= :htlc-refund t)
-                       (and (string? actor) (contagion/receipt-sig-valid-or-exempt? state receipt actor)))
+                       (and (string? actor) (receipt-sig-valid-or-exempt? state receipt actor)))
                    (or (not= :htlc-lock t) (not= :ECHO (or (:asset-id receipt) :ECHO))
-                       (>= (murmur/spendable-balance state (contagion/resolve-ledger-id state actor))
+                       (>= (spendable-balance state (resolve-ledger-id state actor))
                            (long (or (:amount receipt) 0))))
-                   (:ok? (contagion/htlc-apply-tx state receipt cur-ep)))))
+                   (:ok? (htlc-apply-tx state receipt cur-ep)))))
 
            :vault-create
-           (boolean (:ok? (vault/create-vault (contagion/with-state-network-uri state) receipt)))
+           (boolean (:ok? (vault/create-vault (with-state-network-uri state) receipt)))
 
            :vault-spend
-           (boolean (:ok? (vault/spend-vault (contagion/with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/spend-vault (with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
 
            :vault-spend-dac-issue
-           (boolean (:ok? (vault/issue-vault-spend-dac (contagion/with-state-network-uri state) (assoc receipt :issued-epoch (or (:issued-epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/issue-vault-spend-dac (with-state-network-uri state) (assoc receipt :issued-epoch (or (:issued-epoch receipt) cur-ep)))))
 
            :vault-spend-dac-spend
-           (boolean (:ok? (vault/spend-via-vault-dac (contagion/with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/spend-via-vault-dac (with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
 
            :vault-spend-dac-revoke
-           (boolean (:ok? (vault/revoke-vault-spend-dac (contagion/with-state-network-uri state) receipt)))
+           (boolean (:ok? (vault/revoke-vault-spend-dac (with-state-network-uri state) receipt)))
 
            :register-entity-descriptor
            (let [desc (:descriptor receipt)
-                 c-ctx (contagion/block-circle-ctx state state)]
+                 c-ctx (block-circle-ctx state state)]
              (if (= :directory/encrypted-entity-envelope (:bitecho/type desc))
                (boolean (:ok? (circle/verify-encrypted-entity-envelope
                                desc (assoc c-ctx :prev-descriptor (when-let [bp (:blinded-path desc)] (get-in state [:entity-descriptors bp]))))))
@@ -2067,27 +4468,27 @@
                                desc (assoc c-ctx :prev-descriptor (when-let [p (:path desc)] (get-in state [:entity-descriptors p]))))))))
 
            :dissolve-circle
-           (boolean (:ok? (circle/dissolve-circle state receipt (select-keys (contagion/block-circle-ctx state state) [:advisory-twin-pubkeys :require-pqc-identity?]))))
+           (boolean (:ok? (circle/dissolve-circle state receipt (select-keys (block-circle-ctx state state) [:advisory-twin-pubkeys :require-pqc-identity?]))))
 
            :initiate-recovery
            (let [desc (get-in state [:entity-descriptors (:path receipt)])]
              (boolean (and desc (:ok? (circle/initiate-recovery desc (assoc receipt :current-epoch cur-ep
-                                                                            :require-pqc-identity? (:require-pqc-identity? (contagion/block-circle-ctx state state))))))))
+                                                                            :require-pqc-identity? (:require-pqc-identity? (block-circle-ctx state state))))))))
 
            :cancel-recovery
            (let [desc (get-in state [:entity-descriptors (:path receipt)])
                  pending (get-in state [:pending-recoveries (:path receipt)])]
              (boolean (and desc pending
                            (:ok? (circle/cancel-recovery desc pending
-                                                         (assoc (select-keys (contagion/block-circle-ctx state state) [:advisory-twin-pubkeys :require-pqc-identity?])
+                                                         (assoc (select-keys (block-circle-ctx state state) [:advisory-twin-pubkeys :require-pqc-identity?])
                                                                 :owner-signatures (:owner-signatures receipt)))))))
 
            :register-advisory-twin
            (let [pk (circle/normalize-spki-pubkey (:pubkey receipt))]
-             (boolean (and pk (contagion/receipt-sig-valid-or-exempt? state receipt pk))))
+             (boolean (and pk (receipt-sig-valid-or-exempt? state receipt pk))))
 
            :rotate-validator-set
-           (let [c-ctx (contagion/block-circle-ctx state state)]
+           (let [c-ctx (block-circle-ctx state state)]
              (boolean (:ok? (principal/verify-validator-set-descriptor
                              (:descriptor receipt)
                              (assoc c-ctx
@@ -2098,14 +4499,14 @@
            :cold-root-recovery
            (boolean (:ok? (circle/apply-cold-root-recovery
                            state (:bundle receipt)
-                           (assoc (contagion/block-circle-ctx state state)
+                           (assoc (block-circle-ctx state state)
                                   :root-owner-multisig (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))))))
 
            :reconfigure-membership
-           (murmur/verify-reconfigure-membership? state receipt)
+           (verify-reconfigure-membership? state receipt)
 
            :principal-rotate
-           (boolean (:ok? (murmur/apply-principal-rotation state (:record receipt))))
+           (boolean (:ok? (apply-principal-rotation state (:record receipt))))
 
            :config-pointer-stage
            (boolean (:ok? (deploy/stage-config-pointer state (:pointer receipt) {:bft? true})))
@@ -2153,10 +4554,10 @@
           (string/blank? rid)
           (>= (count (or (:pending-receipts state) [])) max-cap)
           (not (validate-gossiped-receipt? state receipt)))
-      (contagion/diag-reject state :unverified-gossip-receipt-rejected {:sender sender-hex :receipt-id rid})
+      (diag-reject state :unverified-gossip-receipt-rejected {:sender sender-hex :receipt-id rid})
 
       :else
-      (let [staged (contagion/stage-receipt state receipt)
+      (let [staged (stage-receipt state receipt)
             next-state (if (and (:ok? staged) (= :register-home-set (:type receipt)))
                          (let [cands (mapv (fn [c]
                                              (if (contains? c :node-id)
@@ -2170,10 +4571,166 @@
                          (:state staged))]
         {:state next-state :commands []}))))
 
+(defn- extract-defaulted-fields
+  [m map-ks long-ks set-ks]
+  (merge (into {} (map (fn [k] [k (or (get m k) {})])) map-ks)
+         (into {} (map (fn [k] [k (long (or (get m k) 0))])) long-ks)
+         (into {} (map (fn [k] [k (set (or (get m k) #{}))])) set-ks)))
+
+(defn- extract-v1-checkpoint-fields
+  [m]
+  (extract-defaulted-fields
+   m
+   [:escrows :bounty-escrows :vaults :validator-set-history :home-sets :voucher-seqs
+    :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint]
+   [:total-minted :mint-dust :unclaimed-mint :total-burned :sunset-custody-burned]
+   [:settled-voucher-tuples :minted-epochs]))
+
+(defn- extract-v2-checkpoint-fields
+  [m]
+  (cond-> (assoc (extract-defaulted-fields
+                  m
+                  [:vault-spend-dacs :cells :cell-nullifiers :rev-by-origin]
+                  [:root-unallocated]
+                  [:chartered-vaults :settled-escrow-ids])
+                 :rollup-ledger (or (:rollup-ledger m) {:escrows {} :channels {}}))
+    (some? (:fee-scale-bps m)) (assoc :fee-scale-bps (long (:fee-scale-bps m)))
+    (map? (:treasury m)) (assoc :treasury (:treasury m))))
+
+(defn- extract-v3-checkpoint-fields
+  [m]
+  (-> (merge (dissoc (extract-v1-checkpoint-fields m) :escrows :bounty-escrows :vaults)
+             (extract-v2-checkpoint-fields m))
+      (update :rollup-ledger dissoc :escrows)
+      (assoc :durable {:bridge/htlc (dissoc (or (get-in m [:durable :bridge/htlc]) {}) :htlcs)})))
+
+(def compute-checkpoint-state-digest
+  "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields
+   (Schema v1 & Schema v2; alias for `deploy/compute-checkpoint-state-digest`)."
+  deploy/compute-checkpoint-state-digest)
+
+(defn checkpoint-signing-bytes
+  "Returns canonical Fressian bytes for a validator checkpoint attestation."
+  [finalized-epoch latest-finalized-block-hash state-digest]
+  (fressian/encode-canonical
+   ["bitecho-state-checkpoint-v1"
+    (long finalized-epoch)
+    (str latest-finalized-block-hash)
+    (str state-digest)]))
+
+(defn sign-checkpoint-attestation
+  "Signs a checkpoint attestation over [\"bitecho-state-checkpoint-v1\" finalized-epoch latest-finalized-block-hash state-digest].
+   4-arity returns the hex signature string; 5-arity returns the attestation map."
+  ([privkey finalized-epoch latest-finalized-block-hash state-digest]
+   (let [priv-bytes (cond
+                      (fressian/bytes? privkey) privkey
+                      (string? privkey) (fressian/hex->bytes privkey)
+                      :else (fressian/to-byte-array privkey))
+         msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)]
+     (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
+  ([privkey validator-pubkey finalized-epoch latest-finalized-block-hash state-digest]
+   {:validator (str validator-pubkey)
+    :finalized-epoch (long finalized-epoch)
+    :block-hash (str latest-finalized-block-hash)
+    :state-digest (str state-digest)
+    :signature (sign-checkpoint-attestation privkey finalized-epoch latest-finalized-block-hash state-digest)}))
+
+(defn sign-checkpoint-attestation-principal
+  "Step 2b: Signs a checkpoint attestation with BOTH classical Ed25519 (`:signature`, rolling-upgrade
+   compatible) AND ML-DSA-65 `:principal-proof` (under `:context :vote`, bound to `:validator-keys`)."
+  [privkey validator-pubkey mldsa65-keypair finalized-epoch latest-finalized-block-hash state-digest]
+  (let [base (sign-checkpoint-attestation privkey validator-pubkey finalized-epoch latest-finalized-block-hash state-digest)
+        msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)]
+    (if (and (map? mldsa65-keypair)
+             (fressian/bytes? (:public-key mldsa65-keypair))
+             (fressian/bytes? (:private-key mldsa65-keypair)))
+      (let [pres (principal/sign-principal-proof
+                  {:signer-alg :mldsa65
+                   :signer-pk (:public-key mldsa65-keypair)
+                   :signer-sk (:private-key mldsa65-keypair)
+                   :context :vote}
+                  msg-bytes)]
+        (if (:ok? pres)
+          (cond-> (assoc base :principal-proof (:proof pres))
+            (:principal-id mldsa65-keypair) (assoc :principal-id (:principal-id mldsa65-keypair)))
+          base))
+      base)))
+
+(defn sign-checkpoint-attestation-hybrid
+  "BIP-047 Phase 2C: Signs a checkpoint attestation with BOTH Ed25519 (`:signature`, N+1 compatible)
+   and ML-DSA-65 (`:sig-alg :hybrid-ed25519-mldsa65`, `:mldsa65-sig`, `:mldsa65-pk`, `:mldsa65-pk-sig`)
+   using an `IHybridKeyProvider`."
+  [hybrid-provider validator-pubkey finalized-epoch latest-finalized-block-hash state-digest]
+  (let [msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)
+        hyb-sig (kp/sign-hybrid hybrid-provider msg-bytes)
+        hyb-pk (kp/hybrid-public-key hybrid-provider)
+        _ (when-not (:ok? hyb-sig)
+            (throw (ex-info "Hybrid checkpoint attestation signing failed" hyb-sig)))
+        ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
+        dsa-pk-hex (string/lower-case (basalt/bytes->hex (:mldsa65-pk hyb-pk)))
+        bind-sig-hex (string/lower-case (basalt/bytes->hex (kp/sign hybrid-provider
+                                                                    (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+    {:validator (str validator-pubkey)
+     :finalized-epoch (long finalized-epoch)
+     :block-hash (str latest-finalized-block-hash)
+     :state-digest (str state-digest)
+     :signature (string/lower-case (basalt/bytes->hex (:ed25519-sig hyb-sig)))
+     :sig-alg :hybrid-ed25519-mldsa65
+     :mldsa65-sig (string/lower-case (basalt/bytes->hex (:mldsa65-sig hyb-sig)))
+     :mldsa65-pk dsa-pk-hex
+     :mldsa65-pk-sig bind-sig-hex}))
+
+(defn build-checkpoint-snapshot
+  "Constructs a checkpoint payload from the current node state, attaching a local validator attestation if keypair is present."
+  [state]
+  (let [fin-epoch (long (or (:last-executed-finalized-epoch state) 0))
+        b-hash (:latest-finalized-block-hash state)
+        raw-block (when b-hash (get-in state [:blocks b-hash]))
+        block (when raw-block (if (record? raw-block) raw-block (streamlet/map->Block raw-block)))
+        active-res (streamlet/resolve-active-validators state fin-epoch)
+        vals-vec (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state))
+        mesh-map (deploy/canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
+        schema-ver (long (or (get-in state [:config :snapshot-schema-version])
+                             (:snapshot-schema-version state)
+                             1))
+        base-snap {:finalized-epoch fin-epoch
+                   :latest-finalized-block-hash b-hash
+                   :latest-finalized-block (when block (into {} block))
+                   :depth (long (or (get-in state [:block-depths b-hash]) fin-epoch 1))
+                   :ledger (into {} (map (fn [[k v]] [k (into {} v)]) (or (:ledger state) {})))
+                   :last-pruned-mint-epoch (long (or (:last-pruned-mint-epoch state) -1))
+                   :validators vals-vec
+                   :mesh-nodes mesh-map}
+        snap (case schema-ver
+               3 (merge (extract-v3-checkpoint-fields state) base-snap {:snapshot-schema-version 3})
+               2 (merge (extract-v1-checkpoint-fields state) base-snap (extract-v2-checkpoint-fields state)
+                        {:snapshot-schema-version 2
+                         :durable {:bridge/htlc (or (get-in state [:durable :bridge/htlc]) {})}})
+               (merge (extract-v1-checkpoint-fields state) base-snap))
+        digest (compute-checkpoint-state-digest snap)
+        my-pub (:node-pubkey state)
+        my-priv (or (:node-private-key state) (get-in state [:keypair :private]))
+        notarization-proofs (when b-hash
+                              (vec (for [[voter vote] (get-in state [:block-vote-proofs b-hash] {})]
+                                     (into {:voter voter} vote))))
+        my-att (when (and my-priv my-pub b-hash (contains? (set vals-vec) my-pub))
+                 (if (:mldsa65-keypair state)
+                   (sign-checkpoint-attestation-principal
+                    my-priv my-pub (:mldsa65-keypair state) fin-epoch b-hash digest)
+                   (sign-checkpoint-attestation my-priv my-pub fin-epoch b-hash digest)))
+        existing-qc (or (get-in state [:checkpoint-qcs [fin-epoch b-hash]]) [])
+        qc (vec (vals (into {}
+                            (map (fn [a] [(:validator a) a])
+                                 (cond-> existing-qc my-att (conj my-att))))))]
+    (assoc snap
+           :state-digest digest
+           :notarization-proofs (or notarization-proofs [])
+           :checkpoint-qc qc)))
+
 (defn verify-checkpoint-qc?
   "Verifies a checkpoint payload fail-closed (INV-D15-4, B-CARB-2, BIP-047 Phase 2C):
    1. :latest-finalized-block hashes to :latest-finalized-block-hash and matches :finalized-epoch.
-   2. :state-digest matches (deploy/compute-checkpoint-state-digest snapshot).
+   2. :state-digest matches (compute-checkpoint-state-digest snapshot).
    3. If any QC attestation or notarization proof is hybrid (`:hybrid-ed25519-mldsa65`), enforces
       `defense/check-hybrid-bft-frame-budget` against SCTP max-message-size (`262,144 B` default).
    4. :checkpoint-qc contains >= quorum-threshold(|:validators|) valid Ed25519 (and optional ML-DSA-65
@@ -2236,13 +4793,13 @@
            (= fin-epoch (long (or (:epoch block) -2)))
            (= b-hash (streamlet/hash-block block))
            (string? digest)
-           (= digest (deploy/compute-checkpoint-state-digest snapshot))
+           (= digest (compute-checkpoint-state-digest snapshot))
            (pos? (count auth-vals))
-           (let [msg-bytes (contagion/checkpoint-signing-bytes fin-epoch b-hash digest)
+           (let [msg-bytes (checkpoint-signing-bytes fin-epoch b-hash digest)
                  strict-pqc-qc? (boolean (or (:require-pqc-validator-qc? state)
                                              (get-in state [:config :require-pqc-validator-qc?])
                                              (:require-pqc-validator-qc? pin-opts)))
-                 norm-vks (contagion/normalize-validator-keys
+                 norm-vks (normalize-validator-keys
                            (merge (or (get-in state [:config :validator-keys]) {})
                                   (or (:validator-keys state) {})))
                  hex-peer-pub (fn [vh]
@@ -2306,7 +4863,7 @@
    If local command (no :sender), emits :send-request-checkpoint to :target or all validators."
   [state event]
   (if-let [requester (:sender event)]
-    (let [snap (murmur/build-checkpoint-snapshot state)]
+    (let [snap (build-checkpoint-snapshot state)]
       (if (and (pos? (long (:finalized-epoch snap 0)))
                (some? (:latest-finalized-block-hash snap)))
         {:state state
@@ -2337,7 +4894,7 @@
         last-exec (long (or (:last-executed-finalized-epoch state) 0))]
     (if-not (and (> fin-epoch last-exec)
                  (verify-checkpoint-qc? state checkpoint))
-      (contagion/diag-reject state :invalid-checkpoint-rejected {:finalized-epoch fin-epoch :last-executed-finalized-epoch last-exec})
+      (diag-reject state :invalid-checkpoint-rejected {:finalized-epoch fin-epoch :last-executed-finalized-epoch last-exec})
       (let [b-hash (or (:latest-finalized-block-hash checkpoint) (:latest-finalized-block-hash snapshot))
             raw-block (or (:latest-finalized-block checkpoint) (:latest-finalized-block snapshot))
             block-rec (streamlet/map->Block raw-block)
@@ -2351,13 +4908,13 @@
                                                     (let [ar (streamlet/resolve-active-validators state (max 0 fin-epoch))]
                                                       (if (:ok? ar) (:validators ar) (streamlet/extract-validator-hexes state))))))))
             new-mesh (deploy/canonical-membership-mesh (or (:mesh-nodes snapshot) new-vals))
-            next-peers-map (contagion/derive-active-peers-map (:peers-map state) nil (set/union (set new-vals) (set (keys new-mesh))))
+            next-peers-map (derive-active-peers-map (:peers-map state) nil (set/union (set new-vals) (set (keys new-mesh))))
             next-last-pruned (max (long (or (:last-pruned-mint-epoch state) -1))
                                   (long (or (:last-pruned-mint-epoch snapshot) -1)))
             snap-ver (long (or (:snapshot-schema-version snapshot) 1))]
         {:state (cond-> (-> state
-                            (cond-> (< snap-ver 3) (merge (contagion/extract-v1-checkpoint-fields snapshot)))
-                            (contagion/apply-membership-maps new-vals new-mesh next-peers-map)
+                            (cond-> (< snap-ver 3) (merge (extract-v1-checkpoint-fields snapshot)))
+                            (apply-membership-maps new-vals new-mesh next-peers-map)
                             (assoc :ledger restored-ledger
                                    :last-pruned-mint-epoch next-last-pruned
                                    :blocks {b-hash block-rec}
@@ -2375,14 +4932,148 @@
                             (fx/record-diag :checkpoints-applied))
                   (= 2 snap-ver)
                   (-> (dissoc :fee-scale-bps :treasury)
-                      (merge (contagion/extract-v2-checkpoint-fields snapshot))
+                      (merge (extract-v2-checkpoint-fields snapshot))
                       (assoc-in [:durable :bridge/htlc] (or (get-in snapshot [:durable :bridge/htlc]) {})))
                   (= 3 snap-ver)
                   (-> (dissoc :escrows :bounty-escrows :vaults :fee-scale-bps :treasury)
-                      (merge (dissoc (contagion/extract-v3-checkpoint-fields snapshot) :durable))
+                      (merge (dissoc (extract-v3-checkpoint-fields snapshot) :durable))
                       (assoc :snapshot-schema-version 3)
                       (assoc-in [:durable :bridge/htlc] (dissoc (or (get-in snapshot [:durable :bridge/htlc]) {}) :htlcs))))
          :commands []}))))
+
+(defn canonical-ledger-map
+  "Normalizes a validator `:ledger` map (whether `AccountState` records or plain maps)
+   into a deterministic sorted map of `{pubkey-str {:balance long :seq long :deps vec}}`.
+   When `excluded-pubkeys` is provided (e.g. active committee validator reward accounts
+   whose local transcript/minting timing may differ across nodes), those keys are omitted."
+  ([ledger]
+   (canonical-ledger-map ledger nil))
+  ([ledger excluded-pubkeys]
+   (let [excl (when (seq excluded-pubkeys)
+                (into #{} (map #(string/lower-case (string/trim (str %)))) excluded-pubkeys))]
+     (into (sorted-map)
+           (keep (fn [[k v]]
+                   (when (and k (map? v)
+                              (not (and excl (contains? excl (string/lower-case (string/trim (str k)))))))
+                     [(str k)
+                      {:balance (long (or (:balance v) 0))
+                       :seq (long (or (:seq v) 0))
+                       :deps (vec (map str (or (:deps v) [])))}])))
+           (or ledger {})))))
+
+(defn canonical-ledger-hash
+  "Computes the deterministic lowercase 64-char SHA-256 hex digest of a normalized ledger."
+  ([ledger]
+   (canonical-ledger-hash ledger nil))
+  ([ledger excluded-pubkeys]
+   (let [entries (mapv (fn [[k {:keys [balance seq deps]}]]
+                         [k balance seq deps])
+                       (canonical-ledger-map ledger excluded-pubkeys))]
+     (string/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical entries)))))))
+
+(defn- ledger-sync-signing-payload
+  [nonce validator-pubkey finalized-epoch latest-block-hash ledger-hash]
+  ["bitecho-ledger-sync-v1"
+   (str (or nonce ""))
+   (string/lower-case (string/trim (str (or validator-pubkey ""))))
+   (long (or finalized-epoch 0))
+   (str (or latest-block-hash ""))
+   (string/lower-case (string/trim (str (or ledger-hash ""))))])
+
+(defn build-signed-ledger-sync-response
+  "Pure helper. Builds and signs a `:peer-ledger-sync-response` carrying this validator's
+   authoritative finalized ledger snapshot for peer catch-up reconciliation."
+  ([st nonce]
+   (build-signed-ledger-sync-response st nil nonce))
+  ([st validator-identity nonce]
+   (let [val-pub (or (:node-pubkey st)
+                     (:pubkey-hex validator-identity)
+                     (when-let [pk (get-in st [:keypair :public])]
+                       (if (string? pk) pk (basalt/bytes->hex pk))))
+         val-priv (or (:node-private-key st)
+                      (get-in st [:keypair :private])
+                      (get-in validator-identity [:keypair :private])
+                      (:privkey-bytes validator-identity)
+                      (when-let [pk-hex (:privkey-hex validator-identity)]
+                        (basalt/hex->bytes pk-hex)))
+         fin-epoch (long (or (:last-executed-finalized-epoch st) 0))
+         latest-hash (str (or (:latest-finalized-block-hash st) ""))
+         active-vals (:validators st)
+         norm-ledger (canonical-ledger-map (:ledger st) active-vals)
+         l-hash (canonical-ledger-hash norm-ledger)
+         epoch-burns (into (sorted-map)
+                           (keep (fn [[ep amt]]
+                                   (when (and (integer? ep) (number? amt))
+                                     [(long ep) (long amt)])))
+                           (or (:epoch-burns st) {}))]
+     (when (and (string? val-pub) (not (string/blank? val-pub)) val-priv)
+       (let [norm-pub (string/lower-case (string/trim val-pub))
+             payload (ledger-sync-signing-payload nonce norm-pub fin-epoch latest-hash l-hash)
+             sig (crypto/sign-canonical val-priv payload)
+             sig-hex (string/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+         {:type :peer-ledger-sync-response
+          :nonce (str (or nonce ""))
+          :validator-pubkey norm-pub
+          :finalized-epoch fin-epoch
+          :latest-finalized-block-hash latest-hash
+          :ledger-hash l-hash
+          :ledger norm-ledger
+          :epoch-burns epoch-burns
+          :signature sig-hex})))))
+
+(defn verify-ledger-sync-response
+  "Fail-closed verification of a `:peer-ledger-sync-response` against the active committee
+   and expected single-use `nonce`."
+  [resp active-validators expected-nonce]
+  (let [val-set (into #{} (map #(string/lower-case (string/trim (str %)))) (or active-validators []))
+        vpk (when (and (map? resp) (string? (:validator-pubkey resp)))
+              (string/lower-case (string/trim (:validator-pubkey resp))))
+        sig (:signature resp)
+        r-nonce (str (or (:nonce resp) ""))
+        exp-nonce (str (or expected-nonce ""))]
+    (cond
+      (not (map? resp))
+      {:ok? false :error :malformed-ledger-sync-response}
+
+      (or (nil? vpk) (not (contains? val-set vpk)))
+      {:ok? false :error :untrusted-validator}
+
+      (not= r-nonce exp-nonce)
+      {:ok? false :error :nonce-mismatch}
+
+      (not (map? (:ledger resp)))
+      {:ok? false :error :missing-ledger}
+
+      (not= (string/lower-case (str (or (:ledger-hash resp) "")))
+            (canonical-ledger-hash (:ledger resp)))
+      {:ok? false :error :ledger-hash-mismatch}
+
+      (not (and (string? sig) (not (string/blank? sig))))
+      {:ok? false :error :missing-signature}
+
+      :else
+      (let [payload (ledger-sync-signing-payload
+                     r-nonce vpk (:finalized-epoch resp)
+                     (:latest-finalized-block-hash resp) (:ledger-hash resp))
+            sig-ok? (try
+                      (boolean (crypto/verify-canonical vpk payload sig))
+                      (catch #?(:clj Exception :cljs :default) _ false))]
+        (if sig-ok?
+          {:ok? true :response (assoc resp :validator-pubkey vpk)}
+          {:ok? false :error :invalid-signature})))))
+
+(defn- ledger-quorum-threshold
+  [n]
+  (let [n-long (long (max 0 (or n 0)))]
+    (if (zero? n-long)
+      1
+      (long #?(:clj (Math/ceil (/ (* 2.0 n-long) 3.0))
+               :cljs (js/Math.ceil (/ (* 2.0 n-long) 3.0)))))))
+
+(def ^:const max-ledger-sync-lag-epochs
+  "Maximum allowed lag (`local-fin - median-peer-fin`) when adopting a quorum ledger
+   reconciliation response across an in-flight epoch tick (Axiom v3 M1)."
+  2)
 
 (defn reconcile-quorum-ledger-sync
   "Pure fail-closed quorum ledger reconciler.
@@ -2393,7 +5084,7 @@
    Returns `[new-state effects]` with counted `:diagnose` effects."
   [state responses expected-nonce]
   (let [active-vals (vec (or (:validators state) []))
-        q-size (contagion/ledger-quorum-threshold (count active-vals))
+        q-size (ledger-quorum-threshold (count active-vals))
         local-fin (long (or (:last-executed-finalized-epoch state) 0))
         req-fin (get-in state [:ledger-sync :request-finalized-epoch])
         min-accepted-fin (if (integer? req-fin)
@@ -2404,7 +5095,7 @@
                                     (when (and (map? r) (string? (:validator-pubkey r)))
                                       [(string/lower-case (string/trim (:validator-pubkey r))) r])))
                             (or responses [])))
-        verifications (mapv #(murmur/verify-ledger-sync-response % active-vals expected-nonce) deduped)
+        verifications (mapv #(verify-ledger-sync-response % active-vals expected-nonce) deduped)
         error-counts (frequencies (keep :error (remove :ok? verifications)))
         valid-resps (->> verifications
                          (filter :ok?)
@@ -2414,24 +5105,24 @@
         rejected-cnt (- (count deduped) (count valid-resps))
         norm-pk #(string/lower-case (string/trim (str %)))]
     (if (< (count valid-resps) q-size)
-      [state [(contagion/diag-cmd :ledger-quorum-sync-unmet
-                                  {:valid-count (count valid-resps) :rejected-count rejected-cnt
-                                   :error-counts error-counts :quorum-size q-size})]]
+      [state [(diag-cmd :ledger-quorum-sync-unmet
+                        {:valid-count (count valid-resps) :rejected-count rejected-cnt
+                         :error-counts error-counts :quorum-size q-size})]]
       (let [by-hash (group-by :ledger-hash valid-resps)
             [top-hash agreeing] (apply max-key (fn [[_ rs]] (count rs)) by-hash)
-            local-hash (contagion/canonical-ledger-hash (:ledger state) active-vals)
+            local-hash (canonical-ledger-hash (:ledger state) active-vals)
             epochs (vec (sort (map #(long (or (:finalized-epoch %) 0)) agreeing)))
             skew (- (peek epochs) (first epochs))]
         (cond
           (< (count agreeing) q-size)
-          [state [(contagion/diag-cmd :ledger-quorum-sync-disagreement {:agreeing-count (count agreeing) :quorum-size q-size})]]
+          [state [(diag-cmd :ledger-quorum-sync-disagreement {:agreeing-count (count agreeing) :quorum-size q-size})]]
 
           (= local-hash top-hash)
           [(-> state (assoc :needs-ledger-reconcile? false) (assoc-in [:ledger-sync :phase] :idle))
-           [(contagion/diag-cmd :ledger-quorum-already-synced {:ledger-hash local-hash :quorum-count (count agreeing)})]]
+           [(diag-cmd :ledger-quorum-already-synced {:ledger-hash local-hash :quorum-count (count agreeing)})]]
 
           (> skew 15)
-          [state [(contagion/diag-cmd :ledger-quorum-sync-epoch-skew {:skew skew :quorum-size q-size})]]
+          [state [(diag-cmd :ledger-quorum-sync-epoch-skew {:skew skew :quorum-size q-size})]]
 
           :else
           (let [median-epoch (nth epochs (quot (dec (count epochs)) 2))
@@ -2443,15 +5134,15 @@
                                                  (pos? (long (or amt 0)))))
                                           (or (:epoch-burns state) {})))]
             (cond
-              (> lag contagion/max-ledger-sync-lag-epochs)
+              (> lag max-ledger-sync-lag-epochs)
               [(assoc-in state [:ledger-sync :phase] :idle)
-               [(contagion/diag-cmd :ledger-quorum-sync-stale-lag
-                                    {:local-fin local-fin :median-epoch median-epoch :lag lag :max-lag contagion/max-ledger-sync-lag-epochs})]]
+               [(diag-cmd :ledger-quorum-sync-stale-lag
+                          {:local-fin local-fin :median-epoch median-epoch :lag lag :max-lag max-ledger-sync-lag-epochs})]]
 
               local-ahead-burns?
               [(assoc-in state [:ledger-sync :phase] :idle)
-               [(contagion/diag-cmd :ledger-quorum-sync-ahead-burns
-                                    {:local-fin local-fin :median-epoch median-epoch :lag lag})]]
+               [(diag-cmd :ledger-quorum-sync-ahead-burns
+                          {:local-fin local-fin :median-epoch median-epoch :lag lag})]]
 
               :else
               (let [best (first (filter #(= (long (or (:finalized-epoch %) 0)) median-epoch) agreeing))
@@ -2476,9 +5167,57 @@
                                          :needs-ledger-reconcile? false)
                                   (assoc-in [:ledger-sync :phase] :idle)
                                   (fx/record-diag :ledger-quorum-reconciled))]
-                [new-state [(contagion/diag-cmd :ledger-quorum-reconciled
-                                                {:before-hash local-hash :after-hash top-hash :quorum-count (count agreeing)
-                                                 :dropped-local-accounts dropped-local-cnt :finalized-epoch new-fin})]]))))))))
+                [new-state [(diag-cmd :ledger-quorum-reconciled
+                                      {:before-hash local-hash :after-hash top-hash :quorum-count (count agreeing)
+                                       :dropped-local-accounts dropped-local-cnt :finalized-epoch new-fin})]]))))))))
+
+(defn- maybe-emit-ledger-sync-request
+  "When `:needs-ledger-reconcile?` is set on `state` and no sync is already in flight
+   (or `force-retry?` is true on a new tick), transitions `:ledger-sync` to `:syncing`
+   and appends a `:send-ledger-sync-request` command to all other committee validators."
+  ([state commands]
+   (maybe-emit-ledger-sync-request state commands false))
+  ([state commands force-retry?]
+   (let [my-pk (:node-pubkey state)
+         vals-list (vec (or (:validators state) []))
+         targets (vec (remove #{my-pk} vals-list))
+         ls (:ledger-sync state)
+         syncing? (= :syncing (:phase ls))
+         cur-ep (long (or (:epoch state) 0))
+         req-ep (long (or (:request-epoch ls) -100))
+         in-flight-accumulating? (and syncing?
+                                      (<= (- cur-ep req-ep) 2))]
+     (if (and (:needs-ledger-reconcile? state)
+              (seq targets)
+              (not in-flight-accumulating?)
+              (or force-retry? (not syncing?)))
+       (let [next-gen (inc (long (or (:generation ls) 0)))
+             nonce (str "ls-" (or my-pk "node") "-" cur-ep "-" next-gen)
+             req-fin (long (or (:last-executed-finalized-epoch state) 0))
+             st' (assoc state :ledger-sync {:phase :syncing
+                                            :generation next-gen
+                                            :nonce nonce
+                                            :request-epoch cur-ep
+                                            :request-finalized-epoch req-fin
+                                            :responses {}})
+             req-cmd {:type :send-ledger-sync-request
+                      :targets targets
+                      :nonce nonce}]
+         {:state st' :commands (conj (vec commands) req-cmd)})
+       {:state state :commands (vec commands)}))))
+
+(defn- handle-receive-ledger-sync-request
+  [state event]
+  (let [sender (:sender event)
+        norm-sender (when (string? sender) (string/lower-case (string/trim sender)))
+        val-set (into #{} (map #(string/lower-case (string/trim (str %)))) (or (:validators state) []))
+        authorized? (and norm-sender (contains? val-set norm-sender))
+        nonce (str (or (:nonce event) ""))
+        resp (when authorized?
+               (build-signed-ledger-sync-response state nonce))]
+    (if (and resp sender)
+      {:state state :commands [{:type :send-ledger-sync-response :target sender :response resp}]}
+      (diag-reject state :unauthorized-ledger-sync-request))))
 
 (defn- handle-receive-ledger-sync-response
   [state event]
@@ -2490,18 +5229,169 @@
             st1 (assoc-in state [:ledger-sync :responses] next-resps)
             [st2 effs] (reconcile-quorum-ledger-sync st1 (vals next-resps) (:nonce ls))]
         {:state st2 :commands effs})
-      (contagion/diag-reject state :stale-ledger-sync-response))))
+      (diag-reject state :stale-ledger-sync-response))))
+
+(defn- credit-echo-ledger
+  [state principal amt]
+  (if (and (some? principal) (integer? amt) (pos? amt))
+    (let [pid (resolve-ledger-id state principal)
+          acct (get-in state [:ledger pid] (account/map->AccountState {:balance 0 :seq 0 :deps []}))]
+      (assoc-in state [:ledger pid] (assoc acct :balance (+ (long (or (:balance acct) 0)) amt))))
+    state))
+
+(defn- rollup-ledger-view
+  [state dac-id]
+  (let [rl (or (:rollup-ledger state) (rollup/init-rollup-ledger))]
+    (assoc rl :escrows (if-let [e (account/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
+
+(defn- apply-lock-rollup-escrow
+  [state event]
+  (let [dac-id (:dac-id event)
+        res (rollup/lock-dac-escrow (rollup-ledger-view state dac-id) event)]
+    (if-not (:ok? res)
+      (diag-reject state (:error res) {:dac-id dac-id})
+      (let [cap (long (:cap event))
+            commit-fn (fn [st]
+                        (let [esc (get-in (:ledger res) [:escrows dac-id])
+                              lr (cell-shadow/direct-lock-cell
+                                  (assoc st :rollup-ledger (dissoc (:ledger res) :escrows))
+                                  {:origin-kind :voucher-channel :origin-id dac-id :owner (:payer esc)
+                                   :amount cap :asset-id (:asset-id esc) :epoch (long (or (:epoch state) 0))
+                                   :expires-epoch (:expiry-epoch esc)
+                                   :meta (assoc (select-keys esc [:operator :subnet-id :genesis-cid :settlement-grace-epochs]) :cap cap)})]
+                          (if (:ok? lr)
+                            {:state (:state lr) :commands []}
+                            (diag-reject state :cell-lock-failed {:dac-id dac-id :error (:error lr)}))))]
+        (if (= :ECHO (:asset-id event))
+          (let [pid (resolve-ledger-id state (:payer event))
+                acct (get-in state [:ledger pid])
+                bal (long (or (:balance acct) 0))]
+            (if (< bal cap)
+              (diag-reject state :insufficient-balance-for-rollup-escrow {:dac-id dac-id :balance bal :required cap})
+              (commit-fn (assoc-in state [:ledger pid] (assoc acct :balance (- bal cap))))))
+          (commit-fn state))))))
+
+(defn- apply-rollup-subnet-charges
+  [state event]
+  (let [vouchers (vec (or (:vouchers event) (when-let [v (:voucher event)] [v]) []))
+        split-policy (or (get-in state [:config :default-split-policy]) receipt/default-split-policy)
+        min-amt (or (get-in state [:config :min-rollup-amt]) 1)
+        closeout? (boolean (:closeout? event))
+        cur-ep (long (or (:epoch state) 0))]
+    (reduce
+     (fn [{:keys [state commands]} v]
+       (let [dac-id (:dac-id v)
+             view-l (rollup-ledger-view state dac-id)
+             res (rollup/settle-rollup-voucher view-l v {:split-policy split-policy :min-rollup-amt min-amt
+                                                         :closeout? closeout? :current-epoch cur-ep})]
+         (if-not (:ok? res)
+           (let [rej (diag-reject state (:error res) {:dac-id dac-id})]
+             {:state (:state rej) :commands (into commands (:commands rej))})
+           (let [{:keys [ledger asset-id operator-credit subnet-credit echo-burn-for-mint delta-amt]} res
+                 esc (get-in view-l [:escrows dac-id])
+                 rem-after (max 0 (- (long (:cap esc)) (+ (long (:spent esc)) (long delta-amt))))
+                 st-rl (assoc state :rollup-ledger (dissoc ledger :escrows))
+                 cell-res (cell-shadow/direct-relock-cell
+                           st-rl {:origin-kind :voucher-channel :origin-id dac-id
+                                  :spend-kind :voucher-settle :new-amount rem-after :epoch cur-ep})]
+             (if-not (:ok? cell-res)
+               (let [rej (diag-reject state :cell-consume-failed {:dac-id dac-id :error (:error cell-res)})]
+                 {:state (:state rej) :commands (into commands (:commands rej))})
+               (let [st1 (:state cell-res)
+                     st2 (if (= :ECHO asset-id)
+                           (-> st1
+                               (credit-echo-ledger (:operator v) operator-credit)
+                               (credit-echo-ledger (:treasury-principal split-policy) subnet-credit)
+                               (update :total-burned (fnil + 0) echo-burn-for-mint)
+                               (update-in [:epoch-burns cur-ep] (fnil + 0) echo-burn-for-mint))
+                           st1)]
+                 {:state st2 :commands commands}))))))
+     {:state state :commands []}
+     vouchers)))
+
+(defn- apply-refund-rollup-escrow
+  [state event]
+  (let [dac-id (:dac-id event)
+        cur-ep (long (or (:epoch state) 0))
+        res (rollup/refund-expired-escrow (rollup-ledger-view state dac-id) dac-id cur-ep)]
+    (if-not (:ok? res)
+      (diag-reject state (:error res) {:dac-id dac-id})
+      (let [cell-res (cell-shadow/direct-consume-cell
+                      (assoc state :rollup-ledger (dissoc (:ledger res) :escrows))
+                      {:origin-kind :voucher-channel :origin-id dac-id :spend-kind :refund :epoch cur-ep})]
+        (if-not (:ok? cell-res)
+          (diag-reject state :cell-consume-failed {:dac-id dac-id :error (:error cell-res)})
+          {:state (cond-> (:state cell-res) (= :ECHO (:asset-id res)) (credit-echo-ledger (:payer res) (:refunded-amt res)))
+           :commands []})))))
+
+(defn- apply-transition-physics-receipt-policy
+  [state event]
+  (let [pol (or (:physics-receipt-policy state) (receipt/init-physics-receipt-policy))
+        p-ev (assoc (or (:policy-event event) event)
+                    :current-epoch (long (or (:epoch state) 0)))
+        ctx {:w4-ms-members (or (get-in state [:config :w4-ms-members]) [])
+             :threshold (or (get-in state [:config :w4-ms-threshold]) 2)}
+        [pol' fx] (receipt/transition-physics-receipt-policy pol p-ev ctx)
+        st' (reduce (fn [s f]
+                      (if (fx/diagnose? f)
+                        (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] (fnil inc 0))
+                        s))
+                    (assoc state :physics-receipt-policy pol')
+                    fx)]
+    {:state st'
+     :commands (mapv #(assoc % :fx/type :fx/diagnose) fx)}))
+
+(defn- htlc-hex [x] (when x (if (string? x) x (basalt/bytes->hex x))))
+
+(defn- htlc-claim-state
+  [state hid cur-ep]
+  (if (some? (cell-shadow/get-htlc state hid))
+    state
+    (if-let [pl (some #(when (and (= :htlc-lock (:type %)) (= hid (:htlc-id %))) %) (:pending-receipts state))]
+      (let [lock-res (htlc/apply-consensus-htlc-lock
+                      state (assoc pl
+                                   :sender (resolve-ledger-id state (or (:payer pl) (:sender pl)))
+                                   :receiver (resolve-ledger-id state (:receiver pl))
+                                   :current-epoch cur-ep))]
+        (if-let [st' (:state lock-res)]
+          (cond-> st'
+            (seq (:effects lock-res))
+            (update :_cell-cutover-receipt-fx (fnil into []) (:effects lock-res)))
+          state))
+      state)))
+
+(defn- htlc-apply-tx
+  [state r cur-ep]
+  (case (:type r)
+    :htlc-lock (htlc/apply-consensus-htlc-lock
+                state (assoc r
+                             :sender (resolve-ledger-id state (or (:payer r) (:sender r)))
+                             :receiver (resolve-ledger-id state (:receiver r))
+                             :current-epoch cur-ep))
+    :htlc-claim (htlc/apply-consensus-htlc-claim
+                 (htlc-claim-state state (:htlc-id r) cur-ep)
+                 (assoc r :caller (resolve-ledger-id state (or (:caller r) (:sender r))) :current-epoch cur-ep))
+    :htlc-refund (htlc/apply-consensus-htlc-refund state (assoc r :current-epoch cur-ep))))
+
+(defn- htlc-actor-authorized?
+  [state event actor-id sender-hex]
+  (let [rot-reg (:rotation-registry state)]
+    (cond
+      (and rot-reg (string? actor-id) (not (:ok? (principal/check-dual-identity-write rot-reg actor-id)))) false
+      (and (string? actor-id) (string/starts-with? (string/lower-case actor-id) "echp1"))
+      (payer-write-authorized? state event actor-id sender-hex)
+      :else (or (nil? sender-hex) (= actor-id sender-hex) (verify-receipt-sig? event actor-id)))))
 
 (defn- handle-htlc-event
   "L-C1B-2: Thin pure consensus admission & execution reducer for `:htlc-lock`, `:htlc-claim`, `:htlc-refund`."
   [state event]
   (let [ev-type (:type event)
-        cur-ep (long (if (and (contagion/consensus-mode? state) (pos? (long (or (:epoch state) 0))))
+        cur-ep (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
                        (:epoch state) (or (:epoch event) (:epoch state) 0)))
-        sender-hex (contagion/htlc-hex (:sender event))
+        sender-hex (htlc-hex (:sender event))
         actor-hex (case ev-type
-                    :htlc-lock (contagion/htlc-hex (or (:payer event) (:sender event)))
-                    :htlc-claim (contagion/htlc-hex (or (:caller event) (:sender event)))
+                    :htlc-lock (htlc-hex (or (:payer event) (:sender event)))
+                    :htlc-claim (htlc-hex (or (:caller event) (:sender event)))
                     nil)
         rcpt (cond-> (select-keys event [:type :receipt-id :htlc-id :payer :receiver :asset-id :amount
                                          :hashlock :timelock-epoch :pair-role :caller :preimage :epoch
@@ -2511,26 +5401,88 @@
         reject #(do {:state state
                      :commands [{:fx/type :fx/diagnose :reason :htlc-tx-rejected :verb ev-type :error %}]})]
     (cond
-      (and (not= :htlc-refund ev-type) (not (contagion/htlc-actor-authorized? state event actor-hex sender-hex)))
+      (and (not= :htlc-refund ev-type) (not (htlc-actor-authorized? state event actor-hex sender-hex)))
       (reject :htlc-unauthorized)
 
-      (and (= :htlc-lock ev-type) (contagion/consensus-mode? state) (= :ECHO (or (:asset-id rcpt) :ECHO))
-           (< (murmur/spendable-balance state (contagion/resolve-ledger-id state actor-hex)) (long (or (:amount rcpt) 0))))
+      (and (= :htlc-lock ev-type) (consensus-mode? state) (= :ECHO (or (:asset-id rcpt) :ECHO))
+           (< (spendable-balance state (resolve-ledger-id state actor-hex)) (long (or (:amount rcpt) 0))))
       (reject :htlc-insufficient-balance)
 
       :else
-      (let [res (contagion/htlc-apply-tx state rcpt cur-ep)]
+      (let [res (htlc-apply-tx state rcpt cur-ep)]
         (if-not (:ok? res)
           (if (:diag-code res)
-            (contagion/diag-reject state (:diag-code res) {:verb ev-type :error (:error res)})
+            (diag-reject state (:diag-code res) {:verb ev-type :error (:error res)})
             (reject (:error res)))
-          (if (contagion/consensus-mode? state)
+          (if (consensus-mode? state)
             (let [rid (or (:receipt-id rcpt) (str (name ev-type) ":" (:htlc-id rcpt)))
-                  staged (contagion/stage-receipt state (assoc rcpt :receipt-id rid :type ev-type))]
+                  staged (stage-receipt state (assoc rcpt :receipt-id rid :type ev-type))]
               (if (:ok? staged)
-                {:state (:state staged) :commands (contagion/receipt-gossip-commands state staged)}
+                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                 (reject :htlc-stage-failed)))
             {:state (:state res) :commands []}))))))
+
+(defn- drain-cell-cutover-receipt-fx
+  "Gap3 H3: Drains `:_cell-cutover-receipt-fx` out of consensus state into `:commands`
+   so diagnostic/conservation effects are emitted and never accumulate unboundedly in state."
+  [res]
+  (if (and (map? res) (map? (:state res)) (contains? (:state res) :_cell-cutover-receipt-fx))
+    (let [st (:state res)
+          fx (vec (or (:_cell-cutover-receipt-fx st) []))]
+      (cond-> (assoc res :state (dissoc st :_cell-cutover-receipt-fx))
+        (seq fx) (update :commands (fn [cs] (into (vec (or cs [])) fx)))))
+    res))
+
+(defn- attach-cell-shadow-mirror
+  "Gate G-C2b-2 / Safety Gate 0A (N3) / Gap3 H1: Re-verifies Cell mode on `:receive-checkpoint`
+   catch-up, rehydrates `:cell-shadow` working index in `:active-cutover`, runs continuous
+   9-bucket conservation audit, and drains `:_cell-cutover-receipt-fx` into `:commands`."
+  [prev-state event res]
+  (let [res0 (drain-cell-cutover-receipt-fx res)]
+    (if-not (and (map? res0) (map? (:state res0))
+                 (= :receive-checkpoint (:type event)))
+      res0
+      (let [next-st (:state res0)
+            applied? (> (long (or (get-in next-st [:diagnostics :checkpoints-applied]) 0))
+                        (long (or (get-in prev-state [:diagnostics :checkpoints-applied]) 0)))
+            explicit-mode (:explicit-cell-shadow-mode prev-state)]
+        (cond
+          (not applied?) res0
+
+          (and (some? explicit-mode) (not= :active-cutover explicit-mode))
+          (let [rej (diag-reject prev-state :cell-mode-consensus-mismatch
+                                 {:requested-mode explicit-mode :required-mode :active-cutover})]
+            (update rej :commands #(into (vec (:commands res0)) %)))
+
+          :else
+          (let [next-st' (-> next-st
+                             (assoc :cell-shadow-mode :active-cutover)
+                             (assoc-in [:config :cell-shadow-mode] :active-cutover))
+                [sh' fx] (cell-shadow/rehydrate-shadow-from-consensus-cells
+                          next-st' {:mode :active-cutover
+                                    :network-uri (or (:network-uri next-st') (get-in next-st' [:config :network-uri])
+                                                     (:network-uri prev-state) "devnet.bitecho.org")
+                                    :network-genesis-cid (or (:network-genesis-cid next-st')
+                                                             (get-in next-st' [:config :network-genesis-cid])
+                                                             (:network-genesis-cid prev-state)
+                                                             (get-in prev-state [:config :network-genesis-cid]) "")})
+                err? (or (not (true? (:healthy? sh')))
+                         (boolean (some #(= :error (:severity %)) fx)))]
+            (if err?
+              {:state (fx/record-diag prev-state :invalid-checkpoint-rejected)
+               :commands (into (vec (:commands res0)) (mapv #(assoc % :fx/type :fx/diagnose) fx))}
+              (let [chk (check-cell-conservation (assoc next-st' :cell-shadow sh'))]
+                (cond-> (assoc res0 :state (:state chk))
+                  (seq fx) (update :commands into (mapv #(assoc % :fx/type :fx/diagnose) fx))
+                  (seq (:commands chk)) (update :commands into (:commands chk)))))))))))
+
+(defn- handle-vault-checked-op
+  [state rcpt ev-type rid chk]
+  (if-not (:ok? chk)
+    {:state (:state chk) :commands (vec (or (:effects chk) []))}
+    (if (consensus-mode? state)
+      (stage-and-gossip state (assoc rcpt :receipt-id rid :type ev-type))
+      {:state (:state chk) :commands []})))
 
 (defn- handle-bounty-event
   [state event verb rid-pfx diag-k apply-fn]
@@ -2538,17 +5490,17 @@
                              :envelope-version "envelope-version" "envelope_version")
                (nil? (:receipt-id event)) (assoc :receipt-id (str rid-pfx (:bounty-id event))))
         m-pub (or (:maintainer-pubkey rcpt) (when (= :bounty-create verb) (:payer rcpt)))
-        m-id (contagion/canonical-bounty-party-id state m-pub)
+        m-id (canonical-bounty-party-id state m-pub)
         pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
     (cond
-      (and (map? pproof) (not (contagion/receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
-      (contagion/reject-non-proof-pqc state verb :sender m-pub)
+      (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
+      (reject-non-proof-pqc state verb :sender m-pub)
 
       (not (validate-gossiped-receipt? state rcpt))
-      (contagion/diag-reject state diag-k {:bounty-id (:bounty-id rcpt)})
+      (diag-reject state diag-k {:bounty-id (:bounty-id rcpt)})
 
-      (contagion/consensus-mode? state)
-      (contagion/stage-and-gossip state rcpt)
+      (consensus-mode? state)
+      (stage-and-gossip state rcpt)
 
       :else
       (let [br (apply-fn state rcpt (:epoch state 0))]
@@ -2560,23 +5512,23 @@
   "Pure root reducer. Takes the current state and an event,
    returns a map with :state (new state) and :commands (side-effects to perform)."
   [state event]
-  (murmur/attach-cell-shadow-mirror
+  (attach-cell-shadow-mirror
    state
    event
    (let [event-subnet (or (:subnet-id event) (get event "subnet-id"))
          state-subnet (or (:subnet-id state) "global")
-         net-uri (contagion/state-network-uri state)]
+         net-uri (state-network-uri state)]
      (cond
        (and (some? event-subnet)
             (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges :refund-rollup-escrow} (:type event)))
             (not= (str event-subnet) "*")
             (not= (str state-subnet) "*")
             (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
-       (contagion/diag-reject state :subnet-mismatch-dropped {:event-subnet event-subnet :state-subnet state-subnet})
+       (diag-reject state :subnet-mismatch-dropped {:event-subnet event-subnet :state-subnet state-subnet})
 
-       (contagion/foreign-network-replay? state event)
-       (contagion/diag-reject state :network-replay-rejected {:expected-network-uri net-uri
-                                                              :actual-network-uri (or (:network-uri event) (get event "network-uri"))})
+       (foreign-network-replay? state event)
+       (diag-reject state :network-replay-rejected {:expected-network-uri net-uri
+                                                    :actual-network-uri (or (:network-uri event) (get event "network-uri"))})
 
        (and (integer? (:network-generation event))
             (< (long (:network-generation event)) (long (or (:network-generation state) 1))))
@@ -2587,24 +5539,24 @@
        :else
        (case (:type event)
          :principal-rotate (let [rec (:record event)
-                                 r (murmur/apply-principal-rotation state rec (or (:dsa-provider event) (pqc/default-mldsa65-provider)))]
+                                 r (apply-principal-rotation state rec (or (:dsa-provider event) (pqc/default-mldsa65-provider)))]
                              (if-not (:ok? r)
                                {:state (:state r) :commands [(:diagnose r)]}
-                               (if (contagion/consensus-mode? state)
-                                 (contagion/stage-and-gossip state {:type :principal-rotate
-                                                                    :receipt-id (or (:receipt-id event) (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
-                                                                    :record rec})
+                               (if (consensus-mode? state)
+                                 (stage-and-gossip state {:type :principal-rotate
+                                                          :receipt-id (or (:receipt-id event) (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
+                                                          :record rec})
                                  {:state (:state r) :commands []})))
-         :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event) {:bft? (contagion/consensus-mode? state)})]
+         :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event) {:bft? (consensus-mode? state)})]
                                  (if-not (:ok? r)
                                    {:state (:state r) :commands (:effects r)}
-                                   (if (contagion/consensus-mode? state)
+                                   (if (consensus-mode? state)
                                      (if (:idempotent? r)
                                        {:state state :commands []}
                                        (let [p (:pointer r)]
-                                         (contagion/stage-and-gossip state {:type :config-pointer-stage
-                                                                            :receipt-id (or (:receipt-id event) (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
-                                                                            :pointer (dissoc p :staged-by-bft?)})))
+                                         (stage-and-gossip state {:type :config-pointer-stage
+                                                                  :receipt-id (or (:receipt-id event) (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
+                                                                  :pointer (dissoc p :staged-by-bft?)})))
                                      {:state (:state r) :commands (:effects r)})))
          :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset state (:reset-pointer event) (:preserved-accounts-blob event))]
                           {:state (:state r) :commands (:effects r)})
@@ -2615,90 +5567,114 @@
          :settle-intent (handle-settle-intent state event)
          :lock-intent (handle-lock-intent state event)
          :release-intent (handle-release-intent state event)
-         :refund-intent (murmur/handle-refund-intent state event)
+         :refund-intent (handle-refund-intent state event)
          (:htlc-lock :htlc-claim :htlc-refund) (handle-htlc-event state event)
-         :bounty-create (handle-bounty-event state event :bounty-create "bounty-rcpt-" :invalid-bounty-create murmur/apply-bounty-create-state)
-         :bounty-settle (handle-bounty-event state event :bounty-settle "bounty-settle-rcpt-" :invalid-bounty-settle #(murmur/apply-bounty-settle-state %1 %2 %3 false))
+         :bounty-create (handle-bounty-event state event :bounty-create "bounty-rcpt-" :invalid-bounty-create apply-bounty-create-state)
+         :bounty-settle (handle-bounty-event state event :bounty-settle "bounty-settle-rcpt-" :invalid-bounty-settle #(apply-bounty-settle-state %1 %2 %3 false))
          :vault-create (let [cur-ep (long (or (:epoch state) 0))
                              signed-ep (long (or (:created-epoch event) cur-ep))]
                          (if (> (abs (- cur-ep signed-ep)) 5)
-                           (contagion/diag-reject state :vault-create-epoch-skew-rejected {:cur-ep cur-ep :signed-ep signed-ep})
+                           (diag-reject state :vault-create-epoch-skew-rejected {:cur-ep cur-ep :signed-ep signed-ep})
                            (let [rcpt (assoc (select-keys event [:type :receipt-id :vault-id :entity-uri :custody-bucket
                                                                  :puzzle-hash :balance :created-epoch :payer :signature
                                                                  :funding-source :root-signatures :signatures :owner-signatures
                                                                  :principal-proof :nonce]) :created-epoch signed-ep)]
-                             (murmur/handle-vault-checked-op state rcpt :vault-create
-                                                             (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
-                                                             (vault/create-vault (contagion/with-state-network-uri state) rcpt)))))
+                             (handle-vault-checked-op state rcpt :vault-create
+                                                      (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
+                                                      (vault/create-vault (with-state-network-uri state) rcpt)))))
          :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
                                       signed-ep (long (or (:issued-epoch event) cur-ep))]
                                   (if (> (abs (- cur-ep signed-ep)) 5)
-                                    (contagion/diag-reject state :vault-dac-epoch-skew-rejected {:cur-ep cur-ep :signed-ep signed-ep})
+                                    (diag-reject state :vault-dac-epoch-skew-rejected {:cur-ep cur-ep :signed-ep signed-ep})
                                     (let [rcpt (assoc (select-keys event [:type :receipt-id :dac-id :vault-id :holder-pubkey
                                                                           :max-per-epoch-bps :issued-epoch :expires-epoch
                                                                           :signer-pubkey :issuer-pubkey :revoker-pubkey
                                                                           :signature :signatures :owner-signatures :root-signatures
                                                                           :principal-proof :nonce]) :issued-epoch signed-ep)]
-                                      (murmur/handle-vault-checked-op state rcpt :vault-spend-dac-issue
-                                                                      (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
-                                                                      (vault/issue-vault-spend-dac (contagion/with-state-network-uri state) rcpt)))))
+                                      (handle-vault-checked-op state rcpt :vault-spend-dac-issue
+                                                               (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                                               (vault/issue-vault-spend-dac (with-state-network-uri state) rcpt)))))
          :vault-spend-dac-spend (let [cur-ep (long (or (:epoch state) 0))
                                       signed-ep (long (or (:epoch event) cur-ep))
                                       dac (get-in state [:vault-spend-dacs (:dac-id event)])
                                       expired-now? (and dac (>= cur-ep (long (or (:expires-epoch dac) 0))))]
                                   (if (or (> (abs (- cur-ep signed-ep)) 5) expired-now?)
-                                    (contagion/diag-reject state (if expired-now? :vault-dac-expired-at-admission :vault-dac-epoch-skew-rejected)
-                                                           {:cur-ep cur-ep :signed-ep signed-ep})
+                                    (diag-reject state (if expired-now? :vault-dac-expired-at-admission :vault-dac-epoch-skew-rejected)
+                                                 {:cur-ep cur-ep :signed-ep signed-ep})
                                     (let [rcpt (assoc (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
                                                                           :amount :epoch :signature :holder-signature
                                                                           :principal-proof :nonce]) :epoch signed-ep)]
-                                      (murmur/handle-vault-checked-op state rcpt :vault-spend-dac-spend
-                                                                      (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
-                                                                      (vault/spend-via-vault-dac (contagion/with-state-network-uri state) rcpt)))))
+                                      (handle-vault-checked-op state rcpt :vault-spend-dac-spend
+                                                               (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
+                                                               (vault/spend-via-vault-dac (with-state-network-uri state) rcpt)))))
          :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
                                                                 :signer-pubkey :issuer-pubkey :revoker-pubkey
                                                                 :signature :signatures :owner-signatures :root-signatures
                                                                 :principal-proof :nonce])]
-                                   (murmur/handle-vault-checked-op state rcpt :vault-spend-dac-revoke
-                                                                   (or (:receipt-id rcpt) (str "vdac-revoke:" (:vault-id rcpt) ":" (:dac-id rcpt)))
-                                                                   (vault/revoke-vault-spend-dac (contagion/with-state-network-uri state) rcpt)))
+                                   (handle-vault-checked-op state rcpt :vault-spend-dac-revoke
+                                                            (or (:receipt-id rcpt) (str "vdac-revoke:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                                            (vault/revoke-vault-spend-dac (with-state-network-uri state) rcpt)))
          :reconfigure-membership (handle-reconfigure-membership state event)
          :receive-receipt (handle-receive-receipt state event)
          :request-checkpoint (handle-request-checkpoint state event)
          :receive-request-checkpoint (handle-request-checkpoint state event)
          :receive-checkpoint (handle-receive-checkpoint state event)
-         :epoch-mint (contagion/handle-epoch-mint state event)
-         :apply-epoch-mint (contagion/handle-epoch-mint state event)
-         :submit-transcript (murmur/handle-submit-transcript state event)
-         :register-home-set (murmur/handle-register-home-set state event)
+         :epoch-mint (handle-epoch-mint state event)
+         :apply-epoch-mint (handle-epoch-mint state event)
+         :submit-transcript (handle-submit-transcript state event)
+         :register-home-set (handle-register-home-set state event)
          :receive-offer-header (handle-receive-offer-header state event)
-         :receive-push-view (contagion/handle-receive-push-view state event)
-         :receive-summary (contagion/handle-receive-summary state event)
-         :receive-subscribe (contagion/handle-receive-subscribe state event)
-         :receive-pull-request (contagion/handle-receive-pull-request state event)
+         :receive-push-view (handle-receive-push-view state event)
+         :receive-summary (handle-receive-summary state event)
+         :receive-subscribe (handle-receive-subscribe state event)
+         :receive-pull-request (handle-receive-pull-request state event)
          :receive-gossip (handle-receive-gossip state event)
-         :receive-sieve-echo (murmur/handle-receive-sieve-echo state event)
+         :receive-sieve-echo (handle-receive-sieve-echo state event)
          :receive-contagion-ready (handle-receive-contagion-ready state event)
          :receive-propose (let [res (streamlet/handle-streamlet-event state event)
                                 st' (execute-finalized-blocks (:state res))]
-                            (contagion/maybe-emit-ledger-sync-request st' (:commands res)))
+                            (maybe-emit-ledger-sync-request st' (:commands res)))
          :receive-vote (let [res (streamlet/handle-streamlet-event state event)
                              st' (execute-finalized-blocks (:state res))]
-                         (contagion/maybe-emit-ledger-sync-request st' (:commands res)))
-         :receive-ledger-sync-request (murmur/handle-receive-ledger-sync-request state event)
+                         (maybe-emit-ledger-sync-request st' (:commands res)))
+         :receive-ledger-sync-request (handle-receive-ledger-sync-request state event)
          :receive-ledger-sync-response (handle-receive-ledger-sync-response state event)
          :on-deliver (handle-on-deliver state event)
          :submit-vouchers (handle-submit-vouchers state event)
          :receive-transcript-sig (handle-receive-transcript-sig state event)
-         :lock-rollup-escrow (murmur/apply-lock-rollup-escrow state event)
-         :rollup-subnet-charges (murmur/apply-rollup-subnet-charges state event)
-         :refund-rollup-escrow (contagion/apply-refund-rollup-escrow state event)
-         :transition-physics-receipt-policy (contagion/apply-transition-physics-receipt-policy state event)
+         :lock-rollup-escrow (apply-lock-rollup-escrow state event)
+         :rollup-subnet-charges (apply-rollup-subnet-charges state event)
+         :refund-rollup-escrow (apply-refund-rollup-escrow state event)
+         :transition-physics-receipt-policy (apply-transition-physics-receipt-policy state event)
          {:state state :commands []})))))
 
 ;; =============================================================================
 ;; Kernel `:chain/*` Verb Registration (Inverted from `bitecho.kernel` in BIP-060 Wave 1B)
 ;; =============================================================================
+
+(def ^:private trusted-chain-ingress
+  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/event` and `:chain/tx`."
+  #{:wire :timer :boot :internal :rpc})
+
+(def ^:private trusted-consensus-chain-ingress
+  "Lumen 926 L1: Narrowed consensus ingress set excluding `:rpc` for `:chain/{tick,propose,vote}`."
+  #{:wire :timer :boot :internal})
+
+(defn- chain-command->fx
+  "Gap3 C2: Maps canonical `state_machine` command maps onto canonical `:fx/*` effects
+   so `fx/normalize-effects` never misclassifies consensus commands as `:unknown-effect-kind`."
+  [cmd]
+  (if-not (map? cmd)
+    cmd
+    (let [ft (:fx/type cmd)
+          t (:type cmd)]
+      (cond
+        (some? ft) cmd
+        (= :diagnose t) (assoc cmd :fx/type :fx/diagnose :code (or (:code cmd) (:reason cmd) :chain-diagnostic))
+        (and (keyword? t) (string/starts-with? (name t) "send-")) (assoc (dissoc cmd :type) :fx/type :fx/send :op t)
+        (= :app-event t) (assoc (dissoc cmd :type) :fx/type :fx/emit :channel :app :op :app-event)
+        (= :submit-transcript t) (assoc (dissoc cmd :type) :fx/type :fx/exec :op :submit-transcript)
+        :else cmd))))
 
 (def mount-chain
   "Slice P1-A / Gap3 C2: Mounts `handle-event` at `[:durable :chain]` via
@@ -2706,12 +5682,12 @@
   (fx/mount [:durable :chain]
             (fn [chain-st event]
               (let [{:keys [state commands]} (handle-event chain-st (:sm-event event))]
-                [state (fx/normalize-effects (mapv contagion/chain-command->fx commands))]))
+                [state (fx/normalize-effects (mapv chain-command->fx commands))]))
             {:init-fn (fn [] (init-state [] ""))}))
 
 (defn- apply-chain-event
   ([state event sm-event]
-   (apply-chain-event state event sm-event contagion/trusted-chain-ingress))
+   (apply-chain-event state event sm-event trusted-chain-ingress))
   ([state event sm-event allowed-ingress]
    (if-not (contains? allowed-ingress (:ingress event))
      [state [{:fx/type :fx/diagnose
@@ -2732,7 +5708,7 @@
    (cond-> (assoc (or (:event event) {}) :type :tick)
      (and (some? (:rng event)) (nil? (:rng (:event event))))
      (assoc :rng (:rng event)))
-   contagion/trusted-consensus-chain-ingress))
+   trusted-consensus-chain-ingress))
 
 (defmethod kernel/apply-verb :chain/propose
   [state event]
@@ -2742,7 +5718,7 @@
    (cond-> (assoc (or (:event event) {}) :type :receive-propose)
      (some? (:block event)) (assoc :block (:block event))
      (some? (:sender event)) (assoc :sender (:sender event)))
-   contagion/trusted-consensus-chain-ingress))
+   trusted-consensus-chain-ingress))
 
 (defmethod kernel/apply-verb :chain/vote
   [state event]
@@ -2752,7 +5728,7 @@
    (cond-> (assoc (or (:event event) {}) :type :receive-vote)
      (some? (:vote event)) (assoc :vote (:vote event))
      (some? (:sender event)) (assoc :sender (:sender event)))
-   contagion/trusted-consensus-chain-ingress))
+   trusted-consensus-chain-ingress))
 
 (defmethod kernel/apply-verb :chain/tx
   [state event]

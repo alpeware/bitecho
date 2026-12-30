@@ -36,7 +36,7 @@
    (canonical-escrow-id-str payer receiver amount deliverable-hash created-epoch expires-epoch nonce nil))
   ([payer receiver amount deliverable-hash created-epoch expires-epoch nonce network-uri]
    (str "bitecho-escrow-v1|"
-        (when (schema/non-blank-str? network-uri)
+        (when (and (string? network-uri) (not (str/blank? network-uri)))
           (str (str/trim network-uri) "|"))
         (normalize-party payer) "|"
         (normalize-party receiver) "|"
@@ -117,7 +117,7 @@
   ([privkey-bytes escrow-id deliverable-hash verdict]
    (when-let [s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
      (when (or (fressian/bytes? privkey-bytes)
-               (schema/non-blank-str? privkey-bytes))
+               (and (string? privkey-bytes) (not (str/blank? privkey-bytes))))
        (try
          (let [b (fressian/utf8->bytes s)
                sk (if (string? privkey-bytes)
@@ -289,7 +289,7 @@
   [k]
   (cond
     (keyword? k) k
-    (schema/non-blank-str? k)
+    (and (string? k) (not (str/blank? k)))
     (let [clean (str/replace (str/trim k) #"^:+" "")
           idx-slash (str/index-of clean "/")]
       (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
@@ -551,9 +551,9 @@
                                  :claimant-pubkey norm-claimant
                                  :receiver norm-claimant
                                  :take-bps (long eff-take-bps)}
-                          (schema/non-blank-str? eid)
+                          (and (string? eid) (not (str/blank? eid)))
                           (assoc :escrow-id eid :intent-id eid)
-                          (schema/non-blank-str? dhash)
+                          (and (string? dhash) (not (str/blank? dhash)))
                           (assoc :deliverable-hash dhash)
                           (contains? c :bounty-id) (assoc :bounty-id (:bounty-id c))
                           (some? (:puzzle-hash c)) (assoc :puzzle-hash (:puzzle-hash c)))

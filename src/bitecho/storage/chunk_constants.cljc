@@ -501,7 +501,7 @@
              "ETag" (str "\"" cid "\"")
              "X-Bitecho-Blob-Cid" (str cid)}
       (some? content-length) (assoc "Content-Length" (str content-length))
-      (schema/non-blank-str? content-range) (assoc "Content-Range" content-range)
+      (and (string? content-range) (not (str/blank? content-range))) (assoc "Content-Range" content-range)
       sandbox-csp? (assoc "Content-Security-Policy" "sandbox"))))
 
 ;; =============================================================================
@@ -694,7 +694,7 @@
 
 (defn- norm-non-blank-lower
   [s]
-  (when (schema/non-blank-str? s)
+  (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
 (defn extract-manifest-cids

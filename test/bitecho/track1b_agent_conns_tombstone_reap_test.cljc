@@ -115,7 +115,7 @@
                :all-elev? (and all-elev? (= :elevated (:pressure-state dst')))}))
           {:dst dst-e0 :samples [spike-ms] :all-elev? (= :elevated (:pressure-state dst-e0))}
           (map-indexed vector (mapcat (fn [_] [low-ms spike-ms]) (range cycles))))]
-     (and (= :nominal (-> nominal-trace :dst :pressure-state))
+     (and (= :nominal (get-in nominal-trace [:dst :pressure-state]))
           (zero? (long (or (get-in nominal-trace [:dst :counters :pressure-transitions]) 0)))
           (zero? (long (or (get-in nominal-trace [:dst :diagnostics :defense-pressure-transition]) 0)))
           (:all-elev? elev-trace)))))

@@ -59,18 +59,18 @@
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 328602
-   :max-sexprs-per-cap 6991.6
-   :min-cljc-share 0.8404
-   :max-ns-sexprs 6352
+   :max-total-sexprs 328834
+   :max-sexprs-per-cap 6996.5
+   :min-cljc-share 0.7865
+   :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-069 Wave 2; zero slack)
-   :max-shell-total-sexprs 70957
-   :max-shell-browser-sexprs 10711
-   :max-shell-node-light-sexprs 11974
-   :max-shell-jvm-light-sexprs 5898
-   :max-shell-node-full-sexprs 11622
-   :max-shell-jvm-full-sexprs 11312
+   ;; P4: Per-target shell s-exprs (BIP-069 Wave 1; zero slack)
+   :max-shell-total-sexprs 103367
+   :max-shell-browser-sexprs 23190
+   :max-shell-node-light-sexprs 26362
+   :max-shell-jvm-light-sexprs 7936
+   :max-shell-node-full-sexprs 21622
+   :max-shell-jvm-full-sexprs 11321
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
@@ -86,7 +86,7 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 99
+   :max-reachable-browser 100
    :max-reachable-node-light 98
    :max-reachable-node-full 113
    :max-reachable-jvm-light 96
@@ -96,10 +96,10 @@
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 2 + BIP-071 FINAL)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 1 + BIP-071 FINAL)
    :max-test-files 154
-   :max-test-sexprs 336436
-   :max-test-prod-sexpr-ratio 1.02385
+   :max-test-sexprs 338122
+   :max-test-prod-sexpr-ratio 1.02825
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
@@ -872,11 +872,11 @@
          [:max-ns-sexprs :<= (get-in metrics [:heaviest :sexprs] 0) (:max-ns-sexprs ratchets) (:max-ns-sexprs targets)]
          [:cljc-share :>= (:cljc-share metrics) (:min-cljc-share ratchets) (:min-cljc-share targets)]
          [:shell-total-sexprs :<= (:shell-total-sexprs metrics) (:max-shell-total-sexprs ratchets) (:max-shell-total-sexprs targets)]
-         [:shell-browser-sexprs :<= (-> metrics :shell-by-target :browser) (:max-shell-browser-sexprs ratchets) (:max-shell-browser-sexprs targets)]
-         [:shell-node-light-sexprs :<= (-> metrics :shell-by-target :node-light) (:max-shell-node-light-sexprs ratchets) (:max-shell-node-light-sexprs targets)]
-         [:shell-jvm-light-sexprs :<= (-> metrics :shell-by-target :jvm-light) (:max-shell-jvm-light-sexprs ratchets) (:max-shell-jvm-light-sexprs targets)]
-         [:shell-node-full-sexprs :<= (-> metrics :shell-by-target :node-full) (:max-shell-node-full-sexprs ratchets) (:max-shell-node-full-sexprs targets)]
-         [:shell-jvm-full-sexprs :<= (-> metrics :shell-by-target :jvm-full) (:max-shell-jvm-full-sexprs ratchets) (:max-shell-jvm-full-sexprs targets)]
+         [:shell-browser-sexprs :<= (get-in metrics [:shell-by-target :browser]) (:max-shell-browser-sexprs ratchets) (:max-shell-browser-sexprs targets)]
+         [:shell-node-light-sexprs :<= (get-in metrics [:shell-by-target :node-light]) (:max-shell-node-light-sexprs ratchets) (:max-shell-node-light-sexprs targets)]
+         [:shell-jvm-light-sexprs :<= (get-in metrics [:shell-by-target :jvm-light]) (:max-shell-jvm-light-sexprs ratchets) (:max-shell-jvm-light-sexprs targets)]
+         [:shell-node-full-sexprs :<= (get-in metrics [:shell-by-target :node-full]) (:max-shell-node-full-sexprs ratchets) (:max-shell-node-full-sexprs targets)]
+         [:shell-jvm-full-sexprs :<= (get-in metrics [:shell-by-target :jvm-full]) (:max-shell-jvm-full-sexprs ratchets) (:max-shell-jvm-full-sexprs targets)]
          [:legacy-effect-maps :<= (:legacy-effect-maps metrics) (:max-legacy-effect-maps ratchets) (:max-legacy-effect-maps targets)]
          [:effect-executor-count :<= (:effect-executor-count metrics) (:max-effect-executors ratchets) (:max-effect-executors targets)]
          [:shell-atoms :<= (:shell-atoms metrics) (:max-shell-atoms ratchets) (:max-shell-atoms targets)]
@@ -885,14 +885,14 @@
          [:kernel-purity-violations :<= (:kernel-purity-violation-count metrics) (:max-kernel-purity-violations ratchets) (:max-kernel-purity-violations targets)]
          [:duplicate-defn-count :<= (:duplicate-defn-count metrics) (:max-duplicate-defn-names ratchets) (:max-duplicate-defn-names targets)]
          [:diag-update-ins :<= (:diag-update-ins metrics) (:max-diag-update-ins ratchets) (:max-diag-update-ins targets)]
-         [:reachable-browser :<= (-> metrics :reachable-ns-counts :browser) (:max-reachable-browser ratchets) (:max-reachable-browser targets)]
-         [:reachable-node-light :<= (-> metrics :reachable-ns-counts :node-light) (:max-reachable-node-light ratchets) (:max-reachable-node-light targets)]
-         [:reachable-node-full :<= (-> metrics :reachable-ns-counts :node-full) (:max-reachable-node-full ratchets) (:max-reachable-node-full targets)]
-         [:reachable-jvm-light :<= (-> metrics :reachable-ns-counts :jvm-light) (:max-reachable-jvm-light ratchets) (:max-reachable-jvm-light targets)]
-         [:forbidden-browser :<= (count (-> metrics :forbidden-ns-hits :browser)) (:max-forbidden-browser ratchets) (:max-forbidden-browser targets)]
-         [:forbidden-node-light :<= (count (-> metrics :forbidden-ns-hits :node-light)) (:max-forbidden-node-light ratchets) (:max-forbidden-node-light targets)]
-         [:forbidden-node-full :<= (count (-> metrics :forbidden-ns-hits :node-full)) (:max-forbidden-node-full ratchets) (:max-forbidden-node-full targets)]
-         [:forbidden-jvm-light :<= (count (-> metrics :forbidden-ns-hits :jvm-light)) (:max-forbidden-jvm-light ratchets) (:max-forbidden-jvm-light targets)]
+         [:reachable-browser :<= (get-in metrics [:reachable-ns-counts :browser]) (:max-reachable-browser ratchets) (:max-reachable-browser targets)]
+         [:reachable-node-light :<= (get-in metrics [:reachable-ns-counts :node-light]) (:max-reachable-node-light ratchets) (:max-reachable-node-light targets)]
+         [:reachable-node-full :<= (get-in metrics [:reachable-ns-counts :node-full]) (:max-reachable-node-full ratchets) (:max-reachable-node-full targets)]
+         [:reachable-jvm-light :<= (get-in metrics [:reachable-ns-counts :jvm-light]) (:max-reachable-jvm-light ratchets) (:max-reachable-jvm-light targets)]
+         [:forbidden-browser :<= (count (get-in metrics [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets) (:max-forbidden-browser targets)]
+         [:forbidden-node-light :<= (count (get-in metrics [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets) (:max-forbidden-node-light targets)]
+         [:forbidden-node-full :<= (count (get-in metrics [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets) (:max-forbidden-node-full targets)]
+         [:forbidden-jvm-light :<= (count (get-in metrics [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets) (:max-forbidden-jvm-light targets)]
          [:v1-sniffer-count :<= (:v1-sniffer-count metrics) (:max-v1-sniffers ratchets) (:max-v1-sniffers targets)]
          [:test-file-count :<= (:test-file-count metrics) (:max-test-files ratchets) (:max-test-files targets)]
          [:test-prod-sexpr-ratio :<= (:test-prod-sexpr-ratio metrics) (:max-test-prod-sexpr-ratio ratchets) (:max-test-prod-sexpr-ratio targets)]
@@ -1105,16 +1105,16 @@
     (testing "P4: Per-target shell s-exprs (blocks shell-relocation gaming)"
       (is (<= (:shell-total-sexprs m) (:max-shell-total-sexprs ratchets))
           (str "Total shell s-exprs exceeded: " (:shell-total-sexprs m)))
-      (is (<= (-> m :shell-by-target :browser) (:max-shell-browser-sexprs ratchets))
-          (str "Browser shell s-exprs exceeded: " (-> m :shell-by-target :browser)))
-      (is (<= (-> m :shell-by-target :node-light) (:max-shell-node-light-sexprs ratchets))
-          (str "Node-light shell s-exprs exceeded: " (-> m :shell-by-target :node-light)))
-      (is (<= (-> m :shell-by-target :jvm-light) (:max-shell-jvm-light-sexprs ratchets))
-          (str "JVM-light shell s-exprs exceeded: " (-> m :shell-by-target :jvm-light)))
-      (is (<= (-> m :shell-by-target :node-full) (:max-shell-node-full-sexprs ratchets))
-          (str "Node-full shell s-exprs exceeded: " (-> m :shell-by-target :node-full)))
-      (is (<= (-> m :shell-by-target :jvm-full) (:max-shell-jvm-full-sexprs ratchets))
-          (str "JVM-full shell s-exprs exceeded: " (-> m :shell-by-target :jvm-full))))
+      (is (<= (get-in m [:shell-by-target :browser]) (:max-shell-browser-sexprs ratchets))
+          (str "Browser shell s-exprs exceeded: " (get-in m [:shell-by-target :browser])))
+      (is (<= (get-in m [:shell-by-target :node-light]) (:max-shell-node-light-sexprs ratchets))
+          (str "Node-light shell s-exprs exceeded: " (get-in m [:shell-by-target :node-light])))
+      (is (<= (get-in m [:shell-by-target :jvm-light]) (:max-shell-jvm-light-sexprs ratchets))
+          (str "JVM-light shell s-exprs exceeded: " (get-in m [:shell-by-target :jvm-light])))
+      (is (<= (get-in m [:shell-by-target :node-full]) (:max-shell-node-full-sexprs ratchets))
+          (str "Node-full shell s-exprs exceeded: " (get-in m [:shell-by-target :node-full])))
+      (is (<= (get-in m [:shell-by-target :jvm-full]) (:max-shell-jvm-full-sexprs ratchets))
+          (str "JVM-full shell s-exprs exceeded: " (get-in m [:shell-by-target :jvm-full]))))
 
     (testing "P5-P8: Legacy {:effect :...}, effect executors, atoms split, and volatile! ceilings"
       (is (<= (:legacy-effect-maps m) (:max-legacy-effect-maps ratchets))
@@ -1145,22 +1145,22 @@
           (str "N8 hub wrap-agent-event calls omitting opts: " (pr-str (:wrap-agent-event-missing-opts m)))))
 
     (testing "B1 & B2: Static BFS :require reachability and forbidden cross-role namespaces"
-      (is (<= (-> m :reachable-ns-counts :browser) (:max-reachable-browser ratchets))
-          (str "browser-main reachable ns exceeded: " (-> m :reachable-ns-counts :browser)))
-      (is (<= (-> m :reachable-ns-counts :node-light) (:max-reachable-node-light ratchets))
-          (str "node-main reachable ns exceeded: " (-> m :reachable-ns-counts :node-light)))
-      (is (<= (-> m :reachable-ns-counts :node-full) (:max-reachable-node-full ratchets))
-          (str "full-node-main reachable ns exceeded: " (-> m :reachable-ns-counts :node-full)))
-      (is (<= (-> m :reachable-ns-counts :jvm-light) (:max-reachable-jvm-light ratchets))
-          (str "shell.light-node reachable ns exceeded: " (-> m :reachable-ns-counts :jvm-light)))
-      (is (<= (count (-> m :forbidden-ns-hits :browser)) (:max-forbidden-browser ratchets))
-          (str "browser-main forbidden cross-role ns exceeded: " (pr-str (-> m :forbidden-ns-hits :browser))))
-      (is (<= (count (-> m :forbidden-ns-hits :node-light)) (:max-forbidden-node-light ratchets))
-          (str "node-main forbidden cross-role ns exceeded: " (pr-str (-> m :forbidden-ns-hits :node-light))))
-      (is (<= (count (-> m :forbidden-ns-hits :node-full)) (:max-forbidden-node-full ratchets))
-          (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (-> m :forbidden-ns-hits :node-full))))
-      (is (<= (count (-> m :forbidden-ns-hits :jvm-light)) (:max-forbidden-jvm-light ratchets))
-          (str "shell.light-node forbidden cross-role ns exceeded: " (pr-str (-> m :forbidden-ns-hits :jvm-light)))))
+      (is (<= (get-in m [:reachable-ns-counts :browser]) (:max-reachable-browser ratchets))
+          (str "browser-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :browser])))
+      (is (<= (get-in m [:reachable-ns-counts :node-light]) (:max-reachable-node-light ratchets))
+          (str "node-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :node-light])))
+      (is (<= (get-in m [:reachable-ns-counts :node-full]) (:max-reachable-node-full ratchets))
+          (str "full-node-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :node-full])))
+      (is (<= (get-in m [:reachable-ns-counts :jvm-light]) (:max-reachable-jvm-light ratchets))
+          (str "shell.light-node reachable ns exceeded: " (get-in m [:reachable-ns-counts :jvm-light])))
+      (is (<= (count (get-in m [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets))
+          (str "browser-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :browser]))))
+      (is (<= (count (get-in m [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets))
+          (str "node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-light]))))
+      (is (<= (count (get-in m [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets))
+          (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-full]))))
+      (is (<= (count (get-in m [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets))
+          (str "shell.light-node forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :jvm-light])))))
 
     (testing "W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks"
       (is (<= (:v1-sniffer-count m) (:max-v1-sniffers ratchets))

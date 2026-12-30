@@ -159,7 +159,7 @@
         (if (map? (:pointer payload)) {:ok? true :req req} (fail-diagnose :invalid-pointer-payload {:op :pointer-put}))
         (= :pointer-get op)
         (let [p (:path payload)]
-          (if (schema/non-blank-str? p) {:ok? true :req req} (fail-diagnose :invalid-pointer-query {:op :pointer-get :path p})))
+          (if (and (string? p) (not (str/blank? p))) {:ok? true :req req} (fail-diagnose :invalid-pointer-query {:op :pointer-get :path p})))
         :else {:ok? true :req req}))))
 
 (defn validate-rpc-res
@@ -259,7 +259,7 @@
       (cond-> {:type :rpc-req
                :req-id (if (some? req-id) (str req-id) "")
                :op (cond (keyword? raw-op) raw-op
-                         (schema/non-blank-str? raw-op) (keyword (str/replace raw-op #"_" "-")))
+                         (and (string? raw-op) (not (str/blank? raw-op))) (keyword (str/replace raw-op #"_" "-")))
                :payload (if (map? raw-payload) (keywordize-json-keys raw-payload) raw-payload)}
         (some? raw-voucher) (assoc :voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher))
         (map? raw-payment) (assoc :payment raw-payment)))))
@@ -279,7 +279,7 @@
         (if (map? raw-data) (keywordize-json-keys raw-data) raw-data)
         (cond (nil? err-raw) nil
               (keyword? err-raw) err-raw
-              (schema/non-blank-str? err-raw) (keyword err-raw)
+              (and (string? err-raw) (not (str/blank? err-raw))) (keyword err-raw)
               :else :rpc-error))))))
 
 ;; =============================================================================
@@ -700,7 +700,7 @@
   (cond
     (and (true? wire-open?) (not (true? relay-only?)))
     {:route :wire :http-sockets-opened 0}
-    (schema/non-blank-str? http-url)
+    (and (string? http-url) (not (str/blank? http-url)))
     {:route :http :endpoint (str (str/replace http-url #"/+$" "") "/relay/v1/send")
      :http-sockets-opened 1 :legacy-sunset-releases legacy-http-sunset-releases}
     :else
@@ -785,7 +785,7 @@
   (let [explicit-http? (or (true? relay-only?)
                            (= :http-relay transport)
                            (= :connect transport))
-        has-http? (schema/non-blank-str? http-fallback-url)]
+        has-http? (and (string? http-fallback-url) (not (str/blank? http-fallback-url)))]
     (cond
       explicit-http?
       (if has-http?
@@ -918,7 +918,7 @@
 (defn- norm-identity-str
   [s]
   (or (principal/canonical-principal-id s {:allow-v0? true})
-      (when (schema/non-blank-str? s)
+      (when (and (string? s) (not (str/blank? s)))
         (str/lower-case (str/trim s)))))
 
 (defn extract-quorum-signers-for-pointer
@@ -1073,7 +1073,7 @@
                                      (vals (or (when (map? eff-state) (:faucet-spend-dacs eff-state)) {})))
                              (keep unwrap-client-spend-dac-entry)
                              vec)
-             filtered (if (schema/non-blank-str? spend-dac-id)
+             filtered (if (and (string? spend-dac-id) (not (str/blank? spend-dac-id)))
                         (filterv #(= (str spend-dac-id) (str (:dac-id %))) candidates)
                         candidates)
              eligible (filterv eligible? filtered)]
@@ -1835,7 +1835,7 @@
                       :else nil)
             cid (when (map? payload)
                   (or (:cid payload) (get payload "cid")))]
-        (when (schema/non-blank-str? cid)
+        (when (and (string? cid) (not (str/blank? cid)))
           cid)))))
 
 (defn try-dispatch-relay-rpc-envelope

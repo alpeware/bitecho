@@ -1,32 +1,31 @@
 (ns bitecho.chunked-artifact-put-get-fix-test
   "Strict-TDD verification suite (Rules 1, 2, 5, 6) for:
    - BUG-ARTIFACT-PUT-CHUNKED-TIMEOUT-STALL:
-     1. Pure bounded/monotonic `cli/compute-ctl-request-timeout-ms` & `light-rt/compute-ctl-timeout-ms`
+     1. Pure bounded/monotonic `cli/compute-ctl-request-timeout-ms` & `ln-shared/compute-ctl-timeout-ms`
         scaling for chunked `artifact-put` / `artifact-get` / `artifact-put-chunked` / `artifact-get-chunked`.
-     2. Off-lock chunked artifact execution (`light-rt/off-lock-ctl-cmd?` + JVM `start-control-server!`
+     2. Off-lock chunked artifact execution (`ln-shared/off-lock-ctl-cmd?` + JVM `start-control-server!`
         concurrency proof that `ctl status` does not stall while `artifact-put-chunked` is uploading).
-     3. Counted `:diagnose` progress, retry, and failure events in `conn-core/handle-artifact-put-chunked!`.
+     3. Counted `:diagnose` progress, retry, and failure events in `ln-shared/handle-artifact-put-chunked!`.
    - BUG-ARTIFACT-GET-CHUNKED-LEGACY-HTTP-402:
-     4. `conn-core/handle-artifact-get-chunked!` routes pointer, manifest, and chunk downloads
+     4. `ln-shared/handle-artifact-get-chunked!` routes pointer, manifest, and chunk downloads
         through authenticated Storage-RPC (`storage-rpc-pointer-get!` + `storage-rpc-get-blob!`)
         with ZERO legacy HTTP 402 fallback when Storage-RPC is available, and counted `:diagnose`
         on success/failure."
   (:require [bitecho.crypto :as crypto]
+            #?(:clj [bitecho.fressian :as fressian])
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.storage.chunk-constants :as chunk-const]
+            #?(:clj [clojure.data.json :as json])
+            #?(:clj [clojure.java.io :as io])
+            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.fressian :as fressian]
-                      [bitecho.shell.light-node :as jvm-ln]
-                      [clojure.data.json :as json]
-                      [clojure.java.io :as io]
-                      [clojure.string :as str]]))
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.net URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
                    [java.nio.file Files]
@@ -97,7 +96,7 @@
                       t1 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
                       t2 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b2 "chunk_size" chunk-sz})
                       t1-again (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
-                      sh1 (light-rt/compute-ctl-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})]
+                      sh1 (ln-shared/compute-ctl-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})]
                   (and (= t1 t1-again)
                        (>= t1 60000)
                        (<= t1 1800000)
@@ -126,8 +125,8 @@
     (is (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"})))
     (is (>= (cli/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000))
     (is (>= (cli/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000))
-    (is (>= (light-rt/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000))
-    (is (>= (light-rt/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
+    (is (>= (ln-shared/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000))
+    (is (>= (ln-shared/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
 
   (testing "Multi-MiB payloads scale above 60s and cap at 30 minutes"
     (let [t-20m (cli/compute-ctl-request-timeout-ms
@@ -151,9 +150,9 @@
                                      "artifact-put" "artifact-get"
                                      "artifact-put-chunked" "artifact-get-chunked"])]
                 (let [expected? (contains? #{"artifact-put-chunked" "artifact-get-chunked"} verb)]
-                  (and (= expected? (light-rt/off-lock-ctl-cmd? verb))
-                       (= expected? (light-rt/off-lock-ctl-cmd? {"cmd" verb}))
-                       (= expected? (light-rt/off-lock-ctl-cmd? {:cmd verb}))))))
+                  (and (= expected? (ln-shared/off-lock-ctl-cmd? verb))
+                       (= expected? (ln-shared/off-lock-ctl-cmd? {"cmd" verb}))
+                       (= expected? (ln-shared/off-lock-ctl-cmd? {:cmd verb}))))))
 
 #?(:clj
    (deftest ^:fast jvm-control-server-off-lock-chunked-upload-does-not-stall-status-test
@@ -219,13 +218,13 @@
           calls (atom 0)
           out (volatile! nil)
           payload-bytes (utf8->bytes "hello-chunk-0")]
-      (with-redefs [conn-core/storage-rpc-put-chunk!
+      (with-redefs [ln-shared/storage-rpc-put-chunk!
                     (fn [_sa _params _opts _io cb]
                       (let [n (swap! calls inc)]
                         (if (= n 1)
                           (cb {:ok? false :status 503 :error :service-unavailable})
                           (cb {:ok? true :transport :http}))))]
-        (conn-core/handle-artifact-put-chunked!
+        (ln-shared/handle-artifact-put-chunked!
          {"file" "/tmp/f.bin" "chunk_size" 65536}
          sa fake-id "https://ns1.bitecho.org/relay/v1"
          {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -258,10 +257,10 @@
           retries (atom 0)
           out (volatile! nil)
           payload-bytes (utf8->bytes "hello-chunk-402")]
-      (with-redefs [conn-core/storage-rpc-put-chunk!
+      (with-redefs [ln-shared/storage-rpc-put-chunk!
                     (fn [_sa _params _opts _io cb]
                       (cb {:ok? false :status 402 :rpc-error :payment-required}))]
-        (conn-core/handle-artifact-put-chunked!
+        (ln-shared/handle-artifact-put-chunked!
          {"file" "/tmp/f.bin" "chunk_size" 65536}
          sa fake-id "https://ns1.bitecho.org/relay/v1"
          {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -296,13 +295,13 @@
                       payloads (mapv #(utf8->bytes (str "chunk-" %)) (range n-chunks))
                       total-bytes (reduce + 0 (map byte-len payloads))
                       total-sha (crypto/sha256-hex (utf8->bytes (apply str (map #(str "chunk-" %) (range n-chunks)))))]
-                  (with-redefs [conn-core/storage-rpc-put-chunk!
+                  (with-redefs [ln-shared/storage-rpc-put-chunk!
                                 (fn [_sa _params _opts _io cb]
                                   (let [i (dec (swap! chunk-idx inc))]
                                     (if (= i fail-idx)
                                       (cb {:ok? false :status 402 :rpc-error :payment-required})
                                       (cb {:ok? true :transport :http}))))]
-                    (conn-core/handle-artifact-put-chunked!
+                    (ln-shared/handle-artifact-put-chunked!
                      {"file" "/tmp/gen.bin" "chunk_size" 65536}
                      sa fake-id "https://ns1.bitecho.org/relay/v1"
                      {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -346,13 +345,13 @@
           rpc-blob-calls (atom [])
           diags (atom [])
           out (volatile! nil)]
-      (with-redefs [conn-core/storage-rpc-get-blob!
+      (with-redefs [ln-shared/storage-rpc-get-blob!
                     (fn [_sa {:keys [cid]} _opts _io cb]
                       (swap! rpc-blob-calls conj cid)
                       (if-let [bs (get blobs cid)]
                         (cb {:ok? true :cid cid :bytes bs :transport :http})
                         (cb {:ok? false :status 404 :error :not-found})))]
-        (conn-core/handle-artifact-get-chunked!
+        (ln-shared/handle-artifact-get-chunked!
          {"cid" blob-cid}
          sa fake-id "https://ns1.bitecho.org/relay/v1"
          {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -387,14 +386,14 @@
           legacy-http-calls (atom 0)
           rpc-ptr-calls (atom 0)
           out (volatile! nil)]
-      (with-redefs [conn-core/storage-rpc-pointer-get!
+      (with-redefs [ln-shared/storage-rpc-pointer-get!
                     (fn [_sa {:keys [path]} _opts _io cb]
                       (swap! rpc-ptr-calls inc)
                       (cb {:ok? true :transport :http :data {:pointer {:pointer/path path :pointer/target blob-cid}}}))
-                    conn-core/storage-rpc-get-blob!
+                    ln-shared/storage-rpc-get-blob!
                     (fn [_sa {:keys [cid]} _opts _io cb]
                       (cb {:ok? true :cid cid :bytes (get blobs cid) :transport :http}))]
-        (conn-core/handle-artifact-get-chunked!
+        (ln-shared/handle-artifact-get-chunked!
          {"path" "releases/app.bin"}
          sa fake-id "https://ns1.bitecho.org/relay/v1"
          {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -422,10 +421,10 @@
           diags (atom [])
           out (volatile! nil)
           cid (apply str (repeat 64 "b"))]
-      (with-redefs [conn-core/storage-rpc-get-blob!
+      (with-redefs [ln-shared/storage-rpc-get-blob!
                     (fn [_sa _params _opts _io cb]
                       (cb {:ok? false :status 402 :rpc-error :payment-required}))]
-        (conn-core/handle-artifact-get-chunked!
+        (ln-shared/handle-artifact-get-chunked!
          {"cid" cid}
          sa fake-id "https://ns1.bitecho.org/relay/v1"
          {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))
@@ -455,17 +454,17 @@
                       sa (atom {:subnet-id "devnet.bitecho.org"})
                       legacy-calls (atom 0)
                       out (volatile! nil)]
-                  (with-redefs [conn-core/storage-rpc-pointer-get!
+                  (with-redefs [ln-shared/storage-rpc-pointer-get!
                                 (fn [_sa {:keys [path]} _opts _io cb]
                                   (if rpc-fail?
                                     (cb {:ok? false :status 402 :rpc-error :payment-required})
                                     (cb {:ok? true :transport :http :data {:pointer {:pointer/path path :pointer/target blob-cid}}})))
-                                conn-core/storage-rpc-get-blob!
+                                ln-shared/storage-rpc-get-blob!
                                 (fn [_sa {:keys [cid]} _opts _io cb]
                                   (if rpc-fail?
                                     (cb {:ok? false :status 402 :rpc-error :payment-required})
                                     (cb {:ok? true :cid cid :bytes (get blobs cid) :transport :http})))]
-                    (conn-core/handle-artifact-get-chunked!
+                    (ln-shared/handle-artifact-get-chunked!
                      (if by-path? {"path" "gen/file.bin"} {"cid" blob-cid})
                      sa fake-id "https://ns1.bitecho.org/relay/v1"
                      {:send-http-rpc! (fn [_ _ cb] (cb {:ok? true}))

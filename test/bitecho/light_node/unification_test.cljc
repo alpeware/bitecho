@@ -9,7 +9,10 @@
    - Fuel-bounded SCI executor (`bitecho.core.executor`), code-as-CID, no-store-write proof & tx trace replay
    - CLJS `node-main` seam contracts (`ctl --cmd-file`, `replicate-published-pointer-async!`,
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
-  (:require [bitecho.config :as config]
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:cljs [bitecho.node-main :as node-main])
+            [bitecho.config :as config]
             [bitecho.core.caretaker :as ct]
             [bitecho.core.data :as data]
             [bitecho.core.executor :as exec]
@@ -33,14 +36,10 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.sync.core :as sync-core]
             [clojure.set :as set]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:cljs [[bitecho.node-main :as node-main]
-                       [bitecho.transport.mealy-rpc :as mealy-rpc]])))
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-node
   ([seed] (make-node seed {}))
@@ -70,7 +69,7 @@
                       st-synced (hub-sync/apply-verified-chain-state-snapshot
                                  st-pending {:balance 50000 :spendable 50000 :seq snap-seq :deps [] :finalized-epoch fin-ep})
                       expected-seq (max pending-seq snap-seq)]
-                  (and (= expected-seq (-> st-synced :account :seq) (:transfer-seq st-synced))
+                  (and (= expected-seq (get-in st-synced [:account :seq]) (:transfer-seq st-synced))
                        (if (>= snap-seq pending-seq)
                          (nil? (:pending-transfer-seq st-synced))
                          (= pending-seq (:pending-transfer-seq st-synced)))))))
@@ -88,10 +87,10 @@
                       st-s (hub-sync/apply-verified-chain-state-snapshot
                             st-p {:balance 50000 :spendable 50000 :seq snap-seq :deps [] :finalized-epoch (+ pending-ep lag)})]
                   (if (> lag 5)
-                    (and (= snap-seq (-> st-s :account :seq))
+                    (and (= snap-seq (get-in st-s [:account :seq]))
                          (nil? (:pending-transfer-seq st-s))
-                         (= 1 (-> st-s :diagnostics :pending-transfer-seq-expired)))
-                    (and (= pending-seq (-> st-s :account :seq))
+                         (= 1 (get-in st-s [:diagnostics :pending-transfer-seq-expired])))
+                    (and (= pending-seq (get-in st-s [:account :seq]))
                          (= pending-seq (:pending-transfer-seq st-s)))))))
 
 (defspec ^{:doc "Shared conn stale generation ignored."}
@@ -139,7 +138,7 @@
                       a2 (core-infra/resolve-directory-authority {:node-privkey sk :default-sender pk})
                       blob (data/make-blob (fressian/utf8->bytes (str "{\"nickname\":\"" nick "\"}")) "application/json")
                       ptr-path (str "dir/bitecho.org/" nick)
-                      sid (-> inst0 :policy :subnet/id)
+                      sid (get-in inst0 [:policy :subnet/id])
                       pop-sig-raw (crypto/sign-canonical (:auth-priv a1) ["bitecho-pointer-pop-v1" (:auth-pub a1) (str sid) ptr-path (:blob/cid blob) (:auth-pub a1) ""])
                       pop-sig (if (string? pop-sig-raw) pop-sig-raw (fressian/bytes->hex pop-sig-raw))
                       ptr (data/sign-pointer (:auth-priv a1) {:pointer/subnet sid :pointer/path ptr-path :pointer/authority (:auth-pub a1)
@@ -233,7 +232,7 @@
                       st' (:state committed)]
                   (and (false? (:ok? outcome)) (= :fuel-exhausted (:error outcome) (:failure-type outcome))
                        (nil? (:proposal outcome)) (false? (:committed? committed))
-                       (= 1 (-> st' :diagnostics :fuel-exhausted))
+                       (= 1 (get-in st' [:diagnostics :fuel-exhausted]))
                        (= (:escrows state) (:escrows st')) (= (:inbox state) (:inbox st'))
                        (= (:directory-cache state) (:directory-cache st'))
                        (some #(= :fuel-exhausted (:reason %)) (:effects committed))))))
@@ -291,9 +290,9 @@
                       fresh (light-rt/hydrate-startup-state nil ident boot opts)
                       reloaded (light-rt/hydrate-startup-state (:state fresh) ident boot opts)]
                   (and (true? (:ok? fresh)) (true? (:ok? reloaded))
-                       (= "devnet.bitecho.org" (-> fresh :state :subnet-id) (-> reloaded :state :subnet-id))
-                       (= skew (-> fresh :state :max-epoch-skew))
-                       (= auto? (-> fresh :state :autonomous?))
+                       (= "devnet.bitecho.org" (get-in fresh [:state :subnet-id]) (get-in reloaded [:state :subnet-id]))
+                       (= skew (get-in fresh [:state :max-epoch-skew]))
+                       (= auto? (get-in fresh [:state :autonomous?]))
                        (= "startup-security-flags" (get-in fresh [:security-flags-event "event"]))))))
 
 ;; =============================================================================
@@ -307,7 +306,7 @@
           spend-m (cli/build-cmd-map "spend-dac-spend" ["--dac-id" "dac-01" "--op" "transfer" "--recipient" "ddeeff" "--amount" "1000" "--nonce" "n-1"])
           revoke-m (cli/build-cmd-map "spend-dac-revoke" ["--dac-id" "dac-01"])
           put-m (cli/build-cmd-map "storage-put" ["--subnet-id" "bitecho.org/lab-01" "--slot" "s1" "--text" "hello-bitecho"])
-          verbs schema/supported-cli-verbs
+          verbs cli/supported-cli-verbs
           {:keys [pubkey privkey state]} (make-node "seams-1")
           empty-put (hub-dispatch/handle-command state {"cmd" "storage-put" "subnet_id" "bitecho.org/lab-01" "slot" "empty" "local_only" true} privkey)
           dir-reg (hub-dispatch/handle-command state {"cmd" "directory-register" "nickname" "unif4-nick" "domain" "bitecho.org"} privkey)
@@ -389,7 +388,7 @@
       (is (and (true? (get-in r-ok [:response "valid"])) (= (puzzle/standard-htlc-cid) (get-in r-ok [:response "behavior_cid"])) (= 1 (get-in (:state r-ok) [:diagnostics :executor-ok]))))
       (is (and (false? (get-in r-fuel [:response "valid"])) (= "fuel-exhausted" (get-in r-fuel [:response "error"]) (get-in r-fuel [:response "failure_type"]))))
       (is (and (false? (get-in r-write [:response "valid"])) (= "store-write-denied" (get-in r-write [:response "error"]) (get-in r-write [:response "failure_type"]))))
-      (is (and (= 3 (count (-> live-run :trace :txs))) (= (:final-state live-run) (:final-state replayed))
+      (is (and (= 3 (count (get-in live-run [:trace :txs]))) (= (:final-state live-run) (:final-state replayed))
                (true? (:ok? replayed)) (true? (:trace-verified? replayed))
                (false? (:ok? tampered)) (false? (:trace-verified? tampered)) (= :tx-trace-tampered (:error tampered) (:failure-type tampered))))
       (is (and (true? (:ok? multi-out)) (> (:fuel-used multi-out) 1)
@@ -479,8 +478,8 @@
 #?(:cljs
    (deftest cljs-node-main-seam-contracts-test
      (testing "CLJS build-one-shot-cmd-map & ctl --cmd-file parsing"
-       (is (= "dac-cljs-01" (get (#?(:clj jvm-shell/build-one-shot-cmd-map :cljs light-args/node-build-one-shot-cmd-map) "spend-dac-issue" ["--dac-id" "dac-cljs-01" "--holder" "aabbcc" "--max-amount" "2500"]) "dac_id")))
-       (let [opts (#?(:clj jvm-shell/parse-light-node-args :cljs light-args/node-parse-light-node-args) ["ctl" "--state-dir" "/tmp/test-ln" "--cmd-file" "/tmp/test-cmd.json"])]
+       (is (= "dac-cljs-01" (get (node-main/build-one-shot-cmd-map "spend-dac-issue" ["--dac-id" "dac-cljs-01" "--holder" "aabbcc" "--max-amount" "2500"]) "dac_id")))
+       (let [opts (node-main/parse-light-node-args ["ctl" "--state-dir" "/tmp/test-ln" "--cmd-file" "/tmp/test-cmd.json"])]
          (is (and (= "ctl" (:verb opts)) (= "/tmp/test-cmd.json" (:cmd-file opts))
                   (or (some? (:ctl-subverb opts)) (true? (:ctl-from-cmd-file? opts)))))))
 
@@ -492,24 +491,24 @@
              auth-pub (assoc base-pub :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey})
              ;; 1. Missing creds -> legacy 403 fail-closed + diagnostic
              st1 (atom (:state base-pub)) cb1 (atom nil)
-             _ (with-redefs [light-args/http-post-bytes-detailed! (fn [_ _ _ _ cb] (cb {:status 403 :body "forbidden"}))]
-                 (mealy-rpc/replicate-published-pointer-async! st1 "capability-publish" base-pub "https://ns1.bitecho.org" #(reset! cb1 %)))
+             _ (with-redefs [node-main/http-post-bytes-detailed! (fn [_ _ _ _ cb] (cb {:status 403 :body "forbidden"}))]
+                 (node-main/replicate-published-pointer-async! st1 "capability-publish" base-pub "https://ns1.bitecho.org" #(reset! cb1 %)))
              ;; 2. Signed Storage RPC put succeeds with 0 raw HTTP calls
              st2 (atom (:state auth-pub)) rpc2 (atom 0) raw2 (atom 0) cb2 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-put-artifact! (fn [_ _ _ _ d] (swap! rpc2 inc) (d {:ok? true :storage-rpc? true :transport :http}))
-                             light-args/http-post-bytes-detailed! (fn [& _] (swap! raw2 inc))]
-                 (mealy-rpc/replicate-published-pointer-async! st2 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb2 %)))
+             _ (with-redefs [ln-shared/storage-rpc-put-artifact! (fn [_ _ _ _ d] (swap! rpc2 inc) (d {:ok? true :storage-rpc? true :transport :http}))
+                             node-main/http-post-bytes-detailed! (fn [& _] (swap! raw2 inc))]
+                 (node-main/replicate-published-pointer-async! st2 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb2 %)))
              comm2 (hub-dispatch/commit-pointer-replication-compat @st2 auth-pub @cb2)
              ;; 3. HTTP 402 fails closed without legacy HTTP fallback
              st3 (atom (:state auth-pub)) raw3 (atom 0) cb3 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-put-artifact! (fn [_ _ _ _ d] (d {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))
-                             light-args/http-post-bytes-detailed! (fn [& _] (swap! raw3 inc))]
-                 (mealy-rpc/replicate-published-pointer-async! st3 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb3 %)))
+             _ (with-redefs [ln-shared/storage-rpc-put-artifact! (fn [_ _ _ _ d] (d {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))
+                             node-main/http-post-bytes-detailed! (fn [& _] (swap! raw3 inc))]
+                 (node-main/replicate-published-pointer-async! st3 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb3 %)))
              ;; 4. Non-enforce transport error falls back with counted diagnostic
              st4 (atom (:state auth-pub)) raw4 (atom 0) cb4 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-put-artifact! (fn [_ _ _ _ d] (d {:ok? false :error :http-rpc-transport-error}))
-                             light-args/http-post-bytes-detailed! (fn [_ _ _ _ cb] (swap! raw4 inc) (cb {:status 200 :body "ok"}))]
-                 (mealy-rpc/replicate-published-pointer-async! st4 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb4 %)))]
+             _ (with-redefs [ln-shared/storage-rpc-put-artifact! (fn [_ _ _ _ d] (d {:ok? false :error :http-rpc-transport-error}))
+                             node-main/http-post-bytes-detailed! (fn [_ _ _ _ cb] (swap! raw4 inc) (cb {:status 200 :body "ok"}))]
+                 (node-main/replicate-published-pointer-async! st4 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb4 %)))]
          (is (and (false? (:ok? @cb1)) (= 403 (:status @cb1)) (= 1 (get-in @st1 [:diagnostics :capability-publish-legacy-http-fallback]))))
          (is (and (= 1 @rpc2) (= 0 @raw2) (true? (:ok? @cb2)) (true? (get-in comm2 [:response "replicated"]))))
          (is (and (= 0 @raw3) (false? (:ok? @cb3)) (= 402 (:status @cb3)) (= 1 (get-in @st3 [:diagnostics :remote-pointer-publish-failed]))))
@@ -522,27 +521,27 @@
              good-cid (crypto/sha256-hex good-b)
              bad-b (crypto/compact-u8 (.encode enc "tampered-payload"))
              sa1 (atom state) cb1 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? true :bytes bad-b}))
-                             light-args/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? false :status 500}))]
+             _ (with-redefs [ln-shared/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? true :bytes bad-b}))
+                             node-main/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? false :status 500}))]
                  (node-main/hydrate-artifact-get-async! nil sa1 {"cmd" "artifact-get" "cid" good-cid "sync" true} "https://ns1.bitecho.org" {:pubkey-hex pubkey :privkey-bytes privkey} #(reset! cb1 %)))
              sa2 (atom state) cb2 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? false :error :rpc-unavailable}))
-                             light-args/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? true :status 200 :bytes good-b}))]
+             _ (with-redefs [ln-shared/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? false :error :rpc-unavailable}))
+                             node-main/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? true :status 200 :bytes good-b}))]
                  (node-main/hydrate-artifact-get-async! nil sa2 {"cmd" "artifact-get" "cid" good-cid} "https://ns1.bitecho.org" {:pubkey-hex pubkey :privkey-bytes privkey} #(reset! cb2 %)))
              sa3 (atom state) cb3 (atom nil)
-             _ (with-redefs [conn-core/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? false :error :rpc-unavailable}))
-                             light-args/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? true :status 200 :bytes bad-b}))]
+             _ (with-redefs [ln-shared/storage-rpc-get-blob! (fn [_ _ _ _ d] (d {:ok? false :error :rpc-unavailable}))
+                             node-main/http-get-bytes! (fn [_ _ _ _ cb] (cb {:ok? true :status 200 :bytes bad-b}))]
                  (node-main/hydrate-artifact-get-async! nil sa3 {"cmd" "artifact-get" "cid" good-cid} "https://ns1.bitecho.org" {:pubkey-hex pubkey :privkey-bytes privkey} #(reset! cb3 %)))
              ;; run-bounded-workers!
              done-cnt (atom 0) def-fin (atom nil)
-             _ (light-args/run-bounded-workers! 3 0 (fn [i ok _ _] (if (< i 2) (do (ok) (ok)) (reset! def-fin ok))) #(swap! done-cnt inc))
+             _ (node-main/run-bounded-workers! 3 0 (fn [i ok _ _] (if (< i 2) (do (ok) (ok)) (reset! def-fin ok))) #(swap! done-cnt inc))
              before-fin @done-cnt
              _ (when-let [f @def-fin] (f) (f))
              fail-cnt (atom 0) seen-c (atom false)
-             _ (light-args/run-bounded-workers! 2 2 (fn [i ok fail c?] (if (zero? i) (do (ok) (fail #(swap! fail-cnt inc))) (do (fail #(swap! fail-cnt inc)) (fail #(swap! fail-cnt inc)) (reset! seen-c (c?)))))
-                                                #(throw (js/Error. "unexpected")))
+             _ (node-main/run-bounded-workers! 2 2 (fn [i ok fail c?] (if (zero? i) (do (ok) (fail #(swap! fail-cnt inc))) (do (fail #(swap! fail-cnt inc)) (fail #(swap! fail-cnt inc)) (reset! seen-c (c?)))))
+                                               #(throw (js/Error. "unexpected")))
              p-chk (atom nil) p-fin (atom nil) caught (atom nil)
-             _ (try (light-args/run-bounded-workers! 2 2 (fn [i ok _ c?] (if (zero? i) (do (reset! p-chk c?) (reset! p-fin ok)) (throw (js/Error. "sync-boom")))) (fn [] nil))
+             _ (try (node-main/run-bounded-workers! 2 2 (fn [i ok _ c?] (if (zero? i) (do (reset! p-chk c?) (reset! p-fin ok)) (throw (js/Error. "sync-boom")))) (fn [] nil))
                     (catch :default e (reset! caught (.-message e))))]
          (is (and (= 1 (get-in @sa1 [:diagnostics :remote-blob-cid-mismatch])) (nil? (get-in @cb1 [:artifact-blobs good-cid]))))
          (is (and (some? (get-in @cb2 [:artifact-blobs good-cid])) (zero? (long (or (get-in @sa2 [:diagnostics :remote-blob-cid-mismatch]) 0)))))

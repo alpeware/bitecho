@@ -64,7 +64,7 @@
                       state (setup-test-state node-pub-hex sender-pub-hex initial-bal)
                       res (sm/handle-event state unwrapped)
                       st' (:state res)
-                      msg-id (-> unwrapped :message :message-id)]
+                      msg-id (get-in unwrapped [:message :message-id])]
                   (and (some? unwrapped)
                        (= :receive-gossip (:type unwrapped))
                        (string? msg-id)
@@ -136,13 +136,13 @@
         (let [st0 (setup-test-state node-pub-hex sender-pub-hex initial-bal)
               res1 (sm/handle-event st0 unwrapped)
               st1 (:state res1)
-              msg-id (-> unwrapped :message :message-id)]
+              msg-id (get-in unwrapped [:message :message-id])]
           (is (= (get-in st1 [:ledger sender-pub-hex :balance]) (- initial-bal burn-amt)))
           (is (= (get-in st1 [:epoch-burns 1]) burn-amt))
 
           ;; 3. Contagion delivery applies transfer to ledger
           (let [res2 (sm/handle-event st1 {:type :on-deliver
-                                           :payload (-> unwrapped :message :payload)
+                                           :payload (get-in unwrapped [:message :payload])
                                            :message-id msg-id})
                 st2 (:state res2)]
             (is (= (get-in st2 [:ledger receiver-pub-hex :balance]) transfer-amt))
@@ -240,18 +240,18 @@
           parsed (sim/parse-sim-args args)]
       (is (= "devnet/bootstrap.edn" (:bootstrap-file parsed)))
       (is (= ".ssh/keypair.edn" (:keypair-file parsed)))
-      (is (= 10 (-> parsed :opts :agents)))
-      (is (= 30 (-> parsed :opts :messages)))
-      (is (= 500 (-> parsed :opts :burn)))))
+      (is (= 10 (get-in parsed [:opts :agents])))
+      (is (= 30 (get-in parsed [:opts :messages])))
+      (is (= 500 (get-in parsed [:opts :burn])))))
 
   (testing "parse-sim-args parses explicit flags"
     (let [args ["bootstrap.edn" "keypair.edn" "--agents" "5" "--messages" "50" "--burn" "750"]
           parsed (sim/parse-sim-args args)]
       (is (= "bootstrap.edn" (:bootstrap-file parsed)))
       (is (= "keypair.edn" (:keypair-file parsed)))
-      (is (= 5 (-> parsed :opts :agents)))
-      (is (= 50 (-> parsed :opts :messages)))
-      (is (= 750 (-> parsed :opts :burn)))))
+      (is (= 5 (get-in parsed [:opts :agents])))
+      (is (= 50 (get-in parsed [:opts :messages])))
+      (is (= 750 (get-in parsed [:opts :burn])))))
 
   (testing "parse-sim-args throws ex-info on missing positional arguments"
     (is (thrown? Exception (sim/parse-sim-args [])))
@@ -265,9 +265,9 @@
       (is (= ".ssh/custody.edn" (:keypair-file parsed)))
       (is (= "target-pubkey-hex" (:recipient parsed)))
       (is (= 1000000 (:amount parsed)))
-      (is (= 1 (-> parsed :opts :seq)))
-      (is (= [] (-> parsed :opts :deps)))
-      (is (= 100 (-> parsed :opts :burn)))))
+      (is (= 1 (get-in parsed [:opts :seq])))
+      (is (= [] (get-in parsed [:opts :deps])))
+      (is (= 100 (get-in parsed [:opts :burn])))))
 
   (testing "parse-fund-args parses explicit flags"
     (let [args ["bootstrap.edn" "keypair.edn" "target-hex" "50000"
@@ -277,17 +277,17 @@
       (is (= "keypair.edn" (:keypair-file parsed)))
       (is (= "target-hex" (:recipient parsed)))
       (is (= 50000 (:amount parsed)))
-      (is (= 3 (-> parsed :opts :seq)))
-      (is (= ["hash-1" "hash-2"] (-> parsed :opts :deps)))
-      (is (= 250 (-> parsed :opts :burn)))))
+      (is (= 3 (get-in parsed [:opts :seq])))
+      (is (= ["hash-1" "hash-2"] (get-in parsed [:opts :deps])))
+      (is (= 250 (get-in parsed [:opts :burn])))))
 
   (testing "parse-fund-args parses short flags"
     (let [args ["bootstrap.edn" "keypair.edn" "target-hex" "20000"
                 "-s" "7" "-d" "[\"hash-prev\"]" "-b" "150"]
           parsed (sim/parse-fund-args args)]
-      (is (= 7 (-> parsed :opts :seq)))
-      (is (= ["hash-prev"] (-> parsed :opts :deps)))
-      (is (= 150 (-> parsed :opts :burn)))))
+      (is (= 7 (get-in parsed [:opts :seq])))
+      (is (= ["hash-prev"] (get-in parsed [:opts :deps])))
+      (is (= 150 (get-in parsed [:opts :burn])))))
 
   (testing "parse-fund-args throws ex-info on missing positional arguments"
     (is (thrown? Exception (sim/parse-fund-args [])))

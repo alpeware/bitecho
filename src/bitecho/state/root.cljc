@@ -6,6 +6,7 @@
    60s CAS-retry instrumentation, CI top-level atom inventory scanner,
    and bounded HTTP waiter / SMTP line buffer guards.
    Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5."
+  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
@@ -781,9 +782,9 @@
        :else
        (let [computed (trusted-root-manifest-digest manifest)
              embedded (:manifest/sha256 manifest)
-             exp-str (when (schema/non-blank-str? expected-digest)
+             exp-str (when (and (string? expected-digest) (not (str/blank? expected-digest)))
                        (str/lower-case (str/trim expected-digest)))
-             emb-str (when (schema/non-blank-str? embedded)
+             emb-str (when (and (string? embedded) (not (str/blank? embedded)))
                        (str/lower-case (str/trim embedded)))
              sunset (:witness-sunset manifest)
              sunset-ok? (and (map? sunset)
@@ -1108,7 +1109,7 @@
               :or {source :bundled
                    allow-unpinned-override? false}}]
    (let [override-source? (contains? #{:config :override} source)
-         explicit-exp (when (schema/non-blank-str? expected-digest)
+         explicit-exp (when (and (string? expected-digest) (not (str/blank? expected-digest)))
                         (str/lower-case (str/trim expected-digest)))
          lkg? (boolean has-lkg?)
          lkg-act (if lkg? :retain-lkg :fail-closed)]
@@ -1305,6 +1306,8 @@
 ;; Light Updater, Mesh Chunk Assembly & Control-Plane Router
 ;; (Extracted from `bitecho.deploy.core` in BIP-060 Wave 1B)
 ;; =============================================================================
+
+(def ^:private bytes? fressian/bytes?)
 
 (defn- norm-cid-val [v] (or (schema/normalize-hex v) (str v)))
 
@@ -1997,7 +2000,7 @@
         req-id (:req-id req)
         offset (schema/long0 (:offset req))
         req-len (max 1 (min default-mesh-chunk-size-bytes (long (or (:length req) default-mesh-chunk-size-bytes))))]
-    (if-not (and blob-bytes (fressian/bytes? blob-bytes))
+    (if-not (and blob-bytes (bytes? blob-bytes))
       (cond-> {:type :artifact-blob-chunk-res
                :ok? false
                :error :not-found
@@ -2061,7 +2064,7 @@
       (let [off (long (or (:offset resp) -1))
             total (long (or (:total-bytes resp) -1))
             chunk-bs (:bytes resp)
-            chunk-len (if (and chunk-bs (fressian/bytes? chunk-bs))
+            chunk-len (if (and chunk-bs (bytes? chunk-bs))
                         #?(:clj (long (alength ^bytes chunk-bs))
                            :cljs (long (.-byteLength chunk-bs)))
                         -1)
@@ -2280,7 +2283,7 @@
    `:manifest? true :ok? true/false` verifying `total_sha256 == expected-total-cid`,
    chunk-count/size bounds, valid 64-hex chunk CIDs, and exact total-bytes sum."
   [bs expected-total-cid]
-  (when (and bs (fressian/bytes? bs))
+  (when (and bs (bytes? bs))
     (when-let [parsed (chunk-const/try-parse-chunk-manifest-bytes bs)]
       (let [m (:manifest parsed)
             total-sha (schema/normalize-hex (or (get m "total_sha256") (:total-sha256 m)))
@@ -2899,7 +2902,7 @@
                    aborted-mid-body?)
               (let [partial-bs (:partial-bytes event)
                     valid-partial? (and partial-bs
-                                        (fressian/bytes? partial-bs)
+                                        (bytes? partial-bs)
                                         (pos? received-bytes)
                                         total-bytes
                                         (< received-bytes total-bytes)
@@ -3003,7 +3006,7 @@
               ;; Origin ignored Range header and sent full 200 OK body
               (= 200 status)
               (let [bs (:bytes event)
-                    actual-cid (when (and bs (fressian/bytes? bs)) (crypto/sha256-hex bs))]
+                    actual-cid (when (and bs (bytes? bs)) (crypto/sha256-hex bs))]
                 (if (and target-cid actual-cid (= target-cid actual-cid))
                   (stage-verified-blob state ep cur-gen pending actual-cid bs)
                   (let [diag {:fx/type :fx/diagnose
@@ -3020,7 +3023,7 @@
                     end (long (or (:end event) -1))
                     total (long (or (:total-bytes event) -1))
                     chunk-bs (:bytes event)
-                    chunk-len (if (and chunk-bs (fressian/bytes? chunk-bs))
+                    chunk-len (if (and chunk-bs (bytes? chunk-bs))
                                 #?(:clj (long (alength ^bytes chunk-bs))
                                    :cljs (long (.-byteLength chunk-bs)))
                                 -1)
@@ -3095,7 +3098,7 @@
           (let [pending (:pending-update state)
                 expected-cid (or (:target-cid pending) (schema/normalize-hex (:cid event)))
                 bs (:bytes event)
-                actual-cid (when (and bs (fressian/bytes? bs)) (crypto/sha256-hex bs))]
+                actual-cid (when (and bs (bytes? bs)) (crypto/sha256-hex bs))]
             (cond
               ;; Phase 1: Reassembling individual verified chunks of a BIP-017a chunk manifest
               (= :fetching-manifest-chunks (:phase state))
@@ -3105,7 +3108,7 @@
                     cur-chunk (nth chunks idx nil)
                     exp-chunk-cid (:cid cur-chunk)
                     exp-chunk-size (schema/long0 (:size cur-chunk))
-                    actual-size (long (if (and bs (fressian/bytes? bs)) (fressian/count-bytes bs) -1))]
+                    actual-size (long (if (and bs (bytes? bs)) (fressian/count-bytes bs) -1))]
                 (if (and cur-chunk
                          actual-cid
                          (= actual-cid exp-chunk-cid)
@@ -3391,7 +3394,7 @@
 (defn classify-updater-pointer-response
   "Pure classifier for `:fetch-pointer` HTTP responses shared across Node light/full and JVM shells."
   [{:keys [res pointer-url trusted-deploy-authorities mesh-connected? epoch generation]}]
-  (if (and (:ok? res) (fressian/bytes? (:bytes res)))
+  (if (and (:ok? res) (bytes? (:bytes res)))
     (let [ptr (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
                    (catch #?(:clj Exception :cljs :default) _ nil))]
       (if (map? ptr)
@@ -3422,7 +3425,7 @@
   [{:keys [res crl-url from-poll? epoch generation]}]
   (let [fp? (boolean from-poll?)
         with-ep (fn [ev] (cond-> ev (some? epoch) (assoc :epoch epoch)))]
-    (if (and (:ok? res) (fressian/bytes? (:bytes res)))
+    (if (and (:ok? res) (bytes? (:bytes res)))
       (let [crl (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
                      (catch #?(:clj Exception :cljs :default) _ nil))]
         (if (map? crl)

@@ -106,7 +106,7 @@
       (is (= ["BIP-037"] (mapv :bip/id (didx/query-bips ri {:author pk2}))))
       ;; Sessions metadata query + hard secrets boundary across ALL datoms in EAVT
       (let [sess-rows (didx/query-sessions-meta ri {:peer pk1})
-            all-datoms (btree/range-slice (-> ri :db :eavt)
+            all-datoms (btree/range-slice (get-in ri [:db :eavt])
                                           [nil nil nil nil]
                                           [cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
                                           idx/compare-eavt)

@@ -105,7 +105,7 @@
                                                         :seq 1
                                                         :state-data state-data})]
         (is (= "global" (:subnet-id default-pack)))
-        (is (= "global" (-> default-pack :pointer :pointer/subnet))))
+        (is (= "global" (get-in default-pack [:pointer :pointer/subnet]))))
 
       ;; Successful unpack, anti-rollback, invalid sig, target mismatch, bit-flipped CID
       (let [unpack #(storage/unpack-encrypted-state (merge {:privkey priv :pubkey pub :blob blob :pointer ptr :min-expected-seq 5} %))
@@ -143,7 +143,7 @@
       (is (= (str "subnet/nexus/capability/" pub "/uop-kernel-gemm") (:path (storage/pack-capability-descriptor (assoc base :subnet-id "nexus")))))
       (is (true? (:ok? cap-res)))
       (is (= [:compute/uop-kernel 500 10 kernel-cid 4.2]
-             [(:capability/type cap) (:capability/price-echo cap) (:capability/burn-floor cap) (:capability/target-cid cap) (-> cap :capability/metadata :speedup)]))
+             [(:capability/type cap) (:capability/price-echo cap) (:capability/burn-floor cap) (:capability/target-cid cap) (get-in cap [:capability/metadata :speedup])]))
       (is (= [false :stale-pointer-rollback] [(:ok? stale-res) (:error stale-res)])))))
 
 ;; =============================================================================
@@ -184,7 +184,7 @@
                       p2 (storage/pack-encrypted-state req)
                       u1 (storage/unpack-encrypted-state {:privkey private :pubkey pub :blob (:blob p1) :pointer (:pointer p1) :min-expected-seq seq-num})]
                   (and (:ok? p1) (:ok? p2) (= (:cid p1) (:cid p2))
-                       (java.util.Arrays/equals ^bytes (-> p1 :blob :blob/bytes) ^bytes (-> p2 :blob :blob/bytes))
+                       (java.util.Arrays/equals ^bytes (get-in p1 [:blob :blob/bytes]) ^bytes (get-in p2 [:blob :blob/bytes]))
                        (:ok? u1) (= data (:data u1))))))
 
 (defspec ^{:doc "Invariant: encrypt-storage-payload fails closed with :missing-nonce-bytes when nonce is nil"}

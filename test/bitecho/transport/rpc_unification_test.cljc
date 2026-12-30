@@ -9,7 +9,11 @@
    - Generation-tagged `reduce-rpc-client` command-sequence model (`defspec`)
    - Legacy HTTP 410 sunset enforcement & Tier 1 exemptions (`defspec`)
    - Fressian `:wire` roundtrip, JVM loopback `HttpServer` `POST /rpc/v1` integration & runtime telemetry."
-  (:require [bitecho.browser-cli :as browser-cli]
+  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            #?(:clj [clojure.data.json :as json])
+            [bitecho.browser-cli :as browser-cli]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
@@ -23,19 +27,15 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
-               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.shell.jvm :as jvm-shell]
-                      [clojure.data.json :as json]]))
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
                    [java.net InetSocketAddress URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
@@ -158,14 +158,14 @@
                             (recur (rest remaining) st (+ now-ms 10) seq-n))
                           :recv-stale
                           (let [rid (or (first (keys (:pending st))) "req-stale")
-                                before (-> st :diagnostics :stale-ignored)
+                                before (get-in st [:diagnostics :stale-ignored])
                                 [st' effs] (rpc/reduce-rpc-client st {:type :recv-res :gen (dec (:generation st)) :res (rpc/make-rpc-res rid true {} nil)})]
-                            (if (and (= (inc before) (-> st' :diagnostics :stale-ignored)) (some #(= :stale-rpc-response (:reason %)) effs))
+                            (if (and (= (inc before) (get-in st' [:diagnostics :stale-ignored])) (some #(= :stale-rpc-response (:reason %)) effs))
                               (recur (rest remaining) st' (+ now-ms 10) seq-n) false))
                           :recv-unknown
-                          (let [before (-> st :diagnostics :dropped)
+                          (let [before (get-in st [:diagnostics :dropped])
                                 [st' effs] (rpc/reduce-rpc-client st {:type :recv-res :gen (:generation st) :res (rpc/make-rpc-res "never-sent" true {} nil)})]
-                            (if (and (= (inc before) (-> st' :diagnostics :dropped)) (some #(= :unknown-rpc-req-id (:reason %)) effs))
+                            (if (and (= (inc before) (get-in st' [:diagnostics :dropped])) (some #(= :unknown-rpc-req-id (:reason %)) effs))
                               (recur (rest remaining) st' (+ now-ms 10) seq-n) false))
                           :tick
                           (let [[st' _] (rpc/reduce-rpc-client st {:type :tick-timeout :now-ms (+ now-ms a)})]
@@ -183,7 +183,7 @@
                    ep (gen/choose 200 500)]
                   (let [r (rpc/legacy-http-route-allowed? p {:legacy-http-sunset-epoch 200 :current-epoch ep})]
                     (and (false? (:allowed? r)) (= 410 (:status r)) (= :legacy-http-sunset (:error r))
-                         (= :fx/diagnose (-> r :diagnose :fx/type)))))))
+                         (= :fx/diagnose (get-in r [:diagnose :fx/type])))))))
 
 (defspec ^{:doc "Tier1 core asset routes exempt from sunset."}
   prop-tier1-core-asset-routes-exempt-from-sunset 40
@@ -228,9 +228,9 @@
       (is (= [1 1 1 :idle false] [(kernel/current-generation st1) (kernel/current-generation st2) (kernel/current-generation st4)
                                   (:phase rt-sum) (:shutting_down rt-sum)]))
       (is (some #(= :fx/diagnose (:fx/type %)) eff3))
-      (is (= [true false true true] [f1? f2? (= rt-s1 rt-s2) (-> rt-s1 :control :shutting-down?)]))
-      (is (= ["c1" nil nil ["c2" "c3"]] [n1 n2 n3 (-> rt3 :control :queue)]))
-      (is (= ["c2" "c3" nil false] [c1 c2 c3 (-> rt6 :control :processing?)]))
+      (is (= [true false true true] [f1? f2? (= rt-s1 rt-s2) (get-in rt-s1 [:control :shutting-down?])]))
+      (is (= ["c1" nil nil ["c2" "c3"]] [n1 n2 n3 (get-in rt3 [:control :queue])]))
+      (is (= ["c2" "c3" nil false] [c1 c2 c3 (get-in rt6 [:control :processing?])]))
       (is (= {:atom-count 2 :phase :open :generation 3} (get status-resp "runtime_root")))))
 
   (testing "13 canonical verbs, query dispatch, spend --amount, connect --leave, bearer lock-intent, ctl --cmd-file & legacy diagnostics"
@@ -243,11 +243,11 @@
           r-unsub (hub-dispatch/handle-command (:state r-sub) (:cmd-map unsub-p) (:privkey-bytes id))
           r-lock (hub-dispatch/handle-command st0 {"cmd" "lock-intent" "amount" 10000 "puzzle_source" "(fn [env sol] true)" "expires_epoch" 200} (:privkey-bytes id))
           posted (atom nil) emitted (atom nil)
-          ctl-res (light-rt/run-ctl! {:state-dir "/tmp/fake-ctl" :ctl-subverb nil :ctl-cmd-map {"cmd" "status"}}
-                                     {:control-exists? (constantly true) :read-control-json (constantly {"port" 59999 "token" "tok-1"})
-                                      :build-cmd-map (fn [_ _] (throw (ex-info "unexpected" {})))
-                                      :http-post-ctl! (fn [p t m _ cb] (reset! posted {:port p :token t :cmd-map m}) (cb {:ok? true :status 200 :body "{\"ok\":true}"}))
-                                      :parse-json-or-raw (fn [_] {"ok" true}) :emit-raw! (fn [_] nil) :emit! #(reset! emitted %) :finish! (fn [r c] {:resp r :code c})})
+          ctl-res (ln-shared/run-ctl! {:state-dir "/tmp/fake-ctl" :ctl-subverb nil :ctl-cmd-map {"cmd" "status"}}
+                                      {:control-exists? (constantly true) :read-control-json (constantly {"port" 59999 "token" "tok-1"})
+                                       :build-cmd-map (fn [_ _] (throw (ex-info "unexpected" {})))
+                                       :http-post-ctl! (fn [p t m _ cb] (reset! posted {:port p :token t :cmd-map m}) (cb {:ok? true :status 200 :body "{\"ok\":true}"}))
+                                       :parse-json-or-raw (fn [_] {"ok" true}) :emit-raw! (fn [_] nil) :emit! #(reset! emitted %) :finish! (fn [r c] {:resp r :code c})})
           dl-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})) (:privkey-bytes id))
           bad-dl (hub-dispatch/handle-command st0 {"cmd" "query" "datalog" "[:find ?s :where ("} (:privkey-bytes id))
           emp-dl (hub-dispatch/handle-command st0 {"cmd" "query"} (:privkey-bytes id))
@@ -332,7 +332,7 @@
                                                                                "voucher" {"dac_id" (:dac-id valid-dac) "type" "spend-dac" "issuer" (:issuer valid-dac) "holder" (:holder valid-dac)
                                                                                           "cap" (:cap valid-dac) "issued_epoch" (:issued-epoch valid-dac) "expiry_epoch" (:expiry-epoch valid-dac)
                                                                                           "spent" 0 "revoked" false "signature" (:signature valid-dac)}}) ctx)]
-      (is (and (false? (:ok? bad-op)) (= :unsupported-rpc-op (:error bad-op)) (= :fx/diagnose (-> bad-op :diagnose :fx/type))))
+      (is (and (false? (:ok? bad-op)) (= :unsupported-rpc-op (:error bad-op)) (= :fx/diagnose (get-in bad-op [:diagnose :fx/type]))))
       (is (and (true? (rpc/tier-1-legacy-http-allowed? "/relay/v1/poll" {:paid-reads-enabled? true}))
                (true? (rpc/tier-1-legacy-http-allowed? "/directory/v1/lookup" {:paid-reads-enabled? true}))
                (false? (rpc/tier-1-legacy-http-allowed? "/artifact/v1/blob/deadbeef" {:paid-reads-enabled? true}))
@@ -340,8 +340,8 @@
       (is (and (= :wire (:route r-wire)) (= 0 (:http-sockets-opened r-wire))
                (= :http (:route r-http) (:route r-ro)) (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http))
                (= :none (:route r-none)) (= :no-transport-available (:error r-none))))
-      (is (and (= 1 (-> c2 :diagnostics :duplicate-req-id)) (some #(= :duplicate-rpc-req-id (:reason %)) dup-effs)
-               (= 1 (-> c3 :diagnostics :dropped)) (some #(= :missing-rpc-gen (:reason %)) nogen-effs) (contains? (:pending c3) "dup-1")))
+      (is (and (= 1 (get-in c2 [:diagnostics :duplicate-req-id])) (some #(= :duplicate-rpc-req-id (:reason %)) dup-effs)
+               (= 1 (get-in c3 [:diagnostics :dropped])) (some #(= :missing-rpc-gen (:reason %)) nogen-effs) (contains? (:pending c3) "dup-1")))
       (is (= (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)
              (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)))
       (is (true? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts))))
@@ -350,21 +350,21 @@
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "e" :blob-get-chunk req-base valid-dac) (assoc v-opts :current-epoch 101)))))
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "r" :blob-get-chunk req-base valid-dac) (assoc v-opts :revoked-dacs #{"dac-1"})))))
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "u" :blob-get-chunk req-base untrusted-dac) v-opts))))
-      (is (and (true? (:ok? dir-json-res)) (= "302a...nexus" (-> dir-json-res :data :pubkey))
-               (true? (:ok? chk-json-res)) (= 1024 (-> chk-json-res :data :length))
+      (is (and (true? (:ok? dir-json-res)) (= "302a...nexus" (get-in dir-json-res [:data :pubkey]))
+               (true? (:ok? chk-json-res)) (= 1024 (get-in chk-json-res [:data :length]))
                (= 7 (get-in ptr-json ["data" "pointer" "pointer_seq"]) (get-in ptr-back [:res :data :pointer :pointer-seq]))))))
 
   (testing "Fressian :wire roundtrip through wrap-v2 -> unwrap-authenticated-agent-event -> dispatch-rpc-request -> reduce-rpc-client"
     (let [agent (make-id "wire-rt")
           req (rpc/make-rpc-req "wire-rt-1" :directory-lookup {:domain "bitecho.org" :nickname "nexus" :name "bitecho.org/nexus"})
-          decoded-req (:event (env2/unwrap-authenticated-agent-event-detailed (fressian/encode-wire (env2-h/wrap-v2 req (:pub agent) (:priv agent)))))
+          decoded-req (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-wire (env2-h/wrap-v2 req (:pub agent) (:priv agent)))))
           [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state) {:type :send-req :req-id "wire-rt-1" :op :directory-lookup :route :wire :now-ms 1000 :timeout-ms 5000})
           res (rpc/dispatch-rpc-request :wire decoded-req {:handlers {:directory-lookup (fn [{:keys [name]}] {:ok? true :data {:path (str "dir/" name) :pubkey "302a...nexus"}})}})
           decoded-res (fressian/decode-wire (fressian/encode-wire res))
           [st2 effs] (rpc/reduce-rpc-client st1 {:type :recv-res :gen 1 :res decoded-res})]
-      (is (and (contains? env2/allowed-agent-events :rpc-req) (contains? core-mesh/ephemeral-agent-rpc-types :rpc-req)
-               (= :rpc-req (:type decoded-req)) (true? (:ok? decoded-res)) (= "302a...nexus" (-> decoded-res :data :pubkey))
-               (empty? (:pending st2)) (= 1 (-> st2 :diagnostics :completed)) (some #(= :complete-rpc (:op %)) effs))))))
+      (is (and (contains? core-mesh/allowed-agent-events :rpc-req) (contains? core-mesh/ephemeral-agent-rpc-types :rpc-req)
+               (= :rpc-req (:type decoded-req)) (true? (:ok? decoded-res)) (= "302a...nexus" (get-in decoded-res [:data :pubkey]))
+               (empty? (:pending st2)) (= 1 (get-in st2 [:diagnostics :completed])) (some #(= :complete-rpc (:op %)) effs))))))
 
 #?(:clj
    (deftest loopback-http-rpc-and-jvm-telemetry-test
@@ -420,6 +420,6 @@
              (is (and (= 400 (:status r-mtu)) (= "chunk-length-exceeds-mtu" (get-in r-mtu [:body "error"]))))
              (is (= 410 (.statusCode r-410))))
            (finally (.stop server 0))))
-       (jvm-shell/record-jvm-runtime-root-telemetry! {:conn-phase :open :conn-generation 4 :pending-rpc-count 2})
-       (let [rctx (jvm-shell/build-light-runtime-ctx)]
-         (is (= [:open 4 2] [(-> rctx :runtime-root :phase) (-> rctx :runtime-root :generation) (-> rctx :runtime-root :pending_rpc_count)]))))))
+       (jvm-ln/record-jvm-runtime-root-telemetry! {:conn-phase :open :conn-generation 4 :pending-rpc-count 2})
+       (let [rctx (jvm-ln/build-light-runtime-ctx)]
+         (is (= [:open 4 2] [(get-in rctx [:runtime-root :phase]) (get-in rctx [:runtime-root :generation]) (get-in rctx [:runtime-root :pending_rpc_count])]))))))

@@ -33,7 +33,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.murmur.core :as murmur]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as bip048-rt]
@@ -401,7 +400,7 @@
   [id seed & [{:keys [byzantine? treasury-pubkey keypair peers-map] :or {byzantine? false}}]]
   (let [rng (crypto/make-random seed)
         kp (or keypair (crypto/generate-keypair rng))
-        pub-hex (fressian/bytes->hex (:public kp))
+        pub-hex (streamlet/bytes->hex (:public kp))
         priv-bytes (:private kp)
         cfg (config/make-config {:mesh-nodes {pub-hex 10}
                                  :min-stake 10
@@ -447,7 +446,7 @@
   [id seed validator-pubkey]
   (let [rng (crypto/make-random seed)
         kp (crypto/generate-keypair rng)
-        pub-hex (fressian/bytes->hex (:public kp))
+        pub-hex (streamlet/bytes->hex (:public kp))
         browser-conn (browser/initial-conn-state)
         dtls-cert (dtls/generate-simulated-cert (b/make-rng seed))
         webrtc-conn (dc/create-connection {:simulated-dtls? true
@@ -476,11 +475,11 @@
         val-ids (or validator-ids (mapv #(str "node" (inc %)) (range num-validators)))
         n (count val-ids)
         treasury-kp (crypto/generate-keypair master-rng)
-        treasury-pub (fressian/bytes->hex (:public treasury-kp))
+        treasury-pub (streamlet/bytes->hex (:public treasury-kp))
         raw-kps (vec (repeatedly n #(crypto/generate-keypair master-rng)))
-        sorted-kps (vec (sort-by #(fressian/bytes->hex (:public %)) raw-kps))
+        sorted-kps (vec (sort-by #(streamlet/bytes->hex (:public %)) raw-kps))
         assigned-kps (into {} (map-indexed (fn [idx id] [id (nth sorted-kps (mod (inc idx) n))]) val-ids))
-        peers-map (into {} (map (fn [[_ kp]] [(fressian/bytes->hex (:public kp)) (:public kp)]) assigned-kps))
+        peers-map (into {} (map (fn [[_ kp]] [(streamlet/bytes->hex (:public kp)) (:public kp)]) assigned-kps))
         raw-nodes (into (sorted-map)
                         (map-indexed (fn [idx id]
                                        [id (create-validator-node id
@@ -1102,7 +1101,7 @@
 
     ;; MUT-03: Compare pointer sequence ignoring leader-term
     (let [kp (crypto/generate-keypair)
-          pub (fressian/bytes->hex (:public kp))
+          pub (streamlet/bytes->hex (:public kp))
           priv (:private kp)
           p1 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "sub1" :pointer/path "p"
@@ -1247,7 +1246,7 @@
     ;; JEP-01: Byzantine Vote Equivocation in accumulate-vote
     (let [kp (crypto/generate-keypair)
           pub (:public kp)
-          pub-hex (fressian/bytes->hex pub)
+          pub-hex (streamlet/bytes->hex pub)
           priv (:private kp)
           b1 {:epoch 1 :parent-hash "genesis"}
           b2 {:epoch 1 :parent-hash "genesis"}
@@ -1255,8 +1254,8 @@
           b2-hash "b2-hash-2222"
           sig1 (crypto/sign priv (fressian/utf8->bytes b1-hash))
           sig2 (crypto/sign priv (fressian/utf8->bytes b2-hash))
-          v1 (streamlet/->Vote b1-hash 1 (fressian/bytes->hex sig1))
-          v2 (streamlet/->Vote b2-hash 1 (fressian/bytes->hex sig2))
+          v1 (streamlet/->Vote b1-hash 1 (streamlet/bytes->hex sig1))
+          v2 (streamlet/->Vote b2-hash 1 (streamlet/bytes->hex sig2))
           st0 {:blocks {b1-hash b1 b2-hash b2}
                :peers-map {pub-hex pub}
                :block-votes {}
@@ -1278,7 +1277,7 @@
                           (fn [state vote voter-pubkey-bytes n]
                             (let [b-hash (when (map? vote) (:block-hash vote))]
                               (if (and b-hash (streamlet/verify-vote-signature vote voter-pubkey-bytes))
-                                (let [pubkey-hex (fressian/bytes->hex voter-pubkey-bytes)
+                                (let [pubkey-hex (streamlet/bytes->hex voter-pubkey-bytes)
                                       current-votes (get-in state [:block-votes b-hash] #{})
                                       new-votes (conj current-votes pubkey-hex)
                                       state-with-vote (-> state
@@ -1303,13 +1302,13 @@
                     :streamlet-retention-epochs 10}
           kp (crypto/generate-keypair)
           pub-bytes (:public kp)
-          pub-hex (fressian/bytes->hex pub-bytes)
+          pub-hex (streamlet/bytes->hex pub-bytes)
           priv (:private kp)
           raw-gap (streamlet/->Block 10 "gap-parent" [] pub-hex)
           gap-block (streamlet/sign-block raw-gap priv)
           gap-hash (streamlet/hash-block gap-block)
           vote-sig (crypto/sign priv (fressian/utf8->bytes gap-hash))
-          gap-vote (streamlet/->Vote gap-hash 10 (fressian/bytes->hex vote-sig))
+          gap-vote (streamlet/->Vote gap-hash 10 (streamlet/bytes->hex vote-sig))
           gap-bundle [{:block gap-block :votes {pub-hex gap-vote}}]
           init-st {:peers-map {pub-hex pub-bytes}
                    :epoch 1
@@ -1348,7 +1347,7 @@
     ;; JEP-03: Finalized ancestor gap recovery in canonical-unexecuted-finalized-chain
     (let [kp (crypto/generate-keypair)
           pub-bytes (:public kp)
-          pub-hex (fressian/bytes->hex pub-bytes)
+          pub-hex (streamlet/bytes->hex pub-bytes)
           priv (:private kp)
           raw1 (streamlet/->Block 50 "gap-parent" [] pub-hex)
           b1 (streamlet/sign-block raw1 priv)
@@ -1362,9 +1361,9 @@
           v1-sig (crypto/sign priv (fressian/utf8->bytes b1-hash))
           v2-sig (crypto/sign priv (fressian/utf8->bytes b2-hash))
           v3-sig (crypto/sign priv (fressian/utf8->bytes b3-hash))
-          v1 (streamlet/->Vote b1-hash 50 (fressian/bytes->hex v1-sig))
-          v2 (streamlet/->Vote b2-hash 51 (fressian/bytes->hex v2-sig))
-          v3 (streamlet/->Vote b3-hash 52 (fressian/bytes->hex v3-sig))
+          v1 (streamlet/->Vote b1-hash 50 (streamlet/bytes->hex v1-sig))
+          v2 (streamlet/->Vote b2-hash 51 (streamlet/bytes->hex v2-sig))
+          v3 (streamlet/->Vote b3-hash 52 (streamlet/bytes->hex v3-sig))
           bundle [{:block b1 :votes {pub-hex v1}}
                   {:block b2 :votes {pub-hex v2}}
                   {:block b3 :votes {pub-hex v3}}]
@@ -1388,16 +1387,16 @@
                :executed-finalized exec-set}))
           mutated-03
           (fn [sc-fn]
-            (with-redefs [murmur/canonical-unexecuted-finalized-chain
+            (with-redefs [sm/canonical-unexecuted-finalized-chain
                           (fn [& _] [])]
               (sc-fn)))]
       (swap! results assoc :JEP-03 (verify-jepsen-bug :JEP-03 "state-machine/finalized-ancestor-gap-recovery" scenario-03 mutated-03)))
 
     ;; JEP-04: SMR divergence on t-priv in apply-epoch-treasury-boundary
     (let [kp (crypto/generate-keypair)
-          pub (fressian/bytes->hex (:public kp))
+          pub (streamlet/bytes->hex (:public kp))
           t-kp (crypto/generate-keypair)
-          t-pub (fressian/bytes->hex (:public t-kp))
+          t-pub (streamlet/bytes->hex (:public t-kp))
           t-priv (:private t-kp)
           base-st {:epoch 1
                    :validators [pub]
@@ -1412,8 +1411,8 @@
           follower-st (assoc base-st :treasury-privkey nil)
           scenario-04
           (fn []
-            (let [res-leader (murmur/apply-epoch-treasury-boundary leader-st 2)
-                  res-follower (murmur/apply-epoch-treasury-boundary follower-st 2)
+            (let [res-leader (sm/apply-epoch-treasury-boundary leader-st 2)
+                  res-follower (sm/apply-epoch-treasury-boundary follower-st 2)
                   ledger-lead (:ledger res-leader)
                   ledger-foll (:ledger res-follower)
                   mints-lead (:total-minted res-leader 0)
@@ -1427,8 +1426,8 @@
                :follower-minted mints-foll}))
           mutated-04
           (fn [sc-fn]
-            (let [orig-apply murmur/apply-epoch-treasury-boundary]
-              (with-redefs [murmur/apply-epoch-treasury-boundary
+            (let [orig-apply sm/apply-epoch-treasury-boundary]
+              (with-redefs [sm/apply-epoch-treasury-boundary
                             (fn [st ep]
                               (if (nil? (:treasury-privkey st))
                                 st
@@ -1438,7 +1437,7 @@
 
     ;; JEP-05: Sunset custody burn conservation in burn-unspent-bootstrap-custody & process-treasury-epoch
     (let [cust-kp (crypto/generate-keypair)
-          cust-pub (fressian/bytes->hex (:public cust-kp))
+          cust-pub (streamlet/bytes->hex (:public cust-kp))
           init-custody 5000000000
           base-st {:epoch 100
                    :bootstrap-sunset-epoch 100
@@ -1450,7 +1449,7 @@
                    :trailing-burns [0]}
           scenario-05
           (fn []
-            (let [st' (murmur/apply-epoch-treasury-boundary base-st 100)
+            (let [st' (sm/apply-epoch-treasury-boundary base-st 100)
                   world {:nodes {"node1" {:state st'}}}
                   conservation-res (check-tokenomics-conservation world)]
               {:valid? (boolean (and (:valid? conservation-res)
@@ -1479,7 +1478,7 @@
           scenario-06
           (fn []
             (let [st' (with-redefs [treasury/split-mint (constantly {:streamlet 3 :mesh 0})]
-                        (murmur/apply-epoch-treasury-boundary base-st 2))
+                        (sm/apply-epoch-treasury-boundary base-st 2))
                   dust (long (:mint-dust st' 0))
                   unclaimed (long (:unclaimed-mint st' 0))]
               {:valid? (boolean (and (> dust 0) (= unclaimed 0)))
@@ -1539,7 +1538,7 @@
                :pending-receipts receipts-cnt}))
           mutated-07
           (fn [sc-fn]
-            (with-redefs [murmur/spendable-balance
+            (with-redefs [sm/spendable-balance
                           (fn [st pk]
                             (long (or (get-in st [:ledger pk :balance]) 0)))]
               (sc-fn)))]
@@ -1547,7 +1546,7 @@
 
     ;; JEP-08: Pointer lexicographic canonical sort tuple [term seq target sig]
     (let [kp (crypto/generate-keypair)
-          pub (fressian/bytes->hex (:public kp))
+          pub (streamlet/bytes->hex (:public kp))
           priv (:private kp)
           ctx {:path-acl [{:pattern "test" :principal {:type :pubkey :pubkey pub}}]}
           p1 (data/sign-pointer priv {:pointer/authority pub
@@ -1776,10 +1775,10 @@
           kp-recip-a (crypto/generate-keypair)
           kp-recip-b (crypto/generate-keypair)
           kp-recip-c (crypto/generate-keypair)
-          sender (fressian/bytes->hex (:public kp-sender))
-          recip-a (fressian/bytes->hex (:public kp-recip-a))
-          recip-b (fressian/bytes->hex (:public kp-recip-b))
-          recip-c (fressian/bytes->hex (:public kp-recip-c))
+          sender (streamlet/bytes->hex (:public kp-sender))
+          recip-a (streamlet/bytes->hex (:public kp-recip-a))
+          recip-b (streamlet/bytes->hex (:public kp-recip-b))
+          recip-c (streamlet/bytes->hex (:public kp-recip-c))
           payload (fressian/utf8->bytes "payload-c")
           signer-c (let [pqc-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (:private kp-sender)))
                          pk (:public-key pqc-kp)

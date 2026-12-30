@@ -2,7 +2,6 @@
   "Canonical trust grant verification and revocation persistence test suite (graduated from BIP-059 S2 & P2a)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.contagion.core :as contagion]
             [bitecho.core.caretaker :as caretaker]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
@@ -11,7 +10,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.economy.account :as account]
+            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -19,14 +18,12 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.murmur.core :as murmur]
             [bitecho.observability.telemetry-archive :as archive]
             [bitecho.rpc.pipeline :as rpc-pipe]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.storage.app-release :as app-release]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -207,7 +204,7 @@
                           rel env-ok {:trusted-signers #{pid m2-id} :threshold 2 :require-pqc-identity? true}))))
         (is (false? (:ok? (app-release/verify-release-quorum-envelope
                            rel env-bad-ed {:trusted-signers #{(:spki-hex k1) m2-id} :threshold 2 :require-pqc-identity? true}))))
-        ;; W4_MS 0x04 :multisig-mldsa65 state-root/verify-config-pointer (active 2-of-3 pass & CRL member reject)
+        ;; W4_MS 0x04 :multisig-mldsa65 deploy/verify-config-pointer (active 2-of-3 pass & CRL member reject)
         (let [m3 (pqc/mldsa65-keygen dsa-prov)
               m3-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key m3)))
               ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:public-key pqc-kp) (:public-key m2) (:public-key m3)]))
@@ -215,15 +212,15 @@
               ptr {:seq 42 :activate-at-epoch 300000 :code-target-cid (apply str (repeat 64 "e"))
                    :domains {} :author-pubkey ms-pid}
               ptr-bytes (crypto/canonical-signing-bytes
-                         (state-root/canonical-config-pointer-signing-payload
-                          (state-root/canonical-config-pointer-map ptr)))
+                         (deploy/canonical-config-pointer-signing-payload
+                          (deploy/canonical-config-pointer-map ptr)))
               mp1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key pqc-kp) :signer-sk (:private-key pqc-kp) :context :pointer} ptr-bytes dsa-prov))
               mp2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key m2) :signer-sk (:private-key m2) :context :pointer} ptr-bytes dsa-prov))
               ptr-0x04 (assoc ptr :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor ms-desc :member-proofs [mp1 mp2] :context :pointer})]
           (is (true? (schema/valid-principal? m3-id)))
-          (is (true? (:ok? (state-root/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
+          (is (true? (:ok? (deploy/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
           (is (= :revoked-deploy-authority
-                 (:error (state-root/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :revoked-deploy-authorities #{m2-id}} ptr-0x04)))))
+                 (:error (deploy/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :revoked-deploy-authorities #{m2-id}} ptr-0x04)))))
         ;; core/data :dac pointer proof must fail closed on tampered :signature (d0161f8 fix)
         (let [ag (env2-h/kp-from-seed 19)
               dac-ok {:anchor-pubkey (:spki-hex k1) :agent-pubkey (:spki-hex ag)
@@ -360,8 +357,8 @@
                :actor (:spki-hex b-kp)
                :amount 50}]
       (is (true? (:ok? child-g)))
-      (is (= 1 (-> child-g :grant :grant/depth)))
-      (is (= (:grant/id root-g) (-> child-g :grant :grant/parent-cid)))
+      (is (= 1 (get-in child-g [:grant :grant/depth])))
+      (is (= (:grant/id root-g) (get-in child-g [:grant :grant/parent-cid])))
       (is (true? (:ok? (grant/authorized? {:grant (:grant child-g)
                                            :parent-chain [root-g]
                                            :request req
@@ -431,14 +428,14 @@
           ;; 3. Read-only Vault-DAC adapter
           ph64 (apply str (repeat 64 "c"))
           v-create-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                 (account/vault-create-signing-tuple {:network-uri net :network-genesis-cid "" :vault-id "v-s2" :entity-uri "" :custody-bucket nil :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1})))
+                                                                 (vault/vault-create-signing-tuple {:network-uri net :network-genesis-cid "" :vault-id "v-s2" :entity-uri "" :custody-bucket nil :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1})))
           v-st (-> (vault/create-vault
                     {:network-uri net :vaults {} :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 20000000 :seq 0 :deps []}} :diagnostics {}}
                     {:vault-id "v-s2" :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1 :signature v-create-sig})
                    :state
                    (assoc :network-uri net))
           v-iss-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                              (account/dac-issue-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200})))
+                                                              (vault/dac-issue-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200})))
           v-iss (vault/issue-vault-spend-dac
                  v-st
                  {:dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200 :signer-pubkey (:spki-hex issuer) :signature v-iss-sig})
@@ -493,13 +490,13 @@
                         {:origin-kind :vault :origin-id "v1" :owner (:spki-hex issuer)
                          :meta {:payer (:spki-hex issuer)} :amount 100000 :asset-id :ECHO :epoch 1}))
           v-iss1-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                               (account/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50})))
+                                                               (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50})))
           v-iss1 (vault/issue-vault-spend-dac vst0 {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50 :signer-pubkey (:spki-hex issuer) :signature v-iss1-sig})
           v-rev-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                              (account/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1"})))
+                                                              (vault/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1"})))
           v-rev (vault/revoke-vault-spend-dac (:state v-iss1) {:dac-id "vd-1" :signer-pubkey (:spki-hex issuer) :signature v-rev-sig})
           v-reiss-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                (account/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90})))
+                                                                (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90})))
           v-reiss (vault/issue-vault-spend-dac (:state v-rev) {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90 :signer-pubkey (:spki-hex issuer) :signature v-reiss-sig})]
       (is (false? (rpc/valid-rpc-voucher? empty-ops-dac {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :op :blob-get-chunk})))
       (is (false? (:ok? r-neg)))
@@ -601,7 +598,7 @@
       ;; Vector H1 Repro #3b: live state_machine root multisig fails closed on bob-proof hijack
       (let [vals-coll [(:spki-hex alice) (:spki-hex charlie)]
             mesh-coll ["node1"]
-            sm-bytes (contagion/reconfigure-membership-signing-bytes "rcpt-h1" 10 vals-coll mesh-coll)
+            sm-bytes (sm/reconfigure-membership-signing-bytes "rcpt-h1" 10 vals-coll mesh-coll)
             bob-tx-pf (:proof (principal/sign-principal-proof
                                {:signer-alg :ed25519 :signer-pk (:spki-hex bob) :signer-sk (:private bob) :context :tx}
                                sm-bytes dsa-prov))
@@ -613,10 +610,10 @@
                                    sm-bytes dsa-prov))
             sm-st {:root-owner-multisig {:pubkeys #{(:pid alice) (:pid charlie)} :threshold 2}}
             rcpt-base {:receipt-id "rcpt-h1" :effective-epoch 10 :validators vals-coll :mesh-nodes mesh-coll}]
-        (is (false? (murmur/verify-reconfigure-membership?
+        (is (false? (sm/verify-reconfigure-membership?
                      sm-st
                      (assoc rcpt-base :root-signatures {(:pid alice) bob-tx-pf (:pid charlie) bob-tx-pf}))))
-        (is (true? (murmur/verify-reconfigure-membership?
+        (is (true? (sm/verify-reconfigure-membership?
                     sm-st
                     (assoc rcpt-base :root-signatures {(:pid alice) alice-tx-pf (:pid charlie) charlie-tx-pf})))))
       ;; Vector H1 Repro #2: forged :grant-v1 claiming :grant/issuer alice signed with bob's key
@@ -1151,12 +1148,12 @@
         (is (= {"ok" true "revoked" true "status" "revoked" "grant_id" gid}
                (select-keys resp1 ["ok" "revoked" "status" "grant_id"])))
         (is (nil? (:dac st1)))
-        (is (contains? (-> st1 :grant-revocations :revoked-ids) gid))
+        (is (contains? (get-in st1 [:grant-revocations :revoked-ids]) gid))
         (is (contains? (:revoked-dacs st1) gid))
         (is (= "ignored-stale" (get resp-stale "status")))
-        (is (= 1 (-> st2 :diagnostics :grant-revocation-ignored-stale)))
+        (is (= 1 (get-in st2 [:diagnostics :grant-revocation-ignored-stale])))
         (is (false? (get resp-forged "ok")))
-        (is (= 1 (-> st3 :diagnostics :grant-revocation-unauthorized-issuer)))
+        (is (= 1 (get-in st3 [:diagnostics :grant-revocation-unauthorized-issuer])))
         (is (= 1 (get (:payload (first (second (hub-ops/exec-status st2 1000)))) "grant_revocations_count")))))
 
     (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
@@ -1205,9 +1202,9 @@
           (is (some #(= :fx/exec (:fx/type %)) fx-before))
           (is (true? (:applied? sub-rev-res)))
           (is (= :revoked (:status sub-rev-res)))
-          (is (contains? (-> inst1 :grant-revocations :revoked-ids) gid))
+          (is (contains? (get-in inst1 [:grant-revocations :revoked-ids]) gid))
           (is (contains? (:revoked-dac-ids (subnet/pointer-verify-ctx inst1 (:pid holder) 1000)) gid))
-          (is (= 1 (-> inst2 :diagnostics :grant-revocation-ignored-stale)))
+          (is (= 1 (get-in inst2 [:diagnostics :grant-revocation-ignored-stale])))
           (is (contains? (:revoked-ids sctx-after) gid))
           (is (contains? (:revoked-dacs sctx-after) gid))
           (is (revoked-fx? fx-after))))
@@ -1235,5 +1232,5 @@
                                                        :finalized-epoch 60})]
                   (and (false? (:applied? res))
                        (= :grant-revocation-unauthorized-issuer (:error res))
-                       (not (contains? (-> res :state :revoked-dac-ids) gid))
+                       (not (contains? (get-in res [:state :revoked-dac-ids]) gid))
                        (not (contains? (get-in res [:state :grant-revocations :revoked-ids]) gid))))))

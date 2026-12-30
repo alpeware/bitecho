@@ -11,21 +11,19 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.net.relay-pool :as relay-pool]
-            [bitecho.ops.incident :as incident]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
+            [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.transport.rpc :as rpc]
+            #?(:clj [clojure.java.shell :as sh])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?@(:clj [[bitecho.shell.http :as shell-http]
-                      [clojure.java.shell :as sh]])))
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-test-keypair
   []
@@ -80,12 +78,12 @@
                                           op-allowed?)]
                     (if expected-ok?
                       (and (true? (:ok? sel))
-                           (= "dac-gen-1" (-> sel :voucher :dac-id))
-                           (= req-id (-> sel :voucher :nonce))
+                           (= "dac-gen-1" (get-in sel [:voucher :dac-id]))
+                           (= req-id (get-in sel [:voucher :nonce]))
                            (>= (:remaining-ech sel) req-ech))
                       (and (false? (:ok? sel))
                            (nil? (:voucher sel))
-                           (= :fx/diagnose (-> sel :diagnose :fx/type))))))))
+                           (= :fx/diagnose (get-in sel [:diagnose :fx/type]))))))))
 
 (defspec ^{:doc "verify-storage-rpc-voucher-balance rejects forged/untrusted/expired/revoked vouchers (balance=0) and computes exact ledger-adjusted balance for valid signed Spend-DACs"}
   prop-verify-storage-rpc-voucher-balance-fail-closed-test
@@ -202,7 +200,7 @@
   (testing "storage-rpc-get-blob! and storage-rpc-put-artifact! auto-select signed Spend-DAC from state-atom with unique per-chunk :nonce so multi-chunk RPCs never hit :voucher-replay"
     (let [issuer (make-test-keypair)
           client (make-test-keypair)
-          derived-pid (:principal-id (conn-core/identity->mldsa65-signer client))
+          derived-pid (:principal-id (ln-shared/identity->mldsa65-signer client))
           dac (spend-dac/issue-spend-dac
                (:pubkey-hex issuer)
                (:privkey-bytes issuer)
@@ -257,7 +255,7 @@
                               (let [res (rpc/try-dispatch-relay-rpc-envelope wire-bytes rpc-ctx)]
                                 (on-done {:ok? true :rpc-res (:rpc-res res)})))
           result-box (atom nil)]
-      (conn-core/storage-rpc-get-blob!
+      (ln-shared/storage-rpc-get-blob!
        state-atom
        {:cid expected-cid :subnet "bitecho.org/dev"}
        {:pubkey-hex (:pubkey-hex client)
@@ -320,7 +318,7 @@
                               :verified-sender (:pubkey-hex attacker)})]
       (is (true? (:ok? sel)))
       (is (= "dac-trusted" (:dac-id sel)) "Must unwrap :light-state and skip untrusted issuer anchor")
-      (is (= "br-1" (-> sel :voucher :nonce)))
+      (is (= "br-1" (get-in sel [:voucher :nonce])))
       (is (true? (:ok? v-holder-ok)))
       (is (= 500 (:balance v-holder-ok)))
       (is (false? (:ok? v-holder-mismatch)))
@@ -464,14 +462,14 @@
   (testing "FIX-STORAGE-RPC-ENFORCE-CURSOR-AND-COLD-BLOB-READ: atom-instance? recognizes cursor/lens reifications (IDeref+IReset+ISwap), attach-publish-rpc-context captures :storage-rpc-state-snapshot, storage-rpc-get-blob! attaches vouchers, and diagnostics increment on the cursor"
     (let [root (atom {:core {:epoch 100}})
           lens (make-test-cursor root [:core])]
-      (is (true? (conn-core/atom-instance? (atom {}))))
-      (is (true? (conn-core/atom-instance? lens)))
-      (is (false? (conn-core/atom-instance? nil)))
-      (is (false? (conn-core/atom-instance? {})))
-      (is (false? (conn-core/atom-instance? "not-an-atom"))))
+      (is (true? (ln-shared/atom-instance? (atom {}))))
+      (is (true? (ln-shared/atom-instance? lens)))
+      (is (false? (ln-shared/atom-instance? nil)))
+      (is (false? (ln-shared/atom-instance? {})))
+      (is (false? (ln-shared/atom-instance? "not-an-atom"))))
     (let [issuer (make-test-keypair)
           client (make-test-keypair)
-          derived-pid (:principal-id (conn-core/identity->mldsa65-signer client))
+          derived-pid (:principal-id (ln-shared/identity->mldsa65-signer client))
           dac (spend-dac/issue-spend-dac
                (:pubkey-hex issuer)
                (:privkey-bytes issuer)
@@ -528,10 +526,10 @@
                                 (on-done {:ok? true :rpc-res (:rpc-res res)})))
           ok-box (atom nil)
           miss-box (atom nil)]
-      (is (= 100 (-> enriched :storage-rpc-state-snapshot :epoch)))
-      (is (contains? (-> enriched :storage-rpc-state-snapshot :spend-dacs) "dac-cursor-1"))
+      (is (= 100 (get-in enriched [:storage-rpc-state-snapshot :epoch])))
+      (is (contains? (get-in enriched [:storage-rpc-state-snapshot :spend-dacs]) "dac-cursor-1"))
       (is (= "dac-cursor-1" (:spend-dac-id enriched)))
-      (conn-core/storage-rpc-get-blob!
+      (ln-shared/storage-rpc-get-blob!
        lens
        {:cid expected-cid :subnet "devnet.bitecho.org"}
        {:pubkey-hex (:pubkey-hex client)
@@ -544,7 +542,7 @@
       (is (true? (:ok? @ok-box)) (pr-str @ok-box))
       (is (= 1 (count @seen-vouchers)))
       (is (= "dac-cursor-1" (:dac-id (first @seen-vouchers))))
-      (conn-core/storage-rpc-get-blob!
+      (ln-shared/storage-rpc-get-blob!
        lens
        {:cid expected-cid :subnet "devnet.bitecho.org" :spend-dac-id "dac-missing"}
        {:pubkey-hex (:pubkey-hex client)
@@ -570,8 +568,8 @@
                                    e1 (ln-shared/attach-publish-rpc-context {:k 1} {:pubkey-hex "aa"} plain-a {})
                                    e2 (ln-shared/attach-publish-rpc-context {:k 1} {:pubkey-hex "aa"} cursor-a {})]
                                (and (= (:storage-rpc-state-snapshot e1) (:storage-rpc-state-snapshot e2))
-                                    (= ep (-> e2 :storage-rpc-state-snapshot :epoch))
-                                    (= dac-count (count (-> e2 :storage-rpc-state-snapshot :spend-dacs)))))))]
+                                    (= ep (get-in e2 [:storage-rpc-state-snapshot :epoch]))
+                                    (= dac-count (count (get-in e2 [:storage-rpc-state-snapshot :spend-dacs])))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest disk-blob-candidate-paths-sharded-and-fail-closed-test
@@ -602,11 +600,11 @@
 
 (deftest storage-rpc-artifact-put-skips-trailing-legacy-rep-envelope-and-jvm-infra-keys-acl-test
   (testing "FIX-STORAGE-RPC-SPEND-DAC-DEFAULTS-AND-INFRA-PARITY: pure helper suppresses trailing legacy rep-envelope when Storage-RPC already succeeded"
-    (is (false? (conn-core/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :http})))
-    (is (false? (conn-core/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :wire})))
-    (is (false? (conn-core/emit-legacy-artifact-rep-envelopes? {:ok? true :storage-rpc? true})))
-    (is (true? (conn-core/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
-    (is (false? (conn-core/emit-legacy-artifact-rep-envelopes? {:ok? false :endpoints ["https://ns1.bitecho.org"]}))))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :http})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :wire})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :storage-rpc? true})))
+    (is (true? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? false :endpoints ["https://ns1.bitecho.org"]}))))
   #?(:clj
      (testing "JVM shell/infra.clj delegates default-infra-policy to core/infra.cljc which includes keys/* allowlist rule for doc-blog-signers"
        (let [shell-src (slurp "src/bitecho/shell/infra.clj")
@@ -619,10 +617,10 @@
   (let [kp (crypto/generate-keypair "b1-holder-id-ed25519-seed")
         pub-hex (basalt/bytes->hex (:public kp))
         priv (:private kp)
-        derived-pid (:principal-id (conn-core/identity->mldsa65-signer {:pubkey-hex pub-hex
+        derived-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
                                                                         :privkey-bytes priv}))
         other-kp (crypto/generate-keypair "b1-other-actor-seed")
-        other-pid (:principal-id (conn-core/identity->mldsa65-signer {:pubkey-hex (basalt/bytes->hex (:public other-kp))
+        other-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex (basalt/bytes->hex (:public other-kp))
                                                                       :privkey-bytes (:private other-kp)}))]
     (prop/for-all [ep (gen/choose 100 500000)
                    cap (gen/choose 100 200000)
@@ -780,11 +778,11 @@
   (testing "B1 pure helpers: merge-browser-storage-voucher-dacs evicts stale mismatched vdac-browser-storage-* while preserving unrelated entries; best-known-browser-epoch picks max epoch"
     (let [kp (crypto/generate-keypair "b1-helper-seed")
           pub-hex (basalt/bytes->hex (:public kp))
-          pid (:principal-id (conn-core/identity->mldsa65-signer {:pubkey-hex pub-hex
+          pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
                                                                   :privkey-bytes (:private kp)}))
           stale-id "vdac-browser-storage-100-aaaaaaaaaaaa"
           fresh-id "vdac-browser-storage-200-aaaaaaaaaaaa"
-          merged (relay-pool/merge-browser-storage-voucher-dacs
+          merged (browser/merge-browser-storage-voucher-dacs
                   {stale-id {:dac-id stale-id :holder pub-hex :issuer pub-hex}
                    "vdac-concurrent-existing-1" {:dac-id "vdac-concurrent-existing-1" :holder pub-hex}
                    "faucet-dac-9" {:dac-id "faucet-dac-9" :holder pub-hex}}
@@ -794,15 +792,15 @@
       (is (contains? merged fresh-id) "Fresh echp1-bound voucher must be present")
       (is (contains? merged "vdac-concurrent-existing-1") "Unrelated existing entry must not be clobbered")
       (is (contains? merged "faucet-dac-9") "Faucet DAC must be preserved")
-      (is (= 365432 (relay-pool/best-known-browser-epoch {:light-state {:epoch 0 :account {:finalized-epoch 365432}}})))
-      (is (= 365999 (relay-pool/best-known-browser-epoch {:light-state {:epoch 100 :latest-checkpoint {:epoch 365999}}})))
-      (is (= 0 (relay-pool/best-known-browser-epoch {:light-state {}})))))
+      (is (= 365432 (browser/best-known-browser-epoch {:light-state {:epoch 0 :account {:finalized-epoch 365432}}})))
+      (is (= 365999 (browser/best-known-browser-epoch {:light-state {:epoch 100 :latest-checkpoint {:epoch 365999}}})))
+      (is (= 0 (browser/best-known-browser-epoch {:light-state {}})))))
   #?(:clj
      (testing "B1 browser_main.cljs wiring: :holder-id resolution, cold-refresh /statusz epoch fetch, and eager hydrate-browser-live-mldsa65! in init-node"
        (let [bm-src (slurp "src/bitecho/browser_main.cljs")]
-         (is (str/includes? bm-src "relay-pool/resolve-browser-principal-summary"))
+         (is (str/includes? bm-src "browser/resolve-browser-principal-summary"))
          (is (str/includes? bm-src ":holder-id"))
-         (is (str/includes? bm-src "relay-pool/merge-browser-storage-voucher-dacs"))
+         (is (str/includes? bm-src "browser/merge-browser-storage-voucher-dacs"))
          (is (str/includes? bm-src "/statusz?format=json"))
          (let [init-idx (.indexOf bm-src "(defn init-node")
                poll-idx (.indexOf bm-src "(defn start-browser-relay-poll!")
@@ -841,7 +839,7 @@
         pub-spki (basalt/bytes->hex (:public kp-map))
         pub-raw64 (kp/normalize-pubkey-hex pub-spki)
         priv (:private kp-map)
-        signer (conn-core/identity->mldsa65-signer {:pubkey-hex pub-spki :privkey-bytes priv})
+        signer (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-spki :privkey-bytes priv})
         dsa-pk-hex (basalt/bytes->hex (:signer-pk signer))
         pk-sig-hex (basalt/bytes->hex (crypto/sign priv (pqc/mldsa65-pk-binding-bytes pub-raw64 dsa-pk-hex)))]
     {:pubkey-spki pub-spki
@@ -916,8 +914,8 @@
                     (and (true? ok-binding?)
                          (true? ok-auth?)
                          (true? (:ok? ver-ptr))
-                         (= (:dsa-pk-hex bob) (-> ver-ptr :pointer :pointer/mldsa65-pk))
-                         (= (:mldsa65-pk-sig bob) (-> ver-ptr :pointer :pointer/mldsa65-pk-sig))
+                         (= (:dsa-pk-hex bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk]))
+                         (= (:mldsa65-pk-sig bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk-sig]))
                          ;; Negative 1: Alice forging Bob rejected fail-closed
                          (false? (core-data/pointer-inline-mldsa65-binding-valid? alice-forged-ptr (:principal-id alice) nil))
                          (false? (rpc/pointer-sender-authorized? alice-forged-ptr (:principal-id alice) {}))
@@ -1001,11 +999,11 @@
                         :rotation-registry-fn #(deref rot-reg-atom)
                         :current-epoch-fn (constantly cur-epoch)
                         :now-ms-fn (constantly 1798312500000)
-                        :meter-step-fn #(rt-adapter/step-atom-pair! meter-atom %)
+                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
                         :meter-read-fn #(deref meter-atom)
-                        :payment-ledger-step-fn #(rt-adapter/step-atom-pair! voucher-atom %)
+                        :payment-ledger-step-fn #(server-shared/step-atom-pair! voucher-atom %)
                         :payment-ledger-read-fn #(deref voucher-atom)
-                        :pointer-get-fn incident/rpc-pointer-get
+                        :pointer-get-fn server-shared/rpc-pointer-get
                         :resolve-cid-blob-fn (fn [cid]
                                                (if-let [entry (get-in @subnet-atom [:data :blobs :entries cid])]
                                                  {:ok? true :blob entry :bytes (:bytes entry) :media-type (:media-type entry)}
@@ -1029,8 +1027,8 @@
                                   (on-done {:ok? false
                                             :status (:status disp)
                                             :rpc-res (:rpc-res disp)
-                                            :rpc-error (-> disp :rpc-res :error)
-                                            :error (or (-> disp :rpc-res :error) :rpc-failed)}))))
+                                            :rpc-error (get-in disp [:rpc-res :error])
+                                            :error (or (get-in disp [:rpc-res :error]) :rpc-failed)}))))
           backup-bytes (fressian/utf8->bytes "encrypted-backup-payload-v1-unrotated-browser")
           backup-blob (core-data/make-blob backup-bytes "application/x-bitecho-e2ee-fressian")
           backup-path (str "storage/" (:pubkey-raw64 user) "/state-backup-v1")
@@ -1051,7 +1049,7 @@
                      :current-epoch cur-epoch}
           put-res (atom nil)]
       ;; 1. Unrotated backupPut (:blob-put-chunk + :pointer-put) succeeds end-to-end under :v 2!
-      (conn-core/storage-rpc-put-artifact!
+      (ln-shared/storage-rpc-put-artifact!
        user-state
        {:blob backup-blob :pointer backup-ptr :subnet "bitecho.org/infra"}
        user-opts
@@ -1070,7 +1068,7 @@
       ;; 2. backupRestore (:pointer-get + :blob-get-chunk) with unrotated :v 2 echp1... sender succeeds!
       (let [pg-res (atom nil)
             bg-res (atom nil)]
-        (conn-core/storage-rpc-pointer-get!
+        (ln-shared/storage-rpc-pointer-get!
          user-state
          {:subnet "bitecho.org/infra" :path backup-path}
          user-opts
@@ -1078,7 +1076,7 @@
          #(reset! pg-res %))
         (is (true? (:ok? @pg-res)) (pr-str @pg-res))
         (is (= (:blob/cid backup-blob) (get-in @pg-res [:data :pointer :pointer/target])))
-        (conn-core/storage-rpc-get-blob!
+        (ln-shared/storage-rpc-get-blob!
          user-state
          {:cid (:blob/cid backup-blob) :subnet "bitecho.org/infra"}
          user-opts
@@ -1105,7 +1103,7 @@
                       :pointer/proof {:proof/type :self}})
             circle-state (atom {:epoch cur-epoch :spend-dacs {"vdac-b4-circle-1" circle-dac}})
             circle-res (atom nil)]
-        (conn-core/storage-rpc-pointer-put!
+        (ln-shared/storage-rpc-pointer-put!
          circle-state
          {:pointer doc-ptr :subnet "bitecho.org/infra" :path "docs/b4-test.md"}
          {:pubkey-hex (:pubkey-spki circle-member)
@@ -1129,7 +1127,7 @@
                               :pointer/mldsa65-pk (:dsa-pk-hex alice)
                               :pointer/mldsa65-pk-sig alice-forge-sig)
             forge-res (atom nil)]
-        (conn-core/storage-rpc-pointer-put!
+        (ln-shared/storage-rpc-pointer-put!
          alice-state
          {:pointer forged-ptr :subnet "bitecho.org/infra" :path backup-path}
          {:pubkey-hex (:pubkey-spki alice)
@@ -1155,7 +1153,7 @@
                                 :pointer/mldsa65-pk (:dsa-pk-hex user)
                                 :pointer/mldsa65-pk-sig (flip-hex-char (:mldsa65-pk-sig user) 7))
             tamp-res (atom nil)]
-        (conn-core/storage-rpc-pointer-put!
+        (ln-shared/storage-rpc-pointer-put!
          user-state
          {:pointer tampered-ptr :subnet "bitecho.org/infra" :path backup-path}
          user-opts
@@ -1177,7 +1175,7 @@
                        :pointer/target (:blob/cid backup-blob)
                        :pointer/proof {:proof/type :self}})
             ret-res (atom nil)]
-        (conn-core/storage-rpc-pointer-put!
+        (ln-shared/storage-rpc-pointer-put!
          user-state
          {:pointer ptr-seq2 :subnet "bitecho.org/infra" :path backup-path}
          user-opts
@@ -1194,9 +1192,9 @@
                         :live-mldsa65 {:mldsa65-pk-hex (:dsa-pk-hex user)
                                        :mldsa65-privkey-bytes (:signer-sk (:mldsa65-signer user))
                                        :mldsa65-pk-sig (:mldsa65-pk-sig user)}}
-          signer (relay-pool/build-browser-mldsa65-signer browser-node)
-          env2-opts (relay-pool/build-browser-env2-opts browser-node nil)
-          rpc-opts (relay-pool/build-browser-storage-rpc-opts
+          signer (browser/build-browser-mldsa65-signer browser-node)
+          env2-opts (browser/build-browser-env2-opts browser-node nil)
+          rpc-opts (browser/build-browser-storage-rpc-opts
                     browser-node
                     {:pubkey-hex (:pubkey-spki user)
                      :privkey-bytes nil
@@ -1213,8 +1211,8 @@
                 :pointer/proof {:proof/type :self}})
           attached (rpc/maybe-attach-pointer-mldsa65-binding ptr rpc-opts)]
       (is (= (:mldsa65-pk-sig user) (:mldsa65-pk-sig signer)))
-      (is (= (:mldsa65-pk-sig user) (-> env2-opts :mldsa65-signer :mldsa65-pk-sig)))
-      (is (= (:mldsa65-pk-sig user) (-> rpc-opts :mldsa65-signer :mldsa65-pk-sig)))
+      (is (= (:mldsa65-pk-sig user) (get-in env2-opts [:mldsa65-signer :mldsa65-pk-sig])))
+      (is (= (:mldsa65-pk-sig user) (get-in rpc-opts [:mldsa65-signer :mldsa65-pk-sig])))
       (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk attached)))
       (is (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig attached)))
       (is (true? (rpc/pointer-sender-authorized? attached (:principal-id user) {})))))
@@ -1224,6 +1222,6 @@
              br-src (slurp "src/bitecho/shell/browser.cljc")]
          (is (str/includes? br-src "mldsa65-pk-binding-bytes"))
          (is (str/includes? br-src ":mldsa65-pk-sig"))
-         (is (str/includes? bm-src "relay-pool/browser-live-mldsa65-binding-request"))
-         (is (str/includes? bm-src "relay-pool/attach-browser-live-mldsa65-pk-sig"))
+         (is (str/includes? bm-src "browser/browser-live-mldsa65-binding-request"))
+         (is (str/includes? bm-src "browser/attach-browser-live-mldsa65-pk-sig"))
          (is (str/includes? bm-src "ensure-browser-mldsa65-pk-sig!"))))))
