@@ -602,6 +602,22 @@
     :else
     "global"))
 
+(defn sign-or-defer-envelope
+  "BIP-079B: Pure canonical signing helper for hub envelopes/records.
+   When `privkey` is `nil` or `:defer-crypto`, attaches a canonical deferred
+   `:crypto-effect {:fx/type :fx/crypto :op :sign-and-emit ...}` instead of
+   requiring raw secret bytes in core; otherwise signs via `principal/prove`
+   and attaches `sig-field` (default `:signature`)."
+  ([envelope privkey pubkey signing-payload]
+   (sign-or-defer-envelope envelope privkey pubkey signing-payload :signature))
+  ([envelope privkey pubkey signing-payload sig-field]
+   (if (or (nil? privkey) (= :defer-crypto privkey))
+     (assoc envelope
+            :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                            :sender pubkey :signature-field sig-field
+                            :envelope envelope :signing-payload signing-payload})
+     (assoc envelope sig-field (:sig (principal/prove privkey signing-payload))))))
+
 (defn wrap-agent-event
   "Pure portable `.cljc` agent envelope wrapper (identical wire layout across JVM and CLJS,
    zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`).
@@ -623,18 +639,17 @@
                       env2/wrap-agent-event-detailed))
          v2-raw (when (fn? v2-enc)
                   (v2-enc clean pubkey privkey effective-dac opts))
-         v2-cand (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)]
+         v2-cand (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)
+         base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
+                       :subnet-id sub-id :agent-pubkey pubkey :event clean}
+                effective-dac (assoc :dac effective-dac))
+         signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]]
      (cond
        (and (map? v2-cand) (= 2 (:v v2-cand)) (map? (:proof v2-cand)))
        v2-cand
 
        (or (nil? privkey) (= :defer-crypto privkey))
-       (let [base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
-                           :subnet-id sub-id :agent-pubkey pubkey :event clean}
-                    effective-dac (assoc :dac effective-dac))]
-         (assoc base :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
-                                     :sender pubkey :signature-field :signature :envelope base
-                                     :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]}))
+       (sign-or-defer-envelope base privkey pubkey signing-payload)
 
        v2-emit?
        (let [reason (or (get-in v2-raw [:diagnose :reason]) (:error v2-raw) (:reason v2-raw)
@@ -644,10 +659,7 @@
           :subnet-id sub-id :agent-pubkey pubkey :event clean})
 
        :else
-       (let [sig-hex (:sig (principal/prove privkey [(or pubkey "") (crypto/canonicalize-agent-event clean)]))]
-         (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
-                  :subnet-id sub-id :agent-pubkey pubkey :event clean :signature sig-hex}
-           effective-dac (assoc :dac effective-dac)))))))
+       (sign-or-defer-envelope base privkey pubkey signing-payload)))))
 
 (defn build-gossip-envelope
   "Builds and signs a `:receive-gossip` agent envelope purely across JVM and CLJS."
@@ -658,7 +670,10 @@
   ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id opts]
    (let [pub-bytes (if (fressian/bytes? sender-pub-hex) sender-pub-hex (basalt/hex->bytes sender-pub-hex))
          pub-hex (if (string? sender-pub-hex) sender-pub-hex (basalt/bytes->hex sender-pub-hex))
-         sieve-msg (sieve/wrap-message payload-bytes sender-priv-bytes pub-bytes burn-amount)
+         defer? (or (nil? sender-priv-bytes) (= :defer-crypto sender-priv-bytes))
+         sieve-msg (if defer?
+                     {:payload payload-bytes :sender pub-hex :burn-amount burn-amount}
+                     (sieve/wrap-message payload-bytes sender-priv-bytes pub-bytes burn-amount))
          message-id (basalt/bytes->hex (crypto/sha256 payload-bytes))
          agent-event {:type :receive-gossip
                       :subnet-id (str (or subnet-id "global"))

@@ -135,19 +135,16 @@
   (str "bitecho-relay-poll-v1|" pk "|" (long (or seq-num 0)) "|" (long (or ts 0)) "|" nonce))
 
 (defn build-ack-request-map
-  "Builds an authenticated Proof-of-Possession ack request map signed by privkey-bytes."
-  [pubkey-hex ^bytes privkey-bytes ack-seq ack-bseq now-ms]
+  "Builds an authenticated Proof-of-Possession ack request map signed by privkey-bytes
+   (or attaches deferred `:fx/crypto` when `privkey-bytes` is `nil` / `:defer-crypto`)."
+  [pubkey-hex privkey-bytes ack-seq ack-bseq now-ms]
   (let [pk (common/normalize-pubkey-hex pubkey-hex)
         seq-num (long (or ack-seq 0))
         ts (long (or now-ms 0))
         nonce (str "ack-" seq-num "-" (subs pk 0 (min 8 (count pk))) "-" ts)
-        sig-hex (:sig (principal/prove privkey-bytes (canonical-relay-poll-string pk seq-num ts nonce)))]
-    (cond-> {"pubkey" pk
-             "ack_seq" seq-num
-             "timestamp_ms" ts
-             "nonce" nonce
-             "signature" sig-hex}
-      (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))))
+        base (cond-> {"pubkey" pk "ack_seq" seq-num "timestamp_ms" ts "nonce" nonce}
+               (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))]
+    (common/sign-or-defer-envelope base privkey-bytes pk (canonical-relay-poll-string pk seq-num ts nonce) "signature")))
 
 (defn exec-import-poll
   "Pure reducer for import-poll. Ingests raw poll JSON, chunked lines, or hex envelopes.

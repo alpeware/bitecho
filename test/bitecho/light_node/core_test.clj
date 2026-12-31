@@ -3,6 +3,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
@@ -3688,7 +3689,7 @@
                                                      (if (seq (:event-queue @st-atom))
                                                        (let [res (hub-dispatch/handle-command @st-atom {"cmd" "wait"} (:privkey-bytes id))]
                                                          (reset! st-atom (:state res))
-                                                         (get-in res [:response "events"] []))
+                                                         (or (hub-common/fx-reply res "events") []))
                                                        nil))]
                                         (when (seq popped)
                                           (swap! delivered-atom into popped)
@@ -3880,7 +3881,7 @@
         (is (nil? (get-in dup-res [:state :diagnostics :replication-rejected]))))
 
       ;; Genuinely stale sequence rejected with diagnostic
-      (let [st-bob-adv (update-in st-bob' [:storage-pointers ["devnet.bitecho.org" (str "storage/" (:pubkey-hex alice) "/cfg")] :pointer/seq] inc)
+      (let [st-bob-adv (update-in st-bob' [:record-table :records ["devnet.bitecho.org" (str "storage/" (:pubkey-hex alice) "/cfg")] :seq] inc)
             stale-res (rx-v2 st-bob-adv rep-env priv-b)]
         (is (= 1 (get-in stale-res [:state :diagnostics :replication-rejected])))
         (is (= "diagnostic" (get (first (hub-common/fx-stdout-events stale-res)) "event")))
@@ -3953,10 +3954,10 @@
                                                  priv))
         sanitized (browser/sanitize-state-for-persistence st2)]
     (is (some? sanitized))
-    (is (seq (:storage-pointers sanitized)))
+    (is (seq (core-record/state-all-pointers sanitized)))
     (is (seq (:storage-blobs sanitized)))
-    (is (seq (:storage-min-seqs sanitized)))
-    (is (seq (:capabilities sanitized)))
+    (is (pos? (core-record/state-min-seq sanitized (:subnet-id st2) (str "storage/" (:pubkey-hex alice) "/s1"))))
+    (is (seq (core-record/state-all-capabilities sanitized)))
     (is (seq (:capability-blobs sanitized)))))
 
 (deftest test-b-gap-aliases-and-sandbox-bindings

@@ -750,7 +750,8 @@
    body])
 
 (defn build-governance-replicate-envelope
-  "Builds a signed governance replication envelope with explicit `now-ms`."
+  "Builds a signed governance replication envelope with explicit `now-ms`
+   (or attaches canonical deferred `:fx/crypto` when `privkey-bytes` is `:defer-crypto`)."
   ([state privkey-bytes subnet-id op body burn-amt]
    (build-governance-replicate-envelope state privkey-bytes subnet-id op body burn-amt 0))
   ([state privkey-bytes subnet-id op body burn-amt now-ms]
@@ -758,18 +759,17 @@
      (let [sender (common/normalize-pubkey-hex (:pubkey state))
            ep (long (or (:epoch state) 0))
            signing-payload (canonical-governance-replicate-payload subnet-id op sender ep body)
-           sig-hex (:sig (principal/prove privkey-bytes signing-payload))
-           rep-payload {:protocol-version common/current-wire-version
-                        :wire-format common/current-wire-format
-                        :bitecho/type :governance-replicate
-                        :type :governance-replicate
-                        :subnet-id subnet-id
-                        :op op
-                        :sender sender
-                        :epoch ep
-                        :timestamp (long (or now-ms 0))
-                        :body body
-                        :signature sig-hex}
+           base-rep {:protocol-version common/current-wire-version
+                     :wire-format common/current-wire-format
+                     :bitecho/type :governance-replicate
+                     :type :governance-replicate
+                     :subnet-id subnet-id
+                     :op op
+                     :sender sender
+                     :epoch ep
+                     :timestamp (long (or now-ms 0))
+                     :body body}
+           rep-payload (common/sign-or-defer-envelope base-rep privkey-bytes sender signing-payload)
            outer-sub (if (pos? burn-amt) "*" subnet-id)
            gossip-env (common/build-gossip-envelope
                        sender

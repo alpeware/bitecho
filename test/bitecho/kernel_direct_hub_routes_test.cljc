@@ -10064,5 +10064,51 @@
                        (= [ep bal] [(:epoch disk) (get-in disk [:account :balance])])
                        (= [ep bal] [(:epoch ls) (get-in ls [:account :balance])])))))
 
+(defspec ^{:fast true
+           :doc "BIP-079B: step-light-state!, inc-diag!, and set-conn-status! route through kernel-exec/step-and-exec!, preserve Rule 5 counted diagnostics, and never drop invalid commits silently."}
+  prop-bip079b-commit-light-state-step-and-exec-invariants 30
+  (prop/for-all [ep (gen/choose 1 5000)
+                 diag-k (gen/elements [:ignored-stale :dial-plan-failed :remote-blob-cid-mismatch])
+                 conn? gen/boolean
+                 err-s (gen/elements [nil "send-failed" "connection-closed"])]
+                (let [sa (atom {:epoch 0 :diagnostics {}})
+                      diags (atom [])
+                      s1 (ln-shared/step-light-state! sa #(assoc % :epoch ep))
+                      _ (ln-shared/inc-diag! sa diag-k)
+                      s2 (ln-shared/step-light-state! sa (assoc @sa :connected? conn? :connection-error err-s))
+                      _ (ln-shared/step-light-state! sa :not-a-fn-or-map nil {:on-diagnose! #(swap! diags conj %)})
+                      nil-res (ln-shared/step-light-state! nil {:epoch 99})]
+                  (and (= ep (:epoch s1) (:epoch @sa))
+                       (= 1 (get-in @sa [:diagnostics diag-k]))
+                       (= [conn? err-s] [(:connected? s2) (:connection-error s2)])
+                       (= :invalid-light-state-commit (:code (first @diags)))
+                       (nil? nil-res)))))
+
+(defspec ^{:fast true
+           :doc "BIP-079B: sign-or-defer-envelope and hub ack/governance builders emit canonical :fx/crypto :sign-and-emit on :defer-crypto/nil and verified signatures with raw privkey."}
+  prop-bip079b-sign-or-defer-envelope-fx-crypto-parity 30
+  (let [{:keys [state pubkey privkey]} (p1c-fresh-light-state)]
+    (prop/for-all [seq-n (gen/choose 1 1000)
+                   ts (gen/choose 1000 9999999)]
+                  (let [payload ["bip079b-test" pubkey seq-n ts]
+                        base {:seq seq-n :ts ts}
+                        def-nil (hub-common/sign-or-defer-envelope base nil pubkey payload)
+                        def-kw (hub-common/sign-or-defer-envelope base :defer-crypto pubkey payload)
+                        signed (hub-common/sign-or-defer-envelope base privkey pubkey payload)
+                        ack-def (hub-airgap/build-ack-request-map pubkey :defer-crypto seq-n 0 ts)
+                        ack-sig (hub-airgap/build-ack-request-map pubkey privkey seq-n 0 ts)
+                        gov-def (hub-sync/build-governance-replicate-envelope state :defer-crypto "global" :propose {:id seq-n} 0 ts)
+                        gov-sig (hub-sync/build-governance-replicate-envelope state privkey "global" :propose {:id seq-n} 0 ts)]
+                    (and (= :fx/crypto (get-in def-nil [:crypto-effect :fx/type]))
+                         (= :sign-and-emit (get-in def-nil [:crypto-effect :op]))
+                         (= (:crypto-effect def-nil) (:crypto-effect def-kw))
+                         (nil? (:signature def-nil))
+                         (string? (:signature signed))
+                         (= :fx/crypto (get-in ack-def [:crypto-effect :fx/type]))
+                         (string? (get ack-sig "signature"))
+                         (= :fx/crypto (get-in gov-def [:crypto-effect :fx/type]))
+                         (string? (:signature gov-sig)))))))
+
+
 
 
