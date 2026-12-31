@@ -54,6 +54,9 @@
 ;; =============================================================================
 
 (defn- map-get [m sk kk] (or (get m sk) (kk m)))
+(defn- ss-try
+  ([f] (ss-try f nil))
+  ([f d] (try (f) (catch #?(:clj Exception :cljs :default) _ d))))
 
 (def ^:private inc0 (fnil inc 0))
 (def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
@@ -134,40 +137,23 @@
    `:artifact-replicate`, `:replicate-pointer`). Returns `nil` for non-artifact
    envelopes or a vector of normalized subnet events (`:put-blob`, `:publish-pointer`)."
   [raw-env default-sender now-ms]
-  (try
-    (let [env-val (if (and (string? raw-env) (re-matches #"[0-9a-fA-F]+" (str/trim raw-env)))
-                    (try (basalt/hex->bytes (str/trim raw-env))
-                         (catch #?(:clj Exception :cljs :default) _ raw-env))
+  (ss-try
+   #(let [env-val (if (and (string? raw-env) (re-matches #"[0-9a-fA-F]+" (str/trim raw-env)))
+                    (ss-try (fn [] (basalt/hex->bytes (str/trim raw-env))) raw-env)
                     raw-env)
-          unwrapped (or (try (hub-wire/unwrap-wire-message env-val)
-                             (catch #?(:clj Exception :cljs :default) _ nil))
-                        (when (fressian/bytes? env-val)
-                          (:value (fressian/decode-wire-bounded env-val :large)))
+          unwrapped (or (ss-try (fn [] (hub-wire/unwrap-wire-message env-val)))
+                        (when (fressian/bytes? env-val) (:value (fressian/decode-wire-bounded env-val :large)))
                         (when (map? env-val) env-val))]
       (when (map? unwrapped)
         (let [raw-type (or (:bitecho/type unwrapped) (:type unwrapped) (get unwrapped "type"))
               mtype (when (some? raw-type) (keyword raw-type))]
           (when (contains? #{:sync-pointer :artifact-replicate :replicate-pointer} mtype)
-            (let [ptr (core-infra/normalize-artifact-pointer
-                       (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
-                  blob-res (core-infra/normalize-artifact-blob
-                            (map-get unwrapped "blob" :blob))
-                  sender (or (:pointer/authority ptr)
-                             (:sender unwrapped)
-                             (get unwrapped "sender")
-                             default-sender)]
+            (let [ptr (core-infra/normalize-artifact-pointer (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
+                  blob-res (core-infra/normalize-artifact-blob (map-get unwrapped "blob" :blob))
+                  sender (or (:pointer/authority ptr) (:sender unwrapped) (get unwrapped "sender") default-sender)]
               (cond-> []
-                (and blob-res (:ok? blob-res))
-                (conj {:type :put-blob
-                       :blob (:blob blob-res)
-                       :sender sender
-                       :now-ms now-ms})
-                (some? ptr)
-                (conj {:type :publish-pointer
-                       :pointer ptr
-                       :sender (or (:pointer/authority ptr) sender)
-                       :now-ms now-ms})))))))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+                (and blob-res (:ok? blob-res)) (conj {:type :put-blob :blob (:blob blob-res) :sender sender :now-ms now-ms})
+                (some? ptr) (conj {:type :publish-pointer :pointer ptr :sender (or (:pointer/authority ptr) sender) :now-ms now-ms})))))))))
 
 (defn ingest-artifact-envelope!
   "Thin cross-platform adapter executing `parse-artifact-ingest-plan` via `submit-event-fn`."
@@ -301,9 +287,7 @@
       effs
       (cond-> {}
         close-fn (assoc :close-resources
-                        (fn [eff]
-                          (try (close-fn (:resources eff))
-                               (catch #?(:clj Exception :cljs :default) _ nil))))
+                        (fn [eff] (ss-try #(close-fn (:resources eff)))))
         on-diagnose-fn (assoc :fx/diagnose on-diagnose-fn
                               :diagnose on-diagnose-fn))
       (when on-diagnose-fn {:on-diagnose! on-diagnose-fn}))
@@ -438,11 +422,8 @@
   "Parses a `web/app/release` blob (JSON or EDN) into `{:release ... :envelope ...}`."
   [bs]
   (let [s (fressian/bytes->utf8 bs)
-        parsed (or (try #?(:clj (json/read-str s)
-                           :cljs (js->clj (js/JSON.parse s)))
-                        (catch #?(:clj Exception :cljs :default) _ nil))
-                   (try (fressian/read-edn-bounded s)
-                        (catch #?(:clj Exception :cljs :default) _ nil)))]
+        parsed (or (ss-try (fn [] #?(:clj (json/read-str s) :cljs (js->clj (js/JSON.parse s)))))
+                   (ss-try #(fressian/read-edn-bounded s)))]
     (when (map? parsed)
       (let [rel (map-get parsed "release" :release)
             env (map-get parsed "envelope" :envelope)]
@@ -724,7 +705,7 @@
   "Broadcasts encoded `:peer-chain-state-query` `payload` across `open-conns`, isolating per-peer send errors."
   [open-conns payload send-fn channel-id-fn]
   (doseq [c open-conns]
-    (try (send-fn (:node c) payload (or (channel-id-fn c) 0)) (catch #?(:clj Exception :cljs :default) _ nil))))
+    (ss-try #(send-fn (:node c) payload (or (channel-id-fn c) 0)))))
 
 (defn extract-dc-channel-id
   "Extracts numeric DataChannel stream/channel ID from an incoming callback event (default 0)."
@@ -804,7 +785,7 @@
                 nil)))))
       (doseq [[bkey bconn] @agent-conns
               :when (and (core-mesh/bridge-agent-conn-key? bkey) (some? (:on-message bconn)))]
-        (try ((:on-message bconn) dm-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))))
+        (ss-try #((:on-message bconn) dm-bytes))))))
 
 (defn build-disk-blob-chunk-res
   "Builds canonical `:artifact-blob-chunk-res` wire map from a disk blob slice read result."
@@ -3042,8 +3023,7 @@
                                             {:type :send-failed :error (ex-msg-or e "send-failed")})
                               nil))
                           (when-let [node (:node conn)]
-                            (let [dc-st (when require-established?
-                                          (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                            (let [dc-st (when require-established? (ss-try #(api/get-state node)))]
                               (if (or (not require-established?) (= :established dc-st))
                                 (try
                                   (api/send! node wire-bytes cid)
@@ -3127,7 +3107,7 @@
             :when (or (not enforce-active?) (contains? active-peers-map peer-hex))
             :let [conn (get @peer-conns peer-hex)
                   node (:node conn)
-                  st (when node (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ :closed)))
+                  st (when node (ss-try #(api/get-state node) :closed))
                   cid (when conn (core-mesh/conn-channel-id conn))
                   created-at (long (get conn :created-at 0))
                   last-rx (long (or (when conn (core-mesh/conn-last-rx-at conn)) now-ms))
@@ -3249,8 +3229,7 @@
                      (apply-event! peer-conns peer-hex
                                    {:type :on-open :generation next-gen :node node :peer pid})
                      (let [cid (or (:channel-id evt)
-                                   (try (api/create-data-channel! node "bitecho" {:ordered true})
-                                        (catch #?(:clj Exception :cljs :default) _ 0)))]
+                                   (ss-try #(api/create-data-channel! node "bitecho" {:ordered true}) 0))]
                        (apply-event! peer-conns peer-hex
                                      {:type :on-open :generation next-gen :node node :channel-id cid :peer pid})))))
                :on-message
@@ -3295,39 +3274,33 @@
                                  :keepalive nil
 
                                  :peer-chain-state-query
-                                 (try
-                                   (let [st (get-state-map) tpk (:target-pubkey ev) n (:nonce ev)
+                                 (ss-try
+                                  #(let [st (get-state-map) tpk (:target-pubkey ev) n (:nonce ev)
                                          snap (when (and (map? st) (seq st) tpk)
                                                 (core-mesh/build-validator-chain-state-snapshot st identity tpk n))]
                                      (when (and (map? snap) (string? (:signature snap)))
-                                       (send-mesh! {:type :peer-chain-state-response :target-pubkey tpk :nonce (or n "") :snapshot snap})))
-                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                                       (send-mesh! {:type :peer-chain-state-response :target-pubkey tpk :nonce (or n "") :snapshot snap}))))
 
                                  :peer-chain-state-response
-                                 (try
-                                   (when-let [w-atom (:peer-snapshot-waiters ctx)]
+                                 (ss-try
+                                  #(when-let [w-atom (:peer-snapshot-waiters ctx)]
                                      (let [snap (:snapshot ev)]
                                        (when-let [waiter (and (map? snap) (get @w-atom [(:target-pubkey ev) (or (:nonce ev) "")]))]
                                          (let [snaps (if-let [add-fn (:add-snap! waiter)] (add-fn snap) (swap! (:snapshots-atom waiter) conj snap))]
                                            (when (>= (count snaps) (long (or (:target-count waiter) 5)))
                                              (when-let [done-fn (:done-fn waiter)] (done-fn))
-                                             #?(:clj (when-let [p (:done-promise waiter)] (deliver p true))))))))
-                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                                             #?(:clj (when-let [p (:done-promise waiter)] (deliver p true)))))))))
 
                                  :peer-ledger-sync-request
-                                 (try
-                                   (let [st (get-state-map)
+                                 (ss-try
+                                  #(let [st (get-state-map)
                                          resp (when (and (map? st) (seq st))
                                                 (sm/build-signed-ledger-sync-response st identity (or (:nonce ev) "")))]
                                      (when (and (map? resp) (string? (:signature resp)))
-                                       (send-mesh! resp)))
-                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                                       (send-mesh! resp))))
 
                                  :peer-ledger-sync-response
-                                 (try
-                                   (when-let [ls-atom (:ledger-sync-atom ctx)]
-                                     (on-ledger-sync-response! ls-atom ev))
-                                   (catch #?(:clj Exception :cljs :default) _ nil))
+                                 (ss-try #(when-let [ls-atom (:ledger-sync-atom ctx)] (on-ledger-sync-response! ls-atom ev)))
 
                                  :artifact-blob-chunk-req
                                  (let [hot-bytes (get-in (get-state-map) [:data :blob-store :entries (str (:cid ev)) :bytes])]
@@ -3417,7 +3390,7 @@
                             :cljs (reify IDeref (-deref [_] (read-gen))))]
             (when (and on-anon-source-hash! (:source-hash adm))
               (on-anon-source-hash! init-key (:source-hash adm)))
-            (try (api/set-max-message-size! agent-node) (catch #?(:clj Exception :cljs :default) _ nil))
+            (ss-try #(api/set-max-message-size! agent-node))
             (when agent-conns
               (apply-event! agent-conns init-key
                             {:type :accept-started :generation init-gen :node agent-node :channel-id 0}))

@@ -10058,11 +10058,10 @@
                       rehyd (ln-shared/decode-and-migrate-light-state! "mem://s" @saved {} {:migrate-legacy! (fn [_ s _] {:ok? true :state s})})
                       ls (kernel/light-state (kernel/with-light-state (kernel/init-kernel-state {:genesis-cid p1c-genesis-cid}) rehyd))]
                   (and ok? (map? disk)
-                       (every? #(not (contains? disk %)) [:kernel :durable :ephemeral])
-                       (not (contains? rehyd :kernel))
-                       (not (contains? ls :kernel))
-                       (= [ep bal] [(:epoch disk) (get-in disk [:account :balance])])
-                       (= [ep bal] [(:epoch ls) (get-in ls [:account :balance])])))))
+                       (not-any? #(contains? disk %) [:kernel :durable :ephemeral])
+                       (not-any? #(contains? % :kernel) [rehyd ls])
+                       (= [ep bal] [(:epoch disk) (get-in disk [:account :balance])]
+                          [(:epoch ls) (get-in ls [:account :balance])])))))
 
 (defspec ^{:fast true
            :doc "BIP-079B / BIP-080A0: step-light-state! and inc-diag! route through kernel-exec/step-and-exec!, reject bare map replacement loudly with counted :invalid-light-state-commit, and preserve concurrent updates."}
@@ -10072,16 +10071,18 @@
                  stale-ep (gen/choose 5001 9999)]
                 (let [sa (atom {:epoch 0 :diagnostics {}})
                       diags (atom [])
+                      opts {:on-diagnose! #(swap! diags conj %)}
                       s1 (ln-shared/step-light-state! sa #(assoc % :epoch ep))
                       _ (ln-shared/inc-diag! sa diag-k)
-                      s2 (ln-shared/step-light-state! sa {:epoch stale-ep} nil {:on-diagnose! #(swap! diags conj %)})
-                      _ (ln-shared/step-light-state! sa :not-a-fn-or-map nil {:on-diagnose! #(swap! diags conj %)})
+                      s2 (ln-shared/step-light-state! sa {:epoch stale-ep} nil opts)
+                      _ (ln-shared/step-light-state! sa :not-a-fn-or-map nil opts)
                       nil-res (ln-shared/step-light-state! nil #(assoc % :epoch 99))]
                   (and (= ep (:epoch s1) (:epoch s2) (:epoch @sa))
-                       (= 1 (get-in @sa [:diagnostics diag-k]))
-                       (= 2 (get-in @sa [:diagnostics :invalid-light-state-commit]))
-                       (= [:invalid-light-state-commit :invalid-light-state-commit] (mapv :code @diags))
-                       (nil? nil-res)))))
+                       (= [1 2 [:invalid-light-state-commit :invalid-light-state-commit] nil]
+                          [(get-in @sa [:diagnostics diag-k])
+                           (get-in @sa [:diagnostics :invalid-light-state-commit])
+                           (mapv :code @diags)
+                           nil-res])))))
 
 (defn- contains-buried-crypto-effect?
   [x]
@@ -10101,33 +10102,22 @@
     (prop/for-all [seq-n (gen/choose 1 1000)
                    ts (gen/choose 1000 9999999)]
                   (let [ack-cmd {"cmd" "ack" "up_to_seq" seq-n "now_ms" ts}
-                        ack-def (hub-airgap/exec-ack state-with-sorted ack-cmd :defer-crypto)
-                        ack-nil (hub-airgap/exec-ack state-with-sorted ack-cmd nil)
-                        ack-sig (hub-airgap/exec-ack state-with-sorted ack-cmd privkey)
-                        poll-json (str "{\"messages\":[{\"relay_seq\":" seq-n ",\"envelope_hex\":\"deadbeef\"}]}")
-                        poll-cmd {"cmd" "import-poll" "json" poll-json}
+                        [ack-def ack-nil ack-sig] (mapv #(hub-airgap/exec-ack state-with-sorted ack-cmd %) [:defer-crypto nil privkey])
+                        poll-cmd {"cmd" "import-poll" "json" (str "{\"messages\":[{\"relay_seq\":" seq-n ",\"envelope_hex\":\"deadbeef\"}]}")}
                         poll-opts {:handle-wire-payload (fn [st _ _] [st []])}
-                        poll-def (hub-airgap/exec-import-poll state-with-sorted poll-cmd :defer-crypto poll-opts)
-                        poll-nil (hub-airgap/exec-import-poll state-with-sorted poll-cmd nil poll-opts)
-                        poll-sig (hub-airgap/exec-import-poll state-with-sorted poll-cmd privkey poll-opts)
-                        all-replies (map hub-common/fx-reply [ack-def ack-nil ack-sig poll-def poll-nil poll-sig])]
-                    (and (not-any? contains-buried-crypto-effect? all-replies)
-                         ;; :defer-crypto emits canonical :fx/crypto in :effects and omits unsigned ack_request
-                         (some #(= :fx/crypto (:fx/type %)) (second ack-def))
-                         (nil? (get (hub-common/fx-reply ack-def) "ack_request"))
-                         (some #(= :fx/crypto (:fx/type %)) (second poll-def))
-                         (nil? (get (hub-common/fx-reply poll-def) "ack_request"))
-                         ;; nil privkey fails closed with counted :keystore-locked-ack-skipped
+                        [poll-def poll-nil poll-sig] (mapv #(hub-airgap/exec-import-poll state-with-sorted poll-cmd % poll-opts) [:defer-crypto nil privkey])
+                        all [ack-def ack-nil ack-sig poll-def poll-nil poll-sig]]
+                    (and (not-any? (comp contains-buried-crypto-effect? hub-common/fx-reply) all)
+                         (every? #(and (some (comp #{:fx/crypto} :fx/type) (second %))
+                                       (nil? (get (hub-common/fx-reply %) "ack_request")))
+                                 [ack-def poll-def])
                          (false? (get (hub-common/fx-reply ack-nil) "ok"))
-                         (nil? (get (hub-common/fx-reply ack-nil) "ack_request"))
-                         (= 1 (get-in (first ack-nil) [:diagnostics :keystore-locked-ack-skipped]))
-                         (some #(= :keystore-locked-ack-skipped (:code %)) (second ack-nil))
-                         (nil? (get (hub-common/fx-reply poll-nil) "ack_request"))
-                         (= 1 (get-in (first poll-nil) [:diagnostics :keystore-locked-ack-skipped]))
-                         (some #(= :keystore-locked-ack-skipped (:code %)) (second poll-nil))
-                         ;; valid privkey returns signed ack_request
-                         (string? (get-in (hub-common/fx-reply ack-sig) ["ack_request" "signature"]))
-                         (string? (get-in (hub-common/fx-reply poll-sig) ["ack_request" "signature"])))))))
+                         (every? #(and (nil? (get (hub-common/fx-reply %) "ack_request"))
+                                       (= 1 (get-in (first %) [:diagnostics :keystore-locked-ack-skipped]))
+                                       (some (comp #{:keystore-locked-ack-skipped} :code) (second %)))
+                                 [ack-nil poll-nil])
+                         (every? #(string? (get-in (hub-common/fx-reply %) ["ack_request" "signature"]))
+                                 [ack-sig poll-sig]))))))
 
 (defspec ^{:fast true
            :doc "BIP-080A0: step-light-state! rejects bare map replacement loudly (counted :fx/diagnose) and preserves concurrent state updates when pure reducer functions / merge-state-delta are applied."}
@@ -10138,22 +10128,15 @@
                 (let [base {:epoch ep1 :diagnostics {:d1 1}}
                       sa (atom base)
                       diags (atom [])
-                      ;; Simulate concurrent update to unrelated key + diagnostic counter
                       _ (ln-shared/step-light-state! sa #(-> % (assoc :concurrent-k extra-v) (core-infra/bump-diagnostic-counter :d-conc)))
-                      ;; Bare map replacement MUST be rejected loudly without clobbering :concurrent-k
                       _ (ln-shared/step-light-state! sa {:epoch ep2} nil {:on-diagnose! #(swap! diags conj %)})
-                      after-bad @sa
-                      ;; Pure delta reducer from stale base -> target preserves concurrent updates
-                      target (-> base (assoc :epoch ep2) (core-infra/bump-diagnostic-counter :d1))
-                      after-good (ln-shared/step-light-state! sa #(ln-shared/merge-state-delta % base target))]
-                  (and (= ep1 (:epoch after-bad))
-                       (= extra-v (:concurrent-k after-bad))
-                       (= 1 (get-in after-bad [:diagnostics :invalid-light-state-commit]))
-                       (= :invalid-light-state-commit (:code (first @diags)))
-                       (= ep2 (:epoch after-good))
-                       (= extra-v (:concurrent-k after-good))
-                       (= 2 (get-in after-good [:diagnostics :d1]))
-                       (= 1 (get-in after-good [:diagnostics :d-conc]))))))
+                      bad @sa
+                      tgt (-> base (assoc :epoch ep2) (core-infra/bump-diagnostic-counter :d1))
+                      good (ln-shared/step-light-state! sa #(ln-shared/merge-state-delta % base tgt))]
+                  (and (= [ep1 extra-v 1 :invalid-light-state-commit]
+                          [(:epoch bad) (:concurrent-k bad) (get-in bad [:diagnostics :invalid-light-state-commit]) (:code (first @diags))])
+                       (= [ep2 extra-v 2 1]
+                          [(:epoch good) (:concurrent-k good) (get-in good [:diagnostics :d1]) (get-in good [:diagnostics :d-conc])])))))
 
 (defspec ^{:fast true
            :doc "BIP-080A0: hub-pers/encode-light-state -> decode-light-state ALWAYS strips :connected?, :connection-error, and :kernel so persisted state.fressian never contains runtime liveness or kernel roots."}
@@ -10161,15 +10144,10 @@
   (prop/for-all [ep (gen/choose 1 10000)
                  conn? gen/boolean
                  err-s (gen/elements [nil "send-failed" "connection-closed"])]
-                (let [polluted {:epoch ep
-                                :connected? conn?
-                                :connection-error err-s
-                                :kernel {:generation 3 :durable {:epoch ep}}}
-                      decoded (hub-pers/decode-light-state (hub-pers/encode-light-state polluted))]
+                (let [decoded (hub-pers/decode-light-state
+                               (hub-pers/encode-light-state {:epoch ep :connected? conn? :connection-error err-s :kernel {:generation 3 :durable {:epoch ep}}}))]
                   (and (= ep (:epoch decoded))
-                       (not (contains? decoded :connected?))
-                       (not (contains? decoded :connection-error))
-                       (not (contains? decoded :kernel))))))
+                       (every? #(not (contains? decoded %)) [:connected? :connection-error :kernel])))))
 
 (defspec ^{:fast true
            :doc "BIP-079B: sign-or-defer-envelope and hub ack/governance builders emit canonical :fx/crypto :sign-and-emit on :defer-crypto/nil and verified signatures with raw privkey."}
@@ -10186,15 +10164,11 @@
                         ack-sig (hub-airgap/build-ack-request-map pubkey privkey seq-n 0 ts)
                         gov-def (hub-sync/build-governance-replicate-envelope state :defer-crypto "global" :propose {:id seq-n} 0 ts)
                         gov-sig (hub-sync/build-governance-replicate-envelope state privkey "global" :propose {:id seq-n} 0 ts)]
-                    (and (= :fx/crypto (get-in def-nil [:crypto-effect :fx/type]))
+                    (and (every? #(= :fx/crypto (get-in % [:crypto-effect :fx/type])) [def-nil ack-def gov-def])
                          (= :sign-and-emit (get-in def-nil [:crypto-effect :op]))
                          (= (:crypto-effect def-nil) (:crypto-effect def-kw))
                          (nil? (:signature def-nil))
-                         (string? (:signature signed))
-                         (= :fx/crypto (get-in ack-def [:crypto-effect :fx/type]))
-                         (string? (get ack-sig "signature"))
-                         (= :fx/crypto (get-in gov-def [:crypto-effect :fx/type]))
-                         (string? (:signature gov-sig)))))))
+                         (every? string? [(:signature signed) (get ack-sig "signature") (:signature gov-sig)]))))))
 
 ;; =============================================================================
 ;; BIP-080A1: Declarative shell/driver.cljc + Evolved IShell Model-Based Tests
@@ -10204,35 +10178,25 @@
            :doc "BIP-080A1 Rule 1: SC-4 global FIFO persistence barrier invariant (max_broadcast_vote_seq <= last_fsync_acked_wal_seq), FIFO release on :persist/saved, clean rollback to :committed on :persist/failed, and stale-generation callback rejection."}
   prop-bip080a1-driver-sc4-global-fifo-barrier-and-rollback 40
   (prop/for-all [cmds (gen/vector
-                       (gen/one-of [(gen/tuple (gen/return :vote) (gen/choose 1 50))
-                                    (gen/tuple (gen/return :send-extra) (gen/choose 1 50))
-                                    (gen/tuple (gen/return :reply-extra) (gen/choose 1 50))
-                                    (gen/return [:complete-ok])
-                                    (gen/return [:complete-fail])
-                                    (gen/return [:stale-cb])])
+                       (gen/one-of [(gen/tuple (gen/elements [:vote :send-extra :reply-extra]) (gen/choose 1 50))
+                                    (gen/elements [[:complete-ok] [:complete-fail] [:stale-cb]])])
                        1 20)]
                 (let [sh (sim/create-sim-shell {:persist-mode :manual})
-                      step-fn (fn [st ev]
-                                (case (:op ev)
-                                  :vote (let [ep (:epoch ev)
-                                              d' (update (:durable st) :voted-epochs (fnil conj #{}) ep)
-                                              next-seq (inc (long (or (get-in st [:ephemeral :persist :seq]) 0)))]
-                                          [st [{:fx/type :fx/persist :op :save-root :barrier? true :durable d'}
-                                               {:fx/type :fx/stream :op :send :vote-seq next-seq :epoch ep :tag [:vote ep]}]])
-                                  :send-extra [st [{:fx/type :fx/send :op :net-envelope :tag [:send (:tag ev)]}]]
-                                  :reply-extra [st [{:fx/type :fx/emit :op :rpc-reply :tag [:reply (:tag ev)]}]]
+                      step-fn (fn [st {:keys [op epoch tag]}]
+                                (case op
+                                  :vote [st [{:fx/type :fx/persist :op :save-root :barrier? true
+                                              :durable (update (:durable st) :voted-epochs (fnil conj #{}) epoch)}
+                                             {:fx/type :fx/stream :op :send :vote-seq (inc (long (or (get-in st [:ephemeral :persist :seq]) 0)))
+                                              :epoch epoch :tag [:vote epoch]}]]
+                                  :send-extra [st [{:fx/type :fx/send :op :net-envelope :tag [:send tag]}]]
+                                  :reply-extra [st [{:fx/type :fx/emit :op :rpc-reply :tag [:reply tag]}]]
                                   [st []]))
                       drv (kernel-exec/create-driver {:voted-epochs #{}} sh step-fn)
-                      enq! (fn [evs] (doseq [e evs] (kernel-exec/dispatch-driver-event! drv e)))]
-                  (loop [remaining cmds
-                         ok? true]
-                    (if (or (empty? remaining) (not ok?))
-                      ok?
-                      (let [[kind arg] (first remaining)
-                            pre-st (kernel-exec/driver-state drv)
-                            pre-committed (get-in pre-st [:ephemeral :persist :committed])
-                            pre-gen (get-in pre-st [:ephemeral :persist :gen])
-                            pre-stale (get-in pre-st [:ephemeral :persist :ignored-stale] 0)
+                      enq! #(run! (partial kernel-exec/dispatch-driver-event! drv) %)]
+                  (loop [rem cmds]
+                    (if-let [[kind arg] (first rem)]
+                      (let [pre-st (kernel-exec/driver-state drv)
+                            {pre-committed :committed pre-gen :gen pre-stale :ignored-stale} (get-in pre-st [:ephemeral :persist])
                             pre-sent (count (sim/sent-stream-frames sh))
                             _ (case kind
                                 :vote (kernel-exec/dispatch-driver-event! drv {:op :vote :epoch arg})
@@ -10242,47 +10206,35 @@
                                 :complete-fail (sim/complete-next-persist! sh enq! {:ok? false :error :injected-disk-err})
                                 :stale-cb (kernel-exec/dispatch-driver-event! drv {:op :persist/saved :generation (dec pre-gen) :seq 999}))
                             post-st (kernel-exec/driver-state drv)
-                            sent (sim/sent-stream-frames sh)
-                            acked-seq (long (or (get-in post-st [:ephemeral :persist :last-fsync-seq]) 0))
-                            max-bcast (reduce max 0 (keep :vote-seq sent))
-                            sc4-ok? (<= max-bcast acked-seq)
-                            fenced-ok? (if (and (kernel-exec/barrier-pending? pre-st) (#{:send-extra :reply-extra} kind))
-                                         (= pre-sent (count sent))
-                                         true)
-                            rollback-ok? (if (and (= kind :complete-fail) (seq (sim/pending-persists sh)))
-                                           true
-                                           (if (and (= kind :complete-fail) (kernel-exec/barrier-pending? pre-st))
-                                             (and (= pre-committed (:durable post-st))
-                                                  (= (inc pre-gen) (get-in post-st [:ephemeral :persist :gen]))
-                                                  (= pre-sent (count sent)))
-                                             true))
-                            stale-ok? (if (= kind :stale-cb)
-                                        (and (= (inc pre-stale) (get-in post-st [:ephemeral :persist :ignored-stale]))
-                                             (pos? (get-in (kernel-exec/driver-diagnostics post-st)
-                                                           [[:persist pre-gen :stale-generation-ignored] :count] 0)))
-                                        true)]
-                        (recur (rest remaining) (and sc4-ok? fenced-ok? rollback-ok? stale-ok?))))))))
+                            post-p (get-in post-st [:ephemeral :persist])
+                            sent (sim/sent-stream-frames sh)]
+                        (and (<= (reduce max 0 (keep :vote-seq sent)) (long (or (:last-fsync-seq post-p) 0)))
+                             (if (and (kernel-exec/barrier-pending? pre-st) (#{:send-extra :reply-extra} kind))
+                               (= pre-sent (count sent))
+                               true)
+                             (if (and (= kind :complete-fail) (empty? (sim/pending-persists sh)) (kernel-exec/barrier-pending? pre-st))
+                               (= [pre-committed (inc pre-gen) pre-sent] [(:durable post-st) (:gen post-p) (count sent)])
+                               true)
+                             (if (= kind :stale-cb)
+                               (and (= (inc (or pre-stale 0)) (:ignored-stale post-p))
+                                    (pos? (get-in (kernel-exec/driver-diagnostics post-st)
+                                                  [[:persist pre-gen :stale-generation-ignored] :count] 0)))
+                               true)
+                             (recur (rest rem))))
+                      true)))))
 
 (defspec ^{:fast true
            :doc "BIP-080A1 Rule 1/5: Bounded inbound event queue fails closed with :inbound-queue-backpressure and coalescing diagnostic aggregator preserves exact [phase gen reason] counts."}
   prop-bip080a1-driver-bounded-inbound-queue-and-coalescing-diag 40
   (prop/for-all [max-q (gen/choose 1 8)
                  n-evs (gen/choose 1 24)]
-                (let [sh (sim/create-sim-shell)
-                      seen (atom [])
-                      drv (kernel-exec/create-driver {} sh
-                                                     (fn [st ev] (swap! seen conj (:idx ev)) [st []])
-                                                     {:max-inbound-queue max-q})
-                      results (mapv #(kernel-exec/enqueue-driver-event! drv {:op :noop :idx %}) (range n-evs))
-                      accepted (count (filter :accepted? results))
-                      rejected (- n-evs accepted)
-                      st (kernel-exec/driver-state drv)
-                      agg (kernel-exec/driver-diagnostics st)
-                      bp-cnt (get-in agg [[:ingress 1 :inbound-queue-backpressure] :count] 0)
-                      drained (kernel-exec/drain-driver-queue! drv)]
+                (let [seen (atom [])
+                      drv (kernel-exec/create-driver {} (sim/create-sim-shell) #(do (swap! seen conj (:idx %2)) [%1 []]) {:max-inbound-queue max-q})
+                      accepted (count (filter :accepted? (mapv #(kernel-exec/enqueue-driver-event! drv {:op :noop :idx %}) (range n-evs))))
+                      bp-cnt (get-in (kernel-exec/driver-diagnostics (kernel-exec/driver-state drv)) [[:ingress 1 :inbound-queue-backpressure] :count] 0)]
                   (and (= accepted (min n-evs max-q))
-                       (= bp-cnt rejected)
-                       (= drained accepted)
+                       (= bp-cnt (- n-evs accepted))
+                       (= (kernel-exec/drain-driver-queue! drv) accepted)
                        (= @seen (vec (range accepted)))))))
 
 (defspec ^{:fast true
@@ -10293,23 +10245,15 @@
                  pool (gen/elements [:control :bulk-replication])]
                 (let [sh #?(:clj (sim/create-sim-shell {:profile :browser})
                             :cljs (browser-shell/create-browser-shell {:allow-memory-only? true}))
-                      evs (atom [])
-                      _ (fx/write-barrier-fsync! sh {:fx/type :fx/persist :op :save-root :barrier? true
-                                                     :gen gen-n :seq seq-n :durable {:epoch 1}}
-                                                 #(swap! evs into %))
-                      _ (fx/http-request! sh {:url "https://ns1.bitecho.org/statusz" :pool pool} (fn [_] nil))
-                      st @(:state-atom sh)
-                      caps (fx/shell-capabilities sh)
-                      req0 (first (:http-requests st))
-                      diag-hit? (some #(or (= :durable-barrier-unsupported (:code %))
-                                           (= :durable-barrier-unsupported (:cause %)))
-                                      (:telemetry st))]
-                  (and (false? (:durable-barrier? caps))
-                       (boolean diag-hit?)
-                       (= :persist/failed (:op (first @evs)))
-                       (= :durable-barrier-unsupported (:error (first @evs)))
-                       (= pool (:pool req0))
-                       (= (if (= :bulk-replication pool) 2 #?(:clj 16 :cljs 6)) (:max-sockets req0))))))
+                      evs (atom [])]
+                  (fx/write-barrier-fsync! sh {:fx/type :fx/persist :op :save-root :barrier? true :gen gen-n :seq seq-n :durable {:epoch 1}} #(swap! evs into %))
+                  (fx/http-request! sh {:url "https://ns1.bitecho.org/statusz" :pool pool} (fn [_] nil))
+                  (let [st @(:state-atom sh)
+                        req0 (first (:http-requests st))
+                        ev0 (first @evs)]
+                    (and (boolean (some #(= :durable-barrier-unsupported (or (:code %) (:cause %))) (:telemetry st)))
+                         (= [false :persist/failed :durable-barrier-unsupported pool (if (= :bulk-replication pool) 2 #?(:clj 16 :cljs 6))]
+                            [(:durable-barrier? (fx/shell-capabilities sh)) (:op ev0) (:error ev0) (:pool req0) (:max-sockets req0)]))))))
 
 (defspec ^{:fast true
            :doc "BIP-080A1 Rule 1: Every op in driver/canonical-op-handlers dispatches observably on SimShell with zero throws."}
@@ -10317,30 +10261,31 @@
   (prop/for-all [op (gen/elements (vec (sort (keys kernel-exec/canonical-op-handlers))))]
                 (let [sh (sim/create-sim-shell {:allow-memory-only? true})
                       before @(:state-atom sh)
-                      evs (atom [])
-                      fx-type (cond
-                                (#{:cache-delete :cache-put :fetch-blob :get-chunk :put :put-cache-blob :put-chunk :write-cold-blob} op) :fx/cas
-                                (#{:sign-and-emit :sign-envelope-v2} op) :fx/crypto
-                                (#{:fs-create-exclusive :fs-reclaim-stale :fs-release-lock :persist-plugin-pins :persist-updater-policy
-                                   :pointer-put :prune-snapshots :release-sends :save :save-root :wal-append-fsync :web-lock-request :write-snapshot} op) :fx/persist
-                                (#{:cancel-datalog-session :execute-mealy-turn :execute-peer-rpc :execute-plugin-invoke :kill-mealy-process
-                                   :reconcile-ledger :run-auto-sync :submit-vault-spend-dac-issue :vcs-export-git :vcs-materialize-checkout} op) :fx/exec
-                                (#{:activate-leader :apply-binpkgs :apply-host-binpkgs :atomic-swap-and-restart-light-node :cold-reboot
-                                   :create-btrfs-snapshot :enter-secondary :exit-75-respawn :kexec-reboot :restore-lkg-light-bundle
-                                   :restore-lkg-node-bundle :restore-pre-migration-snapshot :restore-rootfs-snapshot :revert-config-pointer
-                                   :stage-light-bundle :swap-full-node-bundle :take-rootfs-snapshot :caretaker/stop} op) :fx/host
-                                (#{:cancel-auto-sync-timer :cancel-drain-timeout :cancel-timer :clear-drain-timeout
-                                   :reschedule-auto-sync :reschedule-timer :schedule-drain-timeout :schedule-http-retry} op) :fx/timer
-                                (#{:close :close-node :close-p2p-peer :close-peer :close-resources :destroy-socket :dial
-                                   :downgrade-to-mesh :end-socket :force-destroy-pair :open :p2p-dial :send} op) :fx/stream
-                                (#{:anchor-to-parent :broadcast-dac-revocation :broadcast-heartbeat :dispatch-peer-replication
-                                   :eager-push-blob :fanout-intent :fetch-bundle-blob :fetch-bundle-mesh-chunks :fetch-crl
-                                   :fetch-pointer :fetch-quorum-sync :forward-to-agents :forward-to-validators :net-envelope
-                                   :replicate-pointer :send-ledger-sync-request :send-transport :transmit-rpc
-                                   :http/fetch-keybox-bundle :http/post-directory :http/replicate-pointer :net/send-envelopes} op) :fx/send
-                                :else :fx/emit)]
-                  (kernel-exec/dispatch-canonical-op! sh {:fx/type fx-type :op op :gen 1 :seq 1 :durable {:epoch 1} :cid "c1" :url "https://ns1.bitecho.org"} #(swap! evs into %))
+                      evs (atom [])]
+                  (kernel-exec/dispatch-canonical-op! sh {:fx/type :fx/emit :op op :gen 1 :seq 1 :durable {:epoch 1} :cid "c1" :url "https://ns1.bitecho.org"} #(swap! evs into %))
                   (or (not= before @(:state-atom sh)) (seq @evs)))))
+
+(defspec ^{:fast true :doc "BIP-080D1 (Lumen 1152 L1): Out-of-order :persist/saved never releases fenced sends behind an un-acked earlier barrier."}
+  prop-bip080d1-contiguous-acked-seqs-barrier 40
+  (prop/for-all [n (gen/choose 2 6)
+                 perm (gen/shuffle [1 2 3 4 5 6])]
+                (let [rng (range 1 (inc n))
+                      st0 (reduce #(first (kernel-exec/fence-effects %1 [{:fx/type :fx/persist :op :save-root :barrier? true :durable {:v %2}}
+                                                                         {:fx/type :fx/send :op :net-envelope :bseq %2}]))
+                                  {:durable {:v 0} :ephemeral {:persist {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0 :committed {:v 0}}}} rng)]
+                  (loop [s st0 ack #{} rel [] [h & t] (filter #(<= % n) perm)]
+                    (if h
+                      (let [ack' (conj ack h)
+                            c (long (or (last (take-while ack' rng)) 0))
+                            [s' out] (kernel-exec/handle-persist-callback s {:op :persist/saved :generation 1 :seq h})
+                            rel' (into rel out)]
+                        (and (= c (long (get-in s' [:ephemeral :persist :last-fsync-seq])))
+                             (every? #(<= (:bseq %) c) rel')
+                             (recur s' ack' rel' t)))
+                      (= [(vec rng) n {:v n}]
+                         [(mapv :bseq rel)
+                          (get-in s [:ephemeral :persist :last-fsync-seq])
+                          (get-in s [:ephemeral :persist :committed])]))))))
 
 
 

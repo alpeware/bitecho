@@ -171,12 +171,24 @@
         [(-> state (update-in [:ephemeral :persist :ignored-stale] (fnil inc 0)) (record-coalesced-diagnostic d)) [d]])
 
       (= :persist/saved op)
-      (let [acked (max (long (or (:last-fsync-seq p) 0)) (long (or (:seq ev) (:seq p) 0)))
+      (let [last-fsync (long (or (:last-fsync-seq p) 0))
+            ev-seq (long (or (:seq ev) (:seq p) 0))
+            acked-seqs (cond-> (set (:acked-seqs p)) (> ev-seq last-fsync) (conj ev-seq))
+            inflight (or (:inflight p) {})
+            acked (if (seq inflight)
+                    (reduce (fn [cur s] (if (contains? acked-seqs s) (long s) (reduced cur)))
+                            last-fsync (sort (keys inflight)))
+                    (if (or (= ev-seq (inc last-fsync)) (= ev-seq (long (or (:seq p) 0))))
+                      (max last-fsync ev-seq)
+                      last-fsync))
+            rem-acked (into #{} (filter #(> (long %) acked)) acked-seqs)
+            committed (if (> acked last-fsync) (get inflight acked (:durable state)) (or (:committed p) (:durable state)))
             {rel true held false} (group-by #(<= (long (or (::barrier-seq %) 0)) acked) (:pending-sends p))]
         [(assoc-in state [:ephemeral :persist]
                    (assoc p :phase (if (< acked (long (or (:seq p) 0))) :persisting :idle)
-                          :committed (get-in p [:inflight acked] (:durable state))
-                          :inflight (into {} (remove #(<= (long (key %)) acked) (:inflight p)))
+                          :committed committed
+                          :inflight (into {} (remove #(<= (long (key %)) acked) inflight))
+                          :acked-seqs rem-acked
                           :pending-sends (vec held) :last-fsync-seq acked))
          (mapv #(dissoc % ::barrier-seq) rel)])
 
@@ -188,7 +200,7 @@
                                                  :error (or (:error ev) :persist-failed)})]
         [(-> state
              (assoc :durable committed)
-             (assoc-in [:ephemeral :persist] (assoc p :phase :idle :gen ng :committed committed :inflight {} :pending-sends []))
+             (assoc-in [:ephemeral :persist] (assoc p :phase :idle :gen ng :committed committed :inflight {} :acked-seqs #{} :pending-sends []))
              (record-coalesced-diagnostic d))
          [d]])
 
@@ -463,7 +475,7 @@
                                 :max-inbound-queue (long (or max-inbound-queue default-max-inbound-queue))
                                 :diag-agg {}})
                      (update-in [:ephemeral :persist]
-                                #(merge {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0
+                                #(merge {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0 :acked-seqs #{}
                                          :committed (:durable st) :pending-sends [] :ignored-stale 0}
                                         %)))))
      {:state-atom sa :shell shell :step-fn step-fn})))
