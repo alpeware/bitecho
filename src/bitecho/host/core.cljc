@@ -19,7 +19,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [clojure.string :as str]))
 
 (defn- valid-sha256-hex?
@@ -717,7 +717,7 @@
    and full-node `:code-target-cid`. Verifies pointer signature/seq, `:host-target` + binpkg
    signatures/hashes, full-node bundle SHA-256, and optional `:system-merkle-root` manifest match."
   [watcher-state pointer-map {:keys [binpkg-artifacts code-artifact-bytes expected-manifest]}]
-  (let [ptr-check (state-root/verify-config-pointer watcher-state pointer-map)]
+  (let [ptr-check (app-rel/verify-config-pointer watcher-state pointer-map)]
     (if-not (:ok? ptr-check)
       {:ok? false :cause (:error ptr-check)}
       (let [ptr (:pointer ptr-check)

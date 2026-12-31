@@ -1034,20 +1034,7 @@
 
 ;; Graduated from test/bitecho/window2_transport_delivery_and_ceremony_test.cljc (Wave 9B)
 
-(defn- make-test-identity
-  [seed-str]
-  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
-        kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))
-        signer (env2-h/signer-for-key (:private-key kp))]
-    {:identity {:pubkey pub-hex
-                :pubkey-hex pub-hex
-                :pubkey-bytes (:public-key kp)
-                :privkey-bytes (:private-key kp)}
-     :pubkey-hex pub-hex
-     :principal-id (:principal-id signer)
-     :mldsa65-signer signer
-     :privkey-bytes (:private-key kp)}))
+(def ^:private make-test-identity env2-h/make-relay-identity)
 
 (defn- make-broadcast-env
   [sender-id subnet-id burn-amt text]

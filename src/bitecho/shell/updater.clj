@@ -4,13 +4,13 @@
    (`bitecho.main`), delegating all pointer verification, monotonic version checks,
    SHA-256 == CID checks, pin-version opt-out, stale-generation guards, and LKG rollback
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
-  (:require [bitecho.config :as config]
+  (:require [bitecho.cap.witness :as witness]
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io ByteArrayOutputStream InputStream]
@@ -96,7 +96,7 @@
                    (schema/non-blank-str? explicit) (let [f (io/file explicit)] [:override (when (.exists f) (read-edn f))])
                    :else (let [res (io/resource "trusted-root-anchors.edn") df (io/file "resources/trusted-root-anchors.edn")]
                            (cond res [:classpath (read-edn res)] (.exists df) [:disk (read-edn df)]
-                                 :else [:bundled state-root/bundled-trusted-root-manifest])))]
+                                 :else [:bundled witness/bundled-trusted-root-manifest])))]
     {:source src :manifest mf :has-lkg? has-lkg?}))
 
 (defn verify-boot-trusted-root!
@@ -109,7 +109,7 @@
          exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (schema/non-blank-str? ev) ev))
          allow-ovr? (boolean (or (:allow-unpinned-override? opts)
                                  (= "1" (System/getenv "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
-         res (state-root/verify-boot-trusted-root
+         res (witness/verify-boot-trusted-root
               manifest
               (cond-> {:source source :has-lkg? has-lkg? :allow-unpinned-override? allow-ovr?}
                 exp-dig (assoc :expected-digest exp-dig)
@@ -138,8 +138,8 @@
    the staged JAR without executing untrusted JAR code and enforces `verify-pupd1-trust-root-update`."
   ([^Path staged-jar] (verify-staged-jar-trust-root staged-jar {}))
   ([^Path staged-jar {:keys [active-manifest] :as opts}]
-   (state-root/plan-pupd1-pre-swap-trust-root-check
-    (or active-manifest (:manifest (verify-boot-trusted-root! {})) state-root/bundled-trusted-root-manifest)
+   (witness/plan-pupd1-pre-swap-trust-root-check
+    (or active-manifest (:manifest (verify-boot-trusted-root! {})) witness/bundled-trusted-root-manifest)
     (read-jar-trusted-root-manifest staged-jar)
     (into {} (filter (comp some? val))
           (select-keys opts [:expected-digest :commercial-operators :elapsed-days-since-pin :elapsed-epochs-since-pin])))))
@@ -171,7 +171,7 @@
   (when (schema/non-blank-str? state-dir)
     (let [f (io/file state-dir "updater-policy.edn")]
       (when (.exists f)
-        (state-root/parse-persisted-updater-policy-str (try-or #(slurp f) "{:unclosed"))))))
+        (app-rel/parse-persisted-updater-policy-str (try-or #(slurp f) "{:unclosed"))))))
 
 (defn- persist-updater-policy-jvm!
   [state-dir policy]
@@ -188,7 +188,7 @@
 
 (defn start-jvm-auto-updater!
   "Starts a background daemon `ScheduledExecutorService` polling `pointer-url` (and optional `crl-url`)
-   via `deploy/reduce-light-update-tick` (`:artifact-role :jvm-jar`).
+   via `app-rel/reduce-light-update-tick` (`:artifact-role :jvm-jar`).
    Persists applied CRL/floor policy atomically to `<state-dir>/updater-policy.edn` across restarts.
    Returns a zero-arg stop function, or nil when `pointer-url` is blank."
   [{:keys [node-id pointer-url state-dir poll-interval-ms current-version
@@ -206,7 +206,7 @@
                         (set trusted-deploy-authorities)
                         config/default-trusted-deploy-authorities)
           persisted-pol (load-persisted-updater-policy-jvm state-dir)
-          init-cfg (state-root/build-updater-init-config-from-opts
+          init-cfg (app-rel/build-updater-init-config-from-opts
                     opts
                     {:node-id (or node-id "jvm-node")
                      :artifact-role :jvm-jar
@@ -216,10 +216,11 @@
                      :trusted-deploy-authorities eff-trusted
                      :poll-interval-ms poll-ms
                      :persisted-policy persisted-pol})
-          updater-root-atom (atom {:updater (state-root/init-light-updater-state init-cfg) :staged-bytes nil :staged-path nil})
-          updater-atom (rt-adapter/make-atom-cursor updater-root-atom [:updater])
-          staged-bytes-atom (rt-adapter/make-atom-cursor updater-root-atom [:staged-bytes])
-          staged-path-atom (rt-adapter/make-atom-cursor updater-root-atom [:staged-path])
+          updater-root-atom (:state-atom
+                             (kernel-exec/create-driver
+                              {} nil nil
+                              {:root-extras {:updater (app-rel/init-light-updater-state init-cfg)
+                                             :staged-bytes nil :staged-path nil}}))
           emit! #(when on-event (try-or (fn [] (on-event %)) nil))
           diag! (fn [reason & [extra]] (emit! (merge {"event" "auto-update-diagnose" "reason" reason} extra)))
           ^ScheduledExecutorService exec
@@ -241,22 +242,22 @@
                                               (try (mesh-chunk-fetch-fn cid eff) (catch Exception e {:ok? false :reason (.getMessage e)}))
                                               {:ok? false :reason :mesh-chunk-unavailable-jvm})]
                                    (if (and (:ok? mres) (bytes? (:bytes mres)))
-                                     (do (reset! staged-bytes-atom (:bytes mres))
+                                     (do (swap! updater-root-atom assoc :staged-bytes (:bytes mres))
                                          (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes mres) :source (or (:source mres) :mesh) :generation generation}))
                                      (dispatch! {:type :mesh-fetch-failed :cid cid :reason (or (:reason mres) (:error mres) :mesh-chunk-fetch-failed) :generation generation}))))
            :schedule-retry! #(.schedule exec ^Runnable (fn [] (try-or %2 nil)) (long %1) TimeUnit/MILLISECONDS)
-           :set-staged-bytes! #(reset! staged-bytes-atom %)
+           :set-staged-bytes! #(swap! updater-root-atom assoc :staged-bytes %)
            :on-blob-error! #(diag! "fetch-bundle-blob-failed" {"cid" (:cid %) "status" (:status %) "error" (:error %)})
-           :stage-bundle! #(when-let [bs (and jar-path (or (:bytes %) @staged-bytes-atom))]
-                             (reset! staged-bytes-atom bs)
+           :stage-bundle! #(when-let [bs (and jar-path (or (:bytes %) (:staged-bytes @updater-root-atom)))]
+                             (swap! updater-root-atom assoc :staged-bytes bs)
                              (try
                                (let [cid8 (subs (str (:cid %)) 0 (min 8 (count (str (:cid %)))))
                                      tmp-p (.resolve (.getParent ^Path jar-path) (str ".bitecho-update-" cid8 ".jar.tmp"))]
                                  (Files/write tmp-p ^bytes bs no-open-opts)
-                                 (reset! staged-path-atom tmp-p))
+                                 (swap! updater-root-atom assoc :staged-path tmp-p))
                                (catch Exception e (diag! "stage-write-failed" {"detail" (.getMessage e)}))))
            :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
-                           (when-let [^Path tmp-p (and jar-path @staged-path-atom)]
+                           (when-let [^Path tmp-p (and jar-path (:staged-path @updater-root-atom))]
                              (if-not (verify-staged-jar! tmp-p)
                                (dispatch! {:type :health-check-result :healthy? false :generation generation})
                                (try
@@ -268,12 +269,12 @@
                                  (catch Exception e
                                    (diag! "atomic-swap-failed" {"detail" (.getMessage e)})
                                    (dispatch! {:type :health-check-result :healthy? false :generation generation}))))))
-           :restore-lkg! #(do (when-let [^Path tmp-p @staged-path-atom] (try-or (fn [] (Files/deleteIfExists tmp-p)) nil))
+           :restore-lkg! #(do (when-let [^Path tmp-p (:staged-path @updater-root-atom)] (try-or (fn [] (Files/deleteIfExists tmp-p)) nil))
                               (emit! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version %) "lkg_cid" (:lkg-cid %)}))
            :on-diagnose! #(diag! (name (or (:reason %) :unknown)))
            :on-obs-record! #(emit! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))})}
           dispatch! (fn dispatch! [ev]
-                      (doseq [eff (rt-adapter/step-atom-pair! updater-atom #(state-root/reduce-light-update-tick % ev))]
+                      (doseq [eff (kernel-exec/step-atom-in! updater-root-atom [:updater] #(app-rel/reduce-light-update-tick % ev))]
                         (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))]
       (.scheduleAtFixedRate exec ^Runnable #(try-or (fn [] (dispatch! {:type :poll-tick})) nil) 15000 poll-ms TimeUnit/MILLISECONDS)
       #(.shutdownNow exec))))

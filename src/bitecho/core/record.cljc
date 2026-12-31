@@ -538,18 +538,6 @@
     (when (and rec (some? (:target rec)))
       rec)))
 
-(defn list-records
-  "Returns deterministically sorted records matching optional `:subnet` and `:prefix`."
-  ([table] (list-records table {}))
-  ([table {:keys [subnet prefix include-tombstones?]}]
-   (->> (:records table)
-        (filter (fn [[[s p] rec]]
-                  (and (or (nil? subnet) (= (str subnet) s))
-                       (or (nil? prefix) (str/blank? (str prefix)) (str/starts-with? (str p) (str prefix)))
-                       (or include-tombstones? (some? (:target rec))))))
-        (sort-by first)
-        (mapv second))))
-
 (defn pinned-cids
   "Returns the complete set of protected CIDs in `table`: direct heads + active delta chains +
    archived chain units + `:pinned-checkpoints` + `:grace-queue` entries within `min-grace-epochs`

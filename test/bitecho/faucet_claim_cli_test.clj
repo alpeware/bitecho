@@ -12,7 +12,7 @@
                [bitecho.hub.persistence :as hub-pers]
                [bitecho.hub.sync :as hub-sync]
                [bitecho.light-node.cli :as cli]
-               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.light-node.conn :as light-rt]
                [bitecho.shell.http :as http-shell]
                [bitecho.shell.light-node :as light-node]
                [bitecho.test-envelope-helpers :as env2-h]

@@ -13,7 +13,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]

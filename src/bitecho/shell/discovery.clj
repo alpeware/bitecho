@@ -4,6 +4,7 @@
   (:require [bitecho.config :as config]
             [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.federation :as hub-fed]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -14,69 +15,13 @@
 (defn format-bootstrap-txt
   "Renders a validated bootstrap descriptor map into canonical bootstrap.txt string format."
   [desc]
-  (let [sb (StringBuilder.)
-        app! (fn [lbl v] (when (some? v) (.append sb (str lbl v "\n"))))]
-    (app! "Network: " (name (or (:network desc) :devnet)))
-    (run! (fn [[k lbl]] (app! lbl (get desc k)))
-          {:domain "Domain: " :authority-pubkey "Authority Pubkey: " :issued-epoch "Issued Epoch: "
-           :expires-epoch "Expires Epoch: " :signature "Authority Signature: "})
-    (when (map? (:principal-proof desc))
-      (app! "Authority Principal Proof: " (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
-    (.append sb (str "Treasury Public Key: " (:treasury-pubkey desc) "\nCustody Public Key: " (:custody-pubkey desc) "\n"))
-    (app! "Directory Authority Public Key: " (:directory-pubkey desc))
-    (app! "Relay URL: " (:relay-url desc))
-    (when (contains? desc :economy-enabled?) (app! "Economy Enabled: " (boolean (:economy-enabled? desc))))
-    (app! "Burn Floor: " (:burn-floor desc))
-    (app! "Min Signaling Burn: " (:min-signaling-burn desc))
-    (.append sb "\n")
-    (doseq [[node-id n] (sort-by #(name (first %)) (:nodes desc))]
-      (.append sb (str "Node: " (name node-id) "\nCluster Address: " (:ip n) ":" (:port n)
-                       "\nAgent Ingress: " (:ip n) ":" (:agent-port n) "\n"))
-      (when-let [atp (:agent-tcp-port n)] (app! "Agent TCP Ingress: " (str (:ip n) ":" atp)))
-      (when-let [ih (:ingress-host n)] (app! "Agent HTTPS/Proxy Ingress: " (str ih ":" (or (:ingress-port n) 443))))
-      (.append sb (str "Ed25519 Pubkey: " (:pubkey n) "\nDTLS Fingerprint: " (:fingerprint n)
-                       "\nICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n\n")))
-    (.toString sb)))
+  (hub-fed/format-bootstrap-txt-pure desc))
 
 (defn parse-bootstrap-descriptor
   "Auto-detects EDN, `bitecho-bootstrap-v1:<base64-edn>`, or canonical text format
    and parses into a validated descriptor map."
   [str-or-map]
-  (cond
-    (map? str-or-map)
-    (boot-codec/parse-bootstrap-edn str-or-map)
-
-    (string? str-or-map)
-    (let [trimmed (str/trim str-or-map)]
-      (cond
-        (str/starts-with? trimmed "{")
-        (boot-codec/parse-bootstrap-edn trimmed)
-
-        (str/starts-with? trimmed "bitecho-bootstrap-v1:")
-        (let [b64 (str/replace (subs trimmed (count "bitecho-bootstrap-v1:")) #"\s+" "")]
-          (when (or (str/blank? b64) (not (re-matches #"^[A-Za-z0-9+/=]+$" b64)))
-            (throw (ex-info "Invalid descriptor: malformed bitecho-bootstrap-v1 base64 payload"
-                            {:error :invalid-descriptor})))
-          (let [decoded (try
-                          (String. (.decode (java.util.Base64/getDecoder) b64)
-                                   java.nio.charset.StandardCharsets/UTF_8)
-                          (catch Exception e
-                            (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
-                                            {:error :invalid-descriptor} e))))]
-            (boot-codec/parse-bootstrap-edn decoded)))
-
-        (str/starts-with? trimmed ";;")
-        (try
-          (boot-codec/parse-bootstrap-edn trimmed)
-          (catch Exception _
-            (boot-codec/parse-bootstrap-txt trimmed)))
-
-        :else
-        (boot-codec/parse-bootstrap-txt trimmed)))
-
-    :else
-    (throw (ex-info "Unsupported descriptor format: expected EDN map or string"
-                    {:error :invalid-descriptor :input str-or-map}))))
+  (boot-codec/parse-bootstrap-descriptor str-or-map))
 
 (def ^:private recognized-header-pattern
   #"(?i)^(?:Network:|Domain:|Authority Pubkey:|Issued Epoch:|Expires Epoch:|Authority Signature:|Authority Principal Proof:|Treasury Public Key:|Custody Public Key:|Directory Authority Public Key:|Economy Enabled:|Burn Floor:|Min Signaling Burn:|Relay URL:|relay[=:]|Bootstrap Validators:|Connection Instructions|Node:|Cluster Address:|Agent Ingress:|Agent TCP Ingress:|Agent HTTPS/Proxy Ingress:|HTTP Diagnostics:|Ed25519 Pubkey:|DTLS Fingerprint:|ICE Credentials:|Generated:|Agents connect|\"bitecho\"|All inbound|Ed25519-signed)")

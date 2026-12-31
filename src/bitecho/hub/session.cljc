@@ -837,9 +837,8 @@
 
 (defn- effective-session-wire-epoch [state session] (or (:epoch session) (:epoch state) 0))
 
-(defn exec-p2p-offer
-  "Builds a signed P2P WebRTC/UDP signaling offer for an open sealed session."
-  [state cmd-map privkey-bytes]
+(defn- exec-p2p-signal
+  [state cmd-map privkey-bytes answer?]
   (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :open)]
     (cond
       (and (map? resolved-sid) (false? (:ok? resolved-sid)))
@@ -853,10 +852,11 @@
             session (get-in state [:sessions session-id])]
         (if-not (and session (= "open" (:state session)))
           (common/hub-ok state {"ok" false "error" "session-not-open"})
-          (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id session) (:subnet-id state) "global"))
-                transport (str (or (get cmd-map "transport") (:transport cmd-map) "udp"))
-                explicit-cands-val (or (get cmd-map "candidates") (:candidates cmd-map)
-                                       (get cmd-map "endpoint") (:endpoint cmd-map))
+          (let [kget #(or (get cmd-map %1) (get cmd-map %2) (get cmd-map %3))
+                sub-id (str (or (kget "subnet_id" "subnet-id" :subnet-id) (:subnet-id session) (:subnet-id state) "global"))
+                transport (str (or (get cmd-map "transport") (:transport cmd-map)
+                                   (when answer? (get-in session [:p2p :remote-transport])) "udp"))
+                explicit-cands-val (or (get cmd-map "candidates") (:candidates cmd-map) (get cmd-map "endpoint") (:endpoint cmd-map))
                 explicit-cands? (and (some? explicit-cands-val)
                                      (if (string? explicit-cands-val) (not (str/blank? explicit-cands-val)) (seq explicit-cands-val)))
                 raw-cands (if explicit-cands?
@@ -865,268 +865,101 @@
                                 (not-empty (get-in session [:p2p-meta :preferred-candidates]))
                                 (not-empty (get-in session [:p2p :local-candidates]))
                                 (:default-p2p-candidates state [])))
-                candidates (vec (map str (if (string? raw-cands)
-                                           (remove str/blank? (str/split raw-cands #","))
-                                           raw-cands)))
-                ice-ufrag (str (or (get cmd-map "ice_ufrag") (get cmd-map "ice-ufrag") (:ice-ufrag cmd-map) (get-in state [:ice-creds :ufrag]) "ufrag"))
-                ice-pwd (str (or (get cmd-map "ice_pwd") (get cmd-map "ice-pwd") (:ice-pwd cmd-map) (get-in state [:ice-creds :pwd]) "pwd"))
-                fp (str (or (get cmd-map "fingerprint") (:fingerprint cmd-map) (:fingerprint state) ""))
-                epoch (effective-session-wire-epoch state session)
-                now-ms (long (or (get cmd-map "now_ms") (get cmd-map "now-ms")
-                                 (:now-ms cmd-map) (:now_ms cmd-map)
-                                 0))
-                signal-seq (or (when-let [s (or (get cmd-map "signal_seq") (get cmd-map "signal-seq")
-                                                (:signal_seq cmd-map) (:signal-seq cmd-map))]
-                                 (long s))
-                               (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0))
-                                         now-ms)))
-                sig-str (hub-msg/canonical-p2p-signal-str :offer session-id (:pubkey state) (:peer session) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
-                p2p-open? (true? (get-in session [:p2p :connected?]))
-                burn-floor (common/effective-signaling-burn-floor state)
-                raw-burn (or (get cmd-map "burn") (:burn cmd-map))
-                parsed-burn (if (some? raw-burn) (common/parse-long-safe raw-burn :invalid) nil)]
-            (cond
-              (= parsed-burn :invalid)
-              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
-
-              (and (number? parsed-burn) (neg? (long parsed-burn)))
-              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
-
-              (and (not p2p-open?) (number? parsed-burn) (pos? burn-floor) (< (long parsed-burn) burn-floor))
-              (common/hub-ok state {"ok" false "error" "burn-below-floor" "required_floor" burn-floor})
-
-              :else
-              (let [burn-amt (cond
-                               (some? parsed-burn) (long parsed-burn)
-                               p2p-open? 0
-                               :else burn-floor)
-                    payload {:protocol-version common/current-wire-version
-                             :wire-format common/current-wire-format
-                             :subnet-id sub-id
-                             :bitecho/type :p2p-offer
-                             :type :p2p-offer
-                             :session-id session-id
-                             :sender (:pubkey state)
-                             :recipient (:peer session)
-                             :transport transport
-                             :candidates candidates
-                             :ice-ufrag ice-ufrag
-                             :ice-pwd ice-pwd
-                             :fingerprint fp
-                             :epoch epoch
-                             :signal-seq signal-seq
-                             :signature sig-hex}
-                    outer-sub (if (pos? (long burn-amt)) "*" sub-id)
-                    raw-env (common/build-gossip-envelope (:pubkey state) privkey-bytes (common/freeze-payload payload) (long burn-amt) outer-sub)
-                    env (cond-> raw-env
-                          p2p-open? (assoc :p2p-direct? true
-                                           :p2p-peer (common/normalize-pubkey-hex (:peer session))
-                                           :p2p-session-id session-id))
-                    p2p-entry (merge (get session :p2p {})
-                                     {:phase :offered
-                                      :connected? false
-                                      :force-redial? true
-                                      :role :initiator
-                                      :local-transport transport
-                                      :local-candidates candidates
-                                      :local-ice-ufrag ice-ufrag
-                                      :local-ice-pwd ice-pwd
-                                      :local-fingerprint fp
-                                      :local-signal-seq signal-seq})
-                    p2p-meta (merge (get session :p2p-meta {})
-                                    (cond-> {:local-signal-seq signal-seq
-                                             :preferred-transport transport
-                                             :preferred-candidates candidates}
-                                      explicit-cands? (assoc :local-candidates candidates)))
-                    new-state (-> state
-                                  (assoc-in [:sessions session-id :p2p] p2p-entry)
-                                  (assoc-in [:sessions session-id :p2p-meta] p2p-meta))]
-                (common/hub-fx new-state
-                               {:reply {"ok" true
-                                        "session_id" session-id
-                                        "peer" (:peer session)
-                                        "transport" transport
-                                        "candidates" candidates
-                                        "phase" "offered"
-                                        "connected" false
-                                        "burn" (long burn-amt)}
-                                :envelopes [env]})))))))))
-
-(defn exec-p2p-answer
-  "Answers a peer P2P signaling offer and computes filtered remote dial candidates."
-  [state cmd-map privkey-bytes]
-  (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :open)]
-    (cond
-      (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-      (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
-
-      (nil? resolved-sid)
-      (common/hub-ok state {"ok" false "error" "session-not-open"})
-
-      :else
-      (let [session-id resolved-sid
-            session (get-in state [:sessions session-id])]
-        (if-not (and session (= "open" (:state session)))
-          (common/hub-ok state {"ok" false "error" "session-not-open"})
-          (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id session) (:subnet-id state) "global"))
-                transport (str (or (get cmd-map "transport") (:transport cmd-map) (get-in session [:p2p :remote-transport]) "udp"))
-                explicit-cands-val (or (get cmd-map "candidates") (:candidates cmd-map)
-                                       (get cmd-map "endpoint") (:endpoint cmd-map))
-                explicit-cands? (and (some? explicit-cands-val)
-                                     (if (string? explicit-cands-val) (not (str/blank? explicit-cands-val)) (seq explicit-cands-val)))
-                raw-cands (if explicit-cands?
-                            explicit-cands-val
-                            (or (not-empty (get-in session [:p2p-meta :local-candidates]))
-                                (not-empty (get-in session [:p2p-meta :preferred-candidates]))
-                                (not-empty (get-in session [:p2p :local-candidates]))
-                                (:default-p2p-candidates state [])))
-                parsed-cands (vec (map str (if (string? raw-cands)
-                                             (remove str/blank? (str/split raw-cands #","))
-                                             raw-cands)))
-                remote-relay-cands (vec (distinct (filter hub-msg/shared-http-relay-candidate?
-                                                          (concat (get-in session [:p2p :remote-candidates])
-                                                                  (get-in session [:p2p-meta :remote-candidates])))))
-                candidates (if explicit-cands?
+                parsed-cands (vec (map str (if (string? raw-cands) (remove str/blank? (str/split raw-cands #",")) raw-cands)))
+                candidates (if (or (not answer?) explicit-cands?)
                              parsed-cands
-                             (let [no-connect (vec (remove hub-msg/connect-proxy-candidate? parsed-cands))]
+                             (let [remote-relay-cands (vec (distinct (filter hub-msg/shared-http-relay-candidate?
+                                                                             (concat (get-in session [:p2p :remote-candidates])
+                                                                                     (get-in session [:p2p-meta :remote-candidates])))))
+                                   no-connect (vec (remove hub-msg/connect-proxy-candidate? parsed-cands))]
                                (if (seq remote-relay-cands)
                                  (if (or (empty? no-connect) (every? hub-msg/private-or-mdns-candidate? no-connect))
                                    remote-relay-cands
                                    (vec (distinct (concat no-connect remote-relay-cands))))
                                  no-connect)))
-                ice-ufrag (str (or (get cmd-map "ice_ufrag") (get cmd-map "ice-ufrag") (:ice-ufrag cmd-map) (get-in state [:ice-creds :ufrag]) "ufrag"))
-                ice-pwd (str (or (get cmd-map "ice_pwd") (get cmd-map "ice-pwd") (:ice-pwd cmd-map) (get-in state [:ice-creds :pwd]) "pwd"))
+                ice-ufrag (str (or (kget "ice_ufrag" "ice-ufrag" :ice-ufrag) (get-in state [:ice-creds :ufrag]) "ufrag"))
+                ice-pwd (str (or (kget "ice_pwd" "ice-pwd" :ice-pwd) (get-in state [:ice-creds :pwd]) "pwd"))
                 fp (str (or (get cmd-map "fingerprint") (:fingerprint cmd-map) (:fingerprint state) ""))
                 epoch (effective-session-wire-epoch state session)
-                now-ms (long (or (get cmd-map "now_ms") (get cmd-map "now-ms")
-                                 (:now-ms cmd-map) (:now_ms cmd-map)
-                                 0))
-                signal-seq (or (when-let [s (or (get cmd-map "signal_seq") (get cmd-map "signal-seq")
-                                                (:signal_seq cmd-map) (:signal-seq cmd-map))]
-                                 (long s))
-                               (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0))
-                                         now-ms)))
-                sig-str (hub-msg/canonical-p2p-signal-str :answer session-id (:pubkey state) (:peer session) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)
-                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
+                now-ms (long (or (kget "now_ms" "now-ms" :now-ms) (:now_ms cmd-map) 0))
+                signal-seq (or (when-let [s (or (kget "signal_seq" "signal-seq" :signal-seq) (:signal_seq cmd-map))] (long s))
+                               (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0)) now-ms)))
+                sig-kind (if answer? :answer :offer)
+                sig-hex (:sig (principal/prove privkey-bytes
+                                               (fressian/utf8->bytes (hub-msg/canonical-p2p-signal-str sig-kind session-id (:pubkey state) (:peer session) transport candidates ice-ufrag ice-pwd fp epoch signal-seq))))
                 p2p-open? (true? (get-in session [:p2p :connected?]))
                 burn-floor (common/effective-signaling-burn-floor state)
                 raw-burn (or (get cmd-map "burn") (:burn cmd-map))
-                parsed-burn (if (some? raw-burn) (common/parse-long-safe raw-burn :invalid) nil)]
+                parsed-burn (when (some? raw-burn) (common/parse-long-safe raw-burn :invalid))]
             (cond
-              (= parsed-burn :invalid)
-              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
-
-              (and (number? parsed-burn) (neg? (long parsed-burn)))
+              (or (= parsed-burn :invalid) (and (number? parsed-burn) (neg? (long parsed-burn))))
               (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
               (and (not p2p-open?) (number? parsed-burn) (pos? burn-floor) (< (long parsed-burn) burn-floor))
               (common/hub-ok state {"ok" false "error" "burn-below-floor" "required_floor" burn-floor})
 
               :else
-              (let [burn-amt (cond
-                               (some? parsed-burn) (long parsed-burn)
-                               p2p-open? 0
-                               :else burn-floor)
-                    payload {:protocol-version common/current-wire-version
-                             :wire-format common/current-wire-format
-                             :subnet-id sub-id
-                             :bitecho/type :p2p-answer
-                             :type :p2p-answer
-                             :session-id session-id
-                             :sender (:pubkey state)
-                             :recipient (:peer session)
-                             :transport transport
-                             :candidates candidates
-                             :ice-ufrag ice-ufrag
-                             :ice-pwd ice-pwd
-                             :fingerprint fp
-                             :epoch epoch
-                             :signal-seq signal-seq
-                             :signature sig-hex}
-                    outer-sub (if (pos? (long burn-amt)) "*" sub-id)
-                    raw-env (common/build-gossip-envelope (:pubkey state) privkey-bytes (common/freeze-payload payload) (long burn-amt) outer-sub)
+              (let [burn-amt (long (cond (some? parsed-burn) parsed-burn p2p-open? 0 :else burn-floor))
+                    msg-type (if answer? :p2p-answer :p2p-offer)
+                    payload {:protocol-version common/current-wire-version :wire-format common/current-wire-format
+                             :subnet-id sub-id :bitecho/type msg-type :type msg-type
+                             :session-id session-id :sender (:pubkey state) :recipient (:peer session)
+                             :transport transport :candidates candidates :ice-ufrag ice-ufrag
+                             :ice-pwd ice-pwd :fingerprint fp :epoch epoch :signal-seq signal-seq :signature sig-hex}
+                    raw-env (common/build-gossip-envelope (:pubkey state) privkey-bytes (common/freeze-payload payload) burn-amt (if (pos? burn-amt) "*" sub-id))
                     env (cond-> raw-env
-                          p2p-open? (assoc :p2p-direct? true
-                                           :p2p-peer (common/normalize-pubkey-hex (:peer session))
-                                           :p2p-session-id session-id))
-                    p2p-entry (merge (get session :p2p {})
-                                     (if p2p-open?
-                                       {:phase :open
-                                        :connected? true
-                                        :zero-burn? (boolean (get-in session [:p2p :zero-burn?] true))
-                                        :role :responder
-                                        :local-transport transport
-                                        :local-candidates candidates
-                                        :local-ice-ufrag ice-ufrag
-                                        :local-ice-pwd ice-pwd
-                                        :local-fingerprint fp
-                                        :local-signal-seq signal-seq}
-                                       {:phase :connecting
-                                        :connected? false
-                                        :zero-burn? false
-                                        :role :responder
-                                        :local-transport transport
-                                        :local-candidates candidates
-                                        :local-ice-ufrag ice-ufrag
-                                        :local-ice-pwd ice-pwd
-                                        :local-fingerprint fp
-                                        :local-signal-seq signal-seq}))
+                          p2p-open? (assoc :p2p-direct? true :p2p-peer (common/normalize-pubkey-hex (:peer session)) :p2p-session-id session-id))
+                    local-p2p {:local-transport transport :local-candidates candidates :local-ice-ufrag ice-ufrag
+                               :local-ice-pwd ice-pwd :local-fingerprint fp :local-signal-seq signal-seq}
+                    p2p-entry (merge (get session :p2p {}) local-p2p
+                                     (cond
+                                       (not answer?) {:phase :offered :connected? false :force-redial? true :role :initiator}
+                                       p2p-open? {:phase :open :connected? true :zero-burn? (boolean (get-in session [:p2p :zero-burn?] true)) :role :responder}
+                                       :else {:phase :connecting :connected? false :zero-burn? false :role :responder}))
                     p2p-meta (merge (get session :p2p-meta {})
-                                    (cond-> {:local-signal-seq signal-seq
-                                             :preferred-transport transport
-                                             :preferred-candidates candidates}
-                                      explicit-cands? (assoc :local-candidates candidates)))
-                    raw-remote-cands (vec (or (get-in session [:p2p :remote-candidates])
-                                              (get-in session [:p2p-meta :remote-candidates])
-                                              []))
-                    remote-ufrag (or (get-in session [:p2p :remote-ice-ufrag])
-                                     (get-in session [:p2p-meta :remote-ice-ufrag]))
-                    remote-pwd (or (get-in session [:p2p :remote-ice-pwd])
-                                   (get-in session [:p2p-meta :remote-ice-pwd]))
-                    remote-fp (or (get-in session [:p2p :remote-fingerprint])
-                                  (get-in session [:p2p-meta :remote-fingerprint]))
-                    remote-trans (or (get-in session [:p2p :remote-transport])
-                                     (get-in session [:p2p-meta :remote-transport])
-                                     transport)
-                    {:keys [dialable fallback?]} (hub-msg/filter-p2p-remote-candidates candidates raw-remote-cands)
-                    dialable-candidates dialable
-                    updated-p2p-meta (merge p2p-meta
-                                            (cond-> {}
-                                              (seq raw-remote-cands) (assoc :remote-candidates raw-remote-cands)
-                                              remote-ufrag (assoc :remote-ice-ufrag remote-ufrag)
-                                              remote-pwd (assoc :remote-ice-pwd remote-pwd)
-                                              remote-fp (assoc :remote-fingerprint remote-fp)
-                                              remote-trans (assoc :remote-transport remote-trans)))
-                    new-state (cond-> (-> state
-                                          (assoc-in [:sessions session-id :p2p] p2p-entry)
-                                          (assoc-in [:sessions session-id :p2p-meta] updated-p2p-meta))
-                                fallback? (common/bump-diag :p2p-answer-candidate-self-filter-fallback)
-                                p2p-open? (common/bump-diag :duplicate-p2p-answer-ignored))
-                    force-dial? (boolean (or (get cmd-map "force_dial") (get cmd-map "force-dial")
-                                             (:force_dial cmd-map) (:force-dial cmd-map)))
-                    p2p-dial (when (and (seq dialable-candidates)
-                                        (or (not p2p-open?) force-dial?))
-                               {:session-id session-id
-                                :peer (:peer session)
-                                :role :responder
-                                :transport transport
-                                :local-candidates candidates
-                                :remote-candidates dialable-candidates
-                                :remote-ice-ufrag remote-ufrag
-                                :remote-ice-pwd remote-pwd
-                                :remote-fingerprint remote-fp})]
-                (common/hub-fx new-state
-                               {:reply {"ok" true
-                                        "session_id" session-id
-                                        "peer" (:peer session)
-                                        "transport" transport
-                                        "candidates" candidates
-                                        "phase" (if p2p-open? "open" "connecting")
-                                        "connected" (if p2p-open? true false)
-                                        "burn" (long burn-amt)}
-                                :envelopes [env]
-                                :extra (when p2p-dial [(common/stream-dial-fx p2p-dial)])})))))))))
+                                    (cond-> {:local-signal-seq signal-seq :preferred-transport transport :preferred-candidates candidates}
+                                      explicit-cands? (assoc :local-candidates candidates)))]
+                (if-not answer?
+                  (common/hub-fx (-> state (assoc-in [:sessions session-id :p2p] p2p-entry) (assoc-in [:sessions session-id :p2p-meta] p2p-meta))
+                                 {:reply {"ok" true "session_id" session-id "peer" (:peer session) "transport" transport
+                                          "candidates" candidates "phase" "offered" "connected" false "burn" burn-amt}
+                                  :envelopes [env]})
+                  (let [raw-remote-cands (vec (or (get-in session [:p2p :remote-candidates]) (get-in session [:p2p-meta :remote-candidates]) []))
+                        remote-ufrag (or (get-in session [:p2p :remote-ice-ufrag]) (get-in session [:p2p-meta :remote-ice-ufrag]))
+                        remote-pwd (or (get-in session [:p2p :remote-ice-pwd]) (get-in session [:p2p-meta :remote-ice-pwd]))
+                        remote-fp (or (get-in session [:p2p :remote-fingerprint]) (get-in session [:p2p-meta :remote-fingerprint]))
+                        remote-trans (or (get-in session [:p2p :remote-transport]) (get-in session [:p2p-meta :remote-transport]) transport)
+                        {:keys [dialable fallback?]} (hub-msg/filter-p2p-remote-candidates candidates raw-remote-cands)
+                        updated-meta (cond-> p2p-meta
+                                       (seq raw-remote-cands) (assoc :remote-candidates raw-remote-cands)
+                                       remote-ufrag (assoc :remote-ice-ufrag remote-ufrag)
+                                       remote-pwd (assoc :remote-ice-pwd remote-pwd)
+                                       remote-fp (assoc :remote-fingerprint remote-fp)
+                                       remote-trans (assoc :remote-transport remote-trans))
+                        new-state (cond-> (-> state (assoc-in [:sessions session-id :p2p] p2p-entry) (assoc-in [:sessions session-id :p2p-meta] updated-meta))
+                                    fallback? (common/bump-diag :p2p-answer-candidate-self-filter-fallback)
+                                    p2p-open? (common/bump-diag :duplicate-p2p-answer-ignored))
+                        force-dial? (boolean (or (kget "force_dial" "force-dial" :force-dial) (:force_dial cmd-map)))
+                        p2p-dial (when (and (seq dialable) (or (not p2p-open?) force-dial?))
+                                   {:session-id session-id :peer (:peer session) :role :responder :transport transport
+                                    :local-candidates candidates :remote-candidates dialable
+                                    :remote-ice-ufrag remote-ufrag :remote-ice-pwd remote-pwd :remote-fingerprint remote-fp})]
+                    (common/hub-fx new-state
+                                   {:reply {"ok" true "session_id" session-id "peer" (:peer session) "transport" transport
+                                            "candidates" candidates "phase" (if p2p-open? "open" "connecting")
+                                            "connected" (boolean p2p-open?) "burn" burn-amt}
+                                    :envelopes [env]
+                                    :extra (when p2p-dial [(common/stream-dial-fx p2p-dial)])})))))))))))
+
+(defn exec-p2p-offer
+  "Builds a signed P2P WebRTC/UDP signaling offer for an open sealed session."
+  [state cmd-map privkey-bytes]
+  (exec-p2p-signal state cmd-map privkey-bytes false))
+
+(defn exec-p2p-answer
+  "Answers a peer P2P signaling offer and computes filtered remote dial candidates."
+  [state cmd-map privkey-bytes]
+  (exec-p2p-signal state cmd-map privkey-bytes true))
 
 (def eviction-reasons
   "Closed enum of Pillar 2 outbox eviction reasons."

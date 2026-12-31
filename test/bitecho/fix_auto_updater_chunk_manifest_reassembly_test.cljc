@@ -4,16 +4,16 @@
    404 fallback, per-chunk CID/size verification, bounded retry + multi-relay failover,
    stale-generation immunity, DoS caps, and byte-exact reassembly verified against the
    cryptographically signed `:target-cid` across JVM and CLJS."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -85,8 +85,8 @@
                light-node-cid (assoc :light-node-cid light-node-cid)
                light-node-manifest-cid (assoc :light-node-manifest-cid light-node-manifest-cid)
                chunk-manifest-cid (assoc :chunk-manifest-cid chunk-manifest-cid))
-        canon (deploy/canonical-config-pointer-map base)
-        sig (basalt/bytes->hex (crypto/sign-canonical priv-bytes (deploy/canonical-config-pointer-signing-payload canon)))]
+        canon (app-rel/canonical-config-pointer-map base)
+        sig (basalt/bytes->hex (crypto/sign-canonical priv-bytes (app-rel/canonical-config-pointer-signing-payload canon)))]
     (assoc base :signature sig)))
 
 (defspec ^{:doc "Property: resolve-bundle-manifest-cid selects role-specific manifest CID, falls back to :chunk-manifest-cid, and fails closed on malformed values."}
@@ -108,10 +108,10 @@
                                  :full-node full-m
                                  :jvm-jar jvm-m
                                  :browser browser-m)]
-                  (and (= expected (state-root/resolve-bundle-manifest-cid ptr role))
-                       (= generic-m (state-root/resolve-bundle-manifest-cid {:chunk-manifest-cid generic-m} role))
-                       (nil? (state-root/resolve-bundle-manifest-cid {:light-node-manifest-cid "not-a-64-hex"} :light-node))
-                       (nil? (state-root/resolve-bundle-manifest-cid {} role))))))
+                  (and (= expected (app-rel/resolve-bundle-manifest-cid ptr role))
+                       (= generic-m (app-rel/resolve-bundle-manifest-cid {:chunk-manifest-cid generic-m} role))
+                       (nil? (app-rel/resolve-bundle-manifest-cid {:light-node-manifest-cid "not-a-64-hex"} :light-node))
+                       (nil? (app-rel/resolve-bundle-manifest-cid {} role))))))
 
 (deftest direct-chunk-manifest-blob-response-reassembles-and-stages-test
   (testing "When :blob-fetched returns a valid BIP-017a chunk manifest matching :target-cid, reducer fetches all chunks, verifies SHA-256, and stages exact reassembled bundle"
@@ -122,21 +122,21 @@
                                        :target-version "0.23.29"
                                        :code-target-cid (:total-sha fix)
                                        :light-node-cid (:total-sha fix)})
-          st0 (deploy/init-light-updater-state
+          st0 (app-rel/init-light-updater-state
                {:node-id "lumen"
                 :current-version "0.23.28"
                 :current-cid "0000000000000000000000000000000000000000000000000000000000000001"
                 :force-http? true
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                 :trusted-deploy-authorities #{pub-hex}})
-          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+          [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
           _ (is (= :fetching-https (:phase st1)))
           _ (is (some #(= :fetch-bundle-blob (:op %)) effs1))
           ;; Relay returns the chunk manifest JSON bytes
-          [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :blob-fetched
-                                                            :cid (:total-sha fix)
-                                                            :bytes (:manifest-bytes fix)
-                                                            :generation (:generation st1)})]
+          [st2 effs2] (app-rel/reduce-light-update-tick st1 {:type :blob-fetched
+                                                             :cid (:total-sha fix)
+                                                             :bytes (:manifest-bytes fix)
+                                                             :generation (:generation st1)})]
       (is (= :fetching-manifest-chunks (:phase st2)))
       (is (some #(= :light-update-chunk-manifest-detected (:reason %)) effs2))
       (let [chunk0-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs2))]
@@ -144,10 +144,10 @@
         ;; Feed all 3 chunks sequentially
         (let [[st-final effs-final]
               (reduce (fn [[st _] ch]
-                        (deploy/reduce-light-update-tick st {:type :blob-fetched
-                                                             :cid (:cid ch)
-                                                             :bytes (:bytes ch)
-                                                             :generation (:generation st)}))
+                        (app-rel/reduce-light-update-tick st {:type :blob-fetched
+                                                              :cid (:cid ch)
+                                                              :bytes (:bytes ch)
+                                                              :generation (:generation st)}))
                       [st2 effs2]
                       (:chunks fix))
               stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs-final))
@@ -158,9 +158,9 @@
           (is (= (:total-sha fix) (:cid stage-eff)))
           (is (bytes-equal? (:full-bytes fix) (:bytes stage-eff)))
           ;; Complete health check -> :watching with updated current-cid
-          (let [[st-done _] (deploy/reduce-light-update-tick st-final {:type :health-check-result
-                                                                       :healthy? true
-                                                                       :generation (:generation st-final)})]
+          (let [[st-done _] (app-rel/reduce-light-update-tick st-final {:type :health-check-result
+                                                                        :healthy? true
+                                                                        :generation (:generation st-final)})]
             (is (= :watching (:phase st-done)))
             (is (= (:total-sha fix) (:current-cid st-done)))))))))
 
@@ -174,43 +174,43 @@
                                        :code-target-cid (:total-sha fix)
                                        :light-node-cid (:total-sha fix)
                                        :light-node-manifest-cid (:manifest-blob-cid fix)})
-          st0 (deploy/init-light-updater-state
+          st0 (app-rel/init-light-updater-state
                {:node-id "axiom"
                 :current-version "0.23.28"
                 :current-cid "0000000000000000000000000000000000000000000000000000000000000001"
                 :force-http? true
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                 :trusted-deploy-authorities #{pub-hex}})
-          [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+          [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
           ;; ns1 returns 404 -> fails over to ns2
-          [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                            :cid (:total-sha fix)
-                                                            :status 404
-                                                            :reason :http-404
-                                                            :generation (:generation st1)})
+          [st2 effs2] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                             :cid (:total-sha fix)
+                                                             :status 404
+                                                             :reason :http-404
+                                                             :generation (:generation st1)})
           _ (is (= :fetching-https (:phase st2)))
           _ (is (some #(= :light-update-relay-failover (:reason %)) effs2))
           ;; ns2 also returns 404 -> triggers manifest-cid fallback instead of giving up!
-          [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :blob-fetch-failed
-                                                            :cid (:total-sha fix)
-                                                            :status 404
-                                                            :reason :http-404
-                                                            :generation (:generation st2)})
+          [st3 effs3] (app-rel/reduce-light-update-tick st2 {:type :blob-fetch-failed
+                                                             :cid (:total-sha fix)
+                                                             :status 404
+                                                             :reason :http-404
+                                                             :generation (:generation st2)})
           man-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
       (is (= :fetching-https (:phase st3)))
       (is (some #(= :light-update-manifest-fallback (:reason %)) effs3))
       (is (= (:manifest-blob-cid fix) (:cid man-eff)))
       ;; Deliver manifest blob -> enters :fetching-manifest-chunks
-      (let [[st4 _] (deploy/reduce-light-update-tick st3 {:type :blob-fetched
-                                                          :cid (:manifest-blob-cid fix)
-                                                          :bytes (:manifest-bytes fix)
-                                                          :generation (:generation st3)})
+      (let [[st4 _] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
+                                                           :cid (:manifest-blob-cid fix)
+                                                           :bytes (:manifest-bytes fix)
+                                                           :generation (:generation st3)})
             _ (is (= :fetching-manifest-chunks (:phase st4)))
             [st5 effs5] (reduce (fn [[st _] ch]
-                                  (deploy/reduce-light-update-tick st {:type :blob-fetched
-                                                                       :cid (:cid ch)
-                                                                       :bytes (:bytes ch)
-                                                                       :generation (:generation st)}))
+                                  (app-rel/reduce-light-update-tick st {:type :blob-fetched
+                                                                        :cid (:cid ch)
+                                                                        :bytes (:bytes ch)
+                                                                        :generation (:generation st)}))
                                 [st4 []]
                                 (:chunks fix))
             stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs5))]
@@ -228,7 +228,7 @@
                                      :code-target-cid (:total-sha fix-good)
                                      :light-node-cid (:total-sha fix-good)
                                      :light-node-manifest-cid (:manifest-blob-cid fix-good)})
-        st0 (deploy/init-light-updater-state
+        st0 (app-rel/init-light-updater-state
              {:node-id "vector"
               :current-version "0.23.28"
               :current-cid "0000000000000000000000000000000000000000000000000000000000000001"
@@ -237,11 +237,11 @@
               :trusted-deploy-authorities #{pub-hex}})]
 
     (testing "Manifest whose total_sha256 != signed :target-cid fails closed with counted :diagnose and zero staging"
-      (let [[st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
-            [st-bad effs-bad] (deploy/reduce-light-update-tick st1 {:type :blob-fetched
-                                                                    :cid (:total-sha fix-good)
-                                                                    :bytes (:manifest-bytes fix-other)
-                                                                    :generation (:generation st1)})]
+      (let [[st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+            [st-bad effs-bad] (app-rel/reduce-light-update-tick st1 {:type :blob-fetched
+                                                                     :cid (:total-sha fix-good)
+                                                                     :bytes (:manifest-bytes fix-other)
+                                                                     :generation (:generation st1)})]
         (is (= :watching (:phase st-bad)))
         (is (nil? (:manifest-assembly st-bad)))
         (is (not-any? #(= :stage-light-bundle (:op %)) effs-bad))
@@ -249,42 +249,42 @@
         (is (pos? (get-in st-bad [:diagnostics :light-update-manifest-invalid] 0)))))
 
     (testing "Corrupt chunk bytes fail over to healthy relay; all-corrupt exhausts cleanly to :watching"
-      (let [[st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
-            [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetched
-                                                          :cid (:total-sha fix-good)
-                                                          :bytes (:manifest-bytes fix-good)
-                                                          :generation (:generation st1)})
+      (let [[st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+            [st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetched
+                                                           :cid (:total-sha fix-good)
+                                                           :bytes (:manifest-bytes fix-good)
+                                                           :generation (:generation st1)})
             ch0 (first (:chunks fix-good))
             ch1 (second (:chunks fix-good))
             bad-ch0 (make-bytes (:size ch0) 123)
             ;; ns1 serves corrupt chunk 0 -> emits :light-update-manifest-chunk-mismatch + fails over to ns2
-            [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :blob-fetched
-                                                              :cid (:cid ch0)
-                                                              :bytes bad-ch0
-                                                              :generation (:generation st2)})
+            [st3 effs3] (app-rel/reduce-light-update-tick st2 {:type :blob-fetched
+                                                               :cid (:cid ch0)
+                                                               :bytes bad-ch0
+                                                               :generation (:generation st2)})
             fo-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
         (is (= :fetching-manifest-chunks (:phase st3)))
         (is (some #(= :light-update-manifest-chunk-mismatch (:reason %)) effs3))
         (is (some #(= :light-update-relay-failover (:reason %)) effs3))
         (is (= (:cid ch0) (:cid fo-eff)))
         ;; Branch A: ns2 also corrupt -> exhausts cleanly to :watching
-        (let [[st-ex effs-ex] (deploy/reduce-light-update-tick st3 {:type :blob-fetched
-                                                                    :cid (:cid ch0)
-                                                                    :bytes bad-ch0
-                                                                    :generation (:generation st3)})]
+        (let [[st-ex effs-ex] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
+                                                                     :cid (:cid ch0)
+                                                                     :bytes bad-ch0
+                                                                     :generation (:generation st3)})]
           (is (= :watching (:phase st-ex)))
           (is (nil? (:manifest-assembly st-ex)))
           (is (not-any? #(= :stage-light-bundle (:op %)) effs-ex))
           (is (some #(= :light-update-blob-fetch-failed (:reason %)) effs-ex)))
         ;; Branch B: ns2 returns authentic chunk 0 -> chunk 1 -> stages cleanly!
-        (let [[st4 _] (deploy/reduce-light-update-tick st3 {:type :blob-fetched
-                                                            :cid (:cid ch0)
-                                                            :bytes (:bytes ch0)
-                                                            :generation (:generation st3)})
-              [st5 effs5] (deploy/reduce-light-update-tick st4 {:type :blob-fetched
-                                                                :cid (:cid ch1)
-                                                                :bytes (:bytes ch1)
-                                                                :generation (:generation st4)})
+        (let [[st4 _] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
+                                                             :cid (:cid ch0)
+                                                             :bytes (:bytes ch0)
+                                                             :generation (:generation st3)})
+              [st5 effs5] (app-rel/reduce-light-update-tick st4 {:type :blob-fetched
+                                                                 :cid (:cid ch1)
+                                                                 :bytes (:bytes ch1)
+                                                                 :generation (:generation st4)})
               stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs5))]
           (is (= :health-checking (:phase st5)))
           (is (bytes-equal? (:full-bytes fix-good) (:bytes stage-eff))))))))
@@ -306,22 +306,22 @@
                                                    :code-target-cid (:total-sha fix)
                                                    :light-node-cid (:total-sha fix)
                                                    :light-node-manifest-cid (:manifest-blob-cid fix)})
-                      st0 (deploy/init-light-updater-state
+                      st0 (app-rel/init-light-updater-state
                            {:node-id "prop-node"
                             :current-version "0.23.28"
                             :current-cid "0000000000000000000000000000000000000000000000000000000000000001"
                             :force-http? true
                             :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                             :trusted-deploy-authorities #{pub-hex}})
-                      [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
-                      [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetched
-                                                                    :cid (:total-sha fix)
-                                                                    :bytes (:manifest-bytes fix)
-                                                                    :generation (:generation st1)})
+                      [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+                      [st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetched
+                                                                     :cid (:total-sha fix)
+                                                                     :bytes (:manifest-bytes fix)
+                                                                     :generation (:generation st1)})
                       ;; Optional stale-generation callback during :fetching-manifest-chunks
                       [st2b stale-ok?] (if inject-stale?
                                          (let [stale-gen (dec (:generation st2))
-                                               [st-s effs-s] (deploy/reduce-light-update-tick
+                                               [st-s effs-s] (app-rel/reduce-light-update-tick
                                                               st2 {:type :blob-fetched
                                                                    :cid (:cid (first (:chunks fix)))
                                                                    :bytes (make-bytes 16 1)
@@ -333,13 +333,13 @@
                       ;; Optional transient 503 retry + timer fire on chunk 0
                       [st2c retry-ok?] (if inject-retry?
                                          (let [ch0 (first (:chunks fix))
-                                               [st-r effs-r] (deploy/reduce-light-update-tick
+                                               [st-r effs-r] (app-rel/reduce-light-update-tick
                                                               st2b {:type :blob-fetch-failed
                                                                     :cid (:cid ch0)
                                                                     :status 503
                                                                     :reason :http-503
                                                                     :generation (:generation st2b)})
-                                               [st-t effs-t] (deploy/reduce-light-update-tick
+                                               [st-t effs-t] (app-rel/reduce-light-update-tick
                                                               st-r {:type :http-retry-timer-fired
                                                                     :generation (:generation st-r)})
                                                refetch (first (filter #(= :fetch-bundle-blob (:op %)) effs-t))]
@@ -348,7 +348,7 @@
                                                       (= (:cid ch0) (:cid refetch)))])
                                          [st2b true])
                       [st-end effs-end] (reduce (fn [[st _] ch]
-                                                  (deploy/reduce-light-update-tick
+                                                  (app-rel/reduce-light-update-tick
                                                    st {:type :blob-fetched
                                                        :cid (:cid ch)
                                                        :bytes (:bytes ch)

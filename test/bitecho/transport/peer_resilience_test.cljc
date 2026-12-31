@@ -21,7 +21,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.infra :as infra-shell])
             [bitecho.shell.driver :as kernel-exec]

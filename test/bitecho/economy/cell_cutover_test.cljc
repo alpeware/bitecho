@@ -1,54 +1,54 @@
 (ns bitecho.economy.cell-cutover-test
   "Canonical Cell cutover, HTLC shadow mirror, 5-ledger deletion, and pre-deletion hardening test suite (graduated from Gates C1b, C2a, C2b2, E)."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.bech32m :as bech32m]
-               [bitecho.bridge.htlc :as htlc]
-               [bitecho.browser-cli :as browser-cli]
-               [bitecho.circles.vault :as vault]
-               [bitecho.config :as config]
-               [bitecho.config.flags :as flags]
-               [bitecho.core.circle :as circle]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.crypto :as crypto]
-               #?(:clj [bitecho.crypto.key-provider :as kp])
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.deploy.core :as deploy]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.cell-shadow :as cell]
-               [bitecho.economy.puzzle :as puzzle]
-               [bitecho.economy.puzzle-ops :as puzzle-ops]
-               [bitecho.economy.treasury :as treasury]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.index.datalog :as datalog]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.physics.receipt :as receipt]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [bitecho.rpc.pipeline :as pipeline]
-               [bitecho.shell.browser :as browser]
-               #?(:clj [bitecho.shell.identity :as shell-identity])
-               #?(:clj [bitecho.shell.light-node :as jvm-ln])
-               [bitecho.shell.light-node-shared :as ln-shared]
-               [bitecho.shell.runtime-adapter :as id-shared]
-               [bitecho.shell.server-shared :as server-shared]
-               [bitecho.state-machine :as sm]
-               [bitecho.state.root :as state-root]
-               [bitecho.status.core :as status-core]
-               [bitecho.streamlet.core :as streamlet]
-               [bitecho.test-envelope-helpers :as env2-h]
-               #?(:clj [clojure.java.io :as io])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               [clojure.test.check :as tc]
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
+            [bitecho.bridge.htlc :as htlc]
+            [bitecho.browser-cli :as browser-cli]
+            [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.circle :as circle]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell]
+            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.index.datalog :as datalog]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.physics.receipt :as receipt]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.shell.browser :as browser]
+            [bitecho.shell.driver :as driver]
+            #?(:clj [bitecho.shell.identity :as shell-identity])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.state-machine :as sm]
+            [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-rel]
+            [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-envelope-helpers :as env2-h]
+            #?(:clj [clojure.java.io :as io])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.io File]
                    [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
@@ -238,10 +238,10 @@
          (doseq [c (.listFiles f)] (delete-tree! c)))
        (.delete f))))
 
-(defspec ^{:doc "L-GB-1 Prop: `id-shared/generate-ephemeral-pqc-and-kem` produces valid ML-DSA-65 + hybrid KEM keys capable of signing and verifying Envelope v2 across JVM & CLJS."}
+(defspec ^{:doc "L-GB-1 Prop: `kp/generate-ephemeral-pqc-and-kem` produces valid ML-DSA-65 + hybrid KEM keys capable of signing and verifying Envelope v2 across JVM & CLJS."}
   prop-lgb1-ephemeral-pqc-and-kem-at-birth 12
   (prop/for-all [tag gen/small-integer]
-                (let [res (id-shared/generate-ephemeral-pqc-and-kem
+                (let [res (kp/generate-ephemeral-pqc-and-kem
                            {:mldsa65-seed-bytes (make-bytes-n (str "pqc-" tag) 32)
                             :x25519-seed-bytes (make-bytes-n (str "x25-" tag) 32)
                             :mlkem768-seed-bytes (make-bytes-n (str "kem-" tag) 64)})
@@ -249,7 +249,7 @@
                       kem-live (:kem-live res)
                       fake-ident (merge pqc-live kem-live {:mldsa65-keypair (:mldsa65-keypair res)})
                       ln-signer (ln-shared/identity->mldsa65-signer fake-ident)
-                      srv-signer (id-shared/identity->server-mldsa65-signer fake-ident)
+                      srv-signer (driver/identity->server-mldsa65-signer fake-ident)
                       ed (make-ed-actor (str "lgb1-ed-" tag))
                       wrapped-v2 (when ln-signer
                                    (core-mesh/wrap-agent-event-detailed
@@ -289,7 +289,7 @@
            (let [id-res (shell-identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:ephemeral-keystore? true})
                  ln-id (jvm-ln/load-or-create-light-identity! (.getAbsolutePath tmp-dir) {:ephemeral-keystore? true})
                  ln-signer (ln-shared/identity->mldsa65-signer ln-id)
-                 srv-signer (id-shared/identity->server-mldsa65-signer id-res)]
+                 srv-signer (driver/identity->server-mldsa65-signer id-res)]
              (is (true? (:ok? id-res)))
              (is (= :ephemeral-memory (:keystore-security-tier id-res)))
              (is (= :ephemeral-memory (kp/security-tier (:key-provider id-res))))
@@ -326,15 +326,15 @@
 
 #?(:clj
    (deftest ^:fast test-lgb1-node-ephemeral-memory-wired
-     (testing "L-GB-1 Node.js light-node and full-node :ephemeral-memory branches delegate via id-shared/load-or-create-keystore-identity! -> generate-ephemeral-pqc-and-kem"
+     (testing "L-GB-1 Node.js light-node and full-node :ephemeral-memory branches delegate via driver/load-or-create-keystore-identity! -> generate-ephemeral-pqc-and-kem"
        (let [ln-src (slurp "src/bitecho/node_main.cljs")
              fn-src (slurp "src/bitecho/full_node_main.cljs")
-             id-shared-src (slurp "src/bitecho/shell/runtime_adapter.cljc")
+             kp-src (slurp "src/bitecho/crypto/key_provider.cljc")
              id-src (slurp "src/bitecho/shell/identity.clj")]
-         (is (str/includes? ln-src "rt-adapter/load-or-create-keystore-identity!"))
-         (is (str/includes? fn-src "id-shared/load-or-create-keystore-identity!"))
-         (is (str/includes? id-shared-src "generate-ephemeral-pqc-and-kem"))
-         (is (str/includes? id-src "id-shared/generate-ephemeral-pqc-and-kem"))))))
+         (is (str/includes? ln-src "kernel-exec/load-or-create-keystore-identity!"))
+         (is (str/includes? fn-src "kernel-exec/load-or-create-keystore-identity!"))
+         (is (str/includes? kp-src "generate-ephemeral-pqc-and-kem"))
+         (is (str/includes? id-src "kp/generate-ephemeral-pqc-and-kem"))))))
 
 (defspec ^{:doc "G-C2b-2 Prop: Direct consensus HTLC lock & claim update :cells directly with zero [:durable :bridge/htlc :htlcs]."}
   prop-lc1b1-empty-htlcs-never-shadows-durable 30
@@ -561,7 +561,7 @@
       (let [ed-alice (make-ed-actor "ed-v2-alice")
             ed-bob (make-ed-actor "ed-v2-bob")
             eph-signer (ln-shared/identity->mldsa65-signer
-                        (:pqc-live (id-shared/generate-ephemeral-pqc-and-kem
+                        (:pqc-live (kp/generate-ephemeral-pqc-and-kem
                                     {:mldsa65-seed-bytes (make-bytes-n "ed-v2-eph-pqc" 32)
                                      :x25519-seed-bytes (make-bytes-n "ed-v2-eph-x25" 32)
                                      :mlkem768-seed-bytes (make-bytes-n "ed-v2-eph-kem" 64)})))
@@ -1933,8 +1933,8 @@
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
         sign-pqc (fn [ptr]
                    (let [full-ptr (assoc ptr :author-pubkey pid)
-                         canon (deploy/canonical-config-pointer-map full-ptr)
-                         pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+                         canon (app-rel/canonical-config-pointer-map full-ptr)
+                         pbytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload canon))
                          pf (:proof (principal/sign-principal-proof
                                      {:signer-alg :mldsa65
                                       :signer-pk (:public-key kp)
@@ -1962,37 +1962,37 @@
                           signed (sign-pqc base)
                           st {:trusted-deploy-authorities #{pid}
                               :deploy-channel :canary}
-                          ok-res (state-root/verify-config-pointer st signed {:check-seq? false})
+                          ok-res (app-rel/verify-config-pointer st signed {:check-seq? false})
                        ;; Tamper 1: mutate top-level :light-node-manifest-cid only
-                          tamper-top (state-root/verify-config-pointer
+                          tamper-top (app-rel/verify-config-pointer
                                       st (assoc signed :light-node-manifest-cid alt-cid) {:check-seq? false})
                        ;; Tamper 2: mutate both top-level and [:artifacts :light-node-manifest-cid]
-                          tamper-both (state-root/verify-config-pointer
+                          tamper-both (app-rel/verify-config-pointer
                                        st (-> signed
                                               (assoc :light-node-manifest-cid alt-cid)
                                               (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
                                        {:check-seq? false})
                        ;; Tamper 3 (M1): sign WITHOUT manifest CID, then tack unsigned :light-node-manifest-cid or :manifest-cid
                           signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
-                          tamper-inject (state-root/verify-config-pointer
+                          tamper-inject (app-rel/verify-config-pointer
                                          st (assoc signed-no-man :light-node-manifest-cid alt-cid)
                                          {:check-seq? false})
-                          tamper-inject-generic (state-root/verify-config-pointer
+                          tamper-inject-generic (app-rel/verify-config-pointer
                                                  st (assoc signed-no-man :manifest-cid alt-cid)
                                                  {:check-seq? false})
                        ;; M3: string-keyed :artifacts + top-level manifest CID fails closed (no ClassCastException!)
-                          mixed-keys-res (state-root/verify-config-pointer
+                          mixed-keys-res (app-rel/verify-config-pointer
                                           st (assoc base :artifacts {"light-node" "abcd"})
                                           {:check-seq? false})
                        ;; L1: sign-pqc emits self-consistent top-level + :artifacts
                           l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
-                          l1-ok (state-root/verify-config-pointer st l1-signed {:check-seq? false})]
+                          l1-ok (app-rel/verify-config-pointer st l1-signed {:check-seq? false})]
                       (and (true? (:ok? ok-res))
                            (= man-cid (:light-node-manifest-cid signed))
                            (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
-                           (= man-cid (get-in (deploy/canonical-config-pointer-map signed)
+                           (= man-cid (get-in (app-rel/canonical-config-pointer-map signed)
                                               [:artifacts :light-node-manifest-cid]))
-                           (= man-cid (state-root/resolve-bundle-manifest-cid signed :light-node))
+                           (= man-cid (app-rel/resolve-bundle-manifest-cid signed :light-node))
                            (false? (:ok? tamper-top))
                            (false? (:ok? tamper-both))
                            (false? (:ok? tamper-inject))

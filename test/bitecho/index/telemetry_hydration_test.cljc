@@ -12,7 +12,6 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
@@ -218,77 +217,11 @@
 (def ^:private base-ts 1797000000000)
 
 (defn- make-witness-fixture []
-  (let [v1 (env2-h/make-ed-kp "w11c-v1")
-        v2 (env2-h/make-ed-kp "w11c-v2")
-        v3 (env2-h/make-ed-kp "w11c-v3")
-        val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
-        gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        net-uri "devnet.bitecho.org"
-        subnet-id "bitecho.org/observability"
-        make-cand (fn [seed ecid created expires]
-                    (let [kp (env2-h/make-ed-kp seed)
-                          base {:schema "bitecho.witness-candidate/v1"
-                                :entity/type :witness/candidate
-                                :network-uri net-uri
-                                :pubkey (:pub-hex kp)
-                                :sig-alg :ed25519
-                                :operator-id (str "op-" seed)
-                                :controller-prefix (str "ctrl-" seed)
-                                :bond-proof {:asset :ECHO
-                                             :amount 10000
-                                             :escrow-cid ecid
-                                             :locked-until-epoch expires}
-                                :disjoint-from-commercial-operators #{:carrier :relay :indexer}
-                                :commercial-affiliation :none
-                                :registered-epoch created}
-                          esc {:escrow-id ecid
-                               :payer (:pub-hex kp)
-                               :receiver witness/canonical-witness-slash-sink
-                               :amount 10000
-                               :deliverable-hash (witness/slash-puzzle-cid)
-                               :puzzle-hash (witness/slash-puzzle-cid)
-                               :created-epoch created
-                               :expires-epoch expires
-                               :status :locked}]
-                      {:kp kp
-                       :cand (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base)))
-                       :esc esc}))
-        batch (mapv #(make-cand (str "w11c-c-" %) (str "w11c-esc-" %) 313200 313400) (range 5))
-        kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) batch))
-        qc1 (env2-h/make-signed-qc net-uri [v1 v2] 313200)
-        e1 (witness/derive-elected-witness-committee
-            (mapv :cand batch)
-            {:network-uri net-uri :subnet-id subnet-id :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
-        d1 (witness/sign-witness-committee-descriptor
-            {:schema "bitecho.witness-committee-descriptor/v1"
-             :bitecho/type :witness/committee-descriptor
-             :rotation-kind :scheduled-election
-             :network-uri net-uri
-             :network-genesis-cid gen-cid
-             :subnet-id subnet-id
-             :committee-epoch 1
-             :prev-descriptor-cid nil
-             :epoch-finalized 313200
-             :qc-hash (:qc-hash qc1)
-             :candidate-pool-cid (:candidate-pool-cid e1)
-             :not-before-epoch 313203
-             :epoch-effective 313206
-             :valid-from-epoch 313206
-             :valid-until-epoch 313334
-             :min-key-epoch 1
-             :quorum-threshold 4
-             :committee (:committee e1)
-             :ejected-members []
-             :election-seed (:election-seed e1)
-             :equivocation-proof nil}
-            [v1 v2])]
-    {:net-uri net-uri
-     :norm-sub subnet-id
-     :v-kps [v1 v2 v3]
-     :val-pks val-pks
-     :kps-by-pub kps-by-pub
-     :qc1 qc1
-     :d1 d1}))
+  (env2-h/make-witness-fixture
+   {:val-prefix "w11c-v" :cand-prefix "w11c-c-"
+    :gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    :subnet-id "bitecho.org/observability" :created 313200 :expires 313400
+    :ecid-fn #(str "w11c-esc-" %) :op-fn (fn [_ seed] seed)}))
 
 (defn- day-str [n]
   (let [d (inc (mod (long n) 28))
@@ -823,7 +756,7 @@
 
 (deftest item12-gate6-ab-attribution-and-gc-mode-test
   (testing "Off-heap attribution surfaces gc_attribution_mode, scratch & tls buffers, and achieves <= 5% unattributed ABs"
-    (let [mem-acct (state-root/compute-memory-accounting
+    (let [mem-acct (status-core/compute-memory-accounting
                     {:rss-bytes (* 120 1024 1024)
                      :heap-used-bytes (* 40 1024 1024)
                      :heap-total-bytes (* 60 1024 1024)

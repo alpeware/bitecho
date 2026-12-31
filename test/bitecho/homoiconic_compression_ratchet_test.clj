@@ -59,48 +59,48 @@
    jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 167
-   :max-total-sexprs 325930
-   :max-sexprs-per-cap 6934.7
-   :min-cljc-share 0.7903
+   :max-namespaces 162
+   :max-total-sexprs 323420
+   :max-sexprs-per-cap 6882.0
+   :min-cljc-share 0.7908
    :max-ns-sexprs 14352
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W1)
-   :max-shell-total-sexprs 100677
-   :max-non-shell-sexprs 225253
-   :max-shell-browser-sexprs 22632
-   :max-shell-node-light-sexprs 25557
-   :max-shell-jvm-light-sexprs 7667
-   :max-shell-node-full-sexprs 21105
-   :max-shell-jvm-full-sexprs 11272
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2)
+   :max-shell-total-sexprs 99985
+   :max-non-shell-sexprs 223445
+   :max-shell-browser-sexprs 22493
+   :max-shell-node-light-sexprs 25469
+   :max-shell-jvm-light-sexprs 7558
+   :max-shell-node-full-sexprs 21062
+   :max-shell-jvm-full-sexprs 11075
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 4
-   :max-total-atoms 17
+   :max-total-atoms 6
    :max-crypto-atoms 0
-   :max-shell-atoms 17
+   :max-shell-atoms 6
    :max-economy-atoms 0
    :max-volatiles 21
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 0
    :max-duplicate-defn-names 4
-   :max-diag-update-ins 74
+   :max-diag-update-ins 68
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 101
-   :max-reachable-node-light 99
-   :max-reachable-node-full 114
-   :max-reachable-jvm-light 97
+   :max-reachable-browser 97
+   :max-reachable-node-light 95
+   :max-reachable-node-full 110
+   :max-reachable-jvm-light 93
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W1)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W2)
    :max-test-files 154
-   :max-test-sexprs 338150
+   :max-test-sexprs 335535
    :max-test-prod-sexpr-ratio 1.03750
    :max-historical-test-files 0
    :max-test-slurp-calls 162
@@ -158,7 +158,10 @@
    :quote true
    :syntax-quote true
    :auto-resolve (fn [alias] (symbol (str "alias." (name alias))))
-   :readers (fn [_tag] identity)})
+   :readers (fn [tag]
+              (if (= tag 'js)
+                (fn [v] (if (instance? clojure.lang.IObj v) (vary-meta v assoc :edamame/js-literal true) v))
+                identity))})
 
 (def ^:private duplicate-defn-allowlist
   "Intentional polymorphic names excluded from P10 duplicate `defn`/`defn-` ceiling."

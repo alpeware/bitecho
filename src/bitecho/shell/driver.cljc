@@ -6,13 +6,17 @@
    - Strictly closed over the 10 registered `:fx/*` families (`bitecho.fx/effect-families`).
    - Zero silent drops: every unknown effect, throwing handler, stale callback,
      barrier failure, or inbound-queue overflow emits a counted `:fx/diagnose`."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.kernel :as kernel]
+            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as state-root]
-            [clojure.string :as str]))
+            [bitecho.storage.app-release :as app-rel]
+            [clojure.string :as str]
+            #?(:cljs [goog.object :as gobj])))
 
 (def ^:const default-max-depth "Default recursive effect-dispatch depth ceiling." 32)
 (def ^:const default-max-inbound-queue "Default bounded inbound event queue capacity." 256)
@@ -80,19 +84,23 @@
 
 (defn record-coalesced-diagnostic
   "Pure coalescing diagnostic aggregator keyed on `[phase generation reason]`.
-   Preserves exact `:count` across reconnect/ICE storms without dropping diagnostics."
-  [state diag]
-  (let [phase (or (:phase diag) :driver)
-        gen (long (or (:generation diag) (:gen diag) (get-in state [:ephemeral :persist :gen]) 0))
-        reason (or (:reason diag) (:code diag) :unknown-diagnostic)
-        k [phase gen reason]]
-    (-> state
-        (update-in [:ephemeral :driver :diag-agg k]
-                   (fn [prev]
-                     {:phase phase :generation gen :reason reason
-                      :count (inc (long (or (:count prev) 0)))
-                      :last diag}))
-        (fx/record-diag reason))))
+   Preserves exact `:count` across reconnect/ICE storms without dropping diagnostics.
+   When `fold-kernel?` is true (default, for driver-originated diagnostics), also folds
+   into `[:diagnostics]` via `kernel/fold-diagnostics`."
+  ([state diag] (record-coalesced-diagnostic state diag true))
+  ([state diag fold-kernel?]
+   (let [phase (or (:phase diag) :driver)
+         gen (long (or (:generation diag) (:gen diag) (get-in state [:ephemeral :persist :gen]) 0))
+         reason (or (:reason diag) (:code diag) :unknown-diagnostic)
+         k [phase gen reason]
+         st1 (update-in state [:ephemeral :driver :diag-agg k]
+                        (fn [prev]
+                          {:phase phase :generation gen :reason reason
+                           :count (inc (long (or (:count prev) 0)))
+                           :last diag}))]
+     (if fold-kernel?
+       (first (kernel/fold-diagnostics st1 [(assoc diag :fx/type :fx/diagnose :code reason)]))
+       st1))))
 
 (defn driver-diagnostics
   "Returns the coalesced diagnostic map `{[phase generation reason] {:count ...}}` from `state`."
@@ -129,20 +137,25 @@
      (let [fx (fx/normalize-effect raw-fx)
            p (get-in st [:ephemeral :persist])]
        (cond
-         (= :fx/diagnose (:fx/type fx)) [(record-coalesced-diagnostic st fx) (conj out fx)]
+         (= :fx/diagnose (:fx/type fx)) [(record-coalesced-diagnostic st fx false) (conj out fx)]
 
          (barrier-persist-effect? fx)
          (let [gen (long (or (:gen p) 1))
-               seq' (inc (long (or (:seq p) 0)))
-               dur (or (:durable fx) (:durable st))]
-           [(-> st
-                (assoc :durable dur)
-                (assoc-in [:ephemeral :persist]
-                          (assoc p :phase :persisting :gen gen :seq seq'
-                                 :committed (or (:committed p) (:durable st))
-                                 :inflight (assoc (or (:inflight p) {}) seq' dur)
-                                 :pending-sends (vec (:pending-sends p)))))
-            (conj out (assoc fx :barrier? true :gen gen :seq seq' :durable dur))])
+               raw-dur (or (:durable fx) (:durable st))
+               san (kernel/sanitize-persist-durable raw-dur)]
+           (if-not (:ok? san)
+             (let [d (diag-map (:code san) {:phase :persist :generation gen :forbidden-keys (:forbidden-keys san)})]
+               [(record-coalesced-diagnostic st d) (conj out d)])
+             (let [seq' (inc (long (or (:seq p) 0)))
+                   dur (:durable san)]
+               [(-> st
+                    (assoc :durable dur)
+                    (assoc-in [:ephemeral :persist]
+                              (assoc p :phase :persisting :gen gen :seq seq'
+                                     :committed (or (:committed p) (:durable st))
+                                     :inflight (assoc (or (:inflight p) {}) seq' dur)
+                                     :pending-sends (vec (:pending-sends p)))))
+                (conj out (assoc fx :barrier? true :gen gen :seq seq' :durable dur))])))
 
          (and (barrier-pending? st) (network-visible-effect? fx))
          [(update-in st [:ephemeral :persist :pending-sends] (fnil conj [])
@@ -169,6 +182,10 @@
       (or (not (integer? ev-gen)) (not= (long ev-gen) cur-gen))
       (let [d (diag-map :stale-generation-ignored {:phase :persist :generation cur-gen :actual-generation ev-gen :op op})]
         [(-> state (update-in [:ephemeral :persist :ignored-stale] (fnil inc 0)) (record-coalesced-diagnostic d)) [d]])
+
+      (and (contains? ev :seq) (not (integer? (:seq ev))))
+      (let [d (diag-map :unmatched-persist-seq {:phase :persist :generation cur-gen :actual-seq (:seq ev) :op op})]
+        [(record-coalesced-diagnostic state d) [d]])
 
       (= :persist/saved op)
       (let [last-fsync (long (or (:last-fsync-seq p) 0))
@@ -333,6 +350,7 @@
    :close-node ishell-exec-one!
    :close-p2p-peer ishell-exec-one!
    :close-peer ishell-exec-one!
+   :send-frame ishell-exec-one!
    :close-resources ishell-exec-one!
    :destroy-socket ishell-exec-one!
    :dial ishell-exec-one!
@@ -417,6 +435,22 @@
                 (update % :cas-ops schema/conj-bounded fx)))
       nil)))
 
+(defn exec-shell-effect!
+  "Shared `IShell` effect dispatcher for `JvmShell` and `NodeShell`."
+  [state-atom fx enqueue-events! persist-fn]
+  (case (:fx/type fx)
+    (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @state-atom)] (f fx))
+                              (swap! state-atom update :sent-stream-frames schema/conj-bounded fx))
+    :fx/cas (shell-cas-op! state-atom fx)
+    :fx/persist (persist-fn state-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
+    :fx/crypto (shell-crypto-op! state-atom fx enqueue-events!)
+    :fx/timer (do (when-let [f (:on-timer @state-atom)] (f fx))
+                  (swap! state-atom update :timers schema/conj-bounded fx))
+    (:fx/host :fx/exec) (shell-host-control! state-atom fx enqueue-events!)
+    (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @state-atom)] (f fx))
+                                (swap! state-atom update :telemetry schema/conj-bounded fx))
+    nil))
+
 (defn shell-persist-durable!
   "Shared JVM/Node `:fx/persist` helper enforcing `sanitize-persist-durable`, fail-closed
    `:missing-state-file`, `write-fn`, parent-dir fsync diagnostics, and `:persist/saved`/`:persist/failed`."
@@ -424,7 +458,7 @@
   (let [st @state-atom
         sf (or (:path fx) (:state-file st))
         has-p? (schema/non-blank-str? sf)
-        san (runtime/sanitize-persist-durable (:durable fx))
+        san (kernel/sanitize-persist-durable (:durable fx))
         emit! #(when (fn? enqueue-events!) (enqueue-events! [(merge {:ingress :shell :generation (:gen fx) :seq (:seq fx)} %)]))]
     (cond
       (not (:ok? san)) (emit! {:op :persist/failed :error (:code san)})
@@ -465,23 +499,121 @@
 
 (defn create-driver
   "Creates a single-root-atom declarative shell driver bound to `shell` (`IShell`)
-   and pure `(step-fn state event) -> [state' fx]`. Zero local atoms (delegates to
-   `runtime/create-runtime`)."
-  ([initial-durable shell step-fn] (create-driver initial-durable shell step-fn nil))
-  ([initial-durable shell step-fn {:keys [max-inbound-queue state-atom]}]
-   (let [rt (runtime/create-runtime initial-durable shell {:state-atom state-atom})
-         sa (:state-atom rt)]
+   and pure `(step-fn state event) -> [state' fx]` (defaulting to `kernel/step-one`).
+   Owns the single canonical root atom when `:state-atom` is not provided."
+  ([initial-durable shell] (create-driver initial-durable shell kernel/step-one nil))
+  ([initial-durable shell step-fn-or-opts]
+   (if (map? step-fn-or-opts)
+     (create-driver initial-durable shell kernel/step-one step-fn-or-opts)
+     (create-driver initial-durable shell step-fn-or-opts nil)))
+  ([initial-durable shell step-fn {:keys [max-inbound-queue state-atom root-extras]}]
+   (let [init-st (kernel/init-runtime-state initial-durable)
+         sa (or state-atom
+                (atom (if (map? root-extras) (merge root-extras init-st) init-st)))]
      (swap! sa (fn [st]
-                 (-> st
-                     (assoc-in [:ephemeral :driver]
-                               {:inbound-queue []
-                                :max-inbound-queue (long (or max-inbound-queue default-max-inbound-queue))
-                                :diag-agg {}})
-                     (update-in [:ephemeral :persist]
-                                #(merge {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0 :acked-seqs #{}
-                                         :committed (:durable st) :pending-sends [] :ignored-stale 0}
-                                        %)))))
-     {:state-atom sa :shell shell :step-fn step-fn})))
+                 (let [st0 (cond-> st
+                             (not (contains? st :durable)) (assoc :durable (:durable init-st))
+                             (not (contains? st :ephemeral)) (assoc :ephemeral (:ephemeral init-st))
+                             (not (contains? st :diagnostics)) (assoc :diagnostics (:diagnostics init-st)))]
+                   (-> st0
+                       (assoc-in [:ephemeral :driver]
+                                 {:inbound-queue []
+                                  :max-inbound-queue (long (or max-inbound-queue default-max-inbound-queue))
+                                  :diag-agg {}})
+                       (update-in [:ephemeral :persist]
+                                  #(merge {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0 :acked-seqs #{}
+                                           :committed (:durable st0) :inflight {} :pending-sends [] :ignored-stale 0}
+                                          %))))))
+     {:state-atom sa :shell shell :step-fn (or step-fn kernel/step-one)})))
+
+(defn init-ishell-state
+  "Builds the canonical initial state map for `JvmShell` and `NodeShell`."
+  [opts]
+  (merge {:voted-epochs-floor (set (filter integer? (or (:initial-voted-epochs opts) #{})))
+          :tmp-seq 0 :barrier-seq 0 :last-persist-meta nil :host-handles {}
+          :sent-stream-frames [] :http-requests [] :host-ops []
+          :cas {} :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
+         (select-keys opts [:state-file :key-provider :dsa-provider :on-cas :on-persist
+                            :on-async-persist :on-http-request :on-host-control
+                            :on-timer :on-stream-send :on-telemetry])
+         {:allow-memory-only? (boolean (:allow-memory-only? opts))
+          :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))}))
+
+;; =============================================================================
+;; IShell Host-Handle Registry (BIP-081 CC-1.3 — Domain Code Never Touches It)
+;; =============================================================================
+
+(defn- resolve-shell-atom
+  [shell-or-atom]
+  (if (and (map? shell-or-atom) (:state-atom shell-or-atom))
+    (:state-atom shell-or-atom)
+    shell-or-atom))
+
+(defn register-host-handle!
+  "Registers an opaque host handle (socket, timer, peer connection, file channel) under `k`
+   inside `IShell`'s single owned `:host-handles` registry (0 extra atoms).
+   Optional `close-fn` is invoked by `remove-host-handle!` / `close-all-host-handles!`
+   (and on any prior handle replaced at key `k`)."
+  ([shell k handle] (register-host-handle! shell k handle nil))
+  ([shell k handle close-fn]
+   (when-let [sa (resolve-shell-atom shell)]
+     (let [prev (swap-transition!
+                 sa
+                 (fn [st]
+                   (let [old (get-in st [:host-handles k])]
+                     [(assoc-in st [:host-handles k] {:handle handle :close-fn close-fn}) old])))]
+       (when-let [cf (:close-fn prev)]
+         (try (cf (:handle prev)) (catch #?(:clj Throwable :cljs :default) _ nil)))
+       handle))))
+
+(defn get-host-handle
+  "Returns the registered host handle for `k` from `IShell`'s `:host-handles` registry, or nil."
+  [shell k]
+  (when-let [sa (resolve-shell-atom shell)]
+    (:handle (get-in @sa [:host-handles k]))))
+
+(defn host-handle-keys
+  "Returns the set of currently registered host-handle keys owned by `shell`."
+  [shell]
+  (if-let [sa (resolve-shell-atom shell)]
+    (set (keys (:host-handles @sa)))
+    #{}))
+
+(defn remove-host-handle!
+  "Removes host handle `k` from `IShell`'s registry and invokes its `:close-fn` (if any)
+   outside `swap!`, returning `{:removed? bool :error ...}`."
+  [shell k]
+  (if-let [sa (resolve-shell-atom shell)]
+    (let [entry (swap-transition!
+                 sa
+                 (fn [st]
+                   (let [e (get-in st [:host-handles k])]
+                     [(update st :host-handles dissoc k) e])))]
+      (if-not entry
+        {:removed? false}
+        (if-let [cf (:close-fn entry)]
+          (try (cf (:handle entry)) {:removed? true}
+               (catch #?(:clj Throwable :cljs :default) e
+                 {:removed? true :error (err-message e)}))
+          {:removed? true})))
+    {:removed? false}))
+
+(defn close-all-host-handles!
+  "Atomically drains all registered host handles owned by `shell` and closes each outside
+   `swap!`, returning `{:closed N :errors [...]}` (Rule 5: never silently swallows close errors)."
+  [shell]
+  (if-let [sa (resolve-shell-atom shell)]
+    (let [entries (swap-transition! sa (fn [st] [(assoc st :host-handles {}) (or (:host-handles st) {})]))]
+      (reduce-kv
+       (fn [acc k {:keys [handle close-fn]}]
+         (if (fn? close-fn)
+           (try (close-fn handle) (update acc :closed inc)
+                (catch #?(:clj Throwable :cljs :default) e
+                  (update acc :errors conj {:key k :error (err-message e)})))
+           (update acc :closed inc)))
+       {:closed 0 :errors []}
+       entries))
+    {:closed 0 :errors []}))
 
 (defn driver-state
   "Returns the current root state snapshot of `driver`."
@@ -616,29 +748,37 @@
       :barrier-st))))
 
 (defn step-and-exec!
-  "Atomically steps `root-atom` with native `(step-fn state event) -> [state' fx]`,
+  "Atomically steps `root-atom` with native `(step-fn state event) -> [state' fx]` (or `[state' fx result]`),
    executes emitted effects via `exec-effects!`, and drains follow-up events up to `:max-depth`."
   ([root-atom step-fn event handlers] (step-and-exec! root-atom step-fn event handlers nil))
   ([root-atom step-fn event handlers opts]
    (let [max-d (long (or (:max-depth opts) default-max-depth))
          sum-ks [:executed :errors :unknown :diagnosed :aborted-sends]]
-     (loop [q [event] d 0 diags [] totals {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0}]
-       (cond
-         (empty? q)
-         {:state @root-atom :steps d :cap-exceeded? false :dropped-events 0 :diagnostics diags :summary totals}
+     (loop [q [event] d 0 diags [] totals {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0} first-res nil]
+       (let [ret #(cond-> % (some? first-res) (assoc :result first-res))]
+         (cond
+           (empty? q)
+           (ret {:state @root-atom :steps d :cap-exceeded? false :dropped-events 0 :diagnostics diags :summary totals})
 
-         (>= d max-d)
-         (let [[dg err-d] (emit-diag! (:on-diagnose! opts)
-                                      (diag-map :kernel-exec-drain-cap-exceeded {:max-depth max-d :depth d :dropped-events (count q)}))]
-           {:state @root-atom :steps d :cap-exceeded? true :dropped-events (count q)
-            :diagnostics (cond-> (conj diags dg) err-d (conj err-d))
-            :summary (cond-> (update totals :diagnosed inc)
-                       err-d (-> (update :errors inc) (update :diag-callback-errors (fnil inc 0))))})
+           (>= d max-d)
+           (let [[dg err-d] (emit-diag! (:on-diagnose! opts)
+                                        (diag-map :kernel-exec-drain-cap-exceeded {:max-depth max-d :depth d :dropped-events (count q)}))]
+             (ret {:state @root-atom :steps d :cap-exceeded? true :dropped-events (count q)
+                   :diagnostics (cond-> (conj diags dg) err-d (conj err-d))
+                   :summary (cond-> (update totals :diagnosed inc)
+                              err-d (-> (update :errors inc) (update :diag-callback-errors (fnil inc 0))))}))
 
-         :else
-         (let [res (exec-effects! (swap-transition! root-atom #(fx/normalize-step-result % (step-fn % (first q)))) handlers opts)]
-           (recur (into (subvec q 1) (:follow-up-events res)) (inc d)
-                  (into diags (:diagnostics res)) (merge-with + totals (select-keys res sum-ks)))))))))
+           :else
+           (let [[fx step-r] (swap-transition! root-atom
+                                               (fn [st]
+                                                 (let [raw (step-fn st (first q))
+                                                       [st' effs] (fx/normalize-step-result st raw)
+                                                       extra (when (vector? raw) (nth raw 2 nil))]
+                                                   [st' [effs extra]])))
+                 res (exec-effects! fx handlers opts)]
+             (recur (into (subvec q 1) (:follow-up-events res)) (inc d)
+                    (into diags (:diagnostics res)) (merge-with + totals (select-keys res sum-ks))
+                    (if (zero? d) step-r first-res)))))))))
 
 (defn exec-conn-effects!
   "Shared Rule 4/5 connection-transition effect runner (`:close-node`, `:diagnose`, `:ignore-stale`)."
@@ -711,7 +851,7 @@
       #(let [u (:pointer-url io)]
          (http! u {:proxy-url (:proxy-url %) :timeout-ms 15000}
                 (fn [res]
-                  (let [c (state-root/classify-updater-pointer-response
+                  (let [c (app-rel/classify-updater-pointer-response
                            {:res res :pointer-url u :trusted-deploy-authorities (:trusted-deploy-authorities io)
                             :mesh-connected? (boolean (opt :mesh-connected?)) :epoch (opt :read-epoch) :generation (:generation %)})]
                     (if (:ok? c) (do (opt :on-pointer-ok! c) (dispatch! (:event c))) (opt :on-pointer-error! c))))))
@@ -719,7 +859,7 @@
       #(when (schema/non-blank-str? (:crl-url %))
          (http! (:crl-url %) {:proxy-url (:proxy-url %) :timeout-ms 15000}
                 (fn [res]
-                  (let [c (state-root/classify-updater-crl-response
+                  (let [c (app-rel/classify-updater-crl-response
                            {:res res :crl-url (:crl-url %) :from-poll? (:from-poll? %) :epoch (opt :read-epoch) :generation (:generation %)})]
                     (when-not (:ok? c) (opt :on-crl-error! c))
                     (dispatch! (:event c))))))
@@ -728,10 +868,10 @@
       :schedule-http-retry #(opt :schedule-retry! (max 100 (long (or (:delay-ms %) 1000)))
                                  (fn [] (dispatch! {:type :http-retry-timer-fired :generation (:generation %)})))
       :fetch-bundle-blob
-      #(let [u (or (:url %) (state-root/build-blob-fetch-url (:pointer-url io) (:cid %)))]
+      #(let [u (or (:url %) (app-rel/build-blob-fetch-url (:pointer-url io) (:cid %)))]
          (http! u {:proxy-url (:proxy-url %) :timeout-ms (if (:range %) 15000 30000) :range (:range %)}
                 (fn [res]
-                  (let [c (state-root/classify-updater-blob-response
+                  (let [c (app-rel/classify-updater-blob-response
                            {:res res :cid (:cid %) :range-vec (:range %) :generation (:generation %) :url u})]
                     (when (:stage-bytes? c) (opt :set-staged-bytes! (:bytes c)))
                     (when (:diagnose? c) (opt :on-blob-error! (:diagnose-detail c)))
@@ -756,3 +896,515 @@
                          (dispatch-canonical-op! shell eff #(doseq [ev %] (.push fevs ev)))
                          {:follow-up-events (vec (array-seq fevs))})))]
     (zipmap fx/effect-families (repeat delegate!))))
+
+;; =============================================================================
+;; Shell Lifecycle State Machine & Role-Agnostic Shell Helpers
+;; (Consolidated from deleted `bitecho.shell.runtime-adapter` in BIP-081 W2)
+;; =============================================================================
+
+(def ^:private inc0 (fnil inc 0))
+
+(defn step-atom-in!
+  "Applies a pure `[v' res]` transition function `f` atomically at nested `path` inside `a`
+   and returns `res`."
+  [a path f]
+  (let [p (vec path)]
+    (swap-transition!
+     a
+     (fn [st]
+       (let [[v' r] (f (get-in st p))]
+         [(assoc-in st p v') r])))))
+
+(defn make-atom-cursor
+  "Zero-atom `IDeref`/`IAtom` (JVM) or `IDeref`/`IReset`/`ISwap` (CLJS) lens into a
+   single-authority root atom at nested `path` (for exported dynamic test/UI vars only)."
+  [root-atom path]
+  (let [p (vec path)
+        sw (fn [f & args]
+             (get-in (swap! root-atom #(assoc-in % p (apply f (get-in % p) args))) p))]
+    #?(:clj
+       (reify
+         clojure.lang.IDeref
+         (deref [_] (get-in @root-atom p))
+         clojure.lang.IAtom
+         (reset [_ v] (swap! root-atom assoc-in p v) v)
+         (swap [_ f] (sw f))
+         (swap [_ f a] (sw f a))
+         (swap [_ f a b] (sw f a b))
+         (swap [_ f x y args] (apply sw f x y args))
+         (compareAndSet [_ o n]
+           (swap-transition! root-atom #(if (= (get-in % p) o) [(assoc-in % p n) true] [% false]))))
+       :cljs
+       (reify
+         IDeref
+         (-deref [_] (get-in @root-atom p))
+         IReset
+         (-reset! [_ v] (swap! root-atom assoc-in p v) v)
+         ISwap
+         (-swap! [_ f] (sw f))
+         (-swap! [_ f a] (sw f a))
+         (-swap! [_ f a b] (sw f a b))
+         (-swap! [_ f a b xs] (apply sw f a b xs))))))
+
+(defn init-shell-lifecycle
+  "Initializes a single-authority generation-tagged shell connection/persist lifecycle map."
+  ([] (init-shell-lifecycle {}))
+  ([{:keys [peer-id] :or {peer-id :default}}]
+   {:peer-id peer-id :phase :idle :generation 0 :pending-persist nil :last-error nil
+    :ignored-stale 0 :dial-failures 0 :close-count 0 :dropped 0}))
+
+(defn connected?
+  "Derived liveness predicate over single-authority lifecycle state."
+  [state]
+  (= :open (:phase state)))
+
+(defn- classify-generation-error
+  [state event]
+  (let [cur-gen (long (or (:generation state) 0))
+        ev-gen (:generation event)]
+    (cond
+      (not (integer? ev-gen)) :missing-or-stale-generation
+      (not= (long ev-gen) cur-gen) :stale-generation-ignored
+      :else nil)))
+
+(defn- reject-stale-generation
+  [st cur-gen op event err-code]
+  [(-> st (update :ignored-stale inc0) (update :dropped inc0))
+   [{:fx/type :fx/diagnose :code err-code :op op
+     :expected-generation cur-gen :actual-generation (:generation event)}]])
+
+(defn transition-shell-lifecycle
+  "Pure single-authority reducer `(transition-shell-lifecycle state event) -> [state' fx]`."
+  [state event]
+  (let [st (if (map? state) state (init-shell-lifecycle))
+        op (:op event)
+        cur-gen (long (or (:generation st) 0))
+        pid (:peer-id st)
+        with-gen (fn [f]
+                   (if-let [ec (classify-generation-error st event)]
+                     (reject-stale-generation st cur-gen op event ec)
+                     (f)))]
+    (case op
+      :dial-start
+      (let [ng (inc cur-gen)]
+        [(assoc st :phase :dialing :generation ng :last-error nil)
+         [{:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
+      :reconnect
+      (let [ng (inc cur-gen)]
+        [(-> st (assoc :phase :dialing :generation ng :last-error nil) (update :close-count inc0))
+         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
+          {:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
+      :dial-open
+      (with-gen #(vector (assoc st :phase :open :last-error nil)
+                         [{:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :open :generation cur-gen}]))
+      :dial-fail
+      (with-gen #(let [err (or (:error event) :dial-failed)]
+                   [(-> st (assoc :phase :degraded :last-error err) (update :dial-failures inc0) (update :dropped inc0))
+                    [{:fx/type :fx/diagnose :code :shell-dial-failed :error err :peer-id pid :generation cur-gen}]]))
+      :close
+      (with-gen #(vector (-> st (assoc :phase :closed :last-error (:reason event)) (update :close-count inc0))
+                         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
+                          {:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :closed :generation cur-gen}]))
+      :persist-start
+      (let [rid (:req-id event)]
+        [(assoc st :pending-persist {:req-id rid :generation cur-gen})
+         [{:fx/type :fx/persist :op :save :req-id rid :generation cur-gen}]])
+      :persist-ack
+      (with-gen #(let [exp (get-in st [:pending-persist :req-id])
+                       act (:req-id event)]
+                   (if (and (some? (:pending-persist st)) (= act exp))
+                     [(assoc st :pending-persist nil :last-error nil)
+                      [{:fx/type :fx/emit :op :persist-committed :req-id act :generation cur-gen}]]
+                     [(update st :dropped inc0)
+                      [{:fx/type :fx/diagnose :code :persist-ack-req-id-mismatch
+                        :expected-req-id exp :actual-req-id act :generation cur-gen}]])))
+      :persist-fail
+      (with-gen #(let [err (or (:error event) :persist-failed)]
+                   [(-> st (assoc :pending-persist nil :last-error err) (update :dropped inc0))
+                    [{:fx/type :fx/diagnose :code :shell-persist-failed :error err
+                      :req-id (:req-id event) :generation cur-gen}]]))
+      [(update st :dropped inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :op op}]])))
+
+(defn dial-shell-lifecycle!
+  "Advances `:shell-lifecycle` on `node-atom` with `:dial-start` and routes `:fx/diagnose` to `on-diag!`."
+  [node-atom on-diag!]
+  (let [lfx (swap-transition!
+             node-atom
+             #(let [[nlc e] (transition-shell-lifecycle
+                             (or (:shell-lifecycle %) (init-shell-lifecycle {:peer-id (:peer-id %)}))
+                             {:op :dial-start})]
+                [(assoc % :shell-lifecycle nlc) e]))]
+    (run! #(when (and (fn? on-diag!) (fx/diagnose? %)) (on-diag! %)) lfx)))
+
+(defn build-node-spawn-args
+  "Pure helper constructing Node.js child-process argv (`[...exec-argv script ...subcommand-args]`)."
+  [exec-argv script subcommand-args]
+  (let [flags (into [] (comp (remove nil?) (map str) (remove str/blank?)) exec-argv)]
+    (into (conj flags (str script)) (or subcommand-args []))))
+
+(defn acquire-serve-lock!
+  "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner."
+  [state-dir opts io]
+  (let [dir (or state-dir ".")
+        _ ((:ensure-dir! io) dir)
+        lp ((:lock-path io) dir)
+        cp (when-let [f (:ctrl-path io)] (f dir))
+        my-pid (long (:current-pid opts))
+        my-tok (:token opts)
+        alive? #(boolean (and % (not= % my-pid) ((:pid-alive-fn opts) %)))
+        now-ms (schema/long0 (:timestamp-ms opts))
+        ctrl-h (when (and cp (not ((:exists? io) lp)) ((:exists? io) cp)) ((:read-lock-holder io) lp cp))
+        [st0 effs0] (lock-core/transition-lock
+                     (lock-core/init-lock-state {:mode :pid-file :lock-id lp :self-id my-pid
+                                                 :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
+                     {:type :acquire-requested :now-ms now-ms})]
+    (loop [st st0 effs effs0 diags []]
+      (let [diags' (into diags (filter fx/diagnose? effs))
+            act (first (remove fx/diagnose? effs))
+            step #(lock-core/transition-lock st (assoc % :generation (:generation act) :now-ms now-ms))]
+        (case (:op act)
+          :fs-create-exclusive
+          (if (= :created (if (alive? (:pid ctrl-h)) :exists ((:write-exclusive! io) lp (:payload act))))
+            (let [[s' e'] (step {:type :create-exclusive-ok})] (recur s' e' diags'))
+            (let [h (or ((:read-lock-holder io) lp cp) ctrl-h)
+                  [s' e'] (step {:type :create-exclusive-exists :existing-holder h :holder-alive? (alive? (:pid h))})]
+              (recur s' e' diags')))
+          :fs-reclaim-stale
+          (do (when ((:exists? io) lp) (try ((:delete-file! io) lp) (catch #?(:clj Exception :cljs :default) _ nil)))
+              (let [[s' e'] (step (if (= :created ((:write-exclusive! io) lp (:payload act)))
+                                    {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid act)}
+                                    {:type :stale-reclaim-race}))]
+                (recur s' e' diags')))
+          :activate-leader
+          (let [rec? (boolean (:reclaimed-stale-lock? st))]
+            (cond-> {:ok? true :locked-pid my-pid :token my-tok :lock-file lp
+                     :reclaimed-stale-lock? rec? :lock-state st :effects diags'}
+              rec? (assoc :stale-pid (:stale-pid st))))
+          :reject-duplicate
+          (let [lpid (:holder-pid st)
+                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) diags'))
+                         (when (:include-fallback-diag? opts)
+                           {:fx/type :fx/diagnose :reason :duplicate-serve-instance-rejected
+                            :locked-pid lpid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
+                st' (when (:track-state-diags? opts)
+                      (update (or (:state opts) {}) :diagnostics #(update (or % {}) :duplicate-serve-instance-rejected inc0)))]
+            (cond-> {:ok? false :error (or (:duplicate-error opts) "duplicate-instance")
+                     :canonical-error (:error act) :locked-pid lpid :attempted-pid my-pid
+                     :lock-state st :diagnose diag :effects diags'}
+              st' (assoc :diagnostics (:diagnostics st') :state st')))
+          {:ok? false :error "lock-acquisition-failed" :lock-state st :effects diags'})))))
+
+(defn release-serve-lock!
+  "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
+  [state-dir expected-pid expected-token io]
+  (when state-dir
+    (let [lock-path ((:lock-path io) state-dir)]
+      (when ((:exists? io) lock-path)
+        (let [info ((:read-edn io) lock-path)
+              owner-pid (when (map? info) (:pid info))
+              owner-tok (when (map? info) (:token info))]
+          (when (and (or (nil? expected-pid) (nil? owner-pid) (= (long expected-pid) (long owner-pid)))
+                     (or (nil? expected-token) (nil? owner-tok) (= (str expected-token) (str owner-tok))))
+            (try ((:delete-file! io) lock-path)
+                 (catch #?(:clj Exception :cljs :default) _ false))))))))
+
+(defn dissoc-peer-ice-pwd
+  "Pure updater removing ufrag `u` and `[:owner u]` from bounded `:peer-ice-pwds` map + `:order` vector."
+  [m u]
+  (let [m' (dissoc (or m {}) u [:owner u])]
+    (assoc m' :order (vec (remove #{u} (or (:order m') []))))))
+
+;; =============================================================================
+;; Shared Keystore Unlock, PQC/KEM Hydration & Identity Helpers
+;; =============================================================================
+
+(defn load-or-create-keystore-identity!
+  "Shared cross-platform `.cljc` keystore identity loader/creator implementing all 4
+   `kp/resolve-keystore-load-mode` branches (`:ephemeral-memory`, `:unlock-encrypted`,
+   `:migrate-legacy-to-encrypted`, `:create-encrypted`) plus fail-closed error handling.
+   0 atoms, 0 direct I/O, 0 wall-clock calls (all disk/time/cert/ICE ops injected via `io`)."
+  [{:keys [has-encrypted? has-legacy-plaintext? passphrase ephemeral-keystore?
+           kdf-iterations initial-diagnostics enc-file-path legacy-file-path
+           legacy-map require-legacy-dtls-ice? generate-pqc-on-create?
+           preserve-legacy-meta-on-ephemeral? now-ms]}
+   {:keys [ensure-dir! read-encrypted-keystore! write-encrypted-keystore! on-diag!] :as io}]
+  (let [plan (kp/resolve-keystore-load-mode {:has-encrypted? (boolean has-encrypted?)
+                                             :has-legacy-plaintext? (boolean has-legacy-plaintext?)
+                                             :passphrase passphrase
+                                             :ephemeral-keystore? (boolean ephemeral-keystore?)})
+        base-diags (vec initial-diagnostics)
+        kdf-iters (when kdf-iterations (long kdf-iterations))
+        emit! #(when on-diag! (on-diag! %))
+        fail! (fn [msg err ds extra]
+                (doseq [d ds] (emit! d))
+                (throw (ex-info msg (merge {:error err :diagnostics (into base-diags ds)} extra))))
+        seal-opts #(cond-> {:pubkey %1 :seed-bytes %2 :passphrase passphrase :created-ms (long (or now-ms 0)) :metadata %3}
+                     kdf-iters (assoc :iterations kdf-iters))
+        mk-ed (fn [tier]
+                (let [{:keys [public private] :as km} (crypto/generate-keypair)
+                      seed (kp/extract-ed25519-seed private)
+                      prov (kp/make-memory-key-provider seed tier)]
+                  {:key-provider prov :tier tier :raw-pubkey-hex (kp/public-key prov)
+                   :pubkey-hex (str/lower-case (fressian/bytes->hex public))
+                   :privkey-hex (str/lower-case (fressian/bytes->hex private))
+                   :pubkey-bytes public :privkey-bytes private :keypair km :seed seed}))]
+    (when-not (:ok? plan)
+      (fail! (str "Keystore load failed: " (name (:error plan)) (when (:hint plan) (str " — " (:hint plan))))
+             (:error plan) (:diagnostics plan) (select-keys plan [:detail :hint])))
+    (case (:mode plan)
+      :ephemeral-memory
+      (let [eph (kp/generate-ephemeral-pqc-and-kem)]
+        (when-not (:ok? eph)
+          (let [e (or (:error eph) :mldsa65-keygen-failed)]
+            (fail! (str "Ephemeral PQC/KEM keygen failed: " (name e)) e (:diagnostics eph) nil)))
+        (merge (dissoc (mk-ed :ephemeral-memory) :seed)
+               (kp/resolve-dtls-and-ice (when preserve-legacy-meta-on-ephemeral? legacy-map) io)
+               (select-keys eph [:mldsa65-keypair :pqc-live :kem-live])
+               {:mode :ephemeral-memory :ephemeral-keystore? true :diagnostics base-diags}))
+
+      :unlock-encrypted
+      (do
+        (when ensure-dir! (ensure-dir!))
+        (let [res (kp/unlock-encrypted-keystore-map (read-encrypted-keystore!) passphrase)]
+          (when-not (:ok? res)
+            (let [err (or (:error res) :keystore-unlock-failed)
+                  det (or (:detail res) :invalid-passphrase-or-corrupt)]
+              (emit! {:fx/type :fx/diagnose :reason err :detail (name det)})
+              (throw (ex-info (if (= err :mldsa65-keystore-corrupt) "ML-DSA-65 keystore material corrupt" (str "Keystore unlock failed: " (name det)))
+                              {:error err :detail det :diagnostics (into base-diags (:diagnostics res))}))))
+          (let [mr (:mldsa65-res res) kr (:kem-res res)]
+            (merge (select-keys res [:key-provider :raw-pubkey-hex :pubkey-hex :privkey-hex
+                                     :pubkey-bytes :privkey-bytes :keypair :metadata
+                                     :mldsa65-keypair :principal-id :sig-alg :archival-keyboxes])
+                   {:mode :unlock-encrypted :tier :encrypted-keystore-0600 :diagnostics base-diags
+                    :pqc-live (when (:present? mr)
+                                {:principal-id (:principal-id mr) :sig-alg (:sig-alg mr)
+                                 :mldsa65-pk-hex (:pk-hex mr) :mldsa65-privkey-bytes (:private-key mr)})
+                    :kem-live (when (:present? kr) {:kem-keys (:kem-keys kr) :kem-member-keys (:member-keys kr)})}
+                   (kp/resolve-dtls-and-ice (merge legacy-map (:metadata res)) io)))))
+
+      :migrate-legacy-to-encrypted
+      (do
+        (when ensure-dir! (ensure-dir!))
+        (when (and require-legacy-dtls-ice?
+                   (not (and (map? legacy-map) (every? #(get legacy-map %) [:pubkey-hex :privkey-hex :cert-pem :key-pem :fingerprint :ice-creds]))))
+          (throw (ex-info "Corrupt node-identity.edn file: missing required fields" {:file legacy-file-path})))
+        (let [pk-hex (str/lower-case (str/trim (:pubkey-hex legacy-map)))
+              sk-hex (str/lower-case (str/trim (:privkey-hex legacy-map)))
+              pub-b (fressian/hex->bytes pk-hex) priv-b (fressian/hex->bytes sk-hex)
+              seed (kp/extract-ed25519-seed priv-b)
+              dtls-ice (kp/resolve-dtls-and-ice legacy-map io)
+              _ (write-encrypted-keystore! (kp/seal-keystore-edn (seal-opts pk-hex seed (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds]))))]
+          (when-not (:ok? (kp/open-keystore-edn (read-encrypted-keystore!) passphrase))
+            (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
+          (let [mig-diag {:fx/type :fx/diagnose :reason :keystore-migrated-to-encrypted :path enc-file-path}
+                prov (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
+            (emit! mig-diag)
+            (merge {:mode :migrate-legacy-to-encrypted :key-provider prov :tier :encrypted-keystore-0600
+                    :raw-pubkey-hex (kp/public-key prov) :pubkey-hex pk-hex :privkey-hex sk-hex
+                    :pubkey-bytes pub-b :privkey-bytes priv-b :keypair {:public pub-b :private priv-b}
+                    :diagnostics (conj base-diags mig-diag)}
+                   dtls-ice))))
+
+      (do
+        (when ensure-dir! (ensure-dir!))
+        (let [fresh (when generate-pqc-on-create? (kp/generate-ephemeral-pqc-and-kem))]
+          (when (and generate-pqc-on-create? (not (:ok? fresh)))
+            (fail! "ML-DSA-65/KEM key generation failed during fresh encrypted keystore birth"
+                   (:error fresh) (:diagnostics fresh) nil))
+          (let [ed (mk-ed :encrypted-keystore-0600)
+                dtls-ice (kp/resolve-dtls-and-ice (when-not generate-pqc-on-create? legacy-map) io)
+                meta-m (merge (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds]) (:metadata-patch fresh))]
+            (when-not (str/blank? (str passphrase))
+              (write-encrypted-keystore! (kp/seal-keystore-edn (seal-opts (:pubkey-hex ed) (:seed ed) meta-m))))
+            (merge (dissoc ed :seed) dtls-ice (select-keys fresh [:mldsa65-keypair :pqc-live :kem-live])
+                   {:mode :create-encrypted :diagnostics base-diags})))))))
+
+(defn identity->server-mldsa65-signer
+  "Extracts `{:signer-alg :mldsa65 :signer-pk ... :signer-sk ... :principal-id ...}`
+   from a server identity/runtime map, or `nil` for legacy Ed25519-only identities."
+  [ident]
+  (when (map? ident)
+    (let [kp (or (:mldsa65-keypair ident)
+                 (get-in ident [:peer-identity :mldsa65-keypair])
+                 (when (= :mldsa65 (:signer-alg ident)) ident))
+          pk (when (map? kp) (or (:public-key kp) (:signer-pk kp)))
+          sk (when (map? kp) (or (:private-key kp) (:signer-sk kp)))
+          pid (or (when (map? kp) (:principal-id kp))
+                  (:principal-id ident)
+                  (get-in ident [:peer-identity :principal-id]))]
+      (when (and pk sk)
+        (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
+          (schema/non-blank-str? pid) (assoc :principal-id pid))))))
+
+(defn resolve-key-provider
+  "BIP-061 Wave 4A/4B (`Lumen 1023` L2): Resolves an `IKeyProvider` from an identity map
+   (preferring an existing `:key-provider`, or wrapping `:privkey-bytes` in an in-memory
+   provider so `IShell` implementations never hold raw `:signer-sk` maps)."
+  [identity]
+  (or (:key-provider identity)
+      (when (:privkey-bytes identity)
+        (kp/make-memory-key-provider
+         (:privkey-bytes identity)
+         (or (:keystore-security-tier identity) :ephemeral-memory)))))
+
+(defn apply-cold-root-recovery!
+  "Shared BIP-024 §2.5 Cold-Root Emergency Recovery loader for JVM (`main.clj`) and Node (`full_node_main.cljs`)."
+  [state-atom recovery-cid cfg {:keys [read-raw-bytes! verify-fn]}]
+  (when (schema/non-blank-str? (str recovery-cid))
+    (let [norm-cid (str/lower-case (str/trim (str recovery-cid)))
+          raw-bytes (read-raw-bytes! norm-cid)
+          st0 @state-atom
+          ctx {:root-owner-multisig (or (:root-owner-multisig cfg) (:root-owner-multisig st0))
+               :network-uri (or (:network-uri cfg) (:network-uri st0))
+               :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid st0))
+               :advisory-twin-pubkeys (:advisory-twin-pubkeys st0)}]
+      (swap-transition!
+       state-atom
+       (fn [st]
+         (let [r (verify-fn st norm-cid raw-bytes ctx)]
+           [(if (:ok? r) (:state r) (fx/record-diag st (or (:error r) :cold-root-recovery-rejected))) r]))))))
+
+(defn alloc-root-slot!
+  "Allocates an ephemeral sub-map slot under `[:rt-slots group id]` inside a single `root-atom`."
+  [root-atom group init-val]
+  (swap-transition!
+   root-atom
+   (fn [st]
+     (let [id (inc (schema/long0 (get-in st [:rt-slots :next-id])))
+           p [:rt-slots group id]]
+       [(-> st (assoc-in [:rt-slots :next-id] id) (assoc-in p init-val)) p]))))
+
+(defn free-root-slot!
+  "Removes an ephemeral slot allocated by `alloc-root-slot!` from `root-atom`."
+  [root-atom path]
+  (swap! root-atom update-in (pop path) dissoc (peek path)))
+
+(defn claim-root-slot!
+  "Atomically claims `done-key` on `path` in `root-atom` (optionally freeing `path`).
+   Returns the prior slot map if unclaimed, or `nil` if already claimed/absent."
+  ([root-atom path done-key] (claim-root-slot! root-atom path done-key true))
+  ([root-atom path done-key free?]
+   (swap-transition!
+    root-atom
+    (fn [st]
+      (let [m (get-in st path)]
+        (if (or (nil? m) (get m done-key))
+          [st nil]
+          [(if free?
+             (update-in st (pop path) dissoc (peek path))
+             (assoc-in st (conj path done-key) true))
+           m]))))))
+
+#?(:cljs
+   (do
+     (defn make-node-http-agent "Constructs a bounded Node.js `http(s).Agent`." [^js mod cfg]
+       (let [A (.-Agent mod)]
+         (new A #js {:keepAlive (:keep-alive? cfg) :maxSockets (:max-sockets cfg)
+                     :maxFreeSockets (:max-free-sockets cfg) :timeout (:timeout-ms cfg)})))
+     (defn node-err-json! "Writes a JSON line to Node.js stderr." [m] (.write (.-stderr js/process) (str (.stringify js/JSON (clj->js m)) "\n")))
+     (defn env-pos-int "Reads a positive integer from `process.env[k]` or `default-v`." [k default-v]
+       (let [p (js/parseInt (or (aget (.-env js/process) k) "0") 10)]
+         (if (and (not (js/isNaN p)) (> (long p) 0)) (long p) default-v)))
+     (defn node-buf->u8 "Zero-copy view of a Node.js `Buffer` as `Uint8Array`." [^js b] (js/Uint8Array. (.-buffer b) (.-byteOffset b) (.-byteLength b)))
+     (defn destroy-quiet! "Best-effort `.destroy` on a Node.js socket/stream." [s] (when s (try (.destroy ^js s) (catch :default _ nil))))
+     ;; =============================================================================
+     ;; Shared Node.js HTTP Byte-Stream & V8 Memory Helpers
+     ;; (Consolidated from deleted `bitecho.shell.runtime-adapter` in BIP-081 W2)
+     ;; =============================================================================
+
+     (defn attach-node-http-byte-response-handlers!
+       "Shared Node.js HTTP byte-stream response handler for full & light nodes."
+       [^js res {:keys [settled?-fn done! compact-chunks-fn max-bytes on-too-large! include-headers?]}]
+       (let [st (.-statusCode res)
+             hdrs (.-headers res)
+             cl (gobj/get hdrs "content-length")
+             exp-len (when (and cl (not (str/blank? (str cl))))
+                       (let [n (js/parseInt (str cl) 10)] (when (and (not (js/isNaN n)) (>= n 0)) n)))
+             etag (gobj/get hdrs "etag")
+             chunks #js []
+             rx (volatile! 0)
+             fail! (fn [err ab?]
+                     (let [n @rx]
+                       (done! {:ok? false :status st :aborted-mid-body? (if (some? ab?) ab? (pos? n))
+                               :received-bytes n :total-bytes exp-len
+                               :partial-bytes (when (pos? n) (compact-chunks-fn chunks)) :etag etag :error err})))
+             too-big! (fn [ab? n]
+                        (when on-too-large! (on-too-large!))
+                        (done! {:ok? false :status st :aborted-mid-body? ab? :received-bytes n
+                                :total-bytes exp-len :bytes-limit (long max-bytes) :etag etag :error "response-too-large"}))]
+         (if (and max-bytes (number? exp-len) (> (long exp-len) (long max-bytes)))
+           (too-big! false 0)
+           (do
+             (.on res "data" #(when-not (settled?-fn)
+                                (let [nl (+ @rx (.-length ^js %))]
+                                  (if (and max-bytes (> nl (long max-bytes)))
+                                    (too-big! true nl)
+                                    (do (.push chunks %) (vreset! rx nl))))))
+             (.on res "aborted" #(fail! "aborted" nil))
+             (.on res "close" #(when (and (not (settled?-fn)) (not (boolean (gobj/get res "complete"))))
+                                 (fail! "premature-close" nil)))
+             (.on res "end" #(if (and (<= 200 st 299) (number? exp-len) (< (long @rx) (long exp-len)))
+                               (fail! "truncated-body" true)
+                               (done! (cond-> {:ok? (<= 200 st 299) :status st :bytes (compact-chunks-fn chunks)
+                                               :content-range (gobj/get hdrs "content-range") :etag etag :total-bytes exp-len}
+                                        include-headers? (assoc :headers (js->clj hdrs))))))
+             (.on res "error" #(fail! (str %) nil))))))
+
+     (defn sample-v8-heap-spaces
+       "Samples V8 heap space statistics from `node:v8` (returns keyword or string keys)."
+       [^js node-v8 string-keys?]
+       (try
+         (when (and node-v8 (fn? (.-getHeapSpaceStatistics ^js node-v8)))
+           (mapv (fn [sp]
+                   (let [k #(if string-keys? % (keyword %))
+                         g #(schema/long0 (gobj/get sp %))]
+                     {(k "space_name") (str (gobj/get sp "space_name"))
+                      (k "space_size") (g "space_size")
+                      (k "space_used_size") (g "space_used_size")
+                      (k "space_available_size") (g "space_available_size")
+                      (k "physical_space_size") (g "physical_space_size")}))
+                 (array-seq (.getHeapSpaceStatistics ^js node-v8))))
+         (catch :default _ nil)))
+
+     (defn refresh-post-gc-anchor!
+       "Shared Node.js passive post-GC ArrayBuffer anchor refresher for full & light nodes."
+       [read-anchor-fn reset-anchor! snap-down! attributed-bytes current-ab now-ms]
+       (let [cur (read-anchor-fn)
+             ab0 (:last-post-gc-ab cur)]
+         (cond
+           (nil? ab0) (reset-anchor! (schema/long0 current-ab) (schema/long0 attributed-bytes) now-ms)
+           (and (number? current-ab) (number? ab0) (< (long current-ab) (long ab0)))
+           (snap-down! (long current-ab) (schema/long0 attributed-bytes))
+           :else nil)
+         (assoc (read-anchor-fn) :just-ran-gc? false)))
+
+     (defn measure-ab-bytes-dedup
+       "Shared bounded, ArrayBuffer-identity-deduplicated walker for Node.js full & light nodes."
+       ([seen-bufs roots] (measure-ab-bytes-dedup seen-bufs roots 25000))
+       ([^js seen-bufs roots max-nodes]
+        (let [total (volatile! 0)
+              visited (volatile! 0)
+              ^js seen-o (js/Set.)
+              add-ab! #(when (and % (not (.has ^js seen-bufs %)))
+                         (.add ^js seen-bufs %)
+                         (vswap! total + (schema/long0 (.-byteLength ^js %))))
+              visit! #(when-not (.has seen-o %1) (.add seen-o %1) (%2))]
+          (letfn [(walk! [x d]
+                    (when (and (some? x) (< d 20) (< @visited max-nodes))
+                      (vswap! visited inc)
+                      (let [d' (inc d)]
+                        (cond
+                          (instance? js/ArrayBuffer x) (add-ab! x)
+                          (js/ArrayBuffer.isView x) (add-ab! (.-buffer ^js x))
+                          (satisfies? IDeref x) (visit! x #(walk! @x d'))
+                          (map? x) (visit! x #(doseq [[k v] x :while (< @visited max-nodes)] (walk! k d') (walk! v d')))
+                          (coll? x) (visit! x #(doseq [i x :while (< @visited max-nodes)] (walk! i d')))
+                          (js/Array.isArray x) (visit! x #(dotimes [i (min 256 (.-length ^js x))]
+                                                            (when (< @visited max-nodes) (walk! (aget x i) d'))))
+                          (and (object? x) (not (or (string? x) (keyword? x) (symbol? x))))
+                          (visit! x #(let [^js ks (try (js/Object.keys x) (catch :default _ #js []))]
+                                       (dotimes [i (min 64 (.-length ks))]
+                                         (when (< @visited max-nodes) (walk! (gobj/get x (aget ks i)) d')))))))))]
+            (doseq [r roots] (walk! r 0))
+            @total))))))

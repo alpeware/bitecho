@@ -62,7 +62,6 @@
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
-            [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
@@ -73,7 +72,6 @@
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:cljs [bitecho.shell.node :as node-shell])
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.shell.sim :as sim]
             [bitecho.state-machine :as sm]
@@ -463,16 +461,16 @@
   (testing "All generation-bound callbacks fail closed on nil or non-integer :generation even at cur-gen == 0"
     (let [gen-bound-ops [:dial-open :dial-fail :close :persist-ack :persist-fail]
           bad-gens [nil "0" "1" :gen 1.5 true []]]
-      (doseq [st0 [(rt-adapter/init-shell-lifecycle {:peer-id :test})
-                   (first (rt-adapter/transition-shell-lifecycle
-                           (rt-adapter/init-shell-lifecycle {:peer-id :test})
+      (doseq [st0 [(kernel-exec/init-shell-lifecycle {:peer-id :test})
+                   (first (kernel-exec/transition-shell-lifecycle
+                           (kernel-exec/init-shell-lifecycle {:peer-id :test})
                            {:op :dial-start}))]
               op gen-bound-ops
               bad-gen bad-gens]
         (let [ev (cond-> {:op op}
                    (some? bad-gen) (assoc :generation bad-gen)
                    (= op :persist-ack) (assoc :req-id "req-1"))
-              [st1 fx] (rt-adapter/transition-shell-lifecycle st0 ev)
+              [st1 fx] (kernel-exec/transition-shell-lifecycle st0 ev)
               diag (first (filter fx/diagnose? fx))]
           (is (= (:phase st0) (:phase st1)) (str "phase must not change for " op " bad-gen=" (pr-str bad-gen)))
           (is (= (:pending-persist st0) (:pending-persist st1)))
@@ -485,10 +483,10 @@
 
 (deftest runtime-adapter-persist-ack-strict-req-id-test
   (testing "Mismatched :persist-ack :req-id fails closed: keeps :pending-persist, increments :dropped, emits :fx/diagnose, never :persist-committed"
-    (let [st0 (rt-adapter/init-shell-lifecycle {:peer-id :test})
-          [st1 _] (rt-adapter/transition-shell-lifecycle st0 {:op :dial-start})
-          [st2 _] (rt-adapter/transition-shell-lifecycle st1 {:op :persist-start :req-id "req-expected"})
-          [st-mismatch fx-mismatch] (rt-adapter/transition-shell-lifecycle
+    (let [st0 (kernel-exec/init-shell-lifecycle {:peer-id :test})
+          [st1 _] (kernel-exec/transition-shell-lifecycle st0 {:op :dial-start})
+          [st2 _] (kernel-exec/transition-shell-lifecycle st1 {:op :persist-start :req-id "req-expected"})
+          [st-mismatch fx-mismatch] (kernel-exec/transition-shell-lifecycle
                                      st2 {:op :persist-ack :generation (:generation st2) :req-id "req-other"})
           diag (first (filter fx/diagnose? fx-mismatch))]
       (is (= {:req-id "req-expected" :generation 1} (:pending-persist st-mismatch)))
@@ -498,12 +496,12 @@
       (is (= "req-other" (:actual-req-id diag)))
       (is (not (some #(= :persist-committed (:op %)) fx-mismatch)))
       ;; Now matching ack commits cleanly
-      (let [[st-ok fx-ok] (rt-adapter/transition-shell-lifecycle
+      (let [[st-ok fx-ok] (kernel-exec/transition-shell-lifecycle
                            st-mismatch {:op :persist-ack :generation (:generation st-mismatch) :req-id "req-expected"})]
         (is (nil? (:pending-persist st-ok)))
         (is (some #(= :persist-committed (:op %)) fx-ok))
         ;; Second ack with nil :pending-persist MUST also fail closed
-        (let [[st-dup fx-dup] (rt-adapter/transition-shell-lifecycle
+        (let [[st-dup fx-dup] (kernel-exec/transition-shell-lifecycle
                                st-ok {:op :persist-ack :generation (:generation st-ok) :req-id "req-expected"})
               diag-dup (first (filter fx/diagnose? fx-dup))]
           (is (= (inc (:dropped st-ok)) (:dropped st-dup)))
@@ -529,12 +527,12 @@
   runtime-adapter-model-based-command-sequence-prop 120
   (prop/for-all
    [cmds (gen/vector gen-lifecycle-cmd 1 30)]
-   (loop [st (rt-adapter/init-shell-lifecycle {:peer-id :prop})
+   (loop [st (kernel-exec/init-shell-lifecycle {:peer-id :prop})
           rem cmds]
      (if (empty? rem)
        true
        (let [ev (first rem)
-             [st' fx] (rt-adapter/transition-shell-lifecycle st ev)
+             [st' fx] (kernel-exec/transition-shell-lifecycle st ev)
              cur-gen (long (:generation st))
              ev-gen (:generation ev)
              gen-bound? (contains? #{:dial-open :dial-fail :close :persist-ack :persist-fail} (:op ev))
@@ -547,7 +545,7 @@
                      ;; Monotonic generation
           (>= (long (:generation st')) cur-gen)
                      ;; Derived connected? invariant
-          (= (rt-adapter/connected? st') (= :open (:phase st')))
+          (= (kernel-exec/connected? st') (= :open (:phase st')))
                      ;; Unconditional gen fence
           (if (and gen-bound? (not gen-ok?))
             (and (= (:phase st) (:phase st'))
@@ -996,7 +994,7 @@
 (deftest shell-lifecycle-bridge-explicit-generation-fail-closed-test
   (testing "Lumen 462 L1 / Axiom 2901 L2: conn-event->shell-lifecycle-event NEVER backfills cur-gen; apply-conn-event! with explicit :generation advances cleanly while omitted :generation fails closed"
     (let [conn-atom (atom {:generation 0 :phase :idle
-                           :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :bridge-test})})
+                           :shell-lifecycle (kernel-exec/init-shell-lifecycle {:peer-id :bridge-test})})
           diags (volatile! [])
           apply! #(ln-shared/apply-conn-event! :bridge-test (fn [_] nil) conn-atom % {:on-diagnose! (fn [d] (vswap! diags conj d))})]
       ;; 1) :dial-started advances generation 0 -> 1
@@ -1012,11 +1010,11 @@
       ;; 3) :dial-ok WITH explicit :generation 1 opens cleanly
       (let [lc-open (:shell-lifecycle (apply! {:type :dial-ok :generation 1}))]
         (is (= :open (:phase lc-open)))
-        (is (rt-adapter/connected? lc-open)))
+        (is (kernel-exec/connected? lc-open)))
       ;; 4) :shutdown WITH explicit :generation 1 closes cleanly
       (let [lc-closed (:shell-lifecycle (apply! {:type :shutdown :generation 1}))]
         (is (= :closed (:phase lc-closed)))
-        (is (not (rt-adapter/connected? lc-closed)))))))
+        (is (not (kernel-exec/connected? lc-closed)))))))
 
 ;; =============================================================================
 ;; 5. Static Purity, Acyclicity & Metrics Ratchet (JVM)
@@ -2587,7 +2585,7 @@
                       res (kernel-exec/exec-effects!
                            lifted-fx
                            {:fx/send (fn [eff]
-                                       (when (bip048-rt/vote-shaped-command? eff)
+                                       (when (kernel/vote-shaped-command? eff)
                                          (swap! sent-votes inc)))}
                            {:persist-barrier-fn (fn []
                                                   (case fail-mode
@@ -3116,7 +3114,7 @@
                                                     :spend-dacs {"dac-val" {:dac-id "dac-val" :holder (:pub caller) :cap 1000 :spent 0 :expiry-epoch 500}}})
                             :current-epoch-fn (fn [] 10)
                             :now-ms-fn (fn [] 5000)
-                            :payment-ledger-step-fn (fn [f] (server-shared/step-atom-pair! pl-atom f))
+                            :payment-ledger-step-fn (fn [f] (kernel-exec/swap-transition! pl-atom f))
                             :payment-ledger-read-fn (fn [] @pl-atom)
                             :gw-sign-fn (fn [msg] (crypto/sign (:priv prov) msg))
                             :dl-run-fn (fn [_ _] (reset! executed? true) {:ok? true :data {:results [] :fuel-used 1}})})
@@ -3155,7 +3153,7 @@
                                                          :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap cap :spent 0 :expiry-epoch 500}}})
                                  :current-epoch-fn (fn [] 10)
                                  :now-ms-fn (fn [] 10000)
-                                 :payment-ledger-step-fn (fn [f] (server-shared/step-atom-pair! pl-atom f))
+                                 :payment-ledger-step-fn (fn [f] (kernel-exec/swap-transition! pl-atom f))
                                  :payment-ledger-read-fn (fn [] @pl-atom)
                                  :gw-wal-fn (fn [effs]
                                               (let [recs (keep :record effs)
@@ -3282,7 +3280,7 @@
                                                     :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap 500 :spent 0 :expiry-epoch 500}}})
                             :current-epoch-fn (fn [] 10)
                             :now-ms-fn (fn [] 20000)
-                            :payment-ledger-step-fn (fn [f] (server-shared/step-atom-pair! pl-atom f))
+                            :payment-ledger-step-fn (fn [f] (kernel-exec/swap-transition! pl-atom f))
                             :payment-ledger-read-fn (fn [] @pl-atom)
                             :gw-wal-fn (fn [_] (swap! wal-writes inc) {:ok? true})
                             :gw-sign-fn (fn [msg] (crypto/sign (:priv prov) msg))
@@ -3329,7 +3327,7 @@
                                         :spend-dacs {"dac-shell-1" {:dac-id "dac-shell-1" :holder (:pub caller) :cap 500 :spent 0 :expiry-epoch 500}}})
                 :current-epoch-fn (fn [] 10)
                 :now-ms-fn (fn [] 2000)
-                :payment-ledger-step-fn (fn [f] (server-shared/step-atom-pair! pl-atom f))
+                :payment-ledger-step-fn (fn [f] (kernel-exec/swap-transition! pl-atom f))
                 :payment-ledger-read-fn (fn [] @pl-atom)
                 :gw-wal-fn (fn [effs]
                              (when-let [s (server-shared/format-service-gateway-wal-payload "/tmp/p7b-wal-test" effs)]
@@ -4666,13 +4664,13 @@
   prop-shell-lifecycle-generation-fencing-and-zero-silent-drops-test
   50
   (prop/for-all [cmds (gen/vector s64-gen-lifecycle-cmd 1 35)]
-                (loop [st (rt-adapter/init-shell-lifecycle {:peer-id :ns1})
+                (loop [st (kernel-exec/init-shell-lifecycle {:peer-id :ns1})
                        rem-cmds cmds]
                   (if (empty? rem-cmds)
                     (and (>= (:generation st) 0)
                          (contains? #{:idle :dialing :open :closed :degraded} (:phase st))
-                         (= (rt-adapter/connected? st) (= :open (:phase st)))
-                         (:ok? (bip048-rt/sanitize-persist-durable {:epoch 1 :peer-id :ns1})))
+                         (= (kernel-exec/connected? st) (= :open (:phase st)))
+                         (:ok? (kernel/sanitize-persist-durable {:epoch 1 :peer-id :ns1})))
                     (let [raw-cmd (first rem-cmds)
                           cur-gen (:generation st)
                           ev (if (contains? raw-cmd :gen-offset)
@@ -4680,7 +4678,7 @@
                                    (dissoc :gen-offset)
                                    (assoc :generation (max 0 (+ cur-gen (:gen-offset raw-cmd)))))
                                raw-cmd)
-                          [st' fx] (rt-adapter/transition-shell-lifecycle st ev)
+                          [st' fx] (kernel-exec/transition-shell-lifecycle st ev)
                           ev-gen (:generation ev)
                           stale? (and (some? ev-gen)
                                       (contains? #{:dial-open :dial-fail :close :persist-ack :persist-fail} (:op ev))
@@ -4822,9 +4820,9 @@
                                                    :key-pem "KEY"
                                                    :fingerprint sample-fp
                                                    :ice-creds {:ufrag "u1" :pwd "abcdefghijklmnopqrstuvwx"}}})
-          r-missing (rt-adapter/unlock-encrypted-keystore-map sealed nil)
-          r-wrong (rt-adapter/unlock-encrypted-keystore-map sealed "wrong-pass")
-          r-ok (rt-adapter/unlock-encrypted-keystore-map sealed "s6-4-test-pass")]
+          r-missing (kp/unlock-encrypted-keystore-map sealed nil)
+          r-wrong (kp/unlock-encrypted-keystore-map sealed "wrong-pass")
+          r-ok (kp/unlock-encrypted-keystore-map sealed "s6-4-test-pass")]
       (is (false? (:ok? r-missing)))
       (is (= :keystore-unlock-failed (:error r-missing)))
       (is (false? (:ok? r-wrong)))
@@ -4848,7 +4846,7 @@
             diags (atom [])]
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Keystore load failed"
-                              (rt-adapter/load-or-create-keystore-identity!
+                              (kernel-exec/load-or-create-keystore-identity!
                                {:has-encrypted? true :passphrase nil :now-ms 1000}
                                (base-io disk diags))))
         (is (seq @diags))))
@@ -4856,7 +4854,7 @@
     (testing "Branch 1: :ephemeral-memory generates Ed25519 + ML-DSA-65 + KEM with zero disk writes"
       (let [disk (atom nil)
             diags (atom [])
-            res (rt-adapter/load-or-create-keystore-identity!
+            res (kernel-exec/load-or-create-keystore-identity!
                  {:has-encrypted? false :ephemeral-keystore? true :now-ms 1000}
                  (base-io disk diags))]
         (is (nil? @disk) "Ephemeral memory must perform zero disk writes")
@@ -4871,14 +4869,14 @@
     (testing "Branch 2 & 4: :create-encrypted seals keystore and :unlock-encrypted unlocks or fails closed"
       (let [disk (atom nil)
             diags (atom [])
-            created (rt-adapter/load-or-create-keystore-identity!
+            created (kernel-exec/load-or-create-keystore-identity!
                      {:has-encrypted? false
                       :passphrase "g-d1a-pass-1"
                       :kdf-iterations kp/min-kdf-iterations
                       :generate-pqc-on-create? true
                       :now-ms 2000}
                      (base-io disk diags))
-            unlocked (rt-adapter/load-or-create-keystore-identity!
+            unlocked (kernel-exec/load-or-create-keystore-identity!
                       {:has-encrypted? true
                        :passphrase "g-d1a-pass-1"
                        :now-ms 2001}
@@ -4892,7 +4890,7 @@
                (get-in unlocked [:pqc-live :principal-id])))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Keystore unlock failed"
-                              (rt-adapter/load-or-create-keystore-identity!
+                              (kernel-exec/load-or-create-keystore-identity!
                                {:has-encrypted? true
                                 :passphrase "wrong-pass"
                                 :now-ms 2002}
@@ -4910,7 +4908,7 @@
                     :ice-creds {:ufrag "legufrag" :pwd "legacy-pwd-12345678901234"}}
             disk (atom nil)
             diags (atom [])
-            migrated (rt-adapter/load-or-create-keystore-identity!
+            migrated (kernel-exec/load-or-create-keystore-identity!
                       {:has-encrypted? false
                        :has-legacy-plaintext? true
                        :passphrase "g-d1a-migrate-pass"
@@ -4927,7 +4925,7 @@
         (is (true? (:ok? (kp/open-keystore-edn @disk "g-d1a-migrate-pass"))))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Corrupt node-identity.edn"
-                              (rt-adapter/load-or-create-keystore-identity!
+                              (kernel-exec/load-or-create-keystore-identity!
                                {:has-encrypted? false
                                 :has-legacy-plaintext? true
                                 :passphrase "g-d1a-migrate-pass"
@@ -4938,14 +4936,6 @@
 
 #?(:cljs
    (deftest g-d1a-shared-io-cell-and-node-lock-helpers-test
-     (testing "server-shared/make-io-cell supports IDeref, IReset, and all ISwap arities"
-       (let [c (rt-adapter/make-io-cell 10)]
-         (is (= 10 @c))
-         (is (= 20 (reset! c 20)))
-         (is (= 21 (swap! c inc)))
-         (is (= 26 (swap! c + 5)))
-         (is (= 36 (swap! c + 4 6)))
-         (is (= 46 (swap! c + 1 2 3 4)))))
      (testing "node-shell/pid-alive? detects current process and rejects invalid pids"
        (is (true? (node-shell/pid-alive? (.-pid js/process))))
        (is (false? (node-shell/pid-alive? 0)))
@@ -5134,8 +5124,16 @@
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))))
 
+(defn- dispatch-driver-events!
+  [drv evs]
+  (doseq [ev evs] (kernel-exec/dispatch-driver-event! drv ev)))
+
+(defn- init-fenced-state
+  [durable]
+  @(:state-atom (kernel-exec/create-driver durable nil)))
+
 (deftest sc4b-persist-reducer-command-sequence-prop-test
-  (testing "SC-4b pure persist reducer: <=1 persist in flight, coalesced :queued, :saved releases pending-sends <= seq, :failed rolls back :durable := :committed + gen++ + stale callback fence (60 seeded trials)"
+  (testing "SC-4 single generic barrier (`driver/fence-effects` + `driver/handle-persist-callback`): holds network sends until :persist/saved, rolls back :durable on :persist/failed with gen++, and fences stale callbacks (60 seeded trials)"
     (let [cmd-gen (gen/one-of
                    [(gen/fmap (fn [[ep send-id]] {:cmd :request :durable {:epoch ep} :send {:id send-id}})
                               (gen/tuple (gen/choose 1 1000) (gen/choose 1 100)))
@@ -5146,69 +5144,49 @@
           res (tc/quick-check
                60
                (prop/for-all [cmds (gen/vector cmd-gen 1 30)]
-                             (loop [pconn (kernel/init-persist-conn {:epoch 0})
-                                    rem-cmds cmds]
+                             (loop [st (init-fenced-state {:epoch 0}) rem-cmds cmds]
                                (if (empty? rem-cmds)
-                                 (let [d (:diagnostics pconn)]
-                                   (and (diag-conserved? d)
-                                        (or (nil? (:in-flight pconn))
-                                            (map? (:in-flight pconn)))))
+                                 (diag-conserved? (:diagnostics st))
                                  (let [c (first rem-cmds)
-                                       ev (case (:cmd c)
-                                            :request {:op :persist/request
-                                                      :durable (:durable c)
-                                                      :pending-send (:send c)}
-                                            :saved-current {:op :persist/saved
-                                                            :generation (:gen pconn)
-                                                            :seq (or (get-in pconn [:in-flight :seq]) (:seq pconn))}
-                                            :failed-current {:op :persist/failed
-                                                             :generation (:gen pconn)
-                                                             :seq (or (get-in pconn [:in-flight :seq]) (:seq pconn))
-                                                             :error :disk-full}
-                                            :saved-stale {:op :persist/saved
-                                                          :generation (max 0 (- (:gen pconn) (:delta c)))
-                                                          :seq (:seq pconn)}
-                                            :saved-unmatched-seq {:op :persist/saved
-                                                                  :generation (:gen pconn)
-                                                                  :seq (:seq c)})
-                                       [pconn' fx] (kernel/transition-persist pconn ev)
-                                       save-fx (filter #(and (= :fx/persist (:fx/type %)) (= :save-root (:op %))) fx)
-                                       release-fx (filter #(and (= :fx/persist (:fx/type %)) (= :release-sends (:op %))) fx)
-                                       inv-ok? (and
-                                                ;; Never more than 1 persist effect dispatched at once
-                                                (<= (count save-fx) 1)
-                                                ;; On :failed-current with active in-flight, :durable rolls back to :committed and gen increments
-                                                (if (and (= :failed-current (:cmd c)) (:in-flight pconn))
-                                                  (and (= (:durable pconn') (:committed pconn'))
-                                                       (> (:gen pconn') (:gen pconn))
-                                                       (empty? release-fx))
-                                                  true)
-                                                ;; Released sends never exceed committed seq
-                                                (every? #(<= (long (:seq %)) (long (:committed-seq pconn')))
-                                                        (mapcat :sends release-fx))
-                                                ;; Diagnostic conservation holds at every step
-                                                (= (get-in pconn' [:diagnostics :dropped])
-                                                   (reduce + 0 (vals (get-in pconn' [:diagnostics :causes])))))]
-                                   (if-not inv-ok?
-                                     false
-                                     (recur pconn' (rest rem-cmds)))))))
+                                       p (get-in st [:ephemeral :persist])
+                                       cur-seq (or (first (sort (keys (:inflight p)))) (:seq p))
+                                       [st' fx]
+                                       (case (:cmd c)
+                                         :request (kernel-exec/fence-effects
+                                                   st [{:fx/type :fx/persist :op :save-root :barrier? true :durable (:durable c)}
+                                                       {:fx/type :fx/stream :op :send-frame :stream-id "bft" :payload (:send c)}])
+                                         :saved-current (kernel-exec/handle-persist-callback st {:op :persist/saved :generation (:gen p) :seq cur-seq})
+                                         :failed-current (kernel-exec/handle-persist-callback st {:op :persist/failed :generation (:gen p) :seq cur-seq :error :disk-full})
+                                         :saved-stale (kernel-exec/handle-persist-callback st {:op :persist/saved :generation (max 0 (- (:gen p) (:delta c))) :seq (:seq p)})
+                                         :saved-unmatched-seq (kernel-exec/handle-persist-callback st {:op :persist/saved :generation (:gen p) :seq (:seq c)}))
+                                       p' (get-in st' [:ephemeral :persist])
+                                       send-fx (filter #(= :fx/stream (:fx/type %)) fx)]
+                                   (if (and (<= (count (filter #(= :fx/persist (:fx/type %)) fx)) 1)
+                                            (or (not= :request (:cmd c)) (empty? send-fx))
+                                            (or (not= :failed-current (:cmd c))
+                                                (and (= (:durable st') (:committed p')) (> (:gen p') (:gen p)) (empty? send-fx)))
+                                            (diag-conserved? (:diagnostics st')))
+                                     (recur st' (rest rem-cmds))
+                                     false)))))
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))))
 
 (deftest w1-p2-persist-non-integer-seq-m1-test
-  (testing "Lumen M1 (Wave 1 Patch 2): non-integer :seq (nil, string, keyword, bool, map) on :persist/saved & :persist/failed returns counted :unmatched-persist-seq identically on JVM & CLJS (zero NPE/CCE)"
+  (testing "Lumen M1: non-integer :seq returns counted :unmatched-persist-seq identically on JVM & CLJS"
     (let [res (tc/quick-check
                30
                (prop/for-all [bad-seq (gen/elements [nil "1" :one true false {} [] 1.5])
                               ev-op (gen/elements [:persist/saved :persist/failed])]
-                             (let [p0 (kernel/init-persist-conn {:epoch 1})
-                                   [p1 _] (kernel/transition-persist p0 {:op :persist/request :durable {:epoch 2}})
-                                   [p2 fx] (kernel/transition-persist p1 {:op ev-op :generation (:gen p1) :seq bad-seq})]
+                             (let [[st1 _] (kernel-exec/fence-effects
+                                            (init-fenced-state {:epoch 1})
+                                            [{:fx/type :fx/persist :op :save-root :barrier? true :durable {:epoch 2}}])
+                                   p1 (get-in st1 [:ephemeral :persist])
+                                   [st2 fx] (kernel-exec/handle-persist-callback st1 {:op ev-op :generation (:gen p1) :seq bad-seq})]
                                (and (= 1 (count fx))
                                     (= :fx/diagnose (:fx/type (first fx)))
                                     (= :unmatched-persist-seq (:code (first fx)))
-                                    (= 1 (get-in p2 [:diagnostics :causes :unmatched-persist-seq]))
-                                    (= (:in-flight p1) (:in-flight p2)))))
+                                    (= 1 (get-in st2 [:diagnostics :causes :unmatched-persist-seq]))
+                                    (= (:inflight p1) (get-in st2 [:ephemeral :persist :inflight])))))
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))))
 
@@ -5466,19 +5444,19 @@
                               p2 (gen/elements ["echp1ddd" "echp1eee" "echp1fff"])
                               tmp-dir (gen/elements ["/tmp" "/tmp/validator" "/var/tmp/node" "/dev/shm/state"])
                               safe-dir (gen/elements ["/var/lib/bitecho/ns1" "/home/user/.bitecho/light-node"])]
-                             (let [ok-match (bip048-rt/validate-cold-start-keystore-state
+                             (let [ok-match (kernel/validate-cold-start-keystore-state
                                              {:keystore-principal p1 :state-principal p1})
-                                   bad-desync (bip048-rt/validate-cold-start-keystore-state
+                                   bad-desync (kernel/validate-cold-start-keystore-state
                                                {:keystore-principal p1 :state-principal p2})
-                                   bad-missing (bip048-rt/validate-cold-start-keystore-state
+                                   bad-missing (kernel/validate-cold-start-keystore-state
                                                 {:keystore-principal nil :state-principal p1})
-                                   val-tmp (bip048-rt/validate-state-dir-durability
+                                   val-tmp (kernel/validate-state-dir-durability
                                             {:node-role :validator :state-dir tmp-dir})
-                                   rel-tmp (bip048-rt/validate-state-dir-durability
+                                   rel-tmp (kernel/validate-state-dir-durability
                                             {:node-role :relay :state-dir tmp-dir})
-                                   ln-tmp (bip048-rt/validate-state-dir-durability
+                                   ln-tmp (kernel/validate-state-dir-durability
                                            {:node-role :light-node :state-dir tmp-dir})
-                                   val-safe (bip048-rt/validate-state-dir-durability
+                                   val-safe (kernel/validate-state-dir-durability
                                              {:node-role :validator :state-dir safe-dir})]
                                (and (true? (:ok? ok-match))
                                     (false? (:ok? bad-desync))
@@ -5509,33 +5487,33 @@
     ;; Wave 2.5 Patch 4 (Axiom seq 2616 + Prism seq 18 M1/L1/L2):
     ;; M1: partial/malformed bindings fail closed; pubkey mismatch fails closed
     (is (= :keystore-missing-for-state
-           (:error (bip048-rt/validate-cold-start-keystore-state
+           (:error (kernel/validate-cold-start-keystore-state
                     {:keystore-principal "echp1aaa" :keystore-pubkey nil
                      :state-principal "echp1aaa" :state-pubkey "pk-1"}))))
     (is (= :keystore-missing-for-state
-           (:error (bip048-rt/validate-cold-start-keystore-state
+           (:error (kernel/validate-cold-start-keystore-state
                     {:keystore-principal "echp1aaa" :state-pubkey "pk-1"}))))
     (is (= :malformed-state-binding
-           (:error (bip048-rt/validate-cold-start-keystore-state
+           (:error (kernel/validate-cold-start-keystore-state
                     {:keystore-principal "echp1aaa" :state-principal 12345}))))
     (is (= :malformed-state-binding
-           (:error (bip048-rt/validate-cold-start-keystore-state
+           (:error (kernel/validate-cold-start-keystore-state
                     {:keystore-principal "echp1aaa" :state-principal "   "}))))
     (is (= :keystore-state-desync
-           (:error (bip048-rt/validate-cold-start-keystore-state
+           (:error (kernel/validate-cold-start-keystore-state
                     {:keystore-principal "echp1aaa" :keystore-pubkey "pk-1"
                      :state-principal "echp1aaa" :state-pubkey "pk-2"}))))
     ;; L1: string/nil role normalization + /private/tmp, /run/user/*, relative tmp/, case variants
     (is (= :volatile-state-dir-prohibited
-           (:error (bip048-rt/validate-state-dir-durability {:node-role "validator" :state-dir "/TMP/node"}))))
+           (:error (kernel/validate-state-dir-durability {:node-role "validator" :state-dir "/TMP/node"}))))
     (is (= :volatile-state-dir-prohibited
-           (:error (bip048-rt/validate-state-dir-durability {:node-role nil :state-dir "/private/tmp/ns1"}))))
+           (:error (kernel/validate-state-dir-durability {:node-role nil :state-dir "/private/tmp/ns1"}))))
     (is (= :volatile-state-dir-prohibited
-           (:error (bip048-rt/validate-state-dir-durability {:node-role :validator :state-dir "tmp/node"}))))
+           (:error (kernel/validate-state-dir-durability {:node-role :validator :state-dir "tmp/node"}))))
     (is (= :volatile-state-dir-prohibited
-           (:error (bip048-rt/validate-state-dir-durability {:node-role :relay :state-dir "/run/user/1000/node"}))))
+           (:error (kernel/validate-state-dir-durability {:node-role :relay :state-dir "/run/user/1000/node"}))))
     (is (= :ephemeral-tmp-state-dir
-           (:warning (bip048-rt/validate-state-dir-durability {:node-role "light-node" :state-dir "/private/tmp/ln"}))))
+           (:warning (kernel/validate-state-dir-durability {:node-role "light-node" :state-dir "/private/tmp/ln"}))))
     ;; L2: case-insensitive bool flag consistency
     (is (true? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true"] "--autonomous")))
     (is (false? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true" "--autonomous=false"] "--autonomous")))))
@@ -5544,6 +5522,16 @@
 
 (def ^:private w2-sample-genesis-cid
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+(defn- save-root-fx
+  [durable]
+  [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable durable}])
+
+(defn- sample-vote-ev
+  [ep bh]
+  {:op :vote/propose :ingress :shell :genesis-cid w2-sample-genesis-cid
+   :epoch ep :block-hash bh :stream-id "bft-mesh"
+   :vote-envelope {:type :streamlet/vote :epoch ep :block-hash bh}})
 
 (deftest ishell-six-canonical-effect-families-test
   (testing "SC-1/Wave 2: canonical-effect-families defines exactly the 6 BIP-048 :fx/* families and rejects unknown families fail-closed"
@@ -5570,7 +5558,7 @@
                60
                (prop/for-all [cmds (gen/vector cmd-gen 1 35)]
                              (let [sh (sim/create-sim-shell {:persist-mode :manual})
-                                   rt (bip048-rt/create-runtime {:epoch 0 :voted-epochs #{}} sh)]
+                                   rt (kernel-exec/create-driver {:epoch 0 :voted-epochs #{}} sh)]
                                (loop [cur-rt rt
                                       rem-cmds cmds
                                       sent-epochs #{}
@@ -5590,24 +5578,13 @@
                                    (let [c (first rem-cmds)]
                                      (case (:cmd c)
                                        :propose-vote
-                                       (let [ep (:epoch c)
-                                             sent-before (count (sim/sent-stream-frames sh))]
-                                         (bip048-rt/enqueue-events!
-                                          cur-rt
-                                          [{:op :vote/propose
-                                            :ingress :shell
-                                            :genesis-cid w2-sample-genesis-cid
-                                            :epoch ep
-                                            :block-hash (str "blk-" ep)
-                                            :stream-id "bft-mesh"
-                                            :vote-envelope {:type :streamlet/vote :epoch ep :block-hash (str "blk-" ep)}}])
-                                         ;; Manual persist mode: NO vote may be sent immediately before :persist/saved!
-                                         (let [sent-after (count (sim/sent-stream-frames sh))]
-                                           (recur cur-rt (rest rem-cmds) sent-epochs (= sent-before sent-after))))
+                                       (let [ep (:epoch c) sent-before (count (sim/sent-stream-frames sh))]
+                                         (dispatch-driver-events! cur-rt [(sample-vote-ev ep (str "blk-" ep))])
+                                         (recur cur-rt (rest rem-cmds) sent-epochs (= sent-before (count (sim/sent-stream-frames sh)))))
 
                                        :flush-persist-ok
                                        (let [sent-before (count (sim/sent-stream-frames sh))
-                                             _ (sim/complete-next-persist! sh #(bip048-rt/enqueue-events! cur-rt %) {:ok? true})
+                                             _ (sim/complete-next-persist! sh #(dispatch-driver-events! cur-rt %) {:ok? true})
                                              new-frames (subvec (vec (sim/sent-stream-frames sh)) sent-before)
                                              new-eps (mapv #(get-in % [:payload :epoch]) new-frames)
                                              ;; No duplicate epoch ever sent!
@@ -5620,7 +5597,7 @@
 
                                        :flush-persist-fail
                                        (let [sent-before (count (sim/sent-stream-frames sh))
-                                             _ (sim/complete-next-persist! sh #(bip048-rt/enqueue-events! cur-rt %) {:ok? false :error :disk-full})
+                                             _ (sim/complete-next-persist! sh #(dispatch-driver-events! cur-rt %) {:ok? false :error :disk-full})
                                              sent-after (count (sim/sent-stream-frames sh))]
                                          ;; Failure must NEVER release any outbound vote send!
                                          (recur cur-rt (rest rem-cmds) sent-epochs (= sent-before sent-after)))
@@ -5628,7 +5605,7 @@
                                        :inject-stale-saved
                                        (let [sent-before (count (sim/sent-stream-frames sh))
                                              cur-gen (get-in @(:state-atom cur-rt) [:ephemeral :persist :gen] 1)
-                                             _ (bip048-rt/enqueue-events!
+                                             _ (dispatch-driver-events!
                                                 cur-rt
                                                 [{:op :persist/saved
                                                   :ingress :shell
@@ -5644,7 +5621,7 @@
                                              restored-durable (if disk-bytes
                                                                 (fressian/decode-canonical disk-bytes)
                                                                 {:epoch 0 :voted-epochs #{}})
-                                             restarted-rt (bip048-rt/create-runtime restored-durable sh)]
+                                             restarted-rt (kernel-exec/create-driver restored-durable sh)]
                                          (recur restarted-rt (rest rem-cmds) sent-epochs true))))))))
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))))
@@ -5652,16 +5629,8 @@
 (deftest sc4a-zero-ephemeral-and-v02328-downgrade-fressian-gate-test
   (testing "SC-4a & BIP-048 §7.2 Downgrade Gate: state.fressian written by SimShell contains ONLY :durable (zero :ephemeral/secret keys) and boots cleanly for v0.23.28"
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
-          rt (bip048-rt/create-runtime {:epoch 300000 :voted-epochs #{299999}} sh)]
-      (bip048-rt/enqueue-events!
-       rt
-       [{:op :vote/propose
-         :ingress :shell
-         :genesis-cid w2-sample-genesis-cid
-         :epoch 300001
-         :block-hash "blk-300001"
-         :stream-id "bft-mesh"
-         :vote-envelope {:type :streamlet/vote :epoch 300001 :block-hash "blk-300001"}}])
+          rt (kernel-exec/create-driver {:epoch 300000 :voted-epochs #{299999}} sh)]
+      (dispatch-driver-events! rt [(sample-vote-ev 300001 "blk-300001")])
       (let [disk-bytes (sim/last-persisted-bytes sh)
             decoded (fressian/decode-canonical disk-bytes)]
         (is (some? disk-bytes))
@@ -5670,11 +5639,7 @@
         (is (= #{299999 300001} (set (:voted-epochs decoded))))
         ;; ZERO ephemeral or forbidden secret keys ever written to state.fressian!
         (is (empty? (schema/find-forbidden-persist-keys decoded)))
-        (is (not (contains? decoded :ephemeral)))
-        (is (not (contains? decoded :kernel/generations)))
-        (is (not (contains? decoded :persist)))
-        (is (not (contains? decoded :pending-sends)))
-        (is (not (contains? decoded :crypto-results)))
+        (is (not-any? #(contains? decoded %) [:ephemeral :kernel/generations :persist :pending-sends :crypto-results]))
         ;; Real v0.23.28 streamlet.core/cast-vote downgrade check on decoded disk state (Lumen L1)
         (let [kp (crypto/generate-keypair)
               v28-state (merge {:blocks {}
@@ -5686,60 +5651,50 @@
           (is (nil? (streamlet/cast-vote v28-state blk-dup)) "v0.23.28 must refuse to double-vote persisted epoch 300001")
           (is (some? (streamlet/cast-vote v28-state blk-fresh)) "v0.23.28 must sign fresh epoch 300002"))
         ;; Rebooting from decoded disk state MUST refuse to double-vote epoch 300001!
-        (let [rt2 (bip048-rt/create-runtime decoded sh)
+        (let [rt2 (kernel-exec/create-driver decoded sh)
               sent-before (count (sim/sent-stream-frames sh))]
-          (bip048-rt/enqueue-events!
-           rt2
-           [{:op :vote/propose
-             :ingress :shell
-             :genesis-cid w2-sample-genesis-cid
-             :epoch 300001
-             :block-hash "blk-300001-equivocation"
-             :stream-id "bft-mesh"
-             :vote-envelope {:type :streamlet/vote :epoch 300001 :block-hash "blk-300001-equivocation"}}])
+          (dispatch-driver-events! rt2 [(sample-vote-ev 300001 "blk-300001-equivocation")])
           (is (= sent-before (count (sim/sent-stream-frames sh))))
           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented]))))))))
 
 (deftest sc4-m1-m2-l2-hardening-prop-test
   (testing "Axiom+Lumen M1: strip-ephemeral-for-disk enforced at SimShell persist boundary (secret/ephemeral payloads fail-closed with :persist/failed and never write to disk)"
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
-          rt (bip048-rt/create-runtime {:epoch 1 :voted-epochs #{}} sh)
+          rt (kernel-exec/create-driver {:epoch 1 :voted-epochs #{}} sh)
           enq-events (atom [])]
       (fx/exec-effects!
        sh
-       [{:fx/type :fx/persist
-         :op :save-root
-         :gen 1
-         :seq 1
-         :durable {:epoch 2 :privkey "TOP-SECRET" :ephemeral {:leak true}}}]
+       (save-root-fx {:epoch 2 :privkey "TOP-SECRET" :ephemeral {:leak true}})
        #(swap! enq-events into %))
       (is (nil? (sim/last-persisted-bytes sh)))
       (is (= :persist/failed (:op (first @enq-events))))
       (is (= :secret-persist-rejected (:error (first @enq-events))))
-      ;; Direct runtime :vote/propose never leaks secrets even if durable somehow held one
-      (let [st-bad (assoc-in (bip048-rt/init-runtime-state {:epoch 1}) [:durable :mlkem768-dk] "SECRET")
-            [st-after fx] (bip048-rt/request-durable-vote
+      ;; Direct kernel :vote/propose never leaks secrets even if durable somehow held one
+      (let [st-bad (assoc-in (kernel/init-runtime-state {:epoch 1}) [:durable :mlkem768-dk] "SECRET")
+            [st-after fx] (kernel/step-one
                            st-bad
                            {:op :vote/propose
+                            :ingress :shell
                             :epoch 2
                             :vote-envelope {:type :streamlet/vote :epoch 2}})]
         (is (not-any? #(= :fx/persist (:fx/type %)) fx))
         (is (= 1 (get-in st-after [:diagnostics :causes :secret-persist-rejected]))))
       (is (some? rt))))
 
-  (testing "Axiom+Lumen M2: request-durable-vote rejects nil/non-map :vote-envelope and mismatched (:epoch event) vs (:epoch :vote-envelope) fail-closed"
+  (testing "Axiom+Lumen M2: :vote/propose rejects nil/non-map :vote-envelope and mismatched (:epoch event) vs (:epoch :vote-envelope) fail-closed"
     (let [res (tc/quick-check
                30
                (prop/for-all [ep1 (gen/choose 1 100)
                               delta (gen/choose 1 50)]
                              (let [ep2 (+ ep1 delta)
-                                   st0 (bip048-rt/init-runtime-state {:epoch 0 :voted-epochs #{}})
-                                   [st-nil fx-nil] (bip048-rt/request-durable-vote
+                                   st0 (kernel/init-runtime-state {:epoch 0 :voted-epochs #{}})
+                                   [st-nil fx-nil] (kernel/step-one
                                                     st0
-                                                    {:op :vote/propose :epoch ep1 :vote-envelope nil})
-                                   [st-mis fx-mis] (bip048-rt/request-durable-vote
+                                                    {:op :vote/propose :ingress :shell :epoch ep1 :vote-envelope nil})
+                                   [st-mis fx-mis] (kernel/step-one
                                                     st0
                                                     {:op :vote/propose
+                                                     :ingress :shell
                                                      :epoch ep1
                                                      :vote-envelope {:type :streamlet/vote :epoch ep2}})]
                                (and (not-any? #(= :fx/persist (:fx/type %)) fx-nil)
@@ -5764,10 +5719,11 @@
 
   #?(:clj
      (testing "Axiom+Lumen L2: oversized BigInt epoch fails closed with :invalid-vote-epoch instead of throwing"
-       (let [st0 (bip048-rt/init-runtime-state {:epoch 0 :voted-epochs #{}})
-             [st-big fx-big] (bip048-rt/request-durable-vote
+       (let [st0 (kernel/init-runtime-state {:epoch 0 :voted-epochs #{}})
+             [st-big fx-big] (kernel/step-one
                               st0
                               {:op :vote/propose
+                               :ingress :shell
                                :epoch 99999999999999999999N
                                :vote-envelope {:type :streamlet/vote :epoch 99999999999999999999N}})]
          (is (not-any? #(= :fx/persist (:fx/type %)) fx-big))
@@ -5781,7 +5737,7 @@
              nil-enq (atom [])]
          (fx/exec-effects!
           nil-sh
-          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+          (save-root-fx {:epoch 1 :voted-epochs #{1}})
           #(swap! nil-enq into %))
          (is (= :persist/failed (:op (first @nil-enq))))
          (is (= :missing-state-file (:error (first @nil-enq))))
@@ -5795,7 +5751,7 @@
                  sec-enq (atom [])]
              (fx/exec-effects!
               sec-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+              (save-root-fx {:epoch 1 :privkey "SECRET"})
               #(swap! sec-enq into %))
              (is (= :persist/failed (:op (first @sec-enq))))
              (is (= :secret-persist-rejected (:error (first @sec-enq))))
@@ -5805,37 +5761,25 @@
                  bad-enq (atom [])]
              (fx/exec-effects!
               bad-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+              (save-root-fx {:epoch 1})
               #(swap! bad-enq into %))
              (is (= :persist/failed (:op (first @bad-enq))))
              (is (= :persist-io-failed (:error (first @bad-enq)))))
            (let [jsh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath state-file)})
-                 rt (bip048-rt/create-runtime {:epoch 500 :voted-epochs #{499}} jsh)]
-             (bip048-rt/enqueue-events!
+                 rt (kernel-exec/create-driver {:epoch 500 :voted-epochs #{499}} jsh)]
+             (dispatch-driver-events!
               rt
-              [{:op :vote/propose
-                :ingress :shell
-                :genesis-cid w2-sample-genesis-cid
-                :epoch 501
-                :block-hash "blk-501"
-                :stream-id "bft-mesh"
-                :vote-envelope {:type :streamlet/vote :epoch 501 :block-hash "blk-501"}}])
+              [(sample-vote-ev 501 "blk-501")])
              (is (.exists state-file) "state.fressian must exist on disk")
              (is (= 1 (count (jvm-shell/sent-stream-frames jsh))))
              ;; Reboot fresh runtime from on-disk state.fressian and verify double-vote refusal
              (let [disk-map (jvm-shell/load-durable-state (.getAbsolutePath state-file))
-                   rt2 (bip048-rt/create-runtime disk-map jsh)]
+                   rt2 (kernel-exec/create-driver disk-map jsh)]
                (is (= #{499 501} (set (:voted-epochs disk-map))))
                (is (empty? (schema/find-forbidden-persist-keys disk-map)))
-               (bip048-rt/enqueue-events!
+               (dispatch-driver-events!
                 rt2
-                [{:op :vote/propose
-                  :ingress :shell
-                  :genesis-cid w2-sample-genesis-cid
-                  :epoch 501
-                  :block-hash "blk-501-equiv"
-                  :stream-id "bft-mesh"
-                  :vote-envelope {:type :streamlet/vote :epoch 501 :block-hash "blk-501-equiv"}}])
+                [(sample-vote-ev 501 "blk-501-equiv")])
                (is (= 1 (count (jvm-shell/sent-stream-frames jsh))) "Rebooted JvmShell runtime must never double-vote")
                (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
            (finally
@@ -5858,7 +5802,7 @@
                  nil-enq (atom [])]
              (fx/exec-effects!
               nil-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+              (save-root-fx {:epoch 1 :voted-epochs #{1}})
               #(swap! nil-enq into %))
              (is (= :persist/failed (:op (first @nil-enq))))
              (is (= :missing-state-file (:error (first @nil-enq))))
@@ -5868,7 +5812,7 @@
                  sec-enq (atom [])]
              (fx/exec-effects!
               sec-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+              (save-root-fx {:epoch 1 :privkey "SECRET"})
               #(swap! sec-enq into %))
              (is (= :persist/failed (:op (first @sec-enq))))
              (is (= :secret-persist-rejected (:error (first @sec-enq))))
@@ -5878,7 +5822,7 @@
                  mem-enq (atom [])]
              (fx/exec-effects!
               mem-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+              (save-root-fx {:epoch 1 :voted-epochs #{1}})
               #(swap! mem-enq into %))
              (is (= :persist/saved (:op (first @mem-enq)))))
            ;; Unwritable target directory fails closed with :persist-io-failed
@@ -5886,7 +5830,7 @@
                  bad-enq (atom [])]
              (fx/exec-effects!
               bad-sh
-              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+              (save-root-fx {:epoch 1})
               #(swap! bad-enq into %))
              (is (= :persist/failed (:op (first @bad-enq))))
              (is (= :persist-io-failed (:error (first @bad-enq)))))
@@ -5901,31 +5845,19 @@
                (is (= #{598 599 600 601} (set (:voted-epochs disk-floor))))))
            ;; Real SC-4 persist-before-vote + crash/restart double-vote refusal
            (let [nsh (node-shell/create-node-shell {:state-file state-file})
-                 rt (bip048-rt/create-runtime {:epoch 600 :voted-epochs #{599}} nsh)]
-             (bip048-rt/enqueue-events!
+                 rt (kernel-exec/create-driver {:epoch 600 :voted-epochs #{599}} nsh)]
+             (dispatch-driver-events!
               rt
-              [{:op :vote/propose
-                :ingress :shell
-                :genesis-cid w2-sample-genesis-cid
-                :epoch 601
-                :block-hash "blk-601"
-                :stream-id "bft-mesh"
-                :vote-envelope {:type :streamlet/vote :epoch 601 :block-hash "blk-601"}}])
+              [(sample-vote-ev 601 "blk-601")])
              (is (.existsSync fs state-file) "state.fressian must exist on disk")
              (is (= 1 (count (node-shell/sent-stream-frames nsh))))
              (let [disk-map (node-shell/load-durable-state state-file)
-                   rt2 (bip048-rt/create-runtime disk-map nsh)]
+                   rt2 (kernel-exec/create-driver disk-map nsh)]
                (is (= #{599 601} (set (:voted-epochs disk-map))))
                (is (empty? (schema/find-forbidden-persist-keys disk-map)))
-               (bip048-rt/enqueue-events!
+               (dispatch-driver-events!
                 rt2
-                [{:op :vote/propose
-                  :ingress :shell
-                  :genesis-cid w2-sample-genesis-cid
-                  :epoch 601
-                  :block-hash "blk-601-equiv"
-                  :stream-id "bft-mesh"
-                  :vote-envelope {:type :streamlet/vote :epoch 601 :block-hash "blk-601-equiv"}}])
+                [(sample-vote-ev 601 "blk-601-equiv")])
                (is (= 1 (count (node-shell/sent-stream-frames nsh))) "Rebooted NodeShell runtime must never double-vote")
                (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
            (finally
@@ -5939,7 +5871,7 @@
              nil-enq (atom [])]
          (fx/exec-effects!
           nil-sh
-          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+          (save-root-fx {:epoch 1 :voted-epochs #{1}})
           #(swap! nil-enq into %))
          (is (= :persist/failed (:op (first @nil-enq))))
          (is (= :missing-storage-key (:error (first @nil-enq)))))
@@ -5952,7 +5884,7 @@
              sec-enq (atom [])]
          (fx/exec-effects!
           sec-sh
-          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+          (save-root-fx {:epoch 1 :privkey "SECRET"})
           #(swap! sec-enq into %))
          (is (= :persist/failed (:op (first @sec-enq))))
          (is (= :secret-persist-rejected (:error (first @sec-enq))))
@@ -5964,42 +5896,28 @@
              bad-enq (atom [])]
          (fx/exec-effects!
           bad-sh
-          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+          (save-root-fx {:epoch 1})
           #(swap! bad-enq into %))
          (is (= :persist/failed (:op (first @bad-enq))))
          (is (= :persist-io-failed (:error (first @bad-enq)))))
-       ;; Real SC-4 persist-before-vote + crash/restart double-vote refusal via pluggable adapter
+       ;; SC-4 single barrier: BrowserShell refuses :barrier? true fail-closed (0 votes sent, rolled back),
+       ;; while non-barrier persist via pluggable adapter roundtrips cleanly with zero forbidden keys.
        (let [store (atom {})
              adapter {:save! (fn [k bytes] (swap! store assoc k bytes))
                       :load (fn [k] (get @store k))}
              bsh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
                                                       :persist-adapter adapter})
-             rt (bip048-rt/create-runtime {:epoch 700 :voted-epochs #{699}} bsh)]
-         (bip048-rt/enqueue-events!
-          rt
-          [{:op :vote/propose
-            :ingress :shell
-            :genesis-cid w2-sample-genesis-cid
-            :epoch 701
-            :block-hash "blk-701"
-            :stream-id "bft-mesh"
-            :vote-envelope {:type :streamlet/vote :epoch 701 :block-hash "blk-701"}}])
-         (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
-         (let [restored (browser-shell/load-durable-state bsh)
-               rt2 (bip048-rt/create-runtime restored bsh)]
-           (is (= #{699 701} (set (:voted-epochs restored))))
-           (is (empty? (schema/find-forbidden-persist-keys restored)))
-           (bip048-rt/enqueue-events!
-            rt2
-            [{:op :vote/propose
-              :ingress :shell
-              :genesis-cid w2-sample-genesis-cid
-              :epoch 701
-              :block-hash "blk-701-equiv"
-              :stream-id "bft-mesh"
-              :vote-envelope {:type :streamlet/vote :epoch 701 :block-hash "blk-701-equiv"}}])
-           (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
-           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
+             rt (kernel-exec/create-driver {:epoch 700 :voted-epochs #{699}} bsh)]
+         (dispatch-driver-events! rt [(sample-vote-ev 701 "blk-701")])
+         (is (= 0 (count (browser-shell/sent-stream-frames bsh))))
+         (is (= #{699} (set (get-in @(:state-atom rt) [:durable :voted-epochs]))))
+         (is (= 1 (get-in @(:state-atom rt) [:diagnostics :causes :persist-barrier-failed])))
+         (let [enq (atom [])]
+           (fx/exec-effects! bsh (save-root-fx {:epoch 701 :voted-epochs #{699 701}}) #(swap! enq into %))
+           (is (= :persist/saved (:op (first @enq))))
+           (let [restored (browser-shell/load-durable-state bsh)]
+             (is (= #{699 701} (set (:voted-epochs restored))))
+             (is (empty? (schema/find-forbidden-persist-keys restored))))))
 
        (testing "Patch 9 M1: async/Promise :save! adapter fails closed with :async-adapter-unsupported (zero :persist/saved)"
          (let [events (atom [])
@@ -8554,14 +8472,14 @@
                                   :ephemeral {:kernel/generations {["g" :light/command] 3}
                                               :conns {"p1" {:phase :open :generation 1}}}
                                   :diagnostics {:dropped 2 :causes {:stale-generation-ignored 2} :info {}}}
-                      clean-res (bip048-rt/strip-ephemeral-for-disk clean-root)
+                      clean-res (kernel/strip-ephemeral-for-disk clean-root)
                       dirty-durable (if nested?
                                       {:epoch ep :nested {sec-k "secret-val"}}
                                       {:epoch ep sec-k "secret-val"})
                       dirty-root {:durable dirty-durable
                                   :ephemeral {:kernel/generations {}}
                                   :diagnostics {:dropped 0 :causes {} :info {}}}
-                      dirty-res (bip048-rt/strip-ephemeral-for-disk dirty-root)]
+                      dirty-res (kernel/strip-ephemeral-for-disk dirty-root)]
                   (and (:ok? clean-res)
                        (= ep (get-in clean-res [:durable :epoch]))
                        (not (contains? (:durable clean-res) :ephemeral))
@@ -8883,7 +8801,7 @@
                          xs cmds]
                     (if (empty? xs)
                       (let [d (:diagnostics k)
-                            san (bip048-rt/strip-ephemeral-for-disk k)]
+                            san (kernel/strip-ephemeral-for-disk k)]
                         (and (diag-conserved? d)
                              (= (set (keys (:pending m)))
                                 (set (keys (get-in k [:ephemeral :crypto-pending]))))
@@ -9059,10 +8977,10 @@
                        (not-any? #(and (= :fx/diagnose (:fx/type %)) (= :unknown-effect-kind (:code %))) effs)
                        (not-any? #(= :diagnose (:type %)) effs)
                        (zero? (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0)))
-                       (true? (bip048-rt/vote-shaped-command? vote-fx))
-                       (true? (bip048-rt/vote-shaped-command? prop-fx))
-                       (= ep (bip048-rt/vote-command-epoch vote-fx))
-                       (= ep (bip048-rt/vote-command-epoch prop-fx))
+                       (true? (kernel/vote-shaped-command? vote-fx))
+                       (true? (kernel/vote-shaped-command? prop-fx))
+                       (= ep (kernel/vote-command-epoch vote-fx))
+                       (= ep (kernel/vote-command-epoch prop-fx))
                        (true? (core-mesh/is-network-command? vote-fx))
                        (= :receive-vote (:type vote-net))
                        (= pk1 (:sender vote-net))
@@ -9210,8 +9128,8 @@
   "Shared helper verifying single-root `create-runtime` atom identity (`BIP-074A`),
    `step-and-exec!` `:crypto/sign` with `IKeyProvider`, and `:conn/close` lifecycle."
   [sh req-suffix gen-n]
-  (let [live-atom (:state-atom (bip048-rt/create-runtime {} nil {:root-extras {:shell-tag req-suffix}}))
-        rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh {:state-atom live-atom})
+  (let [live-atom (:state-atom (kernel-exec/create-driver {} nil {:root-extras {:shell-tag req-suffix}}))
+        rt (kernel-exec/create-driver {:genesis-cid p1a-genesis-cid} sh {:state-atom live-atom})
         rid (str "cut-" req-suffix)
         step! #(kernel-exec/step-and-exec! (:state-atom rt) kernel/step-one % (kernel-exec/make-shell-exec-handlers sh))
         res (step! {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
@@ -9219,7 +9137,7 @@
                     :payload #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))})
         _ (step! {:op :conn/dial :ingress :shell :genesis-cid p1a-genesis-cid
                   :scope :conn :generation gen-n :peer-id rid})
-        close-res (step! (bip048-rt/conn-close-event @live-atom p1a-genesis-cid rid))
+        close-res (step! (kernel/conn-close-event @live-atom p1a-genesis-cid rid))
         st-end @live-atom
         ep (:ephemeral st-end)]
     (= [true req-suffix false 2 :closed 0 true true true]
@@ -9269,13 +9187,12 @@
   (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
                  gen-n (gen/choose 1 25)]
                 #?(:clj
-                   (let [_ (require 'bitecho.light-node.runtime)
-                         deleted? (every? nil?
-                                          [(ns-resolve 'bitecho.shell.runtime-adapter 'make-platform-shell)
-                                           (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
-                                           (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
-                                           (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
-                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} (sim/create-sim-shell {:key-provider (mem-kp)}))
+                   (let [deleted? (every? nil?
+                                          [(find-ns 'bitecho.shell.runtime-adapter)
+                                           (find-ns 'bitecho.runtime)
+                                           (find-ns 'bitecho.light-node.runtime)
+                                           (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)])
+                         rt (kernel-exec/create-driver {:genesis-cid p1a-genesis-cid} (sim/create-sim-shell {:key-provider (mem-kp)}))
                          noop (constantly {:follow-up-events []})
                          res (kernel-exec/step-and-exec!
                               (:state-atom rt) kernel/step-one
@@ -9315,18 +9232,18 @@
                       diags (atom [])
                       _ (ln-shared/apply-conn-event! :w5a-peer noop (atom (ln-shared/init-conn-state :w5a-peer))
                                                      {:type :dial-started :generation 1} {:on-diagnose! #(swap! diags conj %)})
-                      ka (:state-atom (bip048-rt/create-runtime {:chain {:config {:network-genesis-cid p1a-genesis-cid}}} nil))
+                      ka (:state-atom (kernel-exec/create-driver {:chain {:config {:network-genesis-cid p1a-genesis-cid}}} nil))
                       sent (atom [])
                       exec-res (kernel-exec/step-and-exec!
                                 ka (fn [r0 ev]
-                                     (let [[r1 fx] (bip048-rt/step-validator-root r0 ev {:from-network? true :persist? true})]
+                                     (let [[r1 fx] (kernel/step-validator-root r0 ev {:from-network? true :persist? true})]
                                        [(assoc-in r1 [:ephemeral :pending-vote-barrier :prev] (select-keys r0 [:durable :ephemeral :diagnostics]))
                                         (conj (vec fx) {:fx/type :fx/send :op :send-vote :vote {:epoch 7}})]))
                                 {:type :receive-vote :generation wire-gen :ingress :internal}
                                 {:fx/send #(swap! sent conj %) :fx/emit noop :fx/diagnose noop}
                                 {:max-depth 256
                                  :persist-barrier-fn (constantly {:ok? false :error :disk-fail})
-                                 :on-barrier-rollback! (fn [_] (swap! ka bip048-rt/rollback-pending-vote-barrier))
+                                 :on-barrier-rollback! (fn [_] (swap! ka kernel/rollback-pending-vote-barrier))
                                  :on-diagnose! noop})]
                   (and #?(:clj (check-cas jvm-shell/create-jvm-shell)
                           :cljs (and (check-cas node-shell/create-node-shell) (check-cas browser-shell/create-browser-shell)))

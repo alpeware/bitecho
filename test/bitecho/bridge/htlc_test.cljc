@@ -4,9 +4,7 @@
    - HTLC lock/claim/refund timelock boundaries, duplicate hashlock, active cap, pruning & conservation model.
    - Domain-bound signed quotes, atomic `:bridge/swap` kernel conservation, two-domain HTLC trace,
      anti-spoof `:bridge/config`, zero-secret persistence, and single-reducer generation fencing."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
-            [bitecho.bridge.fx :as fx]
+  (:require [bitecho.basalt.core :as basalt]            [bitecho.bech32m :as bech32m]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -14,7 +12,6 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
-            [bitecho.state.root :as state-root]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -64,7 +61,7 @@
                      :expiry-epoch 150
                      :fee-bps 100}
                     overrides)
-        sig (basalt/bytes->hex (crypto/sign-canonical (:private kp) (fx/quote-signing-tuple base)))]
+        sig (basalt/bytes->hex (crypto/sign-canonical (:private kp) (kernel/quote-signing-tuple base)))]
     (assoc base :signature sig)))
 
 (defn- total-fx-supply [ledger asset-id]
@@ -84,9 +81,9 @@
   prop-bridge-fx-convert-amount-oracle #?(:clj 2000 :cljs 100)
   (prop/for-all
    [in-amt (gen/one-of [(gen/choose 1 1000000) (gen/choose 1000000000000 receipt/max-safe-integer)])
-    rate-num (gen/one-of [(gen/choose 1 10000) (gen/choose 1 fx/max-rate-component)])
-    rate-den (gen/one-of [(gen/choose 1 10000) (gen/choose 1 fx/max-rate-component)])]
-   (let [res (fx/convert-amount in-amt rate-num rate-den)]
+    rate-num (gen/one-of [(gen/choose 1 10000) (gen/choose 1 kernel/max-rate-component)])
+    rate-den (gen/one-of [(gen/choose 1 10000) (gen/choose 1 kernel/max-rate-component)])]
+   (let [res (kernel/convert-amount in-amt rate-num rate-den)]
      #?(:clj
         (let [exact (.divide (.multiply (biginteger in-amt) (biginteger rate-num)) (biginteger rate-den))
               max-bi (biginteger receipt/max-safe-integer)]
@@ -132,7 +129,7 @@
     rate-num (gen/choose 1 20)
     rate-den (gen/choose 1 20)
     fee-bps (gen/choose 0 500)]
-   (let [conv (fx/convert-amount in-amt rate-num rate-den)]
+   (let [conv (kernel/convert-amount in-amt rate-num rate-den)]
      (if-not (:ok? conv)
        true
        (let [maker-kp (make-kp)
@@ -145,7 +142,7 @@
                                             :expiry-epoch 200 :fee-bps fee-bps})
              init-echo 20000
              init-tok (+ out-gross 5000)
-             k0 (kernel/init-kernel-state {:bridge/fx (fx/init-fx-ledger {:balances {[taker :ECHO] init-echo [maker token-asset] init-tok}})})
+             k0 (kernel/init-kernel-state {:bridge/fx (kernel/init-fx-ledger {:balances {[taker :ECHO] init-echo [maker token-asset] init-tok}})})
              swap-ev {:op :bridge/swap :genesis-cid genesis-cid :quote q :taker taker :in-amt in-amt :min-out-amt 1
                       :network-uri net-uri :subnet-id sub-id :current-epoch 100 :operator operator-pk :subnet-treasury treasury-pk}
              [k-no-esc fx-no-esc] (kernel/step-one k0 swap-ev)
@@ -168,24 +165,24 @@
 
 (deftest bridge-fx-quotes-htlc-boundaries-and-generation-fence-test
   (testing "FX edge regressions (2^50, 2^28, dust, safe-int), fee split & domain-bound signed quotes"
-    (is (= :fx-rate-out-of-range (:error (fx/convert-amount 1000 268435456 1))))
-    (is (= :fx-amount-exceeds-safe-int (:error (fx/convert-amount 1125899906842624 16 1))))
-    (is (= (* 1125899906842624 7) (:out-amt (fx/convert-amount 1125899906842624 7 1))))
-    (is (= :fx-zero-output-rejected (:error (fx/convert-amount 1 1 67108864))))
-    (is (= receipt/max-safe-integer (:out-amt (fx/convert-amount receipt/max-safe-integer 1 1))))
-    (is (= :fx-amount-exceeds-safe-int (:error (fx/convert-amount (inc receipt/max-safe-integer) 1 1))))
-    (let [r-fee (fx/compute-fee-split 100000 500 default-split :ECHO)
+    (is (= :fx-rate-out-of-range (:error (kernel/convert-amount 1000 268435456 1))))
+    (is (= :fx-amount-exceeds-safe-int (:error (kernel/convert-amount 1125899906842624 16 1))))
+    (is (= (* 1125899906842624 7) (:out-amt (kernel/convert-amount 1125899906842624 7 1))))
+    (is (= :fx-zero-output-rejected (:error (kernel/convert-amount 1 1 67108864))))
+    (is (= receipt/max-safe-integer (:out-amt (kernel/convert-amount receipt/max-safe-integer 1 1))))
+    (is (= :fx-amount-exceeds-safe-int (:error (kernel/convert-amount (inc receipt/max-safe-integer) 1 1))))
+    (let [r-fee (kernel/compute-fee-split 100000 500 default-split :ECHO)
           maker (make-kp)
           q (make-signed-quote maker {:quote-id "q-1" :network-uri "devnet.bitecho.org" :subnet-id "bitecho.org/dev" :expiry-epoch 200 :fee-bps 50 :min-amt 100})
           ctx {:network-uri "devnet.bitecho.org" :subnet-id "bitecho.org/dev" :current-epoch 150 :generation 1}]
       (is (= [true 5000 95000 5000] [(:ok? r-fee) (:fee-amt r-fee) (:net-amt r-fee) (+ (:burned r-fee) (:operator-credit r-fee) (:subnet-credit r-fee))]))
-      (is (= :fx-invalid-fee-bps (:error (fx/compute-fee-split 100000 1500 default-split :ECHO))))
-      (is (= 1500 (:out-gross (fx/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} ctx))))
-      (is (= :fx-quote-domain-mismatch (:error (fx/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} (assoc ctx :subnet-id "bitecho.org/other")))))
-      (is (= :fx-quote-expired (:error (fx/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} (assoc ctx :current-epoch 201)))))
-      (is (= :fx-slippage-exceeded (:error (fx/evaluate-quote q {:in-amt 1000 :min-out-amt 1501} ctx))))
-      (is (= :fx-same-asset-rejected (:error (fx/evaluate-quote (assoc q :asset-out :ECHO) {:in-amt 1000 :min-out-amt 1} ctx))))
-      (is (= :fx-amount-out-of-bounds (:error (fx/evaluate-quote q {:in-amt 50 :min-out-amt 1} ctx))))))
+      (is (= :fx-invalid-fee-bps (:error (kernel/compute-fee-split 100000 1500 default-split :ECHO))))
+      (is (= 1500 (:out-gross (kernel/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} ctx))))
+      (is (= :fx-quote-domain-mismatch (:error (kernel/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} (assoc ctx :subnet-id "bitecho.org/other")))))
+      (is (= :fx-quote-expired (:error (kernel/evaluate-quote q {:in-amt 1000 :min-out-amt 1400} (assoc ctx :current-epoch 201)))))
+      (is (= :fx-slippage-exceeded (:error (kernel/evaluate-quote q {:in-amt 1000 :min-out-amt 1501} ctx))))
+      (is (= :fx-same-asset-rejected (:error (kernel/evaluate-quote (assoc q :asset-out :ECHO) {:in-amt 1000 :min-out-amt 1} ctx))))
+      (is (= :fx-amount-out-of-bounds (:error (kernel/evaluate-quote q {:in-amt 50 :min-out-amt 1} ctx))))))
 
   (testing "HTLC timelocks, exclusive claim/refund boundary, duplicate hashlock, zero-secret persistence & generation fence"
     (is (true? (:ok? (htlc/validate-swap-timelocks {:current-epoch 100 :timelock-out 110 :timelock-in 126}))))
@@ -209,7 +206,7 @@
       (is (= 300 (get-in (:ledger r-claim-ok) [:balances [p-bob :ECHO]])))
       (is (= :htlc-already-settled (:error (htlc/claim-htlc (:ledger r-claim-ok) {:htlc-id "h1" :caller p-bob :preimage pre :current-epoch 49}))))
       (is (= 1000 (get-in (:ledger r-ref-ok) [:balances [p-alice :ECHO]])))
-      (is (contains? state-root/forbidden-persistence-keys :bridge-preimages))
+      (is (contains? kernel/forbidden-persistence-keys :bridge-preimages))
       (is (false? (browser-shell/allowed-persistence-key? :bridge-preimages)))
       (is (false? (browser-shell/allowed-persistence-key? "bridge-preimages")))
       (is (= 2 (:generation c2)))
@@ -270,18 +267,18 @@
           [c4 fx4] (htlc/transition c3 {:type :register-swap :swap-id "s2" :generation 1})
           [c5 fx5] (htlc/transition c4 {:type :bump-generation :authorized? true})
           q-alias (make-signed-quote maker-kp {:quote-id "q-alias-ovf" :rate-num 1 :rate-den 1 :min-amt 10 :max-amt 1000 :expiry-epoch 150 :fee-bps 1000})
-          r-prune (fx/execute-atomic-swap (fx/init-fx-ledger {:balances {[taker :ECHO] 500} :escrow {[maker token-asset] 1000}})
-                                          (make-signed-quote maker-kp {:quote-id "q-prune-1" :expiry-epoch 120})
-                                          {:taker taker :in-amt 100 :min-out-amt 1} ctx)
+          r-prune (kernel/execute-atomic-swap (kernel/init-fx-ledger {:balances {[taker :ECHO] 500} :escrow {[maker token-asset] 1000}})
+                                              (make-signed-quote maker-kp {:quote-id "q-prune-1" :expiry-epoch 120})
+                                              {:taker taker :in-amt 100 :min-out-amt 1} ctx)
           k-cfg (kernel/init-kernel-state {:bridge/config {:current-epoch 200 :network-uri net-uri :subnet-id sub-id :require-authenticated-principal? true}
-                                           :bridge/fx (fx/init-fx-ledger {:balances {[taker :ECHO] 500} :escrow {[maker token-asset] 1000}})})
+                                           :bridge/fx (kernel/init-fx-ledger {:balances {[taker :ECHO] 500} :escrow {[maker token-asset] 1000}})})
           q-exp (make-signed-quote maker-kp {:quote-id "q-spoof-ep" :expiry-epoch 150})]
-      (is (= :fx-rate-out-of-range (:error (fx/evaluate-quote (assoc q-valid :rate-num nil) {:in-amt 20 :min-out-amt 1} ctx))))
-      (is (= :fx-invalid-min-out-amt (:error (fx/evaluate-quote q-valid {:in-amt 20 :min-out-amt nil} ctx))))
-      (is (= :fx-invalid-min-out-amt (:error (fx/evaluate-quote q-valid {:in-amt 20 :min-out-amt -5} ctx))))
-      (is (= :fx-invalid-min-out-amt (:error (fx/evaluate-quote q-valid {:in-amt 20 :min-out-amt "bad"} ctx))))
-      (is (= :fx-quote-domain-mismatch (:error (fx/evaluate-quote (assoc q-valid :network-uri nil :subnet-id nil) {:in-amt 20 :min-out-amt 1} {:network-uri nil :subnet-id nil :current-epoch 100}))))
-      (is (= :fx-quote-ttl-exceeded (:error (fx/evaluate-quote (make-signed-quote maker-kp {:quote-id "q-ttl" :expiry-epoch 500}) {:in-amt 20 :min-out-amt 1} ctx))))
+      (is (= :fx-rate-out-of-range (:error (kernel/evaluate-quote (assoc q-valid :rate-num nil) {:in-amt 20 :min-out-amt 1} ctx))))
+      (is (= :fx-invalid-min-out-amt (:error (kernel/evaluate-quote q-valid {:in-amt 20 :min-out-amt nil} ctx))))
+      (is (= :fx-invalid-min-out-amt (:error (kernel/evaluate-quote q-valid {:in-amt 20 :min-out-amt -5} ctx))))
+      (is (= :fx-invalid-min-out-amt (:error (kernel/evaluate-quote q-valid {:in-amt 20 :min-out-amt "bad"} ctx))))
+      (is (= :fx-quote-domain-mismatch (:error (kernel/evaluate-quote (assoc q-valid :network-uri nil :subnet-id nil) {:in-amt 20 :min-out-amt 1} {:network-uri nil :subnet-id nil :current-epoch 100}))))
+      (is (= :fx-quote-ttl-exceeded (:error (kernel/evaluate-quote (make-signed-quote maker-kp {:quote-id "q-ttl" :expiry-epoch 500}) {:in-amt 20 :min-out-amt 1} ctx))))
       (is (= :htlc-invalid-timelock (:error (htlc/validate-swap-timelocks {:current-epoch 10 :timelock-in 50 :timelock-out 20 :safety-delta-epochs "bad"}))))
       (is (= :htlc-invalid-timelock (:error (htlc/lock-htlc l-ovf {:htlc-id "h-neg" :sender maker :receiver taker :asset-id :ECHO :amount 10 :hashlock h1 :timelock-epoch -5 :current-epoch -10}))))
       (is (= :htlc-balance-overflow (:error (htlc/claim-htlc (:ledger ok-ovf) {:htlc-id "h-ovf" :caller taker :preimage pre1 :current-epoch 15}))))
@@ -293,11 +290,11 @@
       (is (= [:unauthorized-generation-bump :duplicate-bridge-swap :bridge-in-flight-cap-exceeded 2]
              [(:code (first fx1)) (:code (first fx3)) (:code (first fx4)) (:generation c5)]))
       (is (empty? fx5))
-      (is (= :fx-balance-overflow (:error (fx/execute-atomic-swap (fx/init-fx-ledger {:balances {[taker :ECHO] 1000 [taker token-asset] (- receipt/max-safe-integer 92)} :escrow {[maker token-asset] 1000}}) q-alias {:taker taker :in-amt 100 :min-out-amt 1 :operator taker :subnet-treasury taker} ctx))))
-      (is (contains? (:consumed-quotes (fx/prune-consumed-quotes (:ledger r-prune) {:current-epoch 120})) "q-prune-1"))
-      (is (not (contains? (:consumed-quotes (fx/prune-consumed-quotes (:ledger r-prune) {:current-epoch 121})) "q-prune-1")))
-      (is (= 300 (get-in (fx/init-fx-ledger {:balances {[maker :ECHO] 100 [maker-upper :ECHO] 200}}) [:balances [maker :ECHO]])))
-      (is (= 125 (get-in (fx/init-fx-ledger {:escrow {[maker token-asset] 50 [maker-upper token-asset] 75}}) [:escrow [maker token-asset]])))
+      (is (= :fx-balance-overflow (:error (kernel/execute-atomic-swap (kernel/init-fx-ledger {:balances {[taker :ECHO] 1000 [taker token-asset] (- receipt/max-safe-integer 92)} :escrow {[maker token-asset] 1000}}) q-alias {:taker taker :in-amt 100 :min-out-amt 1 :operator taker :subnet-treasury taker} ctx))))
+      (is (contains? (:consumed-quotes (kernel/prune-consumed-quotes (:ledger r-prune) {:current-epoch 120})) "q-prune-1"))
+      (is (not (contains? (:consumed-quotes (kernel/prune-consumed-quotes (:ledger r-prune) {:current-epoch 121})) "q-prune-1")))
+      (is (= 300 (get-in (kernel/init-fx-ledger {:balances {[maker :ECHO] 100 [maker-upper :ECHO] 200}}) [:balances [maker :ECHO]])))
+      (is (= 125 (get-in (kernel/init-fx-ledger {:escrow {[maker token-asset] 50 [maker-upper token-asset] 75}}) [:escrow [maker token-asset]])))
       (is (= 300 (get-in (htlc/init-htlc-ledger {[maker :ECHO] 100 [maker-upper :ECHO] 200}) [:balances [maker :ECHO]])))
       (is (= :fx-quote-expired (:code (first (second (kernel/step-one k-cfg {:op :bridge/swap :genesis-cid genesis-cid :quote q-exp :taker taker :authenticated-principal taker :in-amt 100 :network-uri net-uri :subnet-id sub-id :current-epoch 100 :max-quote-ttl-epochs 999999}))))))
       (is (= :bridge-unauthorized-principal (:code (first (second (kernel/step-one k-cfg {:op :bridge/swap :genesis-cid genesis-cid :quote q-exp :taker taker :authenticated-principal maker :in-amt 100 :network-uri net-uri :subnet-id sub-id :current-epoch 100})))))))))

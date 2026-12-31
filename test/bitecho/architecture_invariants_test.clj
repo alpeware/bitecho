@@ -57,15 +57,15 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 155
-   :max-effect-executors-broad 7
+   :max-mutable-cells 78
+   :max-effect-executors-broad 6
    :max-legacy-effect-shapes 18
-   :max-fx-op-pairs 130
+   :max-fx-op-pairs 128
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 239
-   :max-re-export-aliases 26
-   :max-diag-writes 503
+   :max-dup-names-ge2 235
+   :max-re-export-aliases 20
+   :max-diag-writes 492
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -91,7 +91,7 @@
    :max-core-shell-requires 0
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
-   :max-core-io-calls 747
+   :max-core-io-calls 736
    :min-type-table-field-readers 6
    :max-admission-stacks 4
    :max-quorum-counters-outside-verify-threshold 0
@@ -100,7 +100,7 @@
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
    ;; BIP-081 W1 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 265271
+   :max-relocation-neutral-p4-sexprs 263125
    :max-fx-host-families 9
    :max-fx-ops-per-family 29
    :max-registered-topics 10
@@ -112,7 +112,7 @@
    :min-reachable-callers-admit 16
    :min-reachable-callers-authorized 2
    :min-reachable-callers-verify-threshold 22
-   :min-reachable-callers-prove 96
+   :min-reachable-callers-prove 94
    :min-reachable-callers-correlate 3
    :min-reachable-callers-registry 25})
 
@@ -200,7 +200,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-081-W1")
+  "BIP-081-W2")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -316,9 +316,8 @@
    :record->entity-envelope {:ns 'bitecho.index.entity-envelope :names #{"record->entity-envelope"}}
    :principal/prove {:ns 'bitecho.crypto.principal :names #{"prove"}}
    :grant/issue-grant {:ns 'bitecho.core.grant :names #{"issue-grant"}}
-   :create-runtime {:ns 'bitecho.runtime :names #{"create-runtime"}}
-   :step-and-exec! {:ns 'bitecho.shell.driver :names #{"step-and-exec!"}}
-   :transition-persist {:ns 'bitecho.kernel :names #{"transition-persist"}}})
+   :create-runtime {:ns 'bitecho.shell.driver :names #{"create-driver"}}
+   :step-and-exec! {:ns 'bitecho.shell.driver :names #{"step-and-exec!"}}})
 
 (def ^:private dup-allowlist
   #{"transition" "-main" "decode"})
@@ -341,8 +340,7 @@
   #{"src/bitecho/state_machine.cljc"
     "src/bitecho/kernel.cljc"
     "src/bitecho/fx.cljc"
-    "src/bitecho/schema.cljc"
-    "src/bitecho/shell/runtime_adapter.cljc"})
+    "src/bitecho/schema.cljc"})
 
 (defn extended-kernel-pure-file?
   "Returns true iff `path` is in the extended Ratchet v3 pure kernel scope."
@@ -554,30 +552,35 @@
    'AtomicBoolean :atomic-bool 'java.util.concurrent.atomic.AtomicBoolean :atomic-bool})
 
 (defn scan-mutable-cells
-  "Pure scanner counting ALL mutable cell types in `forms`."
+  "Pure scanner counting ALL mutable cell types in `forms` (including `#js {:v ...}` / `box-*`
+   and 1-element `(object-array 1)` / `(make-array ... 1)` mutable boxes)."
   [forms]
   (let [counts (volatile! {:atom 0 :volatile 0 :io-cell 0 :cursor 0
                            :atomic-ref 0 :atomic-long 0 :atomic-bool 0
-                           :alter-var-root 0 :non-interop-set 0 :defonce-dynamic 0})]
+                           :alter-var-root 0 :non-interop-set 0 :defonce-dynamic 0
+                           :js-box 0 :array-box 0})
+        bump! #(vswap! counts update % inc)]
     (doseq [form forms]
       (walk-code
        form
        (fn [x]
-         (when (seq? x)
+         (cond
+           (and (map? x) (:edamame/js-literal (meta x)) (contains? x :v)) (bump! :js-box)
+           (seq? x)
            (let [hd (first x)
                  hd-name (when (symbol? hd) (name hd))
                  ak (or (atomic-ctor->k hd) (when (= 'new hd) (atomic-new->k (second x))))]
              (cond
-               (= 'atom hd) (vswap! counts update :atom inc)
-               (= 'volatile! hd) (vswap! counts update :volatile inc)
-               (= "make-io-cell" hd-name) (vswap! counts update :io-cell inc)
-               (and hd-name (or (= "root-path-cursor" hd-name) (re-find #"-atom-cursor!?$" hd-name)))
-               (vswap! counts update :cursor inc)
-               ak (vswap! counts update ak inc)
-               (#{"alter-var-root" "alter-var-root!"} hd-name) (vswap! counts update :alter-var-root inc)
-               (and (= 'set! hd) (symbol? (second x))) (vswap! counts update :non-interop-set inc)
-               (and (= 'defonce hd) (symbol? (second x)) (true? (:dynamic (meta (second x)))))
-               (vswap! counts update :defonce-dynamic inc)))))))
+               (= 'atom hd) (bump! :atom)
+               (= 'volatile! hd) (bump! :volatile)
+               (= "make-io-cell" hd-name) (bump! :io-cell)
+               (and hd-name (or (= "root-path-cursor" hd-name) (re-find #"-atom-cursor!?$" hd-name))) (bump! :cursor)
+               ak (bump! ak)
+               (#{"alter-var-root" "alter-var-root!"} hd-name) (bump! :alter-var-root)
+               (and (= 'set! hd) (symbol? (second x))) (bump! :non-interop-set)
+               (and (= 'defonce hd) (symbol? (second x)) (true? (:dynamic (meta (second x))))) (bump! :defonce-dynamic)
+               (and hd-name (#{"box-get" "box-set!" "box-upd!" "box-cas!" "box-swap-prev!"} hd-name)) (bump! :js-box)
+               (or (and (= 'object-array hd) (= 1 (second x))) (and (= 'make-array hd) (= 1 (last x)))) (bump! :array-box)))))))
     (let [m @counts]
       (assoc m :total (reduce + 0 (vals m))))))
 
@@ -1361,13 +1364,16 @@
      :unhandled-ops unhandled}))
 
 (defn compute-light-node-lifecycle-coverage
-  "BIP-067 Wave 1 (Vector 2356): Verifies every `(:fx/type, :op)` pair emitted by
-   `runtime_adapter.cljc` (`transition-shell-lifecycle`) is handled by `light_node_shared.cljc`
+  "BIP-067 Wave 1 / BIP-081 W2: Verifies every `(:fx/type, :op)` pair emitted by
+   `transition-shell-lifecycle` in `driver.cljc` is handled by `light_node_shared.cljc`
    (specifically inside `make-light-node-conn-handlers` / `apply-conn-event!`)."
   ([]
-   (compute-light-node-lifecycle-coverage
-    (ratchet/read-parsed-forms "src/bitecho/shell/runtime_adapter.cljc")
-    (ratchet/read-parsed-forms "src/bitecho/shell/light_node_shared.cljc")))
+   (let [driver-forms (ratchet/read-parsed-forms "src/bitecho/shell/driver.cljc")
+         lc-defs (->> (expand-top-level-defs driver-forms)
+                      (filter #(= "transition-shell-lifecycle" (name (second %)))))]
+     (compute-light-node-lifecycle-coverage
+      lc-defs
+      (ratchet/read-parsed-forms "src/bitecho/shell/light_node_shared.cljc"))))
   ([adapter-forms light-shared-forms]
    (let [emitted (extract-emitted-fx-pairs adapter-forms)
          handler-defs (->> (expand-top-level-defs light-shared-forms)
@@ -1864,18 +1870,20 @@
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
 ;; =============================================================================
 
+(defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
+
 (def ^:private gen-var-ident
   (gen/fmap #(str "v-" %) (gen/not-empty gen/string-alphanumeric)))
 
-(defspec ^{:fast true :doc "Ratchet v3 mutable-cells scanner catches alter-var-root, non-interop set!, defonce ^:dynamic, and ignores JS property interop set!."}
+(defspec ^{:fast true :doc "Ratchet v3 mutable-cells scanner catches alter-var-root, non-interop set!, defonce ^:dynamic, #js {:v ...}/box-*, (object-array 1)/(make-array ... 1), and ignores JS property interop set!."}
   prop-mutable-cells-catches-alter-var-root-and-set 50
   (prop/for-all [vname gen-var-ident prop-name gen-var-ident]
                 (let [res (scan-mutable-cells
-                           (e/parse-string-all
+                           (parse-src
                             (str "(defonce ^:dynamic *" vname "* nil)\n(alter-var-root #'*" vname "* (constantly 1))\n"
-                                 "(set! *" vname "* 2)\n(set! (.-" prop-name " obj) 3)\n(def c (make-io-cell 0))")
-                            ratchet/parse-opts))]
-                  (= [1 1 1 1 4] (mapv res [:defonce-dynamic :alter-var-root :non-interop-set :io-cell :total])))))
+                                 "(set! *" vname "* 2)\n(set! (.-" prop-name " obj) 3)\n(def c (make-io-cell 0))\n"
+                                 "(def b #js {:v 0}) (box-set! b 1) (def a1 (object-array 1)) (def a2 (make-array Object 1))")))]
+                  (= [1 1 1 1 2 2 8] (mapv res [:defonce-dynamic :alter-var-root :non-interop-set :io-cell :js-box :array-box :total])))))
 
 (defspec ^{:fast true :doc "Ratchet v3 legacy-effect-shapes scanner catches {:keys [effect]} destructures (C1 pattern), (assoc m :effect ...), and :net-envelopes."}
   prop-legacy-effect-shapes-catches-effect-destructure 50
@@ -1883,10 +1891,9 @@
                  val-kw (gen/elements [:write-snapshot :send-vote :broadcast])]
                 (let [res (scan-legacy-effect-shapes
                            "src/bitecho/shell/demo.clj"
-                           (e/parse-string-all
+                           (parse-src
                             (str "(defn handle [{:keys [effect " extra-key "]}] effect)\n"
-                                 "(defn build [m] (assoc m :effect " val-kw " :net-envelopes []))")
-                            ratchet/parse-opts))]
+                                 "(defn build [m] (assoc m :effect " val-kw " :net-envelopes []))")))]
                   (= [1 1 1 3] (mapv res [:effect-destructures :effect-maps-and-assocs :legacy-return-keys :total])))))
 
 (defspec ^{:fast true
@@ -1894,14 +1901,9 @@
   prop-dup-names-ge2-catches-def-lambda 50
   (prop/for-all [fn-name (gen/fmap #(str "helper-" %) (gen/not-empty gen/string-alphanumeric))
                  use-anon? gen/boolean]
-                (let [def-src (if use-anon?
-                                (str "(def ^:private " fn-name " #(+ % 1))")
-                                (str "(def ^:private " fn-name " (fn [x] (+ x 1)))"))
-                      defn-src (str "(defn- " fn-name " [x] (+ x 1))")
-                      r1 (collect-fn-def-names (e/parse-string-all def-src ratchet/parse-opts))
-                      r2 (collect-fn-def-names (e/parse-string-all defn-src ratchet/parse-opts))]
-                  (and (contains? (:fn-names r1) fn-name)
-                       (contains? (:fn-names r2) fn-name)))))
+                (every? #(contains? (:fn-names (collect-fn-def-names (parse-src %))) fn-name)
+                        [(str "(def ^:private " fn-name (if use-anon? " #(+ % 1))" " (fn [x] (+ x 1)))"))
+                         (str "(defn- " fn-name " [x] (+ x 1))")])))
 
 (defspec ^{:fast true
            :doc "Ratchet v3 extended kernel-clock-rng scanner catches Date., Instant/now, System/nanoTime, rand*, random-uuid, Math/random, SecureRandom., and ignores quoted symbols."}
@@ -1915,50 +1917,34 @@
                                            "(Math/random)"
                                            "(SecureRandom.)"
                                            "(crypto/random-bytes 32)"])]
-                (let [clean-src "(defn pure-fn [x] {:quoted '(rand Date.) :explicit-dt (Date. 1735689600000) :v (inc x)})"
-                      dirty-src (str "(defn impure-fn [] " dirty-expr ")")
-                      clean-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc"
-                                                        (e/parse-string-all clean-src ratchet/parse-opts))
-                      dirty-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc"
-                                                        (e/parse-string-all dirty-src ratchet/parse-opts))]
-                  (and (empty? clean-hits)
-                       (= 1 (count dirty-hits))))))
+                (let [clean-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc" (parse-src "(defn pure-fn [x] {:quoted '(rand Date.) :explicit-dt (Date. 1735689600000) :v (inc x)})"))
+                      dirty-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc" (parse-src (str "(defn impure-fn [] " dirty-expr ")")))]
+                  (= [0 1] [(count clean-hits) (count dirty-hits)]))))
 
 (defspec ^{:fast true
            :doc "Ratchet v3 primitive-prod-callers counts qualified calls outside defining ns and ignores calls inside defining ns or unrelated namespaces."}
   prop-primitive-prod-callers-ignores-defining-ns-and-counts-qualified 40
   (prop/for-all [alias-sym (gen/elements ["p" "prin" "principal"])]
-                (let [caller-src (str "(ns bitecho.caller (:require [bitecho.crypto.principal :as " alias-sym "]))\n"
-                                      "(defn f [x] (" alias-sym "/prove x))")
-                      self-src "(ns bitecho.crypto.principal)\n(defn g [x] (bitecho.crypto.principal/prove x))"
-                      other-src "(ns bitecho.other (:require [bitecho.unrelated :as u]))\n(defn h [x] (u/prove x))"
-                      scan-one (fn [s]
-                                 (let [fs (e/parse-string-all s ratchet/parse-opts)
-                                       [ns-s al] (extract-ns-aliases fs)]
-                                   (scan-primitive-callers ns-s al fs target-primitives)))]
-                  (and (= 1 (:principal/prove (scan-one caller-src)))
-                       (= 0 (:principal/prove (scan-one self-src)))
-                       (= 0 (:principal/prove (scan-one other-src)))))))
+                (let [scan-one #(let [fs (parse-src %) [ns-s al] (extract-ns-aliases fs)]
+                                  (:principal/prove (scan-primitive-callers ns-s al fs target-primitives)))]
+                  (= [1 0 0]
+                     (mapv scan-one
+                           [(str "(ns bitecho.caller (:require [bitecho.crypto.principal :as " alias-sym "]))\n(defn f [x] (" alias-sym "/prove x))")
+                            "(ns bitecho.crypto.principal)\n(defn g [x] (bitecho.crypto.principal/prove x))"
+                            "(ns bitecho.other (:require [bitecho.unrelated :as u]))\n(defn h [x] (u/prove x))"])))))
 
 (defspec ^{:fast true
            :doc "Prism 369 Core-to-Shell snapshot coverage detects when a shell drops :write-snapshot or :prune-snapshots."}
   prop-snapshot-effect-coverage-detects-missing-handler 40
   (prop/for-all [include-prune? gen/boolean]
-                (let [core-src "(defn step [] [{:fx/type :fx/persist :op :write-snapshot} {:fx/type :fx/persist :op :prune-snapshots} {:fx/type :fx/diagnose :reason :x}])"
-                      good-shell "(defn run [] {:write-snapshot! identity :prune-snapshots! identity :on-diagnose! identity})"
-                      bad-shell (if include-prune?
-                                  "(defn run [] {:prune-snapshots! identity :on-diagnose! identity})"
-                                  "(defn run [] {:write-snapshot! identity :on-diagnose! identity})")
-                      cov (compute-snapshot-effect-coverage
-                           (e/parse-string-all core-src ratchet/parse-opts)
-                           (e/parse-string-all bad-shell ratchet/parse-opts)
-                           (e/parse-string-all good-shell ratchet/parse-opts))]
-                  (and (empty? (:node-unhandled cov))
-                       (= 1 (count (:jvm-unhandled cov)))
-                       (contains? (:jvm-unhandled cov)
-                                  (if include-prune?
-                                    [:fx/persist :write-snapshot]
-                                    [:fx/persist :prune-snapshots]))))))
+                (let [cov (compute-snapshot-effect-coverage
+                           (parse-src "(defn step [] [{:fx/type :fx/persist :op :write-snapshot} {:fx/type :fx/persist :op :prune-snapshots} {:fx/type :fx/diagnose :reason :x}])")
+                           (parse-src (if include-prune?
+                                        "(defn run [] {:prune-snapshots! identity :on-diagnose! identity})"
+                                        "(defn run [] {:write-snapshot! identity :on-diagnose! identity})"))
+                           (parse-src "(defn run [] {:write-snapshot! identity :prune-snapshots! identity :on-diagnose! identity})"))]
+                  (= [#{} #{[:fx/persist (if include-prune? :write-snapshot :prune-snapshots)]}]
+                     [(:node-unhandled cov) (:jvm-unhandled cov)]))))
 
 (defspec ^{:fast true
            :doc "BIP-061 Wave 2A: Zero :any fields remain anywhere in schema/verb-registry (both :req and :opt)."}
@@ -1977,7 +1963,7 @@
                              (str "(" op " st [" k " :ch] 1)")
                              (str "(" op " st " k " {})"))
                       src (str "(defn mutate [st] " expr ")")
-                      forms (e/parse-string-all src ratchet/parse-opts)
+                      forms (parse-src src)
                       bypass-hits (scan-payment-hwm-writer-bypasses "src/bitecho/transport/rpc.cljc" forms)
                       pipeline-hits (scan-payment-hwm-writer-bypasses "src/bitecho/rpc/pipeline.cljc" forms)]
                   (and (= [["src/bitecho/transport/rpc.cljc" "mutate" k]] bypass-hits)
@@ -1996,8 +1982,8 @@
                                      "(def tbl {:tbl-op identity})\n"
                                      "(defn c [fx] (condp = (:op fx) :condp-op :ok nil))\n"
                                      "(defmethod dm :dm-op [fx] fx)")
-                      emitted-pairs (extract-emitted-fx-pairs (e/parse-string-all emitted-src ratchet/parse-opts))
-                      shell-kws (extract-handled-fx-keywords (e/parse-string-all shell-src ratchet/parse-opts))
+                      emitted-pairs (extract-emitted-fx-pairs (parse-src emitted-src))
+                      shell-kws (extract-handled-fx-keywords (parse-src shell-src))
                       cov (compute-full-fx-emitter-consumer-coverage emitted-pairs shell-kws)]
                   (and (contains? (:unhandled-ops cov) [fx-family synth-op])
                        (contains? (:unregistered-types cov) :fx/bogus)
@@ -2008,7 +1994,7 @@
   prop-raw-peer-mesh-send-scanner-catches-non-v2-send 40
   (prop/for-all [path (gen/elements ["src/bitecho/full_node_main.cljs" "src/bitecho/shell/mesh.clj" "src/bitecho/shell/server_shared.cljc"])
                  msg-type (gen/elements [:keepalive :peer-chain-state-query :artifact-blob-chunk-req :vote])]
-                (let [scan #(count (scan-raw-peer-mesh-sends path (e/parse-string-all % ratchet/parse-opts)))]
+                (let [scan #(count (scan-raw-peer-mesh-sends path (parse-src %)))]
                   (= [1 1 0 0]
                      (mapv scan
                            [(str "(defn send-bad! [peer-node cid] (api/send! peer-node (fressian/encode-wire {:type " msg-type "}) cid))")
@@ -2025,7 +2011,7 @@
                                                         ["src/bitecho/core/grant.cljc" :cap-ech]
                                                         ["src/bitecho/index/tracker.cljc" :gap]
                                                         ["src/bitecho/host/core.cljc" :os]])]
-                (let [scan #(:legacy-kind-maps (scan-legacy-effect-shapes %1 (e/parse-string-all %2 ratchet/parse-opts)))
+                (let [scan #(:legacy-kind-maps (scan-legacy-effect-shapes %1 (parse-src %2)))
                       demo "src/bitecho/shell/demo.clj"
                       dom-src (str "(defn g [] {:kind " domain-kw " :id \"x\"})")]
                   (= [1 1 1 0 0 1]
@@ -2039,7 +2025,7 @@
 (defspec ^{:fast true :doc "BIP-068 Wave 2B: Legacy return-key scanner catches :net-envelopes/:stdout-events and {:state :response} while allowing :fx/* and data structs."}
   prop-legacy-return-keys-distinguishes-effect-maps-from-data-structs 50
   (prop/for-all [k (gen/elements [:net-envelopes :stdout-events])]
-                (let [scan #(:legacy-return-keys (scan-legacy-effect-shapes "src/bitecho/demo.cljc" (e/parse-string-all % ratchet/parse-opts)))]
+                (let [scan #(:legacy-return-keys (scan-legacy-effect-shapes "src/bitecho/demo.cljc" (parse-src %)))]
                   (= [1 1 0 0]
                      (mapv scan [(str "(defn f [] {" k " []})")
                                  "(defn step [st] {:state st :response {:ok true}})"
@@ -2049,7 +2035,7 @@
 (defspec ^{:fast true :doc "BIP-068 Wave 2B: Broad effect executor scanner catches custom loops and non-delegating executors while ignoring pure folds."}
   prop-broad-effect-executor-catches-custom-loops-and-ignores-pure-folds 40
   (prop/for-all [fx-tag (gen/elements [:fx/type :op])]
-                (let [chk #(broad-effect-executor-def? (first (e/parse-string-all % ratchet/parse-opts)))]
+                (let [chk #(broad-effect-executor-def? (first (parse-src %)))]
                   (= [true true false false]
                      (mapv chk [(str "(defn run-custom! [effects] (doseq [eff effects] (case (" fx-tag " eff) :a (do-a!) nil)))")
                                 "(defn execute-custom-effects! [effects] (run! println effects))"
@@ -2068,7 +2054,7 @@
                             (str "(ns bitecho.demo (:require #?(:cljs [" sh-ns " :as s])))")
                             (str "(ns bitecho.demo (:require #?@(:cljs [[" sh-ns " :as s]])))")
                             (str "(ns bitecho.demo #?@(:clj [(:require [" sh-ns " :as s])]))")]
-                      scan #(collect-core-shell-requires %1 (e/parse-string-all %2 ratchet/parse-opts))
+                      scan #(collect-core-shell-requires %1 (parse-src %2))
                       exp [[core-path (symbol sh-ns)]]]
                   (and (every? #(= exp (scan core-path %)) srcs)
                        (empty? (scan core-path "(ns bitecho.demo (:require [bitecho.schema :as schema]))"))
@@ -2079,36 +2065,37 @@
   (prop/for-all [k (gen/elements [:max-mutable-cells :max-core-io-calls :max-dup-names-ge2])
                  base (gen/choose 1 100)
                  bump (gen/choose 1 20)]
-                (let [prev {k base :min-type-table-field-readers 3}
-                      bumped {k (+ base bump) :min-type-table-field-readers 3}
-                      cnt #(count (verify-ceiling-monotonicity prev %1 %2 "BIP-081-W1"))]
+                (let [hi (+ base bump)
+                      prev {k base :min-type-table-field-readers 3}
+                      bumped {k hi :min-type-table-field-readers 3}
+                      cnt #(count (verify-ceiling-monotonicity prev %1 %2 "BIP-081-W1"))
+                      ex #(cnt bumped {k %})]
                   (= [1 1 1 1 1 1 1 1 1 0 0]
                      [(cnt bumped {})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "   "}})
-                      (cnt bumped {k {:from base :to (+ base bump) :expires-bip "BIP-081-W2" :reason "no ticket id"}})
-                      (cnt bumped {k {:bip "BIP-081" :expires-bip "BIP-081-W2" :reason "missing from/to"}})
-                      (cnt bumped {k {:from (dec base) :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong from"}})
-                      (cnt bumped {k {:from base :to (+ base bump 1) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong to"}})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :reason "missing expires-bip"}})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W1" :reason "expired entry"}})
+                      (ex {:from base :to hi :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "   "})
+                      (ex {:from base :to hi :expires-bip "BIP-081-W2" :reason "no ticket id"})
+                      (ex {:bip "BIP-081" :expires-bip "BIP-081-W2" :reason "missing from/to"})
+                      (ex {:from (dec base) :to hi :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong from"})
+                      (ex {:from base :to (inc hi) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong to"})
+                      (ex {:from base :to hi :bip "BIP-081" :reason "missing expires-bip"})
+                      (ex {:from base :to hi :bip "BIP-081" :expires-bip "BIP-081-W1" :reason "expired entry"})
                       (cnt {k base :min-type-table-field-readers 2} {})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "Truthful re-baseline"}})
+                      (ex {:from base :to hi :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "Truthful re-baseline"})
                       (cnt {k (dec base) :min-type-table-field-readers 4} {})]))))
 
 (defspec ^{:fast true :doc "BIP-073: Behavioral reachability rejects discarded (env2/advance-hop ...) calls and surfaces duplicate create-runtime roots."}
   prop-behavioral-reachability-and-duplicate-shell-roots 40
   (prop/for-all [alias-sym (gen/elements ["env2" "e2"])]
-                (let [parse #(e/parse-string-all % ratchet/parse-opts)
-                      scan-p (fn [s] (let [fs (parse s) [ns-s al] (extract-ns-aliases fs)]
+                (let [scan-p (fn [s] (let [fs (parse-src s) [ns-s al] (extract-ns-aliases fs)]
                                        (:advance-hop (scan-primitive-callers ns-s al fs target-primitives))))
                       hdr (str "(ns bitecho.caller (:require [bitecho.rpc.envelope-v2 :as " alias-sym "]))\n")
-                      dup? #(:duplicate-shell-state-root? (analyze-v3-file "src/bitecho/shell/demo.clj" (parse %)))]
+                      dup? #(:duplicate-shell-state-root? (analyze-v3-file "src/bitecho/shell/demo.clj" (parse-src %)))]
                   (= [0 0 1 true false]
                      [(scan-p (str hdr "(defn f [e] (do (" alias-sym "/advance-hop e) :ok))"))
                       (scan-p (str hdr "(defn f [e] (let [_ (" alias-sym "/advance-hop e)] :ok))"))
                       (scan-p (str hdr "(defn f [e] (let [e' (" alias-sym "/advance-hop e)] e'))"))
-                      (dup? "(ns bitecho.shell.demo (:require [bitecho.runtime :as rt]))\n(def a (atom {}))\n(defn run [s sh] (rt/create-runtime s sh))")
-                      (dup? "(ns bitecho.shell.demo (:require [bitecho.runtime :as rt]))\n(defn run [s sh] (rt/create-runtime s sh))")]))))
+                      (dup? "(ns bitecho.shell.demo (:require [bitecho.shell.driver :as drv]))\n(def a (atom {}))\n(defn run [s sh] (drv/create-driver s sh))")
+                      (dup? "(ns bitecho.shell.demo (:require [bitecho.shell.driver :as drv]))\n(defn run [s sh] (drv/create-driver s sh))")]))))
 
 (defspec ^{:fast true
            :doc "BIP-073: All 6 hardened false-zero blind-spot scanners trip on seeded synthetic violations."}
@@ -2116,39 +2103,33 @@
   (prop/for-all [ptr-k (gen/elements [:capabilities :artifact-tombstones :record-table :read-index])
                  leg-k (gen/elements [:legacy-adapter? :allow-issuer-equals-subject? :ignore-not-before? :allow-missing-clock?])
                  dec-expr (gen/elements ["(try-m fressian/decode)" "(fressian/decode-canonical b)" "(edn/read-string s)"])]
-                (let [a (fn [p s] (analyze-v3-file p (e/parse-string-all s ratchet/parse-opts)))
-                      r-ptr (a "src/bitecho/core/demo.cljc" (str "(defn w [st] (swap! st assoc " ptr-k " {}))"))
-                      r-cell (a "src/bitecho/economy/demo.cljc" "(defn c [st] (let [cut? (= :active-cutover (resolve-cell-mode st))] (:escrows st)))")
-                      r-dec (a "src/bitecho/core/demo.cljc" (str "(defn d [b s] (do " dec-expr " (try-m fressian/decode-local-persistence-wire)))"))
-                      r-v2p (a "src/bitecho/transport/demo.cljc" "(defn p [e] (case (:t e) :rpc/call {:bitecho/type :rpc-req} nil))")
-                      r-drop (a "src/bitecho/core/demo.cljc" "(defn dr [st] (let [[s1 _] (apply-op st) r (transition-x s1)] (update (first (transition-y (:state r))) :_tmp inc)))")
-                      r-leg (a "src/bitecho/core/demo.cljc" (str "(defn lg [] {" leg-k " true})"))]
-                  (and (pos? (:pointer-table-writers r-ptr))
-                       (>= (:cell-legacy-branches r-cell) 2)
-                       (pos? (:unbounded-wire-decodes r-dec))
-                       (pos? (:v1-fallback-decodes r-dec))
-                       (>= (:v2-projection-sites r-v2p) 2)
-                       (>= (:dropped-effect-calls r-drop) 3)
-                       (pos? (:underscore-state-keys r-drop))
-                       (pos? (:legacy-adapter-bypass r-leg))))))
+                (let [a #(analyze-v3-file (str "src/bitecho/" %1 "/demo.cljc") (parse-src %2))
+                      r-drop (a "core" "(defn dr [st] (let [[s1 _] (apply-op st) r (transition-x s1)] (update (first (transition-y (:state r))) :_tmp inc)))")
+                      r-dec (a "core" (str "(defn d [b s] (do " dec-expr " (try-m fressian/decode-local-persistence-wire)))"))]
+                  (and (every? pos? [(:pointer-table-writers (a "core" (str "(defn w [st] (swap! st assoc " ptr-k " {}))")))
+                                     (:unbounded-wire-decodes r-dec) (:v1-fallback-decodes r-dec)
+                                     (:underscore-state-keys r-drop)
+                                     (:legacy-adapter-bypass (a "core" (str "(defn lg [] {" leg-k " true})")))])
+                       (>= (:cell-legacy-branches (a "economy" "(defn c [st] (let [cut? (= :active-cutover (resolve-cell-mode st))] (:escrows st)))")) 2)
+                       (>= (:v2-projection-sites (a "transport" "(defn p [e] (case (:t e) :rpc/call {:bitecho/type :rpc-req} nil))")) 2)
+                       (>= (:dropped-effect-calls r-drop) 3)))))
 
 (defspec ^{:fast true :doc "BIP-073: Anti-relocation core-io-calls, AtomicLong/AtomicBoolean mutable-cells, and Report #3 invariants trip on seeded violations."}
   prop-core-io-atomics-and-report3-scanners-trip 40
   (prop/for-all [io-expr (gen/elements ["(swap! a inc)" "(reset! a 1)" "@a" "(js/setTimeout f 10)"])
                  bad-op (gen/elements [:conn/closed :unregistered/op])]
-                (let [p #(e/parse-string-all % ratchet/parse-opts)
-                      io-fs (p (str "(defn f [a] " io-expr ")"))
-                      at-res (scan-mutable-cells (p "(def a (AtomicLong. 0)) (def b (AtomicBoolean. true))"))
-                      u-res (analyze-v3-file "src/bitecho/rpc/demo.cljc" (p "(def t \"bitecho-demo-tag-v1\") (defn d [b] (admit-wire-frame b {:verify? false}))"))]
+                (let [io-fs (parse-src (str "(defn f [a] " io-expr ")"))
+                      at-res (scan-mutable-cells (parse-src "(def a (AtomicLong. 0)) (def b (AtomicBoolean. true))"))
+                      u-res (analyze-v3-file "src/bitecho/rpc/demo.cljc" (parse-src "(def t \"bitecho-demo-tag-v1\") (defn d [b] (admit-wire-frame b {:verify? false}))"))]
                   (= [1 0 1 1 [["src/bitecho/node_main.cljs" bad-op]] #{:rate}
                       [["src/bitecho/streamlet/demo.cljc" "verify-custom-quorum"]]
                       [["src/bitecho/rpc/demo.cljc" :verify?-false]] #{"bitecho-demo-tag-v1"}]
                      [(count (scan-core-io-calls "src/bitecho/core/demo.cljc" io-fs))
                       (count (scan-core-io-calls "src/bitecho/shell/demo.clj" io-fs))
                       (:atomic-long at-res) (:atomic-bool at-res)
-                      (scan-unregistered-verb-calls "src/bitecho/node_main.cljs" (p (str "(step! {:op " bad-op "}) (step! {:op :persist/saved})")))
-                      (scan-type-table-field-readers (p "(def envelope-v2-type-table {:window 1 :rate 2}) (defn f [s] (:rate s))"))
-                      (scan-quorum-counters "src/bitecho/streamlet/demo.cljc" (p "(defn verify-custom-quorum [s] (count s))"))
+                      (scan-unregistered-verb-calls "src/bitecho/node_main.cljs" (parse-src (str "(step! {:op " bad-op "}) (step! {:op :persist/saved})")))
+                      (scan-type-table-field-readers (parse-src "(def envelope-v2-type-table {:window 1 :rate 2}) (defn f [s] (:rate s))"))
+                      (scan-quorum-counters "src/bitecho/streamlet/demo.cljc" (parse-src "(defn verify-custom-quorum [s] (count s))"))
                       (:unverified-order-calls u-res) (:distinct-domain-tags u-res)]))))
 
 (defspec ^{:fast true
@@ -2200,25 +2181,21 @@
            :doc "BIP-081 §4.2/§4.8/§4.9: Relocation-neutral P4 host-interop scanner, shim sunset registry audit, and bespoke-admission scanner trip on seeded violations."}
   prop-bip081-w1-ratchet-v32-scanners-anti-gaming 40
   (prop/for-all [nm (gen/elements ["foo" "bar" "baz"])]
-                (let [p #(e/parse-string-all % ratchet/parse-opts)
-                      shim-fn (str "legacy-" nm)
+                (let [shim-fn (str "legacy-" nm)
                       admit-fn (str "admit-" nm)
-                      shim-forms (p (str "(ns bitecho.demo)\n(defn " shim-fn " [x] x)"))
-                      admit-forms (p (str "(ns bitecho.demo)\n(defn " admit-fn " [s r] [s true []])"))
+                      shim-forms (parse-src (str "(ns bitecho.demo)\n(defn " shim-fn " [x] x)"))
+                      admit-forms (parse-src (str "(ns bitecho.demo)\n(defn " admit-fn " [s r] [s true []])"))
                       sh-hits (scan-shim-defs 'bitecho.demo shim-forms)
                       ad-hits (scan-bespoke-admission-impls 'bitecho.demo admit-forms)
-                      unreg (audit-shim-sunset-registry sh-hits [] "BIP-081-W1")
-                      overdue (audit-shim-sunset-registry sh-hits [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W1"}] "BIP-081-W1")
-                      ok-reg (audit-shim-sunset-registry sh-hits [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W4"}] "BIP-081-W1")]
-                  (and (true? (file-has-host-interop-or-handles? (p "(defn f [] (js/Date.now))")))
-                       (true? (file-has-host-interop-or-handles? (p "(defn f [] (atom {}))")))
-                       (false? (file-has-host-interop-or-handles? (p "(defn f [x] (+ x 1))")))
-                       (= [(str "bitecho.demo/" shim-fn)] sh-hits)
-                       (= [(str "bitecho.demo/" admit-fn)] ad-hits)
-                       (= 1 (count (:unregistered unreg)))
-                       (= 1 (count (:overdue overdue)))
-                       (empty? (:unregistered ok-reg))
-                       (empty? (:overdue ok-reg))))))
+                      au #(audit-shim-sunset-registry sh-hits % "BIP-081-W1")
+                      unreg (au [])
+                      overdue (au [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W1"}])
+                      ok-reg (au [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W4"}])]
+                  (= [[true true false] [(str "bitecho.demo/" shim-fn)] [(str "bitecho.demo/" admit-fn)] 1 1 [] []]
+                     [(mapv #(file-has-host-interop-or-handles? (parse-src %))
+                            ["(defn f [] (js/Date.now))" "(defn f [] (atom {}))" "(defn f [x] (+ x 1))"])
+                      sh-hits ad-hits (count (:unregistered unreg)) (count (:overdue overdue))
+                      (:unregistered ok-reg) (:overdue ok-reg)]))))
 
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 / v3.1 Architectural Invariants)
@@ -2271,8 +2248,9 @@
                   (str "Δtotal-sexprs (" delta ") exceeded manifest floor (" (:min-delta-total-sexprs manifest) ")")))))))
 
     (testing "BIP-076 §5 Primitive caller floors, C1 runner inclusion & IShell family coverage"
-      ;; Exact current floors: advance-hop=1, envelope-v2-msg-id=1, tree-v1-adapter=1, record->entity-envelope=1, transition-persist=2
-      (doseq [[k fl] {:advance-hop 1 :envelope-v2-msg-id 1 :tree-v1-adapter 1 :record->entity-envelope 1 :transition-persist 2}]
+      ;; Exact current floors: advance-hop=1, envelope-v2-msg-id=1, tree-v1-adapter=1, record->entity-envelope=1
+      ;; (`transition-persist` deleted in BIP-081 W2; single generic SC-4 barrier lives in `driver/fence-effects`).
+      (doseq [[k fl] {:advance-hop 1 :envelope-v2-msg-id 1 :tree-v1-adapter 1 :record->entity-envelope 1}]
         (is (>= (get-in m [:primitive-prod-callers k] 0) fl) (str k " caller floor < " fl)))
       (is (str/includes? (with-open [r (io/reader "test/bitecho/test_runner.clj")] (str/join "\n" (line-seq r))) "bitecho.shell.mesh-test"))
       (is (= 7 (count fx/canonical-effect-families))))

@@ -11,14 +11,14 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
-            [bitecho.schema :as schema]))
+            [bitecho.schema :as schema]
+            [bitecho.storage.app-release :as app-rel]))
 
 (defonce ^:private signer-cache (atom {}))
 
@@ -258,6 +258,7 @@
                 :privkey-bytes (:private-key kp)}
      :pubkey-hex pub-hex
      :principal-id (:principal-id signer)
+     :mldsa65-signer signer
      :privkey-bytes (:private-key kp)}))
 
 (defn make-signed-broadcast-gossip
@@ -312,8 +313,8 @@
   ([auth ptr] (sign-pqc-config-pointer auth ptr false))
   ([{:keys [prov s1 s2 ms-desc ms-pid]} ptr merge-full?]
    (let [full-ptr (assoc ptr :author-pubkey ms-pid)
-         canon (deploy/canonical-config-pointer-map full-ptr)
-         pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+         canon (app-rel/canonical-config-pointer-map full-ptr)
+         pbytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload canon))
          sign-m (fn [s]
                   (:proof (principal/sign-principal-proof
                            {:signer-alg :mldsa65
@@ -368,3 +369,44 @@
         {:ok? (boolean (:ok? send2)) :gateway s2 :result (:result send2) :settlement-receipt (:settlement-receipt send2)
          :effects (into fx1 fx2)})
       {:ok? (boolean (:ok? send1)) :gateway s1 :error (or (:error send1) (:code diag1) :datalog-query-failed) :effects fx1})))
+
+(defn make-witness-fixture
+  "Shared witness committee test fixture for datalog_mode_b_test & telemetry_hydration_test."
+  [{:keys [val-prefix cand-prefix gen-cid subnet-id norm-sub created expires ecid-fn op-fn]}]
+  (let [v-kps (mapv #(make-ed-kp (str val-prefix %)) [1 2 3])
+        [v1 v2 _] v-kps
+        val-pks (mapv :pub-hex v-kps)
+        net-uri "devnet.bitecho.org"
+        ns (or norm-sub subnet-id)
+        batch (mapv (fn [idx]
+                      (let [seed (str cand-prefix idx)
+                            kp (make-ed-kp seed)
+                            ecid (ecid-fn idx)
+                            op-s (op-fn idx seed)
+                            base {:schema "bitecho.witness-candidate/v1" :entity/type :witness/candidate
+                                  :network-uri net-uri :pubkey (:pub-hex kp) :sig-alg :ed25519
+                                  :operator-id (str "op-" op-s) :controller-prefix (str "ctrl-" op-s)
+                                  :bond-proof {:asset :ECHO :amount 10000 :escrow-cid ecid :locked-until-epoch expires}
+                                  :disjoint-from-commercial-operators #{:carrier :relay :indexer}
+                                  :commercial-affiliation :none :registered-epoch created}
+                            esc {:escrow-id ecid :payer (:pub-hex kp) :receiver witness/canonical-witness-slash-sink
+                                 :amount 10000 :deliverable-hash (witness/slash-puzzle-cid)
+                                 :puzzle-hash (witness/slash-puzzle-cid) :created-epoch created
+                                 :expires-epoch expires :status :locked}]
+                        {:kp kp :cand (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base))) :esc esc}))
+                    (range 5))
+        qc1 (make-signed-qc net-uri [v1 v2] 313200)
+        e1 (witness/derive-elected-witness-committee (mapv :cand batch)
+                                                     {:network-uri net-uri :subnet-id ns :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
+        d1 (witness/sign-witness-committee-descriptor
+            {:schema "bitecho.witness-committee-descriptor/v1" :bitecho/type :witness/committee-descriptor
+             :rotation-kind :scheduled-election :network-uri net-uri :network-genesis-cid gen-cid :subnet-id ns
+             :committee-epoch 1 :prev-descriptor-cid nil :epoch-finalized 313200 :qc-hash (:qc-hash qc1)
+             :candidate-pool-cid (:candidate-pool-cid e1) :not-before-epoch 313203 :epoch-effective 313206
+             :valid-from-epoch 313206 :valid-until-epoch 313334 :min-key-epoch 1 :quorum-threshold 4
+             :committee (:committee e1) :ejected-members [] :election-seed (:election-seed e1) :equivocation-proof nil}
+            [v1 v2])]
+    {:v-kps v-kps :val-pks val-pks :gen-cid gen-cid :net-uri net-uri :subnet-id subnet-id :norm-sub ns
+     :escrows (into {} (map (fn [{:keys [esc]}] [(:escrow-id esc) esc]) batch))
+     :kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) batch))
+     :pool1 (mapv :cand batch) :qc1 qc1 :d1 d1}))

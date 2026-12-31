@@ -17,7 +17,7 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
@@ -830,7 +830,7 @@
                :full-node-manifest-cid "not-a-cid"
                :manifest-cid nil}))))))
 
-(defspec ^{:doc "Property: resolve-role-manifest-cid matches deploy/resolve-bundle-manifest-cid across all roles, artifacts nesting, fallbacks, and invalid inputs."}
+(defspec ^{:doc "Property: resolve-role-manifest-cid matches app-rel/resolve-bundle-manifest-cid across all roles, artifacts nesting, fallbacks, and invalid inputs."}
   prop-resolve-role-manifest-cid-parity
   50
   (prop/for-all [role (gen/elements [:light-node :full-node :jvm-jar :browser :unknown nil])
@@ -845,12 +845,12 @@
                       fallback-ptr {:chunk-manifest-cid chunk-cid :manifest-cid generic-cid}
                       bad-ptr (assoc {:manifest-cid generic-cid} rk "bad-cid")]
                   (and (= expected (chunk-const/resolve-role-manifest-cid ptr role))
-                       (= expected (state-root/resolve-bundle-manifest-cid ptr role))
+                       (= expected (app-rel/resolve-bundle-manifest-cid ptr role))
                        (= (str/lower-case chunk-cid) (chunk-const/resolve-role-manifest-cid fallback-ptr role))
-                       (= (str/lower-case chunk-cid) (state-root/resolve-bundle-manifest-cid fallback-ptr role))
+                       (= (str/lower-case chunk-cid) (app-rel/resolve-bundle-manifest-cid fallback-ptr role))
                        (= (str/lower-case generic-cid) (chunk-const/resolve-role-manifest-cid {:manifest-cid generic-cid} role))
                        (nil? (chunk-const/resolve-role-manifest-cid bad-ptr role))
-                       (nil? (state-root/resolve-bundle-manifest-cid bad-ptr role))
+                       (nil? (app-rel/resolve-bundle-manifest-cid bad-ptr role))
                        (nil? (chunk-const/resolve-role-manifest-cid nil role))))))
 
 (defspec ^{:doc "Property: chunk-manifest-v1 <-> tree-v1 roundtrip is lossless and preserves exact BIP-017a manifest-cid."}

@@ -14,7 +14,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -24,10 +23,11 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell.browser :as browser]
@@ -36,8 +36,8 @@
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.updater :as jvm-updater])
-            [bitecho.state.root :as sroot]
             #?(:clj [bitecho.state.root-manifest :as root-manifest])
+            [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
@@ -416,7 +416,7 @@
                         (dissoc :expected-trust-root-digest)
                         (assoc :trusted-root-anchors canon-anchors))
           canon-ctx-dig (assoc-in canon-ctx [:trusted-root-anchors :manifest/sha256]
-                                  (sroot/trusted-root-manifest-digest canon-anchors))
+                                  (witness/trusted-root-manifest-digest canon-anchors))
           r-canon (cap-dl/verify-mode-b-response query response canon-ctx-dig)
           r-sunset (cap-dl/verify-mode-b-response query response (assoc canon-ctx-dig :elapsed-days-since-pin 91))
           forged-tuples-resp (assoc response :tuples [{:cap/id "c1" :cap/price 999999 :source-cid blob-cid}])
@@ -722,8 +722,8 @@
                                              :bundle-cid b1-cid})
           opened-arch (kp/open-keystore-edn (:keystore ks-arch) "test-pass-1")
           loaded-arch (kp/load-archival-keyboxes opened-arch)
-          sanitized-root (sroot/sanitize-state-root-for-persistence
-                          (-> (sroot/init-state-root)
+          sanitized-root (kernel/sanitize-state-root-for-persistence
+                          (-> (status-core/init-state-root)
                               (assoc :archival-keyboxes loaded-arch)
                               (assoc :deks {"k" mk1})
                               (assoc :unsealed-telemetry {:secret 1})))
@@ -1690,7 +1690,7 @@
                        :pubkey (:pub-hex w3)}]}
            :witness-sunset {:policy :whichever-first :max-days 90 :max-epochs 100000}
            :trusted-dac-anchors []}
-        dig (sroot/trusted-root-manifest-digest m)]
+        dig (witness/trusted-root-manifest-digest m)]
     (assoc m :manifest/sha256 dig)))
 
 (defn- make-mode-b-fixture
@@ -1751,12 +1751,12 @@
     (let [w1 (make-kp) w2 (make-kp) w3 (make-kp)
           v1 (make-kp) v2 (make-kp) v3 (make-kp)
           sub (make-sample-anchors w1 w2 w3 v1 v2 v3 9)
-          r-cfg-unpinned (sroot/verify-boot-trusted-root sub {:source :config :has-lkg? true})
-          r-ovr-unpinned (sroot/verify-boot-trusted-root sub {:source :override :has-lkg? false})
-          r-cfg-pinned (sroot/verify-boot-trusted-root sub {:source :config
-                                                            :expected-digest (:manifest/sha256 sub)})
-          r-cfg-dev-flag (sroot/verify-boot-trusted-root sub {:source :config
-                                                              :allow-unpinned-override? true})]
+          r-cfg-unpinned (witness/verify-boot-trusted-root sub {:source :config :has-lkg? true})
+          r-ovr-unpinned (witness/verify-boot-trusted-root sub {:source :override :has-lkg? false})
+          r-cfg-pinned (witness/verify-boot-trusted-root sub {:source :config
+                                                              :expected-digest (:manifest/sha256 sub)})
+          r-cfg-dev-flag (witness/verify-boot-trusted-root sub {:source :config
+                                                                :allow-unpinned-override? true})]
       (is (false? (:ok? r-cfg-unpinned)))
       (is (= :trusted-root-manifest-unavailable (:error r-cfg-unpinned)))
       (is (= :retain-lkg (:lkg-recovery-action r-cfg-unpinned)))
@@ -2251,13 +2251,13 @@
 
   (testing "Pre-W2 missing :mode-b-floors safe seed & non-crash-loop .lkg guard (Prism 51 L1/L2)"
     (let [pre-w2-st {:epoch 10 :diagnostics {}}
-          seeded (sroot/check-floor-release-generation (:mode-b-floors pre-w2-st) 5 {:lkg-recovery? false})
-          rollback-blocked (sroot/plan-non-crash-loop-lkg-fallback
+          seeded (witness/check-floor-release-generation (:mode-b-floors pre-w2-st) 5 {:lkg-recovery? false})
+          rollback-blocked (witness/plan-non-crash-loop-lkg-fallback
                             {:release-generation 5 :pointer-floor 200 :known-head-floors {}}
                             3
                             {:lkg-recovery? false})
-          [_ deploy-fx] (deploy/reduce-light-update-tick
-                         (-> (deploy/init-light-updater-state {:node-id "n1" :current-version "0.23.16"})
+          [_ deploy-fx] (app-rel/reduce-light-update-tick
+                         (-> (app-rel/init-light-updater-state {:node-id "n1" :current-version "0.23.16"})
                              (assoc :phase :health-checking
                                     :generation 1
                                     :persisted-floor-generation 5
@@ -2706,82 +2706,14 @@
                   sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (data/canonical-pointer-signing-payload canon)))]
               [[subnet-id path] (assoc canon :pointer/sig sig)])))))
 
-(defn- make-witness-fixture
-  []
-  (let [v1 (env2-h/make-ed-kp "w2c-val-1")
-        v2 (env2-h/make-ed-kp "w2c-val-2")
-        v3 (env2-h/make-ed-kp "w2c-val-3")
-        val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
-        gen-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        net-uri "devnet.bitecho.org"
-        subnet-id "bitecho.org/Witness-Sub"
-        norm-sub "bitecho.org/witness-sub"
-        batch1 (mapv (fn [idx]
-                       (let [kp (env2-h/make-ed-kp (str "w2c-c1-" idx))
-                             ecid (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "w2c-esc-" idx))))
-                             base {:schema "bitecho.witness-candidate/v1"
-                                   :entity/type :witness/candidate
-                                   :network-uri net-uri
-                                   :pubkey (:pub-hex kp)
-                                   :sig-alg :ed25519
-                                   :operator-id (str "op-" idx)
-                                   :controller-prefix (str "ctrl-" idx)
-                                   :bond-proof {:asset :ECHO :amount 10000 :escrow-cid ecid :locked-until-epoch 314000}
-                                   :disjoint-from-commercial-operators #{:carrier :relay :indexer}
-                                   :commercial-affiliation :none
-                                   :registered-epoch 313000}
-                             cand (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base)))
-                             esc {:escrow-id ecid
-                                  :payer (:pub-hex kp)
-                                  :receiver witness/canonical-witness-slash-sink
-                                  :amount 10000
-                                  :deliverable-hash (witness/slash-puzzle-cid)
-                                  :puzzle-hash (witness/slash-puzzle-cid)
-                                  :created-epoch 313000
-                                  :expires-epoch 314000
-                                  :status :locked}]
-                         {:kp kp :cand cand :esc esc}))
-                     (range 5))
-        escrows (into {} (map (fn [{:keys [esc]}] [(:escrow-id esc) esc]) batch1))
-        kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) batch1))
-        qc1 (env2-h/make-signed-qc [v1 v2] 313200)
-        e1 (witness/derive-elected-witness-committee
-            (mapv :cand batch1)
-            {:network-uri net-uri :subnet-id norm-sub :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
-        d1 (witness/sign-witness-committee-descriptor
-            {:schema "bitecho.witness-committee-descriptor/v1"
-             :bitecho/type :witness/committee-descriptor
-             :rotation-kind :scheduled-election
-             :network-uri net-uri
-             :network-genesis-cid gen-cid
-             :subnet-id norm-sub
-             :committee-epoch 1
-             :prev-descriptor-cid nil
-             :epoch-finalized 313200
-             :qc-hash (:qc-hash qc1)
-             :candidate-pool-cid (:candidate-pool-cid e1)
-             :not-before-epoch 313203
-             :epoch-effective 313206
-             :valid-from-epoch 313206
-             :valid-until-epoch 313334
-             :min-key-epoch 1
-             :quorum-threshold 4
-             :committee (:committee e1)
-             :ejected-members []
-             :election-seed (:election-seed e1)
-             :equivocation-proof nil}
-            [v1 v2])]
-    {:v-kps [v1 v2 v3]
-     :val-pks val-pks
-     :gen-cid gen-cid
-     :net-uri net-uri
-     :subnet-id subnet-id
-     :norm-sub norm-sub
-     :escrows escrows
-     :kps-by-pub kps-by-pub
-     :pool1 (mapv :cand batch1)
-     :qc1 qc1
-     :d1 d1}))
+(defn- make-witness-fixture []
+  (env2-h/make-witness-fixture
+   {:val-prefix "w2c-val-" :cand-prefix "w2c-c1-"
+    :gen-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    :subnet-id "bitecho.org/Witness-Sub" :norm-sub "bitecho.org/witness-sub"
+    :created 313000 :expires 314000
+    :ecid-fn #(str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "w2c-esc-" %))))
+    :op-fn (fn [idx _] idx)}))
 
 (deftest axiom-2684-m1-l1-l2-legacy-query-salt-subnet-test
   (testing "Axiom 2684 L1 pure: missing trusted-socket-addr on unauthenticated request fails closed :missing-trusted-socket-addr"

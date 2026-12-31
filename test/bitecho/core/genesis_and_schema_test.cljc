@@ -27,7 +27,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
-            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -423,92 +423,40 @@
                       (assoc st2 :genesis-custody-supply expected-supply :total-minted 0 :total-burned 0 :sunset-custody-burned 0 :root-unallocated 0)
                       {:hard-cap expected-supply})]
       (is (true? (:ok? res)))
-      ;; Cell maps + bridge/htlc + cell-shadow cleanly zeroed
-      (is (= {} (:vault-spend-dacs st1)))
-      (is (= #{} (:chartered-vaults st1)))
+      (doseq [k [:vault-spend-dacs :cells :cell-nullifiers :rev-by-origin :blocks :block-vote-proofs
+                 :future-votes :validator-set-history :block-votes :epoch-voters :block-depths
+                 :executed-root-depths :receipt-epochs :executed-receipts-by-epoch :treasury
+                 :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint
+                 :voucher-seqs :epoch-participation :attested-participation :frozen-epoch-messages
+                 :frozen-epoch-message-roles :peer-frozen-logs :messages :message-epochs
+                 :epoch-to-messages :epoch-to-message-roles]]
+        (is (= {} (get st1 k))))
+      (doseq [k [:chartered-vaults :settled-escrow-ids :notarized-blocks :finalized-blocks
+                 :executed-finalized-blocks :voted-epochs :known-receipt-ids :executed-receipt-ids
+                 :minted-epochs :settled-voucher-tuples :settled-transcript-pairs]]
+        (is (= #{} (get st1 k))))
+      (doseq [k [:executed-finalized-blocks-order :settled-escrow-order :known-receipt-order
+                 :executed-receipt-order :skipped-custody-allocations :pending-vouchers :failed-vouchers]]
+        (is (= [] (get st1 k))))
+      (doseq [k [:receipt-seq :pruned-notarized-count :pruned-finalized-count :total-minted
+                 :total-burned :mint-dust :unclaimed-mint :sunset-custody-burned :root-unallocated]]
+        (is (zero? (get st1 k))))
+      (doseq [k [:cell-shadow :latest-checkpoint :latest-finalized-block-hash :latest-finalized-block]]
+        (is (nil? (get st1 k))))
       (is (= {:channels {}} (:rollup-ledger st1)))
-      (is (= #{} (:settled-escrow-ids st1)))
-      (is (= {} (:cells st1)))
-      (is (= {} (:cell-nullifiers st1)))
-      (is (= {} (:rev-by-origin st1)))
       (is (= (htlc/init-htlc-ledger) (get-in st1 [:durable :bridge/htlc])))
-      (is (nil? (:cell-shadow st1)))
-      ;; All Gen-1 BFT consensus caches & epoch/FIFO trackers cleanly zeroed (H1 r2)
-      (is (= {} (:blocks st1)))
-      (is (= #{} (:notarized-blocks st1)))
-      (is (= #{} (:finalized-blocks st1)))
-      (is (= #{} (:executed-finalized-blocks st1)))
-      (is (= [] (:executed-finalized-blocks-order st1)))
-      (is (= [] (:settled-escrow-order st1)))
-      (is (= {} (:block-vote-proofs st1)))
-      (is (= {} (:future-votes st1)))
-      (is (nil? (:latest-checkpoint st1)))
-      (is (nil? (:latest-finalized-block-hash st1)))
-      (is (nil? (:latest-finalized-block st1)))
-      (is (= {} (:validator-set-history st1)))
-      (is (= {} (:block-votes st1)))
-      (is (= #{} (:voted-epochs st1)))
-      (is (= {} (:epoch-voters st1)))
-      (is (= {} (:block-depths st1)))
-      (is (= {} (:executed-root-depths st1)))
-      (is (= #{} (:known-receipt-ids st1)))
-      (is (= [] (:known-receipt-order st1)))
-      (is (= #{} (:executed-receipt-ids st1)))
-      (is (= [] (:executed-receipt-order st1)))
-      (is (= {} (:receipt-epochs st1)))
-      (is (= {} (:executed-receipts-by-epoch st1)))
-      (is (= 0 (:receipt-seq st1)))
-      (is (= 0 (:pruned-notarized-count st1)))
-      (is (= 0 (:pruned-finalized-count st1)))
-      ;; All Gen-1 treasury / mint / fee-controller & voucher/gossip epoch windows cleanly reset (H1 r2)
       (is (= -1 (:last-pruned-mint-epoch st1)))
-      (is (= {} (:treasury st1)))
       (is (not (contains? st1 :fee-scale-bps)))
-      (is (= #{} (:minted-epochs st1)))
-      (is (= 0 (:total-minted st1)))
-      (is (= 0 (:total-burned st1)))
-      (is (= 0 (:mint-dust st1)))
-      (is (= 0 (:unclaimed-mint st1)))
-      (is (= 0 (:sunset-custody-burned st1)))
-      (is (= 0 (:root-unallocated st1)))
-      (is (= {} (:epoch-burns st1)))
-      (is (= {} (:epoch-settlement-takes st1)))
-      (is (= {} (:epoch-mint-dust st1)))
-      (is (= {} (:epoch-unclaimed-mint st1)))
-      (is (= [] (:skipped-custody-allocations st1)))
-      (is (= {} (:voucher-seqs st1)))
-      (is (= [] (:pending-vouchers st1)))
-      (is (= #{} (:settled-voucher-tuples st1)))
-      (is (= [] (:failed-vouchers st1)))
-      (is (= {} (:epoch-participation st1)))
-      (is (= {} (:attested-participation st1)))
-      (is (= #{} (:settled-transcript-pairs st1)))
-      (is (= {} (:frozen-epoch-messages st1)))
-      (is (= {} (:frozen-epoch-message-roles st1)))
-      (is (= {} (:peer-frozen-logs st1)))
-      (is (= {} (:messages st1)))
-      (is (= {} (:message-epochs st1)))
-      (is (= {} (:epoch-to-messages st1)))
-      (is (= {} (:epoch-to-message-roles st1)))
-      ;; :network-genesis-cid stamped at BOTH top-level and :config
-      (is (= gen2-cid (:network-genesis-cid st1)))
-      (is (= gen2-cid (get-in st1 [:config :network-genesis-cid])))
-      ;; 100% preserved storage, pointers, audit-log, audit-trail, authorities, validators, other :durable keys
-      (is (= (:storage st0) (:storage st1)))
-      (is (= (:subnet-pointers st0) (:subnet-pointers st1)))
-      (is (= (:audit-log st0) (:audit-log st1)))
+      (is (= gen2-cid (:network-genesis-cid st1) (get-in st1 [:config :network-genesis-cid])))
+      (doseq [k [:storage :subnet-pointers :audit-log :trusted-deploy-authorities :validators]]
+        (is (= (get st0 k) (get st1 k))))
       (is (= (inc (count (:audit-trail st0))) (count (:audit-trail st1))))
-      (is (= (:trusted-deploy-authorities st0) (:trusted-deploy-authorities st1)))
-      (is (= (:validators st0) (:validators st1)))
       (is (= {:keep true} (get-in st1 [:durable :custom-preserved])))
-      ;; Exact 4.2e15 supply conservation with 0 gen-1 lock leakage
       (is (= expected-supply (reduce + 0 (map (comp :balance val) (:ledger st1)))))
       (is (true? (:ok? cons-check)))
       (is (= expected-supply (get-in cons-check [:buckets :liquid])))
-      (is (zero? (get-in cons-check [:buckets :escrow-cells])))
-      (is (zero? (get-in cons-check [:buckets :bounties])))
-      (is (zero? (get-in cons-check [:buckets :vault-cells])))
-      (is (zero? (get-in cons-check [:buckets :rollup-escrows])))
+      (doseq [k [:escrow-cells :bounties :vault-cells :rollup-escrows]]
+        (is (zero? (get-in cons-check [:buckets k]))))
       ;; reserve-genesis-v2-cell-state initializes missing [:durable :bridge/htlc], stamps valid 64-hex, and ignores invalid CID (L2 r2)
       (let [bare (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})
             bad-cid (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid "not-a-valid-64-hex-cid"})]
@@ -2448,17 +2396,7 @@
 ;; Test Helpers
 ;; =============================================================================
 
-(defn- make-test-identity
-  [seed-str]
-  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
-        kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))]
-    {:identity {:pubkey pub-hex
-                :pubkey-hex pub-hex
-                :pubkey-bytes (:public-key kp)
-                :privkey-bytes (:private-key kp)}
-     :pubkey-hex pub-hex
-     :privkey-bytes (:private-key kp)}))
+(def ^:private make-test-identity env2-h/make-relay-identity)
 
 (defn- make-open-session-state
   "Returns {:alice-state :bob-state :alice-id :bob-id :session-id} with an open sealed session."

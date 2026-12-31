@@ -11,14 +11,6 @@
   "Canonical schema keyword for `BIP-057` RPC quotes."
   :bitecho.rpc.quote/v1)
 
-(def supported-settlement-modes
-  "Active Phase 1–2 settlement modes (`:transfer` deferred fail-closed)."
-  #{:burn :escrow})
-
-(def supported-pricing-models
-  "Supported RPC pricing models (`:escrow` Phase 1 constrained to `:flat`)."
-  #{:flat :fuel-ceiling})
-
 ;; =============================================================================
 ;; Native `:datalog-query` Mode B (`100 ECH`/read) Policy & CLI Flags
 ;; =============================================================================

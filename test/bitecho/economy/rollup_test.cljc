@@ -226,85 +226,69 @@
           [p-frz fx-frz] (receipt/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 110 :verified-signers #{w4-s1 w4-s3}} w4-ctx)
           [p-early fx-early] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 141 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
           [p-rearm _] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 142 :verified-signers #{w4-s1 w4-s2}} w4-ctx)]
-      (is (= :shadow (:mode p0)))
-      (is (= 64 (:activation-grace-epochs p0)))
-      (is (= 32 (:min-cooldown-epochs p0)))
-      (is (= p0 p-u1))
-      (is (= :unauthorized-policy-ratchet (:reason (first fx-u1))))
-      (is (= :unauthorized-policy-ratchet (:reason (first fx-u2))))
-      (is (= :unauthorized-policy-ratchet (:reason (first fx-u3))))
-      (is (= :enforce (:mode p1)))
-      (is (= 100 (:activation-epoch p1)))
-      (is (empty? fx1))
-      (is (= 100 (:activation-epoch p-delay)))
-      (is (= :policy-downgrade-rejected (:reason (first fx-delay))))
-      (is (= p1 p-down))
-      (is (= :policy-downgrade-rejected (:reason (first fx-down))))
-      (is (= p1 p-late))
-      (is (= :emergency-freeze-window-expired (:reason (first fx-late))))
-      (is (= :frozen-rollback (:mode p-frz)))
-      (is (= 142 (:rearm-earliest-epoch p-frz)))
-      (is (= :physics-receipt-emergency-freeze (:reason (first fx-frz))))
-      (is (= p-frz p-early))
-      (is (= :rearm-cooldown-active (:reason (first fx-early))))
-      (is (= :enforce (:mode p-rearm)))
-      (is (= 150 (:activation-epoch p-rearm)))
-      (is (= :legacy-receipt-shimmed (:telemetry (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 99 :event {:burn 100}}))))
-      (is (= :missing-physics-receipt (:error (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:burn 100}}))))
-      (is (= :physics-receipt-admitted (:telemetry (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:voucher {:entity/type :economy/voucher :asset-id :ECHO :delta-amt 100}}}))))
-      (is (= :legacy-receipt-shimmed (:telemetry (receipt/evaluate-subnet-payment-admission p-frz {:subnet-mode :overlay :burn-floor 100 :current-epoch 115 :event {:burn 100}}))))
+      (is (= {:mode :shadow :activation-grace-epochs 64 :min-cooldown-epochs 32}
+             (select-keys p0 [:mode :activation-grace-epochs :min-cooldown-epochs])))
+      (is (= [p0 p1 p1 p1 p-frz] [p-u1 p-delay p-down p-late p-early]))
+      (is (= [:unauthorized-policy-ratchet :unauthorized-policy-ratchet :unauthorized-policy-ratchet
+              :policy-downgrade-rejected :policy-downgrade-rejected :emergency-freeze-window-expired
+              :physics-receipt-emergency-freeze :rearm-cooldown-active]
+             (mapv (comp :reason first) [fx-u1 fx-u2 fx-u3 fx-delay fx-down fx-late fx-frz fx-early])))
+      (is (= [:enforce 100 true 100 :frozen-rollback 142 :enforce 150]
+             [(:mode p1) (:activation-epoch p1) (empty? fx1) (:activation-epoch p-delay)
+              (:mode p-frz) (:rearm-earliest-epoch p-frz) (:mode p-rearm) (:activation-epoch p-rearm)]))
+      (doseq [[pol req k exp]
+              [[p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 99 :event {:burn 100}} :telemetry :legacy-receipt-shimmed]
+               [p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:burn 100}} :error :missing-physics-receipt]
+               [p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:voucher {:entity/type :economy/voucher :asset-id :ECHO :delta-amt 100}}} :telemetry :physics-receipt-admitted]
+               [p-frz {:subnet-mode :overlay :burn-floor 100 :current-epoch 115 :event {:burn 100}} :telemetry :legacy-receipt-shimmed]]]
+        (is (= exp (get (receipt/evaluate-subnet-payment-admission pol req) k))))
       ;; Ledger-backed voucher admission rejects unknown escrow & replay
       (let [l0 (:ledger (rollup/lock-dac-escrow (rollup/init-rollup-ledger) {:dac-id "dac-1" :payer p-payer :operator p-op :subnet-id "s/paid" :genesis-cid cid-a :asset-id :ECHO :cap 500 :expiry-epoch 100}))
             valid {:entity/type :economy/voucher :dac-id "dac-1" :payer p-payer :operator p-op :subnet-id "s/paid" :genesis-cid cid-a :asset-id :ECHO :service :storage :seq 1 :cumulative-amt 200}
-            ok-res (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger l0 :split-policy default-split :event {:voucher valid}})
-            bad-res (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger l0 :split-policy default-split :event {:voucher (assoc valid :dac-id "dac-fake")}})
-            replay-res (receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger (:ledger ok-res) :split-policy default-split :event {:voucher valid}})]
-        (is (= :rollup-unknown-escrow (:error bad-res)))
-        (is (true? (:ok? ok-res)))
-        (is (= :physics-receipt-admitted (:telemetry ok-res)))
-        (is (= 200 (:delta-amt ok-res)))
-        (is (= :rollup-voucher-stale (:error replay-res))))))
+            admit #(receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger %1 :split-policy default-split :event {:voucher %2}})
+            ok-res (admit l0 valid)]
+        (is (= [:rollup-unknown-escrow true :physics-receipt-admitted 200 :rollup-voucher-stale]
+               [(:error (admit l0 (assoc valid :dac-id "dac-fake")))
+                (:ok? ok-res) (:telemetry ok-res) (:delta-amt ok-res)
+                (:error (admit (:ledger ok-res) valid))])))))
 
   (testing "Day-zero exemptions, escrow cap/case validation, settlement rejections, wipe resync & refund grace window"
     (doseq [op [:chain-state :faucet-claim :directory-get :register-home-set :discovery :identity-init]]
       (is (true? (rollup/day-zero-exempt? {:op op}))))
-    (is (true? (rollup/day-zero-exempt? {:op :storage-put :asset-id :none :burn-floor 0})))
-    (is (false? (rollup/day-zero-exempt? {:op :storage-put :asset-id :ECHO :burn-floor 100})))
+    (is (= [true false] [(rollup/day-zero-exempt? {:op :storage-put :asset-id :none :burn-floor 0})
+                         (rollup/day-zero-exempt? {:op :storage-put :asset-id :ECHO :burn-floor 100})]))
     (let [l0 (rollup/init-rollup-ledger)
           split {:burn-bps 5000 :operator-bps 4000 :subnet-bps 1000 :treasury-principal p-treasury}
+          s-opts {:split-policy split :min-rollup-amt 10 :current-epoch 101}
           lock-res (rollup/lock-dac-escrow l0 {:dac-id "dac-001" :payer p-payer :operator p-op :subnet-id "bitecho.org/dev" :genesis-cid cid-A :asset-id :ECHO :cap 2000 :expiry-epoch 500 :settlement-grace-epochs 4})
           base-v {:entity/type :economy/voucher :dac-id "dac-001" :payer p-payer :operator p-op :subnet-id "bitecho.org/dev" :genesis-cid cid-a :asset-id :ECHO :service :storage :seq 4 :cumulative-amt 1200 :expiry-epoch 500}
-          s1 (rollup/settle-rollup-voucher (:ledger lock-res) base-v {:split-policy split :min-rollup-amt 10 :current-epoch 100})
+          s1 (rollup/settle-rollup-voucher (:ledger lock-res) base-v (assoc s-opts :current-epoch 100))
           l2 (:ledger s1)
           ch-key (rollup/channel-key base-v)
           anchor (rollup/get-channel-anchor l2 ch-key)
           resynced (rollup/resync-channel-after-wipe anchor {:local-seq 0 :local-cumulative-amt 0})
           next-v (rollup/build-next-voucher base-v resynced 300)
-          s2 (rollup/settle-rollup-voucher l2 next-v {:split-policy split :min-rollup-amt 10 :current-epoch 102})
+          s2 (rollup/settle-rollup-voucher l2 next-v (assoc s-opts :current-epoch 102))
           early-ref (rollup/refund-expired-escrow (:ledger s2) "dac-001" 503)
           ok-ref (rollup/refund-expired-escrow (:ledger s2) "dac-001" 504)]
-      (is (= :invalid-escrow-cap (:error (rollup/lock-dac-escrow l0 {:dac-id "d0" :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap 0 :expiry-epoch 100}))))
-      (is (= :invalid-escrow-cap (:error (rollup/lock-dac-escrow l0 {:dac-id "d1" :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap -5 :expiry-epoch 100}))))
-      (is (= :rollup-amount-exceeds-safe-int (:error (rollup/lock-dac-escrow l0 {:dac-id "d2" :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap (inc receipt/max-safe-integer) :expiry-epoch 100}))))
-      (is (true? (:ok? lock-res)))
-      (is (= cid-a (get-in (:ledger lock-res) [:voucher-channels "dac-001" :genesis-cid])))
-      (is (true? (:ok? s1)))
-      (is (= [1200 600 480 120] [(:delta-amt s1) (:burned s1) (:operator-credit s1) (:subnet-credit s1)]))
-      (is (= {:settled-seq 4 :settled-amt 1200} anchor))
-      (is (= :rollup-asset-mismatch (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 1500 :asset-id [cid-a :TOKEN]) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-subnet-mismatch (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 1500 :subnet-id "other/sub") {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-operator-mismatch (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 1500 :operator p-other-op) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-insufficient-escrow (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 2001) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-below-min-threshold (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 1205) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-voucher-stale (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 4 :cumulative-amt 1500) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= :rollup-voucher-stale (:error (rollup/settle-rollup-voucher l2 (assoc base-v :seq 5 :cumulative-amt 1200) {:split-policy split :min-rollup-amt 10 :current-epoch 101}))))
-      (is (= {:next-voucher-seq 5 :base-cumulative-amt 1200} resynced))
-      (is (= [5 1500 300] [(:seq next-v) (:cumulative-amt next-v) (:delta-amt s2)]))
-      (is (= {:settled-seq 5 :settled-amt 1500} (rollup/get-channel-anchor (:ledger s2) ch-key)))
-      (is (= :escrow-grace-window-active (:error early-ref)))
-      (is (true? (:ok? ok-ref)))
-      (is (= 500 (:refunded-amt ok-ref)))
-      (is (= :ECHO (:asset-id ok-ref))))))
+      (doseq [[did cap err] [["d0" 0 :invalid-escrow-cap] ["d1" -5 :invalid-escrow-cap] ["d2" (inc receipt/max-safe-integer) :rollup-amount-exceeds-safe-int]]]
+        (is (= err (:error (rollup/lock-dac-escrow l0 {:dac-id did :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap cap :expiry-epoch 100})))))
+      (doseq [[patch err] [[{:seq 5 :cumulative-amt 1500 :asset-id [cid-a :TOKEN]} :rollup-asset-mismatch]
+                           [{:seq 5 :cumulative-amt 1500 :subnet-id "other/sub"} :rollup-subnet-mismatch]
+                           [{:seq 5 :cumulative-amt 1500 :operator p-other-op} :rollup-operator-mismatch]
+                           [{:seq 5 :cumulative-amt 2001} :rollup-insufficient-escrow]
+                           [{:seq 5 :cumulative-amt 1205} :rollup-below-min-threshold]
+                           [{:seq 4 :cumulative-amt 1500} :rollup-voucher-stale]
+                           [{:seq 5 :cumulative-amt 1200} :rollup-voucher-stale]]]
+        (is (= err (:error (rollup/settle-rollup-voucher l2 (merge base-v patch) s-opts)))))
+      (is (= [true cid-a true [1200 600 480 120] {:settled-seq 4 :settled-amt 1200}
+              {:next-voucher-seq 5 :base-cumulative-amt 1200} [5 1500 300]
+              {:settled-seq 5 :settled-amt 1500} :escrow-grace-window-active true 500 :ECHO]
+             [(:ok? lock-res) (get-in (:ledger lock-res) [:voucher-channels "dac-001" :genesis-cid])
+              (:ok? s1) [(:delta-amt s1) (:burned s1) (:operator-credit s1) (:subnet-credit s1)]
+              anchor resynced [(:seq next-v) (:cumulative-amt next-v) (:delta-amt s2)]
+              (rollup/get-channel-anchor (:ledger s2) ch-key) (:error early-ref)
+              (:ok? ok-ref) (:refunded-amt ok-ref) (:asset-id ok-ref)])))))
 
 ;; =============================================================================
 ;; 3. SubnetManifest, Physics Storage & Physics Stream Contracts

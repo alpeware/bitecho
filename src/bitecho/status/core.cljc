@@ -1663,3 +1663,324 @@
 
       :else
       [cur (long (or (:bytes cur) 0))])))
+
+;; =============================================================================
+;; State Root, Persistence Sanitizer, Telemetry, Memory Accounting, & Guards
+;; (Consolidated from deleted `bitecho.state.root` in BIP-081 W2)
+;; =============================================================================
+
+(def default-max-waiters
+  "Default global maximum concurrent HTTP long-poll waiters."
+  512)
+
+(def default-max-agent-conns
+  "Default hard cap on active concurrent agent connections."
+  256)
+
+(def default-max-chunk-handlers
+  "Default hard cap on in-flight mesh chunk handlers."
+  256)
+
+(def default-max-ingress-peers
+  "Default hard cap on concurrent light-node ingress peer connections."
+  128)
+
+(def default-max-p2p-peers
+  "Default hard cap on concurrent light-node / browser P2P peer connections."
+  128)
+
+(defn utf8-byte-length
+  "Returns the exact UTF-8 encoded byte length of string `s` across JVM, Node, and Browser
+   (never UTF-16 code-unit count, closing Axiom BIP-028 Phase 1 SMTP flag)."
+  [s]
+  (let [s-str (if (nil? s) "" (str s))]
+    #?(:clj (alength (.getBytes s-str java.nio.charset.StandardCharsets/UTF_8))
+       :cljs (if (exists? js/TextEncoder)
+               (.-length (.encode (js/TextEncoder.) s-str))
+               (.-byteLength (.from js/Buffer s-str "utf8"))))))
+
+(defn defense-sources-registry-spec
+  "BIP-030 §2.1.1 / BIP-028: Canonical 3-question bounded resource-registry spec for
+   `:core/defense` `:sources` tracking table."
+  ([]
+   (defense-sources-registry-spec 4096))
+  ([max-entries]
+   {:registry/name :defense/sources
+    :registry/bound {:max-entries (max 1 (long (or max-entries 4096)))}
+    :registry/reaper :evict-one-source-anti-amnesia
+    :registry/destroy! :clear-defense-sources}))
+
+(defn init-light-runtime-telemetry
+  "Shared default runtime telemetry map for JVM and Node.js light-node roots."
+  [cache-index cache-budget-bytes events-log-max-bytes]
+  {:state-save-ms [] :ctl-ms [] :event-loop-lag-ms [] :state-bytes 0
+   :events-log-bytes 0 :events-log-max-bytes events-log-max-bytes
+   :cache-budget-bytes cache-budget-bytes :cache-index cache-index
+   :loop-sampler-started? false :warn-thresholds default-latency-thresholds
+   :diagnostics {}})
+
+(defn init-state-root
+  "Creates the canonical flat (2-3 level deep) namespaced Unified State Root map
+   separating `:core/*` (pure serializable state) from `:shell/*` (live handles,
+   registries, telemetry, timers, persistence sanitizer)."
+  ([]
+   (init-state-root nil))
+  ([opts]
+   {:core/validator {}
+    :core/subnet {}
+    :core/relay {}
+    :core/defense {}
+    :shell/meta {:node-id (:node-id opts)
+                 :runtime (or (:runtime opts) :full-node)}
+    :shell/http {:conn nil
+                 :waiters {}
+                 :passthrough-pairs {}
+                 :registries {}}
+    :shell/mesh {:agent-conns {}
+                 :peer-conns {}
+                 :peer-ice-pwds {}
+                 :chunk-handlers {}
+                 :registries {}}
+    :shell/persistence {:writers {}
+                        :last-saved {}
+                        :sanitizer nil}
+    :shell/telemetry {:metrics {}
+                      :os {}
+                      :diagnostics {:telemetry-source-missing 0
+                                    :missing-sources []}}
+    :shell/timers {}
+    :shell/registries {:defense/sources (defense-sources-registry-spec
+                                          (or (:max-defense-sources opts) 4096))}}))
+
+(defn valid-registry-spec?
+  "Returns true iff `spec` answers all 3 mandatory resource-registry questions:
+   `:registry/name`, `:registry/bound` (with positive `:max-entries` or `:max-bytes`),
+   `:registry/reaper` (non-nil), and `:registry/destroy!` (non-nil)."
+  [spec]
+  (and (map? spec)
+       (keyword? (:registry/name spec))
+       (let [b (:registry/bound spec)]
+         (and (map? b)
+              (or (and (number? (:max-entries b)) (pos? (long (:max-entries b))))
+                  (and (number? (:max-bytes b)) (pos? (long (:max-bytes b)))))))
+       (some? (:registry/reaper spec))
+       (some? (:registry/destroy! spec))))
+
+(defn register-resource-registry
+  "Purely registers a `:shell/*` resource registry in `(:shell/registries root)` after
+   verifying the 3-question contract (`:registry/bound`, `:registry/reaper`, `:registry/destroy!`).
+   Returns `[new-root effects]` with a counted `:diagnose` effect on contract violation."
+  [root spec]
+  (if (valid-registry-spec? spec)
+    [(assoc-in root [:shell/registries (:registry/name spec)] spec) []]
+    [root [{:fx/type :fx/diagnose
+            :reason :invalid-registry-spec
+            :registry-name (when (map? spec) (:registry/name spec))}]]))
+
+(defn register-persistence-sanitizer
+  "Registers a pure persistence sanitizer fn on `root` under `[:shell/persistence :sanitizer]`."
+  [root sanitize-fn]
+  (assoc-in root [:shell/persistence :sanitizer] sanitize-fn))
+
+(def ^:const default-offheap-attribution-gap-pct-threshold
+  "BIP-028 Phase 4: Maximum acceptable unattributed ArrayBuffer percentage (5.0%) before
+   emitting Rule 5 `:offheap-attribution-gap-high` diagnostic."
+  5.0)
+
+(def ^:const default-offheap-attribution-gap-reset-pct
+  "BIP-028 Phase 4 (Axiom L1): Hysteresis reset threshold (3.0%) for `:offheap-attribution-gap-high`."
+  3.0)
+
+(defn evaluate-attribution-gap-hysteresis
+  "BIP-028 Phase 4 (Axiom L1): Pure hysteresis gate for `:offheap-attribution-gap-high`.
+   Triggers when `unattr-pct > 5.0` and `prev-high?` is false; resets when `unattr-pct <= 3.0`."
+  [prev-high? unattr-pct]
+  (let [pct (double (or unattr-pct 0.0))
+        was-high? (boolean prev-high?)]
+    (cond
+      (and (not was-high?) (> pct default-offheap-attribution-gap-pct-threshold))
+      {:high? true :emit-diag? true}
+
+      (and was-high? (<= pct default-offheap-attribution-gap-reset-pct))
+      {:high? false :emit-diag? false}
+
+      :else
+      {:high? was-high? :emit-diag? false})))
+
+(defn compute-v8-pending-gc-ab-bytes
+  "BIP-028 Phase 4 (Axiom L4): Pure calculation of transient uncollected V8 ArrayBuffer bytes
+   between periodic post-GC anchors (`last-post-gc-ab`, `last-post-gc-attr`).
+   Returns `0` (fail-closed) when no post-GC anchor exists (e.g. `--expose-gc` unavailable).
+   Never masks a real retained leak: any bytes surviving the next periodic GC raise
+   `last-post-gc-ab`, resetting `v8-pending-gc-ab-bytes` to `0` so `unattributed` spikes."
+  [current-ab current-attr {:keys [last-post-gc-ab last-post-gc-attr]}]
+  (if (and (number? current-ab) (number? last-post-gc-ab))
+    (let [ab-delta (- (long current-ab) (long last-post-gc-ab))
+          attr-growth (max 0 (- (long (or current-attr 0)) (long (or last-post-gc-attr 0))))]
+      (max 0 (- ab-delta attr-growth)))
+    0))
+
+(defn init-scratch-buffer-guard
+  "BIP-028 Phase 4 §2.1: Single-authority generation-tagged guard for reusable Fressian
+   snapshot scratch buffers. Prevents overlapping async flushes from mutating an in-flight
+   zero-copy `.subarray` view (zero torn writes)."
+  []
+  {:in-flight? false
+   :generation 0
+   :busy-fallbacks 0
+   :stale-releases 0})
+
+(defn transition-scratch-buffer-guard
+  "BIP-028 Phase 4 §2.1: Pure reducer `(transition-scratch-buffer-guard state event) -> [new-state result effects]`.
+   Supports `:acquire-scratch` and `:release-scratch` (`:generation`)."
+  [state event]
+  (let [st (or state (init-scratch-buffer-guard))]
+    (case (:type event)
+      :acquire-scratch
+      (if (:in-flight? st)
+        [(update st :busy-fallbacks (fnil inc 0))
+         {:acquired? false :generation (:generation st)}
+         [{:fx/type :fx/diagnose
+           :reason :snapshot-scratch-busy-fallback
+           :active-generation (:generation st)}]]
+        (let [next-gen (inc (long (or (:generation st) 0)))]
+          [(assoc st :in-flight? true :generation next-gen)
+           {:acquired? true :generation next-gen}
+           []]))
+
+      :release-scratch
+      (let [gen (:generation event)]
+        (if (and (:in-flight? st) (= gen (:generation st)))
+          [(assoc st :in-flight? false)
+           {:released? true :generation gen}
+           []]
+          [(update st :stale-releases (fnil inc 0))
+           {:released? false :generation (:generation st)}
+           [{:fx/type :fx/diagnose
+             :reason :stale-scratch-buffer-release
+             :event-generation gen
+             :current-generation (:generation st)}]]))
+
+      [st {:ok? false} [{:fx/type :fx/diagnose
+                         :reason :unknown-scratch-guard-event
+                         :event-type (:type event)}]])))
+
+(defn compute-memory-accounting
+  "BIP-028 §3.3 & Phase 4 ('Every Memory Byte Accounted For'):
+   Computes exact `:attributed-array-buffers-bytes`, `:unattributed-array-buffers-bytes`,
+   `:unattributed-ab-pct`, `:unattributed-rss-bytes-heuristic`, and Rule 5 `:effects`
+   (`:offheap-attribution-gap-high` when `unattributed-ab-pct > 5.0`).
+   Returns `nil` (NEVER `0`) plus `:missing-sources` whenever a required source is absent."
+  [memory attribution]
+  (let [ab (:array-buffers-bytes memory)
+        rss (:rss-bytes memory)
+        heap-tot (:heap-total-bytes memory)
+        ext (:external-bytes memory)
+        nn (fn [k] (max 0 (long (or (get attribution k) 0))))
+        hot (nn :hot-blob-cache-bytes)
+        relay (nn :relay-queue-bytes)
+        dc-q (nn :datachannel-queue-bytes)
+        scratch (nn :snapshot-scratch-ab-bytes)
+        st-ab (nn :state-machine-ab-bytes)
+        dc-sess (nn :datachannel-session-ab-bytes)
+        tls-ab (nn :tls-http-static-ab-bytes)
+        raw-base (nn :node-runtime-baseline-ab-bytes)
+        clamped-base (if (number? ab) (min raw-base (max 0 (long ab))) raw-base)
+        pending-gc (nn :v8-pending-gc-ab-bytes)
+        attributed (+ hot relay dc-q scratch st-ab dc-sess tls-ab clamped-base)
+        missing (cond-> []
+                  (not (number? ab)) (conj :memory/array-buffers-bytes)
+                  (not (number? rss)) (conj :memory/rss-bytes)
+                  (not (number? heap-tot)) (conj :memory/heap-total-bytes)
+                  (not (number? ext)) (conj :memory/external-bytes))
+        unattr-ab (when (number? ab)
+                    (max 0 (- (long ab) attributed pending-gc)))
+        unattr-pct (when (number? ab)
+                     (if (pos? (long ab))
+                       (let [raw-pct (* 10000.0 (/ (double unattr-ab) (double (long ab))))]
+                         (/ #?(:clj (double (Math/round raw-pct))
+                               :cljs (js/Math.round raw-pct))
+                            100.0))
+                       0.0))
+        unattr-rss (when (and (number? rss) (number? heap-tot) (number? ext))
+                     (- (long rss) (+ (long heap-tot) (long ext))))
+        effects (if (and (number? unattr-pct)
+                         (> (double unattr-pct) default-offheap-attribution-gap-pct-threshold))
+                  [{:fx/type :fx/diagnose
+                    :reason :offheap-attribution-gap-high
+                    :unattributed-ab-pct unattr-pct
+                    :unattributed-array-buffers-bytes unattr-ab
+                    :array-buffers-bytes (long ab)
+                    :threshold-pct default-offheap-attribution-gap-pct-threshold}]
+                  [])]
+    {:attributed-array-buffers-bytes attributed
+     :unattributed-array-buffers-bytes unattr-ab
+     :unattributed-ab-pct unattr-pct
+     :v8-pending-gc-ab-bytes pending-gc
+     :node-runtime-baseline-ab-bytes clamped-base
+     :unattributed-rss-bytes-heuristic unattr-rss
+     :missing-sources missing
+     :effects effects}))
+
+;; =============================================================================
+;; BIP-033 PR 1: Orphan State-Tmp Classification & Events-Log Mirroring Filter
+;; =============================================================================
+
+(defn classify-orphan-state-tmps
+  "Pure helper (BIP-033 Item 1). Given the base state filename (e.g. `\"state.fressian\"`) and
+   a sequence of filenames in the state directory, returns the subset that are orphaned
+   barrier/atomic-write temporary files (`<base>.barrier.<ts>.tmp`, `<base>.barrier.tmp`,
+   `<base>.tmp-*`), never matching the live state file, `.good`, `.bak`, or lock files."
+  [base-filename dir-entries]
+  (let [base (str (or base-filename "state.fressian"))
+        barrier-exact (str base ".barrier.tmp")
+        barrier-prefix (str base ".barrier.")
+        tmp-prefix (str base ".tmp-")]
+    (vec (filter (fn [fname]
+                   (and (string? fname)
+                        (or (= fname barrier-exact)
+                            (and (str/starts-with? fname barrier-prefix)
+                                 (str/ends-with? fname ".tmp"))
+                            (str/starts-with? fname tmp-prefix))))
+                 (or dir-entries [])))))
+
+(defn mirror-to-events-log?
+  "Pure helper (BIP-033 Item 4). Returns true iff `payload` is an asynchronous daemon event
+   (carrying an `\"event\"` or `:event` key) that should be appended to `events.jsonl`.
+   Synchronous `ctl` request/response maps (e.g. `ctl inbox --peek`) return false so they
+   are never mirrored into `events.jsonl`."
+  [payload]
+  (boolean (and (map? payload)
+                (or (some? (get payload "event"))
+                    (some? (get payload :event))))))
+
+(defn build-v8-memory-attribution
+  "Pure shared V8 memory & off-heap attribution builder for Node.js light & full nodes."
+  [{:keys [mem-raw buckets gc-anchor gc-attr-mode heap-spaces]}]
+  (let [app-sum (reduce + 0 (vals buckets))
+        ab (when mem-raw (long (or (:array-buffers-bytes mem-raw) 0)))
+        base-eff (let [b (long (or (:node-runtime-baseline-ab-bytes buckets) 0))]
+                   (if mem-raw (min b (max 0 (- ab (- app-sum b)))) b))
+        pending-gc (compute-v8-pending-gc-ab-bytes ab (+ (- app-sum (long (or (:node-runtime-baseline-ab-bytes buckets) 0))) base-eff) gc-anchor)
+        acct (when mem-raw
+               (compute-memory-accounting mem-raw (assoc buckets
+                                                         :node-runtime-baseline-ab-bytes base-eff
+                                                         :v8-pending-gc-ab-bytes pending-gc)))]
+    {:mem-acct acct
+     :memory (when mem-raw
+               (cond-> {:rss_bytes (:rss-bytes mem-raw)
+                        :heap_used_bytes (:heap-used-bytes mem-raw)
+                        :heap_total_bytes (:heap-total-bytes mem-raw)
+                        :external_bytes (:external-bytes mem-raw)
+                        :array_buffers_bytes (:array-buffers-bytes mem-raw)}
+                 (seq heap-spaces) (assoc :heap_spaces heap-spaces)))
+     :off-heap-attribution
+     (when acct
+       (merge {:relay-queue-bytes 0 :datachannel-queue-bytes 0}
+              buckets
+              {:gc-attribution-mode gc-attr-mode
+               :array-buffers-bytes (:array-buffers-bytes mem-raw)
+               :external-bytes (:external-bytes mem-raw)}
+              (select-keys acct [:node-runtime-baseline-ab-bytes :v8-pending-gc-ab-bytes
+                                 :attributed-array-buffers-bytes :unattributed-array-buffers-bytes
+                                 :unattributed-ab-pct :unattributed-rss-bytes-heuristic])))}))

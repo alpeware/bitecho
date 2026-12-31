@@ -10,7 +10,7 @@
      directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.runtime :as runtime]
+            [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.java.io :as io])
@@ -146,7 +146,7 @@
     (let [f (io/file state-file)]
       (when (.exists f)
         (let [decoded (fressian/decode-canonical (Files/readAllBytes (.toPath f)))
-              san (runtime/sanitize-persist-durable decoded)]
+              san (kernel/sanitize-persist-durable decoded)]
           (if (:ok? san)
             (:durable san)
             (throw (ex-info "Forbidden keys found in durable state on disk" san))))))))
@@ -160,26 +160,11 @@
        (f state-file encoded fx)
        (write-atomic-fsync! state-file encoded)))))
 
-(defn- execute-jvm-effect!
-  [jvm-atom fx enqueue-events!]
-  (case (:fx/type fx)
-    (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @jvm-atom)] (f fx))
-                              (swap! jvm-atom update :sent-stream-frames schema/conj-bounded fx))
-    :fx/cas (driver/shell-cas-op! jvm-atom fx)
-    :fx/persist (jvm-persist! jvm-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
-    :fx/crypto (driver/shell-crypto-op! jvm-atom fx enqueue-events!)
-    :fx/timer (do (when-let [f (:on-timer @jvm-atom)] (f fx))
-                  (swap! jvm-atom update :timers schema/conj-bounded fx))
-    (:fx/host :fx/exec) (driver/shell-host-control! jvm-atom fx enqueue-events!)
-    (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @jvm-atom)] (f fx))
-                                (swap! jvm-atom update :telemetry schema/conj-bounded fx))
-    nil))
-
 (defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` + parent-dir fsync persistence."}
  JvmShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects] (execute-jvm-effect! state-atom fx enqueue-events!)))
+    (doseq [fx effects] (driver/exec-shell-effect! state-atom fx enqueue-events! jvm-persist!)))
   (write-barrier-fsync! [_ req enqueue-events!]
     (jvm-persist! state-atom req enqueue-events! true))
   (write-async-atomic! [_ req enqueue-events!]
@@ -204,14 +189,7 @@
   ([]
    (create-jvm-shell {}))
   ([opts]
-   (->JvmShell
-    (atom (merge {:voted-epochs-floor #{} :barrier-seq 0 :last-persist-meta nil
-                  :sent-stream-frames [] :cas {} :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
-                 (select-keys opts [:state-file :key-provider :dsa-provider :on-cas :on-persist
-                                    :on-async-persist :on-http-request :on-host-control
-                                    :on-timer :on-stream-send :on-telemetry])
-                 {:allow-memory-only? (boolean (:allow-memory-only? opts))
-                  :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))})))))
+   (->JvmShell (atom (driver/init-ishell-state opts)))))
 
 (defn sent-stream-frames
   "Returns the vector of outbound `:fx/stream` effects emitted through `JvmShell`."
@@ -222,7 +200,7 @@
   "BIP-061 Wave 4A/4B (Lumen 1029): Executes a single `:fx/cas` effect through `jvm-shell`
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [jvm-shell cas-fx]
-  (execute-jvm-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
+  (driver/exec-shell-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil) nil))
 
 (defn persist-jvm-barrier!
   "Synchronously executes an `SC-4` `:fx/persist` barrier through `jvm-shell`,
@@ -231,15 +209,16 @@
   [jvm-shell durable-map]
   (let [a (:state-atom jvm-shell)
         st0 (swap! a update :barrier-seq (fnil inc 0))
-        bounded (runtime/merge-bounded-voted-floor (:voted-epochs-floor st0) (:voted-epochs durable-map))
+        bounded (kernel/merge-bounded-voted-floor (:voted-epochs-floor st0) (:voted-epochs durable-map))
         durable' (cond-> durable-map (contains? durable-map :voted-epochs) (assoc :voted-epochs bounded))
         outcome (promise)]
-    (execute-jvm-effect!
+    (jvm-persist!
      a
      {:fx/type :fx/persist :op :save-root :gen 1 :seq (:barrier-seq st0) :durable durable'}
      (fn [[ev]]
        (when ev
          (if (= :persist/saved (:op ev))
            (do (swap! a assoc :voted-epochs-floor bounded) (deliver outcome {:ok? true}))
-           (deliver outcome {:ok? false :error (or (:error ev) :persist-failed)})))))
+           (deliver outcome {:ok? false :error (or (:error ev) :persist-failed)}))))
+     true)
     (if (realized? outcome) @outcome {:ok? false :error :persist-no-outcome})))

@@ -5,9 +5,11 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
+            [bitecho.core.data :as data]
             [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
@@ -1426,3 +1428,68 @@
      (if (pos? aborted-n)
        (bump-diag st1 :peer-rpc-session-closed aborted-n)
        st1))))
+
+(defn check-dac-spend-authorization
+  "Checks whether the current state's DAC permits spending `amount` in `required-scopes`."
+  [state amount required-scopes]
+  (if-let [dac (:dac state)]
+    (let [curr-epoch (effective-chain-epoch state)
+          dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
+                                        :current-epoch curr-epoch
+                                        :revoked-dac-ids (:revoked-dacs state)
+                                        :required-scope required-scopes})]
+      (if-not (:ok? dac-res)
+        (let [err (:error dac-res)]
+          {:ok? false :error (if (= err "dac-scope-not-permitted") "dac-scope-denied" err)})
+        (let [dac-id (:dac-id (:dac dac-res))
+              max-spend (long (or (:max-spend-per-epoch (:dac dac-res)) (:max-spend-per-epoch dac) 0))
+              dac-spend-map (if (map? (:dac-spend state)) (:dac-spend state) {})
+              current-record (get dac-spend-map dac-id)
+              current-spent (if (and (map? current-record) (= (:epoch current-record) curr-epoch))
+                              (long (or (:spent current-record) 0)) 0)
+              new-spent (+ current-spent (long amount))]
+          (if (> new-spent max-spend)
+            {:ok? false :error "dac-max-spend-exceeded"}
+            {:ok? true :new-dac-spend (assoc dac-spend-map dac-id {:epoch curr-epoch :spent new-spent})}))))
+    {:ok? true :new-dac-spend (:dac-spend state)}))
+
+(defn keystore-locked-result
+  "Fail-closed result with counted `:diagnose` effect when a signing verb is invoked with `nil` private key bytes."
+  [state verb]
+  (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
+        tier (cond (keyword? raw-tier) raw-tier
+                   (schema/non-blank-str? raw-tier) (keyword (str/trim raw-tier))
+                   :else :keystore-locked)
+        hint (case tier
+               :ephemeral-readonly-orphaned
+               "Read-only ephemeral browser identity after refresh: private key is not in memory. Call recoverFromWebCrypto() if a WebCrypto key was persisted, or create/unlock a hardware-backed identity before funding."
+               :webcrypto-non-extractable
+               "Non-extractable WebCrypto key is active for async auth/reads, but synchronous signing verbs require a wrapped WebCrypto keystore or hardware YubiKey unlock."
+               :webauthn-locked
+               "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
+               "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
+    (hub-ok (bump-diag state :keystore-locked-write-rejected)
+            {"ok" false "error" "keystore-locked" "verb" (str verb)
+             "keystore_security_tier" (name tier) "hint" hint}
+            [{:fx/type :fx/diagnose :code :keystore-locked-write-rejected
+              :reason :keystore-locked-write-rejected :keystore-security-tier tier :verb (str verb)}])))
+
+(defn attach-event-principal-proof
+  "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map."
+  [event-map opts]
+  (let [pk-raw (:mldsa65-pk-hex opts)
+        pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
+        dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+        unsigned-ev (reduce-kv assoc (sorted-map)
+                               (fressian/strip-untrusted-crypto-tags
+                                (dissoc event-map :sender :sender-pubkey-bytes :rng
+                                        :signature :principal-proof "principal_proof"
+                                        :protocol-version :dac
+                                        :envelope-version "envelope-version" "envelope_version")))
+        proof-res (principal/sign-principal-proof
+                   {:signer-alg :mldsa65 :signer-pk pk-bytes :signer-sk (:mldsa65-privkey-bytes opts) :context :tx}
+                   (fressian/encode-canonical unsigned-ev) dsa-prov)]
+    (when-not (:ok? proof-res)
+      (throw (ex-info (str "Failed to sign event principal-proof: " (or (:error proof-res) :sign-failed))
+                      {:error (:error proof-res)})))
+    (assoc event-map :principal-proof (:proof proof-res))))

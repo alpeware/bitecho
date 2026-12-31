@@ -1142,39 +1142,9 @@
 (defn evaluate-artifact-pointer-upload-response
   "Purely evaluates an HTTP `POST /artifact/v1/pointer` result (Rule 2, Rule 5, SOAK-F4).
    Fails closed on any transport error, non-2xx HTTP status, or missing/false `ok`."
-  [{:keys [status parsed-body transport-error]}]
-  (let [body-ok? (when (map? parsed-body)
-                   (or (true? (:ok parsed-body))
-                       (true? (get parsed-body "ok"))))]
-    (cond
-      (some? transport-error)
-      {:ok? false
-       :error :transport-error
-       :retryable? true
-       :detail (str transport-error)}
-
-      (not (and (integer? status) (<= 200 status 299)))
-      {:ok? false
-       :error (if (integer? status) :http-error :missing-status)
-       :status status
-       :retryable? (boolean (or (nil? status)
-                                (= status 408)
-                                (= status 429)
-                                (and (integer? status) (>= status 500))))
-       :detail (or (when (map? parsed-body) (or (:error parsed-body) (get parsed-body "error")))
-                   (when (integer? status) (str "http-" status))
-                   "missing-http-status")}
-
-      (not (true? body-ok?))
-      {:ok? false
-       :error :invalid-response-body
-       :status status
-       :retryable? false
-       :detail (or (when (map? parsed-body) (or (:error parsed-body) (get parsed-body "error")))
-                   "missing-ok-true")}
-
-      :else
-      {:ok? true :status status})))
+  [resp]
+  (let [r (evaluate-artifact-blob-upload-response (dissoc resp :expected-cid))]
+    (if (:ok? r) (select-keys r [:ok? :status]) r)))
 
 (defn normalize-memory-telemetry
   "Purely normalizes Node.js `process.memoryUsage()` counters into the structured
@@ -3067,3 +3037,58 @@
              :envelope-v2-emit? true
              :envelope-v2-pin-enforce? true
              :pin-status :enforcing))))
+
+(defn evaluate-blob-get-full-gates!
+  "Shared cross-platform (`shell/http.clj` & `full_node_main.cljs`) `GET /artifact/v1/blob/<cid>`
+   read-auth, ACL, metering enforcement, and pressure gate evaluator."
+  [{:keys [req-cid inst q-subnet method clean-path now-ms srv-ep header-fn nonce-atom
+           record-nonce-diag-fn rot-reg relay-atom config meter-policy cache-atom read-cfg-fn
+           check-read-acl-gate? on-read-acl-diag! check-pressure-fn on-pressure-diag!
+           verify-read-auth-fn effective-pub-cids-fn eval-enf-fn]}]
+  (let [ncid (schema/normalize-cid req-cid)
+        matching-ptrs (matching-hosted-pointers-for-cid inst req-cid)
+        read-auth (verify-read-auth-fn
+                   {:header-fn header-fn :method (name method) :clean-path clean-path
+                    :subnet-id (or q-subnet "") :now-ms now-ms :server-epoch srv-ep
+                    :nonce-atom nonce-atom :record-nonce-diag-fn record-nonce-diag-fn})
+        sub-pols (when relay-atom (:subnet-policies @relay-atom))
+        pub-blob-cids (effective-pub-cids-fn
+                       inst (or (:public-blob-cids config) (:public-blob-cids meter-policy))
+                       cache-atom read-cfg-fn)
+        read-acl (evaluate-blob-read-acl
+                  (cond-> {:cid ncid :matching-ptrs matching-ptrs :requested-subnet q-subnet
+                           :default-subnet (:subnet-id inst) :subnet-policies sub-pols
+                           :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
+                           :rotation-registry rot-reg :public-blob-cids pub-blob-cids
+                           :current-epoch srv-ep :enforce-read-acl? (get config :enforce-read-acl? true)}
+                    (:error read-auth) (assoc :read-auth-error (:error read-auth))))]
+    (when (and on-read-acl-diag! (:diagnose read-acl)) (on-read-acl-diag! (:diagnose read-acl)))
+    (if (and check-read-acl-gate? (not (:admitted? read-acl)))
+      {:ok? false :gate :read-acl :read-acl read-acl}
+      (let [admitted-sub (if check-read-acl-gate?
+                           (:subnet read-acl)
+                           (let [kb (when (:ok? read-auth)
+                                      (evaluate-blob-read-acl
+                                       {:cid req-cid :matching-ptrs matching-ptrs :requested-subnet q-subnet
+                                        :default-subnet (:subnet-id inst) :subnet-policies sub-pols
+                                        :reader-pubkey (:reader read-auth) :read-auth-ok? true
+                                        :rotation-registry rot-reg :current-epoch 0 :enforce-read-acl? true}))]
+                             (when (and (:admitted? kb) (= :allowlist (:policy kb))) (:subnet kb))))
+            pub-web? (if check-read-acl-gate?
+                       (= :public-web (:policy read-acl))
+                       (public-web-pointer-target-cid? inst req-cid))
+            {:keys [enf-gate public-read-tier?]}
+            (eval-enf-fn
+             {:method method :path clean-path :metering-mode (:metering-mode meter-policy)
+              :pub-blob-cids pub-blob-cids :pub-web-target? pub-web?
+              :matching-ptrs matching-ptrs :admitted-subnet admitted-sub
+              :read-auth-ok? (:ok? read-auth) :config config :meter-policy meter-policy
+              :ncid ncid :policy (:policy read-acl)})]
+        (if-not (:admitted? enf-gate)
+          {:ok? false :gate :enforcement :result enf-gate}
+          (let [p-gate (check-pressure-fn public-read-tier?)]
+            (when (and (:admitted? p-gate) (:diagnose p-gate) on-pressure-diag!)
+              (on-pressure-diag! (:diagnose p-gate)))
+            (if-not (:admitted? p-gate)
+              {:ok? false :gate :pressure :result p-gate}
+              {:ok? true :ncid ncid :read-acl read-acl :public-read-tier? public-read-tier?})))))))

@@ -319,61 +319,48 @@
   [pk]
   (or (principal/canonical-principal-id pk) (schema/normalize-ed25519-pubkey-hex pk)))
 
-(defn check-subnet-speak-admission
-  "Pure Sans-IO BIP A Wave 1a (U4) server-side `:speak-policy` admission check for `:p2p-broadcast`.
-   - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
-   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
-     (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to `:allowlist`
-     pre-admitting all 6 `config/default-circle-member-pubkeys` (and valid `\"broadcast\"` DACs
-     signed by those anchors).
-   - Public subnets (e.g. `bitecho.org/welcome-01`) default to `:public`.
-   - Unknown policy modes fail closed."
-  [state subnet-id sender-pubkey dac current-epoch]
-  (let [norm-sub (when (schema/non-blank-str? subnet-id)
-                   (str/lower-case (str/trim subnet-id)))
-        norm-sender (canonical-actor-id sender-pubkey)
+(defn- check-subnet-policy-admission
+  [state subnet-id actor-pubkey dac current-epoch {:keys [policy-keys extra-allowlist-key scopes deny-reason private-fallback?]}]
+  (let [norm-sub (when (schema/non-blank-str? subnet-id) (str/lower-case (str/trim subnet-id)))
+        norm-actor (canonical-actor-id actor-pubkey)
         policies (get state :subnet-policies {})
-        explicit-policy (when norm-sub
-                          (or (get policies subnet-id)
-                              (get policies norm-sub)))
+        explicit-policy (when norm-sub (or (get policies subnet-id) (get policies norm-sub)))
+        private-default? (boolean (and norm-sub (config/private-by-default-subnet? norm-sub)))
         eff-policy (cond
                      (map? explicit-policy) explicit-policy
-                     (config/private-by-default-subnet? norm-sub)
+                     private-default?
                      (let [circle-keys (set (vals config/default-circle-member-pubkeys))]
-                       {:speak-policy :allowlist
-                        :allowlist circle-keys
-                        :trust-anchors circle-keys})
-                     :else {:speak-policy :public})
-        mode (or (:speak-policy eff-policy) :public)]
+                       {(first policy-keys) :allowlist :allowlist circle-keys :trust-anchors circle-keys})
+                     :else {(first policy-keys) :public})
+        mode (or (some eff-policy policy-keys) (if (and private-fallback? private-default?) :allowlist :public))]
     (case mode
-      :public
-      {:admitted? true :policy :public}
-
+      :public {:admitted? true :policy :public}
       (:allowlist :dac)
-      (let [allowlist (canonical-id-set (:allowlist eff-policy))
+      (let [allowlist (canonical-id-set (if extra-allowlist-key
+                                          (concat (get eff-policy extra-allowlist-key) (:allowlist eff-policy))
+                                          (:allowlist eff-policy)))
             trust-anchors (canonical-id-set (:trust-anchors eff-policy))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (get-in (grant/hydrate-revocations state) [:grants :ids])
             rot-reg (:rotation-registry state)
-            allowlisted? (boolean (and norm-sender (some #(principal/principal-equal? norm-sender % rot-reg) allowlist)))
+            allowlisted? (boolean (and norm-actor (some #(principal/principal-equal? norm-actor % rot-reg) allowlist)))
             dac-ok? (boolean
-                     (and (not allowlisted?)
-                          norm-sender
-                          (pos? eff-epoch)
-                          (map? dac)
-                          (seq trust-anchors)
-                          (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-sender
-                                                      :trust-anchors trust-anchors
-                                                      :current-epoch eff-epoch
-                                                      :revoked-dac-ids revoked
-                                                      :required-scope "broadcast"
-                                                      :rotation-registry rot-reg}))))]
+                     (and (not allowlisted?) norm-actor (pos? eff-epoch) (map? dac) (seq trust-anchors)
+                          (some #(:ok? (data/verify-dac dac {:expected-agent-pubkey norm-actor :trust-anchors trust-anchors
+                                                             :current-epoch eff-epoch :revoked-dac-ids revoked
+                                                             :required-scope % :rotation-registry rot-reg}))
+                                scopes)))]
         (if (or allowlisted? dac-ok?)
           {:admitted? true :policy mode}
-          {:admitted? false :policy mode :reason :subnet-speak-denied}))
+          {:admitted? false :policy mode :reason deny-reason}))
+      {:admitted? false :policy mode :reason deny-reason})))
 
-      ;; Fail closed on any unrecognized speak-policy
-      {:admitted? false :policy mode :reason :subnet-speak-denied})))
+(defn check-subnet-speak-admission
+  "Pure Sans-IO BIP A Wave 1a (U4) server-side `:speak-policy` admission check for `:p2p-broadcast`."
+  [state subnet-id sender-pubkey dac current-epoch]
+  (check-subnet-policy-admission
+   state subnet-id sender-pubkey dac current-epoch
+   {:policy-keys [:speak-policy] :scopes ["broadcast"] :deny-reason :subnet-speak-denied}))
 
 (defn resolve-effective-broadcast-subnet-id
   "Resolves the effective non-wildcard (`not= \"*\"`) subnet-id across inner broadcast
@@ -597,71 +584,15 @@
 
 (defn check-subnet-read-admission
   "Pure Sans-IO BIP A Wave 2 (U2/U3/U5) server-side `:read-policy` admission check for
-   broadcast polling, DataChannel fanout, and private artifact reads.
-   - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
-   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
-     (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to `:allowlist`
-     pre-admitting all 6 `config/default-circle-member-pubkeys` (and valid `\"read\"`/`\"broadcast\"`
-     DACs signed by those anchors).
-   - If an explicit policy omits `:read-policy` / `:subnet/read-policy`, private-by-default subnets
-     still fail closed to `:allowlist` (inheriting `:allowlist`/`:trust-anchors`), while public
-     subnets default to `:public`.
-   - Unknown policy modes fail closed."
+   broadcast polling, DataChannel fanout, and private artifact reads."
   [state subnet-id reader-pubkey dac current-epoch]
-  (let [norm-sub (when (schema/non-blank-str? subnet-id)
-                   (str/lower-case (str/trim subnet-id)))
-        norm-reader (canonical-actor-id reader-pubkey)
-        policies (get state :subnet-policies {})
-        explicit-policy (when norm-sub
-                          (or (get policies subnet-id)
-                              (get policies norm-sub)))
-        private-default? (boolean (and norm-sub (config/private-by-default-subnet? norm-sub)))
-        eff-policy (cond
-                     (map? explicit-policy) explicit-policy
-                     private-default?
-                     (let [circle-keys (set (vals config/default-circle-member-pubkeys))]
-                       {:read-policy :allowlist
-                        :allowlist circle-keys
-                        :trust-anchors circle-keys})
-                     :else {:read-policy :public})
-        mode (or (:read-policy eff-policy)
-                 (:subnet/read-policy eff-policy)
-                 (if private-default? :allowlist :public))]
-    (case mode
-      :public
-      {:admitted? true :policy :public}
-
-      (:allowlist :dac)
-      (let [allowlist (canonical-id-set (concat (:read-allowlist eff-policy) (:allowlist eff-policy)))
-            trust-anchors (canonical-id-set (:trust-anchors eff-policy))
-            eff-epoch (long (or current-epoch (:current-epoch state) 0))
-            revoked (get-in (grant/hydrate-revocations state) [:grants :ids])
-            rot-reg (:rotation-registry state)
-            allowlisted? (boolean (and norm-reader (some #(principal/principal-equal? norm-reader % rot-reg) allowlist)))
-            dac-ok? (boolean
-                     (and (not allowlisted?)
-                          norm-reader
-                          (pos? eff-epoch)
-                          (map? dac)
-                          (seq trust-anchors)
-                          (or (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-reader
-                                                          :trust-anchors trust-anchors
-                                                          :current-epoch eff-epoch
-                                                          :revoked-dac-ids revoked
-                                                          :required-scope "read"
-                                                          :rotation-registry rot-reg}))
-                              (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-reader
-                                                          :trust-anchors trust-anchors
-                                                          :current-epoch eff-epoch
-                                                          :revoked-dac-ids revoked
-                                                          :required-scope "broadcast"
-                                                          :rotation-registry rot-reg})))))]
-        (if (or allowlisted? dac-ok?)
-          {:admitted? true :policy mode}
-          {:admitted? false :policy mode :reason :subnet-read-denied}))
-
-      ;; Fail closed on any unrecognized read-policy
-      {:admitted? false :policy mode :reason :subnet-read-denied})))
+  (check-subnet-policy-admission
+   state subnet-id reader-pubkey dac current-epoch
+   {:policy-keys [:read-policy :subnet/read-policy]
+    :extra-allowlist-key :read-allowlist
+    :scopes ["read" "broadcast"]
+    :deny-reason :subnet-read-denied
+    :private-fallback? true}))
 
 ;; =============================================================================
 ;; 2. Canonical Poll Proof-of-Possession (PoP)

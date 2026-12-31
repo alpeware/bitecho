@@ -609,13 +609,6 @@
                    :legacy-expiry-inclusive? false :legacy-raw sdac}
             unconstrained? (assoc :legacy-unconstrained-ops? true))))))))
 
-(defn faucet-spend-dac->grant
-  "Read-only adapter translating a faucet-issued holder-bound Spend-DAC into canonical `:spend` grant."
-  ([sdac] (faucet-spend-dac->grant sdac {}))
-  ([sdac opts]
-   (let [res (spend-dac->grant sdac opts)]
-     (if (:ok? res) (assoc-in res [:grant :legacy-kind] :faucet-spend-dac) res))))
-
 (defn vault-dac->grant
   "Read-only unified Vault-DAC verifier adapter (`BIP-059.md` §3, Dissent D2)."
   ([vault dac] (vault-dac->grant vault dac {}))

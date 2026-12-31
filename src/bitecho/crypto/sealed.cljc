@@ -882,111 +882,64 @@
 ;; AEAD Implementations (AES-256-GCM & ChaCha20-Poly1305)
 ;; -----------------------------------------------------------------------------
 
-(defn chacha-poly-seal
-  "Encrypts and authenticates plaintext using ChaCha20-Poly1305 AEAD.
-   Appends 16-byte authentication tag to ciphertext."
-  [tx-key nonce plaintext aad]
-  #?(:clj (let [cipher (Cipher/getInstance "ChaCha20-Poly1305")
-                key-spec (SecretKeySpec. tx-key "ChaCha20")
-                iv-spec (IvParameterSpec. nonce)]
-            (.init cipher Cipher/ENCRYPT_MODE key-spec iv-spec)
-            (when (and aad (pos? (alength ^bytes aad)))
-              (.updateAAD cipher ^bytes aad))
-            (let [input (or plaintext (byte-array 0))]
-              (.doFinal cipher input)))
+(defn- sealed-aead-seal
+  #?(:clj [clj-alg key-alg spec-fn _ _ tx-key nonce plaintext aad]
+     :cljs [_ _ _ node-alg pure-fn tx-key nonce plaintext aad])
+  #?(:clj (let [cipher (Cipher/getInstance clj-alg)]
+            (.init cipher Cipher/ENCRYPT_MODE (SecretKeySpec. tx-key key-alg) (spec-fn nonce))
+            (when (and aad (pos? (alength ^bytes aad))) (.updateAAD cipher ^bytes aad))
+            (.doFinal cipher (or plaintext (byte-array 0))))
      :cljs (if node-crypto
-             (let [cipher (.createCipheriv node-crypto "chacha20-poly1305" (js/Buffer.from tx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
-               (when (and aad (pos? (fressian/count-bytes aad)))
-                 (.setAAD cipher (js/Buffer.from aad)))
-               (let [input (or plaintext (js/Uint8Array. 0))
-                     part1 (.update cipher (js/Buffer.from input))
-                     _part2 (.final cipher)
-                     tag (.getAuthTag cipher)
-                     total (js/Buffer.concat #js [part1 tag])]
-                 (js/Uint8Array. total)))
-             (pure-chacha-poly-seal tx-key nonce plaintext aad))))
+             (let [cipher (.createCipheriv node-crypto node-alg (js/Buffer.from tx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
+               (when (and aad (pos? (fressian/count-bytes aad))) (.setAAD cipher (js/Buffer.from aad)))
+               (let [part1 (.update cipher (js/Buffer.from (or plaintext (js/Uint8Array. 0))))
+                     part2 (.final cipher)
+                     tag (.getAuthTag cipher)]
+                 (js/Uint8Array. (js/Buffer.concat #js [part1 part2 tag]))))
+             (pure-fn tx-key nonce plaintext aad))))
+
+(defn- sealed-aead-open
+  #?(:clj [clj-alg key-alg spec-fn _ _ rx-key nonce ciphertext aad]
+     :cljs [_ _ _ node-alg pure-fn rx-key nonce ciphertext aad])
+  (try
+    #?(:clj (let [cipher (Cipher/getInstance clj-alg)]
+              (.init cipher Cipher/DECRYPT_MODE (SecretKeySpec. rx-key key-alg) (spec-fn nonce))
+              (when (and aad (pos? (alength ^bytes aad))) (.updateAAD cipher ^bytes aad))
+              (.doFinal cipher ^bytes ciphertext))
+       :cljs (if node-crypto
+               (let [ct-buf (js/Buffer.from ciphertext)
+                     payload-len (- (.-length ct-buf) 16)]
+                 (when (>= payload-len 0)
+                   (let [decipher (.createDecipheriv node-crypto node-alg (js/Buffer.from rx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
+                     (when (and aad (pos? (fressian/count-bytes aad))) (.setAAD decipher (js/Buffer.from aad)))
+                     (.setAuthTag decipher (.subarray ct-buf payload-len))
+                     (js/Uint8Array. (js/Buffer.concat #js [(.update decipher (.subarray ct-buf 0 payload-len)) (.final decipher)])))))
+               (pure-fn rx-key nonce ciphertext aad)))
+    (catch #?(:clj Exception :cljs :default) _ nil)))
+
+(defn chacha-poly-seal
+  "Encrypts and authenticates plaintext using ChaCha20-Poly1305 AEAD."
+  [tx-key nonce plaintext aad]
+  (sealed-aead-seal "ChaCha20-Poly1305" "ChaCha20" #?(:clj #(IvParameterSpec. %) :cljs nil)
+                    "chacha20-poly1305" #?(:clj nil :cljs pure-chacha-poly-seal) tx-key nonce plaintext aad))
 
 (defn chacha-poly-open
-  "Decrypts and verifies ciphertext (including 16-byte tag) using ChaCha20-Poly1305 AEAD.
-   Returns plaintext bytes on success, nil on tampering or verification failure."
+  "Decrypts and verifies ciphertext (including 16-byte tag) using ChaCha20-Poly1305 AEAD."
   [rx-key nonce ciphertext aad]
-  (try
-    #?(:clj (let [cipher (Cipher/getInstance "ChaCha20-Poly1305")
-                  key-spec (SecretKeySpec. rx-key "ChaCha20")
-                  iv-spec (IvParameterSpec. nonce)]
-              (.init cipher Cipher/DECRYPT_MODE key-spec iv-spec)
-              (when (and aad (pos? (alength ^bytes aad)))
-                (.updateAAD cipher ^bytes aad))
-              (.doFinal cipher ^bytes ciphertext))
-       :cljs (if node-crypto
-               (let [ct-buf (js/Buffer.from ciphertext)
-                     tag-len 16
-                     payload-len (- (.-length ct-buf) tag-len)]
-                 (when (>= payload-len 0)
-                   (let [payload (.subarray ct-buf 0 payload-len)
-                         tag (.subarray ct-buf payload-len)
-                         decipher (.createDecipheriv node-crypto "chacha20-poly1305" (js/Buffer.from rx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
-                     (when (and aad (pos? (fressian/count-bytes aad)))
-                       (.setAAD decipher (js/Buffer.from aad)))
-                     (.setAuthTag decipher tag)
-                     (let [part1 (.update decipher payload)
-                           part2 (.final decipher)]
-                       (js/Uint8Array. (js/Buffer.concat #js [part1 part2]))))))
-               (pure-chacha-poly-open rx-key nonce ciphertext aad)))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (sealed-aead-open "ChaCha20-Poly1305" "ChaCha20" #?(:clj #(IvParameterSpec. %) :cljs nil)
+                    "chacha20-poly1305" #?(:clj nil :cljs pure-chacha-poly-open) rx-key nonce ciphertext aad))
 
 (defn aes-gcm-seal
-  "Encrypts and authenticates plaintext using AES-256-GCM AEAD.
-   Appends 16-byte authentication tag to ciphertext."
+  "Encrypts and authenticates plaintext using AES-256-GCM AEAD."
   [tx-key nonce plaintext aad]
-  #?(:clj (let [cipher (Cipher/getInstance "AES/GCM/NoPadding")
-                key-spec (SecretKeySpec. tx-key "AES")
-                gcm-spec (GCMParameterSpec. 128 nonce)]
-            (.init cipher Cipher/ENCRYPT_MODE key-spec gcm-spec)
-            (when (and aad (pos? (alength ^bytes aad)))
-              (.updateAAD cipher ^bytes aad))
-            (let [input (or plaintext (byte-array 0))]
-              (.doFinal cipher input)))
-     :cljs (if node-crypto
-             (let [cipher (.createCipheriv node-crypto "aes-256-gcm" (js/Buffer.from tx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
-               (when (and aad (pos? (fressian/count-bytes aad)))
-                 (.setAAD cipher (js/Buffer.from aad)))
-               (let [input (or plaintext (js/Uint8Array. 0))
-                     part1 (.update cipher (js/Buffer.from input))
-                     part2 (.final cipher)
-                     tag (.getAuthTag cipher)
-                     total (js/Buffer.concat #js [part1 part2 tag])]
-                 (js/Uint8Array. total)))
-             (pure-aes-gcm-seal tx-key nonce plaintext aad))))
+  (sealed-aead-seal "AES/GCM/NoPadding" "AES" #?(:clj #(GCMParameterSpec. 128 %) :cljs nil)
+                    "aes-256-gcm" #?(:clj nil :cljs pure-aes-gcm-seal) tx-key nonce plaintext aad))
 
 (defn aes-gcm-open
-  "Decrypts and verifies ciphertext (including 16-byte tag) using AES-256-GCM AEAD.
-   Returns plaintext bytes on success, nil on tampering or verification failure."
+  "Decrypts and verifies ciphertext (including 16-byte tag) using AES-256-GCM AEAD."
   [rx-key nonce ciphertext aad]
-  (try
-    #?(:clj (let [cipher (Cipher/getInstance "AES/GCM/NoPadding")
-                  key-spec (SecretKeySpec. rx-key "AES")
-                  gcm-spec (GCMParameterSpec. 128 nonce)]
-              (.init cipher Cipher/DECRYPT_MODE key-spec gcm-spec)
-              (when (and aad (pos? (alength ^bytes aad)))
-                (.updateAAD cipher ^bytes aad))
-              (.doFinal cipher ^bytes ciphertext))
-       :cljs (if node-crypto
-               (let [ct-buf (js/Buffer.from ciphertext)
-                     tag-len 16
-                     payload-len (- (.-length ct-buf) tag-len)]
-                 (when (>= payload-len 0)
-                   (let [payload (.subarray ct-buf 0 payload-len)
-                         tag (.subarray ct-buf payload-len)
-                         decipher (.createDecipheriv node-crypto "aes-256-gcm" (js/Buffer.from rx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
-                     (when (and aad (pos? (fressian/count-bytes aad)))
-                       (.setAAD decipher (js/Buffer.from aad)))
-                     (.setAuthTag decipher tag)
-                     (let [part1 (.update decipher payload)
-                           part2 (.final decipher)]
-                       (js/Uint8Array. (js/Buffer.concat #js [part1 part2]))))))
-               (pure-aes-gcm-open rx-key nonce ciphertext aad)))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (sealed-aead-open "AES/GCM/NoPadding" "AES" #?(:clj #(GCMParameterSpec. 128 %) :cljs nil)
+                    "aes-256-gcm" #?(:clj nil :cljs pure-aes-gcm-open) rx-key nonce ciphertext aad))
 
 (defn seal-message
   "Encrypts and authenticates plaintext using AEAD.

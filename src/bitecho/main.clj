@@ -299,31 +299,19 @@
               (infra/stop-subnet-runtime! runtime))}))
 
 (defn apply-startup-cold-root-recovery!
-  "BIP-024 §2.5 (F4): Loads a Cold-Root Emergency Recovery bundle by `--cold-root-recovery-cid`
-   from `<state-dir>/blobs/<cid>` or `<state-dir>/recovery/<cid>.fressian`, verifies SHA-256 == CID
-   and Root Association supermajority signatures, and applies it to `state-atom`.
-   Fails closed with counted `:diagnose` on missing/corrupt/untrusted bundles."
+  "BIP-024 §2.5 (F4): Loads and verifies a Cold-Root Emergency Recovery bundle by `--cold-root-recovery-cid`."
   [state-atom state-dir recovery-cid cfg]
   (when (and recovery-cid (not (str/blank? (str recovery-cid))))
-    (let [norm-cid (str/lower-case (str/trim (str recovery-cid)))
-          candidates [(io/file (str (or state-dir "data")) "blobs" norm-cid)
-                      (io/file (str (or state-dir "data")) "recovery" (str norm-cid ".fressian"))
-                      (io/file (str (or state-dir "data")) "recovery" norm-cid)]
-          found ^java.io.File (first (filter #(.exists ^java.io.File %) candidates))
-          raw-bytes (when found (java.nio.file.Files/readAllBytes (.toPath found)))
-          ctx {:root-owner-multisig (or (:root-owner-multisig cfg)
-                                        (:root-owner-multisig @state-atom))
-               :network-uri (or (:network-uri cfg) (:network-uri @state-atom))
-               :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid @state-atom))
-               :advisory-twin-pubkeys (:advisory-twin-pubkeys @state-atom)}]
-      (kernel-exec/swap-transition!
-       state-atom
-       (fn [st]
-         (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]
-           [(if (:ok? r)
-              (:state r)
-              (update-in st [:diagnostics (or (:error r) :cold-root-recovery-rejected)] (fnil inc 0)))
-            r]))))))
+    (kernel-exec/apply-cold-root-recovery!
+     state-atom recovery-cid cfg
+     {:verify-fn circle/verify-and-apply-cold-root-recovery-by-cid
+      :read-raw-bytes! (fn [norm-cid]
+                         (let [sdir (str (or state-dir "data"))
+                               found ^java.io.File (first (filter #(.exists ^java.io.File %)
+                                                                  [(io/file sdir "blobs" norm-cid)
+                                                                   (io/file sdir "recovery" (str norm-cid ".fressian"))
+                                                                   (io/file sdir "recovery" norm-cid)]))]
+                           (when found (java.nio.file.Files/readAllBytes (.toPath found)))))})))
 
 (defn- block-until-shutdown!
   [label stop-fn]

@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.driver :as driver]
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
@@ -999,9 +1000,9 @@
                         :rotation-registry-fn #(deref rot-reg-atom)
                         :current-epoch-fn (constantly cur-epoch)
                         :now-ms-fn (constantly 1798312500000)
-                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                        :meter-step-fn #(driver/swap-transition! meter-atom %)
                         :meter-read-fn #(deref meter-atom)
-                        :payment-ledger-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                        :payment-ledger-step-fn #(driver/swap-transition! voucher-atom %)
                         :payment-ledger-read-fn #(deref voucher-atom)
                         :pointer-get-fn server-shared/rpc-pointer-get
                         :resolve-cid-blob-fn (fn [cid]

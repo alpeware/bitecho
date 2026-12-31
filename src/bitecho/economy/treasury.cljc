@@ -33,11 +33,6 @@
   "Canonical 1-hour epoch length in milliseconds (3,600,000 ms)."
   3600000)
 
-(def default-bootstrap-sunset-duration-ms
-  "Canonical 3-year bootstrap sunset wall-clock duration in milliseconds
-   (26,280 1-hour epochs = 94,608,000,000 ms)."
-  (* default-bootstrap-sunset-epoch default-epoch-length-ms))
-
 (defn effective-bootstrap-sunset-epoch
   "Resolves the effective `:bootstrap-sunset-epoch`.
    - 2-arity `[explicit-sunset epoch-length-ms]`: honors positive `explicit-sunset` verbatim;

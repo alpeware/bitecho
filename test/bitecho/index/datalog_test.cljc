@@ -17,7 +17,8 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as ridx]
-            [bitecho.state.root :as sroot]
+            [bitecho.kernel :as kernel]
+            [bitecho.status.core :as status-core]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
@@ -317,15 +318,15 @@
           hydrated-ri (ridx/hydrate-read-index legacy-state)
           state-with-idx (assoc legacy-state :read-index hydrated-ri)
           ;; Belt-and-suspenders check #1: state/root sanitizer strips :read-index
-          root-sanitized (sroot/sanitize-state-root-for-persistence
-                          (assoc (sroot/init-state-root {:runtime :light-node}) :core/validator state-with-idx))
+          root-sanitized (kernel/sanitize-state-root-for-persistence
+                          (assoc (status-core/init-state-root {:runtime :light-node}) :core/validator state-with-idx))
           ;; Belt-and-suspenders check #2: dedup-light-state-for-persistence strips :read-index
           deduped (hub-pers/dedup-light-state-for-persistence state-with-idx)
           ;; Encode -> raw wire decode -> full decode-light-state
           wire-bytes (hub-pers/encode-light-state state-with-idx)
           raw-decoded (fressian/decode-local-persistence-wire wire-bytes)
           full-decoded (hub-pers/decode-light-state wire-bytes)]
-      (is (contains? sroot/forbidden-persistence-keys :read-index))
+      (is (contains? kernel/forbidden-persistence-keys :read-index))
       (doseq [m [(:core/validator root-sanitized) deduped raw-decoded]]
         (is (nil? (:read-index m)) ":read-index MUST be stripped before persistence"))
       (is (< (fressian/count-bytes wire-bytes) (* 1280 1024))
@@ -349,7 +350,7 @@
 (defspec ^{:doc "Gate 3: zero forbidden persistence keys or session crypto secrets ever appear in any transacted datom"}
   prop-secrets-boundary-guard-test
   20
-  (let [secret-keys (set/union sroot/forbidden-persistence-keys
+  (let [secret-keys (set/union kernel/forbidden-persistence-keys
                                #{:ephemeral-priv :ratchet :pq-secret-key :handshake-state
                                  :tx-key :rx-key :offer-nonce :group-key-bytes})]
     (prop/for-all [secret-val (gen/fmap #(str "secret" %) gen/string-alphanumeric)]

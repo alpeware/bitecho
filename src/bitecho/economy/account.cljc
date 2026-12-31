@@ -295,10 +295,6 @@
               0
               (or (:cells st) (get-in st [:cell-shadow :cells]) {}))))
 
-(def valid-cell-modes
-  "BIP-078B: Sole ratified live Cell lifecycle mode (`:active-cutover`)."
-  #{:active-cutover})
-
 (defn- cell-schema-v3?
   [s]
   (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))

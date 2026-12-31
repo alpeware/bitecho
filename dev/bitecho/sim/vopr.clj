@@ -35,7 +35,6 @@
             [bitecho.kernel :as kernel]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.sim :as sim-shell]
@@ -2841,7 +2840,7 @@
                             :peers-map {pub-hex (:public kp)}
                             :mesh-nodes {pub-hex 1.0}}))
         sim-sh (sim-shell/create-sim-shell {:persist-mode :manual})
-        rt (bip048-rt/create-runtime {:chain init-chain} sim-sh)
+        rt (kernel-exec/create-driver {:chain init-chain} sim-sh)
         root-atom (:state-atom rt)
         fail-set (set fail-epochs)
         stale-set (set stale-gen-epochs)
@@ -2873,18 +2872,22 @@
                    sim-sh
                    [{:fx/type :fx/persist :op :save-root :gen cur-gen :seq ep :durable durable-payload}]
                    (fn [_] nil))
-                  ;; Optional stale-generation callback injection via runtime/dispatch-runtime-event
+                  ;; Optional stale-generation callback injection via driver/fence-effects + handle-persist-callback
                   (when inject-stale?
-                    (let [req-st0 (-> (bip048-rt/init-runtime-state {:epoch (dec ep) :voted-epochs before-voted})
-                                      (bip048-rt/dispatch-runtime-event
-                                       {:op :vote/request
-                                        :epoch ep
-                                        :vote-envelope {:epoch ep :block-hash (str "bh-" ep)}})
-                                      first)
-                          req-gen (long (get-in req-st0 [:ephemeral :persist :generation] 1))
+                    (let [[req-st0 _] (kernel-exec/fence-effects
+                                       (assoc-in (kernel/init-runtime-state {:epoch (dec ep) :voted-epochs before-voted})
+                                                 [:ephemeral :persist]
+                                                 {:phase :idle :gen 1 :seq 0 :last-fsync-seq 0 :acked-seqs #{}
+                                                  :committed {:epoch (dec ep) :voted-epochs before-voted}
+                                                  :inflight {} :pending-sends [] :ignored-stale 0})
+                                       [{:fx/type :fx/persist :op :save-root :barrier? true
+                                         :durable {:epoch ep :voted-epochs (conj before-voted ep)}}
+                                        {:fx/type :fx/stream :op :send-frame :stream-id "bft"
+                                         :payload {:epoch ep :block-hash (str "bh-" ep)}}])
+                          req-gen (long (get-in req-st0 [:ephemeral :persist :gen] 1))
                           dropped0 (long (get-in req-st0 [:diagnostics :dropped] 0))
                           [after-stale stale-fx]
-                          (bip048-rt/dispatch-runtime-event
+                          (kernel-exec/handle-persist-callback
                            req-st0
                            {:op :persist/saved
                             :ingress :shell
@@ -2925,21 +2928,21 @@
              :fx/diagnose #(swap! diags conj %)
              :fx/send
              (fn [eff]
-               (when (bip048-rt/vote-shaped-command? eff)
+               (when (kernel/vote-shaped-command? eff)
                  (let [disk-bs (sim-shell/last-persisted-bytes sim-sh)
                        disk-map (when disk-bs (fressian/decode-canonical disk-bs))
-                       cmd-ep (bip048-rt/vote-command-epoch eff)]
+                       cmd-ep (kernel/vote-command-epoch eff)]
                    (when-not (and disk-map (contains? (set (:voted-epochs disk-map)) (long cmd-ep)))
                      (swap! acc assoc :disk-before-vote-ok? false))))
                (fx/exec-effects! sim-sh [{:fx/type :fx/stream :op :send :cmd eff}] (fn [_] nil)))}]
         (kernel-exec/step-and-exec!
          root-atom
-         #(bip048-rt/step-validator-root %1 %2 {:from-network? false :persist? true})
+         #(kernel/step-validator-root %1 %2 {:from-network? false :persist? true})
          {:type :tick :rng (crypto/make-random (+ (long seed) ep))}
          handlers
          {:max-depth 32
           :persist-barrier-fn persist-barrier-fn
-          :on-barrier-rollback! (fn [_] (swap! root-atom bip048-rt/rollback-pending-vote-barrier))
+          :on-barrier-rollback! (fn [_] (swap! root-atom kernel/rollback-pending-vote-barrier))
           :on-diagnose! #(swap! diags conj %)})
         (let [after-st (kernel/chain-state @root-atom)
               after-voted (set (:voted-epochs after-st))
@@ -2965,7 +2968,7 @@
                            (cond-> (update m :persisted conj ep)
                              (not succ-ok?) (assoc :success-ok? false)))))))))
     (let [{:keys [rolled-back persisted stale-rejections disk-before-vote-ok? fail-ok? success-ok?]} @acc
-          emitted-votes (count (filter #(bip048-rt/vote-shaped-command? (:cmd %))
+          emitted-votes (count (filter #(kernel/vote-shaped-command? (:cmd %))
                                        (sim-shell/sent-stream-frames sim-sh)))
           stale-ok? (if (seq stale-set) (pos? stale-rejections) true)
           fail-checked? (and fail-ok? (= fail-set rolled-back))

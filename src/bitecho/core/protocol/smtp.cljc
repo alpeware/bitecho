@@ -291,3 +291,29 @@
           {:state (fx/record-diag state :protocol-errors)
            :responses ["500 5.5.1 Command unrecognized"]
            :effects [{:fx/type :fx/diagnose :reason :smtp-unrecognized-command}]})))))
+
+;; =============================================================================
+;; SMTP Line Buffer Bounds (Moved from deleted `bitecho.state.root` per BIP-081 CC-1.5)
+;; =============================================================================
+
+(def default-max-smtp-line-bytes
+  "Default maximum buffered bytes per SMTP socket without a newline (64 KiB)."
+  65536)
+
+(defn check-smtp-line-buffer-bound
+  "BIP-028 Phase 1: Pure guard enforcing hard byte cap on per-socket SMTP line accumulation.
+   Returns `{:ok? bool :effects [...]}`."
+  ([cur-len add-len]
+   (check-smtp-line-buffer-bound cur-len add-len default-max-smtp-line-bytes))
+  ([cur-len add-len max-bytes]
+   (let [cap (max 1 (long (or max-bytes default-max-smtp-line-bytes)))
+         next-len (+ (long (or cur-len 0)) (long (or add-len 0)))]
+     (if (> next-len cap)
+       {:ok? false
+        :effects [{:fx/type :fx/diagnose
+                   :reason :smtp-line-buffer-overflow
+                   :buffered-bytes next-len
+                   :max-bytes cap}]}
+       {:ok? true
+        :effects []}))))
+

@@ -7,6 +7,7 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
+            [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
@@ -34,14 +35,12 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -230,7 +229,7 @@
    nodes emit signed `:v 2` at `t=0`. Fails closed (`nil`) when locked or rotated without ML-DSA-65 SK."
   [ident]
   (when (map? ident)
-    (let [pqc-opts (light-rt/identity->pqc-cmd-opts ident)
+    (let [pqc-opts (conn-core/identity->pqc-cmd-opts ident)
           pk-hex (:mldsa65-pk-hex pqc-opts)
           sk (:mldsa65-privkey-bytes pqc-opts)
           pk-bytes (when (schema/non-blank-str? pk-hex)
@@ -438,7 +437,7 @@
    (merge {:now-ms (now-ms) :ingress (or (:ingress cli-opts) :cli)
            :generation (or (:generation cli-opts) (:shell-generation st) (kernel/current-generation st))
            :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
-          (light-rt/identity->pqc-cmd-opts identity)
+          (conn-core/identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))
 
 (defn- resolve-mesh-peer-id
@@ -562,7 +561,7 @@
                       0
                       (concat p2p-sends ingress-sends))
             mesh-ok? (boolean (send-default!))]
-        (light-rt/finalize-route-net-outcome
+        (conn-core/finalize-route-net-outcome
          mesh-ok? (pos? p2p-sent) p2p-sent
          (when-not (or mesh-ok? (pos? p2p-sent)) "broadcast-route-failed")))
 
@@ -580,7 +579,7 @@
                                     (fn [st]
                                       (let [cmd-res (handle-cmd-now
                                                      st
-                                                     (light-rt/build-p2p-channel-state-cmd
+                                                     (conn-core/build-p2p-channel-state-cmd
                                                       p2p-sid false {:error err-str})
                                                      privkey-bytes)]
                                         (fx/fold-state-fx (:state cmd-res) (:effects cmd-res)))))))]
@@ -594,19 +593,19 @@
                                (mark-disconnected! (str "direct-send-failed: " (or (ex-message ex) (str ex))))
                                false))]
             (if direct-ok?
-              (light-rt/finalize-route-net-outcome false true 1 nil)
+              (conn-core/finalize-route-net-outcome false true 1 nil)
               (let [mesh-ok? (boolean (send-default!))]
-                (light-rt/finalize-route-net-outcome
+                (conn-core/finalize-route-net-outcome
                  mesh-ok? false 0 (when-not mesh-ok? "direct-and-mesh-send-failed")))))
           (do
             (mark-disconnected! "no-direct-route")
             (let [mesh-ok? (boolean (send-default!))]
-              (light-rt/finalize-route-net-outcome
+              (conn-core/finalize-route-net-outcome
                mesh-ok? false 0 (when-not mesh-ok? "no-direct-or-mesh-route"))))))
 
       :else
       (let [mesh-ok? (boolean (send-default!))]
-        (light-rt/finalize-route-net-outcome
+        (conn-core/finalize-route-net-outcome
          mesh-ok? false 0 (when-not mesh-ok? "mesh-send-failed"))))))
 
 ;; =============================================================================
@@ -659,7 +658,7 @@
                       (fn []
                         (let [prev-st @state-atom
                               {:keys [sync-state state effects finalized-epoch]}
-                              (light-rt/apply-auto-sync-fetch-ok @sync-atom prev-st res cur-gen (now-fn))]
+                              (conn-core/apply-auto-sync-fetch-ok @sync-atom prev-st res cur-gen (now-fn))]
                           (reset! sync-atom sync-state)
                           (merge-delta! state-atom prev-st state)
                           (when state-file
@@ -691,7 +690,7 @@
                                   (merge {:now-ms (now-fn) :ingress :internal
                                           :generation (or (:shell-generation base-st)
                                                           (kernel/current-generation base-st))}
-                                         (light-rt/identity->pqc-cmd-opts identity) env2-opts))
+                                         (conn-core/identity->pqc-cmd-opts identity) env2-opts))
                           raw-replays (hub-session/build-unacked-replay-envelopes base-st privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
@@ -718,7 +717,7 @@
                     (finish!)))
                 (let [prev-st @state-atom
                       {:keys [sync-state state effects error]}
-                      (light-rt/apply-auto-sync-fetch-error @sync-atom prev-st (:error res) cur-gen (now-fn))]
+                      (conn-core/apply-auto-sync-fetch-error @sync-atom prev-st (:error res) cur-gen (now-fn))]
                   (reset! sync-atom sync-state)
                   (merge-delta! state-atom prev-st state)
                   (when conn-atom
@@ -844,8 +843,8 @@
    and `execute-hydrated-command-async!`."
   [{:keys [verb cls eff-domain-verb cmd-map state-atom state-file prev-state identity relay-url opts io serve-mode?]}
    on-res!]
-  (let [art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
-        art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map relay-url)
+  (let [art-relay (conn-core/extract-cmd-relay-url cmd-map relay-url)
+        art-relay-urls (conn-core/extract-cmd-relay-urls cmd-map relay-url)
         run-io! (fn [k & args]
                   (if-let [h (k io)] (apply h args) (unsupported-verb! on-res! verb)))]
     (cond
@@ -871,7 +870,7 @@
         (h cmd-map state-atom identity state-file relay-url on-res!)
         (on-res! (hub-dispatch/handle-command
                   @state-atom cmd-map (:privkey-bytes identity)
-                  (assoc (light-rt/identity->pqc-cmd-opts identity)
+                  (assoc (conn-core/identity->pqc-cmd-opts identity)
                          :now-ms (now-ms) :ingress (or (:ingress opts) :cli)
                          :generation (or (:generation opts) (:shell-generation @state-atom) (kernel/current-generation @state-atom))))))
 
@@ -882,8 +881,8 @@
           (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io on-res!)
           (execute-artifact-put-net! state-atom cmd-map identity art-relay io on-res!)))
 
-      (light-rt/remote-mode-b-datalog-query? eff-domain-verb cmd-map)
-      (light-rt/execute-remote-mode-b-datalog-query!
+      (conn-core/remote-mode-b-datalog-query? eff-domain-verb cmd-map)
+      (conn-core/execute-remote-mode-b-datalog-query!
        state-atom cmd-map identity relay-url opts
        (assoc io :storage-rpc-datalog-query! storage-rpc-datalog-query! :env2-snapshot-keys env2-snapshot-keys)
        on-res!)
@@ -946,7 +945,7 @@
                   (map? cmd-or-line) cmd-or-line
                   (string? cmd-or-line) ((:parse-json io) cmd-or-line)
                   :else nil)
-        wait-ms (light-rt/extract-wait-open-ms cmd-map)
+        wait-ms (conn-core/extract-wait-open-ms cmd-map)
         relay-url ((:resolve-relay-url io) bootstrap conn-opts)]
     (if-not (and (map? cmd-map) (contains? cmd-map "cmd"))
       (finish-immediate! {"ok" false
@@ -954,7 +953,7 @@
                                     "empty-line"
                                     "malformed-request")})
       (let [verb (get cmd-map "cmd")
-            cls (light-rt/classify-command-execution verb cmd-map {} relay-url)
+            cls (conn-core/classify-command-execution verb cmd-map {} relay-url)
             sync-wanted? (:sync-wanted? cls)
             after-sync!
             (fn [sync-res]
@@ -969,11 +968,11 @@
                                                               (not (contains? effective-map "now_ms")))
                                                        (assoc effective-map "now_ms" (now-ms))
                                                        effective-map)
-                              cls2 (light-rt/classify-command-execution verb effective-map-with-now {} relay-url)
+                              cls2 (conn-core/classify-command-execution verb effective-map-with-now {} relay-url)
                               after-cmd!
                               (fn [res0]
                                 (let [res1 (commit-cmd-res-and-out-file! io state-atom state-file prev-state eff-domain-verb effective-map res0)
-                                      art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)
+                                      art-relay (conn-core/extract-cmd-relay-url effective-map relay-url)
                                       pre-planned-st @state-atom]
                                   (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
                                     ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (hub-common/fx-reply res1)))
@@ -1004,7 +1003,7 @@
                                                 has-live-peers? (boolean (or (and p2p-peers-atom (seq @p2p-peers-atom))
                                                                              (and ingress-peers-atom (seq @ingress-peers-atom))))
                                                 {:keys [needs-net? deferred-forward? has-p2p-env?]}
-                                                (light-rt/compute-serve-line-net-decision verb cmd-map res currently-live? has-live-peers?)
+                                                (conn-core/compute-serve-line-net-decision verb cmd-map res currently-live? has-live-peers?)
                                                 commit-intent!
                                                 (fn [res-map outcome]
                                                   (if-let [intent (:fanout-intent res-map)]
@@ -1025,10 +1024,10 @@
                                                 (fn [env _err]
                                                   (step-light-state! state-atom
                                                                      (fn [st]
-                                                                       (:state (state-root/route-control-plane-envelope
+                                                                       (:state (app-rel/route-control-plane-envelope
                                                                                 st
                                                                                 env
-                                                                                (light-rt/build-control-plane-failure-channels relay-url))))))
+                                                                                (conn-core/build-control-plane-failure-channels relay-url))))))
                                                 finish-send-err!
                                                 (fn [err kind {:keys [commit-intent? mark-disconnected?]}]
                                                   (if (= verb "send")
@@ -1038,15 +1037,15 @@
                                                           (step-light-state! state-atom #(:state (hub-dispatch/commit-delivery-outcome
                                                                                                   % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)})))))
                                                       (sync-and-save!)
-                                                      (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))
+                                                      (finish-immediate! (conn-core/build-send-failure-response verb res err kind)))
                                                     (do
                                                       (step-light-state! state-atom
                                                                          (fn [st]
                                                                            (if (some? mark-disconnected?)
-                                                                             (light-rt/merge-p2p-sessions-on-rollback prev-state st err {:mark-disconnected? mark-disconnected?})
-                                                                             (light-rt/merge-p2p-sessions-on-rollback prev-state st err))))
+                                                                             (conn-core/merge-p2p-sessions-on-rollback prev-state st err {:mark-disconnected? mark-disconnected?})
+                                                                             (conn-core/merge-p2p-sessions-on-rollback prev-state st err))))
                                                       (sync-conn-diag! io state-atom conn-atom)
-                                                      (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))))]
+                                                      (finish-immediate! (conn-core/build-send-failure-response verb res err kind)))))]
                                             (if-not needs-net?
                                               (let [final-resp (if deferred-forward?
                                                                  (do
@@ -1297,7 +1296,7 @@
     (let [st0 @state-atom
           cmd-res (handle-cmd-now
                    st0
-                   (light-rt/build-p2p-channel-state-cmd sid connected? opts)
+                   (conn-core/build-p2p-channel-state-cmd sid connected? opts)
                    privkey-bytes)]
       (merge-res-delta! state-atom st0 cmd-res)
       (when (and state-file save-state!)
@@ -1431,7 +1430,7 @@
                                        :cljs (satisfies? IDeref mdns-table-atom))
                                   @mdns-table-atom
                                   mdns-table-atom)))
-            queries (light-rt/extract-mdns-queries candidates (read-mdns-state))
+            queries (conn-core/extract-mdns-queries candidates (read-mdns-state))
             queried? (boolean
                       (when (and (seq queries) (:send-fn mdns-svc))
                         (reduce (fn [acc q]
@@ -1443,7 +1442,7 @@
             (fn []
               (let [mdns-state' (read-mdns-state)
                     proxy-url ((:resolve-proxy-url io))
-                    parsed-candidates (light-rt/filter-p2p-candidates candidates mdns-state' proxy-url)
+                    parsed-candidates (conn-core/filter-p2p-candidates candidates mdns-state' proxy-url)
                     dial-ctx {:state-atom state-atom
                               :p2p-peers-atom p2p-peers-atom
                               :ingress-peers-atom ingress-peers-atom
@@ -1502,7 +1501,7 @@
   [_state-dir state-atom state-file identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
   (let [finish! (fn [resp] (when on-done (on-done resp)))
         verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
-        cls0 (light-rt/classify-command-execution verb raw-cmd-map opts effective-relay-url)
+        cls0 (conn-core/classify-command-execution verb raw-cmd-map opts effective-relay-url)
         mcp-presync? (boolean (:mcp-presync? opts))
         mcp-wait-poll? (boolean (:mcp-wait-poll? opts))
         mcp-safe-poll? (boolean (:mcp-safe-poll? opts))
@@ -1518,9 +1517,9 @@
                             (enrich-fn verb dir-cmd-map effective-relay-url)
                             (enrich-fn verb dir-cmd-map))
                           dir-cmd-map)
-                cls (light-rt/classify-command-execution verb cmd-map opts effective-relay-url)
+                cls (conn-core/classify-command-execution verb cmd-map opts effective-relay-url)
                 eff-domain-verb (:eff-domain-verb cls)
-                art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
+                art-relay (conn-core/extract-cmd-relay-url cmd-map effective-relay-url)
                 peek? (boolean (or (:peek? opts) (schema/kget cmd-map "peek" :peek)))
                 explicit-sync? (:sync-wanted? cls)
                 sync-needed? (boolean (and (:sync-account! io)
@@ -1539,7 +1538,7 @@
                     (let [poll-opts (if mcp-safe-poll?
                                       (assoc (or opts {})
                                              :peek? peek?
-                                             :subnets (light-rt/compute-mcp-poll-subnets @state-atom cmd-map)
+                                             :subnets (conn-core/compute-mcp-poll-subnets @state-atom cmd-map)
                                              :relay-url effective-relay-url)
                                       opts)]
                       (if-not mcp-safe-poll?
@@ -1626,14 +1625,14 @@
                       (safe-poll-once!
                        (fn [initial-poll-envs]
                          (let [wait-interval-ms (or (:mcp-wait-poll-interval-ms opts)
-                                                    light-rt/default-mcp-wait-poll-interval-ms)
+                                                    conn-core/default-mcp-wait-poll-interval-ms)
                                delay-fn (:delay! io)
                                has-wait-poller? (boolean (and mcp-wait-poll? poll-wanted? delay-fn))]
                            (letfn [(step! [rem-ms acc-envs]
                                      (dispatch-once!
                                       (fn [{:keys [prev-state res1]}]
                                         (let [plan (when has-wait-poller?
-                                                     (light-rt/plan-mcp-wait-poll
+                                                     (conn-core/plan-mcp-wait-poll
                                                       {:verb verb
                                                        :resp (hub-common/fx-reply res1)
                                                        :remaining-ms rem-ms
@@ -1649,7 +1648,7 @@
                                                                   (into acc-envs more-envs))))))
                                             (finalize-handle! prev-state res1 acc-envs))))))]
                              (step! (if mcp-wait-poll?
-                                      (light-rt/resolve-mcp-wait-budget-ms cmd-map opts)
+                                      (conn-core/resolve-mcp-wait-budget-ms cmd-map opts)
                                       0)
                                     (vec (or initial-poll-envs []))))))))))]
             (if sync-needed?
@@ -1705,7 +1704,7 @@
                     (let [bootstrap (:descriptor b-res)
                           _ (when-let [f (:apply-telemetry! io)] (f opts))
                           loaded-state ((:load-state! io) state-file opts)
-                          hyd (light-rt/hydrate-startup-state
+                          hyd (conn-core/hydrate-startup-state
                                loaded-state identity bootstrap opts
                                (when (contains? opts :reset-network-state?)
                                  {:reset-network-state? (boolean (:reset-network-state? opts))}))]
@@ -1738,16 +1737,16 @@
    bounded shell registries (`:shell/p2p-peers`, `:shell/ingress-peers`, `:shell/peer-ice-pwds`)."
   [node-id runtime-kw peer-ice-pwds-atom]
   (reduce (fn [r spec]
-            (first (state-root/register-resource-registry r spec)))
-          (state-root/register-persistence-sanitizer
-           (state-root/init-state-root {:node-id node-id :runtime runtime-kw})
+            (first (status-core/register-resource-registry r spec)))
+          (status-core/register-persistence-sanitizer
+           (status-core/init-state-root {:node-id node-id :runtime runtime-kw})
            hub-pers/sanitize-core-state-for-persistence)
           [{:registry/name :shell/p2p-peers
-            :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :fifo}
+            :registry/bound {:max-entries status-core/default-max-p2p-peers :max-bytes nil :eviction :fifo}
             :registry/reaper {:on-close true :on-shutdown true}
             :registry/destroy! close-entry!}
            {:registry/name :shell/ingress-peers
-            :registry/bound {:max-entries state-root/default-max-ingress-peers :max-bytes nil :eviction :fifo}
+            :registry/bound {:max-entries status-core/default-max-ingress-peers :max-bytes nil :eviction :fifo}
             :registry/reaper {:on-close true :on-shutdown true}
             :registry/destroy! close-entry!}
            {:registry/name :shell/peer-ice-pwds
@@ -1756,7 +1755,7 @@
             :registry/destroy! (fn [x]
                                  (when peer-ice-pwds-atom
                                    (when-let [u (if (map? x) (:ufrag x) x)]
-                                     (swap! peer-ice-pwds-atom rt-adapter/dissoc-peer-ice-pwd u))))}]))
+                                     (swap! peer-ice-pwds-atom kernel-exec/dissoc-peer-ice-pwd u))))}]))
 
 (defn run-serve-reconnect!
   "Shared cross-platform CPS-capable validator reconnect step for `run-serve!`.
@@ -1875,7 +1874,7 @@
                (let [evts (hub-common/fx-stdout-events rx-res)]
                  (doseq [evt evts]
                    ((:emit! io) evt)))))))
-       (doseq [{:keys [session-id cmd]} (light-rt/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
+       (doseq [{:keys [session-id cmd]} (conn-core/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
          (step-light-state! state-atom #(hub-dispatch/record-reoffer-attempt % session-id t))
          (when (some? state-file)
            ((:save-state-async! io) state-file @state-atom))
@@ -3624,7 +3623,7 @@
     (fn [env]
       (if-let [cid @channel-id]
         (let [payload (try
-                        (light-rt/encode-outbound-v2-wire
+                        (conn-core/encode-outbound-v2-wire
                          env (:bytes-pred io)
                          (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
                          env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts)
@@ -3744,7 +3743,7 @@
                         (swap! ingress-peers-atom #(if (contains? % peer-key) (apply update % peer-key assoc kvs) %)))
             peer-send! (fn [env]
                          (let [payload (try-nil
-                                        #(light-rt/encode-outbound-v2-wire
+                                        #(conn-core/encode-outbound-v2-wire
                                           env (:bytes-pred io)
                                           (or (:mldsa65-signer opts) (identity->mldsa65-signer identity))
                                           env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts))]
@@ -3777,7 +3776,7 @@
                             (on-close-fn {:type :on-close})))]
         ((:admit-bounded-peer! io) ingress-peers-atom peer-key
                                    {:send-fn peer-send! :close-fn peer-close! :peer-cid 0}
-                                   state-root/default-max-ingress-peers :shell/ingress-peers state-atom)
+                                   status-core/default-max-ingress-peers :shell/ingress-peers state-atom)
         ((:api-set-callbacks! io)
          peer-node
          {:on-open #(upd-peer! :peer-cid (event-channel-id %))
@@ -3821,7 +3820,7 @@
                             ((:admit-bounded-peer! io)
                              p2p-peers-atom norm-sender
                              {:send-fn peer-send! :close-fn peer-close! :session-id sid :generation my-gen}
-                             state-root/default-max-p2p-peers :shell/p2p-peers state-atom))
+                             status-core/default-max-p2p-peers :shell/p2p-peers state-atom))
                           (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                         (when state-atom
                           (let [err (:error admitted)]
@@ -4210,7 +4209,7 @@
 (defn- fx-diag? [x] (= :fx/diagnose (:fx/type x)))
 
 (defn- init-lc [m peer-id]
-  (or (:shell-lifecycle m) (rt-adapter/init-shell-lifecycle {:peer-id (or peer-id :default)})))
+  (or (:shell-lifecycle m) (kernel-exec/init-shell-lifecycle {:peer-id (or peer-id :default)})))
 
 (defn conn-event->shell-lifecycle-event
   "Maps a shell connection transition event onto a canonical `runtime-adapter`
@@ -4264,7 +4263,7 @@
      (let [effs (kernel-exec/swap-transition!
                  peers-atom
                  #(ureg/put-meta-entry % ::order peer-id entry
-                                       {:max-entries (or max-peers state-root/default-max-p2p-peers)
+                                       {:max-entries (or max-peers status-core/default-max-p2p-peers)
                                         :name (or registry-name :shell/peers)}))]
        (kernel-exec/exec-effects!
         effs
@@ -4435,7 +4434,7 @@
         pf (:mode-b-floors initial-state)
         qc (or (schema/kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
         {:keys [ok? error action floors effects consume-marker?]}
-        (state-root/check-floor-release-generation
+        (witness/check-floor-release-generation
          pf active-generation
          (cond-> {:lkg-recovery? lkg? :chain-state-qc qc}
            mi (merge (select-keys mi [:marker-mode :marker-fsynced?]))))]
@@ -4481,7 +4480,7 @@
    shell lifecycle slot for `:node-light-node` or `:jvm-light-node`."
   [peer-id]
   (assoc (conn-core/init-conn-state)
-         :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id peer-id})))
+         :shell-lifecycle (kernel-exec/init-shell-lifecycle {:peer-id peer-id})))
 
 (defn transition-conn-with-lifecycle
   "Pure single-authority reducer (`P1-2A`) transitioning conn state and `:shell-lifecycle`
@@ -4500,7 +4499,7 @@
                     [(-> blc (assoc :generation ng) (update :ignored-stale inc0) (update :dropped inc0))
                      [{:fx/type :fx/diagnose :code :stale-generation-ignored :op op :expected-generation cg :actual-generation (:generation ev)}]]
                     :else
-                    (let [[l1 f1] (rt-adapter/transition-shell-lifecycle
+                    (let [[l1 f1] (kernel-exec/transition-shell-lifecycle
                                    (if (and (= :dial-open op) (> ng cg)) (assoc blc :generation ng) blc) lc-ev)]
                       [(assoc l1 :generation ng)
                        (mapv #(if (= [:fx/stream :dial] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
@@ -4880,7 +4879,7 @@
                                    (:diagnostics plan))))
       (doseq [act (:actions plan)
               :when (and (= :p2p-reoffer (:action act)) (some? (:session-id act)))]
-        (let [eff-rurl (light-rt/resolve-effective-relay-url opts bootstrap nil)
+        (let [eff-rurl (conn-core/resolve-effective-relay-url opts bootstrap nil)
               cands (or (seq (:default-p2p-candidates @state-atom)) (when eff-rurl [eff-rurl]))]
           (when (seq cands)
             (on-reoffer! {"cmd" "p2p-offer" "session_id" (:session-id act) "candidates" (vec cands)})))))
@@ -4956,7 +4955,7 @@
   "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner
    driven by `bitecho.lifecycle.lock-core/transition-lock` (Rules 4 & 5)."
   [state-dir opts io]
-  (rt-adapter/acquire-serve-lock!
+  (kernel-exec/acquire-serve-lock!
    state-dir
    (if (:timestamp-ms opts) opts (assoc opts :timestamp-ms (now-ms)))
    io))
@@ -5111,7 +5110,7 @@
                   ((:bytes-pred io) envelope) ((:bytes->hex io) envelope)
                   (map? envelope) (try (let [signer (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
                                              eff-env (if signer
-                                                       (light-rt/upgrade-outbound-agent-envelope-v2
+                                                       (conn-core/upgrade-outbound-agent-envelope-v2
                                                         envelope signer env2/wrap-agent-event-detailed opts)
                                                        envelope)]
                                          ((:bytes->hex io) ((:encode-map io) eff-env)))
@@ -5403,7 +5402,7 @@
         peer-send! (fn [env]
                      (if-let [cid (get-channel-id)]
                        (if-let [payload (try-nil
-                                         #(light-rt/encode-outbound-v2-wire
+                                         #(conn-core/encode-outbound-v2-wire
                                            env bytes-pred
                                            (or (:mldsa65-signer eff-ctx)
                                                (identity->mldsa65-signer (or (:identity dial-info) {:privkey-bytes privkey-bytes})))
@@ -5416,7 +5415,7 @@
                      state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
                      assigned-gen on-close-fired? state-file save-state-async!)
         peer-close! #(try-nil (fn [] (api-close! client-node) (on-close-fn {:type :on-close})))
-        remote-sdp (light-rt/build-p2p-remote-sdp cand dial-info normalize-fingerprint proxy-url)
+        remote-sdp (conn-core/build-p2p-remote-sdp cand dial-info normalize-fingerprint proxy-url)
         on-message (fn [evt]
                      (let [nip (node-transport-ip client-node)
                            eff-ip (if (= "unknown-transport" nip)
@@ -5550,7 +5549,7 @@
         (do
           (when on-deferred! (on-deferred!))
           false)
-        (let [encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence flat-st))]
+        (let [encoded (hub-pers/encode-light-state (kernel/sanitize-state-root-for-persistence flat-st))]
           (write-atomic! (str state-file) encoded)
           true)))))
 
@@ -5620,7 +5619,7 @@
   [cmd-map state-atom identity relay-url io fail-reason on-done]
   (let [id-map (if (map? identity) identity {})
         sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
-        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
+        art-relay (conn-core/extract-cmd-relay-url cmd-map relay-url)
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
         owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (schema/kget id-map :pubkey-hex :pubkey) "")))
         rpc-sk (:privkey-bytes id-map)
@@ -6228,7 +6227,7 @@
                                          "principal_id" (:principal-id existing-mldsa)}))
               (maybe-submit!
                (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv sub-target (:record rebuilt)
-                                                             {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})
+                                                             {:mldsa65-signer (conn-core/mldsa-rec->signer existing-mldsa)})
                st #(with-cmd {"ok" false "error" (name %) "principal_id" (:principal-id existing-mldsa)})
                (fn [submitted?]
                  (reset-live! existing-mldsa)
@@ -6259,7 +6258,7 @@
                               (not jvm-cmd-format?) (fx/record-diag :principal-rotated))]
                     (maybe-submit!
                      (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
-                                                                   {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})
+                                                                   {:mldsa65-signer (conn-core/mldsa-rec->signer verify-mldsa)})
                      st' #(if jvm-cmd-format? {"ok" false "cmd" "rotate-principal" "error" (name %)} (format-error (name %)))
                      (fn [submitted?]
                        (reset-live! verify-mldsa)

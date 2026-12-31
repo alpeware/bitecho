@@ -361,61 +361,14 @@
      :nonce eff-nonce}))
 
 (defn check-dac-spend-authorization
-  "Checks whether the current state's DAC permits spending `amount` in `required-scopes`.
-   Returns {:ok? true :new-dac-spend ...} on success or when no DAC is attached.
-   Returns {:ok? false :error <reason>} if DAC is invalid, expired, revoked, scope not permitted,
-   or if (+ current-spent amount) > max-spend-per-epoch.
-   Tracks cumulative spend per DAC ID under :dac-spend {dac-id {:epoch current-epoch :spent new-spent}}."
+  "Delegates to `bitecho.hub.common/check-dac-spend-authorization`."
   [state amount required-scopes]
-  (if-let [dac (:dac state)]
-    (let [curr-epoch (common/effective-chain-epoch state)
-          dac-res (verify-dac dac {:expected-agent-pubkey (:pubkey state)
-                                   :current-epoch curr-epoch
-                                   :revoked-dac-ids (:revoked-dacs state)
-                                   :required-scope required-scopes})]
-      (if-not (:ok? dac-res)
-        (let [err (:error dac-res)]
-          {:ok? false :error (if (= err "dac-scope-not-permitted") "dac-scope-denied" err)})
-        (let [dac-id (:dac-id (:dac dac-res))
-              max-spend (long (or (:max-spend-per-epoch (:dac dac-res))
-                                  (:max-spend-per-epoch dac)
-                                  0))
-              dac-spend-map (if (map? (:dac-spend state)) (:dac-spend state) {})
-              current-record (get dac-spend-map dac-id)
-              current-spent (if (and (map? current-record)
-                                     (= (:epoch current-record) curr-epoch))
-                              (long (or (:spent current-record) 0))
-                              0)
-              new-spent (+ current-spent (long amount))]
-          (if (> new-spent max-spend)
-            {:ok? false :error "dac-max-spend-exceeded"}
-            {:ok? true
-             :new-dac-spend (assoc dac-spend-map dac-id {:epoch curr-epoch :spent new-spent})}))))
-    {:ok? true :new-dac-spend (:dac-spend state)}))
+  (common/check-dac-spend-authorization state amount required-scopes))
 
 (defn keystore-locked-result
-  "Fail-closed result with counted `:diagnose` effect when a signing verb is invoked
-   with `nil` private key bytes (Rule 5: Zero Silent Failures).
-   Surfaces `:keystore-security-tier` and an actionable hint distinguishing
-   `:ephemeral-readonly-orphaned`, `:webcrypto-non-extractable`, and `:webauthn-locked`."
+  "Delegates to `bitecho.hub.common/keystore-locked-result`."
   [state verb]
-  (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
-        tier (cond
-               (keyword? raw-tier) raw-tier
-               (schema/non-blank-str? raw-tier) (keyword (str/trim raw-tier))
-               :else :keystore-locked)
-        tier-str (name tier)
-        hint (case tier
-               :ephemeral-readonly-orphaned
-               "Read-only ephemeral browser identity after refresh: private key is not in memory. Call recoverFromWebCrypto() if a WebCrypto key was persisted, or create/unlock a hardware-backed identity before funding."
-               :webcrypto-non-extractable
-               "Non-extractable WebCrypto key is active for async auth/reads, but synchronous signing verbs require a wrapped WebCrypto keystore or hardware YubiKey unlock."
-               :webauthn-locked
-               "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
-               "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
-    (diag-err-reply state :keystore-locked-write-rejected "keystore-locked"
-                    {"verb" (str verb) "keystore_security_tier" tier-str "hint" hint}
-                    {:keystore-security-tier tier :verb (str verb)})))
+  (common/keystore-locked-result state verb))
 
 (defn exec-transfer
   "Executes a signed balance transfer command."
@@ -490,31 +443,9 @@
                                  [(:envelope res) deliver-env])))))))))))))
 
 (defn attach-event-principal-proof
-  "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map
-   when signing on behalf of a rotated `echp1...` principal."
+  "Delegates to `bitecho.hub.common/attach-event-principal-proof`."
   [event-map opts]
-  (let [pk-raw (:mldsa65-pk-hex opts)
-        pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
-        sk-bytes (:mldsa65-privkey-bytes opts)
-        dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-        unsigned-ev (reduce-kv assoc (sorted-map)
-                               (fressian/strip-untrusted-crypto-tags
-                                (dissoc event-map :sender :sender-pubkey-bytes :rng
-                                        :signature "signature" :principal-proof "principal_proof"
-                                        :protocol-version :dac
-                                        :envelope-version "envelope-version" "envelope_version")))
-        ev-bytes (fressian/encode-canonical unsigned-ev)
-        proof-res (principal/sign-principal-proof
-                   {:signer-alg :mldsa65
-                    :signer-pk pk-bytes
-                    :signer-sk sk-bytes
-                    :context :tx}
-                   ev-bytes
-                   dsa-prov)]
-    (when-not (:ok? proof-res)
-      (throw (ex-info (str "Failed to sign event principal-proof: " (or (:error proof-res) :sign-failed))
-                      {:error (:error proof-res)})))
-    (assoc event-map :principal-proof (:proof proof-res))))
+  (common/attach-event-principal-proof event-map opts))
 
 (defn exec-settle-intent
   "Executes a signed settle-intent command."

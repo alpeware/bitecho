@@ -7,6 +7,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.cache.core :as cache]
+            [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -43,14 +44,13 @@
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.browser-shell :as browser-shell]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state.root :as state-root]
+            [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.sync.core :as sync-core]
@@ -61,10 +61,10 @@
             [goog.object :as gobj]))
 
 (defonce
-  ^{:doc "BIP-074A: Single-authority browser shell runtime root via `runtime/create-runtime`."}
+  ^{:doc "BIP-074A / BIP-081 W2: Single-authority browser shell runtime root via `driver/create-driver`."}
   browser-runtime-atom
   (:state-atom
-   (runtime/create-runtime
+   (kernel-exec/create-driver
     {} nil
     {:root-extras
      {:anchor-state nil
@@ -88,7 +88,7 @@
       :mcp-bridge-stats {}}})))
 
 (defn- runtime-cursor-path [path]
-  (rt-adapter/make-atom-cursor browser-runtime-atom path))
+  (kernel-exec/make-atom-cursor browser-runtime-atom path))
 
 (defn- runtime-cursor [k]
   (runtime-cursor-path [k]))
@@ -130,22 +130,10 @@
              :on-telemetry (fn [fx]
                              (when-let [na @active-node-atom]
                                (when (fx/diagnose? fx)
-                                 (swap! na update :light-state fx/record-diag (or (:cause fx) (:reason fx) (:code fx) :browser-shell-diag)))))})
-        drv (kernel-exec/create-driver
-             {} sh
-             (fn [st ev]
-               (if-let [fx-vec (:effects ev)]
-                 [st fx-vec]
-                 [st []]))
-             {:state-atom browser-runtime-atom})]
-    drv))
-
-(defn dispatch-browser-driver-events!
-  "Dispatches canonical `:fx/*` effects (persist, HTTP, stream, host-control, diagnose)
-   through `shell/driver.cljc` (`dispatch-driver-event!`) + `BrowserShell`."
-  [effects]
-  (when (seq effects)
-    (kernel-exec/dispatch-driver-event! browser-driver {:op :browser/dispatch-fx :effects (vec effects)})))
+                                 (swap! na update :light-state fx/record-diag (or (:cause fx) (:reason fx) (:code fx) :browser-shell-diag)))))})]
+    (kernel-exec/create-driver
+     {} sh (fn [st ev] [st (or (:effects ev) [])])
+     {:state-atom browser-runtime-atom})))
 
 (defn- persist-node-state!
   "Sanitizes `state` and persists it via `shell/driver.cljc` + `BrowserShell` (`write-async-atomic!`)."
@@ -166,23 +154,19 @@
         tr-gen (opt :releaseGeneration :release-generation)
         tr-rcid (opt :appReleaseCid :app-release-cid)
         tr-comm (opt :commercialOperators :commercial-operators)
-        tr-lkg (opt :lkgReleaseCid :lkg-release-cid)
-        allow-ovr? (boolean (opt :allowUnpinnedTrustedRootOverride :allow-unpinned-override?))
-        manifest (or tr-m (:manifest (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)))]
+        manifest (or tr-m (:manifest (witness/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)))]
     (if (or app-rel tr-gen tr-rcid (and tr-dig (not (:expected-trust-root-digest opts-map))))
-      (state-root/verify-app-release-bound-trust-root
+      (witness/verify-app-release-bound-trust-root
        nil
        (or app-rel (cond-> {} tr-rcid (assoc :release-cid tr-rcid) tr-dig (assoc :trusted-root-digest tr-dig) (some? tr-gen) (assoc :release-generation tr-gen)))
        manifest
        (cond-> {:mode :boot :require-bound? (boolean (or app-rel tr-dig (some? tr-gen)))}
-         tr-rcid (assoc :expected-release-cid tr-rcid)
-         tr-comm (assoc :commercial-operators tr-comm)))
-      (state-root/verify-boot-trusted-root
+         tr-rcid (assoc :expected-release-cid tr-rcid) tr-comm (assoc :commercial-operators tr-comm)))
+      (witness/verify-boot-trusted-root
        manifest
-       (cond-> {:source (if tr-m :config :bundled) :allow-unpinned-override? allow-ovr?}
-         (or tr-lkg (:currentCid opts-map)) (assoc :has-lkg? true)
-         tr-comm (assoc :commercial-operators tr-comm)
-         tr-dig (assoc :expected-digest tr-dig))))))
+       (cond-> {:source (if tr-m :config :bundled) :allow-unpinned-override? (boolean (opt :allowUnpinnedTrustedRootOverride :allow-unpinned-override?))}
+         (or (opt :lkgReleaseCid :lkg-release-cid) (:currentCid opts-map)) (assoc :has-lkg? true)
+         tr-comm (assoc :commercial-operators tr-comm) tr-dig (assoc :expected-digest tr-dig))))))
 
 (defn- resolve-node-atom
   "Resolves the active browser node atom from `opts-clj`, falling back to `active-node-atom`."
@@ -894,17 +878,17 @@
                            nil))
                :on-telemetry #(when-let [c (or (:cause %) (get-in % [:diagnostic :code]) (:op %))]
                                 (browser/record-browser-cache-diagnostic! c node-atom (:detail %)))})
-         rt (runtime/create-runtime light-st bsh {:state-atom browser-runtime-atom})
+         rt (kernel-exec/create-driver light-st bsh {:state-atom browser-runtime-atom})
          bsh-handlers (kernel-exec/make-shell-exec-handlers bsh)
          step-runtime! #(kernel-exec/step-and-exec!
                          (:state-atom rt) kernel/step-one % bsh-handlers
                          {:on-diagnose! (fn [d] (browser/record-browser-cache-diagnostic! (or (:code d) :diagnose) node-atom d))})
-         sr (reduce #(first (state-root/register-resource-registry %1 %2))
-                    (state-root/register-persistence-sanitizer
-                     (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
+         sr (reduce #(first (status-core/register-resource-registry %1 %2))
+                    (status-core/register-persistence-sanitizer
+                     (status-core/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
                      browser/sanitize-state-for-persistence)
                     [{:registry/name :shell/p2p-channels
-                      :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                      :registry/bound {:max-entries status-core/default-max-p2p-peers :max-bytes nil :eviction :oldest}
                       :registry/reaper {:on-close true :on-overwrite true}
                       :registry/destroy! browser/close-p2p-channel-and-transport!}
                      {:registry/name :shell/active-channels
@@ -920,7 +904,7 @@
                        :conn (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
                        :mesh-conns (browser/initial-mesh-conns-state) :node-slot node-slot
                        :browser-shell bsh :runtime rt :step-runtime! step-runtime!
-                       :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id node-id})
+                       :shell-lifecycle (kernel-exec/init-shell-lifecycle {:peer-id node-id})
                        :auto-sync (sync-core/init-sync-state (cond-> {:generation 1} sync-iv (assoc :interval-ms sync-iv) stall-ms (assoc :stall-threshold-ms stall-ms)))
                        :instance-lock (lock-core/init-lock-state
                                        {:mode :web-lock :lock-id (str "bitecho-node-" (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri) "-" (or (:pubkey light-st) "anon"))
@@ -1747,7 +1731,7 @@
                        {:peer-id peer-pk :target-url target-url :answer-sdp answer-sdp :channel-label "bitecho-p2p"
                         :dispatch! #(browser/dispatch-p2p-dial-conn-event!
                                      node-atom peer-pk %1 %2
-                                     {:subnet-id (:subnet-id @node-atom) :max-conns state-root/default-max-p2p-peers})
+                                     {:subnet-id (:subnet-id @node-atom) :max-conns status-core/default-max-p2p-peers})
                         :on-diagnose (fn [eff]
                                        (record-dc-decode-rejected! node-atom eff false)
                                        (when (and (= :ignored-stale (:kind eff)) (not (:counted? eff)))
@@ -1763,7 +1747,7 @@
                                       node-atom
                                       (fn [st]
                                         (let [[m' fx] (ureg/put-meta-entry (:p2p-channels st) ::p2p-order peer-pk new-entry
-                                                                           {:max-entries state-root/default-max-p2p-peers :name :shell/p2p-channels})]
+                                                                           {:max-entries status-core/default-max-p2p-peers :name :shell/p2p-channels})]
                                           [(assoc st :p2p-channels m') fx])))]
                             (kernel-exec/exec-effects!
                              effs
@@ -3003,7 +2987,7 @@
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
      (swap! na assoc :conn new-conn)
-     (rt-adapter/dial-shell-lifecycle! na rec!)
+     (kernel-exec/dial-shell-lifecycle! na rec!)
      (kernel-exec/exec-effects!
       effects
       {:diagnose rec!
@@ -3876,9 +3860,9 @@
     (when-let [cur (deref-safe na)]
       (when-let [step! (:step-runtime! cur)]
         (try
-          (step! (runtime/conn-close-event (if-let [ra (get-in cur [:runtime :state-atom])] @ra (:light-state cur))
-                                           (get-in cur [:light-state :genesis-anchor-cid])
-                                           (or (:peer-id cur) "browser")))
+          (step! (kernel/conn-close-event (if-let [ra (get-in cur [:runtime :state-atom])] @ra (:light-state cur))
+                                          (get-in cur [:light-state :genesis-anchor-cid])
+                                          (or (:peer-id cur) "browser")))
           (catch :default _ nil)))
       (if-let [slot (:node-slot cur)]
         (swap! browser-runtime-atom update :nodes dissoc slot)
@@ -4323,7 +4307,7 @@
 
 (defn start-browser-auto-updater!
   "P-UPD-1 / D40.2: Starts a browser pointer-driven self-update watcher backed by pure
-   `state-root/reduce-light-update-tick` (`:artifact-role :browser`) and `shell/driver.cljc`."
+   `app-rel/reduce-light-update-tick` (`:artifact-role :browser`) and `shell/driver.cljc`."
   [js-opts]
   (let [opts (opts-obj->clj js-opts)
         pointer-url (:pointerUrl opts)
@@ -4332,7 +4316,7 @@
         on-ready (when (and js-opts (fn? (.-onUpdateReady js-opts))) (.-onUpdateReady js-opts))
         policy-key "bitecho:updater-policy:v1"
         persisted-pol (when-let [raw (safe-local-storage-get policy-key)]
-                        (try (or (state-root/parse-persisted-updater-policy (fressian/read-edn-bounded raw)) {:corrupt-fields [:unparseable]})
+                        (try (or (app-rel/parse-persisted-updater-policy (fressian/read-edn-bounded raw)) {:corrupt-fields [:unparseable]})
                              (catch :default _ {:corrupt-fields [:read-error]})))
         get-epoch-fn (when (and js-opts (fn? (.-getCurrentEpoch js-opts))) (.-getCurrentEpoch js-opts))
         boot-tr (verify-browser-boot-trusted-root opts)
@@ -4354,10 +4338,10 @@
                         (cond-> (-> s (assoc :last-error ek) (update-in [:diagnostics :causes ek] inc0))
                           dropped? (fx/record-diag :dropped)))
         st0 (if (:ok? boot-tr)
-              (assoc (state-root/init-light-updater-state opt-cfg)
+              (assoc (app-rel/init-light-updater-state opt-cfg)
                      :active-trusted-root (:manifest boot-tr) :verified-trust-root-digest (:digest boot-tr)
                      :verified-release-generation (:release-generation boot-tr) :verified-app-release-cid (:app-release-cid boot-tr))
-              (-> (state-root/init-light-updater-state opt-cfg) (assoc :phase :blocked)
+              (-> (app-rel/init-light-updater-state opt-cfg) (assoc :phase :blocked)
                   (bump-upd-err! (or (:error boot-tr) :trusted-root-manifest-unavailable) true)))]
     (swap! browser-runtime-atom assoc :updater st0)
     (if-not (:ok? boot-tr)
@@ -4388,14 +4372,14 @@
                (let [u0 (:updater @browser-runtime-atom)
                      pending (:pending-update u0)
                      ptr (:pointer pending)
-                     active-tr (or (:active-trusted-root u0) state-root/bundled-trusted-root-manifest)
+                     active-tr (or (:active-trusted-root u0) witness/bundled-trusted-root-manifest)
                      inc-rel (or (schema/kget ptr :app-release :appRelease) (schema/kget opts :app-release :appRelease) ptr)
                      inc-carrier (or (get-in u0 [:staged-bundle :bytes]) (schema/kget ptr :trusted-root-manifest :trusted-root-anchors))
                      exp-rel-cid (or (schema/kget ptr :app-release-cid :appReleaseCid) (schema/kget opts :app-release-cid :appReleaseCid))
                      pupd-res (if (or (schema/kget inc-rel :trusted-root-digest "trusted_root_digest" :release-generation "release_generation") exp-rel-cid)
-                                (state-root/verify-app-release-bound-trust-root
+                                (witness/verify-app-release-bound-trust-root
                                  active-tr inc-rel inc-carrier (cond-> {:mode :pupd1} exp-rel-cid (assoc :expected-release-cid exp-rel-cid)))
-                                (state-root/plan-pupd1-pre-swap-trust-root-check active-tr inc-carrier {}))]
+                                (witness/plan-pupd1-pre-swap-trust-root-check active-tr inc-carrier {}))]
                  (if-not (:ok? pupd-res)
                    (do (upd! #(-> % (dissoc :staged-bundle) (bump-upd-err! (or (:error pupd-res) :pupd1-trust-root-mismatch) true)))
                        (dispatch! {:type :health-check-result :healthy? false :generation (:generation eff)}))
@@ -4410,7 +4394,7 @@
                        (when (and (boolean (:autoReload opts)) (exists? js/window) (.-location js/window))
                          (.reload (.-location js/window)))))))}
             dispatch! (fn dispatch! [ev]
-                        (doseq [eff (rt-adapter/step-atom-in! browser-runtime-atom [:updater] #(state-root/reduce-light-update-tick % ev))]
+                        (doseq [eff (kernel-exec/step-atom-in! browser-runtime-atom [:updater] #(app-rel/reduce-light-update-tick % ev))]
                           (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
             t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
             iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]

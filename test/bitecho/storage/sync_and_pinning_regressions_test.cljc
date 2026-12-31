@@ -1,6 +1,7 @@
 (ns bitecho.storage.sync-and-pinning-regressions-test
   "Canonical domain test suite: replication pinning, stale-seq artifact put sync, relay send failure, DAC ID collision, live key divergence guard, and gate scenarios."
   (:require [bitecho.basalt.core :as basalt]
+            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -23,29 +24,28 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.driver :as driver]
+            #?(:clj [bitecho.shell.light-node :as jvm-light]
+               :cljs [bitecho.node-main :as node-main])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
-            [clojure.test.check :as tc]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            #?(:clj [bitecho.shell.light-node :as jvm-light]
-               :cljs [bitecho.node-main :as node-main])
+            #?(:cljs [bitecho.webauthn :as webauthn])
             #?(:clj [clojure.data.json :as json])
+            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer [deftest is testing async]])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [goog.object :as gobj])
-            #?(:cljs [bitecho.webauthn :as webauthn]))
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            #?(:cljs [goog.object :as gobj]))
   #?(:clj (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
                    [java.net InetSocketAddress]
                    [java.nio.charset StandardCharsets]
@@ -2317,7 +2317,7 @@
                         :rotation-registry-fn (constantly rot-reg)
                         :current-epoch-fn (constantly 362850)
                         :now-ms-fn (constantly 1798225000000)
-                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                        :meter-step-fn #(driver/swap-transition! meter-atom %)
                         :meter-read-fn #(deref meter-atom)
                         :submit-event-fn (fn [ev]
                                            (let [ev' (if (= :publish-blob (:type ev)) (assoc ev :type :put-blob) ev)
@@ -2603,7 +2603,7 @@
                       relay-url (str origin-url "/relay/v1")
                       {:keys [alice-identity]} (make-finding-e-session-fixture (str "w45e-f-" seed-n) relay-url)
                       ;; Hydrate startup state with CLI --envelope-v2-emit=true and NO config-pointer-env2-override
-                      hyd (light-rt/hydrate-startup-state
+                      hyd (conn-core/hydrate-startup-state
                            nil alice-identity {:nodes [] :economy-enabled? false}
                            {:envelope-v2-read? true
                             :envelope-v2-emit? true
@@ -2661,11 +2661,11 @@
                          (fn [_] nil))
                       ;; 4. Precedence invariants (N4: --envelope-v2-emit retired; test active --envelope-v2-pin-enforce precedence):
                       ;;    explicit CLI false beats config-pointer true; config-pointer true beats non-explicit default false.
-                      st-default-off (:state (light-rt/hydrate-startup-state
+                      st-default-off (:state (conn-core/hydrate-startup-state
                                               nil alice-identity {:nodes [] :economy-enabled? false}
                                               {:envelope-v2-read? true :envelope-v2-pin-enforce? false
                                                :envelope-v2-explicit-cli-keys #{}}))
-                      st-cli-false-vs-ptr (assoc (:state (light-rt/hydrate-startup-state
+                      st-cli-false-vs-ptr (assoc (:state (conn-core/hydrate-startup-state
                                                           nil alice-identity {:nodes [] :economy-enabled? false}
                                                           {:envelope-v2-read? true :envelope-v2-pin-enforce? false
                                                            :envelope-v2-explicit-cli-keys #{:envelope-v2-pin-enforce?}}))

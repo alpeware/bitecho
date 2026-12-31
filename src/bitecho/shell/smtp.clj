@@ -13,8 +13,8 @@
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str])
   (:import [java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter]
            [java.net InetSocketAddress ServerSocket Socket SocketException SocketTimeoutException]
@@ -151,9 +151,11 @@
 (defn start-smtp-server!
   "Starts Virtual-Thread TCP SMTP server (`:25` or ephemeral `0`) backed by `subnet-runtime`."
   [config tls-manager subnet-runtime]
-  (let [smtp-root-atom (atom {:shell (core-infra/init-shell-state :smtp-shell)
-                              :limiter (dns-proto/init-limiter {:capacity 20.0 :refill-per-sec 5.0})})
-        shell-atom (server-shared/make-atom-cursor smtp-root-atom [:shell])
+  (let [shell-atom (:state-atom
+                    (driver/create-driver
+                     {} nil nil
+                     {:root-extras (assoc (core-infra/init-shell-state :smtp-shell)
+                                          :limiter (dns-proto/init-limiter {:capacity 20.0 :refill-per-sec 5.0}))}))
         _ (infra/apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         smtp-cfg (get config :smtp {})
@@ -163,7 +165,6 @@
         running? (AtomicBoolean. true)
         seq-counter (AtomicLong. 0)
         semaphore (Semaphore. 10)
-        limiter-atom (server-shared/make-atom-cursor smtp-root-atom [:limiter])
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)]
     (try
       (let [server-socket (doto (ServerSocket.)
@@ -195,8 +196,8 @@
                                           (let [rip (or (some-> (.getInetAddress client) (.getHostAddress)) "127.0.0.1")
                                                 skey (dns-proto/ip->subnet-key rip)
                                                 now-ms (System/currentTimeMillis)
-                                                allowed? (server-shared/step-atom-pair!
-                                                          limiter-atom
+                                                allowed? (driver/step-atom-in!
+                                                          shell-atom [:limiter]
                                                           (fn [st]
                                                             (let [r (dns-proto/check-and-consume st skey 1.0 now-ms)]
                                                               [(:state r) (:allowed? r)])))]

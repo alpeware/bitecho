@@ -1,49 +1,46 @@
 (ns bitecho.crypto.trust-grant-test
   "Canonical trust grant verification and revocation persistence test suite (graduated from BIP-059 S2 & P2a)."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.circles.vault :as vault]
-               [bitecho.core.caretaker :as caretaker]
-               [bitecho.core.data :as data]
-               [bitecho.core.grant :as grant]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.deploy.core :as deploy]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.cell-shadow :as cell-shadow]
-               [bitecho.economy.escrow :as escrow]
-               [bitecho.economy.spend-dac :as spend-dac]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.economy :as hub-econ]
-               [bitecho.hub.identity :as hub-id]
-               [bitecho.hub.messaging :as hub-msg]
-               [bitecho.hub.ops :as hub-ops]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.sync :as hub-sync]
-               [bitecho.observability.telemetry-archive :as archive]
-               [bitecho.rpc.pipeline :as rpc-pipe]
-               [bitecho.rpc.server-ctx :as server-ctx]
-               [bitecho.rpc.service-gateway :as service-gw]
-               [bitecho.schema :as schema]
-               [bitecho.state-machine :as sm]
-               [bitecho.state.root :as state-root]
-               [bitecho.storage.app-release :as app-release]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [bitecho.transport.peer-rpc :as peer-rpc]
-               [bitecho.transport.rpc :as rpc]
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               [clojure.test.check :as tc]
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]            [bitecho.circles.vault :as vault]
+            [bitecho.core.caretaker :as caretaker]
+            [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.escrow :as escrow]
+            [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-id]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.observability.telemetry-archive :as archive]
+            [bitecho.rpc.pipeline :as rpc-pipe]
+            [bitecho.rpc.server-ctx :as server-ctx]
+            [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.schema :as schema]
+            [bitecho.state-machine :as sm]
+            [bitecho.storage.app-release :as app-release]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Graduated from bip059_s2_trust_grant_test.cljc
@@ -200,7 +197,7 @@
                           rel env-ok {:trusted-signers #{pid m2-id} :threshold 2 :require-pqc-identity? true}))))
         (is (false? (:ok? (app-release/verify-release-quorum-envelope
                            rel env-bad-ed {:trusted-signers #{(:spki-hex k1) m2-id} :threshold 2 :require-pqc-identity? true}))))
-        ;; W4_MS 0x04 :multisig-mldsa65 state-root/verify-config-pointer (active 2-of-3 pass & CRL member reject)
+        ;; W4_MS 0x04 :multisig-mldsa65 app-release/verify-config-pointer (active 2-of-3 pass & CRL member reject)
         (let [m3 (pqc/mldsa65-keygen dsa-prov)
               m3-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key m3)))
               ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:public-key pqc-kp) (:public-key m2) (:public-key m3)]))
@@ -208,15 +205,15 @@
               ptr {:seq 42 :activate-at-epoch 300000 :code-target-cid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
                    :domains {} :author-pubkey ms-pid}
               ptr-bytes (crypto/canonical-signing-bytes
-                         (deploy/canonical-config-pointer-signing-payload
-                          (deploy/canonical-config-pointer-map ptr)))
+                         (app-release/canonical-config-pointer-signing-payload
+                          (app-release/canonical-config-pointer-map ptr)))
               mp1 (mldsa-proof pqc-kp :pointer ptr-bytes dsa-prov)
               mp2 (mldsa-proof m2 :pointer ptr-bytes dsa-prov)
               ptr-0x04 (assoc ptr :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor ms-desc :member-proofs [mp1 mp2] :context :pointer})]
           (is (true? (schema/valid-principal? m3-id)))
-          (is (true? (:ok? (state-root/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
+          (is (true? (:ok? (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
           (is (= :revoked-deploy-authority
-                 (:error (state-root/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :revoked-deploy-authorities #{m2-id}} ptr-0x04)))))
+                 (:error (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :revoked-deploy-authorities #{m2-id}} ptr-0x04)))))
         ;; core/data :dac pointer proof must fail closed on tampered :signature (d0161f8 fix)
         (let [ag (env2-h/kp-from-seed 19)
               dac-ok {:anchor-pubkey (:spki-hex k1) :agent-pubkey (:spki-hex ag)

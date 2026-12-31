@@ -157,9 +157,7 @@
         (let [w1 (infra/write-blob! tmp-dir b1)
               w2 (infra/write-blob! tmp-dir b2)
               f1 (infra/blob-file tmp-dir (:blob/cid b1))
-              r1 (infra/read-blob! tmp-dir (:blob/cid b1))
-              gc-res (infra/gc-unpinned-blobs! tmp-dir #{(:blob/cid b1)})
-              r2-after-gc (infra/read-blob! tmp-dir (:blob/cid b2))]
+              r1 (infra/read-blob! tmp-dir (:blob/cid b1))]
           (is (:ok? w1))
           (is (:ok? w2))
           (is (.exists f1))
@@ -167,8 +165,6 @@
           (is (:ok? r1))
           (is (= "text/plain; charset=utf-8" (get-in r1 [:blob :blob/media-type])))
           (is (= "hello-cas-world" (fressian/bytes->utf8 (get-in r1 [:blob :blob/bytes]))))
-          (is (= 1 (:deleted-count gc-res)))
-          (is (false? (:ok? r2-after-gc)))
           ;; Corrupt f1 on disk -> read-blob! MUST fail closed with counted :diagnose!
           (spit f1 "corrupted-bytes-on-disk")
           (let [corrupt-res (infra/read-blob! tmp-dir (:blob/cid b1))]

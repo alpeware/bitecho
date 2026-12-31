@@ -2,46 +2,47 @@
   "Cross-runtime portability tests verifying that Bitecho's pure state machine
    initializes, transitions, and preserves invariants identically on both JVM and Node/CLJS."
   (:refer-clojure :exclude [bytes?])
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.config :as config]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.deploy.core :as deploy]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.attestation :as attestation]
-               [bitecho.economy.burn :as burn]
-               [bitecho.economy.treasury :as treasury]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.economy :as hub-econ]
-               [bitecho.hub.identity :as hub-identity]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.sync :as hub-sync]
-               [bitecho.rendezvous.core :as rdv]
-               [bitecho.sieve.core :as sieve]
-               [bitecho.state-machine :as sm]
-               [bitecho.streamlet.core :as streamlet]
-               #?(:cljs [bitecho.light-node.conn :as conn-core])
-               #?(:cljs [bitecho.node-main :as node-main])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]
-               [datachannel.api :as dc-api]
-               [datachannel.buffer :as dc-buf]
-               [datachannel.core :as dc-core]
-               [datachannel.dcep :as dc-dcep]
-               [datachannel.dtls :as dc-dtls]
-               [datachannel.sctp :as dc-sctp]
-               [datachannel.sdp :as dc-sdp]
-               [datachannel.stun :as dc-stun]
-               [datachannel.tcp :as dc-tcp]
-               [datachannel.turn :as dc-turn]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.attestation :as attestation]
+            [bitecho.economy.burn :as burn]
+            [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            #?(:cljs [bitecho.light-node.conn :as conn-core])
+            #?(:cljs [bitecho.node-main :as node-main])
+            [bitecho.rendezvous.core :as rdv]
+            [bitecho.sieve.core :as sieve]
+            [bitecho.state-machine :as sm]
+            [bitecho.storage.app-release :as app-rel]
+            [bitecho.streamlet.core :as streamlet]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            [datachannel.api :as dc-api]
+            [datachannel.buffer :as dc-buf]
+            [datachannel.core :as dc-core]
+            [datachannel.dcep :as dc-dcep]
+            [datachannel.dtls :as dc-dtls]
+            [datachannel.sctp :as dc-sctp]
+            [datachannel.sdp :as dc-sdp]
+            [datachannel.stun :as dc-stun]
+            [datachannel.tcp :as dc-tcp]
+            [datachannel.turn :as dc-turn]))
 
 (defn- make-peer [i]
   (let [kp (crypto/generate-keypair)
@@ -602,10 +603,10 @@
                       :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
                       :author-pubkey ms-id}
                      fields)
-        canon (deploy/canonical-config-pointer-map draft)
+        canon (app-rel/canonical-config-pointer-map draft)
         cfg-hash (deploy/sha256-hex canon)
         base (assoc canon :config-hash cfg-hash)
-        payload-bytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload base))
+        payload-bytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload base))
         proofs (mapv (fn [kp]
                        (let [r (principal/sign-principal-proof
                                 {:signer-alg :mldsa65

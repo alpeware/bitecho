@@ -10,39 +10,7 @@
 ;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`.
 ;;   3. Each entry MUST carry a non-expired `:expires-bip` (`> current-bip-wave`);
 ;;      any expired or malformed entry fails CI unconditionally.
-{:v2 {:max-namespaces
-      {:from 166 :to 167 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 introduces bitecho.util.registry (LeaseMap); W2 deletes 4 namespaces."}
-      :max-total-sexprs
-      {:from 325752 :to 325930 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 introduces bitecho.util.registry (+178 net s-exprs after deleting window/bucket/admit-bounded-* duplicates); repaid in W2 (<= -2500)."}
-      :max-sexprs-per-cap
-      {:from 6930.9 :to 6934.7 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 numerator +178 from bitecho.util.registry; repaid in W2."}
-      :max-non-shell-sexprs
-      {:from 224014 :to 225253 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 moves bootstrap_codec.cljc from shell/ -> core/ (-1061 shell-total-sexprs) and introduces util/registry.cljc."}
-      :max-shell-node-full-sexprs
-      {:from 21104 :to 21105 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 adds [bitecho.util.registry :as ureg] require in full_node_main.cljs (+1 s-expr)."}
-      :max-reachable-browser
-      {:from 100 :to 101 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 adds bitecho.util.registry to browser reachable graph; repaid in W2."}
-      :max-reachable-node-light
-      {:from 98 :to 99 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 adds bitecho.util.registry to node-light reachable graph; repaid in W2."}
-      :max-reachable-node-full
-      {:from 113 :to 114 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 adds bitecho.util.registry to node-full reachable graph; repaid in W2."}
-      :max-reachable-jvm-light
-      {:from 96 :to 97 :bip "BIP-081" :expires-bip "BIP-081-W2"
-       :reason "BIP-081 W1 adds bitecho.util.registry to jvm-light reachable graph; repaid in W2."}
-      :max-test-sexprs
-      {:from 336850 :to 338150 :bip "BIP-081" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W1 lands Ratchet v3.2 (§4.1-§4.9) scanners and Rule-1 defspecs for util/registry, driver/shell-http-request!, and IShell execution-level effect coverage."}
-      :max-test-prod-sexpr-ratio
-      {:from 1.03400 :to 1.03750 :bip "BIP-081" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W1 Ratchet v3.2 scanners and Rule-1 defspecs; repaid by W7 test diet."}}
- :v3 {:max-core-io-calls
-      {:from 744 :to 747 :bip "BIP-081" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W1 CC-5.3 moves bootstrap_codec.cljc from shell/ -> core/ (driving core-shell-requires 1->0), moving 3 existing interop calls into core until W7 util/platform."}}}
+{:v2 {}
+ :v3 {:min-reachable-callers-prove
+      {:from 96 :to 94 :bip "BIP-081-W2" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W2 deleted dead sign-config-pointer from state/root and deduplicated hub/sync+hub/economy attach-event-principal-proof into hub/common (0 raw-signing-calls)."}}}

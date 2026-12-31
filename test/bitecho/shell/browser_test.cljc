@@ -291,34 +291,19 @@
                                                          :session-keys {:tx "k1" :rx "k2"}
                                                          :shared-secret "SECRET-SHARED"}}}}
           sanitized (browser/sanitize-state-for-persistence node-state)]
-      (is (nil? (:keypair sanitized)))
-      (is (nil? (:x25519 sanitized)))
-      (is (nil? (:seed sanitized)))
-      (is (nil? (:privkey-bytes sanitized)))
-      (is (nil? (:cold-privkey sanitized)))
-      (is (nil? (:conn sanitized)))
-      (is (nil? (:active-channels sanitized)))
+      (doseq [k [:keypair :x25519 :seed :privkey-bytes :cold-privkey :conn :active-channels]]
+        (is (nil? (get sanitized k))))
       (is (nil? (get-in sanitized [:light-state :private-key])))
       (is (= :open (get-in sanitized [:light-state :sessions "sess-1" :status])))
-      (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :ephemeral-priv])))
-      (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :tx-key])))
-      (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :rx-key])))
-      (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :session-keys])))
-      (is (nil? (get-in sanitized [:light-state :sessions "sess-1" :shared-secret])))))
+      (doseq [k [:ephemeral-priv :tx-key :rx-key :session-keys :shared-secret]]
+        (is (nil? (get-in sanitized [:light-state :sessions "sess-1" k]))))))
 
   (testing "canonical-key-name converts camelCase, snake_case, and kebab-case"
-    (is (= "seed-bytes" (browser/canonical-key-name :seedBytes)))
-    (is (= "seed-bytes" (browser/canonical-key-name "seed_bytes")))
-    (is (= "seed-bytes" (browser/canonical-key-name :seed-bytes)))
-    (is (= "privkey-bytes" (browser/canonical-key-name :privkeyBytes)))
-    (is (= "private-key" (browser/canonical-key-name "privateKey")))
-    (is (= "private-key" (browser/canonical-key-name :private_key)))
-    (is (= "user-handle" (browser/canonical-key-name :userHandle)))
-    (is (= "raw-id" (browser/canonical-key-name "raw_id")))
-    (is (= "prf-output" (browser/canonical-key-name :prfOutput)))
-    (is (= "backup-seed" (browser/canonical-key-name "backupSeed")))
-    (is (= "first" (browser/canonical-key-name :first)))
-    (is (= "eval" (browser/canonical-key-name :eval))))
+    (doseq [[in exp] [[:seedBytes "seed-bytes"] ["seed_bytes" "seed-bytes"] [:seed-bytes "seed-bytes"]
+                      [:privkeyBytes "privkey-bytes"] ["privateKey" "private-key"] [:private_key "private-key"]
+                      [:userHandle "user-handle"] ["raw_id" "raw-id"] [:prfOutput "prf-output"]
+                      ["backupSeed" "backup-seed"] [:first "first"] [:eval "eval"]]]
+      (is (= exp (browser/canonical-key-name in)))))
 
   (testing "forbidden-persistence-key? recognizes all casing variants"
     (doseq [k [:seedBytes "seed_bytes" :seed-bytes
@@ -341,10 +326,8 @@
                :connectionError "connection_error" :connection-error
                :lastError "last_error" :last-error]]
       (is (true? (browser/forbidden-persistence-key? k)) (str "Should be forbidden: " k)))
-    (is (false? (browser/forbidden-persistence-key? :public-key)))
-    (is (false? (browser/forbidden-persistence-key? :pubkey)))
-    (is (false? (browser/forbidden-persistence-key? :node-id)))
-    (is (false? (browser/forbidden-persistence-key? "address"))))
+    (doseq [k [:public-key :pubkey :node-id "address"]]
+      (is (false? (browser/forbidden-persistence-key? k)))))
 
   (testing "Sanitization recursively purges sensitive variants inside maps, vectors, sets, and lists"
     (let [input {:safe-field "safe"
@@ -753,16 +736,12 @@
                                 :session-id :channel :transport :last-error :metadata
                                 :ice-disconnects :ice-reconnects :last-ice-state :last-connection-state
                                 :close-count :dial-failures :event-seq :recent-events}
-            real-code-keys (disj (into #{} (concat (collect-keys (dissoc base-light :read-index))
-                                                   (collect-keys (dissoc populated-light :read-index))
-                                                   (collect-keys (dissoc base-anchor :read-index))
-                                                   (collect-keys base-conn)
-                                                   (collect-keys (:escrows sm5))))
-                                 :privkey-bytes :caller-x25519-priv :callee-x25519-priv :ephemeral-priv
-                                 :tx-key :rx-key :shared-secret :session-keys :tx :rx :ice-pwd :pwd
-                                 :session-id :channel :transport :last-error :metadata
-                                 :ice-disconnects :ice-reconnects :last-ice-state :last-connection-state
-                                 :close-count :dial-failures :event-seq :recent-events)
+            real-code-keys (into #{} (remove intentional-drops)
+                                 (concat (collect-keys (dissoc base-light :read-index))
+                                         (collect-keys (dissoc populated-light :read-index))
+                                         (collect-keys (dissoc base-anchor :read-index))
+                                         (collect-keys base-conn)
+                                         (collect-keys (:escrows sm5))))
             loaded-light (atom nil)
             pqc-pid "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
             pqc-light (-> (hub-pers/init-light-state {:pubkey-hex pub1 :principal-id pqc-pid :sig-alg :mldsa65}
@@ -832,22 +811,14 @@
         (is (= refunded-escrow (get-in @loaded-light [:escrows esc-id-refunded])))
         ;; Session record preserves replay-window, contiguous-rx-seq, outbox-order, and outbox while stripping secrets
         (let [sess (get-in @loaded-light [:sessions sid])]
-          (is (= pub2 (:peer sess)))
-          (is (= :caller (:role sess)))
-          (is (= :open (:status sess)))
-          (is (= 12 (:tx-seq sess)))
-          (is (= 11 (:acked-seq sess)))
-          (is (= 9 (:rx-high-seq sess)))
-          (is (= 9 (:contiguous-rx-seq sess)))
-          (is (= {:highest-seq 9 :seen #{8 9} :window-size 64} (:replay-window sess)))
-          (is (= [12] (:outbox-order sess)))
-          (is (= (get-in populated-light [:sessions sid :outbox 12])
-                 (get-in sess [:outbox 12])))
-          (is (nil? (:ephemeral-priv sess)))
-          (is (nil? (:caller-x25519-priv sess)))
-          (is (nil? (:callee-x25519-priv sess)))
-          (is (nil? (:shared-secret sess)))
-          (is (nil? (:session-keys sess))))))
+          (is (= {:peer pub2 :role :caller :status :open :tx-seq 12 :acked-seq 11 :rx-high-seq 9
+                  :contiguous-rx-seq 9 :replay-window {:highest-seq 9 :seen #{8 9} :window-size 64}
+                  :outbox-order [12]}
+                 (select-keys sess [:peer :role :status :tx-seq :acked-seq :rx-high-seq
+                                    :contiguous-rx-seq :replay-window :outbox-order])))
+          (is (= (get-in populated-light [:sessions sid :outbox 12]) (get-in sess [:outbox 12])))
+          (doseq [k [:ephemeral-priv :caller-x25519-priv :callee-x25519-priv :shared-secret :session-keys]]
+            (is (nil? (get sess k)))))))
 
     (let [roundtrip-input {:peer-id "rt-node"
                            :x25519-pubkey "PUB-X25519-OK"
@@ -937,28 +908,19 @@
                           :offer-hash offer-hash
                           :signature sig-hex
                           :burn 100}
-             r-nil-1 (js->clj (browser-main/accept-offer nil) :keywordize-keys true)
-             r-nil-2 (js->clj (browser-main/accept-offer node-atom nil) :keywordize-keys true)
-             r-send-1-arity (js->clj (browser-main/send-sealed-message caller-pub-hex) :keywordize-keys true)
-             r-send-nil-peer-1 (js->clj (browser-main/send-sealed-message nil "hi") :keywordize-keys true)
-             r-send-nil-peer-2 (js->clj (browser-main/send-sealed-message node-atom nil "hi") :keywordize-keys true)
-             r-send-blank-peer-1 (js->clj (browser-main/send-sealed-message "" "hi") :keywordize-keys true)
-             r-send-blank-peer-2 (js->clj (browser-main/send-sealed-message node-atom "   " "hi") :keywordize-keys true)
-             r-send-nil-msg-1 (js->clj (browser-main/send-sealed-message caller-pub-hex nil) :keywordize-keys true)
-             r-send-nil-msg-2 (js->clj (browser-main/send-sealed-message node-atom caller-pub-hex nil) :keywordize-keys true)
-             r-send-no-sess (js->clj (browser-main/send-sealed-message node-atom caller-pub-hex "hi") :keywordize-keys true)
-             r-send-empty-no-sess (js->clj (browser-main/send-sealed-message nil caller-pub-hex "") :keywordize-keys true)]
-         (is (= {:ok false :accepted false :error "invalid-offer"} r-nil-1))
-         (is (= {:ok false :accepted false :error "invalid-offer"} r-nil-2))
-         (is (= {:ok false :sent false :error "invalid-message"} r-send-1-arity))
-         (is (= {:ok false :sent false :error "invalid-peer"} r-send-nil-peer-1))
-         (is (= {:ok false :sent false :error "invalid-peer"} r-send-nil-peer-2))
-         (is (= {:ok false :sent false :error "invalid-peer"} r-send-blank-peer-1))
-         (is (= {:ok false :sent false :error "invalid-peer"} r-send-blank-peer-2))
-         (is (= {:ok false :sent false :error "invalid-message"} r-send-nil-msg-1))
-         (is (= {:ok false :sent false :error "invalid-message"} r-send-nil-msg-2))
-         (is (= {:ok false :sent false :error "no-open-session"} r-send-no-sess))
-         (is (= {:ok false :sent false :error "no-open-session"} r-send-empty-no-sess))
+             to-clj #(js->clj % :keywordize-keys true)]
+         (doseq [[res exp] [[(browser-main/accept-offer nil) {:ok false :accepted false :error "invalid-offer"}]
+                            [(browser-main/accept-offer node-atom nil) {:ok false :accepted false :error "invalid-offer"}]
+                            [(browser-main/send-sealed-message caller-pub-hex) {:ok false :sent false :error "invalid-message"}]
+                            [(browser-main/send-sealed-message nil "hi") {:ok false :sent false :error "invalid-peer"}]
+                            [(browser-main/send-sealed-message node-atom nil "hi") {:ok false :sent false :error "invalid-peer"}]
+                            [(browser-main/send-sealed-message "" "hi") {:ok false :sent false :error "invalid-peer"}]
+                            [(browser-main/send-sealed-message node-atom "   " "hi") {:ok false :sent false :error "invalid-peer"}]
+                            [(browser-main/send-sealed-message caller-pub-hex nil) {:ok false :sent false :error "invalid-message"}]
+                            [(browser-main/send-sealed-message node-atom caller-pub-hex nil) {:ok false :sent false :error "invalid-message"}]
+                            [(browser-main/send-sealed-message node-atom caller-pub-hex "hi") {:ok false :sent false :error "no-open-session"}]
+                            [(browser-main/send-sealed-message nil caller-pub-hex "") {:ok false :sent false :error "no-open-session"}]]]
+           (is (= exp (to-clj res))))
          (is (empty? (:sessions @node-atom)))
          (is (empty? (:outbox @node-atom)))
          (let [r-acc (js->clj (browser-main/accept-offer nil valid-offer) :keywordize-keys true)
@@ -3497,6 +3459,7 @@
                           (= :control (:pool (first @http-reqs)))
                           (= 1 (count @host-ops))
                           (some #(= :durable-barrier-unsupported (:cause %)) (:telemetry sh-st))
-                          (pos? (long (or (get-in drv-st [:diagnostics :persist-barrier-failed]) 0)))
+                          (pos? (long (or (get-in drv-st [:diagnostics :causes :persist-barrier-failed])
+                                          (get-in drv-st [:diagnostics :persist-barrier-failed]) 0)))
                           (= :idle (get-in drv-st [:ephemeral :persist :phase])))))))
 

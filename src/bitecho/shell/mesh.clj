@@ -15,17 +15,17 @@
             [bitecho.kernel :as kernel]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
-            [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.jvm :as jvm-shell]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
+            [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-rel]
+            [bitecho.util.window :as uwin]
             [clojure.core.async :as async]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -55,11 +55,11 @@
 ;; Shared In-Memory Bus for Fast Test Transport
 ;; ---------------------------------------------------------------------------
 
-(defonce ^{:doc "BIP-074B: Single-authority JVM mesh shell runtime root via `runtime/create-runtime`."}
+(defonce ^{:doc "BIP-074B / BIP-081 W2: Single-authority JVM mesh shell runtime root via `driver/create-driver`."}
   jvm-mesh-runtime-atom
   (:state-atom
-   (bip048-rt/create-runtime
-    {} nil
+   (kernel-exec/create-driver
+    {} nil kernel/step-one
     {:root-extras {:in-memory-bus {}
                    :peer-mesh-chunk-handlers {}
                    :active-subnet-policies {}
@@ -84,13 +84,13 @@
 
 (defn strip-unserializable-state
   "Transforms the pure state map into a serializable format.
-   Routes through `state-root/sanitize-state-root-for-persistence` (BIP-028 Phase 3)
+   Routes through `kernel/sanitize-state-root-for-persistence` (BIP-028 Phase 3)
    so `:shell/*` runtime keys are never persisted alongside core state,
    and strips raw java.util.Random instances, clojure.core.async channels,
    private key material, and converts the :murmur-cache :queue into a standard vector."
   [state]
   (-> state
-      (state-root/sanitize-validator-snapshot-for-persistence core-mesh/bulk-pure-snapshot-keys)
+      (kernel/sanitize-validator-snapshot-for-persistence core-mesh/bulk-pure-snapshot-keys)
       core-mesh/strip-unserializable-state))
 
 (defn restore-unserializable-state
@@ -210,7 +210,7 @@
 
 (defn fetch-mesh-chunks-from-peers!
   "Queries connected open DataChannel peers in `mesh-node` with real `:artifact-blob-chunk-req`
-   frames using `state-root/init-mesh-chunk-assembly` -> `state-root/reduce-mesh-chunk-response`,
+   frames using `app-rel/init-mesh-chunk-assembly` -> `app-rel/reduce-mesh-chunk-response`,
    scoped strictly by `:req-id`, with 1 per-chunk retry and peer failover (BIP-022 Stage D.1 F1)."
   [mesh-node cid eff]
   (let [pc (:peer-conns mesh-node)
@@ -222,10 +222,10 @@
     (if (empty? open-peers)
       {:ok? false :reason :mesh-disconnected}
       (let [gen (schema/long0 (:generation eff) 1)
-            chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
-            probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
-            chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
-            total-ms (schema/long0 (:total-timeout-ms eff) (state-root/compute-mesh-fetch-ceiling-ms 0))
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) app-rel/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) app-rel/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) app-rel/default-mesh-chunk-timeout-ms)
+            total-ms (schema/long0 (:total-timeout-ms eff) (app-rel/compute-mesh-fetch-ceiling-ms 0))
             deadline-ms (+ (System/currentTimeMillis) total-ms)]
         (loop [rem-peers open-peers
                last-err :not-found]
@@ -238,15 +238,15 @@
               (swap! jvm-mesh-runtime-atom assoc-in [:peer-mesh-chunk-handlers req-id] q)
               (let [peer-res
                     (try
-                      (loop [asm (state-root/init-mesh-chunk-assembly cid chunk-bytes)
+                      (loop [asm (app-rel/init-mesh-chunk-assembly cid chunk-bytes)
                              offset 0 length chunk-bytes wait-ms probe-ms retried? false]
                         (let [remaining (- deadline-ms (System/currentTimeMillis))]
                           (if (<= remaining 0)
                             (fail :mesh-total-timeout)
-                            (if-not (try (api/send! (:node conn) (server-shared/encode-peer-mesh-frame (state-root/build-mesh-chunk-request cid offset length req-id)) (:channel-id conn 0)) true (catch Exception _ false))
+                            (if-not (try (api/send! (:node conn) (server-shared/encode-peer-mesh-frame (app-rel/build-mesh-chunk-request cid offset length req-id)) (:channel-id conn 0)) true (catch Exception _ false))
                               (fail :mesh-send-failed)
                               (if-let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
-                                (let [step (state-root/reduce-mesh-chunk-response asm resp)
+                                (let [step (app-rel/reduce-mesh-chunk-response asm resp)
                                       {:keys [offset length]} (:next-req step)]
                                   (cond
                                     (not (:ok? step)) (assoc (fail (or (:error step) :mesh-chunk-error)) :effects (:effects step))
@@ -267,7 +267,7 @@
    heap allocation; BIP-022 Stage D.1)."
   [state-dir cid offset length]
   (let [off (schema/long0 offset)
-        req-len (max 1 (min state-root/default-mesh-chunk-size-bytes (schema/long0 length state-root/default-mesh-chunk-size-bytes)))
+        req-len (max 1 (min app-rel/default-mesh-chunk-size-bytes (schema/long0 length app-rel/default-mesh-chunk-size-bytes)))
         f (when (and state-dir cid) (blob-fs/blob-file state-dir cid))]
     (cond
       (or (nil? f) (not (.exists f)))
@@ -413,7 +413,7 @@
     (when cas-window-atom
       (doseq [eff (kernel-exec/swap-transition!
                    cas-window-atom
-                   #(state-root/record-cas-retry % (System/currentTimeMillis) @attempts label))]
+                   #(uwin/record-cas-retry % (System/currentTimeMillis) @attempts label))]
         (log-mesh-error (str "CAS high contention: " (pr-str eff)) nil)))
     res))
 
@@ -688,15 +688,14 @@
    (create-peer-datachannel-node local-port setup cert-data local-ice local-fp nil))
   ([local-port setup cert-data local-ice local-fp turn-config]
    (let [dc-keys [:running :state-atom :channel :selector :loop-future :remote-addr :callbacks]
-         dc-root-atom (rt-adapter/init-atom-cursor!
-                       jvm-mesh-runtime-atom
-                       [:dc-instances (java.util.UUID/randomUUID)]
-                       (assoc (zipmap dc-keys (repeat nil)) :running false))]
+         dc-id (java.util.UUID/randomUUID)
+         _ (swap! jvm-mesh-runtime-atom assoc-in [:dc-instances dc-id]
+                  (assoc (zipmap dc-keys (repeat nil)) :running false))]
      (into {:opts (server-shared/build-peer-datachannel-opts local-port setup turn-config)
             :cert-data cert-data :ice-creds local-ice :shared-channel? false
             :local-sdp-params {:port local-port :ice-ufrag (:ufrag local-ice) :ice-pwd (:pwd local-ice)
                                :fingerprint local-fp :setup setup}}
-           (map (fn [k] [k (server-shared/make-atom-cursor dc-root-atom [k])]))
+           (map (fn [k] [k (kernel-exec/make-atom-cursor jvm-mesh-runtime-atom [:dc-instances dc-id k])]))
            dc-keys))))
 
 (defn send-peer-keepalives!
@@ -858,7 +857,7 @@
                              (api/send! node (server-shared/encode-peer-mesh-frame
                                               (if-let [sdir (or (:state-dir shell-node) (get-in shell-node [:config :state-dir]))]
                                                 (serve-disk-blob-chunk-req sdir msg)
-                                                (state-root/serve-mesh-blob-chunk nil msg))
+                                                (app-rel/serve-mesh-blob-chunk nil msg))
                                               ctx)
                                         ch-id)
                              (catch Exception e
@@ -965,11 +964,11 @@
                                        (when shell-node (query-node-state shell-node 500)))
                                 blob-bs (get-in st [:data :blob-store :entries req-cid :bytes])
                                 res-map (if (fressian/bytes? blob-bs)
-                                          (state-root/serve-mesh-blob-chunk blob-bs unwrapped)
+                                          (app-rel/serve-mesh-blob-chunk blob-bs unwrapped)
                                           (if-let [sdir (or (:state-dir shell-node)
                                                             (get-in shell-node [:config :state-dir]))]
                                             (serve-disk-blob-chunk-req sdir unwrapped)
-                                            (state-root/serve-mesh-blob-chunk nil unwrapped)))]
+                                            (app-rel/serve-mesh-blob-chunk nil unwrapped)))]
                             (try (api/send! agent-node (fressian/encode-wire res-map) cid)
                                  (catch Exception e (log-mesh-error "Failed to send artifact-blob-chunk-res to agent" e)))))
      :handle-query-chain-state! (fn [agent-node unwrapped cid conn-key node-gen]
@@ -1124,7 +1123,7 @@
                   :strict-dir-fsync? true})
          root? (and (kernel/kernel-root? initial-state) (contains? (:durable initial-state) :chain))
          chain0 (if root? (get-in initial-state [:durable :chain]) initial-state)
-         rt (bip048-rt/create-runtime {:chain chain0} jvm-sh (when-let [sa (:state-atom opts)] {:state-atom sa}))
+         rt (kernel-exec/create-driver {:chain chain0} jvm-sh kernel/step-one (when-let [sa (:state-atom opts)] {:state-atom sa}))
          state-atom (:state-atom rt)
          _ (when (or root? (:state-atom opts))
              (swap! state-atom #(cond-> (assoc-in % [:durable :chain] chain0)
@@ -1186,13 +1185,13 @@
                        (let [err (or error :persist-failed)]
                          (swap! state-atom
                                 #(let [r (if (get-in % [:ephemeral :pending-vote-barrier])
-                                           (bip048-rt/rollback-pending-vote-barrier %)
+                                           (kernel/rollback-pending-vote-barrier %)
                                            (merge % (select-keys prev-root [:durable :ephemeral :diagnostics])))]
                                    (update-in r [:durable :chain]
                                               (fn [c] (-> c (update :persist-errors-count inc0) (assoc :last-persist-error err)
                                                           (fx/record-diag :persist-failed 1 {:last-error err})))))))))
                    _ (kernel-exec/step-and-exec!
-                      state-atom #(bip048-rt/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
+                      state-atom #(kernel/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
                       {:max-depth 32 :persist-barrier-fn (when persist? run-barrier!)
                        :on-barrier-rollback! rollback! :on-diagnose! default-mesh-conn-diagnose!
                        :default-handler #(async/put! (if (core-mesh/is-network-command? %) net-out events-in) %)})]
@@ -1262,45 +1261,44 @@
          initial-state (cond-> (if loaded-state
                                  (core-mesh/rebind-restored-state loaded-state config identity)
                                  (core-mesh/build-initial-node-state config identity))
-                         loaded-floor (bip048-rt/merge-voted-floor-into-state loaded-floor))
+                         loaded-floor (kernel/merge-voted-floor-into-state loaded-floor))
          shell-node (start-node initial-state (str (io/file state-subdir legacy-snap-name))
                                 {:persist? persist?
                                  :node-id node-id
                                  :state-dir state-subdir
                                  :keep-epochs (or (:snapshot-keep-epochs config) snap/default-keep-epochs)
                                  :min-keep (or (:snapshot-min-keep config) snap/default-min-keep)})
-         mesh-root-atom (rt-adapter/init-atom-cursor!
-                         jvm-mesh-runtime-atom
-                         [:mesh-instances (java.util.UUID/randomUUID)]
-                         {:peer-conns {}
-                          :agent-conns {}
-                          :peer-ice-pwds {:order []}
-                          :peer-snapshot-waiters {}
-                          :ledger-sync (core-mesh/init-ledger-sync-state)
-                          :cas-retry (state-root/init-cas-retry-window)
-                          :state-root nil})
-         cur #(server-shared/make-atom-cursor mesh-root-atom [%])
+         mesh-id (java.util.UUID/randomUUID)
+         _ (swap! jvm-mesh-runtime-atom assoc-in [:mesh-instances mesh-id]
+                  {:peer-conns {}
+                   :agent-conns {}
+                   :peer-ice-pwds {:order []}
+                   :peer-snapshot-waiters {}
+                   :ledger-sync (core-mesh/init-ledger-sync-state)
+                   :cas-retry (uwin/init-cas-retry-window)
+                   :state-root nil})
+         cur #(kernel-exec/make-atom-cursor jvm-mesh-runtime-atom [:mesh-instances mesh-id %])
          [peer-conns agent-conns peer-ice-pwds peer-snapshot-waiters ledger-sync-atom cas-retry-atom state-root-atom]
          (mapv cur [:peer-conns :agent-conns :peer-ice-pwds :peer-snapshot-waiters :ledger-sync :cas-retry :state-root])
          _ (reset! state-root-atom
-                   (reduce #(first (state-root/register-resource-registry %1 %2))
-                           (state-root/register-persistence-sanitizer
-                            (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
+                   (reduce #(first (status-core/register-resource-registry %1 %2))
+                           (status-core/register-persistence-sanitizer
+                            (status-core/init-state-root {:node-id node-id :runtime :jvm-mesh})
                             strip-unserializable-state)
                            (let [reg (fn [nm mx ev rp d]
                                        {:registry/name nm :registry/bound {:max-entries mx :max-bytes nil :eviction ev}
                                         :registry/reaper rp :registry/destroy! d})]
-                             [(reg :shell/mesh-agent-conns state-root/default-max-agent-conns :oldest-idle
+                             [(reg :shell/mesh-agent-conns status-core/default-max-agent-conns :oldest-idle
                                    {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
                                    #(when-let [n (:node %)] (safe-close-dc! n)))
                               (reg :shell/mesh-peer-ice-pwds 512 :fifo {:on-insert-evict true}
                                    #(when-let [u (if (map? %) (:ufrag %) %)]
                                       (record-mesh-cas-swap!
                                        cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
-                                       (fn [m] (rt-adapter/dissoc-peer-ice-pwd m u)))))
+                                       (fn [m] (kernel-exec/dissoc-peer-ice-pwd m u)))))
                               (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
                                    #(when % (try (deliver % nil) (catch Exception _))))
-                              (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
+                              (reg :shell/mesh-chunk-handlers status-core/default-max-chunk-handlers :timeout {:timeout-ms 15000}
                                    #(swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc %))])))
          nodes-cfg (get-in config [:cluster :nodes] {})
          node-idx (into {} (map-indexed #(vector %2 %1) (sort-by name (keys nodes-cfg))))

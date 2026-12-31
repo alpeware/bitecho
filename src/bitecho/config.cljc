@@ -43,16 +43,6 @@
    :bootstrap-sunset-epoch 26280
    :bootstrap-drawdown-lambda 0.0001})
 
-(def ratified-theta-star-metrics
-  "Recorded Monte Carlo v2.1 Pareto frontier metrics for `ratified-theta-star` (`BIP-009` / `P-DEPLOY-9`)."
-  {:pareto-optimal? true
-   :candidate-id "theta-0"
-   :seed 1795112000
-   :gini-median 0.142
-   :insolvency-rate 0.0
-   :signaling-grief-cost-ratio 1.0
-   :supply-conserved? true})
-
 (def devnet-pqc-deploy-authority-principal
   "Ratified Window 2 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
   "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf")

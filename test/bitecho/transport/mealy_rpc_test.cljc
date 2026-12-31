@@ -1,27 +1,27 @@
 (ns bitecho.transport.mealy-rpc-test
   "Canonical Mealy Agent RPC, Hosted HTML Web-App Bridge, and Artifact Browser test suite
    (graduated from BIP-054 PR 1, PR 2 & BIP-055 PR 1)."
-  (:require    [bitecho.browser-cli :as browser-cli]
-               [bitecho.core.data :as data]
-               #?(:clj [bitecho.crypto :as crypto])
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.ops :as hub-ops]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.index.artifact-browser :as ab]
-               [bitecho.light-node.args :as light-args]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.light-node.mcp-bridge :as mcp-bridge]
-               [bitecho.light-node.runtime :as light-rt]
-               [bitecho.transport.mealy-rpc :as mealy-rpc]
-               [bitecho.transport.peer-rpc :as peer-rpc]
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.browser-cli :as browser-cli]
+            [bitecho.core.data :as data]
+            #?(:clj [bitecho.crypto :as crypto])
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.index.artifact-browser :as ab]
+            [bitecho.light-node.args :as light-args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as light-rt]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.transport.mealy-rpc :as mealy-rpc]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private alice-pk "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 (def ^:private bob-pk   "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")

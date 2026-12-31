@@ -21,9 +21,9 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.data.json :as json])
@@ -470,12 +470,12 @@
       (is (= :ban (get-in r2 [:defense-decision :action])))))
 
   (testing "Axiom F6: :defense/sources is registered in bitecho.state.root passing BIP-028 3-question contract"
-    (let [root (state-root/init-state-root)
+    (let [root (status/init-state-root)
           spec (get-in root [:shell/registries :defense/sources])]
       (is (some? spec))
-      (is (true? (state-root/valid-registry-spec? spec)))
+      (is (true? (status/valid-registry-spec? spec)))
       (is (= 4096 (get-in spec [:registry/bound :max-entries])))
-      (is (true? (:ok? (state-root/audit-state-root root))))))
+      (is (every? status/valid-registry-spec? (vals (:shell/registries root))))))
 
   (testing "Regression (Full-Network Sim catch + Axiom N3): attacker oversize on IP A MUST NOT throttle legit peer on nil-opts dispatch, and hop-count=1 to self delivers locally"
     (let [hub-kp (crypto/generate-keypair "bip030-reg-hub")
@@ -1263,7 +1263,7 @@
                       tmp-orphans (mapv #(str base ".tmp-" %) tmp-suffixes)
                       protected [base (str base ".good") (str base ".bak") "serve.lock" "control.json" "events.jsonl"]
                       all-names (concat protected [single-barrier] barrier-orphans tmp-orphans)
-                      classified (set (state-root/classify-orphan-state-tmps base all-names))]
+                      classified (set (status/classify-orphan-state-tmps base all-names))]
                   (and (every? #(contains? classified %) barrier-orphans)
                        (contains? classified single-barrier)
                        (every? #(contains? classified %) tmp-orphans)
@@ -1367,10 +1367,10 @@
   item4-mirror-to-events-log-prop 50
   (prop/for-all [ev-name (gen/elements ["broadcast-received" "message-received" "p2p-connected" "diagnose" "ready"])
                  ok-val gen/boolean]
-                (and (true? (state-root/mirror-to-events-log? {"event" ev-name "seq" 1}))
-                     (true? (state-root/mirror-to-events-log? {:event ev-name :seq 1}))
-                     (false? (state-root/mirror-to-events-log? {"ok" ok-val "messages" [] "broadcasts" []}))
-                     (false? (state-root/mirror-to-events-log? {:ok ok-val :status "open"})))))
+                (and (true? (status/mirror-to-events-log? {"event" ev-name "seq" 1}))
+                     (true? (status/mirror-to-events-log? {:event ev-name :seq 1}))
+                     (false? (status/mirror-to-events-log? {"ok" ok-val "messages" [] "broadcasts" []}))
+                     (false? (status/mirror-to-events-log? {:ok ok-val :status "open"})))))
 
 (deftest item10-relay-only-sync-fallback-and-flag-inventory-test
   (testing "Relay-only / proxy-only (`--transport connect` / `http-relay`) skips in-band UDP/TCP fallback, retries backup relays, and registers `--relay-only`"
@@ -1834,8 +1834,8 @@
       (is (false? (:ok? cyc-res)))
       (is (= :delta-cycle-detected (:error cyc-res))))
 
-    ;; H2: :storage-read-cache is listed in canonical state-root/forbidden-persistence-keys
-    (is (contains? state-root/forbidden-persistence-keys :storage-read-cache))
+    ;; H2: :storage-read-cache is listed in canonical kernel/forbidden-persistence-keys
+    (is (contains? kernel/forbidden-persistence-keys :storage-read-cache))
 
     ;; H3 & L2: unpack-delta-chain handles uppercase hex pointer fields & {:ok? false} user state maps
     (let [{:keys [priv pub]} (make-kp)

@@ -8,14 +8,14 @@
      and failure-injection testing."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.runtime :as runtime]
+            [bitecho.kernel :as kernel]
             [bitecho.shell.driver :as driver]))
 
 (defn- try-encode-durable
-  "SC-4a + L2: Enforces `runtime/sanitize-persist-durable` and catches Fressian
+  "SC-4a + L2: Enforces `kernel/sanitize-persist-durable` and catches Fressian
    encoding errors so persist boundaries fail closed with typed `:error` codes."
   [durable-map]
-  (let [san (runtime/sanitize-persist-durable durable-map)]
+  (let [san (kernel/sanitize-persist-durable durable-map)]
     (if-not (:ok? san)
       {:ok? false :error (:code san)}
       (try
@@ -93,7 +93,7 @@
   ([opts]
    (->SimShell
     (atom (merge {:persist-mode :auto :disk-bytes nil :last-fsync-seq 0 :last-persist-meta nil
-                  :pending-persists [] :async-writes [] :http-requests [] :host-ops []
+                  :pending-persists [] :async-writes [] :http-requests [] :host-ops [] :host-handles {}
                   :sent-stream-frames [] :cas {} :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
                  (select-keys opts [:persist-mode :key-provider :dsa-provider :on-http-request :on-host-control])
                  {:durable-barrier? (if (contains? opts :durable-barrier?)

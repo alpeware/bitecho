@@ -8,6 +8,7 @@
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.cache.core :as cache]
             [bitecho.config.flags :as flags]
+            #?(:cljs [bitecho.core.bootstrap-codec :as boot-codec])
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
@@ -16,6 +17,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.smtp :as smtp]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
@@ -24,11 +26,11 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
@@ -39,10 +41,11 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.net.relay-pool :as relay-pool]
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
@@ -51,31 +54,30 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.schema :as schema]
-            #?(:cljs [bitecho.core.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.identity :as shell-identity])
             [bitecho.shell.driver :as kernel-exec]
+            #?(:clj [bitecho.shell.identity :as shell-identity])
+            #?(:clj [bitecho.shell.infra :as shell-infra])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:clj [bitecho.shell.infra :as shell-infra])
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.sim :as sim]
             [bitecho.sieve.core :as sieve]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.registry :as ureg]
+            [bitecho.util.window :as uwin]
             #?(:clj [clojure.data.json :as json])
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             #?(:clj [clojure.java.io :as io])
-            #?(:cljs [bitecho.full-node-main :as full-node-main])
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -89,44 +91,48 @@
                    [java.nio.file.attribute FileAttribute])))
 
 ;; =============================================================================
-;; 1. Cross-Platform `make-io-cell` (JVM AtomicReference & CLJS Array)
+;; 1. BIP-081 W2: IShell Host-Handle Registry (Single-Owner Lifecycle)
 ;; =============================================================================
 
-(def ^:private gen-io-cell-op
-  (gen/one-of [(gen/tuple (gen/return :reset) gen/small-integer)
-               (gen/tuple (gen/return :swap-1) (gen/return :inc))
-               (gen/tuple (gen/return :swap-2) gen/small-integer)
-               (gen/tuple (gen/return :swap-3) gen/small-integer gen/small-integer)
-               (gen/tuple (gen/return :swap-n) gen/small-integer gen/small-integer gen/small-integer)]))
+(def ^:private gen-host-handle-op
+  (gen/one-of [(gen/tuple (gen/return :register) (gen/elements [:h1 :h2 :h3 :h4]) gen/small-integer (gen/elements [false true]))
+               (gen/tuple (gen/return :remove) (gen/elements [:h1 :h2 :h3 :h4]))
+               (gen/tuple (gen/return :close-all))]))
 
-(defspec ^{:fast true :doc "make-io-cell reset/swap operations match a pure value model."}
-  prop-make-io-cell-matches-pure-model 50
-  (prop/for-all [init gen/small-integer
-                 ops (gen/vector gen-io-cell-op 0 25)]
-                (let [cell (rt-adapter/make-io-cell init)
-                      expected (reduce (fn [acc [op a b c]]
-                                         (case op
-                                           :reset (do (reset! cell a) a)
-                                           :swap-1 (do (swap! cell inc) (inc acc))
-                                           :swap-2 (do (swap! cell + a) (+ acc a))
-                                           :swap-3 (do (swap! cell (fn [x y z] (+ x y z)) a b) (+ acc a b))
-                                           :swap-n (do (swap! cell (fn [x y z w] (+ x y z w)) a b c) (+ acc a b c))))
-                                       init
-                                       ops)]
-                  (= @cell expected))))
+(defspec ^{:fast true :doc "BIP-081 W2: IShell host-handle registry register/get/remove/close-all matches pure model and isolates closer errors."}
+  prop-ishell-host-handle-registry-matches-model 50
+  (prop/for-all [ops (gen/vector gen-host-handle-op 1 25)]
+                (let [sh (sim/create-sim-shell {}) model (atom {})]
+                  (every?
+                   (fn [[op k val throw?]]
+                     (case op
+                       :register
+                       (do (kernel-exec/register-host-handle! sh k val #(when throw? (throw (ex-info "boom" {:k %}))))
+                           (swap! model assoc k val)
+                           (and (= val (kernel-exec/get-host-handle sh k))
+                                (= (set (keys @model)) (kernel-exec/host-handle-keys sh))))
+                       :remove
+                       (let [had? (contains? @model k) r (kernel-exec/remove-host-handle! sh k)]
+                         (swap! model dissoc k)
+                         (and (nil? (kernel-exec/get-host-handle sh k)) (= had? (:removed? r))))
+                       :close-all
+                       (let [n (count @model) r (kernel-exec/close-all-host-handles! sh)]
+                         (reset! model {})
+                         (and (= n (+ (:closed r) (count (:errors r)))) (empty? (kernel-exec/host-handle-keys sh))))))
+                   ops))))
 
-(deftest ^:fast make-io-cell-platform-contract-test
-  (testing "make-io-cell supports IDeref/IAtom, compareAndSet on JVM, and works with make-atom-cursor"
-    (let [root (rt-adapter/make-io-cell {:a 1 :b {:c 2}})
-          cur (server-shared/make-atom-cursor root [:b :c])]
-      #?(:clj (is (instance? clojure.lang.IAtom root)))
-      (is (= 2 @cur))
-      (is (= 5 (swap! cur + 3)))
-      (is (= {:a 1 :b {:c 5}} @root))
-      #?(:clj (do
-                (is (false? (compare-and-set! root {:wrong true} {:ok false})))
-                (is (true? (compare-and-set! root {:a 1 :b {:c 5}} {:a 9})))
-                (is (= {:a 9} @root)))))))
+(deftest ^:fast ishell-host-handle-registry-contract-test
+  (let [sh (sim/create-sim-shell {}) closed (atom []) root (atom {:a 1 :b {:c 2}})
+        cur (kernel-exec/make-atom-cursor root [:b :c])]
+    (kernel-exec/register-host-handle! sh :srv :v1 #(swap! closed conj %))
+    (kernel-exec/register-host-handle! sh :srv :v2 #(swap! closed conj %))
+    (kernel-exec/register-host-handle! sh :bad :v3 (fn [_] (throw (ex-info "err" {}))))
+    (is (= [:v1] @closed))
+    (is (= {:closed 1 :errors 1 :keys #{}}
+           (let [r (kernel-exec/close-all-host-handles! sh)]
+             {:closed (:closed r) :errors (count (:errors r)) :keys (kernel-exec/host-handle-keys sh)})))
+    (is (= 5 (swap! cur + 3)))
+    (is (= {:a 1 :b {:c 5}} @root))))
 
 ;; =============================================================================
 ;; 2. HTTP Redirects, Config Pointer Stage Parsing & Public Status Snapshot
@@ -426,7 +432,7 @@
                            :require-pqc-identity? pqc?
                            :enforce-deploy-quorum? quorum?
                            :deploy-channel chan}
-                      out (state-root/build-updater-init-config-from-opts
+                      out (app-rel/build-updater-init-config-from-opts
                            cfg {:node-id :ns1 :artifact-role :full-node :current-version "1.0.0"})]
                   (and (= "ns1" (:node-id out))
                        (= :full-node (:artifact-role out))
@@ -488,7 +494,7 @@
   (testing "server-shared/make-shared-agent-connection-handler enforces connection cap"
     (let [closed (volatile! false)
           cap-logged (volatile! false)
-          conns (rt-adapter/make-io-cell (into {} (map (fn [i] [(str "pk" i) {:phase :open :node i}]) (range 256))))
+          conns (atom (into {} (map (fn [i] [(str "pk" i) {:phase :open :node i}]) (range 256))))
           handler (server-shared/make-shared-agent-connection-handler
                    {:agent-conns conns
                     :max-agent-conns 256
@@ -515,11 +521,11 @@
 
 (deftest ^:fast pass3-and-pass4-lifted-helpers-test
   (testing "step-atom-in! and dissoc-peer-ice-pwd preserve atomic state transitions"
-    (let [a (rt-adapter/make-io-cell {:sub {:n 1} :pwds {"u1" "p1" [:owner "u1"] "pk1" :order ["u1" "u2"]}})
-          effs (rt-adapter/step-atom-in! a [:sub] (fn [s] [(update s :n inc) [:did-inc]]))]
+    (let [a (atom {:sub {:n 1} :pwds {"u1" "p1" [:owner "u1"] "pk1" :order ["u1" "u2"]}})
+          effs (kernel-exec/step-atom-in! a [:sub] (fn [s] [(update s :n inc) [:did-inc]]))]
       (is (= [:did-inc] effs))
       (is (= 2 (get-in @a [:sub :n])))
-      (swap! a update :pwds rt-adapter/dissoc-peer-ice-pwd "u1")
+      (swap! a update :pwds kernel-exec/dissoc-peer-ice-pwd "u1")
       (is (= {:order ["u2"]} (:pwds @a)))))
   (testing "hub-common/diag-delta-effects subtracts already-lifted codes and sanitize-hub-result strips secrets"
     (let [d-fx (hub-common/diag-delta-effects
@@ -551,7 +557,7 @@
       (is (true? (get qw "ok")))
       (is (= "bitecho.rpc.quote/v1" (get-in qw ["quote" "schema"])))))
   (testing "server-shared/acquire-serve-lock! & release-serve-lock! acquire, reject duplicate, and release"
-    (let [fs (rt-adapter/make-io-cell {})
+    (let [fs (atom {})
           io-map {:ensure-dir! (fn [_] nil)
                   :lock-path #(str % "/serve.lock")
                   :exists? #(contains? @fs %)
@@ -562,16 +568,16 @@
                                         :exists
                                         (do (swap! fs assoc lp payload) :created)))
                   :delete-file! (fn [lp] (swap! fs dissoc lp) true)}
-          r1 (rt-adapter/acquire-serve-lock! "/tmp/s" {:current-pid 101 :token "t1" :pid-alive-fn #{101} :timestamp-ms 1000} io-map)
-          r2 (rt-adapter/acquire-serve-lock! "/tmp/s" {:current-pid 202 :token "t2" :pid-alive-fn #{101} :timestamp-ms 1001} io-map)]
+          r1 (kernel-exec/acquire-serve-lock! "/tmp/s" {:current-pid 101 :token "t1" :pid-alive-fn #{101} :timestamp-ms 1000} io-map)
+          r2 (kernel-exec/acquire-serve-lock! "/tmp/s" {:current-pid 202 :token "t2" :pid-alive-fn #{101} :timestamp-ms 1001} io-map)]
       (is (true? (:ok? r1)))
       (is (false? (:ok? r2)))
       (is (= "duplicate-instance" (:error r2)))
-      (is (true? (rt-adapter/release-serve-lock! "/tmp/s" 101 "t1" io-map)))
+      (is (true? (kernel-exec/release-serve-lock! "/tmp/s" 101 "t1" io-map)))
       (is (empty? @fs))))
   (testing "light-rt/make-serve-rpc-reply-fn updates state, sends envelopes, and saves asynchronously"
-    (let [st-a (rt-adapter/make-io-cell {:n 0})
-          conn-a (rt-adapter/make-io-cell {:send-fn :mock-send})
+    (let [st-a (atom {:n 0})
+          conn-a (atom {:send-fn :mock-send})
           sent (volatile! nil)
           saved (volatile! nil)
           reply! (light-rt/make-serve-rpc-reply-fn
@@ -579,7 +585,7 @@
                    :state-file "/tmp/st" :opts {}
                    :handle-cmd-fn (fn [st cmd _ _] {:state (assoc st :last cmd) :net-envelopes [:env1]})
                    :build-cmd-opts-fn (fn [_ _ _] {})
-                   :step-atom-pair! rt-adapter/step-atom-pair!
+                   :step-atom-pair! kernel-exec/swap-transition!
                    :send-routed! (fn [envs sf _ _ _ _] (vreset! sent [envs sf]))
                    :save-state-async! (fn [sf st] (vreset! saved [sf st]))})]
       (reply! {"cmd" "rpc-respond"})
@@ -587,14 +593,14 @@
       (is (= [[:env1] :mock-send] @sent))
       (is (= ["/tmp/st" {:n 0 :last {"cmd" "rpc-respond"}}] @saved))))
   (testing "M1/L1: build-updater-init-config-from-opts strips nil keys and preserves explicit false; extract-stage-c-backup-opts preserves default-relay precedence"
-    (let [cfg1 (state-root/build-updater-init-config-from-opts
+    (let [cfg1 (app-rel/build-updater-init-config-from-opts
                 {:auto-update-pointer "https://ns1.bitecho.org/ptr.edn"
                  :pointer-url nil
                  :auto-update-interval-ms 60000
                  :poll-interval-ms nil}
                 {:node-id "n1" :artifact-role :light-node :current-version "0.1.0"})
           opts-false {:prefer-manifest-first? false :auto-update-pointer "https://ns1.bitecho.org/ptr.edn"}
-          cfg2 (state-root/build-updater-init-config-from-opts
+          cfg2 (app-rel/build-updater-init-config-from-opts
                 opts-false
                 (cond-> {:node-id "n1" :artifact-role :light-node :current-version "0.1.0"}
                   (not (contains? opts-false :prefer-manifest-first?))
@@ -889,7 +895,7 @@
   (prop/for-all [deltas (gen/vector (gen/choose -50 50) 1 20)]
                 (let [a (atom {:total 0 :steps 0})
                       outs (mapv (fn [d]
-                                   (server-shared/step-atom-pair!
+                                   (kernel-exec/swap-transition!
                                     a
                                     (fn [st]
                                       (let [st' (-> st
@@ -909,8 +915,8 @@
       (is (nil? (server-shared/find-header-end-idx buf 17)))))
   (testing "make-atom-cursor provides isolated IDeref/IAtom lens into a single root atom"
     (let [root (atom {:a {:x 1} :b []})
-          ca (server-shared/make-atom-cursor root [:a])
-          cb (server-shared/make-atom-cursor root [:b])]
+          ca (kernel-exec/make-atom-cursor root [:a])
+          cb (kernel-exec/make-atom-cursor root [:b])]
       (is (= {:x 1} @ca))
       (swap! ca update :x inc)
       (swap! cb conj :ok)
@@ -3146,7 +3152,7 @@
                 (let [deleted? (volatile! false)
                       should-del? (and (or (nil? exp-pid) (= (long exp-pid) (long owner-pid)))
                                        (or (nil? exp-tok) (= exp-tok owner-tok)))]
-                  (rt-adapter/release-serve-lock!
+                  (kernel-exec/release-serve-lock!
                    "/tmp/sd" exp-pid exp-tok
                    {:lock-path (fn [d] (str d "/serve.lock"))
                     :exists? (fn [_] true)
@@ -3914,7 +3920,7 @@
   (prop/for-all [epoch (gen/choose 1 100000)
                  waiters-n (gen/choose 0 20)
                  extra-shell-k (gen/elements [:shell/custom :shell/sockets :shell/buffers])]
-                (let [r0 (state-root/init-state-root {:node-id "ns1"})
+                (let [r0 (status-core/init-state-root {:node-id "ns1"})
                       r1 (-> r0
                              (assoc-in [:core/validator :epoch] epoch)
                              (assoc-in [:core/validator :connected?] true)
@@ -3922,7 +3928,7 @@
                              (assoc-in [:core/subnet :node-privkey] "secret-key")
                              (assoc-in [:shell/http :waiters] (into {} (map (fn [i] [i {:socket :raw}]) (range waiters-n))))
                              (assoc extra-shell-k {:handle :native}))
-                      sanitized (state-root/sanitize-state-root-for-persistence r1)]
+                      sanitized (kernel/sanitize-state-root-for-persistence r1)]
                   (and (not-any? #(= "shell" (namespace %)) (keys sanitized))
                        (= epoch (get-in sanitized [:core/validator :epoch]))
                        (not (contains? (:core/validator sanitized) :connected?))
@@ -3934,38 +3940,20 @@
   (prop/for-all [max-entries (gen/choose 1 1024)
                  interval-ms (gen/choose 1000 60000)
                  drop-field (gen/elements [:none :registry/bound :registry/reaper :registry/destroy!])]
-                (let [r0 (state-root/init-state-root {:node-id "ns1"})
+                (let [r0 (status-core/init-state-root {:node-id "ns1"})
                       base-spec {:registry/name :shell/test-reg
                                  :registry/bound {:max-entries max-entries :max-bytes nil :eviction :oldest-idle}
                                  :registry/reaper {:interval-ms interval-ms}
                                  :registry/destroy! :close-fn}
                       spec (if (= drop-field :none) base-spec (dissoc base-spec drop-field))
-                      [r1 effs] (state-root/register-resource-registry r0 spec)]
+                      [r1 effs] (status-core/register-resource-registry r0 spec)]
                   (if (= drop-field :none)
                     (and (empty? effs)
                          (contains? (:shell/registries r1) :shell/test-reg)
-                         (:ok? (state-root/audit-state-root r1)))
+                         (status-core/valid-registry-spec? (get-in r1 [:shell/registries :shell/test-reg])))
                     (and (seq effs)
                          (every? #(= :invalid-registry-spec (:reason %)) effs)
                          (not (contains? (:shell/registries r1) :shell/test-reg)))))))
-
-(defspec ^{:doc "BIP-028 §3.1: read-telemetry-source returns nil + counted :telemetry-source-missing when missing/nil — NEVER 0."}
-  prop-fail-visible-telemetry-never-coerces-nil-to-zero 60
-  (prop/for-all [present? gen/boolean
-                 v (gen/choose 0 1000000)]
-                (let [r0 (state-root/init-state-root {:node-id "ns1"})
-                      r1 (if present? (assoc-in r0 [:shell/telemetry :metrics :sample] v) r0)
-                      [val r2 effs] (state-root/read-telemetry-source r1 [:shell/telemetry :metrics :sample])]
-                  (if present?
-                    (and (= v val)
-                         (empty? effs)
-                         (= 0 (get-in r2 [:shell/telemetry :diagnostics :telemetry-source-missing])))
-                    (and (nil? val)
-                         (= 1 (count effs))
-                         (= :telemetry-source-missing (:reason (first effs)))
-                         (= 1 (get-in r2 [:shell/telemetry :diagnostics :telemetry-source-missing]))
-                         (some #{[:shell/telemetry :metrics :sample]}
-                               (get-in r2 [:shell/telemetry :diagnostics :missing-sources])))))))
 
 (defspec ^{:doc "BIP-028 §3.3: compute-memory-accounting produces exact unattributed_array_buffers_bytes & unattributed_rss_bytes_heuristic."}
   prop-memory-accounting-delta-and-heuristic 60
@@ -3977,7 +3965,7 @@
                  ext (gen/choose 1000000 50000000)
                  rss-extra (gen/choose 0 50000000)]
                 (let [rss (+ heap-tot ext rss-extra)
-                      res (state-root/compute-memory-accounting
+                      res (status-core/compute-memory-accounting
                            {:rss-bytes rss
                             :heap-total-bytes heap-tot
                             :external-bytes ext
@@ -4015,7 +4003,7 @@
   (prop/for-all [cur-len (gen/choose 0 70000)
                  add-len (gen/choose 0 10000)
                  cap (gen/choose 1024 65536)]
-                (let [res (state-root/check-smtp-line-buffer-bound cur-len add-len cap)]
+                (let [res (smtp/check-smtp-line-buffer-bound cur-len add-len cap)]
                   (if (> (+ cur-len add-len) cap)
                     (and (false? (:ok? res))
                          (= :smtp-line-buffer-overflow (:reason (first (:effects res)))))
@@ -4081,7 +4069,7 @@
                              :shell/http {:conn :live}
                              :connected? true
                              :connection-error "err"}
-                      cleaned (state-root/sanitize-state-root-for-persistence state)]
+                      cleaned (kernel/sanitize-state-root-for-persistence state)]
                   (and (not (contains? cleaned :shell/http))
                        (not (contains? cleaned :connected?))
                        (not (contains? cleaned :connection-error))
@@ -4093,55 +4081,31 @@
   prop-cas-retry-60s-window-invariants 50
   (prop/for-all [steps (gen/vector (gen/tuple (gen/choose 0 15000) (gen/choose 1 12)) 1 40)
                  threshold (gen/choose 2 20)]
-                (loop [w (state-root/init-cas-retry-window {:high-contention-threshold threshold})
+                (loop [w (uwin/init-cas-retry-window {:high-contention-threshold threshold})
                        now-ms 100000
                        expected-total 0
                        remaining steps]
                   (if (empty? remaining)
-                    (let [stats (state-root/cas-retry-stats w now-ms)]
+                    (let [stats (uwin/cas-retry-stats w now-ms)]
                       (and (= expected-total (:total-retries stats))
                            (>= (:retries-60s stats) 0)
                            (<= (:retries-60s stats) expected-total)))
                     (let [[dt attempts] (first remaining)
                           next-now (+ now-ms dt)
                           retries (max 0 (dec attempts))
-                          [w' effs] (state-root/record-cas-retry w next-now attempts :state/test)
-                          stats (state-root/cas-retry-stats w' next-now)
+                          [w' effs] (uwin/record-cas-retry w next-now attempts :state/test)
+                          stats (uwin/cas-retry-stats w' next-now)
                           next-total (+ expected-total retries)
                           expected-diag? (and (pos? retries)
                                               (>= (:retries-60s stats) threshold))]
                       (if (and (= next-total (:total-retries stats))
                                (<= (:retries-60s stats) next-total)
-                               (every? #(>= (:ts %) (- next-now state-root/default-cas-retry-window-ms))
+                               (every? #(>= (:ts %) (- next-now uwin/default-cas-retry-window-ms))
                                        (:events w'))
                                (= expected-diag?
                                   (boolean (some #(= :cas-retry-high-contention (:reason %)) effs))))
                         (recur w' next-now next-total (rest remaining))
                         false))))))
-
-(defspec ^{:doc "Pure scan-top-level-atoms extracts top-level def/defonce atoms, ignores comments, and check-atom-inventory fails closed on uninventoried atoms."}
-  prop-atom-inventory-scanner-and-checker 40
-  (prop/for-all [names (gen/vector-distinct (gen/fmap #(str "atom-" %) (gen/choose 1 999))
-                                            {:min-elements 1 :max-elements 6})
-                 use-defonce? gen/boolean
-                 has-extra? gen/boolean]
-                (let [def-kw (if use-defonce? "defonce" "def")
-                      src (str ";; (def commented-out (atom {}))\n"
-                               (str/join "\n"
-                                         (map #(str "(" def-kw " ^:private " % "\n  \"doc\"\n  (atom {}))")
-                                              names))
-                               (when has-extra?
-                                 "\n(def rogue-uninventoried-atom (atom 0))"))
-                      discovered (state-root/scan-top-level-atoms src)
-                      expected-set (cond-> (set names)
-                                     has-extra? (conj "rogue-uninventoried-atom"))
-                      chk (state-root/check-atom-inventory {"src/example.clj" discovered}
-                                                           {"src/example.clj" (set names)})]
-                  (and (= expected-set discovered)
-                       (= (not has-extra?) (:ok? chk))
-                       (if has-extra?
-                         (= [["src/example.clj" "rogue-uninventoried-atom"]] (:uninventoried chk))
-                         (empty? (:uninventoried chk)))))))
 
 (defspec ^{:doc "Single-authority full-node runtime-metrics reducer preserves monotonic counters, sticky shutdown, write-once sha256, and bounded AB baseline."}
   prop-full-node-runtime-metrics-shell-diet-invariants 60
@@ -4277,14 +4241,14 @@
                        (not (str/includes? edn-str code))
                        (= v (get-in st [:invites expected-hash]))))))
 
-(defspec ^{:doc "state-root/compute-mesh-fetch-ceiling-ms is monotonic non-decreasing and clamped to [30000, 120000]."}
+(defspec ^{:doc "app-rel/compute-mesh-fetch-ceiling-ms is monotonic non-decreasing and clamped to [30000, 120000]."}
   prop-mesh-fetch-ceiling-monotonic-and-clamped 100
   (prop/for-all [a (gen/choose 0 (* 32 1024 1024))
                  b (gen/choose 0 (* 32 1024 1024))]
                 (let [lo (min a b)
                       hi (max a b)
-                      c-lo (state-root/compute-mesh-fetch-ceiling-ms lo)
-                      c-hi (state-root/compute-mesh-fetch-ceiling-ms hi)]
+                      c-lo (app-rel/compute-mesh-fetch-ceiling-ms lo)
+                      c-hi (app-rel/compute-mesh-fetch-ceiling-ms hi)]
                   (and (>= c-lo 30000)
                        (<= c-hi 120000)
                        (<= c-lo c-hi)))))
@@ -4386,7 +4350,7 @@
 
 (deftest bip028-state-root-and-telemetry-contracts-test
   (testing "When array-buffers-bytes or rss-bytes is nil, unattributed fields MUST be nil (never 0) with missing-sources recorded"
-    (let [res (state-root/compute-memory-accounting
+    (let [res (status-core/compute-memory-accounting
                {:rss-bytes nil :heap-total-bytes 1000 :external-bytes 500 :array-buffers-bytes nil}
                {:hot-blob-cache-bytes 100 :relay-queue-bytes 50})]
       (is (nil? (:unattributed-array-buffers-bytes res)))
@@ -4406,12 +4370,12 @@
       (is (= {:close-fn :c2} (:evicted-entry ev-eff)))))
 
   (testing "utf8-byte-length counts true UTF-8 bytes rather than UTF-16 code units"
-    (is (= 0 (state-root/utf8-byte-length "")))
-    (is (= 5 (state-root/utf8-byte-length "hello")))
-    (is (= 2 (state-root/utf8-byte-length "é")))
-    (is (= 3 (state-root/utf8-byte-length "€")))
-    (is (= 4 (state-root/utf8-byte-length "😀")))
-    (is (= 10 (state-root/utf8-byte-length "aé€😀"))))
+    (is (= 0 (status-core/utf8-byte-length "")))
+    (is (= 5 (status-core/utf8-byte-length "hello")))
+    (is (= 2 (status-core/utf8-byte-length "é")))
+    (is (= 3 (status-core/utf8-byte-length "€")))
+    (is (= 4 (status-core/utf8-byte-length "😀")))
+    (is (= 10 (status-core/utf8-byte-length "aé€😀"))))
 
   (testing "merge-full-node-statusz-contract preserves Layer 2 heap_spaces and jvm_buffer_pools"
     (let [heap-spaces [{:space_name "old_space" :space_size 33554432 :space_used_size 16777216 :space_available_size 16777216 :physical_space_size 33554432}]
@@ -4528,9 +4492,9 @@
       (is (= 500 (:spend-dac-max-per-epoch-bps st)))))
 
   (testing "mesh fetch ceiling & :register-home-set restart skew exemption"
-    (is (>= (state-root/compute-mesh-fetch-ceiling-ms 2275478) 40000))
-    (is (>= (state-root/compute-mesh-fetch-ceiling-ms 0) 30000))
-    (is (<= (state-root/compute-mesh-fetch-ceiling-ms (* 50 1024 1024)) 120000))
+    (is (>= (app-rel/compute-mesh-fetch-ceiling-ms 2275478) 40000))
+    (is (>= (app-rel/compute-mesh-fetch-ceiling-ms 0) 30000))
+    (is (<= (app-rel/compute-mesh-fetch-ceiling-ms (* 50 1024 1024)) 120000))
     (let [local-kp (crypto/generate-keypair)
           peer-kp (crypto/generate-keypair)
           local-pub (basalt/bytes->hex (:public-key local-kp))
@@ -7149,9 +7113,9 @@
                        :rotation-registry-fn (when rot-reg-val (constantly rot-reg-val))
                        :current-epoch-fn (constantly 346850)
                        :now-ms-fn (constantly 1798061500000)
-                       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                       :meter-step-fn #(kernel-exec/swap-transition! meter-atom %)
                        :meter-read-fn #(deref meter-atom)
-                       :payment-ledger-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                       :payment-ledger-step-fn #(kernel-exec/swap-transition! voucher-atom %)
                        :payment-ledger-read-fn #(deref voucher-atom)
                        :pointer-get-fn server-shared/rpc-pointer-get
                        :resolve-cid-blob-fn (fn [c]
@@ -9337,12 +9301,7 @@
              (is (.exists f2))
              (is (.exists index-file))
              (is (< (.length state-file) (alength raw-legacy-bytes))
-                 "Compacted state.fressian must be strictly smaller than legacy bloated state")
-             ;; 3. Corrupt cache/index.fressian -> automatic directory scan rebuild + :cache-index-rebuilt
-             (spit index-file "corrupt-index-bytes!!!")
-             (let [rebuilt (jvm-ln/load-or-rebuild-cache-index! (str tmp-dir) loaded)]
-               (is (= 2 (count (get-in rebuilt [:cache-index :entries]))))
-               (is (some #(= :cache-index-rebuilt (:reason %)) (:effects rebuilt)))))
+                 "Compacted state.fressian must be strictly smaller than legacy bloated state"))
            (finally
              (run! io/delete-file (reverse (file-seq tmp-dir)))))))))
 
@@ -10404,7 +10363,7 @@
                           0 5)
     script (gen/elements ["dist/bitecho-light-node.cjs" "/tmp/bitecho-light-node.cjs"])
     sub-args (gen/vector (gen/elements ["light-node" "serve" "--state-dir" "/tmp/s" "--help" "--self-test"]) 0 6)]
-   (let [res (rt-adapter/build-node-spawn-args exec-argv script sub-args)
+   (let [res (kernel-exec/build-node-spawn-args exec-argv script sub-args)
          expected-exec (vec (remove #(or (nil? %) (str/blank? (str %))) exec-argv))
          expected (into (conj expected-exec script) sub-args)]
      (and (vector? res)
@@ -10530,7 +10489,7 @@
 
   (testing "apply-conn-event! with nil opts records :fx/diagnose instead of dropping silently"
     (let [conn-atom (atom {:generation 0 :phase :idle
-                           :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :direct-peer})})]
+                           :shell-lifecycle (kernel-exec/init-shell-lifecycle {:peer-id :direct-peer})})]
       (ln-shared/apply-conn-event! :direct-peer (fn [_] nil) conn-atom {:type :dial-started})
       (let [lc (:shell-lifecycle (ln-shared/apply-conn-event! :direct-peer (fn [_] nil) conn-atom {:type :dial-ok}))]
         (is (= :dialing (:phase lc)))
@@ -10666,8 +10625,8 @@
                    :light-node-manifest-cid man-cid
                    :target-version "0.23.29"
                    :author-pubkey pid}
-          base-ptr (deploy/canonical-config-pointer-map raw-ptr)
-          pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload base-ptr))
+          base-ptr (app-rel/canonical-config-pointer-map raw-ptr)
+          pbytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload base-ptr))
           ptr (merge raw-ptr
                      base-ptr
                      {:principal-proof
@@ -10679,7 +10638,7 @@
                                pbytes
                                prov))})
           ;; Case A: force-http? true + prefer-manifest-first? true -> fetches man-cid directly!
-          st0 (deploy/init-light-updater-state
+          st0 (app-rel/init-light-updater-state
                {:node-id "axiom"
                 :deploy-channel :canary
                 :current-version "0.23.28"
@@ -10688,7 +10647,7 @@
                 :prefer-manifest-first? true
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                 :trusted-deploy-authorities #{pid}})
-          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
+          [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
           fetch1 (first (filter #(= :fetch-bundle-blob (:op %)) effs1))]
       (is (= :fetching-https (:phase st1)))
       (is (true? (get-in st1 [:pending-update :fetching-manifest-blob?])))
@@ -10696,23 +10655,23 @@
       (is (some #(= :light-update-manifest-preferred (:reason %)) effs1))
 
       ;; If manifest 404s on both relays, falls back cleanly to raw target-cid instead of wedging!
-      (let [[st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                          :cid man-cid
-                                                          :status 404
-                                                          :reason :http-404
-                                                          :generation (:generation st1)})
-            [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :blob-fetch-failed
-                                                              :cid man-cid
-                                                              :status 404
-                                                              :reason :http-404
-                                                              :generation (:generation st2)})
+      (let [[st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                           :cid man-cid
+                                                           :status 404
+                                                           :reason :http-404
+                                                           :generation (:generation st1)})
+            [st3 effs3] (app-rel/reduce-light-update-tick st2 {:type :blob-fetch-failed
+                                                               :cid man-cid
+                                                               :status 404
+                                                               :reason :http-404
+                                                               :generation (:generation st2)})
             fb-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
         (is (= :fetching-https (:phase st3)))
         (is (not (true? (get-in st3 [:pending-update :fetching-manifest-blob?]))))
         (is (= target-cid (:cid fb-eff))))
 
       ;; Case B: mesh-connected? true -> :mesh-fetch-failed with :prefer-manifest-first? true fetches man-cid directly!
-      (let [stm0 (deploy/init-light-updater-state
+      (let [stm0 (app-rel/init-light-updater-state
                   {:node-id "axiom"
                    :deploy-channel :canary
                    :current-version "0.23.28"
@@ -10720,13 +10679,13 @@
                    :prefer-manifest-first? true
                    :relay-origins ["https://ns1.bitecho.org"]
                    :trusted-deploy-authorities #{pid}})
-            [stm1 _] (deploy/reduce-light-update-tick stm0 {:type :pointer-seen
-                                                            :pointer ptr
-                                                            :mesh-connected? true
-                                                            :generation 1})
-            [stm2 effsm2] (deploy/reduce-light-update-tick stm1 {:type :mesh-fetch-failed
-                                                                 :reason :mesh-timeout
-                                                                 :generation (:generation stm1)})
+            [stm1 _] (app-rel/reduce-light-update-tick stm0 {:type :pointer-seen
+                                                             :pointer ptr
+                                                             :mesh-connected? true
+                                                             :generation 1})
+            [stm2 effsm2] (app-rel/reduce-light-update-tick stm1 {:type :mesh-fetch-failed
+                                                                  :reason :mesh-timeout
+                                                                  :generation (:generation stm1)})
             fetch-m (first (filter #(= :fetch-bundle-blob (:op %)) effsm2))]
         (is (= :fetching-https (:phase stm2)))
         (is (true? (get-in stm2 [:pending-update :fetching-manifest-blob?])))
@@ -10807,7 +10766,7 @@
                       {:type :peer-ledger-sync-response :nonce nonce :finalized-epoch ep :signature "sig"}
                       {:type :peer-chain-state-response :target-pubkey target-pk :nonce nonce
                        :snapshot {:type :chain-state-snapshot :pubkey target-pk :finalized-epoch ep :balance 10 :nonce nonce :signature "sig"}}
-                      (state-root/build-mesh-chunk-request "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 4096 (str "req-" nonce))
+                      (app-rel/build-mesh-chunk-request "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 4096 (str "req-" nonce))
                       {:type :artifact-blob-chunk-res :ok? true :cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 4 :total-bytes 4 :eof? true :bytes (fressian/utf8->bytes "test") :req-id (str "req-" nonce)}
                       {:type :receive-propose :block {:epoch ep :hash "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"} :ancestors []}
                       {:type :receive-vote :vote {:epoch ep :block-hash "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]
@@ -10892,7 +10851,7 @@
                      :snapshot {:type :chain-state-snapshot :pubkey "pk-target" :finalized-epoch 42 :signature "sig"}})
           (send-in! {:type :peer-ledger-sync-request :nonce "ls-1"})
           (send-in! {:type :peer-ledger-sync-response :nonce "ls-1" :finalized-epoch 42 :signature "sig"})
-          (send-in! (state-root/build-mesh-chunk-request hot-cid 0 10 "req-chunk-1"))
+          (send-in! (app-rel/build-mesh-chunk-request hot-cid 0 10 "req-chunk-1"))
           (send-in! {:type :artifact-blob-chunk-res :ok? true :cid hot-cid :req-id "req-chunk-1" :offset 0 :length 10 :bytes (fressian/utf8->bytes "hello-blob")})
           (send-in! {:type :receive-push-view :sender peer-pub :view [{:pubkey peer-pub :ip "127.0.0.1"}]})
           (is (empty? @invalid-frames) (str "Unexpected invalid-frame events: " @invalid-frames))
@@ -10937,8 +10896,8 @@
                                    include-shell? (assoc :shell/runtime {:atom :drop} :shell/http {:port 8080})
                                    include-custom? (assoc-in [:shell/persistence :sanitizer]
                                                              (fn [m] (assoc m :custom-sanitized? true))))
-                      expected (state-root/sanitize-state-root-for-persistence base-state)
-                      actual (state-root/sanitize-validator-snapshot-for-persistence
+                      expected (kernel/sanitize-state-root-for-persistence base-state)
+                      actual (kernel/sanitize-validator-snapshot-for-persistence
                               base-state core-mesh/bulk-pure-snapshot-keys)]
                   (and (= expected actual)
                        (identical? blocks (:blocks actual))
@@ -11028,7 +10987,7 @@
                        (let [res (reduce
                                   (fn [{:keys [now-ms min-ab ok?]} [cur-ab attr dt]]
                                     (let [t (+ now-ms dt)
-                                          out (rt-adapter/refresh-post-gc-anchor!
+                                          out (kernel-exec/refresh-post-gc-anchor!
                                                #(deref anchor-atom) reset-fn snap-fn attr cur-ab t)
                                           exp-ab (if (nil? min-ab) cur-ab (min min-ab cur-ab))]
                                       {:now-ms t :min-ab exp-ab
@@ -11244,7 +11203,7 @@
          [st-acked ack-fx] (hub-session/exec-inbox st0 {"cmd" "inbox" "peek" true "ack_seq" ack-n "subnet_id" sub})
          ack-resp (hub-common/fx-reply ack-fx)
          ;; Simulate full restart: sanitize -> Fressian encode -> Fressian decode
-         encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence st-acked))
+         encoded (hub-pers/encode-light-state (kernel/sanitize-state-root-for-persistence st-acked))
          st-restarted (hub-pers/decode-light-state encoded)
          ;; Peek after restart must NOT re-surface already-acked messages (seq <= ack-n)
          [_ peek-fx] (hub-session/exec-inbox st-restarted {"cmd" "inbox" "peek" true "subnet_id" sub})
@@ -11302,3 +11261,29 @@
                        (= good-t (:type (first @dg))) (not (contains? (first @dg) :network-generation))
                        (nil? (server-shared/resolve-forwarded-gossip-wire-bytes
                               :chain/consensus (env2/encode-dtls-consensus-v2 gev {:net-uri env2/default-net-uri}) gev))))))
+
+(defspec ^{:doc "BIP-081 W2 (CC-1.5): Distributed state/root guards (kernel sanitizer, window CAS retry, smtp line bound) preserve invariants."}
+  prop-bip081-w2-cc15-distributed-guards 25
+  (prop/for-all [k (gen/elements (vec kernel/forbidden-persistence-keys))
+                 ts (gen/choose 1000 1000000)
+                 line-len (gen/choose 0 9000)]
+                (and (= {:epoch 7} (kernel/sanitize-state-root-for-persistence {k :secret :epoch 7}))
+                     (= 1 (count (:events (first (uwin/record-cas-retry (uwin/init-cas-retry-window) ts 2 :test)))))
+                     (= (<= line-len smtp/default-max-smtp-line-bytes)
+                        (:ok? (smtp/check-smtp-line-buffer-bound 0 line-len))))))
+
+(defspec ^{:doc "BIP-081 W2 (CC-1.1/CC-1.3): driver/step-and-exec! drains effects and IShell host-handle registry registers/removes cleanly."}
+  prop-bip081-w2-cc11-driver-step-and-handles 25
+  (prop/for-all [n (gen/choose 1 5)
+                 k (gen/elements [:http :udp :tcp :timer])]
+                (let [seen (atom 0)
+                      res (kernel-exec/step-and-exec!
+                           (atom {:n 0}) (fn [s ev] [(update s :n + (:d ev)) [{:fx/type :fx/emit :op :t}]])
+                           {:d n} {:fx/emit (fn [_] (swap! seen inc))})
+                      sh {:state-atom (atom (kernel-exec/init-ishell-state {}))}
+                      closed (atom 0)
+                      _ (kernel-exec/register-host-handle! sh k :h1 (fn [_] (swap! closed inc)))
+                      got (kernel-exec/get-host-handle sh k)
+                      c-res (kernel-exec/close-all-host-handles! sh)]
+                  (= [n 1 :h1 1 1 nil]
+                     [(:n (:state res)) @seen got (:closed c-res) @closed (kernel-exec/get-host-handle sh k)]))))

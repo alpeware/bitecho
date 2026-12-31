@@ -16,7 +16,6 @@
                [bitecho.light-node.args :as light-args]
                [bitecho.light-node.cli :as cli]
                [bitecho.light-node.conn :as conn-core]
-               [bitecho.light-node.runtime :as light-rt]
                [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.shell.agent-sim :as agent-sim]
                [bitecho.shell.discovery :as discovery]
@@ -1327,126 +1326,106 @@
       (is (set/subset? (set cli/known-command-flags) documented-flags))
       ;; Handled by parser:
       ;; Verbs (canonical top-level + ctl subverb wire command builder)
-      (is (= :serve (:mode (light-shell/parse-light-node-args ["serve"]))))
-      (is (= :wait-event (:mode (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl"]))))
-      (is (= {"cmd" "identity" "legacy_verb" "identity" "canonical_cmd" "get"}
-             (light-shell/build-one-shot-cmd-map "identity" [])))
-      (is (= {"cmd" "status" "legacy_verb" "status" "canonical_cmd" "get"}
-             (light-shell/build-one-shot-cmd-map "status" [])))
-      (is (= {"cmd" "discover" "legacy_verb" "discover" "canonical_cmd" "query"}
-             (light-shell/build-one-shot-cmd-map "discover" [])))
-      (is (= "register-home-set" (get (light-shell/build-one-shot-cmd-map "register-home-set" []) "cmd")))
-      (is (= "offer" (get (light-shell/build-one-shot-cmd-map "offer" []) "cmd")))
-      (is (= "accept" (get (light-shell/build-one-shot-cmd-map "accept" []) "cmd")))
-      (is (= "rendezvous-policy" (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" []) "cmd")))
-      (is (= "rendezvous-offer" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "cmd")))
-      (is (= "rendezvous-accept" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "cmd")))
-      (is (= "send" (get-in (light-shell/parse-light-node-args ["send"]) [:cmd-map "cmd"])))
-      (is (= {"cmd" "inbox"} (:cmd-map (light-shell/parse-light-node-args ["inbox"]))))
-      (is (= "close" (get (light-shell/build-one-shot-cmd-map "close" []) "cmd")))
-      (is (= "transfer" (get-in (light-shell/parse-light-node-args ["transfer"]) [:cmd-map "cmd"])))
-      (is (= "account" (get (light-shell/build-one-shot-cmd-map "account" []) "cmd")))
-      (is (= "sync-account" (get (light-shell/build-one-shot-cmd-map "sync-account" []) "cmd")))
-      (is (= "settle-intent" (get (light-shell/build-one-shot-cmd-map "settle-intent" ["--receiver" "recv-pub" "--amount" "1000"]) "cmd")))
-      (is (= "submit-vouchers" (get (light-shell/build-one-shot-cmd-map "submit-vouchers" []) "cmd")))
-      (is (= "petname-set" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "cmd")))
-      (is (= "petname-list" (get (light-shell/build-one-shot-cmd-map "petname-list" []) "cmd")))
-      (is (= "petname-remove" (get (light-shell/build-one-shot-cmd-map "petname-remove" ["--petname" "alice"]) "cmd")))
-      (is (= "petname-resolve" (get (light-shell/build-one-shot-cmd-map "petname-resolve" ["--petname" "alice"]) "cmd")))
-      (is (= "dac-attach" (get (light-shell/build-one-shot-cmd-map "dac-attach" []) "cmd")))
-      (is (= "dac-revoke" (get (light-shell/build-one-shot-cmd-map "dac-revoke" []) "cmd")))
-      (is (= "directory-verify" (get (light-shell/build-one-shot-cmd-map "directory-verify" []) "cmd")))
-      (is (= "lock-intent" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--receiver" "bob" "--amount" "100" "--deliverable-hash" "beef" "--expires-epoch" "20" "--escrow-id" "e1"]) "cmd")))
-      (is (= "release-intent" (get (light-shell/build-one-shot-cmd-map "release-intent" ["--escrow-id" "e1" "--preimage" "secret"]) "cmd")))
-      (is (= "refund-intent" (get (light-shell/build-one-shot-cmd-map "refund-intent" ["--escrow-id" "e1"]) "cmd")))
-      (is (= "escrows" (get (light-shell/build-one-shot-cmd-map "escrows" []) "cmd")))
-      (is (= "directory-register" (get (light-shell/build-one-shot-cmd-map "directory-register" []) "cmd")))
-      (is (= "directory-lookup" (get (light-shell/build-one-shot-cmd-map "directory-lookup" []) "cmd")))
-      (is (= "p2p-offer" (get (light-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1"]) "cmd")))
-      (is (= "p2p-answer" (get (light-shell/build-one-shot-cmd-map "p2p-answer" ["--session-id" "s1"]) "cmd")))
-      (is (= "p2p-channel-state" (get (light-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "cmd")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "p2p-channel-state" ["--session-id" "s1" "--connected"]) "connected")))
-      (is (= "broadcast" (get (light-shell/build-one-shot-cmd-map "broadcast" ["--text" "hi"]) "cmd")))
-      (is (= ["c1" "c2"] (get (light-shell/build-one-shot-cmd-map "p2p-offer" ["--session-id" "s1" "--candidates" "c1,c2"]) "candidates")))
-      (is (= "chat/simon-nexus-axiom" (get (light-shell/build-one-shot-cmd-map "broadcast" ["--subnet-id" "chat/simon-nexus-axiom" "--text" "hi"]) "subnet_id")))
-      ;; Flags (all 42 flags tested end-to-end)
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--nickname" "alice"]) "nickname")))
-      (is (= "bitecho.org" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--domain" "bitecho.org"]) "domain")))
-      (is (= "https://bitecho.org/inbox" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--mailbox" "https://bitecho.org/inbox"]) "mailbox")))
-      (is (= "pk1" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--prev-pubkey" "pk1"]) "prev_pubkey")))
-      (is (= "sk1" (get (light-shell/build-one-shot-cmd-map "directory-register" ["--prev-privkey" "sk1"]) "prev_privkey")))
-      (is (= "e1" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--escrow-id" "e1"]) "escrow_id")))
-      (is (= "beef" (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--deliverable-hash" "beef"]) "deliverable_hash")))
-      (is (= 20 (get (light-shell/build-one-shot-cmd-map "lock-intent" ["--expires-epoch" "20"]) "expires_epoch")))
-      (is (= "secret" (get (light-shell/build-one-shot-cmd-map "release-intent" ["--preimage" "secret"]) "preimage")))
-      (is (= 100 (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--min-burn" "100"]) "min_burn")))
-      (is (= ["alice" "bob"] (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--allowlist" "alice,bob"]) "allowlist")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "rendezvous-policy" ["--auto-accept"]) "auto_accept")))
-      (is (= "support" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--topic" "support"]) "topic")))
-      (is (= "bob" (get (light-shell/build-one-shot-cmd-map "rendezvous-offer" ["--to" "bob"]) "callee")))
-      (is (= "h123" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--offer-hash" "h123"]) "offer_hash")))
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "rendezvous-accept" ["--from" "alice"]) "from")))
-      (is (= "dir-key-1" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--directory-pubkey" "dir-key-1"]) "directory_pubkey")))
-      (is (= "nexus" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--nickname" "nexus"]) "nickname")))
-      (is (= "bitecho.org" (get (light-shell/build-one-shot-cmd-map "directory-verify" ["--domain" "bitecho.org"]) "domain")))
-      (is (= "alice" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "petname")))
-      (is (= "deadbeef" (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "pubkey")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]) "overwrite")))
-      (is (= #{"deadbeef"} (:trusted-dac-anchors (light-shell/parse-light-node-args ["get" "--trusted-dac-anchors" "deadbeef"]))))
-      ;; Flags (all 22 flags tested end-to-end)
-      (is (= "foo/bar" (:state-dir (light-shell/parse-light-node-args ["get" "--state-dir" "foo/bar"]))))
-      (is (= "boot.edn" (:bootstrap (light-shell/parse-light-node-args ["get" "--bootstrap" "boot.edn"]))))
-      (is (true? (:autonomous? (light-shell/parse-light-node-args ["serve" "--autonomous"]))))
-      (is (true? (:auto-sync? (light-shell/parse-light-node-args ["serve"]))))
-      (is (= 15000 (:sync-interval-ms (light-shell/parse-light-node-args ["serve"]))))
-      (is (false? (:auto-sync? (light-shell/parse-light-node-args ["serve" "--no-auto-sync"]))))
-      (is (true? (:auto-sync? (light-shell/parse-light-node-args ["get" "--auto-sync"]))))
-      (is (= 5000 (:sync-interval-ms (light-shell/parse-light-node-args ["serve" "--sync-interval-ms" "5000"]))))
-      (is (false? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve"]))))
-      (is (true? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--autonomous"]))))
-      (is (false? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--autonomous" "--no-auto-register-home-set"]))))
-      (is (true? (:auto-register-home-set? (light-shell/parse-light-node-args ["serve" "--auto-register-home-set"]))))
-      (is (= "/tmp/cmd.jsonl" (:cmd-file (light-shell/parse-light-node-args ["serve" "--cmd-file" "/tmp/cmd.jsonl"]))))
-      (is (= "/tmp/ev.jsonl" (:events-out (light-shell/parse-light-node-args ["serve" "--events-out" "/tmp/ev.jsonl"]))))
-      (is (= 258 (:min-seq (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
-      (is (= "s1" (:session-id (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"]))))
-      (is (= 1700000000000 (:after-ts (light-shell/parse-light-node-args ["wait" "--events-out" "/tmp/ev.jsonl" "--after-ts" "1700000000000"]))))
-      (is (= :tcp (:transport (light-shell/parse-light-node-args ["get" "--transport" "tcp"]))))
-      (is (= 5011 (:ingress-tcp-port (light-shell/parse-light-node-args ["serve" "--ingress-tcp-port" "5011"]))))
-      (is (= "http://proxy.internal:8080" (:proxy (light-shell/parse-light-node-args ["get" "--proxy" "http://proxy.internal:8080"]))))
-      (is (= 5000 (:timeout-ms (light-shell/parse-light-node-args ["get" "--timeout-ms" "5000"]))))
-      (is (= "deadbeef" (get (light-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "callee")))
-      (is (= 42 (get (light-shell/build-one-shot-cmd-map "offer" ["--price" "42"]) "price")))
-      (is (= 0 (get (light-shell/build-one-shot-cmd-map "offer" ["--callee" "deadbeef"]) "price")))
-      (is (= 10 (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price")))
-      (is (= 0 (get (light-shell/build-one-shot-cmd-map "register-home-set" []) "price")))
-      (is (= 25 (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--price" "10" "--price-max" "25"]) "price_max")))
-      (is (= 700 (get (light-shell/build-one-shot-cmd-map "offer" ["--burn" "700"]) "burn")))
-      (is (= "val-node-1" (get (light-shell/build-one-shot-cmd-map "offer" ["--home-node" "val-node-1"]) "home_node")))
-      (is (= "sess-abc" (get (light-shell/build-one-shot-cmd-map "accept" ["--session" "sess-abc"]) "session_id")))
-      (is (= "sess-123" (get (light-shell/build-one-shot-cmd-map "accept" ["--session-id" "sess-123"]) "session_id")))
-      (is (= "hello world" (get-in (light-shell/parse-light-node-args ["send" "--text" "hello world"]) [:cmd-map "text"])))
-      (is (= "010203" (get-in (light-shell/parse-light-node-args ["send" "--payload-hex" "010203"]) [:cmd-map "payload_hex"])))
-      (is (= "recv-pub" (get-in (light-shell/parse-light-node-args ["transfer" "--receiver" "recv-pub"]) [:cmd-map "receiver"])))
-      (is (= "https://bitecho.org" (:relay-url (light-shell/parse-light-node-args ["serve" "--relay-url" "https://bitecho.org/relay/v1"]))))
-      (is (= "rcpt-pub" (get-in (light-shell/parse-light-node-args ["transfer" "--recipient" "rcpt-pub"]) [:cmd-map "recipient"])))
-      (is (= 100 (get-in (light-shell/parse-light-node-args ["transfer" "--amount" "100"]) [:cmd-map "amount"])))
-      (is (= 7 (get-in (light-shell/parse-light-node-args ["transfer" "--seq" "7"]) [:cmd-map "seq"])))
-      (is (= ["n1" "n2"] (get (light-shell/build-one-shot-cmd-map "register-home-set" ["--nodes" "n1,n2"]) "home_nodes")))
-      (is (= 5000 (get (light-shell/build-one-shot-cmd-map "account" ["--balance" "5000"]) "balance")))
-      (is (true? (get (light-shell/build-one-shot-cmd-map "account" ["--sync"]) "sync")))
-      (is (= {:server-host "turn.example.com"
-              :server-port 3478
-              :username "testuser"
-              :password "secretpass"
-              :realm "bitecho.org"
-              :force-relay? true}
-             (:turn-config (light-shell/parse-light-node-args ["get"
-                                                               "--turn-server" "turn.example.com:3478"
-                                                               "--turn-username" "testuser"
-                                                               "--turn-password" "secretpass"
-                                                               "--turn-realm" "bitecho.org"
-                                                               "--turn-force-relay"])))))))
+      (let [cmd #(light-shell/build-one-shot-cmd-map %1 %2)
+            parse light-shell/parse-light-node-args]
+        (is (= :serve (:mode (parse ["serve"]))))
+        (is (= :wait-event (:mode (parse ["wait" "--events-out" "/tmp/ev.jsonl"]))))
+        (doseq [[v canon] [["identity" "get"] ["status" "get"] ["discover" "query"]]]
+          (is (= {"cmd" v "legacy_verb" v "canonical_cmd" canon} (cmd v []))))
+        (doseq [[v args] [["register-home-set" []] ["offer" []] ["accept" []] ["rendezvous-policy" []]
+                          ["rendezvous-offer" ["--to" "bob"]] ["rendezvous-accept" ["--from" "alice"]]
+                          ["close" []] ["account" []] ["sync-account" []]
+                          ["settle-intent" ["--receiver" "recv-pub" "--amount" "1000"]] ["submit-vouchers" []]
+                          ["petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"]]
+                          ["petname-list" []] ["petname-remove" ["--petname" "alice"]]
+                          ["petname-resolve" ["--petname" "alice"]] ["dac-attach" []] ["dac-revoke" []]
+                          ["directory-verify" []]
+                          ["lock-intent" ["--receiver" "bob" "--amount" "100" "--deliverable-hash" "beef" "--expires-epoch" "20" "--escrow-id" "e1"]]
+                          ["release-intent" ["--escrow-id" "e1" "--preimage" "secret"]]
+                          ["refund-intent" ["--escrow-id" "e1"]] ["escrows" []]
+                          ["directory-register" []] ["directory-lookup" []]
+                          ["p2p-offer" ["--session-id" "s1"]] ["p2p-answer" ["--session-id" "s1"]]
+                          ["p2p-channel-state" ["--session-id" "s1" "--connected"]]
+                          ["broadcast" ["--text" "hi"]]]]
+          (is (= v (get (cmd v args) "cmd"))))
+        (is (= "send" (get-in (parse ["send"]) [:cmd-map "cmd"])))
+        (is (= {"cmd" "inbox"} (:cmd-map (parse ["inbox"]))))
+        (is (= "transfer" (get-in (parse ["transfer"]) [:cmd-map "cmd"])))
+        (doseq [[v args k exp]
+                [["p2p-channel-state" ["--session-id" "s1" "--connected"] "connected" true]
+                 ["p2p-offer" ["--session-id" "s1" "--candidates" "c1,c2"] "candidates" ["c1" "c2"]]
+                 ["broadcast" ["--subnet-id" "chat/simon-nexus-axiom" "--text" "hi"] "subnet_id" "chat/simon-nexus-axiom"]
+                 ["directory-register" ["--nickname" "alice"] "nickname" "alice"]
+                 ["directory-register" ["--domain" "bitecho.org"] "domain" "bitecho.org"]
+                 ["directory-register" ["--mailbox" "https://bitecho.org/inbox"] "mailbox" "https://bitecho.org/inbox"]
+                 ["directory-register" ["--prev-pubkey" "pk1"] "prev_pubkey" "pk1"]
+                 ["directory-register" ["--prev-privkey" "sk1"] "prev_privkey" "sk1"]
+                 ["lock-intent" ["--escrow-id" "e1"] "escrow_id" "e1"]
+                 ["lock-intent" ["--deliverable-hash" "beef"] "deliverable_hash" "beef"]
+                 ["lock-intent" ["--expires-epoch" "20"] "expires_epoch" 20]
+                 ["release-intent" ["--preimage" "secret"] "preimage" "secret"]
+                 ["rendezvous-policy" ["--min-burn" "100"] "min_burn" 100]
+                 ["rendezvous-policy" ["--allowlist" "alice,bob"] "allowlist" ["alice" "bob"]]
+                 ["rendezvous-policy" ["--auto-accept"] "auto_accept" true]
+                 ["rendezvous-offer" ["--topic" "support"] "topic" "support"]
+                 ["rendezvous-offer" ["--to" "bob"] "callee" "bob"]
+                 ["rendezvous-accept" ["--offer-hash" "h123"] "offer_hash" "h123"]
+                 ["rendezvous-accept" ["--from" "alice"] "from" "alice"]
+                 ["directory-verify" ["--directory-pubkey" "dir-key-1"] "directory_pubkey" "dir-key-1"]
+                 ["directory-verify" ["--nickname" "nexus"] "nickname" "nexus"]
+                 ["directory-verify" ["--domain" "bitecho.org"] "domain" "bitecho.org"]
+                 ["petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"] "petname" "alice"]
+                 ["petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"] "pubkey" "deadbeef"]
+                 ["petname-set" ["--petname" "alice" "--pubkey" "deadbeef" "--overwrite"] "overwrite" true]
+                 ["offer" ["--callee" "deadbeef"] "callee" "deadbeef"]
+                 ["offer" ["--price" "42"] "price" 42]
+                 ["offer" ["--callee" "deadbeef"] "price" 0]
+                 ["register-home-set" ["--price" "10" "--price-max" "25"] "price" 10]
+                 ["register-home-set" [] "price" 0]
+                 ["register-home-set" ["--price" "10" "--price-max" "25"] "price_max" 25]
+                 ["offer" ["--burn" "700"] "burn" 700]
+                 ["offer" ["--home-node" "val-node-1"] "home_node" "val-node-1"]
+                 ["accept" ["--session" "sess-abc"] "session_id" "sess-abc"]
+                 ["accept" ["--session-id" "sess-123"] "session_id" "sess-123"]
+                 ["register-home-set" ["--nodes" "n1,n2"] "home_nodes" ["n1" "n2"]]
+                 ["account" ["--balance" "5000"] "balance" 5000]
+                 ["account" ["--sync"] "sync" true]]]
+          (is (= exp (get (cmd v args) k))))
+        (doseq [[argv ks exp]
+                [[["get" "--trusted-dac-anchors" "deadbeef"] [:trusted-dac-anchors] #{"deadbeef"}]
+                 [["get" "--state-dir" "foo/bar"] [:state-dir] "foo/bar"]
+                 [["get" "--bootstrap" "boot.edn"] [:bootstrap] "boot.edn"]
+                 [["serve" "--autonomous"] [:autonomous?] true]
+                 [["serve"] [:auto-sync?] true]
+                 [["serve"] [:sync-interval-ms] 15000]
+                 [["serve" "--no-auto-sync"] [:auto-sync?] false]
+                 [["get" "--auto-sync"] [:auto-sync?] true]
+                 [["serve" "--sync-interval-ms" "5000"] [:sync-interval-ms] 5000]
+                 [["serve"] [:auto-register-home-set?] false]
+                 [["serve" "--autonomous"] [:auto-register-home-set?] true]
+                 [["serve" "--autonomous" "--no-auto-register-home-set"] [:auto-register-home-set?] false]
+                 [["serve" "--auto-register-home-set"] [:auto-register-home-set?] true]
+                 [["serve" "--cmd-file" "/tmp/cmd.jsonl"] [:cmd-file] "/tmp/cmd.jsonl"]
+                 [["serve" "--events-out" "/tmp/ev.jsonl"] [:events-out] "/tmp/ev.jsonl"]
+                 [["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"] [:min-seq] 258]
+                 [["wait" "--events-out" "/tmp/ev.jsonl" "--session-id" "s1" "--min-seq" "258"] [:session-id] "s1"]
+                 [["wait" "--events-out" "/tmp/ev.jsonl" "--after-ts" "1700000000000"] [:after-ts] 1700000000000]
+                 [["get" "--transport" "tcp"] [:transport] :tcp]
+                 [["serve" "--ingress-tcp-port" "5011"] [:ingress-tcp-port] 5011]
+                 [["get" "--proxy" "http://proxy.internal:8080"] [:proxy] "http://proxy.internal:8080"]
+                 [["get" "--timeout-ms" "5000"] [:timeout-ms] 5000]
+                 [["send" "--text" "hello world"] [:cmd-map "text"] "hello world"]
+                 [["send" "--payload-hex" "010203"] [:cmd-map "payload_hex"] "010203"]
+                 [["transfer" "--receiver" "recv-pub"] [:cmd-map "receiver"] "recv-pub"]
+                 [["serve" "--relay-url" "https://bitecho.org/relay/v1"] [:relay-url] "https://bitecho.org"]
+                 [["transfer" "--recipient" "rcpt-pub"] [:cmd-map "recipient"] "rcpt-pub"]
+                 [["transfer" "--amount" "100"] [:cmd-map "amount"] 100]
+                 [["transfer" "--seq" "7"] [:cmd-map "seq"] 7]]]
+          (is (= exp (get-in (parse argv) ks))))
+        (is (= {:server-host "turn.example.com" :server-port 3478 :username "testuser"
+                :password "secretpass" :realm "bitecho.org" :force-relay? true}
+               (:turn-config (parse ["get" "--turn-server" "turn.example.com:3478" "--turn-username" "testuser"
+                                     "--turn-password" "secretpass" "--turn-realm" "bitecho.org" "--turn-force-relay"]))))))))
 
 (deftest test-resolve-relay-url-env-fallback
   (testing "F-Rem-1: resolve-relay-url prefers explicit CLI flag over BITECHO_RELAY_URL and normalizes URL"
@@ -2900,7 +2879,7 @@
                 wrong-pw (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" "wrong-pass"} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
                 rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
                 reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
-                live-pqc (light-rt/identity->pqc-cmd-opts loaded)]
+                live-pqc (conn-core/identity->pqc-cmd-opts loaded)]
             (is (nil? (:principal-id loaded)))
             (is (false? (hub-common/fx-reply missing-pw "ok")))
             (is (false? (hub-common/fx-reply wrong-pw "ok")))

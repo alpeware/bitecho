@@ -14,26 +14,26 @@
    - Bounded positional disk CAS chunk read + semaphore (`max=2`)
    - Closure `:advanced` safety & 3-runtime wiring invariants."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.fressian :as fressian]
-            [bitecho.shell.driver :as kernel-exec]
-            [bitecho.state.root :as state-root]
-            [bitecho.storage.chunk-constants :as cc]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
             #?@(:clj [[bitecho.core.data :as data]
                       [bitecho.shell.http :as http-shell]
                       [bitecho.shell.infra :as infra]
                       [bitecho.shell.mesh :as mesh-shell]
                       [bitecho.shell.updater :as updater-shell]
                       [clojure.java.io :as io]
-                      [datachannel.api :as dc-api]]))
+                      [datachannel.api :as dc-api]])
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
+            [bitecho.shell.driver :as kernel-exec]
+            [bitecho.storage.app-release :as app-rel]
+            [bitecho.storage.chunk-constants :as cc]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.io BufferedReader InputStreamReader OutputStream]
                    [java.net InetAddress ServerSocket Socket URI]
                    [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
@@ -82,8 +82,8 @@
                    full-node-cid (assoc :full-node-cid full-node-cid)
                    jvm-jar-cid (assoc :jvm-jar-cid jvm-jar-cid)
                    artifact-size-bytes (assoc :artifact-size-bytes (long artifact-size-bytes)))
-        canon (deploy/canonical-config-pointer-map full-ptr)
-        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        canon (app-rel/canonical-config-pointer-map full-ptr)
+        pbytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload canon))
         sign-m (fn [s]
                  (:proof (principal/sign-principal-proof
                           {:signer-alg :mldsa65 :signer-pk (:pk s) :signer-sk (:sk s) :context :pointer}
@@ -123,7 +123,7 @@
 
 (defn- init-test-updater
   [auth-kp & [opts]]
-  (deploy/init-light-updater-state
+  (app-rel/init-light-updater-state
    (merge {:node-id "d52-node"
            :artifact-role :light-node
            :current-version "0.23.22"
@@ -175,7 +175,7 @@
                                       :cid target-cid
                                       :bytes payload
                                       :generation stale-gen}
-                                  [st' effs] (deploy/reduce-light-update-tick st ev)
+                                  [st' effs] (app-rel/reduce-light-update-tick st ev)
                                   stale-ok? (and (= (:phase st) (:phase st'))
                                                  (= (:pending-update st) (:pending-update st'))
                                                  (= (:current-cid st) (:current-cid st'))
@@ -207,7 +207,7 @@
                                                                 :generation cur-gen}
                                      :blob-fetched-good {:type :blob-fetched :cid target-cid :bytes payload :generation cur-gen}
                                      :health-check-ok {:type :health-check-result :healthy? true :generation cur-gen})
-                                [st' _effs] (deploy/reduce-light-update-tick st ev)]
+                                [st' _effs] (app-rel/reduce-light-update-tick st ev)]
                             (recur st' (rest rem-ops) ok?)))))))))
 
 ;; =============================================================================
@@ -229,14 +229,14 @@
                       target-cid (deploy/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 3 :light-node-cid target-cid :artifact-size-bytes total-sz})]
                   (if (= mode :mesh)
-                    (let [loop-res (loop [asm (state-root/init-mesh-chunk-assembly target-cid chunk-sz)
-                                          req (state-root/build-mesh-chunk-request target-cid 0 chunk-sz "c0")
+                    (let [loop-res (loop [asm (app-rel/init-mesh-chunk-assembly target-cid chunk-sz)
+                                          req (app-rel/build-mesh-chunk-request target-cid 0 chunk-sz "c0")
                                           idx 0]
-                                     (let [resp (state-root/serve-mesh-blob-chunk payload req)
+                                     (let [resp (app-rel/serve-mesh-blob-chunk payload req)
                                            resp' (if (= idx corrupt-chunk-idx)
                                                    (update resp :bytes flip-byte-at flip-offset)
                                                    resp)
-                                           step (state-root/reduce-mesh-chunk-response asm resp')]
+                                           step (app-rel/reduce-mesh-chunk-response asm resp')]
                                        (if (:done? step)
                                          step
                                          (recur (:state step) (:next-req step) (inc idx)))))]
@@ -245,15 +245,15 @@
                            (= :mesh-cid-mismatch (:error loop-res))))
                     ;; HTTP Range mode with single relay so exhaustion returns cleanly to :watching
                     (let [st0 (init-test-updater auth-kp {:relay-origins [] :range-chunk-bytes chunk-sz})
-                          [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
+                          [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
                           ;; Mid-body abort switches to :fetching-https-range
-                          [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                                        :aborted-mid-body? true
-                                                                        :received-bytes 100
-                                                                        :total-bytes total-sz
-                                                                        :reason "aborted"
-                                                                        :generation (:generation st1)})
-                          [st3 _] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
+                          [st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                                         :aborted-mid-body? true
+                                                                         :received-bytes 100
+                                                                         :total-bytes total-sz
+                                                                         :reason "aborted"
+                                                                         :generation (:generation st1)})
+                          [st3 _] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
                           [final-st all-effs]
                           (loop [st st3
                                  idx 0
@@ -266,7 +266,7 @@
                                     chunk-bs (if (= idx corrupt-chunk-idx)
                                                (flip-byte-at raw-chunk flip-offset)
                                                raw-chunk)
-                                    [st' effs'] (deploy/reduce-light-update-tick
+                                    [st' effs'] (app-rel/reduce-light-update-tick
                                                  st
                                                  {:type :http-range-chunk-fetched
                                                   :status 206
@@ -303,14 +303,14 @@
                       target-cid (deploy/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 4 :light-node-cid target-cid :artifact-size-bytes 512})
                       st0 (init-test-updater auth-kp)
-                      [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                        :pointer ptr
-                                                                        :mesh-connected? true
-                                                                        :generation 1})
-                      [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :mesh-fetch-failed
-                                                                        :cid target-cid
-                                                                        :reason fail-reason
-                                                                        :generation (:generation st1)})
+                      [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
+                                                                         :pointer ptr
+                                                                         :mesh-connected? true
+                                                                         :generation 1})
+                      [st2 effs2] (app-rel/reduce-light-update-tick st1 {:type :mesh-fetch-failed
+                                                                         :cid target-cid
+                                                                         :reason fail-reason
+                                                                         :generation (:generation st1)})
                       fetch-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs2))]
                   (and (= :fetching-mesh (:phase st1))
                        (some #(= :fetch-bundle-mesh-chunks (:op %)) effs1)
@@ -347,17 +347,17 @@
                       ptr (make-signed-ptr auth-kp {:seq 5 :light-node-cid target-cid :artifact-size-bytes total-sz})
                       st0 (init-test-updater auth-kp {:range-chunk-bytes chunk-sz
                                                       :max-retries-per-relay 2})
-                      [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                    :pointer ptr
-                                                                    :mesh-connected? false
-                                                                    :generation 1})
+                      [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
+                                                                     :pointer ptr
+                                                                     :mesh-connected? false
+                                                                     :generation 1})
                       ;; Trigger mid-body abort on primary origin
-                      [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                                        :aborted-mid-body? true
-                                                                        :received-bytes abort-offset
-                                                                        :total-bytes total-sz
-                                                                        :reason "Error: aborted"
-                                                                        :generation (:generation st1)})]
+                      [st2 effs2] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                                         :aborted-mid-body? true
+                                                                         :received-bytes abort-offset
+                                                                         :total-bytes total-sz
+                                                                         :reason "Error: aborted"
+                                                                         :generation (:generation st1)})]
                   (if exhaust-all?
                     ;; Exhaust every relay with repeated failures -> must cleanly terminate in :watching
                     (let [[final-st final-effs]
@@ -367,10 +367,10 @@
                             (if (or (= :watching (:phase st)) (> steps 30))
                               [st effs-acc]
                               (let [[st' e'] (if (some #(= :schedule-http-retry (:op %)) effs-acc)
-                                               (let [[sa ea] (deploy/reduce-light-update-tick st {:type :http-retry-timer-fired :generation (:generation st)})
-                                                     [sb eb] (deploy/reduce-light-update-tick sa {:type :blob-fetch-failed :status primary-fail-status :reason "relay-down" :generation (:generation sa)})]
+                                               (let [[sa ea] (app-rel/reduce-light-update-tick st {:type :http-retry-timer-fired :generation (:generation st)})
+                                                     [sb eb] (app-rel/reduce-light-update-tick sa {:type :blob-fetch-failed :status primary-fail-status :reason "relay-down" :generation (:generation sa)})]
                                                  [sb (into ea eb)])
-                                               (deploy/reduce-light-update-tick st {:type :blob-fetch-failed :status primary-fail-status :reason "relay-down" :generation (:generation st)}))]
+                                               (app-rel/reduce-light-update-tick st {:type :blob-fetch-failed :status primary-fail-status :reason "relay-down" :generation (:generation st)}))]
                                 (recur st' (into effs-acc e') (inc steps)))))]
                       (and (= :fetching-https-range (:phase st2))
                            (= :watching (:phase final-st))
@@ -386,7 +386,7 @@
                                  final-effs)))
                     ;; Failover from relay 0 (bitecho.org) to relay 1 (ns1) after primary-fail-status,
                     ;; then serve all 3 x 1024-byte 206 chunks cleanly
-                    (let [[st3 _] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
+                    (let [[st3 _] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
                           ;; Fail relay 0 until failover to relay 1
                           [st-r1 effs-fo]
                           (loop [st st3
@@ -394,12 +394,12 @@
                                  steps 0]
                             (if (or (>= (long (get-in st [:http-fallback :relay-index] 0)) 1) (> steps 10))
                               [st effs-acc]
-                              (let [[sa ea] (deploy/reduce-light-update-tick st {:type :blob-fetch-failed
-                                                                                 :status primary-fail-status
-                                                                                 :reason "primary-down"
-                                                                                 :generation (:generation st)})
+                              (let [[sa ea] (app-rel/reduce-light-update-tick st {:type :blob-fetch-failed
+                                                                                  :status primary-fail-status
+                                                                                  :reason "primary-down"
+                                                                                  :generation (:generation st)})
                                     [sb eb] (if (some #(= :schedule-http-retry (:op %)) ea)
-                                              (deploy/reduce-light-update-tick sa {:type :http-retry-timer-fired :generation (:generation sa)})
+                                              (app-rel/reduce-light-update-tick sa {:type :http-retry-timer-fired :generation (:generation sa)})
                                               [sa []])]
                                 (recur sb (into (into effs-acc ea) eb) (inc steps)))))
                           ;; Serve 3 chunks from relay 1
@@ -411,7 +411,7 @@
                               [st effs-acc]
                               (let [off (long (get-in st [:http-fallback :range-offset] 0))
                                     end (min (dec total-sz) (+ off chunk-sz -1))
-                                    [st' e'] (deploy/reduce-light-update-tick
+                                    [st' e'] (app-rel/reduce-light-update-tick
                                               st
                                               {:type :http-range-chunk-fetched
                                                :status 206
@@ -506,7 +506,7 @@
                                  :health-check-fail {:type :health-check-result :healthy? false :generation cur-gen}
                                  :health-check-ok {:type :health-check-result :healthy? true :generation cur-gen}
                                  :stale-gen {:type :poll-tick :generation (dec cur-gen)})
-                            [st' effs] (deploy/reduce-light-update-tick st ev)
+                            [st' effs] (app-rel/reduce-light-update-tick st ev)
                             diag-cnt (count (filter #(= :fx/diagnose (:fx/type %)) effs))
                             next-total (+ total-diag-effs diag-cnt)
                             inv-ok? (and (= (long (:dropped st' 0)) next-total)
@@ -527,41 +527,41 @@
           target-cid (deploy/sha256-hex payload)
           ptr (make-signed-ptr auth-kp {:seq 8 :light-node-cid target-cid :artifact-size-bytes total-sz})
           st0 (init-test-updater auth-kp {:range-chunk-bytes chunk-sz :max-retries-per-relay 1})
-          [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
+          [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
           ;; Mid-body abort switches to :fetching-https-range
-          [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                        :aborted-mid-body? true
-                                                        :received-bytes 128
-                                                        :total-bytes total-sz
-                                                        :reason "aborted"
-                                                        :generation (:generation st1)})
-          [st3 _] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
+          [st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                         :aborted-mid-body? true
+                                                         :received-bytes 128
+                                                         :total-bytes total-sz
+                                                         :reason "aborted"
+                                                         :generation (:generation st1)})
+          [st3 _] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
           ;; Chunk 0 from bitecho.org with quoted ETag "\"<cid>\""
-          [st4 _] (deploy/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
-                                                        :status 206
-                                                        :start 0
-                                                        :end 1023
-                                                        :total-bytes total-sz
-                                                        :bytes (slice-bs payload 0 1024)
-                                                        :etag (str "\"" target-cid "\"")
-                                                        :generation (:generation st3)})
+          [st4 _] (app-rel/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
+                                                         :status 206
+                                                         :start 0
+                                                         :end 1023
+                                                         :total-bytes total-sz
+                                                         :bytes (slice-bs payload 0 1024)
+                                                         :etag (str "\"" target-cid "\"")
+                                                         :generation (:generation st3)})
           ;; Failover to ns1 (status 404 -> immediate relay failover preserving range-offset 1024!)
-          [st5 effs5] (deploy/reduce-light-update-tick st4 {:type :blob-fetch-failed
-                                                            :status 404
-                                                            :reason "404"
-                                                            :generation (:generation st4)})
+          [st5 effs5] (app-rel/reduce-light-update-tick st4 {:type :blob-fetch-failed
+                                                             :status 404
+                                                             :reason "404"
+                                                             :generation (:generation st4)})
           ;; Chunk 1 from ns1 with unquoted uppercase ETag (or W/"<cid>")
-          [st6 effs6] (deploy/reduce-light-update-tick st5 {:type :http-range-chunk-fetched
-                                                            :status 206
-                                                            :start 1024
-                                                            :end 2047
-                                                            :total-bytes total-sz
-                                                            :bytes (slice-bs payload 1024 2048)
-                                                            :etag (str "W/\"" (str/upper-case target-cid) "\"")
-                                                            :generation (:generation st5)})]
-      (is (= target-cid (state-root/normalize-etag-cid (str "\"" target-cid "\""))))
-      (is (= target-cid (state-root/normalize-etag-cid target-cid)))
-      (is (= target-cid (state-root/normalize-etag-cid (str "W/\"" (str/upper-case target-cid) "\""))))
+          [st6 effs6] (app-rel/reduce-light-update-tick st5 {:type :http-range-chunk-fetched
+                                                             :status 206
+                                                             :start 1024
+                                                             :end 2047
+                                                             :total-bytes total-sz
+                                                             :bytes (slice-bs payload 1024 2048)
+                                                             :etag (str "W/\"" (str/upper-case target-cid) "\"")
+                                                             :generation (:generation st5)})]
+      (is (= target-cid (app-rel/normalize-etag-cid (str "\"" target-cid "\""))))
+      (is (= target-cid (app-rel/normalize-etag-cid target-cid)))
+      (is (= target-cid (app-rel/normalize-etag-cid (str "W/\"" (str/upper-case target-cid) "\""))))
       (is (= 1024 (get-in st5 [:http-fallback :range-offset]))
           "Cross-relay failover must preserve range-offset")
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-relay-failover (:reason %))) effs5))
@@ -576,22 +576,22 @@
           target-cid (deploy/sha256-hex payload)
           ptr (make-signed-ptr auth-kp {:seq 9 :light-node-cid target-cid})
           st0 (init-test-updater auth-kp {:force-http? true})
-          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
-                                                            :pointer ptr
-                                                            :mesh-connected? true
-                                                            :generation 1})]
+          [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
+                                                             :pointer ptr
+                                                             :mesh-connected? true
+                                                             :generation 1})]
       (is (= :fetching-https (:phase st1)))
       (is (not-any? #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
       (is (some #(= :fetch-bundle-blob (:op %)) effs1))))
 
   (testing "build-blob-fetch-urls deduplicates origins and preserves pointer-url first"
     (let [cid (deploy/sha256-hex (fressian/utf8->bytes "urls-test"))
-          urls (state-root/build-blob-fetch-urls "https://ns1.bitecho.org/pointer.edn"
-                                                 ["https://bitecho.org"
-                                                  "https://ns1.bitecho.org/"
-                                                  "https://ns2.bitecho.org"
-                                                  "https://ns3.bitecho.org"]
-                                                 cid)]
+          urls (app-rel/build-blob-fetch-urls "https://ns1.bitecho.org/pointer.edn"
+                                              ["https://bitecho.org"
+                                               "https://ns1.bitecho.org/"
+                                               "https://ns2.bitecho.org"
+                                               "https://ns3.bitecho.org"]
+                                              cid)]
       (is (= [(str "https://ns1.bitecho.org/artifact/v1/blob/" cid)
               (str "https://bitecho.org/artifact/v1/blob/" cid)
               (str "https://ns2.bitecho.org/artifact/v1/blob/" cid)
@@ -709,31 +709,31 @@
           ptr (make-signed-ptr auth-kp {:seq 11 :light-node-cid target-cid :artifact-size-bytes total-sz})
           ;; Single relay so exhaustion happens immediately after corrupted final 206 chunk
           st0 (init-test-updater auth-kp {:relay-origins [] :range-chunk-bytes chunk-sz})
-          [st1 _] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
-          [st2 _] (deploy/reduce-light-update-tick st1 {:type :blob-fetch-failed
-                                                        :aborted-mid-body? true
-                                                        :received-bytes 128
-                                                        :total-bytes total-sz
-                                                        :reason "aborted"
-                                                        :generation (:generation st1)})
-          [st3 _] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
-          [st4 _] (deploy/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
-                                                        :status 206
-                                                        :start 0
-                                                        :end 1023
-                                                        :total-bytes total-sz
-                                                        :bytes (slice-bs payload 0 1024)
-                                                        :etag target-cid
-                                                        :generation (:generation st3)})
+          [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
+          [st2 _] (app-rel/reduce-light-update-tick st1 {:type :blob-fetch-failed
+                                                         :aborted-mid-body? true
+                                                         :received-bytes 128
+                                                         :total-bytes total-sz
+                                                         :reason "aborted"
+                                                         :generation (:generation st1)})
+          [st3 _] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
+          [st4 _] (app-rel/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
+                                                         :status 206
+                                                         :start 0
+                                                         :end 1023
+                                                         :total-bytes total-sz
+                                                         :bytes (slice-bs payload 0 1024)
+                                                         :etag target-cid
+                                                         :generation (:generation st3)})
           ;; Corrupt final chunk
-          [st5 effs5] (deploy/reduce-light-update-tick st4 {:type :http-range-chunk-fetched
-                                                            :status 206
-                                                            :start 1024
-                                                            :end 2047
-                                                            :total-bytes total-sz
-                                                            :bytes (flip-byte-at (slice-bs payload 1024 2048) 17)
-                                                            :etag target-cid
-                                                            :generation (:generation st4)})]
+          [st5 effs5] (app-rel/reduce-light-update-tick st4 {:type :http-range-chunk-fetched
+                                                             :status 206
+                                                             :start 1024
+                                                             :end 2047
+                                                             :total-bytes total-sz
+                                                             :bytes (flip-byte-at (slice-bs payload 1024 2048) 17)
+                                                             :etag target-cid
+                                                             :generation (:generation st4)})]
       (is (= :watching (:phase st5)))
       (is (= 1 (get-in st5 [:diagnostics :causes :light-update-hash-mismatch])))
       (is (= 1 (get-in st5 [:diagnostics :causes :light-update-blob-fetch-failed])))
@@ -758,7 +758,7 @@
          (with-redefs [dc-api/send! (fn [_node wire-bytes _ch-id]
                                       (let [req (fressian/decode-wire wire-bytes)
                                             _ (swap! sent-reqs conj req)
-                                            resp (state-root/serve-mesh-blob-chunk payload req)]
+                                            resp (app-rel/serve-mesh-blob-chunk payload req)]
                                         (when-let [q (get-in @@rt-var [:peer-mesh-chunk-handlers (:req-id req)])]
                                           (.offer ^java.util.concurrent.LinkedBlockingQueue q resp))))]
            (let [res (mesh-shell/fetch-mesh-chunks-from-peers!
@@ -836,7 +836,7 @@
            (let [fetch-fn #'updater-shell/fetch-bytes!
                  client (HttpClient/newHttpClient)
                  ptr-url (str "http://127.0.0.1:" port "/pointer.edn")
-                 st0 (deploy/init-light-updater-state
+                 st0 (app-rel/init-light-updater-state
                       {:node-id "g4-c1-jvm"
                        :artifact-role :jvm-jar
                        :current-version "0.23.22"
@@ -844,33 +844,33 @@
                        :pointer-url ptr-url
                        :relay-origins []
                        :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
-                 [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
+                 [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
                  fetch1 (first (filter #(= :fetch-bundle-blob (:op %)) effs1))
                  ;; Step 1: Full GET aborts at 512 KiB -> JVM fetch-bytes! MUST preserve partial prefix!
                  r1 (fetch-fn client (:url fetch1) 10000 nil)
-                 [st2 effs2] (deploy/reduce-light-update-tick st1 (cond-> {:type :blob-fetch-failed
-                                                                           :cid target-cid
-                                                                           :status (:status r1)
-                                                                           :reason (or (:error r1) "aborted")
-                                                                           :aborted-mid-body? (true? (:aborted-mid-body? r1))
-                                                                           :received-bytes (long (or (:received-bytes r1) 0))
-                                                                           :generation (:generation st1)}
-                                                                    (:total-bytes r1) (assoc :total-bytes (:total-bytes r1))
-                                                                    (:partial-bytes r1) (assoc :partial-bytes (:partial-bytes r1))
-                                                                    (:etag r1) (assoc :etag (:etag r1))))
+                 [st2 effs2] (app-rel/reduce-light-update-tick st1 (cond-> {:type :blob-fetch-failed
+                                                                            :cid target-cid
+                                                                            :status (:status r1)
+                                                                            :reason (or (:error r1) "aborted")
+                                                                            :aborted-mid-body? (true? (:aborted-mid-body? r1))
+                                                                            :received-bytes (long (or (:received-bytes r1) 0))
+                                                                            :generation (:generation st1)}
+                                                                     (:total-bytes r1) (assoc :total-bytes (:total-bytes r1))
+                                                                     (:partial-bytes r1) (assoc :partial-bytes (:partial-bytes r1))
+                                                                     (:etag r1) (assoc :etag (:etag r1))))
                  ;; Step 2: Retry timer fires -> Range: bytes=524288-655359
-                 [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
+                 [st3 effs3] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
                  fetch2 (first (filter #(= :fetch-bundle-blob (:op %)) effs3))
                  r2 (fetch-fn client (:url fetch2) 10000 {:range (:range fetch2)})
-                 cr (state-root/parse-content-range (:content-range r2))
-                 [st4 effs4] (deploy/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
-                                                                   :status 206
-                                                                   :start (:start cr)
-                                                                   :end (:end cr)
-                                                                   :total-bytes (:total-bytes cr)
-                                                                   :bytes (:bytes r2)
-                                                                   :etag (:etag r2)
-                                                                   :generation (:generation st3)})
+                 cr (app-rel/parse-content-range (:content-range r2))
+                 [st4 effs4] (app-rel/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
+                                                                    :status 206
+                                                                    :start (:start cr)
+                                                                    :end (:end cr)
+                                                                    :total-bytes (:total-bytes cr)
+                                                                    :bytes (:bytes r2)
+                                                                    :etag (:etag r2)
+                                                                    :generation (:generation st3)})
                  stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs4))]
              (is (false? (:ok? r1)))
              (is (true? (:aborted-mid-body? r1)))
@@ -907,7 +907,7 @@
                  crl-url (gen/elements [nil "" "   " "https://bitecho.org/config/devnet/deploy-crl.edn"])
                  revoked (gen/vector (gen/elements ["auth-a" "auth-b" "auth-c"]) 0 3)
                  floor-seq (gen/one-of [(gen/return nil) (gen/choose 0 500)])]
-                (let [cfg (state-root/build-updater-init-config
+                (let [cfg (app-rel/build-updater-init-config
                            {:node-id :node-1
                             :artifact-role role
                             :current-version "0.24.0"
@@ -920,7 +920,7 @@
                             :crl-url crl-url
                             :revoked-deploy-authorities revoked
                             :min-config-seq-floor floor-seq})
-                      st (deploy/init-light-updater-state cfg)]
+                      st (app-rel/init-light-updater-state cfg)]
                   (and (= "node-1" (:node-id cfg))
                        (= role (:artifact-role cfg))
                        (>= (:poll-interval-ms cfg) 5000)
@@ -947,24 +947,24 @@
                       bs (fressian/utf8->bytes "chunk-data")
                       url (str "https://bitecho.org/artifact/v1/blob/" cid)
                       ;; 1. 206 valid Content-Range
-                      r206 (state-root/classify-updater-blob-response
+                      r206 (app-rel/classify-updater-blob-response
                             {:res {:ok? true :status 206 :bytes bs :etag etag
                                    :content-range (str "bytes " start "-" end "/" total)}
                              :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 2. 206 malformed Content-Range
-                      r206-bad (state-root/classify-updater-blob-response
+                      r206-bad (app-rel/classify-updater-blob-response
                                 {:res {:ok? true :status 206 :bytes bs :content-range "invalid-range"}
                                  :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 3. 200 range fallback
-                      r200 (state-root/classify-updater-blob-response
+                      r200 (app-rel/classify-updater-blob-response
                             {:res {:ok? true :status 200 :bytes bs}
                              :cid cid :range-vec [start end] :generation gen-num :url url})
                       ;; 4. Direct non-range ok
-                      r-dir (state-root/classify-updater-blob-response
+                      r-dir (app-rel/classify-updater-blob-response
                              {:res {:ok? true :status 200 :bytes bs}
                               :cid cid :range-vec nil :generation gen-num :url url})
                       ;; 5. Mid-body abort error
-                      r-err (state-root/classify-updater-blob-response
+                      r-err (app-rel/classify-updater-blob-response
                              {:res {:ok? false :status 200 :error "truncated-body"
                                     :aborted-mid-body? true :received-bytes chunk-len
                                     :total-bytes total :partial-bytes bs :etag etag}
@@ -995,15 +995,15 @@
 
 (deftest g-d1a-pointer-crl-policy-and-dispatcher-test
   (testing "parse-persisted-updater-policy-str handles nil, valid policy, unparseable, and read error"
-    (is (nil? (state-root/parse-persisted-updater-policy-str nil)))
+    (is (nil? (app-rel/parse-persisted-updater-policy-str nil)))
     (let [valid-str (pr-str {:v 1 :crl-seq 3 :min-config-seq-floor 42 :revoked-deploy-authorities #{"a"}})
-          parsed (state-root/parse-persisted-updater-policy-str valid-str)]
+          parsed (app-rel/parse-persisted-updater-policy-str valid-str)]
       (is (= 3 (:crl-seq parsed)))
       (is (= 42 (:min-config-seq-floor parsed))))
     (is (= {:corrupt-fields [:unparseable]}
-           (state-root/parse-persisted-updater-policy-str "42")))
+           (app-rel/parse-persisted-updater-policy-str "42")))
     (is (= {:corrupt-fields [:read-error]}
-           (state-root/parse-persisted-updater-policy-str "{:unclosed"))))
+           (app-rel/parse-persisted-updater-policy-str "{:unclosed"))))
 
   (testing "classify-updater-pointer-response and classify-updater-crl-response classify ok, malformed, and error"
     (let [auth-kp (gen-kp "g-d1a-ptr-cls")
@@ -1012,26 +1012,26 @@
           crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
           signed-ptr (make-signed-ptr auth-kp {:seq 7 :target-version "0.24.7"
                                                :light-node-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"})
-          p-ok (state-root/classify-updater-pointer-response
+          p-ok (app-rel/classify-updater-pointer-response
                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str signed-ptr))}
                  :pointer-url ptr-url
                  :trusted-deploy-authorities #{pub}
                  :mesh-connected? true
                  :epoch 500
                  :generation 4})
-          p-mal (state-root/classify-updater-pointer-response
+          p-mal (app-rel/classify-updater-pointer-response
                  {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "not-a-map")}
                   :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
-          p-err (state-root/classify-updater-pointer-response
+          p-err (app-rel/classify-updater-pointer-response
                  {:res {:ok? false :status 503 :error "upstream-503"}
                   :pointer-url ptr-url :trusted-deploy-authorities #{pub} :generation 4})
-          c-ok (state-root/classify-updater-crl-response
+          c-ok (app-rel/classify-updater-crl-response
                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:crl-seq 2}))}
                  :crl-url crl-url :from-poll? true :epoch 500 :generation 5})
-          c-mal (state-root/classify-updater-crl-response
+          c-mal (app-rel/classify-updater-crl-response
                  {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes "[1 2 3]")}
                   :crl-url crl-url :from-poll? false :epoch 500 :generation 5})
-          c-err (state-root/classify-updater-crl-response
+          c-err (app-rel/classify-updater-crl-response
                  {:res {:ok? false :status 500 :error "crl-timeout"}
                   :crl-url crl-url :from-poll? true :epoch 500 :generation 5})]
       (is (true? (:ok? p-ok)))

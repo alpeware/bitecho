@@ -29,12 +29,11 @@
                [bitecho.hub.session :as hub-session]
                [bitecho.light-node.args :as light-args]
                [bitecho.light-node.cli :as cli]
-               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.light-node.conn :as light-rt]
                [bitecho.shell.browser :as browser]
                #?(:clj [bitecho.shell.discovery :as discovery])
                #?(:cljs [bitecho.shell.server-shared :as server-shared])
                [bitecho.state-machine :as sm]
-               [bitecho.state.root :as state-root]
                [bitecho.status.core :as status-core]
                [bitecho.storage.app-release :as app-release]
                [bitecho.storage.chunk-constants :as cc]
@@ -1809,17 +1808,17 @@
    :author-pubkey author})
 
 (defn- w2crl-pointer-signing-bytes [ptr]
-  (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload ptr)))
+  (crypto/canonical-signing-bytes (app-release/canonical-config-pointer-signing-payload ptr)))
 
 (defn- w2crl-sign-ptr-0x04 [ms signing-members ptr]
-  (let [canon (deploy/canonical-config-pointer-map ptr)
+  (let [canon (app-release/canonical-config-pointer-map ptr)
         pbytes (w2crl-pointer-signing-bytes canon)]
     (assoc ptr
            :config-hash (deploy/sha256-hex canon)
            :principal-proof (w2crl-sign-0x04 ms signing-members pbytes))))
 
 (defn- w2crl-sign-crl-0x04 [ms signing-members crl]
-  (let [pbytes (crypto/canonical-signing-bytes (state-root/canonical-crl-signing-payload crl))]
+  (let [pbytes (crypto/canonical-signing-bytes (app-release/canonical-crl-signing-payload crl))]
     (assoc crl :principal-proof (w2crl-sign-0x04 ms signing-members pbytes))))
 
 (deftest test-m3-enforce-quorum-blocks-classical-and-bounded-grace-deadline
@@ -1841,57 +1840,59 @@
             classical-2of2 (assoc base-p :principal-proofs {(:v1-ed-pid ed1) (sign-v1-ed ed1 pbytes)
                                                             (:v1-ed-pid ed2) (sign-v1-ed ed2 pbytes)})
             pqc-2of3 (w2crl-sign-ptr-0x04 ms04 [s1 s2] (w2crl-make-base-ptr (:principal-id ms04) 10))]
-        (is (false? (:ok? (state-root/verify-config-pointer st-enforce classical-2of2))))
-        (is (= :insufficient-deploy-quorum (:error (state-root/verify-config-pointer st-enforce classical-2of2))))
-        (is (true? (:ok? (state-root/verify-config-pointer st-enforce pqc-2of3))))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-enforce classical-2of2))))
+        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer st-enforce classical-2of2))))
+        (is (true? (:ok? (app-release/verify-config-pointer st-enforce pqc-2of3))))))
 
     (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 unconditionally while accepting PQC 2-of-3"
-      (let [st-grace (deploy/init-light-updater-state
+      (let [st-grace (app-release/init-light-updater-state
                       {:node-id "m3-grace-node"
                        :pointer-url "https://bitecho.org/config/devnet/active.edn"
                        :trusted-deploy-authorities #{(:pub-hex ed1) (:principal-id ms04)}
                        :deploy-grace-until-epoch 260000})
-            ed-ptr (state-root/sign-config-pointer (:priv ed1) (w2crl-make-base-ptr (:pub-hex ed1) 11))
+            ed-ptr (let [p (app-release/canonical-config-pointer-map (w2crl-make-base-ptr (:pub-hex ed1) 11))]
+                     (assoc p :config-hash (crypto/sha256-hex p)
+                            :signature (:sig (principal/prove (:priv ed1) (app-release/canonical-config-pointer-signing-payload p)))))
             pqc-ptr (w2crl-sign-ptr-0x04 ms04 [s1 s2] (w2crl-make-base-ptr (:principal-id ms04) 12))]
         ;; G-B3a: legacy Ed25519 deploy pointers are unconditionally rejected at any epoch; PQC 2-of-3 ACCEPTED
-        (is (false? (:ok? (state-root/verify-config-pointer st-grace ed-ptr {:current-epoch 260000}))))
-        (is (false? (:ok? (state-root/verify-config-pointer st-grace ed-ptr {:current-epoch 260001}))))
-        (is (true? (:ok? (state-root/verify-config-pointer st-grace pqc-ptr {:current-epoch 260001}))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260000}))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260001}))))
+        (is (true? (:ok? (app-release/verify-config-pointer st-grace pqc-ptr {:current-epoch 260001}))))
         ;; Missing / zero / negative epoch also rejects legacy Ed25519
-        (is (false? (:ok? (state-root/verify-config-pointer st-grace ed-ptr))))
-        (is (false? (:ok? (state-root/verify-config-pointer st-grace ed-ptr {:current-epoch 0}))))
-        (is (false? (:ok? (state-root/verify-config-pointer st-grace ed-ptr {:current-epoch -1}))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 0}))))
+        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch -1}))))
         ;; Live reducer path (:pointer-seen) with unsynced epoch 0 rejects legacy Ed25519
-        (let [[st-ep0 effs-ep0] (deploy/reduce-light-update-tick
+        (let [[st-ep0 effs-ep0] (app-release/reduce-light-update-tick
                                  st-grace {:type :pointer-seen :pointer ed-ptr :epoch 0})]
           (is (= 1 (get-in st-ep0 [:diagnostics :causes :light-update-pointer-rejected])))
           (is (some #(= :light-update-pointer-rejected (:reason %)) effs-ep0)))
         ;; Live reducer path (:pointer-seen) past grace deadline rejects legacy Ed25519 with counted diagnose
-        (let [[st-rej effs-rej] (deploy/reduce-light-update-tick
+        (let [[st-rej effs-rej] (app-release/reduce-light-update-tick
                                  st-grace {:type :pointer-seen :pointer ed-ptr :epoch 260001})]
           (is (= 1 (get-in st-rej [:diagnostics :causes :light-update-pointer-rejected])))
           (is (some #(= :light-update-pointer-rejected (:reason %)) effs-rej)))
         ;; Axiom r2 LOW-1: malformed/invalid :deploy-grace-until-epoch fails CLOSED (never silently ignored)
         (let [huge-int #?(:clj 99999999999999999999999999999N :cljs 9007199254740993)
-              st-bad-str (deploy/init-light-updater-state
+              st-bad-str (app-release/init-light-updater-state
                           {:node-id "m3-bad-grace-str"
                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                            :trusted-deploy-authorities #{(:pub-hex ed1)}
                            :deploy-grace-until-epoch "260000"})
-              st-bad-big (deploy/init-light-updater-state
+              st-bad-big (app-release/init-light-updater-state
                           {:node-id "m3-bad-grace-big"
                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                            :trusted-deploy-authorities #{(:pub-hex ed1)}
                            :deploy-grace-until-epoch huge-int})]
-          (is (false? (:ok? (state-root/verify-config-pointer st-bad-str ed-ptr {:current-epoch 250000}))))
-          (is (false? (:ok? (state-root/verify-config-pointer st-bad-big ed-ptr {:current-epoch 250000})))))))))
+          (is (false? (:ok? (app-release/verify-config-pointer st-bad-str ed-ptr {:current-epoch 250000}))))
+          (is (false? (:ok? (app-release/verify-config-pointer st-bad-big ed-ptr {:current-epoch 250000})))))))))
 
 (deftest test-h2-quorum-survival-and-floor-brick-guards
   (let [s1 (w2crl-make-mldsa65-signer "h2-s1")
         s2 (w2crl-make-mldsa65-signer "h2-s2")
         s3 (w2crl-make-mldsa65-signer "h2-s3")
         ms04 (w2crl-make-0x04-multisig 2 [s1 s2 s3])
-        st0 (deploy/init-light-updater-state
+        st0 (app-release/init-light-updater-state
              {:node-id "h2-node"
               :pointer-url "https://bitecho.org/config/devnet/active.edn"
               :trusted-deploy-authorities #{(:principal-id ms04) (:principal-id s1) (:principal-id s2) (:principal-id s3)}
@@ -1911,14 +1912,14 @@
                                                     :revoked #{(:principal-id s1) (:principal-id s2)}
                                                     :min-config-seq 105
                                                     :effective-epoch 250000})
-            res-all (state-root/apply-deploy-authority-crl st0 crl-revoke-all {:current-epoch 250000})
-            res-mem (state-root/apply-deploy-authority-crl st0 crl-brick-members {:current-epoch 250000})]
+            res-all (app-release/apply-deploy-authority-crl st0 crl-revoke-all {:current-epoch 250000})
+            res-mem (app-release/apply-deploy-authority-crl st0 crl-brick-members {:current-epoch 250000})]
         (is (= :crl-would-brick-quorum (:error res-all)))
         (is (= :crl-would-brick-quorum (:error res-mem)))))
 
     (testing "MED-1 & LOW-1: dual-anchor survival guard excludes non-PQC legacy hex keys; negative base-seq clamped"
       (let [ed1 (w2crl-make-ed25519-signer "h2-med1-ed")
-            st-dual (deploy/init-light-updater-state
+            st-dual (app-release/init-light-updater-state
                      {:node-id "h2-dual"
                       :pointer-url "https://bitecho.org/config/devnet/active.edn"
                       :trusted-deploy-authorities #{(:pub-hex ed1) (:principal-id s1) (:principal-id s2)}
@@ -1930,10 +1931,10 @@
                                       :revoked #{(:principal-id s2)}
                                       :min-config-seq 10
                                       :effective-epoch 250000}
-                                pbytes (crypto/canonical-signing-bytes (state-root/canonical-crl-signing-payload base))]
+                                pbytes (crypto/canonical-signing-bytes (app-release/canonical-crl-signing-payload base))]
                             (assoc base :principal-proofs {(:principal-id s1) (w2crl-sign-0x03 s1 pbytes)
                                                            (:principal-id s2) (w2crl-sign-0x03 s2 pbytes)}))
-            res-dual (state-root/apply-deploy-authority-crl st-dual crl-brick-pqc {:current-epoch 250000})
+            res-dual (app-release/apply-deploy-authority-crl st-dual crl-brick-pqc {:current-epoch 250000})
             ;; HIGH-2: epoch 0 on CRL with positive effective-epoch -> :missing-current-epoch
             crl-ok (w2crl-sign-crl-0x04 ms04 [s1 s2]
                                         {:crl-seq 1
@@ -1941,13 +1942,13 @@
                                          :revoked #{(:principal-id s3)}
                                          :min-config-seq 250
                                          :effective-epoch 250000})
-            res-ep0 (state-root/apply-deploy-authority-crl st0 crl-ok {:current-epoch 0})]
+            res-ep0 (app-release/apply-deploy-authority-crl st0 crl-ok {:current-epoch 0})]
         (is (= :crl-would-brick-quorum (:error res-dual)))
         (is (= :missing-current-epoch (:error res-ep0)))))
 
     (testing "Axiom r2 MED-1: alg-aware H2 survival guard rejects revoking PQC when 0x01 Ed25519 echp1 is in trusted, allows revoking ed-pid"
       (let [ed1 (w2crl-make-ed25519-signer "h2-ax-edpid")
-            st-edpid (deploy/init-light-updater-state
+            st-edpid (app-release/init-light-updater-state
                       {:node-id "h2-edpid"
                        :pointer-url "https://bitecho.org/config/devnet/active.edn"
                        :trusted-deploy-authorities #{(:v1-ed-pid ed1) (:principal-id s1) (:principal-id s2)}
@@ -1957,7 +1958,7 @@
                                       :revoked #{(:principal-id s2)}
                                       :min-config-seq 10
                                       :effective-epoch 250000}
-                                pbytes (crypto/canonical-signing-bytes (state-root/canonical-crl-signing-payload base))]
+                                pbytes (crypto/canonical-signing-bytes (app-release/canonical-crl-signing-payload base))]
                             (assoc base :principal-proofs {(:principal-id s1) (w2crl-sign-0x03 s1 pbytes)
                                                            (:principal-id s2) (w2crl-sign-0x03 s2 pbytes)}))
             crl-revoke-edpid (let [base {:crl-seq 1
@@ -1965,10 +1966,10 @@
                                          :revoked #{(:v1-ed-pid ed1)}
                                          :min-config-seq 10
                                          :effective-epoch 250000}
-                                   pbytes (crypto/canonical-signing-bytes (state-root/canonical-crl-signing-payload base))]
+                                   pbytes (crypto/canonical-signing-bytes (app-release/canonical-crl-signing-payload base))]
                                (assoc base :principal-proofs {(:principal-id s1) (w2crl-sign-0x03 s1 pbytes)
                                                               (:principal-id s2) (w2crl-sign-0x03 s2 pbytes)}))
-            st-with-algs (deploy/init-light-updater-state
+            st-with-algs (app-release/init-light-updater-state
                           {:node-id "h2-edpid-algs"
                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                            :trusted-deploy-authorities #{(:v1-ed-pid ed1) (:principal-id s1) (:principal-id s2) (:principal-id s3)}
@@ -1977,9 +1978,9 @@
                                                            (:principal-id s2) :mldsa65
                                                            (:principal-id s3) :mldsa65}
                            :require-pqc-identity? true})
-            res-brick (state-root/apply-deploy-authority-crl st-edpid crl-revoke-s2 {:current-epoch 250000})
-            res-revoke-ed (state-root/apply-deploy-authority-crl st-edpid crl-revoke-edpid {:current-epoch 250000})
-            res-algs-ok (state-root/apply-deploy-authority-crl st-with-algs crl-revoke-s2 {:current-epoch 250000})]
+            res-brick (app-release/apply-deploy-authority-crl st-edpid crl-revoke-s2 {:current-epoch 250000})
+            res-revoke-ed (app-release/apply-deploy-authority-crl st-edpid crl-revoke-edpid {:current-epoch 250000})
+            res-algs-ok (app-release/apply-deploy-authority-crl st-with-algs crl-revoke-s2 {:current-epoch 250000})]
         (is (= :crl-would-brick-quorum (:error res-brick)))
         (is (true? (:ok? res-revoke-ed)))
         (is (contains? (get-in res-revoke-ed [:state :revoked-deploy-authorities]) (:v1-ed-pid ed1)))
@@ -1993,7 +1994,7 @@
                          :members [(:principal-id s1) (:principal-id s2) (:v1-ed-pid ed-pad)]}
             padded-ms {:descriptor padded-desc
                        :principal-id (:principal-id (principal/derive-principal-id :multisig-mldsa65 padded-desc))}
-            st-padded (deploy/init-light-updater-state
+            st-padded (app-release/init-light-updater-state
                        {:node-id "h2-padded-ms"
                         :pointer-url "https://bitecho.org/config/devnet/active.edn"
                         :trusted-deploy-authorities #{(:principal-id padded-ms)}
@@ -2010,8 +2011,8 @@
                                                 :revoked #{(:v1-ed-pid ed-pad)}
                                                 :min-config-seq 10
                                                 :effective-epoch 250000})
-            res-brick (state-root/apply-deploy-authority-crl st-padded crl-revoke-s2 {:current-epoch 250000})
-            res-ok (state-root/apply-deploy-authority-crl st-padded crl-revoke-ed {:current-epoch 250000})]
+            res-brick (app-release/apply-deploy-authority-crl st-padded crl-revoke-s2 {:current-epoch 250000})
+            res-ok (app-release/apply-deploy-authority-crl st-padded crl-revoke-ed {:current-epoch 250000})]
         (is (= :crl-would-brick-quorum (:error res-brick)))
         (is (true? (:ok? res-ok)))
         (is (contains? (get-in res-ok [:state :revoked-deploy-authorities]) (:v1-ed-pid ed-pad)))))
@@ -2030,8 +2031,8 @@
                                          :revoked #{(:principal-id s3)}
                                          :min-config-seq 250
                                          :effective-epoch 250000})
-            res-max (state-root/apply-deploy-authority-crl st0 crl-max-floor {:current-epoch 250000})
-            res-ok (state-root/apply-deploy-authority-crl st0 crl-ok {:current-epoch 250000})]
+            res-max (app-release/apply-deploy-authority-crl st0 crl-max-floor {:current-epoch 250000})
+            res-ok (app-release/apply-deploy-authority-crl st0 crl-ok {:current-epoch 250000})]
         (is (= :crl-floor-jump-exceeds-cap (:error res-max)))
         (is (true? (:ok? res-ok)))
         (is (= 250 (get-in res-ok [:state :min-config-seq-floor])))
@@ -2044,25 +2045,25 @@
         ms04 (w2crl-make-0x04-multisig 2 [s1 s2 s3])]
 
     (testing "Item (1) & HIGH-1: :poll-tick sequences :fetch-crl BEFORE :fetch-pointer (no stale-gen clobber), :apply-crl emits :persist-updater-policy + :fetch-pointer, :crl-fetch-failed diagnoses & continues"
-      (let [st0 (deploy/init-light-updater-state
+      (let [st0 (app-release/init-light-updater-state
                  {:node-id "wire-node"
                   :pointer-url "https://bitecho.org/config/devnet/active.edn"
                   :crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
                   :trusted-deploy-authorities #{(:principal-id ms04)}
                   :require-pqc-identity? true})
-            [_ poll-effs] (deploy/reduce-light-update-tick st0 {:type :poll-tick :epoch 250000})
+            [_ poll-effs] (app-release/reduce-light-update-tick st0 {:type :poll-tick :epoch 250000})
             crl1 (w2crl-sign-crl-0x04 ms04 [s1 s2]
                                       {:crl-seq 3
                                        :author-pubkey (:principal-id ms04)
                                        :revoked #{(:principal-id s3)}
                                        :min-config-seq 150
                                        :effective-epoch 250000})
-            [st1 crl-effs] (deploy/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 250000 :from-poll? true})
-            [st-fail fail-effs] (deploy/reduce-light-update-tick st0 {:type :crl-fetch-failed :reason :http-404 :url "https://bitecho.org/config/devnet/deploy-crl.edn" :epoch 250000 :from-poll? true})
+            [st1 crl-effs] (app-release/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 250000 :from-poll? true})
+            [st-fail fail-effs] (app-release/reduce-light-update-tick st0 {:type :crl-fetch-failed :reason :http-404 :url "https://bitecho.org/config/devnet/deploy-crl.edn" :epoch 250000 :from-poll? true})
             persist-eff (first (filter #(= :persist-updater-policy (:op %)) crl-effs))
-            parsed (state-root/parse-persisted-updater-policy (:policy persist-eff))
+            parsed (app-release/parse-persisted-updater-policy (:policy persist-eff))
             ;; Simulate restart with lower CLI floor (50) and empty CLI revoked -> persisted policy wins monotonically!
-            st-restarted (deploy/init-light-updater-state
+            st-restarted (app-release/init-light-updater-state
                           {:node-id "wire-node"
                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                            :crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
@@ -2090,16 +2091,16 @@
         (is (= 150 (:min-config-seq-floor st-restarted)))
         (is (contains? (:revoked-deploy-authorities st-restarted) (:principal-id s3)))
         ;; Corrupted persisted policy fails closed cleanly (no throw)
-        (is (nil? (state-root/parse-persisted-updater-policy "corrupted")))
-        (is (nil? (state-root/parse-persisted-updater-policy {:crl-seq "bad"})))
+        (is (nil? (app-release/parse-persisted-updater-policy "corrupted")))
+        (is (nil? (app-release/parse-persisted-updater-policy {:crl-seq "bad"})))
         ;; Axiom r2 LOW-2: wrong :schema rejected; partial corruption salvages valid fields + diagnoses
-        (is (nil? (state-root/parse-persisted-updater-policy {:schema "wrong/v99" :crl-seq 3 :min-config-seq-floor 150})))
-        (let [partial-pol (state-root/parse-persisted-updater-policy
+        (is (nil? (app-release/parse-persisted-updater-policy {:schema "wrong/v99" :crl-seq 3 :min-config-seq-floor 150})))
+        (let [partial-pol (app-release/parse-persisted-updater-policy
                            {:schema "bitecho.updater-policy/v1"
                             :crl-seq "bad"
                             :min-config-seq-floor 150
                             :revoked-deploy-authorities [(:principal-id s3)]})
-              st-salvaged (deploy/init-light-updater-state
+              st-salvaged (app-release/init-light-updater-state
                            {:node-id "wire-salvage"
                             :pointer-url "https://bitecho.org/config/devnet/active.edn"
                             :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2146,7 +2147,7 @@
                    jump (gen/choose 0 5000)
                    cap (gen/choose 100 2000)
                    revoke-count (gen/choose 0 3)]
-                  (let [st0 (deploy/init-light-updater-state
+                  (let [st0 (app-release/init-light-updater-state
                              {:node-id "prop-h2"
                               :pointer-url "https://bitecho.org/config/devnet/active.edn"
                               :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2161,7 +2162,7 @@
                                                   :revoked rev-set
                                                   :min-config-seq req-floor
                                                   :effective-epoch 250000})
-                        res (state-root/apply-deploy-authority-crl st0 crl {:current-epoch 250000})]
+                        res (app-release/apply-deploy-authority-crl st0 crl {:current-epoch 250000})]
                     (cond
                       ;; Revoking >= 2 of 3 members bricks the 2-of-3 quorum
                       (>= revoke-count 2)
@@ -2174,9 +2175,9 @@
                       ;; Otherwise accepted, and persisted policy round-trips monotonically across restart
                       :else
                       (let [st1 (:state res)
-                            pol (state-root/parse-persisted-updater-policy
-                                 (state-root/extract-persisted-updater-policy st1))
-                            st-restarted (deploy/init-light-updater-state
+                            pol (app-release/parse-persisted-updater-policy
+                                 (app-release/extract-persisted-updater-policy st1))
+                            st-restarted (app-release/init-light-updater-state
                                           {:node-id "prop-h2"
                                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                                            :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2238,8 +2239,8 @@
 (defn- w2q-pointer-signing-bytes
   [ptr]
   (crypto/canonical-signing-bytes
-   (deploy/canonical-config-pointer-signing-payload
-    (deploy/canonical-config-pointer-map ptr))))
+   (app-release/canonical-config-pointer-signing-payload
+    (app-release/canonical-config-pointer-map ptr))))
 
 (defn- w2q-make-base-ptr
   [author seq-n]
@@ -2253,8 +2254,8 @@
 
 (defn- sign-ptr-ed
   [ed ptr]
-  (let [canon (deploy/canonical-config-pointer-map ptr)
-        payload (deploy/canonical-config-pointer-signing-payload canon)
+  (let [canon (app-release/canonical-config-pointer-map ptr)
+        payload (app-release/canonical-config-pointer-signing-payload canon)
         sig (basalt/bytes->hex (crypto/sign-canonical (:priv ed) payload))]
     (assoc ptr :signature sig)))
 
@@ -2268,7 +2269,7 @@
 
 (defn- w2q-sign-crl-0x04
   [ms chosen-signers crl]
-  (let [bytes (crypto/canonical-signing-bytes (state-root/canonical-crl-signing-payload crl))]
+  (let [bytes (crypto/canonical-signing-bytes (app-release/canonical-crl-signing-payload crl))]
     (assoc crl :principal-proof (w2q-sign-0x04 ms chosen-signers bytes))))
 
 (deftest test-channel-aware-k-of-n-active-2of3-and-canary-1ofn
@@ -2294,17 +2295,17 @@
             multi-bytes (w2q-pointer-signing-bytes base-multi)
             ptr-multi-2 (assoc base-multi :principal-proofs {(:principal-id s1) (w2q-sign-0x03 s1 multi-bytes)
                                                              (:principal-id s2) (w2q-sign-0x03 s2 multi-bytes)})]
-        (is (true? (:ok? (state-root/verify-config-pointer active-state ptr-04-ok))))
-        (is (true? (:ok? (state-root/verify-config-pointer active-state ptr-multi-2))))
-        (is (= :insufficient-deploy-quorum (:error (state-root/verify-config-pointer active-state ptr-04-1of1))))
-        (is (= :insufficient-deploy-quorum (:error (state-root/verify-config-pointer active-state ptr-03))))
-        (is (false? (:ok? (state-root/verify-config-pointer active-state ptr-ed))))))
+        (is (true? (:ok? (app-release/verify-config-pointer active-state ptr-04-ok))))
+        (is (true? (:ok? (app-release/verify-config-pointer active-state ptr-multi-2))))
+        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-04-1of1))))
+        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-03))))
+        (is (false? (:ok? (app-release/verify-config-pointer active-state ptr-ed))))))
 
     (testing "canary.edn under :require-pqc-identity? allows 1-of-N (0x03) while still rejecting Ed25519"
       (let [ptr-03 (sign-ptr-0x03 s1 (w2q-make-base-ptr (:principal-id s1) 20))
             ptr-ed (sign-ptr-ed ed1 (w2q-make-base-ptr (:pub-hex ed1) 21))]
-        (is (true? (:ok? (state-root/verify-config-pointer canary-state ptr-03))))
-        (is (false? (:ok? (state-root/verify-config-pointer canary-state ptr-ed))))))))
+        (is (true? (:ok? (app-release/verify-config-pointer canary-state ptr-03))))
+        (is (false? (:ok? (app-release/verify-config-pointer canary-state ptr-ed))))))))
 
 (deftest test-strict-crl-monotonic-floor-and-dual-anchor-cutover
   (let [s1 (w2q-make-mldsa65-signer "cut-s1")
@@ -2312,7 +2313,7 @@
         s3 (w2q-make-mldsa65-signer "cut-s3")
         ms04 (w2q-make-0x04-multisig 2 [s1 s2 s3])
         legacy-ed (w2q-make-ed25519-signer "cut-legacy-ed")
-        st0 (deploy/init-light-updater-state
+        st0 (app-release/init-light-updater-state
              {:node-id "vec-canary"
               :pointer-url "https://bitecho.org/config/devnet/active.edn"
               :trusted-deploy-authorities #{(:pub-hex legacy-ed) (:principal-id ms04) (:principal-id s1)}
@@ -2322,8 +2323,8 @@
     (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 while accepting 0x04 2-of-3"
       (let [ptr-ed (sign-ptr-ed legacy-ed (w2q-make-base-ptr (:pub-hex legacy-ed) 50))
             ptr-04 (w2q-sign-ptr-0x04 ms04 [s1 s2] (w2q-make-base-ptr (:principal-id ms04) 51))]
-        (is (false? (:ok? (state-root/verify-config-pointer st0 ptr-ed {:check-seq? false}))))
-        (is (true? (:ok? (state-root/verify-config-pointer st0 ptr-04 {:check-seq? false}))))))
+        (is (false? (:ok? (app-release/verify-config-pointer st0 ptr-ed {:check-seq? false}))))
+        (is (true? (:ok? (app-release/verify-config-pointer st0 ptr-04 {:check-seq? false}))))))
 
     (testing "Applying signed CRL revokes legacy-ed & s1 and ratchets monotonic floor; stale CRL fails closed"
       (let [crl1 (w2q-sign-crl-0x04 ms04 [s2 s3]
@@ -2332,9 +2333,9 @@
                                      :revoked #{(:pub-hex legacy-ed) (:principal-id s1)}
                                      :min-config-seq 100
                                      :effective-epoch 250000})
-            [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 250000})
+            [st1 effs1] (app-release/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 250000})
             ;; Stale CRL (seq <= 1) must be rejected with counted diagnose
-            [st-stale effs-stale] (deploy/reduce-light-update-tick st1 {:type :apply-crl :crl crl1 :epoch 250001})
+            [st-stale effs-stale] (app-release/reduce-light-update-tick st1 {:type :apply-crl :crl crl1 :epoch 250001})
             ;; Legacy Ed25519 now revoked -> rejected even in grace mode
             ptr-ed-revoked (sign-ptr-ed legacy-ed (w2q-make-base-ptr (:pub-hex legacy-ed) 105))
             ;; 0x04 pointer signed by [s1 s2] where s1 is revoked -> rejected!
@@ -2350,10 +2351,10 @@
         (is (seq effs1))
         (is (some #(= :stale-crl-seq (:cause %)) effs-stale))
         (is (= 1 (get-in st-stale [:diagnostics :causes :light-update-crl-rejected])))
-        (is (= :revoked-deploy-authority (:error (state-root/verify-config-pointer st1 ptr-ed-revoked {:check-seq? false}))))
-        (is (= :revoked-deploy-authority (:error (state-root/verify-config-pointer st1 ptr-04-revoked-member {:check-seq? false}))))
-        (is (= :below-config-seq-floor (:error (state-root/verify-config-pointer st1 ptr-04-below-floor {:check-seq? false}))))
-        (is (true? (:ok? (state-root/verify-config-pointer st1 ptr-04-ok {:check-seq? false}))))))
+        (is (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-ed-revoked {:check-seq? false}))))
+        (is (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-04-revoked-member {:check-seq? false}))))
+        (is (= :below-config-seq-floor (:error (app-release/verify-config-pointer st1 ptr-04-below-floor {:check-seq? false}))))
+        (is (true? (:ok? (app-release/verify-config-pointer st1 ptr-04-ok {:check-seq? false}))))))
 
     (testing "CRITICAL-1: single legacy Ed25519 key CANNOT apply a CRL during dual-anchor grace window"
       (let [bad-crl {:crl-seq 1
@@ -2362,8 +2363,8 @@
                      :min-config-seq 999999999
                      :effective-epoch 250000}
             ed-sig (basalt/bytes->hex (crypto/sign-canonical (:priv legacy-ed)
-                                                             (state-root/canonical-crl-signing-payload bad-crl)))
-            res (state-root/apply-deploy-authority-crl st0 (assoc bad-crl :signature ed-sig))]
+                                                             (app-release/canonical-crl-signing-payload bad-crl)))
+            res (app-release/apply-deploy-authority-crl st0 (assoc bad-crl :signature ed-sig))]
         (is (false? (:ok? res)))))
 
     (testing "CRITICAL-2 & LOW-2: nested 0x04 inside :principal-proofs is rejected (no CRL or 2-of-3 bypass), and canary URL matches path segment"
@@ -2376,8 +2377,8 @@
             pbytes (w2q-pointer-signing-bytes base-p)
             nested-bypass (assoc base-p :principal-proofs {(:principal-id ms04-1of1) (w2q-sign-0x04 ms04-1of1 [s1] pbytes)
                                                            (:principal-id s1) (w2q-sign-0x03 s1 pbytes)})
-            res (state-root/verify-config-pointer st-strict nested-bypass)]
-        (is (= :active (state-root/deploy-channel-for-state st-strict)))
+            res (app-release/verify-config-pointer st-strict nested-bypass)]
+        (is (= :active (app-release/deploy-channel-for-state st-strict)))
         (is (= :nested-multisig-not-allowed (:error res)))))
 
     (testing "Axiom M4/M2/M1/L3 (r3): malformed inputs fail closed (no throw), query/fragment cannot downgrade channel, both-sources floor/revoked combine safely, spoofed nested multisig rejected"
@@ -2387,18 +2388,18 @@
                        :active-config-seq 0
                        :epoch 250000}
             ;; M4: malformed CRL numeric fields fail closed with :malformed-crl (no ClassCastException)
-            res-bad-crl-seq (state-root/apply-deploy-authority-crl st-strict {:crl-seq "x" :author-pubkey (:principal-id ms04)})
-            res-bad-crl-floor (state-root/apply-deploy-authority-crl st-strict {:crl-seq 1 :min-config-seq "bad" :author-pubkey (:principal-id ms04)})
-            res-bad-crl-ep (state-root/apply-deploy-authority-crl st-strict {:crl-seq 1 :effective-epoch "bad" :author-pubkey (:principal-id ms04)})
+            res-bad-crl-seq (app-release/apply-deploy-authority-crl st-strict {:crl-seq "x" :author-pubkey (:principal-id ms04)})
+            res-bad-crl-floor (app-release/apply-deploy-authority-crl st-strict {:crl-seq 1 :min-config-seq "bad" :author-pubkey (:principal-id ms04)})
+            res-bad-crl-ep (app-release/apply-deploy-authority-crl st-strict {:crl-seq 1 :effective-epoch "bad" :author-pubkey (:principal-id ms04)})
             ;; M4: malformed pointer :seq and malformed 0x04 :multisig-descriptor :threshold fail closed (no throw)
-            res-bad-ptr-seq (state-root/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :seq "x"))
+            res-bad-ptr-seq (app-release/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :seq "x"))
             bad-0x04-ptr (assoc (w2q-make-base-ptr (:principal-id ms04) 10)
                                 :principal-proof {:signer-alg :multisig-mldsa65
                                                   :multisig-descriptor {:threshold "x"}
                                                   :member-proofs []})
-            res-bad-0x04 (state-root/verify-config-pointer st-strict bad-0x04-ptr)
-            [st-tick-bad effs-tick-bad] (deploy/reduce-light-update-tick
-                                         (deploy/init-light-updater-state
+            res-bad-0x04 (app-release/verify-config-pointer st-strict bad-0x04-ptr)
+            [st-tick-bad effs-tick-bad] (app-release/reduce-light-update-tick
+                                         (app-release/init-light-updater-state
                                           {:node-id "r3-m4"
                                            :pointer-url "https://bitecho.org/config/devnet/active.edn"
                                            :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2411,11 +2412,11 @@
                                            :revoked #{(:principal-id s3)}
                                            :min-config-seq 10
                                            :effective-epoch 250010})
-            res-future-crl (state-root/apply-deploy-authority-crl st-strict future-crl)
+            res-future-crl (app-release/apply-deploy-authority-crl st-strict future-crl)
             ;; M2: query and fragment containing /canary do NOT downgrade :active to :canary
-            ch-query (state-root/deploy-channel-for-state {:pointer-url "https://x.example/active.edn?next=/canary"})
-            ch-frag (state-root/deploy-channel-for-state {:pointer-url "https://x.example/active.edn#/canary/"})
-            ch-canary-query (state-root/deploy-channel-for-state {:pointer-url "https://x.example/config/devnet/canary.edn?v=2"})
+            ch-query (app-release/deploy-channel-for-state {:pointer-url "https://x.example/active.edn?next=/canary"})
+            ch-frag (app-release/deploy-channel-for-state {:pointer-url "https://x.example/active.edn#/canary/"})
+            ch-canary-query (app-release/deploy-channel-for-state {:pointer-url "https://x.example/config/devnet/canary.edn?v=2"})
             ;; M1 residual: top-level floor 50 + config floor 100 -> max=100 (cannot rollback to 60);
             ;; top-level revoked #{} + config revoked #{s1} -> s1 stays revoked!
             st-both (assoc st-strict
@@ -2429,9 +2430,9 @@
                                        :revoked #{}
                                        :min-config-seq 60
                                        :effective-epoch 250000})
-            res-both-crl (state-root/apply-deploy-authority-crl st-both crl-60)
+            res-both-crl (app-release/apply-deploy-authority-crl st-both crl-60)
             ptr-rev-s1 (w2q-sign-ptr-0x04 ms04 [s1 s2] (w2q-make-base-ptr (:principal-id ms04) 150))
-            res-both-rev (state-root/verify-config-pointer st-both ptr-rev-s1)
+            res-both-rev (app-release/verify-config-pointer st-both ptr-rev-s1)
             ;; L3: spoofed :signer-alg :mldsa65 on a 0x04 map inside :principal-proofs is rejected outright
             base-p (w2q-make-base-ptr (:principal-id s1) 200)
             pbytes (w2q-pointer-signing-bytes base-p)
@@ -2440,7 +2441,7 @@
                                    (:principal-id s2) (w2q-sign-0x03 s2 pbytes)
                                    (:principal-id ms04) (assoc (w2q-sign-0x04 ms04 [s1 s2] pbytes)
                                                                :signer-alg :mldsa65)})
-            res-spoofed (state-root/verify-config-pointer st-strict spoofed-nested)]
+            res-spoofed (app-release/verify-config-pointer st-strict spoofed-nested)]
         (is (= :malformed-crl (:error res-bad-crl-seq)))
         (is (= :malformed-crl (:error res-bad-crl-floor)))
         (is (= :malformed-crl (:error res-bad-crl-ep)))
@@ -2465,30 +2466,30 @@
                        :active-config-seq 0
                        :epoch 250000}
             ;; Huge ints in CRL fields -> :malformed-crl (no IllegalArgumentException)
-            res-huge-crl-seq (state-root/apply-deploy-authority-crl st-strict {:crl-seq huge-int :author-pubkey (:principal-id ms04)})
-            res-huge-crl-floor (state-root/apply-deploy-authority-crl st-strict {:crl-seq 1 :min-config-seq huge-int :author-pubkey (:principal-id ms04)})
-            res-huge-crl-ep (state-root/apply-deploy-authority-crl st-strict {:crl-seq 1 :effective-epoch huge-int :author-pubkey (:principal-id ms04)})
-            res-map-revoked (state-root/apply-deploy-authority-crl st-strict {:crl-seq 1 :revoked {:a 1} :author-pubkey (:principal-id ms04)})
+            res-huge-crl-seq (app-release/apply-deploy-authority-crl st-strict {:crl-seq huge-int :author-pubkey (:principal-id ms04)})
+            res-huge-crl-floor (app-release/apply-deploy-authority-crl st-strict {:crl-seq 1 :min-config-seq huge-int :author-pubkey (:principal-id ms04)})
+            res-huge-crl-ep (app-release/apply-deploy-authority-crl st-strict {:crl-seq 1 :effective-epoch huge-int :author-pubkey (:principal-id ms04)})
+            res-map-revoked (app-release/apply-deploy-authority-crl st-strict {:crl-seq 1 :revoked {:a 1} :author-pubkey (:principal-id ms04)})
             ;; Huge ints & mixed-key maps in pointer -> :malformed-config-pointer (no throw)
-            res-huge-ptr-seq (state-root/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :seq huge-int))
-            res-huge-ptr-ep (state-root/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :activate-at-epoch huge-int))
-            res-huge-ms-th (state-root/verify-config-pointer
+            res-huge-ptr-seq (app-release/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :seq huge-int))
+            res-huge-ptr-ep (app-release/verify-config-pointer st-strict (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :activate-at-epoch huge-int))
+            res-huge-ms-th (app-release/verify-config-pointer
                             st-strict
                             (assoc (w2q-make-base-ptr (:principal-id ms04) 10)
                                    :principal-proof {:signer-alg :multisig-mldsa65
                                                      :multisig-descriptor {:threshold huge-int}
                                                      :member-proofs []}))
-            res-mixed-domains (state-root/verify-config-pointer
+            res-mixed-domains (app-release/verify-config-pointer
                                st-strict
                                (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :domains {:a 1 "b" 2}))
-            res-mixed-theta (state-root/verify-config-pointer
+            res-mixed-theta (app-release/verify-config-pointer
                              st-strict
                              (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :policy-theta {[:a] 1 :b 2}))
             ;; Huge state threshold/floor + non-coll revoked do not throw
             st-huge-cfg (assoc st-strict :active-quorum-threshold huge-int :min-config-seq-floor huge-int :revoked-deploy-authorities 5)
-            th-safe (state-root/required-deploy-threshold st-huge-cfg)
+            th-safe (app-release/required-deploy-threshold st-huge-cfg)
             ;; Future-effective CRL through reduce-light-update-tick :apply-crl (live reducer path!)
-            init-st (deploy/init-light-updater-state
+            init-st (app-release/init-light-updater-state
                      {:node-id "r4-future-crl"
                       :pointer-url "https://bitecho.org/config/devnet/active.edn"
                       :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2499,14 +2500,14 @@
                                            :revoked #{(:principal-id s3)}
                                            :min-config-seq 99
                                            :effective-epoch 999999999})
-            [st-after-fut effs-after-fut] (deploy/reduce-light-update-tick
+            [st-after-fut effs-after-fut] (app-release/reduce-light-update-tick
                                            init-st {:type :apply-crl :crl future-crl :epoch 250000})
             ;; Exact canary path segment boundaries (case-sensitive, no .evil suffix, no protocol-relative host)
-            ch-evil (state-root/deploy-channel-for-state {:pointer-url "https://x.example/canary.edn.evil"})
-            ch-upper (state-root/deploy-channel-for-state {:pointer-url "https://x.example/CANARY.edn"})
-            ch-proto-rel (state-root/deploy-channel-for-state {:pointer-url "//canary/active.edn"})
-            ch-canary-exact (state-root/deploy-channel-for-state {:pointer-url "https://x.example/config/devnet/canary.edn"})
-            ch-canary-dir (state-root/deploy-channel-for-state {:pointer-url "https://x.example/canary/manifest.edn"})]
+            ch-evil (app-release/deploy-channel-for-state {:pointer-url "https://x.example/canary.edn.evil"})
+            ch-upper (app-release/deploy-channel-for-state {:pointer-url "https://x.example/CANARY.edn"})
+            ch-proto-rel (app-release/deploy-channel-for-state {:pointer-url "//canary/active.edn"})
+            ch-canary-exact (app-release/deploy-channel-for-state {:pointer-url "https://x.example/config/devnet/canary.edn"})
+            ch-canary-dir (app-release/deploy-channel-for-state {:pointer-url "https://x.example/canary/manifest.edn"})]
         (is (= :malformed-crl (:error res-huge-crl-seq)))
         (is (= :malformed-crl (:error res-huge-crl-floor)))
         (is (= :malformed-crl (:error res-huge-crl-ep)))
@@ -2529,7 +2530,7 @@
 
     (testing "Axiom r5 (1M): missing or huge/malformed :epoch on :apply-crl fails closed without throw or future-CRL bypass"
       (let [huge-int #?(:clj 99999999999999999999999999999N :cljs 9007199254740993)
-            init-st (deploy/init-light-updater-state
+            init-st (app-release/init-light-updater-state
                      {:node-id "r5-epoch"
                       :pointer-url "https://bitecho.org/config/devnet/active.edn"
                       :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2541,13 +2542,13 @@
                                            :min-config-seq 99
                                            :effective-epoch 999999999})
             ;; Missing :epoch on event -> fails closed (:missing-current-epoch), NEVER applies future CRL
-            [st-missing effs-missing] (deploy/reduce-light-update-tick
+            [st-missing effs-missing] (app-release/reduce-light-update-tick
                                        init-st {:type :apply-crl :crl future-crl})
             ;; Huge :epoch on event -> fails closed (no IllegalArgumentException!), NEVER applies future CRL
-            [st-huge effs-huge] (deploy/reduce-light-update-tick
+            [st-huge effs-huge] (app-release/reduce-light-update-tick
                                  init-st {:type :apply-crl :crl future-crl :epoch huge-int})
             ;; Direct call with missing :epoch / :current-epoch and :effective-epoch > 0 -> :missing-current-epoch
-            res-direct-missing (state-root/apply-deploy-authority-crl init-st future-crl)]
+            res-direct-missing (app-release/apply-deploy-authority-crl init-st future-crl)]
         (is (some #(= :missing-current-epoch (:cause %)) effs-missing))
         (is (= 0 (:crl-seq st-missing)))
         (is (empty? (:revoked-deploy-authorities st-missing)))
@@ -2566,7 +2567,7 @@
                    floor2 (gen/choose 1 300)
                    ptr-seq (gen/choose 1 350)
                    revoke-s1? gen/boolean]
-                  (let [st0 (deploy/init-light-updater-state
+                  (let [st0 (app-release/init-light-updater-state
                              {:node-id "prop-node"
                               :pointer-url "https://bitecho.org/config/devnet/active.edn"
                               :trusted-deploy-authorities #{(:principal-id ms04)}
@@ -2583,13 +2584,13 @@
                                                  :revoked #{}
                                                  :min-config-seq floor2
                                                  :effective-epoch 101})
-                        st1 (first (deploy/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 100}))
-                        st2 (first (deploy/reduce-light-update-tick st1 {:type :apply-crl :crl crl2 :epoch 101}))
+                        st1 (first (app-release/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 100}))
+                        st2 (first (app-release/reduce-light-update-tick st1 {:type :apply-crl :crl crl2 :epoch 101}))
                         expected-floor (max floor1 floor2)
                         ptr-s1s2 (w2q-sign-ptr-0x04 ms04 [s1 s2] (w2q-make-base-ptr (:principal-id ms04) ptr-seq))
                         ptr-s2s3 (w2q-sign-ptr-0x04 ms04 [s2 s3] (w2q-make-base-ptr (:principal-id ms04) ptr-seq))
-                        v1 (state-root/verify-config-pointer st2 ptr-s1s2 {:check-seq? false})
-                        v2 (state-root/verify-config-pointer st2 ptr-s2s3 {:check-seq? false})]
+                        v1 (app-release/verify-config-pointer st2 ptr-s1s2 {:check-seq? false})
+                        v2 (app-release/verify-config-pointer st2 ptr-s2s3 {:check-seq? false})]
                     (and (= expected-floor (:min-config-seq-floor st2))
                          (or (not revoke-s1?)
                              (and (contains? (:revoked-deploy-authorities st2) (:principal-id s1))
@@ -2656,17 +2657,17 @@
           ;; Malformed hex sig in EDN pointer & CRL must fail closed
           bad-ptr-rt (assoc-in ptr-04-rt [:principal-proof :member-proofs 0 :sig] "not-hex-xyz!")
           bad-crl-rt (assoc-in crl-04-rt [:principal-proof :member-proofs 0 :sig] "abc")]
-      (is (false? (:ok? (state-root/verify-config-pointer canary-grace-state ptr-ed-rt))))
-      (is (true? (:ok? (state-root/verify-config-pointer canary-pqc-state ptr-hyb-rt))))
-      (is (true? (:ok? (state-root/verify-config-pointer canary-pqc-state ptr-03-rt))))
-      (is (true? (:ok? (state-root/verify-config-pointer canary-pqc-state ptr-04-rt))))
-      (is (true? (:ok? (state-root/verify-config-pointer active-pqc-state ptr-04-rt))))
-      (let [crl-res (state-root/apply-deploy-authority-crl active-pqc-state crl-04-rt {:current-epoch 250000})]
+      (is (false? (:ok? (app-release/verify-config-pointer canary-grace-state ptr-ed-rt))))
+      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-hyb-rt))))
+      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-03-rt))))
+      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-04-rt))))
+      (is (true? (:ok? (app-release/verify-config-pointer active-pqc-state ptr-04-rt))))
+      (let [crl-res (app-release/apply-deploy-authority-crl active-pqc-state crl-04-rt {:current-epoch 250000})]
         (is (true? (:ok? crl-res)))
         (is (= 1 (get-in crl-res [:state :crl-seq])))
         (is (= 15 (get-in crl-res [:state :min-config-seq-floor]))))
-      (is (false? (:ok? (state-root/verify-config-pointer active-pqc-state bad-ptr-rt))))
-      (is (false? (:ok? (state-root/apply-deploy-authority-crl active-pqc-state bad-crl-rt {:current-epoch 250000})))))))
+      (is (false? (:ok? (app-release/verify-config-pointer active-pqc-state bad-ptr-rt))))
+      (is (false? (:ok? (app-release/apply-deploy-authority-crl active-pqc-state bad-crl-rt {:current-epoch 250000})))))))
 
 ;; =============================================================================
 ;; Graduated from window2_principal_proof_prep_test.cljc

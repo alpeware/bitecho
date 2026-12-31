@@ -34,7 +34,6 @@
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -291,8 +290,8 @@
                 (let [ident (make-node (str "w6-hyd-" seed))
                       boot {:domain "bitecho.org" :economy-enabled? true :burn-floor 100 :min-signaling-burn 100 :nodes {:ns1 {:ip "127.0.0.1" :port 5000}}}
                       opts {:subnet-id "devnet.bitecho.org" :autonomous? auto? :max-epoch-skew skew}
-                      fresh (light-rt/hydrate-startup-state nil ident boot opts)
-                      reloaded (light-rt/hydrate-startup-state (:state fresh) ident boot opts)]
+                      fresh (conn-core/hydrate-startup-state nil ident boot opts)
+                      reloaded (conn-core/hydrate-startup-state (:state fresh) ident boot opts)]
                   (and (true? (:ok? fresh)) (true? (:ok? reloaded))
                        (= "devnet.bitecho.org" (get-in fresh [:state :subnet-id]) (get-in reloaded [:state :subnet-id]))
                        (= skew (get-in fresh [:state :max-epoch-skew]))
@@ -451,19 +450,14 @@
           _ (ln-shared/maybe-auto-restore-corrupt-state! sa2 {:domain "bitecho.org"} {} {:emit-stderr-diagnose! #(swap! d2 conj %) :backup-restore! (fn [_ cb] (cb {:ok? false :response {"error" "backup-not-found"}}))})
           d3 (atom []) saved3 (atom 0) sa3 (atom {:pending-corrupt-auto-restore? true :diagnostics {}})
           _ (ln-shared/maybe-auto-restore-corrupt-state! sa3 {:domain "bitecho.org"} {} {:emit-stderr-diagnose! #(swap! d3 conj %) :save-state-async! (fn [_] (swap! saved3 inc)) :backup-restore! (fn [_ cb] (cb {:ok? true :response {"cid" "abc123"}}))})]
-      (is (true? (:storage-put-net? (light-rt/classify-command-execution "storage-put" {"cmd" "storage-put"} {} "https://ns1.bitecho.org"))))
-      (is (false? (:storage-put-net? (light-rt/classify-command-execution "storage-put" {"cmd" "storage-put" "local_only" true} {} "https://ns1.bitecho.org"))))
-      (is (and (true? (:shuttle-verb? (light-rt/classify-command-execution "export-offer" {"cmd" "export-offer"} {:auto-sync? true} "https://ns1.bitecho.org")))
-               (false? (:sync-wanted? (light-rt/classify-command-execution "export-offer" {"cmd" "export-offer"} {:auto-sync? true} "https://ns1.bitecho.org")))))
-      (is (true? (:stage-c-verb? (light-rt/classify-command-execution "backup-put" {"cmd" "backup-put"} {} "https://ns1.bitecho.org"))))
-      (is (= [2 3 "https://ns1.bitecho.org:443"] [(count (light-rt/filter-p2p-candidates cands nil nil))
-                                                  (count (light-rt/filter-p2p-candidates cands nil "http://proxy:8080"))
-                                                  (light-rt/normalize-p2p-https-relay-url {:host "ns1.bitecho.org" :port 443 :transport :https})]))
-      (is (= [:p2p :ingress :mesh :relay]
-             [(:route (light-rt/plan-net-envelope-route {:to peer-pk :type :sealed} {peer-pk {:send-fn :p2p}} {} {} nil))
-              (:route (light-rt/plan-net-envelope-route {:to peer-pk :type :sealed} {} {peer-pk {:send-fn :ing}} {} nil))
-              (:route (light-rt/plan-net-envelope-route {:to peer-pk :type :sealed} {} {} {:ns1 {:send-fn :mesh}} nil))
-              (:route (light-rt/plan-net-envelope-route {:to peer-pk :type :sealed} {} {} {} "https://ns1.bitecho.org"))]))
+      (is (true? (:storage-put-net? (conn-core/classify-command-execution "storage-put" {"cmd" "storage-put"} {} "https://ns1.bitecho.org"))))
+      (is (false? (:storage-put-net? (conn-core/classify-command-execution "storage-put" {"cmd" "storage-put" "local_only" true} {} "https://ns1.bitecho.org"))))
+      (is (and (true? (:shuttle-verb? (conn-core/classify-command-execution "export-offer" {"cmd" "export-offer"} {:auto-sync? true} "https://ns1.bitecho.org")))
+               (false? (:sync-wanted? (conn-core/classify-command-execution "export-offer" {"cmd" "export-offer"} {:auto-sync? true} "https://ns1.bitecho.org")))))
+      (is (true? (:stage-c-verb? (conn-core/classify-command-execution "backup-put" {"cmd" "backup-put"} {} "https://ns1.bitecho.org"))))
+      (is (= [2 3 "https://ns1.bitecho.org:443"] [(count (conn-core/filter-p2p-candidates cands nil nil))
+                                                  (count (conn-core/filter-p2p-candidates cands nil "http://proxy:8080"))
+                                                  (conn-core/normalize-p2p-https-relay-url {:host "ns1.bitecho.org" :port 443 :transport :https})]))
       (is (and (= 1 stale-cnt) still-present? (not (contains? @p2p-peers peer-pk))))
       (is (and (false? (:ok? sync-res)) (= "injected-timeout" (:auto-sync-last-error @state-atom)) (= :auto-sync-failed (:type (first @conn-events)))))
       (is (and (true? (:mesh-submitted? route-out)) (false? (:p2p-direct? route-out)) (= 1 @mesh-sent)))

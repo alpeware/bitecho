@@ -2,8 +2,13 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W1"
- :deleted-nses [bitecho.shell.bootstrap-codec]
+{:wave "BIP-081-W2"
+ :deleted-nses [bitecho.shell.bootstrap-codec
+                bitecho.runtime
+                bitecho.shell.runtime-adapter
+                bitecho.light-node.runtime
+                bitecho.state.root
+                bitecho.bridge.fx]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -11,6 +16,13 @@
                  "remove-bounded-peer"
                  "touch-stream-order"
                  "prune-expired-ids"
-                 "put-token-entry"]
- :min-delta-total-sexprs 178
- :note "W1 adds util/registry (LeaseMap) + moves shell/bootstrap-codec -> core/bootstrap-codec while deleting duplicate eviction code in window/bucket and admit-bounded-* in state/root & light_node_shared."}
+                 "put-token-entry"
+                 "create-runtime"
+                 "enqueue-events!"
+                 "request-durable-vote"
+                 "init-persist-conn"
+                 "transition-persist"
+                 "make-io-cell"
+                 "step-atom-pair!"]
+ :min-delta-total-sexprs -2500
+ :note "W2 (CC-1) deletes 5 strata namespaces (runtime, shell/runtime-adapter, light-node/runtime, state/root, bridge/fx), distributes state/root to real owners, routes JVM shell/{http,infra} through driver/step-and-exec!, deletes duplicate SC-4 persist reducer & make-io-cell, adds IShell host-handle registry, and cuts shell atoms & mutable cells."}

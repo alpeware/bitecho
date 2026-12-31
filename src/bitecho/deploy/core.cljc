@@ -8,7 +8,7 @@
    - `P-DEPLOY-4`: Simulation-Gated Deployment Simulator (`simulate-rollout-plan`)
    - `P-DEPLOY-5`: Full Hash-Chained On-Network Audit Trail (`append-audit-record`, `reconstruct-cluster-history-from-audit-trail`)
    - `P-DEPLOY-6`: Runtime Diversity (`order-rollout-stages-mixed-runtime`)
-   - `P-DEPLOY-7`: Control-Plane Transport Redundancy (`route-control-plane-envelope`)
+   - `P-DEPLOY-7`: Control-Plane Transport Redundancy (`app-rel/route-control-plane-envelope`)
    - `P-DEPLOY-8`: Six-Nines SLA & Release Velocity Instrumentation (`compute-sla-and-velocity-report`)
    - `P-DEPLOY-9`: Monte Carlo Tokenomics v2.1 `theta*` & Balance-Preserving Genesis Reset (`execute-balance-preserving-genesis-reset`)."
   (:require [bitecho.basalt.core :as basalt]
@@ -24,9 +24,14 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
+
+;; =============================================================================
+;; Trust-Root Verification, Config Pointers, Mesh Chunk Transfer, & Light Updater
+;; (Consolidated from deleted `bitecho.state.root` in BIP-081 W2)
+;; =============================================================================
 
 ;; =============================================================================
 ;; 0. Shared Pure Helpers & Ratified Monte Carlo v2.1 Theta* (P-DEPLOY-9)
@@ -239,8 +244,6 @@
 ;; 2. P-DEPLOY-1: Config-as-Pointers with Atomic Epoch-Boundary Activation
 ;; =============================================================================
 
-(def canonical-config-pointer-map "Re-export of `bitecho.state.root/canonical-config-pointer-map`." state-root/canonical-config-pointer-map)
-(def canonical-config-pointer-signing-payload "Re-export of `bitecho.state.root/canonical-config-pointer-signing-payload`." state-root/canonical-config-pointer-signing-payload)
 (def bip058-devnet-cutover-economy-keys
   "Exact ratified BIP-058 §3-§5 equilibrium parameter keys promoted on zero-reset devnet cutover
    (Wave 16A). Never includes genesis supply caps, custody allocations, or S5/defense hard holds."
@@ -273,7 +276,7 @@
    (build-bip058-devnet-cutover-domains nil))
   ([opts]
    (let [base (select-keys config/bip058-testnet-genesis-defaults bip058-devnet-cutover-economy-keys)
-         min-burn (when (and (map? opts) (state-root/valid-long? (:min-signaling-burn opts))
+         min-burn (when (and (map? opts) (app-rel/valid-long? (:min-signaling-burn opts))
                              (pos? (long (:min-signaling-burn opts))))
                     (long (:min-signaling-burn opts)))]
      {:economy (cond-> base
@@ -312,7 +315,7 @@
                                                        0)]
                           (max cur-ep fin-ep)))
          ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
-         v (state-root/verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
+         v (app-rel/verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
      (if-not (:ok? v)
        (let [diag {:fx/type :fx/diagnose
                    :reason :config-pointer-rejected
@@ -418,7 +421,7 @@
 (defn- activate-staged-config-pointer
   [st due-ptr ep target-ep extra-payload effects]
   (let [new-cfg (merge-config-pointer-into-config (:config st) due-ptr)
-        cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
+        cfg-hash (or (:config-hash due-ptr) (sha256-hex (app-rel/canonical-config-pointer-map due-ptr)))
         audit-res (append-audit-record
                    st
                    {:epoch ep
@@ -1285,16 +1288,16 @@
                                                     (:validators state)
                                                     (get-in state [:config :validators])
                                                     [])))
-        revoked (state-root/effective-revoked-authorities state)
+        revoked (app-rel/effective-revoked-authorities state)
         payload (canonical-genesis-reset-payload reset-pointer)
         has-pqc-proof? (or (some? (:principal-proof reset-pointer))
                            (some? (:principal-proofs reset-pointer)))
         auth-res
         (if has-pqc-proof?
           (let [author (schema/normalize-hex (:author-pubkey reset-pointer))
-                req-thresh (max 2 (state-root/required-deploy-threshold (assoc state :deploy-channel :active)))
+                req-thresh (max 2 (app-rel/required-deploy-threshold (assoc state :deploy-channel :active)))
                 payload-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
-                r (state-root/verify-deploy-proof-or-sig
+                r (app-rel/verify-deploy-proof-or-sig
                    trusted revoked author payload-bytes
                    {:principal-proof (:principal-proof reset-pointer)
                     :principal-proofs (:principal-proofs reset-pointer)}
@@ -1529,10 +1532,6 @@
                :total-supply post-supply
                :state-digest (compute-checkpoint-state-digest st-v3)})))))))
 
-(def transient-legacy-statuses
-  "Transient in-flight statuses that MUST fail closed before Option B cell lift (`Lumen 830/842`)."
-  #{:release-submitted :refund-submitted :settling :claiming})
-
 (defn compute-lifted-cells-cid
   "Computes deterministic 64-hex SHA-256 over canonical Fressian encoding of lifted
    `[:cells :rev-by-origin]` for `W4_MS 0x04` quorum commitment (`GC2A-3`)."
@@ -1684,130 +1683,7 @@
   {:nodejs 22
    :jvm 21})
 
-(defn verify-runtime-binary-preflight
-  "Pure fail-closed runtime-binary preflight gate (`BIP-010` / `P-NODE-1`, Axiom seq 521, Rule 5):
-   Before staging or switching to a `:nodejs` or `:jvm` runtime artifact, verifies that the target
-   runtime interpreter is installed and meets the minimum major version (`:nodejs >= 22`, `:jvm >= 21`).
-   `available-runtimes` format: `{:jvm {:installed? true :major-version 25} :nodejs {:installed? true :major-version 22}}`.
-   When `available-runtimes` is nil, defaults to assuming the current runtime is available."
-  [target-runtime available-runtimes]
-  (let [rt (keyword (or target-runtime :jvm))
-        req-major (long (get min-required-runtime-major-versions rt 0))]
-    (if (nil? available-runtimes)
-      {:ok? true :target-runtime rt :required-major req-major}
-      (let [info (get available-runtimes rt)
-            installed? (boolean (:installed? info))
-            major (schema/long0 (:major-version info))]
-        (if (and installed? (>= major req-major))
-          {:ok? true
-           :target-runtime rt
-           :installed-major major
-           :required-major req-major}
-          {:ok? false
-           :error :runtime-binary-missing-or-incompatible
-           :target-runtime rt
-           :installed? installed?
-           :installed-major major
-           :required-major req-major})))))
-
-(defn build-runtime-dispatch-plan
-  "Pure runtime-dispatching supervisor planner (`BIP-010` / `P-NODE-1`, Rule 5):
-   Reads `:node-runtimes` and `:artifacts` (`:jvm` / `:nodejs`) from `config-pointer` for `node-id`,
-   verifies the fail-closed runtime-binary preflight gate (`verify-runtime-binary-preflight`) AND
-   verifies `sha256(artifact-bytes) == target-cid`.
-   On any preflight or hash failure, refuses the switch, reverts to `:last-known-good-runtime` and
-   `:last-known-good-cid`, increments `[:diagnostics :runtime-preflight-failed]` (or `:code-switch-rejected`),
-   and emits a counted `:diagnose` + audit record."
-  [config-pointer node-id {:keys [artifact-bytes available-runtimes
-                                  last-known-good-runtime last-known-good-cid state]}]
-  (let [st (or state {:diagnostics {} :audit-trail []})
-        nid (keyword node-id)
-        lkg-rt (keyword (or last-known-good-runtime :jvm))
-        lkg-cid (or (schema/normalize-hex last-known-good-cid)
-                    (schema/normalize-hex (:code-target-cid config-pointer))
-                    genesis-prev-hash)
-        target-rt (keyword (or (get-in config-pointer [:node-runtimes nid])
-                               (get-in config-pointer [:node-runtimes (name nid)])
-                               :jvm))
-        art-spec (or (get-in config-pointer [:artifacts target-rt])
-                     {:cid (:code-target-cid config-pointer)
-                      :path (if (= target-rt :nodejs)
-                              "dist/bitecho-full-node.cjs"
-                              "target/bitecho.jar")})
-        target-cid (schema/normalize-hex (or (:cid art-spec) (:code-target-cid config-pointer)))
-        art-path (str (or (:path art-spec)
-                          (if (= target-rt :nodejs)
-                            "dist/bitecho-full-node.cjs"
-                            "target/bitecho.jar")))
-        preflight (verify-runtime-binary-preflight target-rt available-runtimes)]
-    (if-not (:ok? preflight)
-      (let [diag {:fx/type :fx/diagnose
-                  :reason :runtime-binary-missing-or-incompatible
-                  :node-id nid
-                  :target-runtime target-rt
-                  :required-major (:required-major preflight)
-                  :installed-major (:installed-major preflight)}
-            audit-res (append-audit-record
-                       st
-                       {:epoch (schema/long0 (:activate-at-epoch config-pointer))
-                        :event-type :runtime-preflight-failed
-                        :payload {:node-id nid
-                                  :target-runtime target-rt
-                                  :fallback-runtime lkg-rt
-                                  :required-major (:required-major preflight)
-                                  :installed-major (:installed-major preflight)}})
-            st' (update-in (:state audit-res) [:diagnostics :runtime-preflight-failed] (fnil inc 0))]
-        {:ok? false
-         :error :runtime-binary-missing-or-incompatible
-         :node-id nid
-         :active-runtime lkg-rt
-         :active-code-cid lkg-cid
-         :reverted-to-last-known-good? true
-         :state st'
-         :effects [diag (deploy-audit-fx audit-res)]})
-      (let [actual-cid (when (and artifact-bytes (fressian/bytes? artifact-bytes))
-                         (sha256-hex artifact-bytes))
-            hash-ok? (or (nil? artifact-bytes)
-                         (and (some? target-cid) (= target-cid actual-cid)))]
-        (if-not hash-ok?
-          (let [diag {:fx/type :fx/diagnose
-                      :reason :code-verification-failed
-                      :cause :artifact-hash-mismatch
-                      :node-id nid
-                      :target-runtime target-rt
-                      :target-cid target-cid
-                      :actual-cid actual-cid}
-                st' (fx/record-diag st :code-switch-rejected)]
-            {:ok? false
-             :error :code-verification-failed
-             :cause :artifact-hash-mismatch
-             :node-id nid
-             :active-runtime lkg-rt
-             :active-code-cid lkg-cid
-             :reverted-to-last-known-good? true
-             :state st'
-             :effects [diag]})
-          (let [cmd (if (= target-rt :nodejs)
-                      ["node" art-path "infra-node" "--node-id" (name nid)]
-                      ["java" "-jar" art-path "infra-node" "--node-id" (name nid)])
-                env-content (str "BITECHO_ACTIVE_RUNTIME=" (name target-rt) "\n"
-                                 "BITECHO_ACTIVE_CODE_CID=" target-cid "\n"
-                                 "BITECHO_ACTIVE_ARTIFACT_PATH=" art-path "\n"
-                                 "BITECHO_LKG_RUNTIME=" (name lkg-rt) "\n"
-                                 "BITECHO_LKG_CODE_CID=" lkg-cid "\n")]
-            {:ok? true
-             :node-id nid
-             :active-runtime target-rt
-             :active-code-cid target-cid
-             :artifact-path art-path
-             :exec-command cmd
-             :active-runtime-env env-content
-             :state st
-             :effects []}))))))
-
 ;; =============================================================================
 ;; 11. P-UPD-1 (BIP-013): Light-Node Pointer Auto-Update Pure State Machine
 ;; =============================================================================
 
-(def init-light-updater-state "Re-export of `bitecho.state.root/init-light-updater-state`." state-root/init-light-updater-state)
-(def reduce-light-update-tick "Re-export of `bitecho.state.root/reduce-light-update-tick`." state-root/reduce-light-update-tick)

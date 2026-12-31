@@ -2,7 +2,8 @@
   "Pure Sans-IO projection, velocity analytics, pinned multi-actor live fold, and strict
    CSP/security validation for the Bitecho Tracker Dashboard (`FEAT-APP-TRACKER-DASHBOARD`,
    `ARTIFACT-DATALOG-QUERY`)."
-  (:require [bitecho.index.tracker :as tracker]
+  (:require [bitecho.index.statusz-dashboard :as statusz-dash]
+            [bitecho.index.tracker :as tracker]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -479,74 +480,16 @@
            q-err?
            (assoc :error (:error q-res))))))))
 
-(def ^:private forbidden-cdn-patterns
-  [#"(?i)cdn\.jsdelivr\.net"
-   #"(?i)unpkg\.com"
-   #"(?i)cdnjs\.cloudflare\.com"
-   #"(?i)fonts\.googleapis\.com"
-   #"(?i)fonts\.gstatic\.com"
-   #"(?i)ajax\.googleapis\.com"
-   #"(?i)esm\.sh"])
-
-(def ^:private forbidden-js-sinks
-  [#"\beval\s*\("
-   #"\bnew\s+Function\s*\("
-   #"\.innerHTML\b"
-   #"\.outerHTML\b"
-   #"document\.write\s*\("
-   #"\bkeystore\b"
-   #"\bprivateKey\b"
-   #"\bpassphrase\b"])
-
 (defn validate-tracker-app-csp
-  "Pure Rule 6 security gate for the network-hosted Tracker Dashboard bundle:
-   - Requires strict Content-Security-Policy meta tag (`default-src 'none'`, `script-src 'self'`, `style-src 'self'`).
-   - Rejects any external CDN URLs across HTML, JS, and CSS.
-   - Rejects unsafe DOM/eval sinks (`eval`, `new Function`, `innerHTML`, `outerHTML`, `document.write`)
-     and any private-key/keystore/passphrase references in JS.
-   - Verifies read-only MCP bridge usage (`bitecho_storage` + `artifact_get` + `bitecho-mcp-v1`)."
+  "Pure Rule 6 security gate for the network-hosted Tracker Dashboard bundle."
   [html-str js-str css-str]
-  (let [html (or html-str "")
-        js (or js-str "")
-        css (or css-str "")
-        combined (str html "\n" js "\n" css)
-        violations (cond-> []
-                     (not (and (str/includes? html "Content-Security-Policy")
-                               (str/includes? html "default-src 'none'")
-                               (str/includes? html "script-src 'self'")
-                               (str/includes? html "style-src 'self'")))
-                     (conj :missing-strict-csp-meta)
-
-                     (some #(re-find % combined) forbidden-cdn-patterns)
-                     (conj :external-cdn-url-detected)
-
-                     (re-find #"(?i)<script[^>]*>[^<]+</script>" html)
-                     (conj :inline-script-detected)
-
-                     (some #(re-find % js) forbidden-js-sinks)
-                     (conj :unsafe-js-sink-or-secret-ref)
-
-                     (not (and (str/includes? js "bitecho_storage")
-                               (str/includes? js "artifact_get")
-                               (str/includes? js "bitecho-mcp-v1")))
-                     (conj :missing-readonly-mcp-bridge)
-
-                     (re-find #"postMessage\s*\([^)]*,\s*[\"']\*[\"']\s*\)" js)
-                     (conj :wildcard-postmessage-origin)
-
-                     (not (and (str/includes? js "ev.source !== window.parent")
-                               (str/includes? js "getRandomValues")
-                               (str/includes? js "MAX_EDN_DEPTH")
-                               (str/includes? js "SHA-256")))
-                     (conj :missing-bridge-auth-or-edn-bounds))
-        diagnostics (mapv (fn [v]
-                            {:fx/type :fx/diagnose
-                             :reason v
-                             :app "web/app/tracker"})
-                          violations)]
-    {:ok? (empty? violations)
-     :violations violations
-     :diagnostics diagnostics}))
+  (statusz-dash/validate-web-app-csp
+   html-str js-str css-str
+   {:app "web/app/tracker"
+    :csp-tokens ["Content-Security-Policy" "default-src 'none'" "script-src 'self'" "style-src 'self'"]
+    :bridge-tokens ["bitecho_storage" "artifact_get" "bitecho-mcp-v1"]
+    :auth-tokens ["ev.source !== window.parent" "getRandomValues" "MAX_EDN_DEPTH" "SHA-256"]
+    :auth-violation :missing-bridge-auth-or-edn-bounds}))
 
 (def soak-and-roll-schema
   "Canonical schema identifier for computed Active Soaks & Fleet Roll summary."

@@ -4,23 +4,22 @@
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
    - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-sync-hub`, `mount-sync-hub`) matching
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
-            [bitecho.core.storage :as storage]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.burn :as burn]
-            [bitecho.economy.escrow :as escrow]
-            [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
-            [bitecho.governance.core :as gov]
-            [bitecho.hub.common :as common]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.schema :as schema]
-            [clojure.string :as str]))
+  (:require
+   [bitecho.core.data :as data]
+   [bitecho.core.protocol.relay :as relay]
+   [bitecho.core.record :as record]
+   [bitecho.core.storage :as storage]
+   [bitecho.crypto :as crypto]
+   [bitecho.crypto.principal :as principal]
+   [bitecho.economy.burn :as burn]
+   [bitecho.economy.escrow :as escrow]
+   [bitecho.fressian :as fressian]
+   [bitecho.fx :as fx]
+   [bitecho.governance.core :as gov]
+   [bitecho.hub.common :as common]
+   [bitecho.hub.storage :as hub-storage]
+   [bitecho.schema :as schema]
+   [clojure.string :as str]))
 
 (defn- resolve-now-ms
   "Pure timestamp extraction helper (0 wall-clock calls; callers inject `:now-ms` / `now_ms`)."
@@ -44,98 +43,6 @@
                    ((:upsert-capability ops) ri subnet cap-path cap-ptr cap-blob)
                    ri)]
         ((:upsert-bounty ops) ri-1 subnet bounty-id entry))))))
-
-(defn- check-dac-spend-authorization
-  "Checks whether the current state's DAC permits spending `amount` in `required-scopes`.
-   Returns {:ok? true :new-dac-spend ...} on success or when no DAC is attached.
-   Returns {:ok? false :error <reason>} if DAC is invalid, expired, revoked, scope not permitted,
-   or if (+ current-spent amount) > max-spend-per-epoch.
-   Tracks cumulative spend per DAC ID under :dac-spend {dac-id {:epoch current-epoch :spent new-spent}}."
-  [state amount required-scopes]
-  (if-let [dac (:dac state)]
-    (let [curr-epoch (common/effective-chain-epoch state)
-          dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
-                                        :current-epoch curr-epoch
-                                        :revoked-dac-ids (:revoked-dacs state)
-                                        :required-scope required-scopes})]
-      (if-not (:ok? dac-res)
-        (let [err (:error dac-res)]
-          {:ok? false :error (if (= err "dac-scope-not-permitted") "dac-scope-denied" err)})
-        (let [dac-id (:dac-id (:dac dac-res))
-              max-spend (long (or (:max-spend-per-epoch (:dac dac-res))
-                                  (:max-spend-per-epoch dac)
-                                  0))
-              dac-spend-map (if (map? (:dac-spend state)) (:dac-spend state) {})
-              current-record (get dac-spend-map dac-id)
-              current-spent (if (and (map? current-record)
-                                     (= (:epoch current-record) curr-epoch))
-                              (long (or (:spent current-record) 0))
-                              0)
-              new-spent (+ current-spent (long amount))]
-          (if (> new-spent max-spend)
-            {:ok? false :error "dac-max-spend-exceeded"}
-            {:ok? true
-             :new-dac-spend (assoc dac-spend-map dac-id {:epoch curr-epoch :spent new-spent})}))))
-    {:ok? true :new-dac-spend (:dac-spend state)}))
-
-(defn- keystore-locked-result
-  "Fail-closed result with counted `:diagnose` effect when a signing verb is invoked
-   with `nil` private key bytes (Rule 5: Zero Silent Failures).
-   Surfaces `:keystore-security-tier` and an actionable hint distinguishing
-   `:ephemeral-readonly-orphaned`, `:webcrypto-non-extractable`, and `:webauthn-locked`."
-  [state verb]
-  (let [raw-tier (or (:keystore-security-tier state) :keystore-locked)
-        tier (cond
-               (keyword? raw-tier) raw-tier
-               (schema/non-blank-str? raw-tier) (keyword (str/trim raw-tier))
-               :else :keystore-locked)
-        tier-str (name tier)
-        hint (case tier
-               :ephemeral-readonly-orphaned
-               "Read-only ephemeral browser identity after refresh: private key is not in memory. Call recoverFromWebCrypto() if a WebCrypto key was persisted, or create/unlock a hardware-backed identity before funding."
-               :webcrypto-non-extractable
-               "Non-extractable WebCrypto key is active for async auth/reads, but synchronous signing verbs require a wrapped WebCrypto keystore or hardware YubiKey unlock."
-               :webauthn-locked
-               "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
-               "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
-    (common/hub-ok (common/bump-diag state :keystore-locked-write-rejected)
-                   {"ok" false
-                    "error" "keystore-locked"
-                    "verb" (str verb)
-                    "keystore_security_tier" tier-str
-                    "hint" hint}
-                   [{:fx/type :fx/diagnose
-                     :code :keystore-locked-write-rejected
-                     :reason :keystore-locked-write-rejected
-                     :keystore-security-tier tier
-                     :verb (str verb)}])))
-
-(defn- attach-event-principal-proof
-  "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map
-   when signing on behalf of a rotated `echp1...` principal."
-  [event-map opts]
-  (let [pk-raw (:mldsa65-pk-hex opts)
-        pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
-        sk-bytes (:mldsa65-privkey-bytes opts)
-        dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-        unsigned-ev (reduce-kv assoc (sorted-map)
-                               (fressian/strip-untrusted-crypto-tags
-                                (dissoc event-map :sender :sender-pubkey-bytes :rng
-                                        :signature :principal-proof "principal_proof"
-                                        :protocol-version :dac
-                                        :envelope-version "envelope-version" "envelope_version")))
-        ev-bytes (fressian/encode-canonical unsigned-ev)
-        proof-res (principal/sign-principal-proof
-                   {:signer-alg :mldsa65
-                    :signer-pk pk-bytes
-                    :signer-sk sk-bytes
-                    :context :tx}
-                   ev-bytes
-                   dsa-prov)]
-    (when-not (:ok? proof-res)
-      (throw (ex-info (str "Failed to sign event principal-proof: " (or (:error proof-res) :sign-failed))
-                      {:error (:error proof-res)})))
-    (assoc event-map :principal-proof (:proof proof-res))))
 
 ;; =============================================================================
 ;; 1. Chain-State Snapshot Quorum & Auto-Sync Stall Detection
@@ -891,9 +798,8 @@
           :stake (max 250000 w)
           :trailing-burned-ech w})))))
 
-(defn exec-bip-consent
-  "Records a circle consent vote on a BIP and builds its replication envelope."
-  [state effective-map privkey-bytes sub-id]
+(defn- exec-bip-response
+  [state effective-map privkey-bytes sub-id objection?]
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
@@ -904,77 +810,38 @@
             circle-kw (normalize-circle-kw (schema/kget effective-map "circle" :circle))
             weight (common/parse-long-safe (schema/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
-            gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
-            gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
-            resp-res (gov/submit-circle-response gov-st1 subnet bip-id circle-kw my-pub {:stance :consent :subnet-id subnet})
-            eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)
-            member-weight (long (or (get-in (:state eval-res) [:circles [subnet circle-kw] my-pub :weight]) weight 100))
-            rep-env (build-governance-replicate-envelope
-                     st-after-burn
-                     privkey-bytes
-                     subnet
-                     :bip-response
-                     {:subnet-id subnet
-                      :bip-id bip-id
-                      :circle circle-kw
-                      :member-pubkey my-pub
-                      :weight member-weight
-                      :response {:stance :consent :subnet-id subnet}}
-                     burn-amt)]
-        (common/hub-ok (assoc st-after-burn :governance (:state eval-res))
-                       {"ok" (boolean (:ok? resp-res))
-                        "subnet_id" subnet
-                        "bip_id" bip-id
-                        "circle" (name circle-kw)
-                        "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
-                        "ratified" (boolean (:ratified? eval-res))
-                        "status" (name (or (:status eval-res) :under-review))
-                        "burn" burn-amt}
-                       (when rep-env [(common/send-fx rep-env)]))))))
-
-(defn exec-bip-object
-  "Records a circle objection on a BIP and builds its replication envelope."
-  [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
-        burn-chk (common/check-and-deduct-burn state burn-amt)]
-    (if-not (:ok? burn-chk)
-      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
-      (let [st-after-burn (:state burn-chk)
-            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-            bip-id (str (or (schema/kget effective-map "bip_id" "bip-id" :bip-id) ""))
-            circle-kw (normalize-circle-kw (schema/kget effective-map "circle" :circle))
-            ce (parse-edn-safe (schema/kget effective-map "counterexample_edn" "counterexample-edn" :counterexample-edn))
-            weight (common/parse-long-safe (schema/kget effective-map "weight" :weight) 100)
-            my-pub (common/normalize-pubkey-hex (:pubkey state))
-            gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
-            gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
-            response-map {:stance :paramount-objection :counterexample ce :subnet-id subnet}
+            gov-st1 (ensure-default-circle-member (or (:governance st-after-burn) (gov/init-governance-state)) subnet circle-kw my-pub weight)
+            response-map (if objection?
+                           {:stance :paramount-objection
+                            :counterexample (parse-edn-safe (schema/kget effective-map "counterexample_edn" "counterexample-edn" :counterexample-edn))
+                            :subnet-id subnet}
+                           {:stance :consent :subnet-id subnet})
             resp-res (gov/submit-circle-response gov-st1 subnet bip-id circle-kw my-pub response-map)
             eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)
             member-weight (long (or (get-in (:state eval-res) [:circles [subnet circle-kw] my-pub :weight]) weight 100))
             rep-env (build-governance-replicate-envelope
-                     st-after-burn
-                     privkey-bytes
-                     subnet
-                     :bip-response
-                     {:subnet-id subnet
-                      :bip-id bip-id
-                      :circle circle-kw
-                      :member-pubkey my-pub
-                      :weight member-weight
-                      :response response-map}
+                     st-after-burn privkey-bytes subnet :bip-response
+                     {:subnet-id subnet :bip-id bip-id :circle circle-kw :member-pubkey my-pub
+                      :weight member-weight :response response-map}
                      burn-amt)]
         (common/hub-ok (assoc st-after-burn :governance (:state eval-res))
-                       {"ok" (boolean (:ok? resp-res))
-                        "subnet_id" subnet
-                        "bip_id" bip-id
-                        "circle" (name circle-kw)
-                        "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
-                        "ignored_objection" (boolean (:ignored-objection? resp-res))
-                        "ratified" (boolean (:ratified? eval-res))
-                        "status" (name (or (:status eval-res) :under-review))
-                        "burn" burn-amt}
+                       (cond-> {"ok" (boolean (:ok? resp-res)) "subnet_id" subnet "bip_id" bip-id
+                                "circle" (name circle-kw)
+                                "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
+                                "ratified" (boolean (:ratified? eval-res))
+                                "status" (name (or (:status eval-res) :under-review)) "burn" burn-amt}
+                         objection? (assoc "ignored_objection" (boolean (:ignored-objection? resp-res))))
                        (when rep-env [(common/send-fx rep-env)]))))))
+
+(defn exec-bip-consent
+  "Records a circle consent vote on a BIP and builds its replication envelope."
+  [state effective-map privkey-bytes sub-id]
+  (exec-bip-response state effective-map privkey-bytes sub-id false))
+
+(defn exec-bip-object
+  "Records a circle objection on a BIP and builds its replication envelope."
+  [state effective-map privkey-bytes sub-id]
+  (exec-bip-response state effective-map privkey-bytes sub-id true))
 
 (defn exec-bip-status
   "Queries governance BIP status, hydrating from local artifacts when needed."
@@ -1080,7 +947,7 @@
                          :target-bip-cid target-cid
                          :epoch (:epoch state 0)}
                  b-rcpt-signed (cond
-                                 rotated? (attach-event-principal-proof b-rcpt opts)
+                                 rotated? (common/attach-event-principal-proof b-rcpt opts)
                                  privkey-bytes (let [c-bytes (fressian/encode-canonical (dissoc b-rcpt :signature "signature"))
                                                      sig (:sig (principal/prove privkey-bytes c-bytes))]
                                                  (assoc b-rcpt :signature sig))
@@ -1217,7 +1084,7 @@
                                   :claim claim
                                   :epoch (:epoch state 0)}
                      settle-rcpt-signed (cond
-                                          rotated? (attach-event-principal-proof settle-rcpt opts)
+                                          rotated? (common/attach-event-principal-proof settle-rcpt opts)
                                           eff-priv (let [c-bytes (fressian/encode-canonical (dissoc settle-rcpt :signature "signature"))
                                                          sig (:sig (principal/prove eff-priv c-bytes))]
                                                      (assoc settle-rcpt :signature sig))
@@ -1347,7 +1214,7 @@
   "Creates a predicate-based generalized bounty escrow."
   [state effective-map privkey-bytes sub-id opts]
   (if (nil? privkey-bytes)
-    (keystore-locked-result state "bounty-create")
+    (common/keystore-locked-result state "bounty-create")
     (let [principal-id (or (:principal-id state) (:principal-id opts))
           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
@@ -1429,7 +1296,7 @@
               (if (or (= payer-id claimant-pub) (= (common/normalize-pubkey-hex (:pubkey state)) claimant-pub))
                 (fail-gen "cannot-escrow-self")
                 (let [total-spend (+ (long amount) burn-amt)
-                      dac-auth (check-dac-spend-authorization state total-spend ["bounty-create" "lock-intent" "settle" "settle-intent"])]
+                      dac-auth (common/check-dac-spend-authorization state total-spend ["bounty-create" "lock-intent" "settle" "settle-intent"])]
                   (if-not (:ok? dac-auth)
                     (fail-gen (name (or (:error dac-auth) :dac-spend-denied)))
                     (let [burn-chk (common/check-and-deduct-burn state total-spend)]
@@ -1468,7 +1335,7 @@
                                              :epoch curr-ep
                                              :receipt-id (str "lock:" escrow-id)}
                                   lock-payload (if rotated?
-                                                 (attach-event-principal-proof base-lock opts)
+                                                 (common/attach-event-principal-proof base-lock opts)
                                                  base-lock)
                                   active-dac (when-let [d (:dac state)]
                                                (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
@@ -1590,7 +1457,7 @@
   "Settles a predicate-based generalized bounty escrow."
   [state effective-map privkey-bytes sub-id opts]
   (if (nil? privkey-bytes)
-    (keystore-locked-result state "bounty-settle")
+    (common/keystore-locked-result state "bounty-settle")
     (let [principal-id (or (:principal-id state) (:principal-id opts))
           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
@@ -1706,7 +1573,7 @@
                                     :epoch curr-ep
                                     :receipt-id (str "release:" escrow-id)}
                       rel-payload (if rotated?
-                                    (attach-event-principal-proof base-release opts)
+                                    (common/attach-event-principal-proof base-release opts)
                                     base-release)
                       active-dac (when-let [d (:dac state)]
                                    (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)

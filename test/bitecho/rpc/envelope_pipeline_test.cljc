@@ -451,7 +451,10 @@
                                  {:m m'
                                   :ok? (and (<= tot max-g)
                                             (<= pk-cnt max-p)
-                                            (or adm? (boolean (some fx/diagnose? fx))))})))
+                                            (or adm? (and (boolean (some fx/diagnose? fx))
+                                                          (contains? #{:registry-per-group-cap-exceeded
+                                                                       :registry-global-cap-exceeded}
+                                                                     (:code (first fx))))))})))
                            {:m {} :ok? true}
                            reqs)]
                   (:ok? res))))

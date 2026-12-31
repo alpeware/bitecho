@@ -3,13 +3,13 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.browser-cli :as browser-cli]
+            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -20,24 +20,24 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
-            [clojure.string :as str]
-            [clojure.test.check :as tc]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
-            #?(:clj [datachannel.dtls :as dtls])
+            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [goog.object :as gobj])
+            [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            #?(:clj [datachannel.dtls :as dtls])
+            #?(:cljs [goog.object :as gobj])))
 
 ;; =============================================================================
 ;; Section: d86_bip037_wave8_shared_helpers
@@ -1572,8 +1572,8 @@
                (some? code-target-cid) (assoc :code-target-cid code-target-cid)
                (some? target-cid) (assoc :target-cid target-cid)
                (some? light-node-cid) (assoc :light-node-cid light-node-cid))
-        canon (deploy/canonical-config-pointer-map base)
-        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+        canon (app-rel/canonical-config-pointer-map base)
+        pbytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload canon))
         sign-m (fn [s]
                  (:proof (principal/sign-principal-proof
                           {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
@@ -1703,15 +1703,15 @@
                       ptr (make-signed-pointer auth {:seq ptr-seq
                                                      :target-version target-ver
                                                      :code-target-cid new-cid})
-                      st0 (deploy/init-light-updater-state {:node-id "v02322-test-node"
-                                                            :artifact-role :light-node
-                                                            :current-version cur-ver
-                                                            :current-cid cur-cid
-                                                            :last-applied-seq last-seq
-                                                            :trusted-deploy-authorities #{pub-hex}})
-                      [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen
-                                                                        :pointer ptr
-                                                                        :generation 1})]
+                      st0 (app-rel/init-light-updater-state {:node-id "v02322-test-node"
+                                                             :artifact-role :light-node
+                                                             :current-version cur-ver
+                                                             :current-cid cur-cid
+                                                             :last-applied-seq last-seq
+                                                             :trusted-deploy-authorities #{pub-hex}})
+                      [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
+                                                                         :pointer ptr
+                                                                         :generation 1})]
                   (cond
         ;; Lower :seq -> strict downgrade refusal with :light-update-non-monotonic-seq
                     (< ptr-seq last-seq)
@@ -1757,19 +1757,19 @@
           pub-hex (:ms-pid auth)
           cur-cid (make-cid-64 111)
           new-cid (make-cid-64 222)
-          st0 (deploy/init-light-updater-state {:node-id "legacy-test"
-                                                :artifact-role :light-node
-                                                :current-version "0.23.21"
-                                                :current-cid cur-cid
-                                                :trusted-deploy-authorities #{pub-hex}})
+          st0 (app-rel/init-light-updater-state {:node-id "legacy-test"
+                                                 :artifact-role :light-node
+                                                 :current-version "0.23.21"
+                                                 :current-cid cur-cid
+                                                 :trusted-deploy-authorities #{pub-hex}})
           ptr-up (make-signed-pointer auth {:include-seq? false
                                             :target-version "0.23.22"
                                             :code-target-cid new-cid})
           ptr-down (make-signed-pointer auth {:include-seq? false
                                               :target-version "0.23.20"
                                               :code-target-cid new-cid})
-          [st-up effs-up] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
-          [st-down effs-down] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
+          [st-up effs-up] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
+          [st-down effs-down] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
       (is (= :fetching-https (:phase st-up)))
       (is (some #(= :fetch-bundle-blob (:op %)) effs-up))
       (is (= :watching (:phase st-down)))

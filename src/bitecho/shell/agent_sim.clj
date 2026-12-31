@@ -84,6 +84,25 @@
      (core-mesh/wrap-agent-event event agent-pub-hex agent-priv-bytes nil
                                  {:mldsa65-signer (derive-sim-mldsa65-signer agent-priv-bytes)}))))
 
+(defn- parse-long-flag
+  [flag val-str]
+  (try (Long/parseLong val-str)
+       (catch Exception _
+         (throw (ex-info (str "Invalid integer for flag " flag ": " val-str) {:flag flag :val val-str})))))
+
+(defn- parse-cli-flags
+  [flag-args init-opts spec]
+  (loop [rem flag-args opts init-opts]
+    (if (empty? rem)
+      opts
+      (let [flag (first rem)
+            val-str (second rem)]
+        (when (or (nil? val-str) (str/starts-with? val-str "--"))
+          (throw (ex-info (str "Missing argument for flag " flag) {:flag flag :remaining rem})))
+        (if-let [[k parse-fn] (get spec flag)]
+          (recur (nnext rem) (assoc opts k (parse-fn flag val-str)))
+          (throw (ex-info (str "Unknown flag: " flag) {:flag flag})))))))
+
 (defn parse-sim-args
   "Parses CLI arguments for simulate-agents:
    <bootstrap.edn> <keypair.edn> [--agents N] [--messages M] [--burn B].
@@ -91,35 +110,15 @@
   [args]
   (let [[bootstrap-file keypair-file & flag-args] args]
     (when (or (nil? bootstrap-file) (nil? keypair-file)
-              (str/starts-with? bootstrap-file "-")
-              (str/starts-with? keypair-file "-"))
+              (some #(str/starts-with? % "-") [bootstrap-file keypair-file]))
       (throw (ex-info "Usage: simulate-agents <bootstrap.edn> <keypair.edn> [--agents N] [--messages M] [--burn B]"
                       {:args args})))
-    (loop [remaining flag-args
-           opts {:agents 10 :messages 30 :burn 500}]
-      (if (empty? remaining)
-        {:bootstrap-file bootstrap-file
-         :keypair-file keypair-file
-         :opts opts}
-        (let [flag (first remaining)
-              val-str (second remaining)]
-          (when (or (nil? val-str) (str/starts-with? val-str "--"))
-            (throw (ex-info (str "Missing argument for flag " flag) {:flag flag :remaining remaining})))
-          (let [v (try (Long/parseLong val-str)
-                       (catch Exception _
-                         (throw (ex-info (str "Invalid integer for flag " flag ": " val-str)
-                                         {:flag flag :val val-str}))))]
-            (case flag
-              ("--agents" "-a")
-              (recur (nnext remaining) (assoc opts :agents (int v)))
-
-              ("--messages" "-m")
-              (recur (nnext remaining) (assoc opts :messages (int v)))
-
-              ("--burn" "-b")
-              (recur (nnext remaining) (assoc opts :burn v))
-
-              (throw (ex-info (str "Unknown flag: " flag) {:flag flag})))))))))
+    {:bootstrap-file bootstrap-file
+     :keypair-file keypair-file
+     :opts (parse-cli-flags flag-args {:agents 10 :messages 30 :burn 500}
+                            {"--agents" [:agents (comp int parse-long-flag)] "-a" [:agents (comp int parse-long-flag)]
+                             "--messages" [:messages (comp int parse-long-flag)] "-m" [:messages (comp int parse-long-flag)]
+                             "--burn" [:burn parse-long-flag] "-b" [:burn parse-long-flag]})}))
 
 (defn parse-fund-args
   "Parses CLI arguments for fund-agent:
@@ -127,64 +126,31 @@
    Defaults: :seq 1, :deps [], :burn 100."
   [args]
   (let [[bootstrap-file keypair-file recipient amount-str & flag-args] args]
-    (when (or (nil? bootstrap-file) (nil? keypair-file) (nil? recipient) (nil? amount-str)
-              (str/starts-with? bootstrap-file "-")
-              (str/starts-with? keypair-file "-")
-              (str/starts-with? recipient "-")
-              (str/starts-with? amount-str "-"))
+    (when (or (some nil? [bootstrap-file keypair-file recipient amount-str])
+              (some #(str/starts-with? % "-") [bootstrap-file keypair-file recipient amount-str]))
       (throw (ex-info "Usage: fund-agent <bootstrap.edn> <keypair.edn> <recipient-pubkey-hex> <amount> [--seq S] [--deps D] [--burn B]"
                       {:args args})))
     (let [resolved-recipient (if (str/starts-with? (str/lower-case recipient) "ech1")
-                               (if-let [decoded (bech32m/bech32m->pubkey recipient)]
-                                 (:spki-hex decoded)
-                                 (throw (ex-info (str "Invalid Bech32m recipient address: " recipient)
-                                                 {:recipient recipient})))
+                               (or (:spki-hex (bech32m/bech32m->pubkey recipient))
+                                   (throw (ex-info (str "Invalid Bech32m recipient address: " recipient) {:recipient recipient})))
                                recipient)
           amount (try (let [v (Long/parseLong amount-str)]
-                        (when-not (pos? v)
-                          (throw (ex-info "Amount must be positive" {:amount v})))
+                        (when-not (pos? v) (throw (ex-info "Amount must be positive" {:amount v})))
                         v)
                       (catch Exception e
-                        (if (instance? clojure.lang.ExceptionInfo e)
-                          (throw e)
-                          (throw (ex-info (str "Invalid integer for amount: " amount-str)
-                                          {:amount amount-str})))))]
-      (loop [remaining flag-args
-             opts {:seq 1 :deps [] :burn 100}]
-        (if (empty? remaining)
-          {:bootstrap-file bootstrap-file
-           :keypair-file keypair-file
-           :recipient resolved-recipient
-           :amount amount
-           :opts opts}
-          (let [flag (first remaining)
-                val-str (second remaining)]
-            (when (or (nil? val-str) (str/starts-with? val-str "--"))
-              (throw (ex-info (str "Missing argument for flag " flag) {:flag flag :remaining remaining})))
-            (case flag
-              ("--seq" "-s")
-              (let [s (try (Long/parseLong val-str)
-                           (catch Exception _
-                             (throw (ex-info (str "Invalid integer for flag " flag ": " val-str)
-                                             {:flag flag :val val-str}))))]
-                (recur (nnext remaining) (assoc opts :seq s)))
-
-              ("--deps" "-d")
-              (let [d (try (let [parsed (fressian/read-edn-bounded val-str)]
-                             (if (coll? parsed) (vec parsed) [parsed]))
-                           (catch Exception _
-                             (throw (ex-info (str "Invalid EDN vector for flag " flag ": " val-str)
-                                             {:flag flag :val val-str}))))]
-                (recur (nnext remaining) (assoc opts :deps d)))
-
-              ("--burn" "-b")
-              (let [b (try (Long/parseLong val-str)
-                           (catch Exception _
-                             (throw (ex-info (str "Invalid integer for flag " flag ": " val-str)
-                                             {:flag flag :val val-str}))))]
-                (recur (nnext remaining) (assoc opts :burn b)))
-
-              (throw (ex-info (str "Unknown flag: " flag) {:flag flag})))))))))
+                        (if (instance? clojure.lang.ExceptionInfo e) (throw e)
+                            (throw (ex-info (str "Invalid integer for amount: " amount-str) {:amount amount-str})))))
+          parse-deps (fn [flag s]
+                       (try (let [p (fressian/read-edn-bounded s)] (if (coll? p) (vec p) [p]))
+                            (catch Exception _ (throw (ex-info (str "Invalid EDN vector for flag " flag ": " s) {:flag flag :val s})))))]
+      {:bootstrap-file bootstrap-file
+       :keypair-file keypair-file
+       :recipient resolved-recipient
+       :amount amount
+       :opts (parse-cli-flags flag-args {:seq 1 :deps [] :burn 100}
+                              {"--seq" [:seq parse-long-flag] "-s" [:seq parse-long-flag]
+                               "--deps" [:deps parse-deps] "-d" [:deps parse-deps]
+                               "--burn" [:burn parse-long-flag] "-b" [:burn parse-long-flag]})})))
 
 ;; ---------------------------------------------------------------------------
 ;; Boundary Light Agent Swarm Runner

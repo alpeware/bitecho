@@ -41,8 +41,6 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
@@ -1135,10 +1133,10 @@
 
 (defn sanitize-state-for-persistence
   "Sanitizes browser/light-node state recursively before storage in IndexedDB/disk using
-   BIP-028 `state-root/sanitize-state-root-for-persistence` plus allowlist-only structural
+   BIP-028 `kernel/sanitize-state-root-for-persistence` plus allowlist-only structural
    persistence (`allowed-persistence-key?`) at every nesting depth per Rule 4."
   [state]
-  (let [state (if (map? state) (state-root/sanitize-state-root-for-persistence (kernel/light-state state)) state)]
+  (let [state (if (map? state) (kernel/sanitize-state-root-for-persistence (kernel/light-state state)) state)]
     (letfn [(sanitize-val [v]
               (cond
                 (map? v)
@@ -1175,15 +1173,18 @@
           sessions)))
 
 (defonce ^:private browser-storage-runtime-atom
-  (atom {:idb-store {}
-         :idb-blob-cache {}
-         :cache-index (cache/init-cache-index)
-         :cache-diagnostics {}}))
+  (:state-atom
+   (kernel-exec/create-driver
+    {} nil nil
+    {:root-extras {:idb-store {}
+                   :idb-blob-cache {}
+                   :cache-index (cache/init-cache-index)
+                   :cache-diagnostics {}}})))
 
 (defn- storage-runtime-cursor
   "Zero-atom cursor lens into single-authority `browser-storage-runtime-atom`."
   [k]
-  (rt-adapter/make-atom-cursor browser-storage-runtime-atom [k]))
+  (kernel-exec/make-atom-cursor browser-storage-runtime-atom [k]))
 
 (def ^{:doc "In-memory storage map fallback cursor into `browser-storage-runtime-atom`."
        :dynamic true}
@@ -2013,72 +2014,6 @@
     :last-error nil
     :ignored-stale 0
     :diagnostics {}}))
-
-(defn transition-auto-sync
-  "Pure generation-tagged reducer `(transition-auto-sync st event) -> [new-st effects]`
-   for bounded periodic browser auto-sync (BIP-021 §2.5.2, Rules 2, 4, 5)."
-  [st event]
-  (let [st (merge (init-auto-sync-state) st)
-        cur-gen (long (:generation st 1))
-        ev-gen (:generation event)]
-    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
-      [(-> st
-           (update :ignored-stale inc0)
-           (fx/record-diag :stale-auto-sync-callback))
-       [{:fx/type :fx/diagnose
-         :reason :stale-auto-sync-callback
-         :event-generation (long ev-gen)
-         :current-generation cur-gen}]]
-      (case (:type event)
-        :tick
-        (let [vis (keyword (or (:visibility event) (:visibility st) :visible))
-              active? (boolean (:mesh-or-relay-active? event))]
-          (cond
-            (:auto-sync-in-flight? st)
-            [st [{:fx/type :fx/diagnose :reason :auto-sync-tick-skipped-in-flight}]]
-
-            (not active?)
-            [(assoc st :visibility vis) []]
-
-            :else
-            [(assoc st :visibility vis :auto-sync-in-flight? true)
-             [{:fx/type :fx/exec :op :run-auto-sync
-               :generation cur-gen
-               :timeout-ms auto-sync-fetch-timeout-ms}]]))
-
-        :visibility-change
-        (let [vis (keyword (or (:visibility event) :visible))
-              prev-vis (keyword (or (:prev-visibility event) (:visibility st) :visible))
-              resume? (and (= prev-vis :hidden) (= vis :visible))]
-          (if (and resume? (not (:auto-sync-in-flight? st)))
-            [(assoc st :visibility vis :auto-sync-in-flight? true)
-             [{:fx/type :fx/timer :op :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}
-              {:fx/type :fx/exec :op :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :visibility-resume}]]
-            [(assoc st :visibility vis)
-             [{:fx/type :fx/timer :op :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}]]))
-
-        :online
-        (if (:auto-sync-in-flight? st)
-          [st []]
-          [(assoc st :auto-sync-in-flight? true)
-           [{:fx/type :fx/exec :op :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :network-online}]])
-
-        :complete
-        [(assoc st :auto-sync-in-flight? false :last-error (:error event)) []]
-
-        :timeout
-        [(-> st
-             (assoc :auto-sync-in-flight? false :last-error "auto-sync-timeout")
-             (fx/record-diag :auto-sync-timeout))
-         [{:fx/type :fx/diagnose
-           :reason :auto-sync-timeout
-           :generation cur-gen}]]
-
-        :stop
-        [(assoc st :generation (inc cur-gen) :auto-sync-in-flight? false)
-         [{:fx/type :fx/timer :op :cancel-auto-sync-timer :generation cur-gen}]]
-
-        [st []]))))
 
 ;; =============================================================================
 ;; =============================================================================

@@ -4,35 +4,35 @@
    - Stateful `circle/gate-step` command-sequence model, cold replay, persistence sanitizer, W4_MS rollback.
    - Pure `bitecho.vcs.checkout` planning, materialization, ENOSPC fail-closed, `plan-export-git`,
      CLI flags/parser, remote mirror/fetch/apply async workflow, and OS filesystem E2E."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.config.flags :as flags]
-               [bitecho.core.circle :as circle]
-               [bitecho.core.record :as record]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.ops :as hub-ops]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.light-node.runtime :as light-rt]
-               [bitecho.schema :as schema]
-               [bitecho.shell.browser :as browser-shell]
-               [bitecho.shell.light-node-shared :as ln-shared]
-               #?(:clj [bitecho.shell.light-node :as jvm-shell]
-                  :cljs [bitecho.node-main :as node-main])
-               [bitecho.state.root :as root]
-               [bitecho.transport.rpc :as rpc]
-               [bitecho.vcs.checkout :as vcs-checkout]
-               [bitecho.vcs.patch :as vcs-patch]
-               #?(:clj [clojure.java.io :as io])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.circle :as circle]
+            [bitecho.core.record :as record]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.kernel :as kernel]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as light-rt]
+            [bitecho.schema :as schema]
+            [bitecho.shell.browser :as browser-shell]
+            #?(:clj [bitecho.shell.light-node :as jvm-shell]
+               :cljs [bitecho.node-main :as node-main])
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.transport.rpc :as rpc]
+            [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
+            #?(:clj [clojure.java.io :as io])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
 
@@ -334,7 +334,7 @@
           [s-rev-sig fx-rev-sig] (circle/gate-step s-rot {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :receipt (sign-rollback [revoked-seat (nth seats 1)] {:repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :config-cid (:config-cid rotated-cfg) :receipt-id "rb-rev" :simulation? false})})]
       (is (= [:unsynced :gate-config-unsynced :gate-config-unsynced 2] [(:phase su2) (:code (first fxu1)) (:code (first fxu2)) (:dropped su2)]))
       (is (diagnose-conserved? su2))
-      (is (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 root/sanitize-state-root-for-persistence)))
+      (is (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 kernel/sanitize-state-root-for-persistence)))
       (is (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 browser-shell/sanitize-state-for-persistence)))
       (is (= :gate-receipt-fields-stripped (:error (circle/verify-gate-receipt-persistence-contract rcpt1 #(dissoc % :simulation? :config-cid)))))
       (is (= :invalid-generation (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation "bad" :pointer-path "a" :seq 1}))))))

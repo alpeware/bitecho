@@ -16,7 +16,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
@@ -312,7 +311,7 @@
                  tls-ab (gen/choose 0 500000)
                  baseline (gen/choose 0 500000)
                  pending-gc (gen/choose 0 10000000)]
-                (let [acct (state-root/compute-memory-accounting
+                (let [acct (status-core/compute-memory-accounting
                             {:rss-bytes (+ ab 100000000)
                              :heap-total-bytes 50000000
                              :external-bytes (+ ab 5000000)
@@ -353,7 +352,7 @@
                        (fn [{:keys [guard prev-gen active-bytes ok?]} c]
                          (case (:cmd c)
                            :acquire
-                           (let [[guard' res effs] (state-root/transition-scratch-buffer-guard
+                           (let [[guard' res effs] (status-core/transition-scratch-buffer-guard
                                                     guard {:type :acquire-scratch})
                                  gen-mono? (>= (:generation guard') prev-gen)]
                              (if (:acquired? res)
@@ -376,7 +375,7 @@
                                   :ok? (and ok? gen-mono? (:in-flight? guard) diag-ok? untorn?)})))
 
                            :release
-                           (let [[guard' _ effs] (state-root/transition-scratch-buffer-guard
+                           (let [[guard' _ effs] (status-core/transition-scratch-buffer-guard
                                                   guard {:type :release-scratch :generation (:gen c)})
                                  matching? (and (:in-flight? guard) (= (:gen c) (:generation guard)))
                                  stale-counted? (if matching?
@@ -391,7 +390,7 @@
                               :prev-gen (:generation guard')
                               :active-bytes (if matching? nil active-bytes)
                               :ok? (and ok? stale-counted? untorn?)})))
-                       {:guard (state-root/init-scratch-buffer-guard)
+                       {:guard (status-core/init-scratch-buffer-guard)
                         :prev-gen 0
                         :active-bytes nil
                         :ok? true}
@@ -440,7 +439,7 @@
                     :heap_total_bytes 24000000
                     :external_bytes 5000000
                     :array_buffers_bytes 220000}
-          acct (state-root/compute-memory-accounting
+          acct (status-core/compute-memory-accounting
                 {:rss-bytes 94000000
                  :heap-total-bytes 24000000
                  :external-bytes 5000000
@@ -475,8 +474,8 @@
                       post-gc-ab (+ attr leak)
                       anchor {:last-post-gc-ab post-gc-ab :last-post-gc-attr attr}
                       ;; Right at anchor: pending-gc MUST be 0 and 100% of `leak` is unattributed!
-                      pending-at-anchor (state-root/compute-v8-pending-gc-ab-bytes post-gc-ab attr anchor)
-                      acct-at-anchor (state-root/compute-memory-accounting
+                      pending-at-anchor (status-core/compute-v8-pending-gc-ab-bytes post-gc-ab attr anchor)
+                      acct-at-anchor (status-core/compute-memory-accounting
                                       {:rss-bytes (+ post-gc-ab 50000000)
                                        :heap-total-bytes 20000000
                                        :external-bytes (+ post-gc-ab 1000000)
@@ -486,8 +485,8 @@
                       ;; Mid-interval transient burst above post-GC anchor is attributed to pending-gc,
                       ;; while the surviving `leak` STILL stays 100% unattributed!
                       mid-ab (+ post-gc-ab transient-burst)
-                      pending-mid (state-root/compute-v8-pending-gc-ab-bytes mid-ab attr anchor)
-                      acct-mid (state-root/compute-memory-accounting
+                      pending-mid (status-core/compute-v8-pending-gc-ab-bytes mid-ab attr anchor)
+                      acct-mid (status-core/compute-memory-accounting
                                 {:rss-bytes (+ mid-ab 50000000)
                                  :heap-total-bytes 20000000
                                  :external-bytes (+ mid-ab 1000000)
@@ -495,7 +494,7 @@
                                 {:state-machine-ab-bytes attr
                                  :v8-pending-gc-ab-bytes pending-mid})
                       ;; Without anchor (--expose-gc unavailable): fail-closed 0
-                      pending-no-anchor (state-root/compute-v8-pending-gc-ab-bytes mid-ab attr nil)]
+                      pending-no-anchor (status-core/compute-v8-pending-gc-ab-bytes mid-ab attr nil)]
                   (and (= 0 pending-at-anchor)
                        (= leak (:unattributed-array-buffers-bytes acct-at-anchor))
                        (= transient-burst pending-mid)
@@ -504,12 +503,12 @@
 
 (deftest test-attribution-gap-hysteresis
   (testing "BIP-028 Phase 4 (Axiom L1): hysteresis triggers at >5.0%, suppresses spam while high, resets at <=3.0%"
-    (let [s1 (state-root/evaluate-attribution-gap-hysteresis false 4.9)
-          s2 (state-root/evaluate-attribution-gap-hysteresis (:high? s1) 5.1)
-          s3 (state-root/evaluate-attribution-gap-hysteresis (:high? s2) 6.5)
-          s4 (state-root/evaluate-attribution-gap-hysteresis (:high? s3) 3.5)
-          s5 (state-root/evaluate-attribution-gap-hysteresis (:high? s4) 3.0)
-          s6 (state-root/evaluate-attribution-gap-hysteresis (:high? s5) 5.2)]
+    (let [s1 (status-core/evaluate-attribution-gap-hysteresis false 4.9)
+          s2 (status-core/evaluate-attribution-gap-hysteresis (:high? s1) 5.1)
+          s3 (status-core/evaluate-attribution-gap-hysteresis (:high? s2) 6.5)
+          s4 (status-core/evaluate-attribution-gap-hysteresis (:high? s3) 3.5)
+          s5 (status-core/evaluate-attribution-gap-hysteresis (:high? s4) 3.0)
+          s6 (status-core/evaluate-attribution-gap-hysteresis (:high? s5) 5.2)]
       (is (= {:high? false :emit-diag? false} s1))
       (is (= {:high? true :emit-diag? true} s2))
       (is (= {:high? true :emit-diag? false} s3))
@@ -814,31 +813,8 @@
 ;; Graduated from d84_broadcast_burn_enforcement_test.cljc
 ;; =============================================================================
 
-(defn- make-test-identity
-  [seed-str]
-  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
-        kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))]
-    {:identity {:pubkey pub-hex
-                :pubkey-hex pub-hex
-                :pubkey-bytes (:public-key kp)
-                :privkey-bytes (:private-key kp)}
-     :pubkey-hex pub-hex
-     :privkey-bytes (:private-key kp)}))
-
-(defn- make-signed-broadcast-gossip
-  [sender-id subnet-id burn-amt text]
-  (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
-                                           {:subnet-id subnet-id
-                                            :epoch 10
-                                            :economy-enabled? false})
-                (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (hub-dispatch/prepare-broadcast-compat st0
-                                                   {"subnet_id" subnet-id
-                                                    "text" text
-                                                    "burn" burn-amt}
-                                                   (:privkey-bytes sender-id))]
-    (env2-h/upgrade-env (first (hub-common/fx-envelopes res)) (:privkey-bytes sender-id))))
+(def ^:private make-test-identity env2-h/make-relay-identity)
+(def ^:private make-signed-broadcast-gossip env2-h/make-signed-broadcast-gossip)
 
 (deftest test-config-zero-burn-subnet-predicates
   (testing "Canonical zero-burn subnets are recognized while paid subnets are not"

@@ -8,13 +8,13 @@
      exclusive `\"wx\"` (`O_EXCL`, `0600`) sibling temp file with EEXIST retry
      and full write loop (`M2`), `fs.fsyncSync`, `fs.renameSync`, and parent-dir
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.cap.witness :as witness]
+            [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.runtime :as runtime]
+            [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-rel]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -183,7 +183,7 @@
     (let [buf (.readFileSync node-fs state-file)
           u8 (js/Uint8Array. (.-buffer buf) (.-byteOffset buf) (.-byteLength buf))
           decoded (fressian/decode-canonical u8)
-          san (runtime/sanitize-persist-durable decoded)]
+          san (kernel/sanitize-persist-durable decoded)]
       (if (:ok? san)
         (:durable san)
         (throw (ex-info "Forbidden keys found in durable state on disk" san))))))
@@ -197,26 +197,11 @@
        (do (atomic-write-file-async! state-file (js/Buffer.from encoded) 0600) {:ok? true})
        (write-atomic-fsync! state-file encoded (:tmp-seq (swap! node-atom update :tmp-seq (fnil inc 0))))))))
 
-(defn- execute-node-effect!
-  [node-atom fx enqueue-events!]
-  (case (:fx/type fx)
-    (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @node-atom)] (f fx))
-                              (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
-    :fx/cas (driver/shell-cas-op! node-atom fx)
-    :fx/persist (node-persist! node-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
-    :fx/crypto (driver/shell-crypto-op! node-atom fx enqueue-events!)
-    :fx/timer (do (when-let [f (:on-timer @node-atom)] (f fx))
-                  (swap! node-atom update :timers schema/conj-bounded fx))
-    (:fx/host :fx/exec) (driver/shell-host-control! node-atom fx enqueue-events!)
-    (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @node-atom)] (f fx))
-                                (swap! node-atom update :telemetry schema/conj-bounded fx))
-    nil))
-
 (defrecord ^{:doc "Node.js `IShell` implementation with exclusive `wx` + write-loop + `fs.fsyncSync` + `fs.renameSync` + parent-dir fsync persistence."}
  NodeShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects] (execute-node-effect! state-atom fx enqueue-events!)))
+    (doseq [fx effects] (driver/exec-shell-effect! state-atom fx enqueue-events! node-persist!)))
   (write-barrier-fsync! [_ req enqueue-events!]
     (node-persist! state-atom req enqueue-events! true))
   (write-async-atomic! [_ req enqueue-events!]
@@ -243,37 +228,13 @@
   ([]
    (create-node-shell {}))
   ([opts]
-   (->NodeShell
-    (atom {:state-file (:state-file opts)
-           :allow-memory-only? (boolean (:allow-memory-only? opts))
-           :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
-           :key-provider (:key-provider opts)
-           :dsa-provider (:dsa-provider opts)
-           :voted-epochs-floor (set (filter integer? (or (:initial-voted-epochs opts) #{})))
-           :on-cas (:on-cas opts)
-           :on-persist (:on-persist opts)
-           :on-timer (:on-timer opts)
-           :on-stream-send (:on-stream-send opts)
-           :on-telemetry (:on-telemetry opts)
-           :on-http-request (:on-http-request opts)
-           :on-host-control (:on-host-control opts)
-           :tmp-seq 0
-           :barrier-seq 0
-           :last-persist-meta nil
-           :sent-stream-frames []
-           :http-requests []
-           :host-ops []
-           :cas {}
-           :cas-ops []
-           :crypto-requests []
-           :timers []
-           :telemetry []}))))
+   (->NodeShell (atom (driver/init-ishell-state opts)))))
 
 (defn exec-node-cas!
   "BIP-061 Wave 4B (Lumen 1029): Executes a single `:fx/cas` effect through `node-shell`
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [node-shell cas-fx]
-  (execute-node-effect! (:state-atom node-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
+  (driver/exec-shell-effect! (:state-atom node-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil) nil))
 
 (defn persist-durable-barrier!
   "Synchronously executes an `SC-4` `:fx/persist` barrier through `node-shell`,
@@ -286,7 +247,7 @@
                           (-> st
                               (update :barrier-seq (fnil inc 0))
                               (assoc :voted-epochs-floor
-                                     (runtime/merge-bounded-voted-floor (:voted-epochs-floor st) (:voted-epochs durable-map))))))
+                                     (kernel/merge-bounded-voted-floor (:voted-epochs-floor st) (:voted-epochs durable-map))))))
         bseq (:barrier-seq st-after)
         merged-durable (if (contains? durable-map :voted-epochs)
                          (assoc durable-map :voted-epochs (:voted-epochs-floor st-after))
@@ -333,7 +294,7 @@
         tok (or (:token opts)
                 (try (.toString (.randomBytes ^js node-crypto 8) "hex")
                      (catch :default _ (str (:timestamp-ms opts) "-" my-pid))))]
-    (rt-adapter/acquire-serve-lock!
+    (driver/acquire-serve-lock!
      state-dir
      (merge {:current-pid my-pid :token tok :pid-alive-fn pid-alive? :duplicate-error "duplicate-instance"} opts)
      (assoc base-node-lock-io
@@ -344,9 +305,9 @@
             :write-exclusive! write-lock-exclusive!))))
 
 (defn release-node-serve-lock!
-  "Shared Node.js `serve.lock` release delegating to `rt-adapter/release-serve-lock!`."
+  "Shared Node.js `serve.lock` release delegating to `driver/release-serve-lock!`."
   [state-dir expected-pid expected-token]
-  (rt-adapter/release-serve-lock!
+  (driver/release-serve-lock!
    state-dir expected-pid expected-token
    (assoc base-node-lock-io :read-edn read-edn-file)))
 
@@ -364,12 +325,12 @@
           (contains? opts :trusted-root-manifest) {:source :config :manifest (:trusted-root-manifest opts)}
           (schema/non-blank-str? explicit-path) {:source :override :manifest (read-edn-file explicit-path)}
           (.existsSync ^js node-fs "resources/trusted-root-anchors.edn") {:source :disk :manifest (read-edn-file "resources/trusted-root-anchors.edn")}
-          :else (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+          :else (let [ext (witness/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)]
                   {:source :bundled :manifest (when (:ok? ext) (:manifest ext))}))
         ev (aget env "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")
         exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (schema/non-blank-str? ev) ev))
         allow-ovr? (boolean (or (:allow-unpinned-override? opts) (= "1" (aget env "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
-        res (state-root/verify-boot-trusted-root
+        res (witness/verify-boot-trusted-root
              manifest
              (cond-> {:source source :has-lkg? has-lkg? :allow-unpinned-override? allow-ovr?}
                exp-dig (assoc :expected-digest exp-dig)
@@ -424,13 +385,13 @@
           (.then
            (fn [_]
              (let [staged-str (try (.readFileSync ^js node-fs tmp-p "utf8") (catch :default _ nil))
-                   pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+                   pupd-res (witness/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
                (if-not (:ok? pupd-res)
                  (do (when on-trust-fail! (on-trust-fail! (or (:error pupd-res) :pupd1-trust-root-mismatch)))
                      (fail-hc!))
                  (.execFile ^js node-child-process
                             (.-execPath ^js js/process)
-                            (clj->js (rt-adapter/build-node-spawn-args (array-seq (.-execArgv ^js js/process)) tmp-p check-args))
+                            (clj->js (driver/build-node-spawn-args (array-seq (.-execArgv ^js js/process)) tmp-p check-args))
                             #js {:timeout check-timeout-ms}
                             (fn [err stdout stderr]
                               (if-not (check-ok-fn err stdout stderr)
@@ -469,7 +430,7 @@
                                          (-> (.unlink ^js node-fsp tmp-p) (.catch (fn [_] nil))))
                                        (when on-restore-lkg! (on-restore-lkg! eff)))})
         dispatch! (fn dispatch! [ev]
-                    (doseq [eff (driver/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
+                    (doseq [eff (driver/swap-transition! updater-atom #(app-rel/reduce-light-update-tick % ev))]
                       (driver/dispatch-updater-effect! eff upd-io dispatch!)))
         t0 (js/setTimeout #(dispatch! {:type :poll-tick}) (long (or initial-delay-ms 15000)))
         iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
@@ -479,3 +440,4 @@
       (when-let [rt (:retry-timer @stage-atom)]
         (js/clearTimeout rt)
         (swap! stage-atom assoc :retry-timer nil)))))
+

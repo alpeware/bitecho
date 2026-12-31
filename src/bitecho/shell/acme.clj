@@ -16,6 +16,7 @@
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.fressian :as fressian]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
@@ -286,12 +287,15 @@
          client (or (:http-client opts) (create-http-client))
          directory (fetch-directory client directory-url)
          initial-nonce (fetch-nonce client (get directory "newNonce"))
-         client-state (atom {:http-client client
-                             :account-priv (:private-key acc)
-                             :account-pub account-pub
-                             :kid nil
-                             :nonce initial-nonce
-                             :directory directory})
+         client-state (:state-atom
+                       (driver/create-driver
+                        {} nil nil
+                        {:root-extras {:http-client client
+                                       :account-priv (:private-key acc)
+                                       :account-pub account-pub
+                                       :kid nil
+                                       :nonce initial-nonce
+                                       :directory directory}}))
          acct-payload (cond-> {"termsOfServiceAgreed" true}
                         (:contact-email acme-cfg) (assoc "contact" [(:contact-email acme-cfg)]))
          acct-resp (acme-post! client-state (get directory "newAccount") acct-payload)
@@ -395,7 +399,7 @@
   ([config subnet-runtime tls-manager]
    (start-acme-loop! config subnet-runtime tls-manager {}))
   ([config subnet-runtime tls-manager opts]
-   (let [shell-atom (atom (core-infra/init-shell-state :acme-shell))
+   (let [shell-atom (:state-atom (driver/create-driver {} nil nil {:root-extras (core-infra/init-shell-state :acme-shell)}))
          _ (infra/apply-shell-event! shell-atom {:type :start})
          gen (:generation @shell-atom)
          running? (AtomicBoolean. true)

@@ -13,7 +13,7 @@
      isolated and recorded as counted `:diagnose` telemetry entries (Zero Silent Failures)."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.runtime :as runtime]
+            [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.string :as str]))
@@ -98,7 +98,7 @@
       (try
         (when-let [raw-bytes ((:load adapter) storage-key)]
           (let [decoded (fressian/decode-canonical raw-bytes)
-                san (runtime/sanitize-persist-durable decoded)]
+                san (kernel/sanitize-persist-durable decoded)]
             (if (:ok? san)
               (let [durable (:durable san)]
                 (when (seq (:voted-epochs durable))
@@ -131,7 +131,7 @@
           allow-mem? (boolean (:allow-memory-only? st))
           has-key? (schema/non-blank-str? storage-key)
           adapter (or (:persist-adapter st) (default-browser-storage-adapter))
-          san (runtime/sanitize-persist-durable (:durable fx))
+          san (kernel/sanitize-persist-durable (:durable fx))
           fail! #(when (fn? enqueue-events!)
                    (enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}]))]
       (cond
@@ -241,7 +241,7 @@
   ([opts]
    (->BrowserShell
     (atom (merge {:last-persist-meta nil :sent-stream-frames [] :cas {} :cas-order []
-                  :cas-ops [] :crypto-requests [] :http-requests [] :host-ops [] :timers [] :telemetry []}
+                  :cas-ops [] :crypto-requests [] :http-requests [] :host-ops [] :host-handles {} :timers [] :telemetry []}
                  (select-keys opts [:persist-adapter :key-provider :dsa-provider
                                     :on-cas :on-persist :on-timer :on-stream-send
                                     :on-http-request :on-host-control :on-telemetry])

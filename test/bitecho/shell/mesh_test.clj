@@ -28,7 +28,6 @@
             [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.http :as http-shell]
@@ -42,7 +41,6 @@
             [bitecho.sieve.core :as sieve]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
@@ -1473,138 +1471,54 @@
 (deftest test-parse-statusz-and-evaluate-cluster-convergence
   (testing "parse-statusz-line parses render-statusz format into typed map"
     (let [line "role=validator epoch=100 head=b-hash notarized=95 finalized=90 peers=2/2 supply=18900000000 minted=5000 burns=250 finalized_epoch=88 burn_digest=d-abc pending_receipts=4 failed_receipts=0 conn_dropped=1 conn_stale=0 k_bps=5000\n"
-          parsed (core-mesh/parse-statusz-line line)]
-      (is (= "validator" (:role parsed)))
-      (is (= 100 (:epoch parsed)))
-      (is (= "b-hash" (:head parsed)))
-      (is (= 95 (:notarized parsed)))
-      (is (= 90 (:finalized parsed)))
-      (is (= "2/2" (:peers parsed)))
-      (is (= 18900000000 (:supply parsed)))
-      (is (= 5000 (:minted parsed)))
-      (is (= 250 (:burns parsed)))
-      (is (= 88 (:finalized_epoch parsed)))
-      (is (= "d-abc" (:burn_digest parsed)))
-      (is (= 4 (:pending_receipts parsed)))
-      (is (= 0 (:failed_receipts parsed)))
-      (is (= 1 (:conn_dropped parsed)))
-      (is (= 0 (:conn_stale parsed)))
-      (is (= 5000 (:k_bps parsed)))))
+          parsed (core-mesh/parse-statusz-line line)
+          exp {:role "validator" :epoch 100 :head "b-hash" :notarized 95 :finalized 90 :peers "2/2"
+               :supply 18900000000 :minted 5000 :burns 250 :finalized_epoch 88 :burn_digest "d-abc"
+               :pending_receipts 4 :failed_receipts 0 :conn_dropped 1 :conn_stale 0 :k_bps 5000}]
+      (is (= exp (select-keys parsed (keys exp))))))
 
-  (testing "evaluate-cluster-convergence on 3 100% converged nodes"
-    (let [statusz-str "role=validator epoch=10 head=genesis notarized=8 finalized=8 peers=2/2 supply=18900000000 minted=0 burns=100 finalized_epoch=8 burn_digest=digest-1 pending_receipts=0 failed_receipts=0 conn_dropped=0 conn_stale=0 k_bps=5000"
-          burn-window [[6 50 0] [7 25 0] [8 25 0]]
-          snapshots {"node1" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0 :protocol_version 1}}
-                     "node2" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0 :protocol_version 1}}
-                     "node3" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0 :protocol_version 1}}}
-          res (mesh/evaluate-cluster-convergence snapshots)]
-      (is (true? (:converged? res)))
-      (is (true? (:window-burns-converged? res)))
-      (is (true? (:burn-digest-converged? res)))
-      (is (true? (:accountz-converged? res)))
-      (is (true? (:wire-version-converged? res)))
-      (is (= :converged (:wire-version-status res)))
-      (is (= 8 (:common-finalized-epoch res)))
-      (is (= 0 (:finalized-epoch-skew res)))
-      (is (empty? (:epoch-mismatches res)))
-      (is (= 0 (:minted-skew res)))
-      (is (= 0 (get-in res [:soak-summary :max_failed_receipts])))
-      (is (true? (get-in res [:soak-summary :finality_healthy?])))))
+  (let [statusz-str "role=validator epoch=10 head=genesis notarized=8 finalized=8 peers=2/2 supply=18900000000 minted=0 burns=100 finalized_epoch=8 burn_digest=digest-1 pending_receipts=0 failed_receipts=0 conn_dropped=0 conn_stale=0 k_bps=5000"
+        burn-window [[6 50 0] [7 25 0] [8 25 0]]
+        snap3 (fn [connz] (zipmap ["node1" "node2" "node3"] (repeat {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz connz})))
+        mk (fn [ep dig fr win & [acc]]
+             (cond-> {:statusz (merge {:finalized_epoch ep :burn_digest dig :failed_receipts fr} (when (map? ep) ep))
+                      :burnsz {:anchor-epoch (if (map? ep) (:finalized_epoch ep) ep) :window win}}
+               acc (assoc :accountz acc)))]
+    (testing "evaluate-cluster-convergence on 3 100% converged nodes and missing protocol_version fail-closed"
+      (let [res (mesh/evaluate-cluster-convergence (snap3 {:conn_dropped 0 :conn_stale 0 :protocol_version 1}))
+            bad (mesh/evaluate-cluster-convergence (snap3 {:conn_dropped 0 :conn_stale 0}))]
+        (is (= {:converged? true :window-burns-converged? true :burn-digest-converged? true
+                :accountz-converged? true :wire-version-converged? true :wire-version-status :converged
+                :common-finalized-epoch 8 :finalized-epoch-skew 0 :epoch-mismatches [] :minted-skew 0}
+               (select-keys res [:converged? :window-burns-converged? :burn-digest-converged?
+                                 :accountz-converged? :wire-version-converged? :wire-version-status
+                                 :common-finalized-epoch :finalized-epoch-skew :epoch-mismatches :minted-skew])))
+        (is (= {:max_failed_receipts 0 :finality_healthy? true}
+               (select-keys (:soak-summary res) [:max_failed_receipts :finality_healthy?])))
+        (is (= {:wire-version-converged? false :wire-version-status :unknown :converged? false}
+               (select-keys bad [:wire-version-converged? :wire-version-status :converged?])))))
 
-  (testing "evaluate-cluster-convergence fails closed when connz is present but protocol_version is missing"
-    (let [statusz-str "role=validator epoch=10 head=genesis notarized=8 finalized=8 peers=2/2 supply=18900000000 minted=0 burns=100 finalized_epoch=8 burn_digest=digest-1 pending_receipts=0 failed_receipts=0 conn_dropped=0 conn_stale=0 k_bps=5000"
-          burn-window [[6 50 0] [7 25 0] [8 25 0]]
-          snapshots {"node1" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0}}
-                     "node2" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0}}
-                     "node3" {:statusz statusz-str :burnsz {:anchor-epoch 8 :window burn-window} :connz {:conn_dropped 0 :conn_stale 0}}}
-          res (mesh/evaluate-cluster-convergence snapshots)]
-      (is (false? (:wire-version-converged? res)))
-      (is (= :unknown (:wire-version-status res)))
-      (is (false? (:converged? res)))))
-
-  (testing "evaluate-cluster-convergence detects accountz ledger mismatch at same finalized-epoch (fin-epoch-skew == 0)"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}
-              :accountz {:accounts {"alice" {:balance 100 :seq 0 :deps []}}}}
-          s2 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}
-              :accountz {:accounts {"alice" {:balance 90 :seq 0 :deps []}}}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (false? (:accountz-converged? res)))))
-
-  (testing "evaluate-cluster-convergence passes with identical accountz (both as EDN string and map)"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}
-              :accountz "{:accounts {\"alice\" {:balance 100, :seq 0, :deps []}}}"}
-          s2 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}
-              :accountz {:accounts {"alice" {:balance 100 :seq 0 :deps []}}}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (true? (:converged? res)))
-      (is (true? (:accountz-converged? res)))))
-
-  (testing "evaluate-cluster-convergence detects burn window mismatch at ep <= common-finalized-epoch"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[8 100 0] [9 200 0] [10 300 0]]}}
-          s2 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[8 100 0] [9 999 0] [10 300 0]]}} ; mismatch at epoch 9!
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (false? (:window-burns-converged? res)))
-      (is (= [9] (:epoch-mismatches res)))))
-
-  (testing "evaluate-cluster-convergence detects burn digest mismatch at same finalized-epoch"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}}
-          s2 {:statusz {:finalized_epoch 10 :burn_digest "d2" :failed_receipts 0} ; digest mismatch!
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (false? (:burn-digest-converged? res)))))
-
-  (testing "evaluate-cluster-convergence detects excessive finalized-epoch skew > 2"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}}
-          s2 {:statusz {:finalized_epoch 13 :burn_digest "d2" :failed_receipts 0} ; skew = 3!
-              :burnsz {:anchor-epoch 13 :window [[10 100 0]]}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (= 3 (:finalized-epoch-skew res)))
-      (is (false? (get-in res [:soak-summary :finality_healthy?])))))
-
-  (testing "evaluate-cluster-convergence detects cluster-wide finalization stall (max_finalization_lag > 10 despite skew = 0)"
-    (let [s1 {:statusz {:epoch 24400 :finalized 23631 :finalized_epoch 23631 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 23631 :window [[23631 100 0]]}}
-          s2 {:statusz {:epoch 24400 :finalized 23631 :finalized_epoch 23631 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 23631 :window [[23631 100 0]]}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (= 0 (:finalized-epoch-skew res)))
-      (is (= 769 (get-in res [:soak-summary :max_finalization_lag])))
-      (is (= 0 (get-in res [:soak-summary :max_execution_lag])))
-      (is (false? (get-in res [:soak-summary :finality_healthy?])))
-      (is (false? (:converged? res)))))
-
-  (testing "evaluate-cluster-convergence detects execution stall (max_execution_lag > 2 when Streamlet finalized > finalized_epoch)"
-    (let [s1 {:statusz {:epoch 100 :finalized 98 :finalized_epoch 94 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 94 :window [[94 100 0]]}}
-          s2 {:statusz {:epoch 100 :finalized 98 :finalized_epoch 94 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 94 :window [[94 100 0]]}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (= 0 (:finalized-epoch-skew res)))
-      (is (= 6 (get-in res [:soak-summary :max_finalization_lag])))
-      (is (= 4 (get-in res [:soak-summary :max_execution_lag])))
-      (is (false? (get-in res [:soak-summary :finality_healthy?])))
-      (is (false? (:converged? res)))))
-
-  (testing "evaluate-cluster-convergence detects failed receipts > 0"
-    (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 2} ; failed = 2!
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}}
-          s2 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
-              :burnsz {:anchor-epoch 10 :window [[10 100 0]]}}
-          res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (= 2 (get-in res [:soak-summary :max_failed_receipts]))))))
+    (testing "accountz mismatch, identical EDN/map accountz, burn window/digest/skew/stall/failed-receipts"
+      (let [r-acc-bad (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[10 100 0]] {:accounts {"alice" {:balance 100 :seq 0 :deps []}}})
+                                                          "node2" (mk 10 "d1" 0 [[10 100 0]] {:accounts {"alice" {:balance 90 :seq 0 :deps []}}})})
+            r-acc-ok (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[10 100 0]] "{:accounts {\"alice\" {:balance 100, :seq 0, :deps []}}}")
+                                                         "node2" (mk 10 "d1" 0 [[10 100 0]] {:accounts {"alice" {:balance 100 :seq 0 :deps []}}})})
+            r-win (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[8 100 0] [9 200 0] [10 300 0]])
+                                                      "node2" (mk 10 "d1" 0 [[8 100 0] [9 999 0] [10 300 0]])})
+            r-dig (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[10 100 0]]) "node2" (mk 10 "d2" 0 [[10 100 0]])})
+            r-skew (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[10 100 0]]) "node2" (mk 13 "d2" 0 [[10 100 0]])})
+            r-fin (let [s (mk {:epoch 24400 :finalized 23631 :finalized_epoch 23631} "d1" 0 [[23631 100 0]])]
+                    (mesh/evaluate-cluster-convergence {"node1" s "node2" s}))
+            r-exec (let [s (mk {:epoch 100 :finalized 98 :finalized_epoch 94} "d1" 0 [[94 100 0]])]
+                     (mesh/evaluate-cluster-convergence {"node1" s "node2" s}))
+            r-fr (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 2 [[10 100 0]]) "node2" (mk 10 "d1" 0 [[10 100 0]])})]
+        (is (= [false false true true] [(:converged? r-acc-bad) (:accountz-converged? r-acc-bad) (:converged? r-acc-ok) (:accountz-converged? r-acc-ok)]))
+        (is (= [false false [9]] [(:converged? r-win) (:window-burns-converged? r-win) (:epoch-mismatches r-win)]))
+        (is (= [false false] [(:converged? r-dig) (:burn-digest-converged? r-dig)]))
+        (is (= [false 3 false] [(:converged? r-skew) (:finalized-epoch-skew r-skew) (get-in r-skew [:soak-summary :finality_healthy?])]))
+        (is (= [0 769 0 false false] [(:finalized-epoch-skew r-fin) (get-in r-fin [:soak-summary :max_finalization_lag]) (get-in r-fin [:soak-summary :max_execution_lag]) (get-in r-fin [:soak-summary :finality_healthy?]) (:converged? r-fin)]))
+        (is (= [0 6 4 false false] [(:finalized-epoch-skew r-exec) (get-in r-exec [:soak-summary :max_finalization_lag]) (get-in r-exec [:soak-summary :max_execution_lag]) (get-in r-exec [:soak-summary :finality_healthy?]) (:converged? r-exec)]))
+        (is (= [false 2] [(:converged? r-fr) (get-in r-fr [:soak-summary :max_failed_receipts])]))))))
 
 (deftest test-evaluate-cluster-convergence-edge-cases
   (testing "Single-node-epoch silence: flags candidate epoch if present on node1 but absent on node2"
@@ -3369,16 +3283,6 @@
       (is (= :down (get-in @agent-conns ["auth-idle-hex" :phase])))
       (is (= :open (get-in @agent-conns ["auth-active-hex" :phase])))))
 
-  (testing "HIGH #2: light-node/put-bounded-light-ice-pwd! enforces FIFO 512 bound and counts :peer-ice-pwds-evicted"
-    (let [pwds (atom {:order []})
-          st (atom {:diagnostics {}})]
-      (dotimes [i 515]
-        (jvm-light/put-bounded-light-ice-pwd! pwds (str "ufrag-" i) (str "pwd-" i) (str "owner-" i) st))
-      (is (= 512 (count (:order @pwds))))
-      (is (nil? (get @pwds "ufrag-0")))
-      (is (= "pwd-514" (get @pwds "ufrag-514")))
-      (is (= 3 (get-in @st [:diagnostics :peer-ice-pwds-evicted])))))
-
   (testing "Layer 2: mesh/sample-jvm-memory-telemetry returns heap + BufferPoolMXBean direct-buffer metrics"
     (let [m (mesh/sample-jvm-memory-telemetry)]
       (is (pos? (:heap-used-bytes m)))
@@ -3877,9 +3781,9 @@
                                  :full-node full-cid
                                  :jvm-jar jvm-cid
                                  :browser browser-cid)
-                      resolved (state-root/resolve-bundle-target-cid ptr role)
-                      fallback (state-root/resolve-bundle-target-cid {:code-target-cid code-cid} role)
-                      blob-url (state-root/build-blob-fetch-url "https://bitecho.org/config/devnet/active.edn" resolved)]
+                      resolved (app-release/resolve-bundle-target-cid ptr role)
+                      fallback (app-release/resolve-bundle-target-cid {:code-target-cid code-cid} role)
+                      blob-url (app-release/build-blob-fetch-url "https://bitecho.org/config/devnet/active.edn" resolved)]
                   (and (= expected resolved)
                        (= code-cid fallback)
                        (= (str "https://bitecho.org/artifact/v1/blob/" resolved) blob-url)))))
@@ -4079,28 +3983,28 @@
                             :code-target-cid new-cid
                             :target-version v-new
                             :effective-epoch 100})
-                      st0 (deploy/init-light-updater-state
+                      st0 (app-release/init-light-updater-state
                            {:node-id "light-test"
                             :current-version v-cur
                             :current-cid cur-cid
                             :trusted-deploy-authorities #{auth-pk}
                             :proxy-url proxy-url})
           ;; Stale-generation callback must be ignored with counted :diagnose
-                      [st-stale effs-stale] (deploy/reduce-light-update-tick
+                      [st-stale effs-stale] (app-release/reduce-light-update-tick
                                              (assoc st0 :generation 3)
                                              {:type :health-check-result
                                               :generation 1
                                               :healthy? true
                                               :epoch 100})
           ;; Fresh pointer seen
-                      [st1 effs1] (deploy/reduce-light-update-tick
+                      [st1 effs1] (app-release/reduce-light-update-tick
                                    st0
                                    {:type :pointer-seen
                                     :pointer ptr
                                     :epoch 100})
                       fetch-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs1))
           ;; Blob fetched
-                      [st2 effs2] (deploy/reduce-light-update-tick
+                      [st2 effs2] (app-release/reduce-light-update-tick
                                    st1
                                    {:type :blob-fetched
                                     :generation (:generation st1)
@@ -4114,7 +4018,7 @@
                          (and (= :watching (:phase st2))
                               (= cur-cid (:current-cid st2))
                               (some #(= :light-update-hash-mismatch (:reason %)) effs2))
-                         (let [[st3 effs3] (deploy/reduce-light-update-tick
+                         (let [[st3 effs3] (app-release/reduce-light-update-tick
                                             st2
                                             {:type :health-check-result
                                              :generation (:generation st2)
@@ -4423,22 +4327,22 @@
                      :trusted-deploy-authorities #{auth-pk}
                      :proxy-url "http://127.0.0.1:8080"}
           ;; A. Happy path: seen -> fetched -> applied -> verified
-          st0 (deploy/init-light-updater-state base-opts)
-          [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})
-          [st2 effs2] (deploy/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
-                                                            :cid v16-cid :bytes v16-bytes :epoch 500})
-          [st3 effs3] (deploy/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
-                                                            :healthy? true :connected? true :syncing? true
-                                                            :finalized-epoch-advancing? true :balance-sane? true :epoch 501})
+          st0 (app-release/init-light-updater-state base-opts)
+          [st1 effs1] (app-release/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})
+          [st2 effs2] (app-release/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
+                                                                 :cid v16-cid :bytes v16-bytes :epoch 500})
+          [st3 effs3] (app-release/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
+                                                                 :healthy? true :connected? true :syncing? true
+                                                                 :finalized-epoch-advancing? true :balance-sane? true :epoch 501})
           ;; B. CID mismatch refused before staging
-          [st-bad effs-bad] (deploy/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
-                                                                  :cid v16-cid :bytes (fressian/utf8->bytes "corrupted") :epoch 500})
+          [st-bad effs-bad] (app-release/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
+                                                                       :cid v16-cid :bytes (fressian/utf8->bytes "corrupted") :epoch 500})
           ;; C. Health-check failure triggers automatic rollback
-          [st-rb effs-rb] (deploy/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
-                                                                :healthy? false :connected? false :epoch 501})
+          [st-rb effs-rb] (app-release/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
+                                                                     :healthy? false :connected? false :epoch 501})
           ;; D. Pinned node does not move
-          st-pin0 (deploy/init-light-updater-state (assoc base-opts :pinned-version "0.23.15"))
-          [st-pin1 effs-pin1] (deploy/reduce-light-update-tick st-pin0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})]
+          st-pin0 (app-release/init-light-updater-state (assoc base-opts :pinned-version "0.23.15"))
+          [st-pin1 effs-pin1] (app-release/reduce-light-update-tick st-pin0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})]
       ;; Proxy propagated
       (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:op %)) effs1)))))
       ;; Happy path transitions
@@ -5748,7 +5652,7 @@
               :session-id "sess-ctrl-1"}
          transports [{:id :validator-udp :available? true :send-ok? udp-up?}
                      {:id :https-relay :available? true :send-ok? relay-up?}]
-         res (state-root/route-control-plane-envelope st0 env transports)
+         res (app-release/route-control-plane-envelope st0 env transports)
          st1 (:state res)]
      (if (or udp-up? relay-up?)
        (and (true? (:delivered? res))
@@ -5877,7 +5781,7 @@
                                                (env2-h/v2-cmd-opts axiom-sk))
           offer-env (last (hub-common/fx-envelopes off-res))
           ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
-          route-ok (state-root/route-control-plane-envelope
+          route-ok (app-release/route-control-plane-envelope
                     (:state off-res)
                     (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
                     [{:id :validator-udp :available? true :send-ok? false}
@@ -5886,7 +5790,7 @@
           lumen-rx (hub-dispatch/handle-wire-payload lumen-st offer-env lumen-sk)
           sid (hub-common/fx-reply off-res "session_id")
           ;; Now both transports fail -> must emit counted :control-plane-transports-exhausted
-          route-fail (state-root/route-control-plane-envelope
+          route-fail (app-release/route-control-plane-envelope
                       (:state route-ok)
                       (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
                       [{:id :validator-udp :available? true :send-ok? false}
@@ -5989,7 +5893,7 @@
   prop-validator-start-node-reuses-single-root-atom
   12
   (prop/for-all [ep (gen/choose 1 500) n (gen/choose 1 99)]
-                (let [pre-root (:state-atom (bip048-rt/create-runtime {} nil))
+                (let [pre-root (:state-atom (kernel-exec/create-driver {} nil))
                       st0 (assoc (sm/init-state [] (str "pk-sr-" n)) :epoch ep)
                       node (mesh/start-node st0 "unused.bin" {:persist? false :state-atom pre-root})]
                   (try

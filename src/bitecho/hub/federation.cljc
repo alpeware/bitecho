@@ -180,32 +180,6 @@
   "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
   boot-codec/verify-bootstrap-descriptor)
 
-(defn- parse-single-node-txt-block-pure
-  "Extracts a validator node map from a text block starting with 'Node: <id>' in pure .cljc."
-  [block-str]
-  (let [id-match (re-find #"(?i)Node:\s*([a-zA-Z0-9_\-]+)" block-str)
-        node-id (when id-match (keyword (second id-match)))
-        cluster-match (re-find #"(?i)Cluster Address:\s*([^\s:]+):([0-9]+)" block-str)
-        agent-match (re-find #"(?i)Agent Ingress:\s*([^\s:]+):([0-9]+)" block-str)
-        agent-tcp-match (re-find #"(?i)Agent TCP Ingress:\s*([^\s:]+):([0-9]+)" block-str)
-        agent-proxy-match (re-find #"(?i)Agent HTTPS/Proxy Ingress:\s*([^\s:]+):([0-9]+)" block-str)
-        pubkey-match (re-find #"(?i)Ed25519 Pubkey:\s*([0-9a-fA-F]+)" block-str)
-        fp-match (re-find #"(?i)DTLS Fingerprint:\s*([0-9a-fA-F:]+)" block-str)
-        ice-match (re-find #"(?i)ICE Credentials:\s*ufrag=([^\s]+)\s+pwd=([^\s]+)" block-str)]
-    (when node-id
-      [node-id
-       (cond-> {:node-id (name node-id)
-                :ip (when cluster-match (nth cluster-match 1))
-                :port (when cluster-match (common/parse-long-safe (nth cluster-match 2) 9000))
-                :agent-port (when agent-match (common/parse-long-safe (nth agent-match 2) 9001))
-                :pubkey (when pubkey-match (str/lower-case (second pubkey-match)))
-                :fingerprint (when fp-match (str/upper-case (second fp-match)))
-                :ice-ufrag (when ice-match (nth ice-match 1))
-                :ice-pwd (when ice-match (nth ice-match 2))}
-         agent-tcp-match (assoc :agent-tcp-port (common/parse-long-safe (nth agent-tcp-match 2) 9002))
-         agent-proxy-match (assoc :ingress-host (nth agent-proxy-match 1)
-                                  :ingress-port (common/parse-long-safe (nth agent-proxy-match 2) 443)))])))
-
 (defn format-bootstrap-txt-pure
   "Renders a bootstrap descriptor map into canonical bootstrap.txt string format in pure .cljc."
   [desc]
@@ -221,6 +195,7 @@
                        (:treasury-pubkey desc) (conj (str "Treasury Public Key: " (:treasury-pubkey desc)))
                        (:custody-pubkey desc) (conj (str "Custody Public Key: " (:custody-pubkey desc)))
                        (:directory-pubkey desc) (conj (str "Directory Authority Public Key: " (:directory-pubkey desc)))
+                       (:relay-url desc) (conj (str "Relay URL: " (:relay-url desc)))
                        (contains? desc :economy-enabled?) (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc))))
                        (:burn-floor desc) (conj (str "Burn Floor: " (:burn-floor desc)))
                        (:min-signaling-burn desc) (conj (str "Min Signaling Burn: " (:min-signaling-burn desc))))
@@ -254,7 +229,7 @@
                 (catch #?(:clj Exception :cljs :default) _ nil))
               (let [lines (str/split-lines trimmed)
                     node-blocks (rest (str/split trimmed #"(?im)(?=^Node:\s*)"))
-                    nodes-map (into {} (keep parse-single-node-txt-block-pure node-blocks))]
+                    nodes-map (into {} (keep boot-codec/parse-single-node-txt-block node-blocks))]
                 (reduce (fn [acc line]
                           (let [t (str/trim line)]
                             (cond

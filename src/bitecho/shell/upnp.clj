@@ -7,7 +7,7 @@
      emitting counted `:diagnose` effects on timeout, CGNAT, or SOAP faults (Rule 5)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.schema :as schema]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.driver :as driver]
             [clojure.string :as str]
             [clojure.xml :as xml])
   (:import [java.io ByteArrayInputStream]
@@ -532,31 +532,29 @@
    (let [interval-ms (long (or (:renew-interval-ms opts) (:renew-interval-ms config) 300000))
          diagnose-fn (or (:diagnose-fn opts) (fn [_] nil))
          renew-fn (or (:renew-fn opts) (fn [] (ensure-ingress-port-mappings! (merge config opts))))
-         lease-root-atom (atom {:stopped? false :last-result nil})
-         stopped? (server-shared/make-atom-cursor lease-root-atom [:stopped?])
-         last-result (server-shared/make-atom-cursor lease-root-atom [:last-result])
+         lease-root-atom (:state-atom (driver/create-driver {} nil nil {:root-extras {:stopped? false :last-result nil}}))
          thread (Thread.
                  (fn []
-                   (while (not @stopped?)
+                   (while (not (:stopped? @lease-root-atom))
                      (try
                        (Thread/sleep interval-ms)
-                       (when (not @stopped?)
+                       (when (not (:stopped? @lease-root-atom))
                          (let [res (try (renew-fn) (catch Exception e {:ok? false :error (.getMessage e) :effects [{:fx/type :fx/diagnose :reason :upnp-renew-exception :message (.getMessage e)}]}))]
-                           (reset! last-result res)
+                           (swap! lease-root-atom assoc :last-result res)
                            (doseq [eff (:effects res)]
                              (try (diagnose-fn eff) (catch Exception _ nil)))))
                        (catch InterruptedException _
-                         (reset! stopped? true))
+                         (swap! lease-root-atom assoc :stopped? true))
                        (catch Exception e
                          (try (diagnose-fn {:fx/type :fx/diagnose :reason :upnp-renewal-loop-error :message (.getMessage e)}) (catch Exception _ nil))))))
                  "bitecho-upnp-renewal-loop")]
      (.setDaemon thread true)
      (.start thread)
-     {:running? (fn [] (and (not @stopped?) (.isAlive thread)))
-      :last-result (fn [] @last-result)
+     {:running? (fn [] (and (not (:stopped? @lease-root-atom)) (.isAlive thread)))
+      :last-result (fn [] (:last-result @lease-root-atom))
       :renew-fn renew-fn
       :stop! (fn []
-               (when (compare-and-set! stopped? false true)
+               (when (driver/swap-transition! lease-root-atom #(if (:stopped? %) [% false] [(assoc % :stopped? true) true]))
                  (.interrupt thread)))})))
 
 (defn stop-upnp-renewal-loop!

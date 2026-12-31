@@ -12,7 +12,6 @@
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as sroot]
             [clojure.string :as str]))
 
 (def default-datalog-limits
@@ -301,7 +300,7 @@
         {:ok? false :error :mode-b-witness-pin-sunset-expired}
 
         (canonical-anchors? anchors)
-        (let [res (sroot/verify-trusted-root-manifest
+        (let [res (witness/verify-trusted-root-manifest
                    anchors
                    {:expected-digest expected-trust-root-digest
                     :active-generation release-generation
@@ -408,7 +407,7 @@
                           :elapsed-days-since-pin elapsed-days-since-pin
                           :elapsed-epochs-since-pin elapsed-epochs-since-pin
                           :wave1b-descriptor-active? has-w1b-chain?})
-            floor-res (sroot/check-floor-release-generation floors active-gen {:lkg-recovery? false})
+            floor-res (witness/check-floor-release-generation floors active-gen {:lkg-recovery? false})
             act-epoch (when (and (map? witness-election-params)
                                  (integer? (:wave1b-election-activation-epoch witness-election-params)))
                         (long (:wave1b-election-activation-epoch witness-election-params)))]

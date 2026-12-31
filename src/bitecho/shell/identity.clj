@@ -9,7 +9,7 @@
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
-            [bitecho.shell.runtime-adapter :as id-shared]
+            [bitecho.shell.driver :as driver]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.dtls :as dtls])
@@ -277,9 +277,9 @@
    `:live-mldsa65-atom` and `:live-kem-keys-atom` (Wave 22A: 10 -> 1 atom)."
   ([] (make-live-pqc-atoms nil nil))
   ([mldsa-val kem-val]
-   (let [root (atom {:mldsa65 mldsa-val :kem-keys kem-val})]
-     {:live-mldsa65-atom (id-shared/make-atom-cursor root [:mldsa65])
-      :live-kem-keys-atom (id-shared/make-atom-cursor root [:kem-keys])})))
+   (let [root (:state-atom (driver/create-driver {} nil nil {:root-extras {:mldsa65 mldsa-val :kem-keys kem-val}}))]
+     {:live-mldsa65-atom (driver/make-atom-cursor root [:mldsa65])
+      :live-kem-keys-atom (driver/make-atom-cursor root [:kem-keys])})))
 
 (defn- build-jvm-kp-identity-result
   [node-id provider tier kp-map fp ice-creds cert-data diagnostics pqc-live kem-live extra]
@@ -341,7 +341,7 @@
               :ok? false :diagnostics (into (vec diagnostics) (:diagnostics plan)))
 
        (= :ephemeral-memory (:mode plan))
-       (let [eph (id-shared/generate-ephemeral-pqc-and-kem)]
+       (let [eph (kp/generate-ephemeral-pqc-and-kem)]
          (if-not (:ok? eph)
            {:ok? false :error (:error eph) :diagnostics (into (vec diagnostics) (:diagnostics eph))}
            (:res (mk-fresh :ephemeral-memory eph {:ephemeral-keystore? true :mldsa65-keypair (:mldsa65-keypair eph)}))))
@@ -349,7 +349,7 @@
        (= :unlock-encrypted (:mode plan))
        (let [_ (.mkdirs identity-dir)
              ks-map (try (fressian/read-edn-bounded (slurp enc-file)) (catch Exception _ nil))
-             res (id-shared/unlock-encrypted-keystore-map ks-map passphrase)]
+             res (kp/unlock-encrypted-keystore-map ks-map passphrase)]
          (if-not (:ok? res)
            {:ok? false :error :keystore-unlock-failed
             :diagnostics (conj (vec diagnostics) {:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail (:detail res)})}
@@ -391,7 +391,7 @@
 
        :else
        (let [_ (.mkdirs identity-dir)
-             fresh (id-shared/generate-ephemeral-pqc-and-kem)]
+             fresh (kp/generate-ephemeral-pqc-and-kem)]
          (if-not (:ok? fresh)
            {:ok? false :error (:error fresh) :diagnostics (into (vec diagnostics) (:diagnostics fresh))}
            (let [{:keys [seed provider cert-data fp ice-creds res]} (mk-fresh :encrypted-keystore-0600 fresh nil)

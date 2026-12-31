@@ -3,13 +3,14 @@
    pointer resolver, detached 2-of-3 quorum signatures, generalized SHA-384 SRI,
    strict `/app/*` CSP + COOP/COEP headers, LKG retention pin, and monotonic
    rollback dry-run (Rules 1, 2, 4, 5, 6). Runs on both JVM and CLJS Node.js."
-  (:require [bitecho.config.flags :as flags]
+  (:require [bitecho.cap.witness :as witness]
+            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
-            [bitecho.state.root :as sroot]
             [bitecho.storage.app-release :as ar]
             [bitecho.storage.chunk-constants :as cc]
             [clojure.string :as str]
@@ -660,28 +661,28 @@
                 :max-epochs 100000
                 :blocks-wave1b-without-permissionless-election? true}
                :trusted-dac-anchors []}
-         digest (sroot/trusted-root-manifest-digest base)]
+         digest (witness/trusted-root-manifest-digest base)]
      (assoc base :manifest/sha256 digest))))
 
 (deftest s-bip050-r5-trusted-root-manifest-and-pupd1-guard-test
   (testing "verify-trusted-root-manifest enforces digest match, 3 distinct non-commercial operators, and whichever-first sunset"
     (let [m (valid-sample-manifest 1)
-          ok-res (sroot/verify-trusted-root-manifest m {:expected-digest (:manifest/sha256 m)
-                                                        :commercial-operators #{"corp-indexer-1"}})
-          bad-digest (sroot/verify-trusted-root-manifest (assoc m :release-generation 99)
-                                                         {:expected-digest (:manifest/sha256 m)})
-          nil-res (sroot/verify-trusted-root-manifest nil {:expected-digest (:manifest/sha256 m)})
+          ok-res (witness/verify-trusted-root-manifest m {:expected-digest (:manifest/sha256 m)
+                                                          :commercial-operators #{"corp-indexer-1"}})
+          bad-digest (witness/verify-trusted-root-manifest (assoc m :release-generation 99)
+                                                           {:expected-digest (:manifest/sha256 m)})
+          nil-res (witness/verify-trusted-root-manifest nil {:expected-digest (:manifest/sha256 m)})
           colliding-op (-> m
                            (assoc-in [:trusted-witness-committee :members 1 :witness/operator-id]
                                      "op-independent-university-node-a"))
-          colliding-res (sroot/verify-trusted-root-manifest
-                         (assoc colliding-op :manifest/sha256 (sroot/trusted-root-manifest-digest colliding-op))
+          colliding-res (witness/verify-trusted-root-manifest
+                         (assoc colliding-op :manifest/sha256 (witness/trusted-root-manifest-digest colliding-op))
                          {})
           commercial-op (-> m
                             (assoc-in [:trusted-witness-committee :members 2 :witness/operator-id]
                                       "corp-indexer-1"))
-          commercial-res (sroot/verify-trusted-root-manifest
-                          (assoc commercial-op :manifest/sha256 (sroot/trusted-root-manifest-digest commercial-op))
+          commercial-res (witness/verify-trusted-root-manifest
+                          (assoc commercial-op :manifest/sha256 (witness/trusted-root-manifest-digest commercial-op))
                           {:commercial-operators #{"corp-indexer-1"}})]
       (is (true? (:ok? ok-res)))
       (is (= (:manifest/sha256 m) (:digest ok-res)))
@@ -698,17 +699,17 @@
   (testing "Prism L1: verify-pupd1-trust-root-update rejects digest mismatch or :release-generation regression with :pupd1-trust-root-mismatch"
     (let [cur (valid-sample-manifest 5)
           next-ok (valid-sample-manifest 6)
-          ok-upd (sroot/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)})
-          bad-dig (sroot/verify-pupd1-trust-root-update cur (assoc next-ok :release-generation 7)
-                                                        {:expected-digest (:manifest/sha256 next-ok)})
+          ok-upd (witness/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)})
+          bad-dig (witness/verify-pupd1-trust-root-update cur (assoc next-ok :release-generation 7)
+                                                          {:expected-digest (:manifest/sha256 next-ok)})
           regressed (valid-sample-manifest 4)
-          bad-gen (sroot/verify-pupd1-trust-root-update cur regressed {:expected-digest (:manifest/sha256 regressed)})
-          sunset-days (sroot/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)
-                                                                         :elapsed-days-since-pin 91
-                                                                         :elapsed-epochs-since-pin 5000})
-          sunset-ep (sroot/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)
-                                                                       :elapsed-days-since-pin 12
-                                                                       :elapsed-epochs-since-pin 100001})]
+          bad-gen (witness/verify-pupd1-trust-root-update cur regressed {:expected-digest (:manifest/sha256 regressed)})
+          sunset-days (witness/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)
+                                                                           :elapsed-days-since-pin 91
+                                                                           :elapsed-epochs-since-pin 5000})
+          sunset-ep (witness/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)
+                                                                         :elapsed-days-since-pin 12
+                                                                         :elapsed-epochs-since-pin 100001})]
       (is (true? (:ok? ok-upd)))
       (is (= 6 (:release-generation ok-upd)))
       (is (false? (:ok? bad-dig)))
@@ -736,7 +737,7 @@
                        :floor-epoch floor-ep
                        :pointer-floor floor-ep
                        :known-head-floors {["s/1" "p/a"] {:seq 9 :leader-term 2 :floor-epoch floor-ep}}})
-                 res (sroot/check-floor-release-generation
+                 res (witness/check-floor-release-generation
                       pf
                       active-gen
                       {:lkg-recovery? lkg-flag?
@@ -785,15 +786,15 @@
 
   (testing "Prism L2: marker recovery fails closed without verified validator QC or 0600+fsync marker hygiene"
     (let [pf {:release-generation 9 :floor-epoch 400 :pointer-floor 400 :known-head-floors {}}
-          no-qc (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true :marker-mode "0600" :marker-fsynced? true})
-          bad-mode (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
-                                                               :marker-mode "0644"
-                                                               :marker-fsynced? true
-                                                               :chain-state-qc {:verified? true :finalized-epoch 500}})
-          no-fsync (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
-                                                               :marker-mode "0600"
-                                                               :marker-fsynced? false
-                                                               :chain-state-qc {:verified? true :finalized-epoch 500}})]
+          no-qc (witness/check-floor-release-generation pf 5 {:lkg-recovery? true :marker-mode "0600" :marker-fsynced? true})
+          bad-mode (witness/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                                 :marker-mode "0644"
+                                                                 :marker-fsynced? true
+                                                                 :chain-state-qc {:verified? true :finalized-epoch 500}})
+          no-fsync (witness/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                                 :marker-mode "0600"
+                                                                 :marker-fsynced? false
+                                                                 :chain-state-qc {:verified? true :finalized-epoch 500}})]
       (is (false? (:ok? no-qc)))
       (is (= :mode-b-lkg-recovery-qc-missing (:error no-qc)))
       (is (false? (:ok? bad-mode)))
@@ -809,23 +810,23 @@
             req-count (gen/choose 1 10)]
            (let [outcome (reduce
                           (fn [{:keys [tracker ok-cnt rej-cnt]} i]
-                            (let [r (sroot/plan-mode-b-floor-reseed tracker "peer-a" (+ base-ms (* i 1000)) 3)]
+                            (let [r (witness/plan-mode-b-floor-reseed tracker "peer-a" (+ base-ms (* i 1000)) 3)]
                               (if (:ok? r)
                                 {:tracker (:tracker r) :ok-cnt (inc ok-cnt) :rej-cnt rej-cnt}
                                 {:tracker (:tracker r) :ok-cnt ok-cnt :rej-cnt (inc rej-cnt)})))
                           {:tracker {} :ok-cnt 0 :rej-cnt 0}
                           (range req-count))
-                 after-expiry (sroot/plan-mode-b-floor-reseed (:tracker outcome) "peer-a" (+ base-ms 70000) 3)]
+                 after-expiry (witness/plan-mode-b-floor-reseed (:tracker outcome) "peer-a" (+ base-ms 70000) 3)]
              (and (= (min 4 req-count) (:ok-cnt outcome))
                   (= (max 0 (- req-count 4)) (:rej-cnt outcome))
                   (true? (:ok? after-expiry)))))
           tc-res (tc/quick-check 50 prop-fn)]
       (is (:pass? tc-res) (pr-str tc-res)))
-    (let [r1 (sroot/plan-mode-b-floor-reseed {} "peer-z" 1000 2)
-          r2 (sroot/plan-mode-b-floor-reseed (:tracker r1) "peer-z" 2000 2)
-          r3 (sroot/plan-mode-b-floor-reseed (:tracker r2) "peer-z" 3000 2)
-          r4 (sroot/plan-mode-b-floor-reseed (:tracker r3) "peer-z" 4000 2)
-          r5 (sroot/plan-mode-b-floor-reseed (:tracker r4) "peer-z" 5000 2)]
+    (let [r1 (witness/plan-mode-b-floor-reseed {} "peer-z" 1000 2)
+          r2 (witness/plan-mode-b-floor-reseed (:tracker r1) "peer-z" 2000 2)
+          r3 (witness/plan-mode-b-floor-reseed (:tracker r2) "peer-z" 3000 2)
+          r4 (witness/plan-mode-b-floor-reseed (:tracker r3) "peer-z" 4000 2)
+          r5 (witness/plan-mode-b-floor-reseed (:tracker r4) "peer-z" 5000 2)]
       (is (true? (:ok? r4)))
       (is (= :mode-b-floor-reseed (get-in r4 [:effects 0 :code])))
       (is (false? (:ok? r5)))
@@ -836,7 +837,7 @@
   (testing "forbidden-persistence-keys excludes datalog/in-flight/keybox/trust-root secrets while sanitize preserves durable :mode-b-floors"
     (doseq [k [:read-index :storage-read-cache :datalog :datalog-in-flight
                :archival-keyboxes :trusted-root-anchors :deks :unsealed-telemetry :witness-privkeys]]
-      (is (contains? sroot/forbidden-persistence-keys k)
+      (is (contains? kernel/forbidden-persistence-keys k)
           (str "Missing BIP-050 key in forbidden-persistence-keys: " k)))
     (let [sample {:mode-b-floors {:release-generation 1 :floor-epoch 42 :pointer-floor 42}
                   :datalog {:eavt #{:secret}}
@@ -847,7 +848,7 @@
                   :unsealed-telemetry ["sensitive"]
                   :witness-privkeys ["priv"]
                   :read-index {:big :map}}
-          cleaned (sroot/sanitize-state-root-for-persistence sample)]
+          cleaned (kernel/sanitize-state-root-for-persistence sample)]
       (is (= {:release-generation 1 :floor-epoch 42 :pointer-floor 42} (:mode-b-floors cleaned)))
       (doseq [forbidden [:datalog :datalog-in-flight :archival-keyboxes :trusted-root-anchors
                          :deks :unsealed-telemetry :witness-privkeys :read-index]]
@@ -870,14 +871,14 @@
 (deftest s-bip050-wave1a-hardening-l1-l2-l3-test
   (testing "Axiom L1: check-floor-release-generation fails closed on omitted/nil marker-mode or marker-fsynced?"
     (let [pf {:release-generation 9 :floor-epoch 400 :pointer-floor 400 :known-head-floors {}}
-          nil-mode (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
-                                                               :marker-mode nil
-                                                               :marker-fsynced? true
-                                                               :chain-state-qc {:verified? true :finalized-epoch 500}})
-          nil-fsync (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
-                                                                :marker-mode "0600"
-                                                                :marker-fsynced? nil
-                                                                :chain-state-qc {:verified? true :finalized-epoch 500}})]
+          nil-mode (witness/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                                 :marker-mode nil
+                                                                 :marker-fsynced? true
+                                                                 :chain-state-qc {:verified? true :finalized-epoch 500}})
+          nil-fsync (witness/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                                  :marker-mode "0600"
+                                                                  :marker-fsynced? nil
+                                                                  :chain-state-qc {:verified? true :finalized-epoch 500}})]
       (is (false? (:ok? nil-mode)))
       (is (= :lkg-recovery-marker-unhygienic (:error nil-mode)))
       (is (false? (:ok? nil-fsync)))
@@ -885,31 +886,31 @@
 
   (testing "Axiom L2: verify-trusted-root-manifest pins sunset <=90d/<=100k, threshold<=members, genesis committee & required :manifest/sha256"
     (let [m (valid-sample-manifest 1)
-          with-resign #(assoc % :manifest/sha256 (sroot/trusted-root-manifest-digest %))
+          with-resign #(assoc % :manifest/sha256 (witness/trusted-root-manifest-digest %))
           over-days (with-resign (assoc-in m [:witness-sunset :max-days] 9999))
           over-ep (with-resign (assoc-in m [:witness-sunset :max-epochs] 100001))
           bad-thresh (with-resign (assoc-in m [:trusted-witness-committee :threshold] 4))
           bad-gen (with-resign (assoc-in m [:genesis-validator-committee :members] []))
           no-sha (dissoc m :manifest/sha256)]
-      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest over-days))))
-      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest over-ep))))
-      (is (= :untrusted-witness-committee (:error (sroot/verify-trusted-root-manifest bad-thresh))))
-      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest bad-gen))))
-      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest no-sha))))))
+      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-days))))
+      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-ep))))
+      (is (= :untrusted-witness-committee (:error (witness/verify-trusted-root-manifest bad-thresh))))
+      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest bad-gen))))
+      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest no-sha))))))
 
   (testing "Axiom L3: plan-mode-b-floor-reseed ignores limit relaxation, drops future timestamps & bounds peer tracker"
     (let [tracker-with-future {"peer-x" [5000 99999999 6000]}
-          r1 (sroot/plan-mode-b-floor-reseed tracker-with-future "peer-x" 7000 1 {:max-rebootstrap-per-peer-window 999
-                                                                                  :rebootstrap-window-ms 10})
-          r2 (sroot/plan-mode-b-floor-reseed (:tracker r1) "peer-x" 7001 1 {:max-rebootstrap-per-peer-window 999})
-          r3 (sroot/plan-mode-b-floor-reseed (:tracker r2) "peer-x" 7002 1 {:max-rebootstrap-per-peer-window 999})
+          r1 (witness/plan-mode-b-floor-reseed tracker-with-future "peer-x" 7000 1 {:max-rebootstrap-per-peer-window 999
+                                                                                    :rebootstrap-window-ms 10})
+          r2 (witness/plan-mode-b-floor-reseed (:tracker r1) "peer-x" 7001 1 {:max-rebootstrap-per-peer-window 999})
+          r3 (witness/plan-mode-b-floor-reseed (:tracker r2) "peer-x" 7002 1 {:max-rebootstrap-per-peer-window 999})
           expired-and-stale {"expired-peer" [1 2 3]}]
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
       (is (false? (:ok? r3)) "Caller must NOT relax canonical 4/60000ms cap")
       (is (= :mode-b-floor-reseed-rate-limited (:error r3)))
       (is (every? #(<= % 7000) (get-in r1 [:tracker "peer-x"])))
-      (let [pruned (sroot/plan-mode-b-floor-reseed expired-and-stale "live-peer" 200000 1)]
+      (let [pruned (witness/plan-mode-b-floor-reseed expired-and-stale "live-peer" 200000 1)]
         (is (not (contains? (:tracker pruned) "expired-peer")))))))
 
 ;; Graduated from test/bitecho/bip050_wave2a_trust_root_and_updater_test.cljc (Wave 9B)
@@ -948,28 +949,28 @@
                :max-epochs 100000
                :blocks-wave1b-without-permissionless-election? true}
               :trusted-dac-anchors []}
-        digest (sroot/trusted-root-manifest-digest base)]
+        digest (witness/trusted-root-manifest-digest base)]
     (assoc base :manifest/sha256 digest)))
 
 (deftest w2-1-pre-swap-pupd1-bundle-marker-and-downgrade-guard-test
   (testing "encode/extract bundle trusted-root carrier round-trips cleanly and rejects missing/duplicate/corrupt carriers"
     (let [m1 (valid-manifest 2)
           m2 (valid-manifest 3)
-          good-bundle (str "/* bin */\nconst x='" (sroot/encode-bundle-trusted-root-marker m2) "';\n")
-          inlined-same-bundle (str good-bundle "\nconst y='" (sroot/encode-bundle-trusted-root-marker m2) "';\n")
+          good-bundle (str "/* bin */\nconst x='" (witness/encode-bundle-trusted-root-marker m2) "';\n")
+          inlined-same-bundle (str good-bundle "\nconst y='" (witness/encode-bundle-trusted-root-marker m2) "';\n")
           missing-bundle "/* bin without trust root carrier */"
-          dup-bundle (str (sroot/encode-bundle-trusted-root-marker m1)
+          dup-bundle (str (witness/encode-bundle-trusted-root-marker m1)
                           "\n"
-                          (sroot/encode-bundle-trusted-root-marker m2))
+                          (witness/encode-bundle-trusted-root-marker m2))
           corrupt-bundle (str/replace good-bundle #"([0-9a-f]{4})" "zzzz")
-          good-check (sroot/plan-pupd1-pre-swap-trust-root-check m1 good-bundle {})
-          same-dup-check (sroot/plan-pupd1-pre-swap-trust-root-check m1 inlined-same-bundle {})
-          miss-check (sroot/plan-pupd1-pre-swap-trust-root-check m1 missing-bundle {})
-          dup-check (sroot/plan-pupd1-pre-swap-trust-root-check m1 dup-bundle {})
-          corr-check (sroot/plan-pupd1-pre-swap-trust-root-check m1 corrupt-bundle {})
-          downgraded (sroot/encode-bundle-trusted-root-marker (valid-manifest 1))
-          down-check (sroot/plan-pupd1-pre-swap-trust-root-check m2 (str "x='" downgraded "'") {})
-          sunset-check (sroot/plan-pupd1-pre-swap-trust-root-check
+          good-check (witness/plan-pupd1-pre-swap-trust-root-check m1 good-bundle {})
+          same-dup-check (witness/plan-pupd1-pre-swap-trust-root-check m1 inlined-same-bundle {})
+          miss-check (witness/plan-pupd1-pre-swap-trust-root-check m1 missing-bundle {})
+          dup-check (witness/plan-pupd1-pre-swap-trust-root-check m1 dup-bundle {})
+          corr-check (witness/plan-pupd1-pre-swap-trust-root-check m1 corrupt-bundle {})
+          downgraded (witness/encode-bundle-trusted-root-marker (valid-manifest 1))
+          down-check (witness/plan-pupd1-pre-swap-trust-root-check m2 (str "x='" downgraded "'") {})
+          sunset-check (witness/plan-pupd1-pre-swap-trust-root-check
                         m1 good-bundle {:elapsed-days-since-pin 91})]
       (is (true? (:ok? good-check)))
       (is (= 3 (:release-generation good-check)))
@@ -996,7 +997,7 @@
                     (crypto/generate-keypair 203)]
         hdr-bytes (cc/jcs-canonical-bytes (ar/default-app-headers-config))
         hdr-cid (crypto/sha256-hex hdr-bytes)
-        marker (sroot/encode-bundle-trusted-root-marker trust-manifest)
+        marker (witness/encode-bundle-trusted-root-marker trust-manifest)
         browser-js (str "/* bitecho-browser v" rel-seq " */ var TR='" marker "';")
         js-sri (ar/compute-sri-sha384 browser-js)
         index-html (str "<!DOCTYPE html><html><head><title>App</title></head><body>"
@@ -1038,7 +1039,7 @@
     (let [m1 (valid-manifest 1)
           m2 (valid-manifest 2)
           b-ok (build-bound-browser-release {:rel-seq 2 :trust-manifest m2})
-          res-pure (sroot/verify-app-release-bound-trust-root
+          res-pure (witness/verify-app-release-bound-trust-root
                     m1
                     (:release b-ok)
                     m2
@@ -1051,7 +1052,7 @@
                    :trusted-signers (:trusted-signers b-ok)
                    :active-trust-root-manifest m1
                    :expected-release-cid (:release-cid b-ok)})
-          bad-rel-cid (sroot/verify-app-release-bound-trust-root
+          bad-rel-cid (witness/verify-app-release-bound-trust-root
                        m1 (:release b-ok) m2
                        {:mode :pupd1
                         :expected-release-cid "0000000000000000000000000000000000000000000000000000000000000000"

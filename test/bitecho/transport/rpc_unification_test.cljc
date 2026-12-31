@@ -26,8 +26,7 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.runtime :as bip048-rt]
+            [bitecho.light-node.conn :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -70,7 +69,7 @@
                              (gen/tuple (gen/return :conn/dial-failed) (gen/choose 0 6))
                              (gen/tuple (gen/return :conn/closed) (gen/choose 0 6))])]
     (prop/for-all [cmds (gen/vector gen-cmd 1 35)]
-                  (loop [st (bip048-rt/init-runtime-state {:genesis-cid "g-w4b"}) remaining cmds]
+                  (loop [st (kernel/init-runtime-state {:genesis-cid "g-w4b"}) remaining cmds]
                     (if (empty? remaining)
                       (let [d (:diagnostics st)]
                         (and (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))
@@ -207,7 +206,7 @@
 
 (deftest single-root-and-13-canonical-verbs-test
   (testing "Single-root edge cases, step-shutdown-once idempotency, control FIFO, and exec-status :runtime-root"
-    (let [st0 (bip048-rt/init-runtime-state {:genesis-cid "g-w4b"})
+    (let [st0 (kernel/init-runtime-state {:genesis-cid "g-w4b"})
           [st1 _] (kernel/step-one st0 {:op :conn/dial-started :ingress :shell :genesis-cid "g-w4b" :scope :conn :generation 1 :peer-id "ns1"})
           [st2 _] (kernel/step-one st1 {:op :conn/dial-ok :ingress :shell :genesis-cid "g-w4b" :scope :conn :generation 1 :peer-id "ns1"})
           [st3 eff3] (kernel/step-one st2 {:op :conn/closed :ingress :shell :genesis-cid "g-w4b" :scope :conn :generation 0 :peer-id "ns1"})

@@ -9,8 +9,8 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.record :as record]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]
-            [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str])
   (:import [java.io BufferedInputStream BufferedOutputStream DataInputStream DataOutputStream]
            [java.net InetSocketAddress ServerSocket SocketException StandardSocketOptions]
@@ -56,17 +56,18 @@
   ([config subnet-runtime]
    (start-dns-server! config subnet-runtime {}))
   ([config subnet-runtime opts]
-   (let [dns-root-atom (atom {:shell (core-infra/init-shell-state :dns-shell)
-                              :limiter (dns-proto/init-limiter
-                                        {:capacity (double (or (:rrl-capacity opts) 40.0))
-                                         :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))})})
-         shell-atom (server-shared/make-atom-cursor dns-root-atom [:shell])
+   (let [shell-atom (:state-atom
+                     (driver/create-driver
+                      {} nil nil
+                      {:root-extras (assoc (core-infra/init-shell-state :dns-shell)
+                                           :limiter (dns-proto/init-limiter
+                                                     {:capacity (double (or (:rrl-capacity opts) 40.0))
+                                                      :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))}))}))
          _ (infra/apply-shell-event! shell-atom {:type :start})
          gen (:generation @shell-atom)
          bind-host (get-in config [:dns :bind-ip] "0.0.0.0")
          bind-port (int (get-in config [:dns :port] 53))
-         running? (AtomicBoolean. true)
-         limiter-atom (server-shared/make-atom-cursor dns-root-atom [:limiter])]
+         running? (AtomicBoolean. true)]
      (try
        (let [udp-channel (DatagramChannel/open)
              _ (.setOption udp-channel StandardSocketOptions/SO_REUSEADDR true)
@@ -110,8 +111,8 @@
                                             (str client-addr))
                                 subnet-key (dns-proto/ip->subnet-key client-ip)
                                 now-ms (System/currentTimeMillis)
-                                allowed? (server-shared/step-atom-pair!
-                                          limiter-atom
+                                allowed? (driver/step-atom-in!
+                                          shell-atom [:limiter]
                                           (fn [st]
                                             (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
                                               [(:state r) (:allowed? r)])))]
@@ -189,7 +190,6 @@
             :udp-port bound-udp-port
             :tcp-socket tcp-socket
             :tcp-port bound-tcp-port
-            :limiter-atom limiter-atom
             :running? running?
             :stop-fn (fn []
                        (infra/apply-shell-event! shell-atom {:type :stop} close-resources!))}))

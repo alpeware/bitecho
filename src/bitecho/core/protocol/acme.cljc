@@ -25,9 +25,6 @@
 ;; 1. Pure RFC 4648 Base64 & Base64URL Codec + PEM DER Extractor
 ;; =============================================================================
 
-(def ^:private b64-std-alphabet
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-
 (def ^:private b64-url-alphabet
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
@@ -60,11 +57,6 @@
                      :else (cond-> acc1 pad? (conj! "==")))]
           (recur (+ i 3) acc2))))))
 
-(defn base64-encode
-  "Encodes a byte array or UTF-8 string to standard RFC 4648 §4 Base64 with `=` padding."
-  [data]
-  (encode-b64-with-alphabet data b64-std-alphabet true))
-
 (defn base64url-encode
   "Encodes a byte array or UTF-8 string to RFC 4648 §5 Base64URL without padding."
   [data]
@@ -82,12 +74,6 @@
   "Decodes an RFC 4648 §5 Base64URL string into a UTF-8 string."
   [s]
   (fressian/bytes->utf8 (base64url-decode s)))
-
-(defn extract-first-pem-block-der
-  "Extracts and Base64-decodes the first `-----BEGIN <label>----- ... -----END <label>-----`
-   PEM block matching `label` (e.g. `\"CERTIFICATE\"`) into a DER byte array, or `nil` if absent."
-  [pem-str label]
-  (fressian/extract-pem-block-der pem-str label))
 
 (defn extract-first-pem-cert-der
   "Extracts the leaf X.509 certificate DER byte array from a PEM chain string."

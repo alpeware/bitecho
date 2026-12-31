@@ -35,9 +35,7 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -59,8 +57,6 @@
   ([f d] (try (f) (catch #?(:clj Exception :cljs :default) _ d))))
 
 (def ^:private inc0 (fnil inc 0))
-(def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
-(def step-atom-pair! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-pair!)
 
 ;; =============================================================================
 ;; 2. Pure HTTP Header Scanner & Relay Replication Auth
@@ -195,7 +191,7 @@
                 (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
                                 {:error :service-gateway-invalid-state-dir
                                  :state-dir raw-sd})))
-            pqc-signer (rt-adapter/identity->server-mldsa65-signer ident)
+            pqc-signer (kernel-exec/identity->server-mldsa65-signer ident)
             pqc-pid (when (and pqc-signer (schema/non-blank-str? (:principal-id pqc-signer)))
                       (:principal-id pqc-signer))
             prov-pk (or pqc-pid (:pubkey-hex ident) (:pubkey ident))
@@ -282,7 +278,7 @@
   ([shell-atom event close-fn]
    (apply-shell-event! shell-atom event close-fn nil))
   ([shell-atom event close-fn on-diagnose-fn]
-   (let [effs (step-atom-pair! shell-atom #(core-infra/transition-shell % event))]
+   (let [effs (kernel-exec/swap-transition! shell-atom #(core-infra/transition-shell % event))]
      (kernel-exec/exec-effects!
       effs
       (cond-> {}
@@ -306,7 +302,7 @@
    `:fx/diagnose` effects to `shell-atom` via `apply-shell-event!` (preserving
    `shell-atom`'s vector `:diagnostics` log and `:diagnostics-counts` map)."
   [subnet-atom shell-atom blob now-ms on-diagnose-fn]
-  (let [effs (step-atom-pair!
+  (let [effs (kernel-exec/swap-transition!
               subnet-atom
               (fn [cur]
                 (let [r (data/put-data-blob (:data cur) blob now-ms)]
@@ -476,7 +472,7 @@
                   cand-cid (app-release/release-cid release)]
               (when (not= cand-cid cur-cid)
                 (let [blobs (hydrate-release-blobs! rt release now-ms resolve-cid-fn)
-                      effs (step-atom-pair!
+                      effs (kernel-exec/swap-transition!
                             ar-atom
                             (fn [st]
                               (app-release/transition st {:type :apply-release
@@ -554,7 +550,7 @@
    for `build-server-rpc-ctx` backed by ONE unified `rpc/pipeline` atom."
   ([pl-atom] (payment-ledger-ctx-opts pl-atom nil))
   ([pl-atom wrap-step-fn]
-   (let [step (or wrap-step-fn (fn [a] #(step-atom-pair! a %)))]
+   (let [step (or wrap-step-fn (fn [a] #(kernel-exec/swap-transition! a %)))]
      {:payment-ledger-step-fn (step pl-atom)
       :payment-ledger-read-fn #(deref pl-atom)})))
 
@@ -621,7 +617,7 @@
                     [(:state r) (:allowed? r)]))
         allowed? (if (fn? limiter-target)
                    (limiter-target step-fn)
-                   (step-atom-pair! limiter-target step-fn))]
+                   (kernel-exec/swap-transition! limiter-target step-fn))]
     (if-not allowed?
       (when on-rate-limited! (on-rate-limited! subnet-key))
       (let [res (stun-proto/handle-stun-binding-request req-bytes {:ip peer-ip :port peer-port})]
@@ -677,7 +673,7 @@
   "Steps `ls-atom` via `core-mesh/transition-ledger-sync` for an incoming response and emits `:diagnose` effects."
   [ls-atom msg on-diagnose!]
   (let [cur-gen (:generation @ls-atom)
-        effs (step-atom-pair! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
+        effs (kernel-exec/swap-transition! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
     (when on-diagnose! (doseq [ef effs :when (fx/diagnose? ef)] (on-diagnose! ef)))
     effs))
 
@@ -759,9 +755,9 @@
                               (or (nil? owner) (= owner sender)))))]
       (when can-set?
         (when pwds-atom?
-          (let [effs (step-atom-pair! peer-ice-pwds
-                                      #(core-infra/put-bounded-peer-ice-pwd
-                                        % ufrag pwd sender (or max-pwds core-infra/default-max-peer-ice-pwds)))]
+          (let [effs (kernel-exec/swap-transition! peer-ice-pwds
+                                                   #(core-infra/put-bounded-peer-ice-pwd
+                                                     % ufrag pwd sender (or max-pwds core-infra/default-max-peer-ice-pwds)))]
             (when on-evict-diag! (doseq [d effs] (on-evict-diag! d)))))
         (try (set-remote-ice! agent-node ufrag pwd)
              (catch #?(:clj Exception :cljs :default) _
@@ -1494,7 +1490,7 @@
       raw
       (if-not nonce-atom
         raw
-        (let [nr (step-atom-pair!
+        (let [nr (kernel-exec/swap-transition!
                   nonce-atom
                   (fn [st]
                     (let [r (core-infra/check-and-record-http-read-nonce
@@ -1959,7 +1955,7 @@
   (fn [{:keys [transport-ip cookie ch1-hash-hex now-ms]}]
     (let [now (long (or now-ms #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
           active-cnt (long (if (fn? active-conns-fn) (or (active-conns-fn) 0) 0))
-          [dec effs] (rt-adapter/step-atom-in!
+          [dec effs] (kernel-exec/step-atom-in!
                       defense-atom [:defense-state]
                       (fn [dst]
                         (let [d0 (or dst (defense/init-defense-state))
@@ -2090,7 +2086,7 @@
   [{:keys [rt live-state cfg identity peer-id peer-supports-v2? env2-metrics net-uri epoch skip-wire-bytes?]}]
   (let [pol (core-infra/resolve-full-node-effective-env2-policy rt live-state cfg)
         emit? (if (contains? pol :envelope-v2-emit?) (boolean (:envelope-v2-emit? pol)) true)
-        signer (when emit? (rt-adapter/identity->server-mldsa65-signer (or identity rt)))
+        signer (when emit? (kernel-exec/identity->server-mldsa65-signer (or identity rt)))
         caps (or (:env2-peer-caps env2-metrics) {})
         eff-cfg (or cfg rt)
         eff-peer-id (resolve-server-destination-peer-id peer-id eff-cfg live-state env2-metrics)
@@ -2918,7 +2914,7 @@
   ([conns-atom k event execute-effects! opts]
    (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (wall-ms)))
          max-tomb (long (or (:max-tombstones opts) 64))
-         effects (step-atom-pair!
+         effects (kernel-exec/swap-transition!
                   conns-atom
                   (fn [conns]
                     (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) ev)]
@@ -2935,7 +2931,7 @@
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
    (let [max-tomb (long (or (:max-tombstones opts) 64))
-         effects (step-atom-pair!
+         effects (kernel-exec/swap-transition!
                   agent-conns
                   (fn [conns]
                     (let [[new-conns fx] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
@@ -3306,7 +3302,7 @@
                                  (let [hot-bytes (get-in (get-state-map) [:data :blob-store :entries (str (:cid ev)) :bytes])]
                                    (if (fressian/bytes? hot-bytes)
                                      (try
-                                       (send-mesh! (state-root/serve-mesh-blob-chunk hot-bytes ev))
+                                       (send-mesh! (app-release/serve-mesh-blob-chunk hot-bytes ev))
                                        (catch #?(:clj Exception :cljs :default) e
                                          (when on-init-error! (on-init-error! :peer-mesh-chunk-send-failed pid e))))
                                      (handle-chunk-req! node ch-id ev)))
@@ -3350,7 +3346,7 @@
            on-ignored-stale-rpc! handle-rpc-req! handle-chunk-req! handle-query-chain-state!
            subnet-policies-fn on-gossip-rejected! on-gossip-admitted! on-other-event!
            channel-id-fn on-close-extra! now-ms-fn]}]
-  (let [cap (long (or max-agent-conns state-root/default-max-agent-conns))
+  (let [cap (long (or max-agent-conns status-core/default-max-agent-conns))
         now! (or now-ms-fn wall-ms)]
     (fn [agent-node]
       (when prepare-agent-node! (prepare-agent-node! agent-node))
@@ -3374,20 +3370,14 @@
           :else
           (let [init-key (alloc-anon-key! agent-node)
                 init-gen (next-agent-conn-generation (when agent-conns @agent-conns))
-                find-entry (fn []
-                             (when agent-conns
-                               (some (fn [[k v]]
-                                       (when (and (map? v) (= (:node v) agent-node))
-                                         [k v]))
-                                     @agent-conns)))
-                fallback-cell (rt-adapter/make-io-cell
-                               {:conn-key init-key :node-gen init-gen :first-frame-seen? false})
-                read-key #(or (first (find-entry)) (:conn-key @fallback-cell))
-                read-gen #(long (or (:generation (second (find-entry))) (:node-gen @fallback-cell)))
-                conn-key #?(:clj (reify clojure.lang.IDeref (deref [_] (read-key)))
-                            :cljs (reify IDeref (-deref [_] (read-key))))
-                node-gen #?(:clj (reify clojure.lang.IDeref (deref [_] (read-gen)))
-                            :cljs (reify IDeref (-deref [_] (read-gen))))]
+                find-conn #(when agent-conns (some (fn [[k v]] (when (and (map? v) (% v)) [k v])) @agent-conns))
+                find-entry #(find-conn (fn [v] (= (:node v) agent-node)))
+                find-alias #(first (find-conn (fn [v] (some #{init-key} (:prev-aliases v)))))
+                read-key #(or (first (find-entry)) (find-alias) init-key)
+                read-gen #(long (or (:generation (second (find-entry))) init-gen))
+                as-deref (fn [f] #?(:clj (reify clojure.lang.IDeref (deref [_] (f))) :cljs (reify IDeref (-deref [_] (f)))))
+                conn-key (as-deref read-key)
+                node-gen (as-deref read-gen)]
             (when (and on-anon-source-hash! (:source-hash adm))
               (on-anon-source-hash! init-key (:source-hash adm)))
             (ss-try #(api/set-max-message-size! agent-node))
@@ -3407,7 +3397,7 @@
                     (fn [evt]
                       (let [cid (extract-dc-channel-id evt)
                             entry (find-entry)
-                            cur-key (or (first entry) (:conn-key @fallback-cell))
+                            cur-key (or (first entry) (find-alias) init-key)
                             active? (or (nil? agent-conns) (some? entry))]
                         (if-not active?
                           (when (and agent-conns (contains? @agent-conns cur-key))
@@ -3415,17 +3405,13 @@
                                           {:type :on-message :generation (read-gen) :node agent-node :channel-id cid}))
                           (let [payload (:payload evt)
                                 auth? (not (core-mesh/anon-conn-key? cur-key))
-                                seen? (if agent-conns
-                                        (boolean (:first-frame-seen? (second entry)))
-                                        (boolean (:first-frame-seen? @fallback-cell)))
+                                seen? (boolean (:first-frame-seen? (second entry)))
                                 first-unauth? (and (not auth?) (not seen?))
-                                _ (when-not seen?
-                                    (if agent-conns
-                                      (swap! agent-conns update cur-key
-                                             #(if (and (map? %) (= (:node %) agent-node))
-                                                (assoc % :first-frame-seen? true)
-                                                %))
-                                      (swap! fallback-cell assoc :first-frame-seen? true)))
+                                _ (when (and agent-conns (not seen?))
+                                    (swap! agent-conns update cur-key
+                                           #(if (and (map? %) (= (:node %) agent-node))
+                                              (assoc % :first-frame-seen? true)
+                                              %)))
                                 frame-ok? (if admit-frame!
                                             (admit-frame! agent-node remote-ip payload auth? first-unauth?)
                                             true)]
@@ -3456,12 +3442,9 @@
                                           (if agent-conns
                                             (let [rebound (rebind-sender! agent-conns old-key sender cid (now!))]
                                               (when (= agent-node (:node rebound))
-                                                (swap! fallback-cell assoc :conn-key sender)
                                                 (when on-auth-rebound! (on-auth-rebound! old-key))
                                                 (when replay-gossip! (replay-gossip! sender))))
-                                            (do
-                                              (when on-auth-rebound! (on-auth-rebound! old-key))
-                                              (swap! fallback-cell assoc :conn-key sender)))))
+                                            (when on-auth-rebound! (on-auth-rebound! old-key)))))
                                       (let [updated (when (and agent-conns
                                                                (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
                                                       (apply-event! agent-conns @conn-key
@@ -3505,3 +3488,12 @@
                                   (when (and agent-conns (contains? @agent-conns ck))
                                     (apply-event! agent-conns ck
                                                   {:type :on-close :generation ng :node agent-node}))))))))))))
+
+(defn eval-blob-get-gates!
+  "Delegates `GET /artifact/v1/blob/<cid>` gate evaluation to `core-infra/evaluate-blob-get-full-gates!`."
+  [opts]
+  (core-infra/evaluate-blob-get-full-gates!
+   (assoc opts
+          :verify-read-auth-fn verify-http-read-auth-with-nonce!
+          :effective-pub-cids-fn effective-public-blob-cids
+          :eval-enf-fn evaluate-blob-get-enforcement)))

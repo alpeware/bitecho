@@ -200,11 +200,11 @@
          tot (reduce + 0 (map count (vals cur)))]
      (cond
        (>= (count gmap) max-p)
-       [cur false [(fx/diag-fx (or (:per-group-reason opts) :http-waiter-per-pubkey-cap-exceeded)
-                               {:pubkey group-k :cap max-p})]]
+       [cur false [(fx/diag-fx (or (:per-group-reason opts) :registry-per-group-cap-exceeded)
+                               {:group group-k :pubkey group-k :cap max-p})]]
 
        (>= tot max-g)
-       [cur false [(fx/diag-fx (or (:global-reason opts) :http-waiter-global-cap-exceeded)
+       [cur false [(fx/diag-fx (or (:global-reason opts) :registry-global-cap-exceeded)
                                {:total tot :cap max-g})]]
 
        :else

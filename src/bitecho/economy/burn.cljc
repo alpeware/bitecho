@@ -97,17 +97,6 @@
                           (:burn-floor cfg) (:burn-floor state) (:burn-floor boot)])
           min-signaling-burn))))
 
-(defn scaled-signaling-burn-floor
-  "Pure helper computing `(scale-burn-amount base-floor fee-scale-bps min-floor)`
-   on top of the unscaled positive base burn floor (returns 0 when economy disabled)."
-  ([state]
-   (scaled-signaling-burn-floor state (resolve-fee-scale-bps state) 1))
-  ([state fee-scale-bps]
-   (scaled-signaling-burn-floor state fee-scale-bps 1))
-  ([state fee-scale-bps min-floor]
-   (let [base-floor (base-signaling-burn-floor state)]
-     (if (zero? base-floor) 0 (scale-burn-amount base-floor fee-scale-bps min-floor)))))
-
 (defn effective-signaling-burn-floor
   "Computes the effective signaling burn floor for a validator or light-node state map.
    Returns 0 when economy is disabled (`:economy-enabled? false`).

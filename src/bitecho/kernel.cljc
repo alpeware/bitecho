@@ -4,8 +4,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (`SC-1`).
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
-  (:require [bitecho.bridge.fx :as bridge-fx]
-            [bitecho.core.data :as data]
+  (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
@@ -19,10 +18,443 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.observability.core :as obs]
+            [bitecho.physics.receipt :as receipt]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
+
+;; =============================================================================
+;; Bridge FX Helpers (Consolidated from deleted `bitecho.bridge.fx` in BIP-081 W2)
+;; =============================================================================
+
+(def max-rate-component
+  "Hard ceiling (`2^26 = 67,108,864`) on `:rate-num` and `:rate-den` guaranteeing
+   `r * rate-num < 2^52 < Number.MAX_SAFE_INTEGER` across JVM `long` and JS `Number`."
+  67108864)
+
+(def max-fee-bps
+  "Maximum permitted bridge relay fee in basis points (`1000 bps` = 10%)."
+  1000)
+
+(def bps-denominator
+  "Basis-points denominator (`10000` = 100%)."
+  10000)
+
+(def default-max-quote-ttl-epochs
+  "Default bounded TTL for signed FX quotes above `current-epoch` (`240` epochs ~40 min)."
+  240)
+
+(def default-max-consumed-quotes
+  "Bounded cap on `:consumed-quotes` set in an FX ledger before pruning is required."
+  8192)
+
+(defn- safe-add-ok?
+  [cur delta]
+  (and (integer? cur) (integer? delta)
+       (>= cur 0) (>= delta 0)
+       (<= cur (- receipt/max-safe-integer delta))))
+
+(defn convert-amount
+  "Overflow-safe integer conversion `floor((in-amt * rate-num) / rate-den)`:
+   - Enforces `1 <= rate-num <= 2^26` and `1 <= rate-den <= 2^26` (`:fx-rate-out-of-range`).
+   - Enforces `1 <= in-amt <= Number.MAX_SAFE_INTEGER` (`:fx-invalid-amount` / `:fx-amount-exceeds-safe-int`).
+   - Pre-multiply guard `(> q (quot MAX rate-num))` and sum guard `(> a (- MAX b))`
+     reject overflow fail-closed (`:fx-amount-exceeds-safe-int`).
+   - Rejects zero-output dust conversion (`:fx-zero-output-rejected`, `Axiom/Prism M1`)."
+  [in-amt rate-num rate-den]
+  (cond
+    (or (not (integer? rate-num)) (not (integer? rate-den))
+        (< rate-num 1) (> rate-num max-rate-component)
+        (< rate-den 1) (> rate-den max-rate-component))
+    {:ok? false :error :fx-rate-out-of-range :rate-num rate-num :rate-den rate-den}
+
+    (or (not (integer? in-amt)) (< in-amt 1))
+    {:ok? false :error :fx-invalid-amount :in-amt in-amt}
+
+    (> in-amt receipt/max-safe-integer)
+    {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt}
+
+    :else
+    (let [q (quot in-amt rate-den)
+          r (rem in-amt rate-den)]
+      (if (> q (quot receipt/max-safe-integer rate-num))
+        {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
+        (let [a (* q rate-num)
+              b (quot (* r rate-num) rate-den)]
+          (if (> a (- receipt/max-safe-integer b))
+            {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
+            (let [out (+ a b)]
+              (if (< out 1)
+                {:ok? false :error :fx-zero-output-rejected :in-amt in-amt :rate-num rate-num :rate-den rate-den}
+                {:ok? true :out-amt out}))))))))
+
+(defn compute-fee-split
+  "Computes optional paid `:overlay` relay fee (`0 <= fee-bps <= 1000`) and delegates
+   fee conservation directly to `bitecho.physics.receipt/split-rollup-charge` (`burn-bps >= 2500`)."
+  [gross-amt fee-bps split-policy asset-id]
+  (cond
+    (or (not (integer? fee-bps)) (< fee-bps 0) (> fee-bps max-fee-bps))
+    {:ok? false :error :fx-invalid-fee-bps :fee-bps fee-bps}
+
+    (or (not (integer? gross-amt)) (< gross-amt 1) (> gross-amt receipt/max-safe-integer))
+    {:ok? false :error :fx-invalid-amount :gross-amt gross-amt}
+
+    (zero? fee-bps)
+    {:ok? true
+     :fee-amt 0
+     :net-amt gross-amt
+     :burned 0
+     :operator-credit 0
+     :subnet-credit 0
+     :echo-burn-for-mint 0}
+
+    :else
+    (let [q (quot gross-amt bps-denominator)
+          r (rem gross-amt bps-denominator)
+          fee-amt (+ (* q fee-bps) (quot (* r fee-bps) bps-denominator))
+          net-amt (- gross-amt fee-amt)]
+      (if (< net-amt 1)
+        {:ok? false :error :fx-zero-output-rejected :gross-amt gross-amt :fee-amt fee-amt}
+        (let [sp (receipt/split-rollup-charge fee-amt (or split-policy receipt/default-split-policy) {:asset-id asset-id})]
+          (if-not (:ok? sp)
+            sp
+            (assoc sp :fee-amt fee-amt :net-amt net-amt)))))))
+
+(defn quote-signing-tuple
+  "Domain-separated canonical signing tuple for `:bridge/quote` (`Axiom/Prism M1`).
+   Binds `:network-uri` and `:subnet-id` to prevent cross-network / cross-subnet replay."
+  [{:keys [network-uri subnet-id quote-id maker asset-in asset-out
+           rate-num rate-den min-amt max-amt expiry-epoch fee-bps]}]
+  ["bitecho-bridge-fx-quote-v1"
+   (str network-uri)
+   (str subnet-id)
+   (str quote-id)
+   (schema/normalize-hex maker)
+   (schema/normalize-asset-id asset-in)
+   (schema/normalize-asset-id asset-out)
+   (long rate-num)
+   (long rate-den)
+   (long min-amt)
+   (long max-amt)
+   (long expiry-epoch)
+   (long (or fee-bps 0))])
+
+(defn- fx-fail
+  [code generation detail]
+  {:ok? false
+   :error code
+   :effects [(merge {:fx/type :fx/diagnose
+                     :code code
+                     :phase :fx-quote
+                     :generation (long (or generation 0))
+                     :last-error code
+                     :dropped 1}
+                    detail)]})
+
+(defn evaluate-quote
+  "Purely validates a signed `:bridge/quote` against requested `{:in-amt :min-out-amt}`
+   and QC-verified finalized consensus epoch `:current-epoch`.
+   Guards all numeric/domain/TTL fields BEFORE calling `quote-signing-tuple` (`Vector L1`, `Lumen M1`, `Axiom L1`)."
+  [quote {:keys [in-amt min-out-amt] :or {min-out-amt 1}}
+   {:keys [network-uri subnet-id current-epoch generation split-policy max-quote-ttl-epochs]
+    :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
+  (let [{:keys [quote-id maker asset-in asset-out rate-num rate-den
+                min-amt max-amt expiry-epoch fee-bps signature]} quote
+        norm-in (schema/normalize-asset-id asset-in)
+        norm-out (schema/normalize-asset-id asset-out)
+        eff-fee-bps (if (nil? fee-bps) 0 fee-bps)
+        eff-max-ttl (if (and (integer? max-quote-ttl-epochs) (pos? (long max-quote-ttl-epochs)))
+                      (long max-quote-ttl-epochs)
+                      default-max-quote-ttl-epochs)]
+    (cond
+      (or (not (map? quote)) (not= :bridge/quote (:entity/type quote)))
+      (fx-fail :fx-invalid-quote generation {})
+
+      (not (schema/non-blank-string? quote-id))
+      (fx-fail :fx-invalid-quote generation {:reason :missing-quote-id})
+
+      (or (not (schema/non-blank-string? (:network-uri quote)))
+          (not (schema/non-blank-string? (:subnet-id quote)))
+          (not (schema/non-blank-string? network-uri))
+          (not (schema/non-blank-string? subnet-id))
+          (not= (:network-uri quote) network-uri)
+          (not= (:subnet-id quote) subnet-id))
+      (fx-fail :fx-quote-domain-mismatch generation
+               {:expected-network network-uri :expected-subnet subnet-id})
+
+      (or (not (schema/valid-asset-id? asset-in))
+          (not (schema/valid-asset-id? asset-out))
+          (= :none asset-in)
+          (= :none asset-out))
+      (fx-fail :fx-invalid-asset generation {:asset-in asset-in :asset-out asset-out})
+
+      (= norm-in norm-out)
+      (fx-fail :fx-same-asset-rejected generation {:asset-in norm-in})
+
+      (or (not (integer? rate-num)) (not (integer? rate-den))
+          (< rate-num 1) (> rate-num max-rate-component)
+          (< rate-den 1) (> rate-den max-rate-component))
+      (fx-fail :fx-rate-out-of-range generation {:rate-num rate-num :rate-den rate-den})
+
+      (or (not (integer? eff-fee-bps)) (< eff-fee-bps 0) (> eff-fee-bps max-fee-bps))
+      (fx-fail :fx-invalid-fee-bps generation {:fee-bps eff-fee-bps})
+
+      (or (not (integer? min-amt)) (not (integer? max-amt))
+          (< min-amt 1) (< max-amt min-amt) (> max-amt receipt/max-safe-integer))
+      (fx-fail :fx-invalid-quote-bounds generation {:min-amt min-amt :max-amt max-amt})
+
+      (or (not (integer? current-epoch)) (< current-epoch 0)
+          (not (integer? expiry-epoch)) (< expiry-epoch 0)
+          (> current-epoch expiry-epoch))
+      (fx-fail :fx-quote-expired generation {:current-epoch current-epoch :expiry-epoch expiry-epoch})
+
+      (> (- expiry-epoch current-epoch) eff-max-ttl)
+      (fx-fail :fx-quote-ttl-exceeded generation
+               {:ttl (- expiry-epoch current-epoch) :max-quote-ttl-epochs eff-max-ttl})
+
+      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt receipt/max-safe-integer))
+      (fx-fail :fx-invalid-min-out-amt generation {:min-out-amt min-out-amt})
+
+      (or (not (string? maker)) (not (schema/valid-principal? maker))
+          (not (string? signature))
+          (not (:ok? (principal/verify (schema/normalize-hex maker) (quote-signing-tuple quote) signature))))
+      (fx-fail :fx-invalid-quote-signature generation {:quote-id quote-id})
+
+      (or (not (integer? in-amt)) (< in-amt min-amt) (> in-amt max-amt))
+      (fx-fail :fx-amount-out-of-bounds generation {:in-amt in-amt :min-amt min-amt :max-amt max-amt})
+
+      :else
+      (let [conv (convert-amount in-amt rate-num rate-den)]
+        (if-not (:ok? conv)
+          (fx-fail (:error conv) generation (dissoc conv :ok? :error))
+          (let [out-gross (:out-amt conv)
+                fee-res (compute-fee-split out-gross eff-fee-bps split-policy norm-out)]
+            (if-not (:ok? fee-res)
+              (fx-fail (:error fee-res) generation (dissoc fee-res :ok? :error))
+              (let [out-net (:net-amt fee-res)]
+                (if (< out-net min-out-amt)
+                  (fx-fail :fx-slippage-exceeded generation {:out-net out-net :min-out-amt min-out-amt})
+                  {:ok? true
+                   :advisory? true
+                   :quote-id quote-id
+                   :in-amt in-amt
+                   :out-gross out-gross
+                   :out-net out-net
+                   :fee-split fee-res
+                   :effects []})))))))))
+
+;; =============================================================================
+;; Wave 2: Pure Maker Escrow & Atomic Same-Ledger `:bridge/swap` (`BIP-051 §2.3, §3.1`)
+;; =============================================================================
+
+(defn- normalize-balance-map
+  "Normalizes `[principal asset]` keys to lowercase hex and merge-sums colliding case-variant
+   entries (`Axiom seq 2661 L1`) so funds are never silently dropped by last-wins `into {}`."
+  [m]
+  (reduce-kv
+   (fn [acc [p a] v]
+     (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
+           cur (long (get acc k 0))
+           amt (long (or v 0))]
+       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
+   {}
+   (or m {})))
+
+(defn init-fx-ledger
+  "Initializes a pure 0-atom FX swap ledger with maker escrow and consumed-quote tracking.
+   Note (`Axiom L2`): pre-patch legacy `:consumed-quotes` entries lacking `:consumed-quote-expiries`
+   are intentionally retained conservatively until explicitly backfilled."
+  ([] (init-fx-ledger {}))
+  ([{:keys [balances escrow consumed-quotes consumed-quote-expiries burned]}]
+   {:balances (normalize-balance-map balances)
+    :escrow (normalize-balance-map escrow)
+    :consumed-quotes (or consumed-quotes #{})
+    :consumed-quote-expiries (or consumed-quote-expiries {})
+    :burned (or burned {})
+    :echo-burn-for-mint 0}))
+
+(defn prune-consumed-quotes
+  "Purely prunes consumed quote IDs whose `:expiry-epoch < current-epoch` (`Axiom L2`).
+   Since expired quotes are already rejected by `current-epoch > expiry-epoch`, pruning them
+   is strictly replay-safe and prevents cheap-quote cap exhaustion."
+  [ledger {:keys [current-epoch]}]
+  (if (or (not (integer? current-epoch)) (< current-epoch 0))
+    ledger
+    (let [exp-map (or (:consumed-quote-expiries ledger) {})
+          expired-ids (into #{}
+                            (keep (fn [[qid exp]]
+                                    (when (and (integer? exp) (< exp current-epoch))
+                                      qid)))
+                            exp-map)]
+      (if (empty? expired-ids)
+        ledger
+        (-> ledger
+            (update :consumed-quotes #(apply disj (or % #{}) expired-ids))
+            (update :consumed-quote-expiries #(apply dissoc (or % {}) expired-ids)))))))
+
+(defn lock-maker-escrow
+  "Atomically moves `amount` of `asset-id` from `maker`'s balance into maker bridge escrow."
+  [ledger {:keys [maker asset-id amount]}]
+  (let [norm-maker (schema/normalize-hex maker)
+        norm-asset (schema/normalize-asset-id asset-id)
+        bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
+        esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
+    (cond
+      (not (schema/valid-principal? norm-maker))
+      {:ok? false :error :fx-invalid-principal}
+
+      (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
+      {:ok? false :error :fx-invalid-asset}
+
+      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
+      {:ok? false :error :fx-invalid-amount}
+
+      (< bal amount)
+      {:ok? false :error :fx-insufficient-balance :balance bal :required amount}
+
+      (not (safe-add-ok? esc amount))
+      {:ok? false :error :fx-balance-overflow}
+
+      :else
+      {:ok? true
+       :ledger (-> ledger
+                   (assoc-in [:balances [norm-maker norm-asset]] (- bal amount))
+                   (assoc-in [:escrow [norm-maker norm-asset]] (+ esc amount)))})))
+
+(defn unlock-maker-escrow
+  "Atomically returns `amount` of `asset-id` from maker bridge escrow back to `maker`'s balance."
+  [ledger {:keys [maker asset-id amount]}]
+  (let [norm-maker (schema/normalize-hex maker)
+        norm-asset (schema/normalize-asset-id asset-id)
+        bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
+        esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
+    (cond
+      (not (schema/valid-principal? norm-maker))
+      {:ok? false :error :fx-invalid-principal}
+
+      (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
+      {:ok? false :error :fx-invalid-asset}
+
+      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
+      {:ok? false :error :fx-invalid-amount}
+
+      (< esc amount)
+      {:ok? false :error :fx-escrow-insufficient :escrow esc :required amount}
+
+      (not (safe-add-ok? bal amount))
+      {:ok? false :error :fx-balance-overflow}
+
+      :else
+      {:ok? true
+       :ledger (-> ledger
+                   (assoc-in [:escrow [norm-maker norm-asset]] (- esc amount))
+                   (assoc-in [:balances [norm-maker norm-asset]] (+ bal amount)))})))
+
+(defn execute-atomic-swap
+  "Executes an atomic same-ledger `:bridge/swap` (`BIP-051 §3.1`, `Axiom M1`):
+   - Rejects duplicate `quote-id` (`:fx-quote-already-consumed`) and self-swap (`:fx-self-swap-rejected`).
+   - Validates signed quote, domain, TTL, conversion, fee split, and slippage via `evaluate-quote`.
+   - Enforces locked maker escrow (`:fx-escrow-insufficient`) and taker balance (`:fx-insufficient-taker-balance`).
+   - Enforces `<= max-safe-integer` sum guards on every credited account and burned counter.
+   - Atomically consumes `quote-id` and settles both legs with exact conservation."
+  [ledger quote {:keys [taker in-amt min-out-amt operator subnet-treasury] :or {min-out-amt 1}}
+   {:keys [network-uri subnet-id current-epoch generation split-policy max-quote-ttl-epochs]
+    :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
+  (let [ledger (if (and (integer? current-epoch)
+                        (>= (count (:consumed-quotes ledger)) default-max-consumed-quotes))
+                 (prune-consumed-quotes ledger {:current-epoch current-epoch})
+                 ledger)
+        norm-taker (schema/normalize-hex taker)
+        norm-maker (schema/normalize-hex (:maker quote))
+        norm-op (when operator (schema/normalize-hex operator))
+        norm-tr (when subnet-treasury (schema/normalize-hex subnet-treasury))
+        qid (:quote-id quote)]
+    (cond
+      (not (schema/valid-principal? norm-taker))
+      (fx-fail :fx-invalid-principal generation {:taker taker})
+
+      (= norm-taker norm-maker)
+      (fx-fail :fx-self-swap-rejected generation {:maker norm-maker})
+
+      (contains? (:consumed-quotes ledger) qid)
+      (fx-fail :fx-quote-already-consumed generation {:quote-id qid})
+
+      (>= (count (:consumed-quotes ledger)) default-max-consumed-quotes)
+      (fx-fail :fx-consumed-quotes-cap-exceeded generation {:count (count (:consumed-quotes ledger))})
+
+      :else
+      (let [eff-ttl (if (and (integer? max-quote-ttl-epochs) (pos? (long max-quote-ttl-epochs)))
+                      (min (long max-quote-ttl-epochs) default-max-quote-ttl-epochs)
+                      default-max-quote-ttl-epochs)
+            ev (evaluate-quote quote {:in-amt in-amt :min-out-amt min-out-amt}
+                               {:network-uri network-uri
+                                :subnet-id subnet-id
+                                :current-epoch current-epoch
+                                :generation generation
+                                :split-policy split-policy
+                                :max-quote-ttl-epochs eff-ttl})]
+        (if-not (:ok? ev)
+          ev
+          (let [norm-in (schema/normalize-asset-id (:asset-in quote))
+                norm-out (schema/normalize-asset-id (:asset-out quote))
+                out-gross (:out-gross ev)
+                out-net (:out-net ev)
+                {:keys [burned operator-credit subnet-credit echo-burn-for-mint]} (:fee-split ev)
+                taker-in-bal (long (get-in ledger [:balances [norm-taker norm-in]] 0))
+                maker-esc (long (get-in ledger [:escrow [norm-maker norm-out]] 0))
+                op-pk (or norm-op norm-maker)
+                tr-pk (or norm-tr norm-maker)
+                ;; Aggregate all credits per [principal asset] before safe-add check (Axiom L1)
+                credit-deltas (reduce (fn [acc [k amt]]
+                                        (if (pos? amt)
+                                          (update acc k (fnil + 0) amt)
+                                          acc))
+                                      {}
+                                      [[[norm-maker norm-in] in-amt]
+                                       [[norm-taker norm-out] out-net]
+                                       [[op-pk norm-out] operator-credit]
+                                       [[tr-pk norm-out] subnet-credit]])
+                credits-safe? (every? (fn [[k total-delta]]
+                                        (let [cur (long (get-in ledger [:balances k] 0))]
+                                          (safe-add-ok? cur total-delta)))
+                                      credit-deltas)
+                burned-cur (long (get-in ledger [:burned norm-out] 0))
+                echo-burn-cur (long (or (:echo-burn-for-mint ledger) 0))]
+            (cond
+              (< maker-esc out-gross)
+              (fx-fail :fx-escrow-insufficient generation {:escrow maker-esc :required out-gross})
+
+              (< taker-in-bal in-amt)
+              (fx-fail :fx-insufficient-taker-balance generation {:balance taker-in-bal :required in-amt})
+
+              (or (not credits-safe?)
+                  (not (safe-add-ok? burned-cur burned))
+                  (not (safe-add-ok? echo-burn-cur echo-burn-for-mint)))
+              (fx-fail :fx-balance-overflow generation {:quote-id qid})
+
+              :else
+              (let [base-ledger (-> ledger
+                                    (update :consumed-quotes conj qid)
+                                    (assoc-in [:consumed-quote-expiries qid] (:expiry-epoch quote))
+                                    (assoc-in [:balances [norm-taker norm-in]] (- taker-in-bal in-amt))
+                                    (assoc-in [:escrow [norm-maker norm-out]] (- maker-esc out-gross)))
+                    ledger' (-> (reduce-kv (fn [l k delta]
+                                             (update-in l [:balances k] (fnil + 0) delta))
+                                           base-ledger
+                                           credit-deltas)
+                                (cond-> (pos? burned)
+                                  (update-in [:burned norm-out] (fnil + 0) burned))
+                                (cond-> (pos? echo-burn-for-mint)
+                                  (update :echo-burn-for-mint (fnil + 0) echo-burn-for-mint)))]
+                {:ok? true
+                 :quote-id qid
+                 :in-amt in-amt
+                 :out-gross out-gross
+                 :out-net out-net
+                 :fee-split (:fee-split ev)
+                 :ledger ledger'
+                 :effects []}))))))))
 
 (def async-completion-ops
   "Async shell completion ops that MUST carry an explicit `:generation` (`SC-3`)."
@@ -532,7 +964,7 @@
     [state [{:fx/type :fx/diagnose
              :code :bridge-unauthorized-principal
              :op (:op event)}]]
-    (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+    (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (init-fx-ledger))
           res (op-fn fx-ledger event)]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
@@ -548,11 +980,11 @@
 
 (defmethod apply-verb :bridge/escrow-lock
   [state event]
-  (apply-bridge-escrow state event bridge-fx/lock-maker-escrow :bridge/escrow-locked))
+  (apply-bridge-escrow state event lock-maker-escrow :bridge/escrow-locked))
 
 (defmethod apply-verb :bridge/escrow-unlock
   [state event]
-  (apply-bridge-escrow state event bridge-fx/unlock-maker-escrow :bridge/escrow-unlocked))
+  (apply-bridge-escrow state event unlock-maker-escrow :bridge/escrow-unlocked))
 
 (defmethod apply-verb :bridge/swap
   [state event]
@@ -561,7 +993,7 @@
              :code :bridge-unauthorized-principal
              :op :bridge/swap}]]
     (let [cfg (get-in state [:durable :bridge/config])
-          fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+          fx-ledger (or (get-in state [:durable :bridge/fx]) (init-fx-ledger))
           ;; Authoritative state/config fields override event-supplied trust fields (Axiom M1)
           eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
           eff-net (or (:network-uri cfg) (:network-uri event))
@@ -570,9 +1002,9 @@
           eff-op (or (:operator cfg) (:operator event))
           eff-tr (or (:subnet-treasury cfg) (:subnet-treasury event))
           eff-ttl (if (integer? (:max-quote-ttl-epochs cfg))
-                    (min (long (:max-quote-ttl-epochs cfg)) bridge-fx/default-max-quote-ttl-epochs)
-                    bridge-fx/default-max-quote-ttl-epochs)
-          res (bridge-fx/execute-atomic-swap
+                    (min (long (:max-quote-ttl-epochs cfg)) default-max-quote-ttl-epochs)
+                    default-max-quote-ttl-epochs)
+          res (execute-atomic-swap
                fx-ledger
                (:quote event)
                {:taker (:taker event)
@@ -1074,6 +1506,10 @@
                                     :ev-gen (long ev-gen)
                                     :cur-gen cur-gen}] ev-now)
 
+          (= :vote/propose op)
+          (let [[s1 effs] (apply-verb state raw-event)]
+            (fold-diagnostics s1 effs ev-now))
+
           :else
           (let [{:keys [ok? unknown-op? value missing invalid excess valid-flags]} (schema/conform raw-event)]
             (cond
@@ -1184,119 +1620,343 @@
 ;; SC-4b Pure Generation-Tagged Persist Reducer
 ;; ---------------------------------------------------------------------------
 
-(defn init-persist-conn
-  "Initializes the single-authority `SC-4b` persist reducer state map."
-  [initial-durable]
-  (let [d (if (map? initial-durable) initial-durable {})]
-    {:gen 1
-     :seq 0
-     :committed-seq 0
-     :durable d
-     :committed d
-     :in-flight nil
-     :queued nil
-     :pending-sends []
-     :diagnostics {:dropped 0 :causes {} :info {}}}))
+;; =============================================================================
+;; Pure Runtime State & Vote-Floor Helpers (Consolidated from deleted `bitecho.runtime` in BIP-081 W2)
+;; =============================================================================
 
-(defn- persist-diag
-  [pconn code detail]
-  (let [fx {:fx/type :fx/diagnose :code code :detail detail}
-        pconn' (-> pconn
-                   (update-in [:diagnostics :dropped] (fnil inc 0))
-                   (update-in [:diagnostics :causes code] (fnil inc 0)))]
-    [pconn' [fx]]))
+(def ^:private ephemeral-only-keys
+  "Keys that MUST never be serialized to disk (`SC-4a`)."
+  #{:ephemeral :diagnostics :connected? :connection-error :conns :kernel
+    :generations :persist :pending-sends :crypto-pending :crypto-results :pending-queue})
 
-(defn- persist-callback-error
-  [pconn event cur-gen]
-  (let [ev-gen (:generation event)
-        ev-seq (:seq event)
-        inflight (:in-flight pconn)]
+(defn init-runtime-state
+  "Returns a clean `{:durable ... :ephemeral ... :diagnostics ...}` runtime root state."
+  ([]
+   (init-runtime-state {}))
+  ([durable-init]
+   (let [d (if (map? durable-init)
+             (apply dissoc durable-init ephemeral-only-keys)
+             {})
+         d' (update d :voted-epochs #(if (coll? %) (set %) #{}))]
+     {:durable d'
+      :ephemeral {:generations {}
+                  :persist {:generation 0 :phase :idle :last-acked-seq 0 :pending {}}
+                  :crypto-pending {}
+                  :crypto-results {}}
+      :diagnostics {:dropped 0
+                    :causes {}
+                    :info {}}})))
+
+(defn sanitize-persist-durable
+  "SC-4a: Sanitizes an arbitrary durable map for disk persistence, stripping
+   any top-level ephemeral keys and rejecting forbidden secret keys fail-closed."
+  [durable-map]
+  (let [d (if (map? durable-map)
+            (apply dissoc durable-map ephemeral-only-keys)
+            {})
+        bad-keys (schema/find-forbidden-persist-keys d)]
+    (if (seq bad-keys)
+      {:ok? false :code :secret-persist-rejected :forbidden-keys bad-keys}
+      {:ok? true :durable d})))
+
+(defn strip-ephemeral-for-disk
+  "SC-4a: Extracts `:durable` only and rejects forbidden secret keys or ephemeral
+   leakage fail-closed."
+  [rt-state]
+  (sanitize-persist-durable (:durable rt-state)))
+
+(defmethod apply-verb :vote/propose
+  [state {:keys [epoch vote-envelope stream-id]}]
+  (let [ok-ep? #(and (integer? %) (<= -9007199254740991 % 9007199254740991))
+        diag #(vector state [(merge {:fx/type :fx/diagnose :code %1} %2)])]
     (cond
-      (not (integer? ev-gen))
-      (persist-diag pconn :missing-generation {:op (:op event)})
+      (not (ok-ep? epoch)) (diag :invalid-vote-epoch {:epoch epoch})
+      (not (map? vote-envelope)) (diag :invalid-vote-envelope {:epoch (long epoch)})
+      (let [eep (:epoch vote-envelope)] (or (not (ok-ep? eep)) (not= (long epoch) (long eep))))
+      (diag :vote-epoch-mismatch {:epoch (long epoch) :envelope-epoch (:epoch vote-envelope)})
+      (contains? (set (get-in state [:durable :voted-epochs])) (long epoch))
+      (diag :double-vote-prevented {:epoch (long epoch)})
+      :else
+      (let [san (sanitize-persist-durable
+                 (-> (or (:durable state) {})
+                     (assoc :epoch (max (schema/long0 (get-in state [:durable :epoch])) (long epoch)))
+                     (update :voted-epochs (fnil conj #{}) (long epoch))))]
+        (if-not (:ok? san)
+          (diag (:code san) {:forbidden-keys (:forbidden-keys san)})
+          [state
+           [{:fx/type :fx/persist :op :save-root :durable (:durable san)}
+            {:fx/type :fx/stream :op :send :stream-id (or stream-id "bft-mesh")
+             :topic :streamlet/vote :payload vote-envelope}]])))))
 
-      (< (long ev-gen) cur-gen)
-      (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
+(defn- parse-binding-id
+  [m k]
+  (if-not (contains? m k)
+    {:state :absent :value nil}
+    (let [v (get m k)]
+      (cond
+        (nil? v) {:state :absent :value nil}
+        (schema/non-blank-str? v) {:state :valid :value (str/lower-case (str/trim v))}
+        :else {:state :malformed :value v}))))
 
-      (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
-      (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)}))))
+(defn validate-cold-start-keystore-state
+  "SC-4c (`BIP-048` §8 + Wave 2.5 Patch 4 M1): Cold-start keystore-state desync guard.
+   `keystore.enc.edn` is the sole secret source on boot/restore; fails closed on:
+   - malformed non-string/blank principal or pubkey bindings (`:malformed-state-binding`),
+   - any bound state principal/pubkey lacking its counterpart keystore principal/pubkey
+     (`:keystore-missing-for-state`),
+   - any principal or pubkey mismatch (`:keystore-state-desync`)."
+  [opts]
+  (let [m (if (map? opts) opts {})
+        kp (parse-binding-id m :keystore-principal)
+        sp (parse-binding-id m :state-principal)
+        kk (parse-binding-id m :keystore-pubkey)
+        sk (parse-binding-id m :state-pubkey)
+        fail (fn [code extra]
+               (assoc extra :ok? false :error code
+                      :diagnose (assoc extra :fx/type :fx/diagnose :code code)))]
+    (cond
+      (some #(= :malformed (:state %)) [kp sp kk sk])
+      (fail :malformed-state-binding {})
 
-(defn transition-persist
-  "Pure `SC-4b` persist reducer `(transition-persist pconn event) -> [pconn' effects]`:
-   - `<= 1` persist in flight at any time; concurrent `:persist/request` coalesces into `:queued`.
-   - `:persist/saved` matching `(:gen pconn)` and `(:seq (:in-flight pconn))` commits `:durable`,
-     releases `:pending-sends` with `<= seq`, and flushes `:queued` if present.
-   - `:persist/failed` rolls `:durable` back to `:committed`, drops dependent `:pending-sends`,
-     increments `:gen` (fencing late callbacks), and emits a counted `:persist-failed` diagnostic.
-   - Stale `:generation < (:gen pconn)` and unmatched `:seq` callbacks fail visibly and are counted."
-  [pconn event]
-  (let [op (:op event)
-        cur-gen (long (:gen pconn))]
-    (case op
-      :persist/request
-      (let [bad-keys (schema/find-forbidden-persist-keys (:durable event))]
-        (if (seq bad-keys)
-          (persist-diag pconn :secret-persist-rejected {:forbidden-keys bad-keys})
-          (let [next-seq (inc (long (:seq pconn)))
-                next-durable (:durable event)
-                next-sends (cond-> (vec (:pending-sends pconn))
-                             (some? (:pending-send event))
-                             (conj {:seq next-seq :send (:pending-send event)}))]
-            (if (nil? (:in-flight pconn))
-              [(assoc pconn
-                      :seq next-seq
-                      :durable next-durable
-                      :in-flight {:seq next-seq :gen cur-gen :durable next-durable}
-                      :pending-sends next-sends)
-               [{:fx/type :fx/persist
-                 :op :save-root
-                 :gen cur-gen
-                 :seq next-seq
-                 :durable next-durable}]]
-              [(assoc pconn
-                      :seq next-seq
-                      :durable next-durable
-                      :queued {:seq next-seq :durable next-durable}
-                      :pending-sends next-sends)
-               []]))))
+      (and (= :valid (:state sp)) (not= :valid (:state kp)))
+      (fail :keystore-missing-for-state {:state-principal (:value sp)})
 
-      :persist/saved
-      (or (persist-callback-error pconn event cur-gen)
-          (let [inflight (:in-flight pconn)
-                c-seq (long (:seq inflight))
-                released (filterv #(<= (long (:seq %)) c-seq) (:pending-sends pconn))
-                remaining (filterv #(> (long (:seq %)) c-seq) (:pending-sends pconn))
-                q (:queued pconn)
-                base (-> pconn
-                         (assoc :committed (:durable inflight)
-                                :committed-seq c-seq
-                                :in-flight (when q {:seq (:seq q) :gen cur-gen :durable (:durable q)})
-                                :queued nil
-                                :pending-sends remaining))
-                fx (cond-> []
-                     (seq released)
-                     (conj {:fx/type :fx/persist
-                            :op :release-sends
-                            :seq c-seq
-                            :committed-seq c-seq
-                            :sends released})
-                     q
-                     (conj {:fx/type :fx/persist
-                            :op :save-root
-                            :gen cur-gen
-                            :seq (:seq q)
-                            :durable (:durable q)}))]
-            [base fx]))
+      (and (= :valid (:state sk)) (not= :valid (:state kk)))
+      (fail :keystore-missing-for-state {:state-pubkey (:value sk)})
 
-      :persist/failed
-      (or (persist-callback-error pconn event cur-gen)
-          (let [next-gen (inc cur-gen)
-                rolled (-> pconn
-                           (assoc :gen next-gen
-                                  :durable (:committed pconn)
-                                  :in-flight nil
-                                  :queued nil
-                                  :pending-sends []))]
-            (persist-diag rolled :persist-failed {:failed-seq (:seq event) :error (:error event)})))
+      (and (= :valid (:state kp)) (= :valid (:state sp)) (not= (:value kp) (:value sp)))
+      (fail :keystore-state-desync {:keystore-principal (:value kp) :state-principal (:value sp)})
 
-      (persist-diag pconn :unknown-persist-event {:op op}))))
+      (and (= :valid (:state kk)) (= :valid (:state sk)) (not= (:value kk) (:value sk)))
+      (fail :keystore-state-desync {:keystore-pubkey (:value kk) :state-pubkey (:value sk)})
+
+      :else
+      {:ok? true})))
+
+(defn- normalize-node-role
+  [role]
+  (cond
+    (keyword? role) (keyword (str/lower-case (name role)))
+    (schema/non-blank-str? role) (keyword (str/lower-case (str/trim role)))
+    :else nil))
+
+(defn- volatile-tmp-path?
+  [dir]
+  (when (schema/non-blank-str? dir)
+    (let [norm (-> (str/trim dir)
+                   str/lower-case
+                   (str/replace #"\\+" "/")
+                   (str/replace #"/+" "/")
+                   (str/replace #"^\./" "")
+                   (str/replace #"/$" ""))]
+      (boolean (some #(or (= norm %) (str/starts-with? norm (str % "/")))
+                     ["/tmp" "/private/tmp" "/var/tmp" "/dev/shm" "/run/user" "tmp"])))))
+
+(defn validate-state-dir-durability
+  "SC-4c (`BIP-048` §8 + Wave 2.5 Patch 4 L1): Volatile `/tmp` state-dir prohibition.
+   Normalizes string/keyword `:node-role` and fails closed (`:volatile-state-dir-prohibited`)
+   for non-`:light-node` roles (including nil/unknown roles), while permitting ephemeral
+   `:light-node` runs with a counted `:ephemeral-tmp-state-dir` diagnostic warning.
+   Wiring shells should pass canonicalized/realpath state-dir paths."
+  [{:keys [node-role state-dir]}]
+  (let [volatile? (volatile-tmp-path? state-dir)
+        role (normalize-node-role node-role)]
+    (cond
+      (not volatile?)
+      {:ok? true}
+
+      (= :light-node role)
+      {:ok? true
+       :warning :ephemeral-tmp-state-dir
+       :node-role role
+       :state-dir state-dir
+       :diagnose {:fx/type :fx/diagnose
+                  :severity :info
+                  :code :ephemeral-tmp-state-dir
+                  :node-role role
+                  :state-dir state-dir}}
+
+      :else
+      {:ok? false
+       :error :volatile-state-dir-prohibited
+       :node-role role
+       :state-dir state-dir
+       :diagnose {:fx/type :fx/diagnose
+                  :code :volatile-state-dir-prohibited
+                  :node-role role
+                  :state-dir state-dir}})))
+
+(defn vote-shaped-command?
+  "SC-4: Returns true iff `cmd` is a BFT consensus vote/proposal command or canonical `:fx/send`
+   (`:send-vote` or `:send-propose`) that MUST pass through the durable persist-before-vote barrier
+   before network transmission."
+  [cmd]
+  (boolean (and (map? cmd)
+                (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))]
+                  (contains? #{:send-vote :send-propose} op)))))
+
+(defn vote-command-epoch
+  "SC-4: Extracts the integer epoch from an outbound BFT consensus command or canonical `:fx/send`
+   (`:send-vote` or `:send-propose`), or returns `nil` for non-vote commands."
+  [cmd]
+  (when (map? cmd)
+    (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))
+          ep (case op
+               :send-vote (get-in cmd [:vote :epoch])
+               :send-propose (get-in cmd [:block :epoch])
+               nil)]
+      (when (schema/safe-long-int? ep)
+        (long ep)))))
+
+(defn merge-voted-floor-into-state
+  "SC-4 boot merge: unions durable `:voted-epochs` from `voted-floor.fressian`
+   into a restored validator `state` map so a lagged 60s snapshot can never cause
+   post-restart equivocation."
+  [state floor-durable]
+  (let [base (if (map? state) state {})
+        floor-voted (set (filter schema/safe-long-int? (or (:voted-epochs floor-durable) #{})))
+        base-voted (set (or (:voted-epochs base) #{}))
+        merged-voted (into base-voted (map long floor-voted))]
+    (assoc base :voted-epochs merged-voted)))
+
+(defn step-validator-root
+  "Pure atomic validator root reducer (`SC-4b` + `INC-2026-12-28` wire-generation guard):
+   Steps `root0` with `ev` via `step-chain-event` using shell-owned `cur-gen`
+   (NEVER trusting wire `:generation` or `:ingress`), staging `:pending-vote-barrier`
+   when `persist?` is true and vote-shaped commands are emitted."
+  [root0 ev {:keys [from-network? persist?]}]
+  (let [gcid (or (get-in root0 [:durable :chain :config :network-genesis-cid])
+                 zero-genesis-cid)
+        cur-gen (long (or (get-in root0 [:ephemeral :generations [gcid :chain]]) 1))
+        res (try
+              (step-chain-event
+               root0 ev
+               {:genesis-cid gcid
+                :ingress (if from-network?
+                           :wire
+                           (or (:ingress ev) (if (= (:type ev) :tick) :timer :internal)))
+                :scope :chain
+                :generation cur-gen})
+              (catch #?(:clj Throwable :cljs :default) t {:exception t}))]
+    (if-let [t (:exception res)]
+      (let [msg (schema/err-msg t)]
+        [(-> root0
+             (update-in [:durable :chain :event-errors-count] (fnil inc 0))
+             (assoc-in [:durable :chain :last-event-error] msg))
+         [{:fx/type :fx/diagnose :code :validator-event-error :event-type (:type ev) :detail msg}]])
+      (let [{new-state :state effects :effects k1 :kernel} res
+            v-cmds (when persist? (filterv vote-shaped-command? effects))
+            v-eps (keep vote-command-epoch v-cmds)
+            root1 (cond-> (merge root0 (select-keys k1 [:durable :ephemeral :diagnostics]))
+                    (seq v-cmds)
+                    (assoc-in [:ephemeral :pending-vote-barrier]
+                              {:prev (select-keys root0 [:durable :ephemeral :diagnostics])
+                               :max-ep (reduce max 0 v-eps)
+                               :voted-epochs (into (set (or (:voted-epochs new-state) #{})) v-eps)
+                               :cmd-type (or (:op (first v-cmds)) (:type (first v-cmds)))})
+                    (empty? v-cmds)
+                    (update :ephemeral dissoc :pending-vote-barrier))]
+        [root1 effects]))))
+
+(defn merge-bounded-voted-floor
+  "Purely unions `incoming` epochs into `prev-floor`, bounding to the latest 1024 epochs."
+  [prev-floor incoming]
+  (let [u (into (set (or prev-floor #{})) (or incoming #{}))]
+    (if (> (count u) 1024) (set (take-last 1024 (sort u))) u)))
+
+(defn rollback-pending-vote-barrier
+  "Pure `SC-4b` rollback helper restoring `:prev` kernel slices when vote-floor persistence fails."
+  [st]
+  (if-let [prev (get-in st [:ephemeral :pending-vote-barrier :prev])]
+    (-> (merge st prev) (update :ephemeral dissoc :pending-vote-barrier))
+    st))
+
+(defn conn-close-event
+  "Builds a schema-valid `:conn/close` event using `rt-state`'s current generation for `peer-id`."
+  [rt-state gc peer-id]
+  {:op :conn/close :ingress :shell
+   :genesis-cid (if (schema/valid-cid64? gc) gc zero-genesis-cid)
+   :scope :conn
+   :generation (long (or (get-in rt-state [:ephemeral :conns peer-id :generation])
+                         (current-generation rt-state)))
+   :peer-id peer-id :reason :shutdown})
+
+;; =============================================================================
+;; Persistence Sanitizers (Consolidated from deleted `bitecho.state.root` per BIP-081 CC-1.5)
+;; =============================================================================
+
+(def forbidden-persistence-keys
+  "Keys that MUST NEVER survive persistence sanitization (runtime liveness, sockets, secrets)."
+  #{:connected?
+    :connection-error
+    :node-privkey
+    :private-key
+    :privkey
+    :tls-secret
+    :key-pem
+    :socket
+    :channel
+    :node
+    :read-index
+    :read-index-ops
+    :storage-read-cache
+    :datalog
+    :datalog-in-flight
+    :bridge-preimages
+    :archival-keyboxes
+    :trusted-root-anchors
+    :deks
+    :unsealed-telemetry
+    :witness-privkeys
+    :rt-slots})
+
+(defn- strip-forbidden-recursive
+  "Recursively removes `forbidden-persistence-keys` from nested maps without probing
+   string-keyed `sorted-map`s with keyword lookups (CLJS `CompareError` safe).
+   When `skip-top` is non-empty, top-level keys in `skip-top` are preserved untouched."
+  ([x] (strip-forbidden-recursive x nil))
+  ([x skip-top]
+   (cond
+     (map? x)
+     (let [rec? (record? x)]
+       (reduce-kv
+        (fn [acc k v]
+          (cond
+            (and (keyword? k)
+                 (or (= "shell" (namespace k))
+                     (contains? forbidden-persistence-keys k)))
+            (if rec? (dissoc acc k) acc)
+
+            (and skip-top (keyword? k) (contains? skip-top k))
+            (if rec? acc (assoc acc k v))
+
+            :else
+            (assoc acc k (strip-forbidden-recursive v))))
+        (if rec? x (empty x))
+        x))
+
+     (vector? x) (mapv strip-forbidden-recursive x)
+     (set? x) (into (empty x) (map strip-forbidden-recursive) x)
+     (seq? x) (doall (map strip-forbidden-recursive x))
+     :else x)))
+
+(defn sanitize-validator-snapshot-for-persistence
+  "BIP-066 Wave 1: O(1)-bulk validator snapshot persistence sanitizer.
+   Drops top-level `:shell/*` and `forbidden-persistence-keys`, preserves values under
+   `skip-bulk-keys` untouched (`identical?`, zero walk/copy), recursively strips all
+   remaining keys, and preserves any custom `[:shell/persistence :sanitizer]` hook."
+  [root skip-bulk-keys]
+  (let [custom-fn (when (map? root)
+                    (some-> (schema/safe-map-get root :shell/persistence)
+                            (schema/safe-map-get :sanitizer)))
+        base (strip-forbidden-recursive root skip-bulk-keys)]
+    (if (fn? custom-fn)
+      (strip-forbidden-recursive (custom-fn base) skip-bulk-keys)
+      base)))
+
+(defn sanitize-state-root-for-persistence
+  "BIP-028 §2.3: Strips all `:shell/*` keys and forbidden runtime/secret keys from `root`,
+   then applies any registered `:shell/persistence :sanitizer` fn."
+  [root]
+  (sanitize-validator-snapshot-for-persistence root nil))
+

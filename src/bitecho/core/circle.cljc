@@ -56,15 +56,6 @@
         norm-set (set (keep normalize-spki-pubkey twin-set))]
     (boolean (and spki (contains? norm-set spki)))))
 
-(defn validate-advisory-twin-registry-transition
-  "Enforces that `:advisory-twin-pubkeys` is strictly grow-only (monotonic superset)."
-  [prev-set next-set]
-  (let [p (set (keep normalize-spki-pubkey prev-set))
-        n (set (keep normalize-spki-pubkey next-set))]
-    (if (every? #(contains? n %) p)
-      {:ok? true :advisory-twin-pubkeys n}
-      (principal/desc-diag-fail :advisory-twin-registry-shrunk {:removed (vec (remove n p))}))))
-
 ;; =============================================================================
 ;; 3. Unified `:directory/entity-descriptor` v2 (Blocker 2, 6, INV-C2..C5)
 ;; =============================================================================

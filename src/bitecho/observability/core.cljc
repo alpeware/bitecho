@@ -455,50 +455,6 @@
    :event-loop-lag-ms (double (or event-loop-lag-ms 0.0))
    :gc-pause-ms (double (or gc-pause-ms 0.0))})
 
-(defn collect-jvm-runtime
-  "Builds a P-OBS-3 JVM runtime telemetry record."
-  [{:keys [node-id heap-used-bytes heap-max-bytes gc-pause-ms thread-count]}]
-  {:schema "bitecho-obs-collector-v1"
-   :collector :jvm-runtime
-   :node-id (str (or node-id "unknown"))
-   :heap-used-bytes (long (or heap-used-bytes 0))
-   :heap-max-bytes (long (or heap-max-bytes 0))
-   :gc-pause-ms (double (or gc-pause-ms 0.0))
-   :thread-count (long (or thread-count 0))})
-
-(defn collect-browser-runtime
-  "Builds a P-OBS-3 browser runtime telemetry record."
-  [{:keys [node-id js-heap-used-bytes js-heap-limit-bytes nav-latency-ms]}]
-  {:schema "bitecho-obs-collector-v1"
-   :collector :browser-runtime
-   :node-id (str (or node-id "browser"))
-   :js-heap-used-bytes (long (or js-heap-used-bytes 0))
-   :js-heap-limit-bytes (long (or js-heap-limit-bytes 0))
-   :nav-latency-ms (double (or nav-latency-ms 0.0))})
-
-(defn collect-dns-metric
-  "Builds a P-OBS-3 DNS service telemetry record (hashes query name)."
-  [{:keys [node-id query-type name latency-ms rcode salt]}]
-  {:schema "bitecho-obs-collector-v1"
-   :collector :dns
-   :node-id (str (or node-id "unknown"))
-   :query-type (str (or query-type "A"))
-   :name-hash (hash-source-id name salt)
-   :latency-ms (double (or latency-ms 0.0))
-   :rcode (str (or rcode "NOERROR"))})
-
-(defn collect-http-metric
-  "Builds a P-OBS-3 HTTP service telemetry record (hashes client source ID; never stores raw IP)."
-  [{:keys [node-id route status latency-ms bytes source-id salt]}]
-  {:schema "bitecho-obs-collector-v1"
-   :collector :http
-   :node-id (str (or node-id "unknown"))
-   :route (str (or route "/"))
-   :status (long (or status 200))
-   :latency-ms (double (or latency-ms 0.0))
-   :bytes (long (or bytes 0))
-   :source-hash (hash-source-id source-id salt)})
-
 (defn collect-relay-metric
   "Builds a P-OBS-3 relay service telemetry record."
   [{:keys [node-id poll-queue-depth fanout-count active-waiters dropped]}]
@@ -509,20 +465,6 @@
    :fanout-count (long (or fanout-count 0))
    :active-waiters (long (or active-waiters 0))
    :dropped (long (or dropped 0))})
-
-(defn collect-disk-metric
-  "Builds a P-OBS-3 disk usage telemetry record."
-  [{:keys [node-id mount used-bytes total-bytes]}]
-  (let [used (max 0 (long (or used-bytes 0)))
-        total (max 1 (long (or total-bytes 1)))
-        free-pct (* 100.0 (/ (double (max 0 (- total used))) (double total)))]
-    {:schema "bitecho-obs-collector-v1"
-     :collector :disk
-     :node-id (str (or node-id "unknown"))
-     :mount (str (or mount "/"))
-     :used-bytes used
-     :total-bytes total
-     :free-pct free-pct}))
 
 (defn collect-supervisor-event
   "Builds a P-OBS-3 / P-OBS-4 supervisor lifecycle record carrying preserved crash-context."

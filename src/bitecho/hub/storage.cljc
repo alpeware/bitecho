@@ -709,229 +709,102 @@
                                              "chunks_count" (:chunks-count net-receipt)))
                            (into cache-effs (:effects rec-res)))))))))
 
-(defn exec-artifact-put
-  "Executes `artifact-put` command purely within the storage hub."
-  [state effective-map privkey-bytes sub-id]
+(defn- exec-artifact-write
+  [state effective-map privkey-bytes sub-id revoke?]
   (let [raw-burn (schema/kget-some effective-map "burn" :burn)
-        default-burn (if (get state :economy-enabled? true)
-                       (max 100 (common/effective-signaling-burn-floor state))
-                       0)
-        burn-amt (max 0 (long (if (some? raw-burn)
-                                (or (common/parse-long-safe raw-burn default-burn) default-burn)
-                                default-burn)))
+        default-burn (if (get state :economy-enabled? true) (max 100 (common/effective-signaling-burn-floor state)) 0)
+        burn-amt (max 0 (long (if (some? raw-burn) (or (common/parse-long-safe raw-burn default-burn) default-burn) default-burn)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
-                            sub-id (:subnet-id state) "global"))
+            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
             path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
-            bs (extract-artifact-bytes effective-map)]
+            bs (when-not revoke? (extract-artifact-bytes effective-map))]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
-          (common/hub-ok (common/bump-diag state :artifact-put-rejected)
+          (common/hub-ok (common/bump-diag state (if revoke? :artifact-revoke-rejected :artifact-put-rejected))
                          {"ok" false "error" "invalid-artifact-path" "path" path})
 
-          (nil? bs)
+          (and (not revoke?) (nil? bs))
           (common/hub-ok (common/bump-diag state :artifact-put-rejected)
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [explicit-mt (schema/kget effective-map "media_type" "media-type" :media-type)
-                media-type (infer-artifact-media-type path explicit-mt)
-                blob (data/make-blob bs media-type)
+          (let [blob (when-not revoke? (data/make-blob bs (infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
                 cid (:blob/cid blob)
-                local-prev-seq (record/state-min-seq st-after-burn subnet path)
-                remote-seq (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
-                prev-seq (max local-prev-seq remote-seq)
+                prev-seq (max (record/state-min-seq st-after-burn subnet path)
+                              (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0)))
                 explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
                              {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey st-after-burn))
-                    fallback-kp (when-not privkey-bytes
-                                  (crypto/generate-keypair (str "artifact-authority-" my-pub)))
+                    fallback-kp (when-not privkey-bytes (crypto/generate-keypair (str "artifact-authority-" my-pub)))
                     eff-priv (or privkey-bytes (:private fallback-kp))
                     eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
                     ts (resolve-now-ms effective-map)
-                    raw-replicas (or (get effective-map "replicas") (:replicas effective-map) (:artifact-replicas st-after-burn))
+                    raw-replicas (when-not revoke? (or (get effective-map "replicas") (:replicas effective-map) (:artifact-replicas st-after-burn)))
                     replicas (when (sequential? raw-replicas) (vec (map str raw-replicas)))
-                    raw-confirmed (or (get effective-map "confirmed_replicas") (:confirmed-replicas effective-map))
+                    raw-confirmed (when-not revoke? (or (get effective-map "confirmed_replicas") (:confirmed-replicas effective-map)))
                     confirmed-replicas (when (sequential? raw-confirmed) (vec (map str raw-confirmed)))
-                    req-quorum (common/parse-long-safe (or (get effective-map "replica_quorum") (:replica-quorum effective-map)) nil)
-                    quorum-unmet? (and (some? req-quorum)
-                                       (some? confirmed-replicas)
-                                       (< (count confirmed-replicas) (long req-quorum)))]
-                (if quorum-unmet?
+                    req-quorum (when-not revoke? (common/parse-long-safe (or (get effective-map "replica_quorum") (:replica-quorum effective-map)) nil))]
+                (if (and (some? req-quorum) (some? confirmed-replicas) (< (count confirmed-replicas) (long req-quorum)))
                   (let [missing-reps (vec (remove (set confirmed-replicas) (or replicas [])))
-                        diag {"reason" "artifact-replica-quorum-unmet"
-                              "required_quorum" (long req-quorum)
-                              "confirmed_replicas" confirmed-replicas
-                              "missing_replicas" missing-reps}]
+                        diag {"reason" "artifact-replica-quorum-unmet" "required_quorum" (long req-quorum)
+                              "confirmed_replicas" confirmed-replicas "missing_replicas" missing-reps}]
                     (common/hub-ok (common/bump-diag state :artifact-replica-quorum-unmet)
-                                   {"ok" false
-                                    "error" "artifact-replica-quorum-unmet"
-                                    "subnet_id" subnet
-                                    "path" path
-                                    "cid" cid
-                                    "required_quorum" (long req-quorum)
-                                    "confirmed_replicas" confirmed-replicas
-                                    "missing_replicas" missing-reps
-                                    "diagnose" diag}))
-                  (let [unsigned-ptr (cond-> {:pointer/subnet subnet
-                                              :pointer/path path
-                                              :pointer/authority eff-pub
-                                              :pointer/seq seq-num
-                                              :pointer/leader-term 1
-                                              :pointer/target cid
-                                              :pointer/proof (artifact-put-pointer-proof st-after-burn path)
-                                              :pointer/timestamp ts}
+                                   {"ok" false "error" "artifact-replica-quorum-unmet" "subnet_id" subnet "path" path
+                                    "cid" cid "required_quorum" (long req-quorum) "confirmed_replicas" confirmed-replicas
+                                    "missing_replicas" missing-reps "diagnose" diag}))
+                  (let [unsigned-ptr (cond-> {:pointer/subnet subnet :pointer/path path :pointer/authority eff-pub
+                                              :pointer/seq seq-num :pointer/leader-term 1 :pointer/target cid
+                                              :pointer/proof (artifact-put-pointer-proof st-after-burn path) :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
                         ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                     (if-not (:ok? ptr-res)
                       (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
                                      {"ok" false "error" (name (:error ptr-res)) "path" path})
-                      (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
-                                  (seq replicas) (assoc :pointer/replicas replicas))
-                            rep-payload {:protocol-version common/current-wire-version
-                                         :wire-format common/current-wire-format
-                                         :bitecho/type :artifact-replicate
-                                         :type :artifact-replicate
-                                         :subnet-id subnet
-                                         :path path
-                                         :cid cid
-                                         :seq seq-num
-                                         :blob blob
-                                         :pointer ptr
-                                         :replicas replicas
-                                         :sender eff-pub
-                                         :epoch (long (or (:epoch st-after-burn) 0))
-                                         :timestamp ts}
-                            outer-sub (if (pos? burn-amt) "*" subnet)
+                      (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts) (seq replicas) (assoc :pointer/replicas replicas))
+                            rep-payload (cond-> {:protocol-version common/current-wire-version :wire-format common/current-wire-format
+                                                 :bitecho/type :artifact-replicate :type :artifact-replicate :subnet-id subnet
+                                                 :path path :cid cid :seq seq-num :blob blob :pointer ptr :sender eff-pub
+                                                 :epoch (long (or (:epoch st-after-burn) 0)) :timestamp ts}
+                                          revoke? (assoc :tombstoned true)
+                                          (not revoke?) (assoc :replicas replicas))
                             rep-envelope (when eff-priv
-                                           (let [gossip-env (common/build-gossip-envelope
-                                                             eff-pub
-                                                             eff-priv
-                                                             (common/freeze-payload rep-payload)
-                                                             burn-amt
-                                                             outer-sub)]
-                                             (merge rep-payload gossip-env {:p2p-broadcast? true})))
-                            rec-res (record/apply-pointer-record st-after-burn ptr
-                                                                 {:size-bytes (fressian/count-bytes bs)
-                                                                  :strict-delta? false})]
+                                           (merge rep-payload
+                                                  (common/build-gossip-envelope eff-pub eff-priv (common/freeze-payload rep-payload) burn-amt (if (pos? burn-amt) "*" subnet))
+                                                  {:p2p-broadcast? true}))
+                            sz (when-not revoke? (fressian/count-bytes bs))
+                            rec-res (record/apply-pointer-record st-after-burn ptr (cond-> {:strict-delta? false} sz (assoc :size-bytes sz)))]
                         (if-not (:applied? rec-res)
                           (record-reject-fx state rec-res)
-                          (common/hub-fx (-> (:state rec-res)
-                                             (assoc-in [:blobs cid] blob)
-                                             (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                                         {:reply (cond-> {"ok" true
-                                                          "subnet_id" subnet
-                                                          "path" path
-                                                          "cid" cid
-                                                          "seq" seq-num
-                                                          "authority" eff-pub
-                                                          "size_bytes" (fressian/count-bytes bs)
-                                                          "burn" burn-amt
-                                                          "blob" blob
-                                                          "pointer" ptr}
+                          (common/hub-fx (if revoke?
+                                           (common/sync-read-index-tombstone (:state rec-res) st-after-burn subnet path :artifact ptr)
+                                           (-> (:state rec-res) (assoc-in [:blobs cid] blob) (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr)))
+                                         {:reply (cond-> {"ok" true "subnet_id" subnet "path" path "cid" cid "seq" seq-num
+                                                          "authority" eff-pub "burn" burn-amt "pointer" ptr}
+                                                   revoke? (assoc "tombstoned" true)
+                                                   (not revoke?) (assoc "size_bytes" sz "blob" blob)
                                                    (seq replicas) (assoc "replicas" replicas)
-                                                   (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
-                                                                             "quorum_confirmed" true))
+                                                   (some? req-quorum) (assoc "replica_quorum" (long req-quorum) "quorum_confirmed" true))
                                           :envelopes (when rep-envelope [rep-envelope])
-                                          :extra (into [(common/cas-fx {:cid cid
-                                                                        :blob blob
-                                                                        :size-bytes (fressian/count-bytes bs)
-                                                                        :media-type (:blob/media-type blob)
-                                                                        :tier :active-pointer})]
-                                                       (:effects rec-res))}))))))))))))))
+                                          :extra (if revoke?
+                                                   (:effects rec-res)
+                                                   (into [(common/cas-fx {:cid cid :blob blob :size-bytes sz :media-type (:blob/media-type blob) :tier :active-pointer})]
+                                                         (:effects rec-res)))}))))))))))))))
+
+(defn exec-artifact-put
+  "Executes `artifact-put` command purely within the storage hub."
+  [state effective-map privkey-bytes sub-id]
+  (exec-artifact-write state effective-map privkey-bytes sub-id false))
 
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (schema/kget-some effective-map "burn" :burn)
-        default-burn (if (get state :economy-enabled? true)
-                       (max 100 (common/effective-signaling-burn-floor state))
-                       0)
-        burn-amt (max 0 (long (if (some? raw-burn)
-                                (or (common/parse-long-safe raw-burn default-burn) default-burn)
-                                default-burn)))
-        burn-chk (common/check-and-deduct-burn state burn-amt)]
-    (if-not (:ok? burn-chk)
-      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
-      (let [st-after-burn (:state burn-chk)
-            subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
-                            sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")]
-        (if (or (str/blank? path) (str/includes? path ".."))
-          (common/hub-ok (common/bump-diag state :artifact-revoke-rejected)
-                         {"ok" false "error" "invalid-artifact-path" "path" path})
-          (let [local-prev-seq (record/state-min-seq st-after-burn subnet path)
-                remote-seq (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
-                prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
-                seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
-            (if (<= seq-num prev-seq)
-              (common/hub-ok (common/bump-diag state :stale-pointer-seq)
-                             {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
-              (let [my-pub (common/normalize-pubkey-hex (:pubkey st-after-burn))
-                    fallback-kp (when-not privkey-bytes
-                                  (crypto/generate-keypair (str "artifact-authority-" my-pub)))
-                    eff-priv (or privkey-bytes (:private fallback-kp))
-                    eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
-                    ts (resolve-now-ms effective-map)
-                    unsigned-ptr {:pointer/subnet subnet
-                                  :pointer/path path
-                                  :pointer/authority eff-pub
-                                  :pointer/seq seq-num
-                                  :pointer/leader-term 1
-                                  :pointer/target nil
-                                  :pointer/proof (artifact-put-pointer-proof st-after-burn path)
-                                  :pointer/timestamp ts}
-                    ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
-                (if-not (:ok? ptr-res)
-                  (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
-                                 {"ok" false "error" (name (:error ptr-res)) "path" path})
-                  (let [ptr (assoc (:pointer ptr-res) :pointer/timestamp ts)
-                        rep-payload {:protocol-version common/current-wire-version
-                                     :wire-format common/current-wire-format
-                                     :bitecho/type :artifact-replicate
-                                     :type :artifact-replicate
-                                     :subnet-id subnet
-                                     :path path
-                                     :cid nil
-                                     :tombstoned true
-                                     :seq seq-num
-                                     :blob nil
-                                     :pointer ptr
-                                     :sender eff-pub
-                                     :epoch (long (or (:epoch st-after-burn) 0))
-                                     :timestamp ts}
-                        outer-sub (if (pos? burn-amt) "*" subnet)
-                        rep-envelope (when eff-priv
-                                       (let [gossip-env (common/build-gossip-envelope
-                                                         eff-pub
-                                                         eff-priv
-                                                         (common/freeze-payload rep-payload)
-                                                         burn-amt
-                                                         outer-sub)]
-                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))
-                        rec-res (record/apply-pointer-record st-after-burn ptr {:strict-delta? false})]
-                    (if-not (:applied? rec-res)
-                      (record-reject-fx state rec-res)
-                      (common/hub-fx (-> (:state rec-res)
-                                         (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
-                                     {:reply {"ok" true
-                                              "subnet_id" subnet
-                                              "path" path
-                                              "cid" nil
-                                              "tombstoned" true
-                                              "seq" seq-num
-                                              "authority" eff-pub
-                                              "burn" burn-amt
-                                              "pointer" ptr}
-                                      :envelopes (when rep-envelope [rep-envelope])
-                                      :extra (:effects rec-res)}))))))))))))
+  (exec-artifact-write state effective-map privkey-bytes sub-id true))
 
 (defn- resolve-artifact-get-blob-payload
   "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
@@ -2173,166 +2046,50 @@
    in `:diagnostics` and a `:diagnose` effect is emitted (Axiom L3 / Lumen L1)."
   128)
 
-(defn hydrate-fetched-artifact-list
-  "Pure Sans-IO (#6 / lumen-0196 `artifact-list` batch hydration, Axiom L2/L3 + Lumen L1):
-   verifies up to `max-artifact-list-readthrough-entries` pointers fail-closed via
-   `hydrate-fetched-artifact-pointer`, ALWAYS threading state forward so verification
-   failures increment `[:diagnostics :remote-pointer-verify-failed]`, lagging seqs increment
-   `:stale-ignored-count` + `[:diagnostics :stale-remote-pointer-ignored]` without downgrading,
-   and counts `[:diagnostics :artifact-list-readthrough-truncated]` when truncated."
-  [state subnet raw-entries]
+(defn- hydrate-fetched-pointer-list
+  [state subnet raw-entries kind hydrate-fn]
   (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
         total (count entries)
         truncated? (> total max-artifact-list-readthrough-entries)
         capped (if truncated? (subvec entries 0 max-artifact-list-readthrough-entries) entries)
-        st0 (if truncated?
-              (common/bump-diag state :artifact-list-readthrough-truncated)
-              state)
+        st0 (if truncated? (common/bump-diag state :artifact-list-readthrough-truncated) state)
         eff0 (if truncated?
-               [{:fx/type :fx/diagnose
-                 :reason :artifact-list-readthrough-truncated
-                 :subnet subnet
-                 :total total
-                 :limit max-artifact-list-readthrough-entries}]
+               [{:fx/type :fx/diagnose :reason :artifact-list-readthrough-truncated
+                 :subnet subnet :total total :limit max-artifact-list-readthrough-entries}]
                [])]
     (reduce
      (fn [acc e]
        (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
-             norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-             p-path (when norm-ptr (:pointer/path norm-ptr))]
+             p-path (some-> (core-infra/normalize-artifact-pointer raw-ptr) :pointer/path)]
          (if-not (schema/non-blank-str? p-path)
            (-> acc
                (update :state common/bump-diag :remote-pointer-verify-failed)
                (update :failed-count inc)
-               (update :effects conj {:fx/type :fx/diagnose
-                                      :reason :remote-pointer-missing-path
-                                      :kind :artifact-list
-                                      :subnet subnet}))
-           (let [hyd (hydrate-fetched-artifact-pointer (:state acc) subnet p-path raw-ptr)]
+               (update :effects conj {:fx/type :fx/diagnose :reason :remote-pointer-missing-path
+                                      :kind kind :subnet subnet}))
+           (let [hyd (hydrate-fn (:state acc) subnet p-path raw-ptr)
+                 err (:error hyd)
+                 diag (or (:diagnose hyd)
+                          {:fx/type :fx/diagnose :reason (or err :remote-pointer-verify-failed)
+                           :kind kind :subnet subnet})]
              (cond
-               (:ok? hyd)
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :hydrated-count inc))
-
-               (= :stale-remote-pointer (:error hyd))
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :stale-ignored-count (fnil inc 0))
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason :stale-remote-pointer
-                                              :kind :artifact-list
-                                              :subnet subnet})))
-
-               (= :remote-pointer-equivocation (:error hyd))
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :equivocation-count (fnil inc 0))
-                   (update :failed-count inc)
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason :remote-pointer-equivocation
-                                              :kind :artifact-list
-                                              :subnet subnet})))
-
-               :else
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :failed-count inc)
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason (or (:error hyd) :remote-pointer-verify-failed)
-                                              :kind :artifact-list
-                                              :subnet subnet}))))))))
-     {:state st0
-      :hydrated-count 0
-      :failed-count 0
-      :stale-ignored-count 0
-      :equivocation-count 0
-      :truncated? truncated?
-      :total-entries total
-      :effects eff0}
+               (:ok? hyd) (-> acc (assoc :state (:state hyd)) (update :hydrated-count inc))
+               (= :stale-remote-pointer err) (-> acc (assoc :state (:state hyd)) (update :stale-ignored-count (fnil inc 0)) (update :effects conj diag))
+               (= :remote-pointer-equivocation err) (-> acc (assoc :state (:state hyd)) (update :equivocation-count (fnil inc 0)) (update :failed-count inc) (update :effects conj diag))
+               :else (-> acc (assoc :state (:state hyd)) (update :failed-count inc) (update :effects conj diag)))))))
+     {:state st0 :hydrated-count 0 :failed-count 0 :stale-ignored-count 0
+      :equivocation-count 0 :truncated? truncated? :total-entries total :effects eff0}
      capped)))
+
+(defn hydrate-fetched-artifact-list
+  "Pure Sans-IO (`artifact-list` batch hydration) verifying up to `max-artifact-list-readthrough-entries` pointers."
+  [state subnet raw-entries]
+  (hydrate-fetched-pointer-list state subnet raw-entries :artifact-list hydrate-fetched-artifact-pointer))
 
 (defn hydrate-fetched-storage-list
-  "Pure Sans-IO (lumen-0196 `storage-list` batch hydration): verifies up to
-   `max-artifact-list-readthrough-entries` storage pointers fail-closed via
-   `hydrate-fetched-storage-pointer` with monotonic seq protection."
+  "Pure Sans-IO (`storage-list` batch hydration) verifying up to `max-artifact-list-readthrough-entries` pointers."
   [state subnet raw-entries]
-  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
-        total (count entries)
-        truncated? (> total max-artifact-list-readthrough-entries)
-        capped (if truncated? (subvec entries 0 max-artifact-list-readthrough-entries) entries)
-        st0 (if truncated?
-              (common/bump-diag state :artifact-list-readthrough-truncated)
-              state)
-        eff0 (if truncated?
-               [{:fx/type :fx/diagnose
-                 :reason :artifact-list-readthrough-truncated
-                 :subnet subnet
-                 :total total
-                 :limit max-artifact-list-readthrough-entries}]
-               [])]
-    (reduce
-     (fn [acc e]
-       (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
-             norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-             p-path (when norm-ptr (:pointer/path norm-ptr))]
-         (if-not (schema/non-blank-str? p-path)
-           (-> acc
-               (update :state common/bump-diag :remote-pointer-verify-failed)
-               (update :failed-count inc)
-               (update :effects conj {:fx/type :fx/diagnose
-                                      :reason :remote-pointer-missing-path
-                                      :kind :storage-list
-                                      :subnet subnet}))
-           (let [hyd (hydrate-fetched-storage-pointer (:state acc) subnet p-path raw-ptr)]
-             (cond
-               (:ok? hyd)
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :hydrated-count inc))
-
-               (= :stale-remote-pointer (:error hyd))
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :stale-ignored-count (fnil inc 0))
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason :stale-remote-pointer
-                                              :kind :storage-list
-                                              :subnet subnet})))
-
-               (= :remote-pointer-equivocation (:error hyd))
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :equivocation-count (fnil inc 0))
-                   (update :failed-count inc)
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason :remote-pointer-equivocation
-                                              :kind :storage-list
-                                              :subnet subnet})))
-
-               :else
-               (-> acc
-                   (assoc :state (:state hyd))
-                   (update :failed-count inc)
-                   (update :effects conj (or (:diagnose hyd)
-                                             {:fx/type :fx/diagnose
-                                              :reason (or (:error hyd) :remote-pointer-verify-failed)
-                                              :kind :storage-list
-                                              :subnet subnet}))))))))
-     {:state st0
-      :hydrated-count 0
-      :failed-count 0
-      :stale-ignored-count 0
-      :equivocation-count 0
-      :truncated? truncated?
-      :total-entries total
-      :effects eff0}
-     capped)))
+  (hydrate-fetched-pointer-list state subnet raw-entries :storage-list hydrate-fetched-storage-pointer))
 
 (def max-capability-list-readthrough-entries
   "Maximum number of entries hydrated per `:capability-list` read-through."

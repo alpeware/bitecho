@@ -454,12 +454,6 @@
 
     :else x))
 
-(defn agent-event-signing-bytes
-  "Serializes agent principal/public key and event map into deterministic v2 canonical Fressian signing bytes."
-  [agent-pubkey-hex event]
-  (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)]
-    (principal/encode-signing-payload [(or agent-pubkey-hex "") (canonicalize-for-signing clean)])))
-
 (def current-wire-version
   "Current Bitecho mesh wire protocol envelope version."
   1)
@@ -494,16 +488,6 @@
 
 (def ^{:doc "Set of reserved wire formats for future milestones."}
   reserved-wire-formats #{"transit-json" "transit-msgpack" :transit-json :transit-msgpack})
-
-(defn valid-agent-envelope-format?
-  "Pure helper verifying agent wire protocol envelope format compatibility.
-   Returns true if :wire-format is absent/nil (legacy unversioned N-1) or in supported-wire-formats."
-  [msg]
-  (if-not (map? msg)
-    false
-    (let [fmt (or (:wire-format msg) (get msg "wire_format") (get msg "wire-format"))]
-      (or (nil? fmt)
-          (contains? supported-wire-formats fmt)))))
 
 (def encode-agent-envelope-wire "Re-export of `bitecho.rpc.envelope-v2/encode-agent-envelope-wire`." env2/encode-agent-envelope-wire)
 
@@ -1219,9 +1203,9 @@
                       [{:fx/type :fx/stream :op :close-node :node (:node existing) :generation (:generation existing 0)}]
                       [])
             ord-of #(or (:sent-msg-order %) (vec (conn-sent-msg-ids %)))
-            merged-order (vec (distinct (if superseded? (ord-of anon-conn) (into (ord-of existing) (ord-of anon-conn)))))
-            n (count merged-order)
-            capped-order (if (> n 1024) (subvec merged-order (- n 1024)) merged-order)
+            cap-v #(if (> (count %1) %2) (subvec %1 (- (count %1) %2)) %1)
+            capped-order (cap-v (vec (distinct (if superseded? (ord-of anon-conn) (into (ord-of existing) (ord-of anon-conn))))) 1024)
+            capped-pa (cap-v (conj (vec (:prev-aliases existing)) anon-key) 16)
             rebound-conn (assoc anon-conn
                                 :generation (inc (max (l0 anon-conn :generation) (l0 existing :generation)))
                                 :phase (if (some? cid) :open (:phase anon-conn))
@@ -1231,7 +1215,8 @@
                                 :dropped (+ (l0 anon-conn :dropped) (l0 existing :dropped))
                                 :ignored-stale (+ (l0 anon-conn :ignored-stale) (l0 existing :ignored-stale))
                                 :sent-msg-ids (set capped-order)
-                                :sent-msg-order capped-order)]
+                                :sent-msg-order capped-order
+                                :prev-aliases capped-pa)]
         [(-> conns-map (dissoc anon-key) (assoc sender-hex rebound-conn)) effects]))))
 
 (defn mesh-conn-diagnostics-summary

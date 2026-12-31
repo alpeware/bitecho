@@ -17,7 +17,7 @@
                [bitecho.hub.common :as hub-common]
                [bitecho.hub.dispatch :as hub-dispatch]
                [bitecho.hub.persistence :as hub-pers]
-               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.light-node.conn :as light-rt]
                [bitecho.shell.agent-sim :as agent-sim]
                [bitecho.shell.light-node-shared :as ln-shared]
                [bitecho.state-machine :as sm]

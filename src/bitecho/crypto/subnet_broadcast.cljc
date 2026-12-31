@@ -658,14 +658,6 @@
      (catch #?(:clj Exception :cljs :default) _
        (fx/fail-diag :broadcast-sig-invalid)))))
 
-(defn verify-encrypted-broadcast-signature
-  "Verifies the outer Encrypt-Then-Sign signature over `canonical-sig-tuple` fail-closed.
-   Optional `opts`: `{:require-pqc? true :pinned-mldsa65-pk ... :dsa-provider ...}`."
-  ([envelope]
-   (verify-encrypted-broadcast-signature envelope nil))
-  ([envelope opts]
-   (boolean (:ok? (verify-encrypted-broadcast-signature-detailed envelope opts)))))
-
 (defn- aead-seal [suite-id msg-key msg-nonce padded-pt aad-bytes]
   (cond
     (= suite-id mti-cipher-suite)

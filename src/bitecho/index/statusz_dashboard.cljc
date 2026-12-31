@@ -392,53 +392,31 @@
    #"\bprivateKey\b"
    #"\bpassphrase\b"])
 
-(defn validate-statusz-app-csp
-  "Pure Rule 6 security validator for `web/app/statusz/{index.html,statusz.js,statusz.css}`:
-   - Requires strict Content-Security-Policy meta tag (`default-src 'none'`, `script-src 'self'`, `style-src 'self'`, `base-uri 'none'`, `form-action 'none'`).
-   - Rejects external CDNs across HTML, JS, and CSS.
-   - Rejects inline `<script>` tags in HTML.
-   - Rejects unsafe DOM/eval sinks and secret/keystore identifiers in JS.
-   - Verifies read-only MCP bridge calls (`bitecho-mcp-v1`, `bitecho_ctl`, `statusz`, `status`), parent frame source verification (`ev.source !== window.parent`), `getRandomValues`, and absence of wildcard `postMessage`."
-  [html-str js-str css-str]
+(defn validate-web-app-csp
+  "Shared pure Rule 6 security validator for network-hosted `web/app/*` bundles."
+  [html-str js-str css-str {:keys [app csp-tokens bridge-tokens auth-tokens auth-violation]}]
   (let [html (or html-str "")
         js (or js-str "")
-        css (or css-str "")
-        combined (str html "\n" js "\n" css)
+        combined (str html "\n" js "\n" (or css-str ""))
         violations (cond-> []
-                     (not (and (str/includes? html "Content-Security-Policy")
-                               (str/includes? html "default-src 'none'")
-                               (str/includes? html "script-src 'self'")
-                               (str/includes? html "style-src 'self'")
-                               (str/includes? html "base-uri 'none'")
-                               (str/includes? html "form-action 'none'")))
-                     (conj :missing-strict-csp-meta)
-
-                     (some #(re-find % combined) forbidden-cdn-patterns)
-                     (conj :external-cdn-url-detected)
-
-                     (re-find #"(?i)<script[^>]*>[^<]+</script>" html)
-                     (conj :inline-script-detected)
-
-                     (some #(re-find % js) forbidden-js-sinks)
-                     (conj :unsafe-js-sink-or-secret-ref)
-
-                     (not (and (str/includes? js "bitecho-mcp-v1")
-                               (str/includes? js "bitecho_ctl")
-                               (str/includes? js "\"statusz\"")
-                               (str/includes? js "\"status\"")))
-                     (conj :missing-readonly-mcp-bridge)
-
-                     (re-find #"postMessage\s*\([^)]*,\s*[\"']\*[\"']\s*\)" js)
-                     (conj :wildcard-postmessage-origin)
-
-                     (not (and (str/includes? js "ev.source !== window.parent")
-                               (str/includes? js "getRandomValues")))
-                     (conj :missing-bridge-auth-checks))
-        diagnostics (mapv (fn [v]
-                            {:fx/type :fx/diagnose
-                             :reason v
-                             :app "web/app/statusz"})
-                          violations)]
+                     (not (every? #(str/includes? html %) csp-tokens)) (conj :missing-strict-csp-meta)
+                     (some #(re-find % combined) forbidden-cdn-patterns) (conj :external-cdn-url-detected)
+                     (re-find #"(?i)<script[^>]*>[^<]+</script>" html) (conj :inline-script-detected)
+                     (some #(re-find % js) forbidden-js-sinks) (conj :unsafe-js-sink-or-secret-ref)
+                     (not (every? #(str/includes? js %) bridge-tokens)) (conj :missing-readonly-mcp-bridge)
+                     (re-find #"postMessage\s*\([^)]*,\s*[\"']\*[\"']\s*\)" js) (conj :wildcard-postmessage-origin)
+                     (not (every? #(str/includes? js %) auth-tokens)) (conj auth-violation))]
     {:ok? (empty? violations)
      :violations violations
-     :diagnostics diagnostics}))
+     :diagnostics (mapv (fn [v] {:fx/type :fx/diagnose :reason v :app app}) violations)}))
+
+(defn validate-statusz-app-csp
+  "Pure Rule 6 security validator for `web/app/statusz/{index.html,statusz.js,statusz.css}`."
+  [html-str js-str css-str]
+  (validate-web-app-csp
+   html-str js-str css-str
+   {:app "web/app/statusz"
+    :csp-tokens ["Content-Security-Policy" "default-src 'none'" "script-src 'self'" "style-src 'self'" "base-uri 'none'" "form-action 'none'"]
+    :bridge-tokens ["bitecho-mcp-v1" "bitecho_ctl" "\"statusz\"" "\"status\""]
+    :auth-tokens ["ev.source !== window.parent" "getRandomValues"]
+    :auth-violation :missing-bridge-auth-checks}))

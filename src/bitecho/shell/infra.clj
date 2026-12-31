@@ -30,7 +30,6 @@
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-node]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.storage.app-release :as app-release]
@@ -173,25 +172,6 @@
     (when f (try (.delete f) (catch Exception _ nil)))
     (when mf (try (.delete mf) (catch Exception _ nil)))
     {:deleted? existed? :cid (schema/normalize-cid cid)}))
-
-(defn gc-unpinned-blobs!
-  "Deletes any Blob on disk under `<store-dir>/blobs/` whose CID is not in `keep-cids`."
-  [store-dir keep-cids]
-  (let [keep-set (set (keep schema/normalize-cid keep-cids))
-        blobs-root (io/file store-dir "blobs")]
-    (if-not (.exists blobs-root)
-      {:deleted-count 0 :deleted []}
-      (let [deleted (vec
-                     (for [^File shard (or (.listFiles blobs-root) [])
-                           :when (.isDirectory shard)
-                           ^File f (or (.listFiles shard) [])
-                           :let [nm (.getName f)]
-                           :when (and (.isFile f) (schema/normalize-cid64 nm) (not (contains? keep-set nm)))]
-                       (do
-                         (delete-blob! store-dir nm)
-                         nm)))]
-        {:deleted-count (count deleted)
-         :deleted deleted}))))
 
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
@@ -503,8 +483,8 @@
     (let [root-atom (:runtime-root-atom rt)
           writer-atom (:pointer-writer-atom rt)
           step-writer! (cond
-                         root-atom #(rt-adapter/step-atom-in! root-atom [:pointer-writer] %)
-                         writer-atom #(server-shared/step-atom-pair! writer-atom %)
+                         root-atom #(kernel-exec/step-atom-in! root-atom [:pointer-writer] %)
+                         writer-atom #(kernel-exec/swap-transition! writer-atom %)
                          :else nil)
           sub-snap @(:subnet-atom rt)
           ep (schema/long0 (current-runtime-epoch rt))]
@@ -648,15 +628,18 @@
                  (:config rt))
         ev (cond-> (dissoc event :rotation-registry)
              (and (nil? (:epoch event)) rt-ep) (assoc :epoch rt-ep))
-        res (server-shared/step-atom-pair!
-             (:subnet-atom rt)
-             #(let [r (subnet/reduce-subnet (cond-> % (map? rot-reg) (assoc :rotation-registry rot-reg)) ev)]
-                [(:state r) (assoc r :effects (:effects r))]))
         diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))]
     (when-let [b (and (= :put-blob (:type ev)) (:blob ev))]
       (write-disk-blob-async! rt b diag!))
-    (kernel-exec/exec-effects! (:effects res) (subnet-effect-handlers rt ev) {:on-diagnose! diag!})
-    res))
+    (:result
+     (kernel-exec/step-and-exec!
+      (:subnet-atom rt)
+      (fn [st cur-ev]
+        (let [r (subnet/reduce-subnet (cond-> st (map? rot-reg) (assoc :rotation-registry rot-reg)) cur-ev)]
+          [(:state r) (or (:effects r) []) r]))
+      ev
+      (subnet-effect-handlers rt ev)
+      {:on-diagnose! diag!}))))
 
 (defn receive-peer-message!
   "Applies an inbound peer replication, blob-fetch, or heartbeat message to `rt`.
@@ -800,17 +783,15 @@
    (server-shared/resolve-cid-blob!
     rt cid now-ms
     {:get-hot-fn (fn [r ncid sid t]
-                   (let [res (server-shared/step-atom-pair!
-                              (:subnet-atom r)
-                              (fn [cur]
-                                (let [g (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms t})]
-                                  [(assoc-in cur [:data :blobs] (:store g)) g])))]
-                     (when-not (:hit? res)
-                       (kernel-exec/exec-effects!
-                        (:effects res)
-                        (subnet-effect-handlers r {:type :get-blob :cid ncid})
-                        {:on-diagnose! #(apply-shell-event! (:shell-atom r) (assoc % :fx/type :fx/diagnose))}))
-                     res))
+                   (:result
+                    (kernel-exec/step-and-exec!
+                     (:subnet-atom r)
+                     (fn [cur _]
+                       (let [g (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms t})]
+                         [(assoc-in cur [:data :blobs] (:store g)) (if (:hit? g) [] (or (:effects g) [])) g]))
+                     {:type :get-blob :cid ncid}
+                     (subnet-effect-handlers r {:type :get-blob :cid ncid})
+                     {:on-diagnose! #(apply-shell-event! (:shell-atom r) (assoc % :fx/type :fx/diagnose))})))
      :fetch-cold-fn (fn [r ncid sid t]
                       (let [r2 (data/get-blob (get-in @(:subnet-atom r) [:data :blobs]) ncid {:subnet sid :now-ms t})]
                         (if (:hit? r2)
@@ -849,16 +830,20 @@
   [opts]
   (let [state-dir (:state-dir opts)
         _ (when state-dir (.mkdirs (io/file state-dir)))
-        runtime-root-atom (atom {:shell (core-infra/init-shell-state :subnet-runtime)
-                                 :subnet nil
-                                 :last-poll 0
-                                 :pointer-writer (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")})
-                                 :app-release nil
-                                 :compressed-cache (core-infra/new-compression-cache)
-                                 :epoch (:initial-epoch opts)
-                                 :send-to-peers! nil
-                                 :on-fetch-blob nil})
-        shell-atom (server-shared/make-atom-cursor runtime-root-atom [:shell])
+        runtime-root-atom (:state-atom
+                           (kernel-exec/create-driver
+                            {} nil nil
+                            {:root-extras {:shell (core-infra/init-shell-state :subnet-runtime)
+                                           :subnet nil
+                                           :last-poll 0
+                                           :pointer-writer (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")})
+                                           :app-release nil
+                                           :compressed-cache (core-infra/new-compression-cache)
+                                           :epoch (:initial-epoch opts)
+                                           :send-to-peers! nil
+                                           :on-fetch-blob nil}}))
+        cur #(kernel-exec/make-atom-cursor runtime-root-atom [%])
+        shell-atom (cur :shell)
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         resolved-secret (resolve-tls-secret opts)
@@ -911,7 +896,8 @@
                         (cond-> (assoc base-inst
                                        :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
                           (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))
-                subnet-atom (rt-adapter/init-atom-cursor! runtime-root-atom [:subnet] inst0)
+                _ (swap! runtime-root-atom assoc :subnet inst0)
+                subnet-atom (cur :subnet)
                 default-sender (or (:default-sender opts)
                                    (when (string? (:node-id opts)) (:node-id opts))
                                    (first (get-in (:policy opts) [:subnet/gate :gate/trust-anchors])))
@@ -926,23 +912,22 @@
                                  (doto (Thread. ^Runnable r)
                                    (.setName "bitecho-infra-async-io")
                                    (.setDaemon true)))))
-                app-release-atom (rt-adapter/init-atom-cursor!
-                                  runtime-root-atom
-                                  [:app-release]
-                                  (app-release/init-release-state
-                                   {:genesis-anchor-cid (or (:genesis-anchor-cid opts)
-                                                            (get-in inst0 [:policy :subnet/genesis-policy-cid]))
-                                    :trusted-signers (or (:release-signers opts)
-                                                         (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
-                                    :threshold (or (:release-threshold opts) 2)
-                                    :require-pqc-identity? (boolean (:require-pqc-identity? opts))
-                                    :max-bytes (:app-release-max-bytes opts)}))
+                _ (swap! runtime-root-atom assoc :app-release
+                         (app-release/init-release-state
+                          {:genesis-anchor-cid (or (:genesis-anchor-cid opts)
+                                                   (get-in inst0 [:policy :subnet/genesis-policy-cid]))
+                           :trusted-signers (or (:release-signers opts)
+                                                (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
+                           :threshold (or (:release-threshold opts) 2)
+                           :require-pqc-identity? (boolean (:require-pqc-identity? opts))
+                           :max-bytes (:app-release-max-bytes opts)}))
+                app-release-atom (cur :app-release)
                 rt {:runtime-root-atom runtime-root-atom
                     :shell-atom shell-atom
                     :subnet-atom subnet-atom
                     :app-release-atom app-release-atom
-                    :compressed-cache-atom (server-shared/make-atom-cursor runtime-root-atom [:compressed-cache])
-                    :epoch-atom (server-shared/make-atom-cursor runtime-root-atom [:epoch])
+                    :compressed-cache-atom (cur :compressed-cache)
+                    :epoch-atom (cur :epoch)
                     :epoch-fn (:epoch-fn opts)
                     :peer-identity (:peer-identity opts)
                     :validator-node val-node
@@ -1121,10 +1106,14 @@
   "Starts mutual-DTLS-authenticated `clj-datachannel` UDP peer connections across `[:cluster :nodes]`
    and wires `rt` to broadcast heartbeats, Blobs, Pointers, and `:fetch-blob` peer pulls."
   [config rt]
-  (let [mesh-root-atom (atom {:shell (core-infra/init-shell-state :infra-peer-mesh)
-                              :peer-conns {}
-                              :peer-channels {}})
-        shell-atom (server-shared/make-atom-cursor mesh-root-atom [:shell])
+  (let [mesh-root-atom (:state-atom
+                        (kernel-exec/create-driver
+                         {} nil nil
+                         {:root-extras {:shell (core-infra/init-shell-state :infra-peer-mesh)
+                                        :peer-conns {}
+                                        :peer-channels {}}}))
+        mcur #(kernel-exec/make-atom-cursor mesh-root-atom [%])
+        shell-atom (mcur :shell)
         _ (apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)
         node-id (or (:node/id config) (:node-id rt))
@@ -1136,7 +1125,7 @@
         hb-timeout (long (get cluster-cfg :heartbeat-timeout-ms 6000))
         running? (AtomicBoolean. true)
         scheduler (Executors/newSingleThreadScheduledExecutor)
-        peer-conns-atom (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
+        peer-conns-atom (mcur :peer-conns)
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
         local-fp (env2/normalize-fingerprint (:fingerprint local-ident))
         send-to-conn! (fn [pid conn msg]
