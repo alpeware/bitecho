@@ -563,76 +563,69 @@
 (declare rebind-restored-state)
 
 (defn- apply-cell-shadow-boot-policy
-  "Gate G-C2a / Safety Gate 0A (N1): Resolves `--cell-shadow-mode` across all 4 modes
-   (`:disabled`, `:shadow-read-only`, `:genesis-reserved`, `:active-cutover`), deriving
-   `:active-cutover` from consensus Schema v3 / non-empty Cell tables when omitted, and
-   failing closed (`:cell-mode-consensus-mismatch`) if an explicit mode conflicts with consensus."
+  "Gate G-C2a / Safety Gate 0A (N1) / BIP-078B: Locks `--cell-shadow-mode` to `:active-cutover`,
+   failing closed on any unknown or downgraded mode (`:disabled`, `:shadow`, `:dual-read`, `:legacy`,
+   etc.), enforcing R2 schema/genesis boot guards, and verifying `:cell-shadow` rehydration parity."
   [state cfg]
-  (let [pol (cell-shadow/resolve-config-cell-shadow-policy cfg)]
+  (let [pol (cell-shadow/resolve-config-cell-shadow-policy cfg)
+        scfg (:config state)
+        consensus-req? (cell-shadow/consensus-requires-cutover? state)
+        raw-schema-ver (or (:snapshot-schema-version scfg) (:snapshot-schema-version state))
+        schema-ver (long (or raw-schema-ver 1))]
     (when-not (:ok? pol)
-      (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol)))
-    (let [pol-mode (:cell-shadow-mode pol)
-          scfg (:config state)
-          cm (:cell-shadow-mode cfg)
-          consensus-req? (cell-shadow/consensus-requires-cutover? state)
-          explicit-mode? (or (contains? (set (:explicit-cli-keys cfg)) :cell-shadow-mode)
+      (if consensus-req?
+        (let [req-mode (or (:requested pol) (:value pol))
+              d {:requested-mode req-mode :required-mode :active-cutover :snapshot-schema-version schema-ver}]
+          (throw (ex-info (str "Cell-shadow mode " req-mode " conflicts with consensus :active-cutover state")
+                          (assoc d :error :cell-mode-consensus-mismatch
+                                 :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1)))))
+        (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol))))
+    (let [explicit-mode? (or (contains? (set (:explicit-cli-keys cfg)) :cell-shadow-mode)
                              (some? (get-in cfg [:cell-shadow :cell-shadow-mode]))
                              (some? (get-in cfg [:domains :cell-shadow :cell-shadow-mode]))
-                             (and (some? cm) (or (not= :active-cutover cm) (not (or (contains? cfg :explicit-cli-keys) (contains? cfg :envelope-v2-read?))))))
-          raw-schema-ver (or (:snapshot-schema-version scfg) (:snapshot-schema-version state))
-          schema-ver (long (or raw-schema-ver 1))
+                             (and (some? (:cell-shadow-mode cfg))
+                                  (not (or (contains? cfg :explicit-cli-keys) (contains? cfg :envelope-v2-read?)))))
           enforce-boot-guards? (or explicit-mode? consensus-req? (account/cell-cutover-genesis? state)
-                                   (some? raw-schema-ver) (some #(contains? % :network-genesis-cid) [scfg state]))]
-      (when (and consensus-req? explicit-mode? (not= :active-cutover pol-mode))
-        (let [d {:requested-mode pol-mode :required-mode :active-cutover :snapshot-schema-version schema-ver}]
-          (throw (ex-info (str "Cell-shadow mode " pol-mode " conflicts with consensus :active-cutover state")
-                          (assoc d :error :cell-mode-consensus-mismatch
-                                 :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1))))))
-      (let [mode (if (and consensus-req? (not explicit-mode?)) :active-cutover pol-mode)
-            cut? (= :active-cutover mode)
-            genesis-cut? (account/cell-cutover-genesis? state)
-            net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
-            gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
-            st0 (cond-> (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))
-                  explicit-mode? (assoc :explicit-cell-shadow-mode pol-mode)
-                  genesis-cut? (-> (assoc :cell-cutover-genesis? true)
-                                   (assoc-in [:config :cell-cutover-genesis?] true)))]
-        (if (= :disabled mode)
-          (dissoc st0 :cell-shadow)
-          (do
-            (when (and enforce-boot-guards? (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
-              (throw (ex-info (str "Cell-shadow " mode " requires Snapshot Schema v2")
-                              {:error (if cut? :active-cutover-requires-schema-v2 :genesis-reserved-requires-schema-v2)
-                               :snapshot-schema-version schema-ver})))
-            (when (and enforce-boot-guards? cut? (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
-              (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
-                              {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
-            (let [norm-cid (if (and cut? (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))
-                             (str/lower-case (str/trim gen-cid))
-                             gen-cid)
-                  has-cons? (and cut? (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0))))
-                  opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
-                  [sh fx] (if has-cons?
-                            (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
-                            [(cell-shadow/init-shadow-state opts) []])]
-              (when (and cut? (or (not (true? (:healthy? sh)))
-                                  (pos? (long (or (:divergence-count sh) 0)))
-                                  (pos? (long (or (:conservation-error-count sh) 0)))
-                                  (seq fx)))
-                (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
-                                {:error :active-cutover-boot-parity-mismatch :effects fx})))
-              (cond-> (assoc st0 :cell-shadow sh)
-                (and cut? (not has-cons?))
-                (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {}))))))))))
+                                   (some? raw-schema-ver) (some #(contains? % :network-genesis-cid) [scfg state]))
+          genesis-cut? (account/cell-cutover-genesis? state)
+          net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
+          gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
+          st0 (cond-> (-> state (assoc :cell-shadow-mode :active-cutover) (assoc-in [:config :cell-shadow-mode] :active-cutover))
+                explicit-mode? (assoc :explicit-cell-shadow-mode :active-cutover)
+                genesis-cut? (-> (assoc :cell-cutover-genesis? true)
+                                 (assoc-in [:config :cell-cutover-genesis?] true)))]
+      (when (and enforce-boot-guards? (< schema-ver 2))
+        (throw (ex-info "Cell-shadow :active-cutover requires Snapshot Schema v2"
+                        {:error :active-cutover-requires-schema-v2 :snapshot-schema-version schema-ver})))
+      (when (and enforce-boot-guards? (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
+        (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
+                        {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
+      (let [norm-cid (if (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))
+                       (str/lower-case (str/trim gen-cid))
+                       gen-cid)
+            has-cons? (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0)))
+            opts {:mode :active-cutover :network-uri net-uri :network-genesis-cid norm-cid}
+            [sh fx] (if has-cons?
+                      (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
+                      [(cell-shadow/init-shadow-state opts) []])]
+        (when (or (not (true? (:healthy? sh)))
+                  (pos? (long (or (:divergence-count sh) 0)))
+                  (pos? (long (or (:conservation-error-count sh) 0)))
+                  (seq fx))
+          (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
+                          {:error :active-cutover-boot-parity-mismatch :effects fx})))
+        (cond-> (assoc st0 :cell-shadow sh)
+          (not has-cons?)
+          (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {})))))))
 
 (defn verify-cell-mode-after-catchup
-  "Gap3 H1: Re-verifies Cell mode after catch-up snapshot load; fails closed on explicit mismatch."
+  "Gap3 H1 / BIP-078B: Re-verifies Cell mode after catch-up snapshot load; fails closed on explicit mismatch."
   ([state] (verify-cell-mode-after-catchup state {}))
   ([state opts]
    (let [exp (or (:explicit-cell-shadow-mode opts) (:explicit-cell-shadow-mode state))
          req? (cell-shadow/consensus-requires-cutover? state)]
      (cond
-       (and req? exp (not= :active-cutover exp))
+       (and req? exp (not (cell-shadow/valid-mode? exp)))
        {:ok? false :error :cell-mode-consensus-mismatch :state state
         :diagnose {:fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1 :requested-mode exp :required-mode :active-cutover}}
        req?
@@ -1700,3 +1693,26 @@
   "Validates if an incoming event map from the external network is in the whitelist."
   [event]
   (contains? allowed-network-events (:type event)))
+
+(defn build-accountz-response
+  "Pure shared `/accountz` diagnostic response builder across JVM and Node.js validator shells."
+  [st identity {:keys [pubkey nonce include-escrows?]}]
+  (let [l0 #(long (or % 0))
+        fin-ep (l0 (:last-executed-finalized-epoch st))
+        into-sm #(into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])) (or % {}))]
+    (if pubkey
+      (let [snap (when (and nonce identity (map? st))
+                   (try (build-validator-chain-state-snapshot st identity pubkey nonce)
+                        (catch #?(:clj Exception :cljs :default) _ nil)))]
+        (cond-> {:pubkey pubkey
+                 :account (when-let [a (get (:ledger st) pubkey)] (into (sorted-map) a))
+                 :spendable (sm/spendable-balance st pubkey)
+                 :finalized-epoch fin-ep}
+          snap (assoc :snapshot snap)))
+      (cond-> {:accounts (into-sm (:ledger st))
+               :finalized-epoch fin-ep}
+        include-escrows?
+        (assoc :escrows (into-sm (cell-shadow/all-escrows st))
+               :failed-receipts-count (l0 (:failed-receipts-count st))
+               :pending-receipts-count (long (count (or (:pending-receipts st) [])))
+               :epoch (l0 (:epoch st)))))))

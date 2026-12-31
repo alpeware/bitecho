@@ -418,7 +418,8 @@
   [ledger voucher {:keys [split-policy min-rollup-amt closeout? current-epoch]
                    :or {min-rollup-amt 1 closeout? false}}]
   (let [dac-id (:dac-id voucher)
-        escrow (get-in ledger [:escrows dac-id])
+        escrow-k (if (contains? (:voucher-channels ledger) dac-id) :voucher-channels :escrows)
+        escrow (get-in ledger [escrow-k dac-id])
         v-gen-cid (normalize-genesis-cid (:genesis-cid voucher))
         e-gen-cid (normalize-genesis-cid (:genesis-cid escrow))
         ch-key (voucher-channel-key voucher)
@@ -488,7 +489,7 @@
               (let [{:keys [burned operator-credit subnet-credit asset-id echo-burn-for-mint]} split-res
                     treasury (:treasury-principal split-policy)
                     ledger' (-> ledger
-                                (update-in [:escrows dac-id :spent] + delta-amt)
+                                (update-in [escrow-k dac-id :spent] + delta-amt)
                                 (assoc-in [:channels ch-key] {:settled-seq v-seq :settled-amt v-cum})
                                 (update-in [:operator-credits [(:operator escrow) asset-id]] (fnil + 0) operator-credit)
                                 (cond-> (and (some? treasury) (pos? subnet-credit))

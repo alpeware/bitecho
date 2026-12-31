@@ -206,20 +206,16 @@
 
 (defn total-supply-ech
   "Computes total live ECHO supply (clamped >= 0; returns explicit `:total-supply-ech` when provided):
-   sums `:ledger` + live non-chartered `:ECHO` `:cells` (or legacy locked maps when in legacy mode
-   with empty `:cells`, BIP-072A R2a) + `:root-unallocated`."
+   sums `:ledger` + live non-chartered `:ECHO` `:cells` + `:root-unallocated`."
   [state-or-ctx]
   (cond
     (integer? state-or-ctx) (max 0 (long state-or-ctx))
     (map? state-or-ctx)
     (if (integer? (:total-supply-ech state-or-ctx))
       (max 0 (long (:total-supply-ech state-or-ctx)))
-      (let [locked (if (and (not= :active-cutover (account/resolve-cell-mode state-or-ctx))
-                            (account/has-legacy-locked-maps? state-or-ctx))
-                     (account/sum-legacy-locked-echo state-or-ctx)
-                     (sum-map-kv (:cells state-or-ctx)
-                                 #(when (and (= :live (:status %2)) (not (:chartered? %2)) (echo-asset? %2))
-                                    (:amount %2))))]
+      (let [locked (sum-map-kv (:cells state-or-ctx)
+                               #(when (and (= :live (:status %2)) (not (:chartered? %2)) (echo-asset? %2))
+                                  (:amount %2)))]
         (+ (ledger-balance-sum (:ledger state-or-ctx))
            locked
            (max 0 (long (or (:root-unallocated state-or-ctx) 0))))))

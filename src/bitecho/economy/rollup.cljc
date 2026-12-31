@@ -28,10 +28,10 @@
   (receipt/voucher-channel-key m))
 
 (defn init-rollup-ledger
-  "Initializes an empty pure rollup ledger with `:escrows`, `:channels`, `:operator-credits`,
+  "Initializes an empty pure rollup ledger with `:voucher-channels`, `:channels`, `:operator-credits`,
    `:subnet-credits`, and `:burned-by-asset`."
   []
-  {:escrows {}
+  {:voucher-channels {}
    :channels {}
    :operator-credits {}
    :subnet-credits {}
@@ -51,7 +51,7 @@
     (not (schema/non-blank-string? dac-id))
     {:ok? false :error :invalid-dac-id}
 
-    (contains? (:escrows ledger) dac-id)
+    (contains? (:voucher-channels ledger) dac-id)
     {:ok? false :error :duplicate-dac-escrow :dac-id dac-id}
 
     (not (and (schema/valid-principal? payer) (schema/valid-principal? operator)))
@@ -77,7 +77,7 @@
 
     :else
     {:ok? true
-     :ledger (assoc-in ledger [:escrows dac-id]
+     :ledger (assoc-in ledger [:voucher-channels dac-id]
                        {:dac-id dac-id
                         :payer payer
                         :operator operator
@@ -100,7 +100,7 @@
   "Unlocks and refunds unspent escrow remainder to `:payer` strictly at/after
    `(+ expiry-epoch settlement-grace-epochs)` (`BIP-049 §3.4.2`)."
   [ledger dac-id current-epoch]
-  (let [escrow (get-in ledger [:escrows dac-id])]
+  (let [escrow (get-in ledger [:voucher-channels dac-id])]
     (cond
       (nil? escrow)
       {:ok? false :error :rollup-unknown-escrow :dac-id dac-id}
@@ -120,7 +120,7 @@
          :payer (:payer escrow)
          :asset-id (:asset-id escrow)
          :refunded-amt refund-amt
-         :ledger (assoc-in ledger [:escrows dac-id :refunded?] true)}))))
+         :ledger (assoc-in ledger [:voucher-channels dac-id :refunded?] true)}))))
 
 (defn resync-channel-after-wipe
   "Deterministically resyncs BOTH `:settled-seq` and `:settled-amt` from chain-committed

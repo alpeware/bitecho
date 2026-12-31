@@ -4353,43 +4353,31 @@
 (def ^:private gen-pos-amt
   (gen/choose 100 500000))
 
-(defspec ^{:doc "Wave 50 / Gate G-C2a: --cell-shadow-mode defaults to :disabled, accepts all 4 modes (:disabled, :shadow-read-only, :genesis-reserved, :active-cutover), enforces CLI > config-pointer precedence, and fails closed on invalid modes."}
+(defspec ^{:doc "Wave 50 / BIP-078B: --cell-shadow-mode defaults to :active-cutover, accepts ONLY :active-cutover, and fails closed on all retired/downgraded/unknown modes in CLI and config-pointer overrides."}
   prop-wave50-cell-shadow-flag-parser-and-hold-enforcement 50
-  (prop/for-all [cutover-mode (gen/elements ["genesis-reserved" "active-cutover"])
-                 bad-mode (gen/elements ["shadow" "enabled" "true" "cutover" "" "active"])
+  (prop/for-all [bad-mode (gen/elements ["disabled" "shadow-read-only" "genesis-reserved" "shadow" "dual-read" "legacy" "enabled" "true" "cutover" "" "active"])
                  sep (gen/elements ["=" " "])]
                 (let [mk-argv (fn [v] (if (= sep "=") [(str "--cell-shadow-mode=" v)] ["--cell-shadow-mode" v]))
                       p-def (cell/parse-cell-shadow-flags [])
-                      p-dis (cell/parse-cell-shadow-flags (mk-argv "disabled"))
-                      p-ro (cell/parse-cell-shadow-flags (mk-argv "shadow-read-only"))
-                      p-cut (cell/parse-cell-shadow-flags (mk-argv cutover-mode))
+                      p-cut (cell/parse-cell-shadow-flags (mk-argv "active-cutover"))
                       p-bad (cell/parse-cell-shadow-flags (mk-argv bad-mode))
-                      ;; Policy precedence: CLI > config-pointer > :disabled, invalid modes fail closed
-                      r-ptr (cell/resolve-effective-cell-shadow-policy
-                             {:cell-shadow-mode :disabled}
-                             {:explicit-cli-keys #{}
-                              :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
-                      r-cli-wins (cell/resolve-effective-cell-shadow-policy
-                                  {:cell-shadow-mode :disabled}
-                                  {:explicit-cli-keys #{:cell-shadow-mode}
-                                   :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
-                      r-ptr-cut (cell/resolve-effective-cell-shadow-policy
-                                 {:cell-shadow-mode :disabled}
-                                 {:explicit-cli-keys #{}
-                                  :config-pointer-override {:cell-shadow-mode (keyword cutover-mode)}})
+                      r-ok (cell/resolve-effective-cell-shadow-policy
+                            {:cell-shadow-mode :active-cutover}
+                            {:explicit-cli-keys #{}
+                             :config-pointer-override {:cell-shadow-mode :active-cutover}})
                       r-ptr-bad (cell/resolve-effective-cell-shadow-policy
-                                 {:cell-shadow-mode :disabled}
+                                 {:cell-shadow-mode :active-cutover}
                                  {:explicit-cli-keys #{}
-                                  :config-pointer-override {:cell-shadow-mode :bogus-mode}})]
+                                  :config-pointer-override {:cell-shadow-mode (keyword (if (empty? bad-mode) "bogus" bad-mode))}})
+                      r-cli-bad (cell/resolve-effective-cell-shadow-policy
+                                 {:cell-shadow-mode (keyword (if (empty? bad-mode) "bogus" bad-mode))}
+                                 {:explicit-cli-keys #{:cell-shadow-mode}})]
                   (and (true? (:ok? p-def)) (= :active-cutover (:cell-shadow-mode p-def))
-                       (true? (:ok? p-dis)) (= :disabled (:cell-shadow-mode p-dis))
-                       (true? (:ok? p-ro)) (= :shadow-read-only (:cell-shadow-mode p-ro))
-                       (true? (:ok? p-cut)) (= (keyword cutover-mode) (:cell-shadow-mode p-cut))
+                       (true? (:ok? p-cut)) (= :active-cutover (:cell-shadow-mode p-cut))
                        (false? (:ok? p-bad))
-                       (true? (:ok? r-ptr)) (= :shadow-read-only (:cell-shadow-mode r-ptr))
-                       (true? (:ok? r-cli-wins)) (= :disabled (:cell-shadow-mode r-cli-wins))
-                       (true? (:ok? r-ptr-cut)) (= (keyword cutover-mode) (:cell-shadow-mode r-ptr-cut))
-                       (false? (:ok? r-ptr-bad))))))
+                       (true? (:ok? r-ok)) (= :active-cutover (:cell-shadow-mode r-ok))
+                       (false? (:ok? r-ptr-bad))
+                       (false? (:ok? r-cli-bad))))))
 
 (defspec ^{:doc "G-C2b-2: Direct Cell lock/consume/relock & consensus rehydration preserve zero divergence and accurate status summary."}
   prop-wave50-hydration-and-o1-mirror-zero-divergence 30

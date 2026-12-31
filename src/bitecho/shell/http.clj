@@ -22,7 +22,6 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
-            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -1966,10 +1965,7 @@
                                         (get-in config [:validator-node :state-atom])
                                         (:state-atom config))]
                         @sa)
-                  cs-pol (cell-shadow/resolve-config-cell-shadow-policy config)
-                  cs-mode (if (map? vst)
-                            (account/resolve-cell-mode vst)
-                            (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :active-cutover))
+                  cs-mode :active-cutover
                   cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode (:cells vst))]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract
@@ -1979,16 +1975,7 @@
                                 "cell_shadow" cs-sz "envelope_v2" env2-sz "diagnostics" env2-sz}
                                {:storage-rpc-metering m-sum
                                 :cell-shadow-mode cs-mode
-                                :security-flags {:subnet-id (or (:subnet-id config) "devnet.bitecho.org")
-                                                 :cell-shadow-mode cs-mode
-                                                 :require-pqc-identity? (boolean (:require-pqc-identity? config))
-                                                 :require-pqc? (boolean (:require-pqc? config))
-                                                 :enable-datalog-service-gateway? (boolean (:enable-datalog-service-gateway? config))
-                                                 :datalog-service-settlement-mode (or (:datalog-service-settlement-mode config) :burn)
-                                                 :enable-vault-dac-issuance? (boolean (:enable-vault-dac-issuance? config))
-                                                 :enable-plugin-rpc? (boolean (:enable-plugin-rpc? config))
-                                                 :plugin-allow-describe? (boolean (:plugin-allow-describe? config))
-                                                 :enable-peer-devops-admin? (boolean (:enable-peer-devops-admin? config))}
+                                :security-flags (assoc config :cell-shadow-mode cs-mode)
                                 :network-generation (long (or (:network-generation vst)
                                                               (get-in vst [:config :network-generation])
                                                               (:network-generation config)

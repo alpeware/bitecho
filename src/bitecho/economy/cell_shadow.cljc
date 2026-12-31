@@ -24,8 +24,13 @@
 ;; =============================================================================
 
 (def valid-modes
-  "Ratified 4-state default-OFF Cell-Shadow lifecycle modes."
-  #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
+  "BIP-078B: Sole ratified live Cell lifecycle mode (`:active-cutover`)."
+  #{:active-cutover})
+
+(defn valid-mode?
+  "Returns true iff `m` is the sole ratified live Cell mode (`:active-cutover`)."
+  [m]
+  (contains? valid-modes m))
 
 (def valid-origin-kinds
   "Closed set of 5 legacy locked-value ledger kinds mirrored into Cell-Shadow."
@@ -211,7 +216,7 @@
   ([opts]
    (merge
     {:schema-version 1
-     :mode (if (contains? valid-modes (:mode opts)) (:mode opts) :shadow-read-only)
+     :mode :active-cutover
      :network-uri (str (or (:network-uri opts) "devnet.bitecho.org"))
      :network-genesis-cid (str/lower-case (str (or (:network-genesis-cid opts) "")))
      :healthy? true :cells {} :by-origin {} :rev-by-origin {} :settled-cells {} :nullifiers {}
@@ -283,22 +288,12 @@
         sc-map (:settled-cells sh)
         max-nf (sh-long sh :max-nullifiers default-max-nullifiers)
         max-sc (sh-long sh :max-settled-cells default-max-settled-cells)
-        retain (sh-long sh :nullifier-retain-epochs default-nullifier-retain-epochs)
-        cut? (= :active-cutover (:mode sh))]
-    (cond
-      (contains? nf-map nf)
+        retain (sh-long sh :nullifier-retain-epochs default-nullifier-retain-epochs)]
+    (if (contains? nf-map nf)
       (let [[sh' fx'] (latch-diag sh :cell-double-spend-nullifier {:cell-id cid :nullifier nf})]
         {:ok? false :state sh' :effects fx'})
-
-      (and (not cut?) (>= (count nf-map) max-nf)
-           (every? #(< (- ep (long (val %))) retain) nf-map))
-      (let [[sh' fx'] (latch-diag sh :cell-nullifier-window-saturated
-                                  {:nullifier-count (count nf-map) :max-nullifiers max-nf :epoch ep})]
-        {:ok? true :saturated? true :state sh' :effects fx' :nullifier nf})
-
-      :else
       (let [[nf-base nf-fx]
-            (if (and cut? (>= (count nf-map) max-nf))
+            (if (>= (count nf-map) max-nf)
               (let [pruned (into {} (filter #(< (- ep (long (val %))) retain)) nf-map)]
                 (if (< (count pruned) max-nf)
                   [pruned []]
@@ -309,21 +304,16 @@
                             :nullifier nf :spent-epoch ep)
             sc-sat? (>= (count sc-map) max-sc)
             [sc-next sc-fx]
-            (cond
-              (not sc-sat?) [(assoc sc-map cid consumed) []]
-              cut? (let [[sc' vs] (evict-oldest sc-map max-sc (fn [[id c]] [(sh-long c :spent-epoch 0) (str id)]))]
-                     [(if (pos? max-sc) (assoc sc' cid consumed) sc')
-                      [(fx/diag-fx :cell-settled-history-evicted :warn
-                                   {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]])
-              :else [sc-map []])
+            (if-not sc-sat?
+              [(assoc sc-map cid consumed) []]
+              (let [[sc' vs] (evict-oldest sc-map max-sc (fn [[id c]] [(sh-long c :spent-epoch 0) (str id)]))]
+                [(if (pos? max-sc) (assoc sc' cid consumed) sc')
+                 [(fx/diag-fx :cell-settled-history-evicted :warn
+                              {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]]))
             sh1 (-> sh (update :cells dissoc cid) (update :by-origin dissoc [(:origin-kind old-cell) (:origin-id old-cell)])
                     (add-cell-totals old-cell (- (long (:amount old-cell))))
-                    (assoc :nullifiers (if (and cut? (<= max-nf 0)) nf-base (assoc nf-base nf ep)) :settled-cells sc-next))
-            fx-all (into nf-fx sc-fx)]
-        (if (and sc-sat? (not cut?))
-          (let [[sh2 fx2] (latch-diag sh1 :cell-settled-cap-exceeded {:settled-count (count sc-map) :max-settled-cells max-sc})]
-            {:ok? true :saturated? true :state sh2 :effects (into fx-all fx2) :nullifier nf})
-          {:ok? true :state sh1 :effects fx-all :nullifier nf})))))
+                    (assoc :nullifiers (if (<= max-nf 0) nf-base (assoc nf-base nf ep)) :settled-cells sc-next))]
+        {:ok? true :state sh1 :effects (into nf-fx sc-fx) :nullifier nf}))))
 
 (defn- record-burn-totals
   [sh old-cell spend-kind burn-amt]
@@ -656,11 +646,7 @@
   ([state] (rehydrate-shadow-from-consensus-cells state nil))
   ([state opts]
    (try
-     (let [mode (or (:mode opts)
-                    (let [m (account/resolve-cell-mode state)]
-                      (if (and (= :disabled m) (consensus-requires-cutover? state))
-                        :active-cutover
-                        m)))
+     (let [mode :active-cutover
            sh0 (-> (init-shadow-state (net-opts state opts mode))
                    (dissoc :cells)
                    (assoc :nullifiers (into {} (map (fn [[k v]] [(str k) (long (or v 0))])) (:cell-nullifiers state))
@@ -836,25 +822,17 @@
   [st]
   (project-all-kind st :htlc project-htlc-from-cell))
 
-(defn- legacy-map-for
-  [st ok]
-  (when (and (account/unset-cell-mode? st) (account/has-legacy-locked-maps? st))
-    (if (= :htlc ok)
-      (or (get-in st [:durable :bridge/htlc :htlcs]) (:htlcs st))
-      (get st ({:escrow :escrows :vault :vaults :bounty-escrow :bounty-escrows} ok)))))
-
 (defn- get-projected
   [st ok id proj]
-  (or (some-> (cell-by-origin st ok id) proj)
-      (get (legacy-map-for st ok) id)))
+  (some-> (cell-by-origin st ok id) proj))
 
 (defn get-escrow "P5-B canonical read projection for `:escrow`." [st eid] (get-projected st :escrow eid project-escrow-from-cell))
 (defn get-vault "P5-B canonical read projection for `:vault`." [st vid] (get-projected st :vault vid project-vault-from-cell))
 (defn get-bounty "P5-B canonical read projection for `:bounty-escrow`." [st bid] (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell))
 (defn get-htlc "P5-B canonical read projection for `:bridge/htlc`." [st hid] (get-projected st :htlc hid project-htlc-from-cell))
-(defn all-escrows "P5-B canonical read projection: returns `{escrow-id escrow}`." [st] (or (legacy-map-for st :escrow) (project-escrows-from-cells st)))
-(defn all-vaults "BIP-065 Wave 2A canonical read projection: returns `{vault-id vault}`." [st] (or (legacy-map-for st :vault) (project-all-kind st :vault project-vault-from-cell)))
-(defn all-htlcs "P5-B canonical read projection: returns `{htlc-id htlc}`." [st] (or (legacy-map-for st :htlc) (project-htlcs-from-cells st)))
+(defn all-escrows "P5-B canonical read projection: returns `{escrow-id escrow}`." [st] (project-escrows-from-cells st))
+(defn all-vaults "BIP-065 Wave 2A canonical read projection: returns `{vault-id vault}`." [st] (project-all-kind st :vault project-vault-from-cell))
+(defn all-htlcs "P5-B canonical read projection: returns `{htlc-id htlc}`." [st] (project-htlcs-from-cells st))
 
 (defn- st->sh
   [st]

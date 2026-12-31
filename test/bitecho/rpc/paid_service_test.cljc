@@ -588,11 +588,11 @@
                                 "dac-rev2" {:dac-id "dac-rev2" :holder "aa11" :cap 500 :expiry-epoch 2500}}
                    :revoked-dacs #{"dac-rev2"}
                    :faucet-spend-dacs {"dac-faucet" {:dac-id "dac-faucet" :cap 120 :spend-dac {"cap" 120 "expiry_epoch" 1800}}}
-                   :escrow-channels {"ch-escrow" {:locked-ech 900 :expiry-epoch 3000}}
-                   :rollup-ledger {:escrows {"esc-1" {:holder "aa11" :locked-ech 800 :spent 100 :expiry-epoch 3000}
-                                             "esc-live" {:holder raw64 :locked-ech 600 :expiry-epoch 3000}
-                                             "esc-ref" {:holder raw64 :locked-ech 600 :refunded? true :expiry-epoch 3000}
-                                             "esc-anon" {:locked-ech 600 :expiry-epoch 3000}}}}
+                   :escrow-channels {"ch-escrow" {:locked-ech 900 :expiry-epoch 3000}
+                                     "esc-1" {:holder "aa11" :locked-ech 800 :spent 100 :expiry-epoch 3000}
+                                     "esc-live" {:holder raw64 :locked-ech 600 :expiry-epoch 3000}
+                                     "esc-ref" {:holder raw64 :locked-ech 600 :refunded? true :expiry-epoch 3000}
+                                     "esc-anon" {:locked-ech 600 :expiry-epoch 3000}}}
           cap (fn [id & [opts]] (:channel-cap (if opts (pipeline/resolve-local-channel-meta core-st id 500 opts)
                                                   (pipeline/resolve-local-channel-meta core-st id 500))))]
       (is (= [{:channel-id "dac-faucet" :channel-cap 120 :channel-expiry-epoch 1800 :faucet-dac? true}

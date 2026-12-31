@@ -287,7 +287,7 @@
       (is (= :invalid-escrow-cap (:error (rollup/lock-dac-escrow l0 {:dac-id "d1" :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap -5 :expiry-epoch 100}))))
       (is (= :rollup-amount-exceeds-safe-int (:error (rollup/lock-dac-escrow l0 {:dac-id "d2" :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap (inc receipt/max-safe-integer) :expiry-epoch 100}))))
       (is (true? (:ok? lock-res)))
-      (is (= cid-a (get-in (:ledger lock-res) [:escrows "dac-001" :genesis-cid])))
+      (is (= cid-a (get-in (:ledger lock-res) [:voucher-channels "dac-001" :genesis-cid])))
       (is (true? (:ok? s1)))
       (is (= [1200 600 480 120] [(:delta-amt s1) (:burned s1) (:operator-credit s1) (:subnet-credit s1)]))
       (is (= {:settled-seq 4 :settled-amt 1200} anchor))

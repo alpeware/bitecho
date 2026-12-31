@@ -230,15 +230,7 @@
         (is (= :supply-cap-exceeded (:error r-over)))))))
 
 (deftest prop-shadow-disabled-zero-footprint-and-5ledger-parity-test
-  (testing "M1: :disabled adds 0 keys to init-state and init-light-state"
-    (let [s0 (sm/init-state [] "pk1")
-          ls0 (hub-pers/init-light-state "pk1" {})]
-      (is (not (contains? s0 :cell-shadow)))
-      (is (not (contains? s0 :cells)))
-      (is (not (contains? ls0 :cell-shadow)))
-      (is (not (contains? ls0 :cells)))))
-
-  (testing "All 5 legacy locked-value ledgers mirror into Cell-Shadow with exact per-[origin asset] totals, O(1) voucher-channel, 25/0 burn floor, and zero legacy mutation"
+  (testing "All 5 Cell origins preserve exact per-[origin asset] totals, O(1) voucher-channel, 25/0 burn floor, and custody/sunset isolation"
     (let [res
           (tc/quick-check
            40
@@ -397,8 +389,8 @@
       (is (some #(= :cell-meta-bound-exceeded (:code %)) fx-meta))
       (is (false? (:healthy? s3)))
       (is (some #(= :cell-active-cap-exceeded (:code %)) fx-cap))
-      (is (false? (:healthy? s2d)))
-      (is (some #(= :cell-nullifier-window-saturated (:code %)) fx-null-sat))
+      (is (true? (:healthy? s2d)))
+      (is (some #(= :cell-nullifier-evicted (:code %)) fx-null-sat))
       (is (false? (:healthy? s-tamper)))
       (is (seq fx-tamper)))))
 
@@ -453,83 +445,49 @@
                              :blocks {bh b}
                              :block-depths {bh 10}
                              :ledger {pub-hex {:balance 1000 :seq 1 :deps []}}
-                             :bounty-escrows {"b1" {:status :open :gross-amount 50}}
                              :vault-spend-dacs {"vd1" {:dac-id "vd1" :vault-id "v1" :revoked? true}}
-                             :rollup-ledger {:escrows {"r1" {:asset-id :ECHO :cap 100 :spent 20 :refunded? false}}}
                              :settled-escrow-ids #{"old-e1"}))
-          ;; 1. v1 digest MUST be bit-identical with or without ephemeral :cell-shadow!
-          st-with-shadow (assoc base-st :cell-shadow (cell/init-shadow-state (assoc net-ctx :mode :shadow-read-only)))
+          st-with-shadow (assoc base-st :cell-shadow (cell/init-shadow-state net-ctx))
           snap-v1-a (sm/build-checkpoint-snapshot base-st)
           snap-v1-b (sm/build-checkpoint-snapshot st-with-shadow)]
-      (is (not (contains? snap-v1-b :cell-shadow)))
-      (is (not (contains? snap-v1-b :snapshot-schema-version)))
-      (is (= (sm/compute-checkpoint-state-digest snap-v1-a)
-             (sm/compute-checkpoint-state-digest snap-v1-b)))
-
-      ;; 2. v2 snapshot covers ALL authoritative maps + reserved :cells, :cell-nullifiers, :rev-by-origin
-      (let [st-v2 (-> base-st
-                      (assoc-in [:config :snapshot-schema-version] 2)
-                      (assoc-in [:config :min-snapshot-schema-version] 2)
+      (is (= [false false (sm/compute-checkpoint-state-digest snap-v1-a)]
+             [(contains? snap-v1-b :cell-shadow) (contains? snap-v1-b :snapshot-schema-version)
+              (sm/compute-checkpoint-state-digest snap-v1-b)]))
+      (let [st-v2 (-> base-st (assoc-in [:config :snapshot-schema-version] 2) (assoc-in [:config :min-snapshot-schema-version] 2)
                       (assoc :cells {} :cell-nullifiers {} :rev-by-origin {[:vault "v1"] 3}))
             snap-v2 (sm/build-checkpoint-snapshot st-v2)
             d-v2 (sm/compute-checkpoint-state-digest snap-v2)
-            att-v2 (sm/sign-checkpoint-attestation priv pub-hex 10 bh d-v2)
-            cp-v2 (assoc snap-v2 :state-digest d-v2 :checkpoint-qc [att-v2])]
-        (is (= 2 (:snapshot-schema-version snap-v2)))
-        (is (= {[:vault "v1"] 3} (:rev-by-origin snap-v2)))
-        (is (true? (sm/verify-checkpoint-qc? st-v2 cp-v2)))
-
-        ;; Tampering ANY v2 field invalidates verify-checkpoint-qc?
-        (is (false? (sm/verify-checkpoint-qc? st-v2 (assoc-in cp-v2 [:bounty-escrows "b1" :gross-amount] 999))))
-        (is (false? (sm/verify-checkpoint-qc? st-v2 (assoc-in cp-v2 [:vault-spend-dacs "vd1" :revoked?] false))))
-        (is (false? (sm/verify-checkpoint-qc? st-v2 (assoc-in cp-v2 [:rollup-ledger :escrows "r1" :spent] 0))))
-        (is (false? (sm/verify-checkpoint-qc? st-v2 (assoc-in cp-v2 [:rev-by-origin [:vault "v1"]] 0))))
-
-        ;; Downgrade attack: v1 checkpoint rejected when :min-snapshot-schema-version 2!
-        (let [d-v1 (sm/compute-checkpoint-state-digest snap-v1-a)
-              att-v1 (sm/sign-checkpoint-attestation priv pub-hex 10 bh d-v1)
-              cp-v1 (assoc snap-v1-a :state-digest d-v1 :checkpoint-qc [att-v1])]
-          (is (true? (sm/verify-checkpoint-qc? base-st cp-v1)))
-          (is (false? (sm/verify-checkpoint-qc? st-v2 cp-v1))))
-
-        ;; handle-receive-checkpoint restores v2 fields including :vault-spend-dacs & :rev-by-origin
-        (let [fresh-v2 (-> (sm/init-state [] pub-hex (assoc config/default-config
-                                                            :validators [pub-hex]
-                                                            :snapshot-schema-version 2
-                                                            :min-snapshot-schema-version 2))
-                           (assoc :epoch 0 :last-executed-finalized-epoch 0))
-              restored (:state (sm/handle-receive-checkpoint fresh-v2 cp-v2))]
-          (is (= true (get-in restored [:vault-spend-dacs "vd1" :revoked?])))
-          (is (= {[:vault "v1"] 3} (:rev-by-origin restored)))
-          (is (= #{"old-e1"} (:settled-escrow-ids restored)))))
-
-      ;; 3. Genesis lift re-derives cell-ids & nullifiers under new genesis-cid preserving :rev-by-origin
-      (let [sh0 (cell/init-shadow-state (assoc net-ctx :mode :shadow-read-only))
+            cp-v2 (assoc snap-v2 :state-digest d-v2 :checkpoint-qc [(sm/sign-checkpoint-attestation priv pub-hex 10 bh d-v2)])
+            d-v1 (sm/compute-checkpoint-state-digest snap-v1-a)
+            cp-v1 (assoc snap-v1-a :state-digest d-v1 :checkpoint-qc [(sm/sign-checkpoint-attestation priv pub-hex 10 bh d-v1)])
+            restored (:state (sm/handle-receive-checkpoint
+                              (assoc (sm/init-state [] pub-hex (assoc config/default-config :validators [pub-hex] :snapshot-schema-version 2 :min-snapshot-schema-version 2))
+                                     :epoch 0 :last-executed-finalized-epoch 0)
+                              cp-v2))]
+        (is (= [2 {[:vault "v1"] 3} true true false true {[:vault "v1"] 3} #{"old-e1"}]
+               [(:snapshot-schema-version snap-v2) (:rev-by-origin snap-v2) (sm/verify-checkpoint-qc? st-v2 cp-v2)
+                (sm/verify-checkpoint-qc? base-st cp-v1) (sm/verify-checkpoint-qc? st-v2 cp-v1)
+                (get-in restored [:vault-spend-dacs "vd1" :revoked?]) (:rev-by-origin restored) (:settled-escrow-ids restored)]))
+        (doseq [bad-cp [(assoc-in cp-v2 [:cells "c1"] {:amount 999})
+                        (assoc-in cp-v2 [:vault-spend-dacs "vd1" :revoked?] false)
+                        (assoc-in cp-v2 [:rollup-ledger :channels ["a"]] {:settled-amt 9})
+                        (assoc-in cp-v2 [:rev-by-origin [:vault "v1"]] 0)]]
+          (is (false? (sm/verify-checkpoint-qc? st-v2 bad-cp)))))
+      (let [sh0 (cell/init-shadow-state net-ctx)
             [sh1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :vault :origin-id "v1" :owner "o1" :amount 5000 :asset-id :ECHO :puzzle-cid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" :epoch 1})
             [sh2 _] (cell/apply-shadow-op sh1 {:op :relock :origin-kind :vault :origin-id "v1" :spend-kind :dac-spend :new-amount 4900 :released-net 99 :burn-amount 1 :seq 1 :epoch 2})
-            new-gen-cid "9999999999999999999999999999999999999999999999999999999999999999"
-            lift (cell/lift-shadow-to-genesis-cells sh2 {:network-uri "mainnet.bitecho.org"
-                                                         :network-genesis-cid new-gen-cid})
-            old-cid (first (keys (:cells sh2)))
-            new-cid (first (keys (:cells lift)))]
-        (is (true? (:ok? lift)))
-        (is (not= old-cid new-cid))
-        (is (= 1 (get-in lift [:rev-by-origin [:vault "v1"]])))
-        (is (= 4900 (:amount (get-in lift [:cells new-cid])))))
-
-      ;; 4. Vault-DAC in-block priority: v1 legacy unchanged (both bucket 9), v2 strictly revoke(2) < spend(5)
-      (is (= 9 (sm/receipt-block-priority {:type :vault-spend-dac-revoke} {:snapshot-schema-version 1})))
-      (is (= 9 (sm/receipt-block-priority {:type :vault-spend-dac-spend} {:snapshot-schema-version 1})))
-      (is (< (sm/receipt-block-priority {:type :vault-spend-dac-revoke} {:snapshot-schema-version 2})
-             (sm/receipt-block-priority {:type :vault-spend-dac-spend} {:snapshot-schema-version 2})))
-
-        ;; 5. Genesis reset helper supports schema v2 reservation cleanly
-      (let [st-gen (deploy/reserve-genesis-v2-cell-state base-st {:network-genesis-cid "7777777777777777777777777777777777777777777777777777777777777777"})]
-        (is (= 2 (get-in st-gen [:config :snapshot-schema-version])))
-        (is (= 2 (get-in st-gen [:config :min-snapshot-schema-version])))
-        (is (= {} (:cells st-gen)))
-        (is (= {} (:cell-nullifiers st-gen)))
-        (is (= {} (:rev-by-origin st-gen)))))))
+            lift (cell/lift-shadow-to-genesis-cells sh2 {:network-uri "mainnet.bitecho.org" :network-genesis-cid "9999999999999999999999999999999999999999999999999999999999999999"})
+            new-cid (first (keys (:cells lift)))
+            st-gen (deploy/reserve-genesis-v2-cell-state base-st {:network-genesis-cid "7777777777777777777777777777777777777777777777777777777777777777"})]
+        (is (= [true true 1 4900 9 9 true 2 2 {} {} {}]
+               [(:ok? lift) (not= (first (keys (:cells sh2))) new-cid)
+                (get-in lift [:rev-by-origin [:vault "v1"]]) (:amount (get-in lift [:cells new-cid]))
+                (sm/receipt-block-priority {:type :vault-spend-dac-revoke} {:snapshot-schema-version 1})
+                (sm/receipt-block-priority {:type :vault-spend-dac-spend} {:snapshot-schema-version 1})
+                (< (sm/receipt-block-priority {:type :vault-spend-dac-revoke} {:snapshot-schema-version 2})
+                   (sm/receipt-block-priority {:type :vault-spend-dac-spend} {:snapshot-schema-version 2}))
+                (get-in st-gen [:config :snapshot-schema-version]) (get-in st-gen [:config :min-snapshot-schema-version])
+                (:cells st-gen) (:cell-nullifiers st-gen) (:rev-by-origin st-gen)]))))))
 
 (deftest r2-voucher-burn-floor-bigint-and-bounds-regression-test
   (testing "M1: 25/0 voucher burn floor works overflow-free at BIP-058 4.2e15 scale and when gross-delta is nil"
@@ -2109,11 +2067,7 @@
                                  :receiver "erin" :asset-id :ECHO :amount htlc-amt
                                  :hashlock hl :timelock-epoch (+ ep 20)
                                  :pair-role :initiator :status :locked}
-                       st-disabled {:cell-shadow-mode :disabled
-                                    :escrows {"esc-1" leg-escrow}
-                                    :vaults {"vlt-1" leg-vault}
-                                    :bounty-escrows {"bnt-1" leg-bounty}
-                                    :durable {:bridge/htlc {:htlcs {"htlc-1" leg-htlc}}}}
+                       st-disabled {:cell-shadow-mode :disabled :escrows {"esc-1" leg-escrow}}
                        st-cut0 {:cell-shadow-mode :active-cutover
                                 :network-uri "devnet.bitecho.org"
                                 :network-genesis-cid sample-genesis
@@ -2458,19 +2412,15 @@
           (is (= :active-cutover (:cell-shadow-mode booted)))
           (is (= 5000 (treasury/total-supply-ech booted)))))
 
-      (testing "explicit conflicting --cell-shadow-mode=disabled via CLI fails closed with :cell-mode-consensus-mismatch"
-        (let [cli-cfg (assoc (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=disabled"])
-                             :node/id :ns1 :network :devnet)
-              err-data (try
-                         (core-mesh/rebind-restored-state disk-st cli-cfg ident)
+      (testing "explicit conflicting --cell-shadow-mode=disabled via CLI fails closed at flag parse"
+        (let [err-data (try
+                         (server-shared/parse-window1-pqc-cli-flags ["--cell-shadow-mode=disabled"])
                          nil
                          (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
                            (ex-data e)))]
           (is (map? err-data))
-          (is (= :cell-mode-consensus-mismatch (:error err-data)))
-          (is (= :disabled (:requested-mode err-data)))
-          (is (= :active-cutover (:required-mode err-data)))
-          (is (= :cell-mode-consensus-mismatch (get-in err-data [:diagnose :code])))))
+          (is (= :invalid-cell-shadow-flag (:error err-data)))
+          (is (= "disabled" (:value err-data)))))
 
       (testing "explicit conflicting :disabled / :shadow-read-only / :genesis-reserved in direct config fails closed"
         (doseq [bad-mode [:disabled :shadow-read-only :genesis-reserved]]
@@ -2685,7 +2635,7 @@
                                    st4 {:origin-kind :htlc :origin-id "h1" :owner pk-alice :amount htlc-amt :asset-id :ECHO :epoch 1}))
                       cons-res (vault/verify-8-bucket-conservation st5)]
                   (and (true? (:ok? cons-res))
-                       (= htlc-amt (get-in cons-res [:buckets :htlcs]))
+                       (= htlc-amt (get-in cons-res [:buckets :htlc-cells]))
                        (= (:live-supply cons-res) (treasury/total-supply-ech st5))
                        (= (- total burned) (:live-supply cons-res))))))
 
@@ -2713,7 +2663,7 @@
          (is (str/includes? status-line "Safety Gate 0"))
          (is (str/includes? (str/lower-case status-line) "retroactive"))))))
 
-(defspec ^{:doc "BIP-072A R2a/R2b/R2c: Unset-mode legacy maps never silently zero locked funds; active-cutover boot guards run unconditionally; <=0 amount Cell locks are rejected."}
+(defspec ^{:doc "BIP-072A R2 / BIP-078B: :active-cutover is locked unconditionally; boot guards reject schema<2, bad genesis-cid, and downgraded/unknown :cell-shadow-mode; <=0 amount Cell locks are rejected."}
   prop-r2-legacy-ledger-boot-guards-and-pos-cell-locks 30
   (let [kp (crypto/generate-keypair (crypto/sha256 (fressian/utf8->bytes "r2b-v1")))
         ident {:node-id :n1 :pubkey-hex (basalt/bytes->hex (:public kp)) :keypair kp}
@@ -2721,27 +2671,28 @@
     (prop/for-all [amt (gen/choose 1 5000)
                    nonpos (gen/one-of [(gen/return 0) (gen/choose -500 0)])
                    ok (gen/elements [:escrow :vault :bounty-escrow :htlc :voucher-channel])
-                   bad-cid (gen/elements ["" "not-hex" (apply str (repeat 63 "a"))])]
-                  (let [le {:escrow-id "e1" :payer "a" :receiver "b" :amount amt :status :locked}
-                        lv {:vault-id "v1" :owner "a" :balance amt :status :active}
-                        lb {:bounty-id "b1" :owner "c" :gross-amount amt :status :locked}
-                        lh {:htlc-id "h1" :sender "d" :receiver "e" :asset-id :ECHO :amount amt :status :locked}
-                        leg {:epoch 5 :ledger {"a" {:balance amt :seq 0 :deps []}}
-                             :escrows {"e1" le} :vaults {"v1" lv} :bounty-escrows {"b1" lb}
-                             :durable {:bridge/htlc {:htlcs {"h1" lh}}}}
-                        bk (account/sum-vault-buckets leg)
-                        lr (cell/direct-lock-cell (make-cutover-state {})
-                                                  {:origin-kind ok :origin-id "z1" :owner "a" :amount nonpos
-                                                   :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1})]
-                    (and (= :disabled (account/resolve-cell-mode leg))
-                         (= amt (:escrows bk) (:vaults bk) (:bounties bk) (:htlcs bk))
-                         (= (* 5 amt) (treasury/total-supply-ech leg))
-                         (= le (cell/get-escrow leg "e1")) (= lv (cell/get-vault leg "v1"))
-                         (= lb (cell/get-bounty leg "b1")) (= lh (cell/get-htlc leg "h1"))
-                         (= {"e1" le} (cell/all-escrows leg)) (= {"v1" lv} (cell/all-vaults leg)) (= {"h1" lh} (cell/all-htlcs leg))
+                   bad-cid (gen/elements ["" "not-hex" (apply str (repeat 63 "a"))])
+                   bad-mode (gen/elements [:disabled :shadow-read-only :genesis-reserved :shadow :dual-read :legacy])]
+                  (let [st0 (make-cutover-state {:balances {"a" amt}})
+                        st1 (:state (cell/direct-lock-cell st0 {:origin-kind :escrow :origin-id "e1" :owner "a" :amount amt :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1 :meta {:receiver "b"}}))
+                        st2 (:state (cell/direct-lock-cell st1 {:origin-kind :vault :origin-id "v1" :owner "a" :amount amt :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1}))
+                        st3 (:state (cell/direct-lock-cell st2 {:origin-kind :bounty-escrow :origin-id "b1" :owner "c" :amount amt :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1 :meta {:gross-amount amt}}))
+                        st4 (:state (cell/direct-lock-cell st3 {:origin-kind :htlc :origin-id "h1" :owner "d" :amount amt :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1 :expires-epoch 20 :meta {:receiver "e"}}))
+                        bk (account/sum-vault-buckets st4)
+                        lr (cell/direct-lock-cell st0 {:origin-kind ok :origin-id "z1" :owner "a" :amount nonpos
+                                                       :asset-id :ECHO :puzzle-cid w2a-puzzle-hash :epoch 1})]
+                    (and (= :active-cutover (account/resolve-cell-mode st4))
+                         (= amt (:escrow-cells bk) (:vault-cells bk) (:bounties bk) (:htlc-cells bk))
+                         (= (* 5 amt) (treasury/total-supply-ech st4))
+                         (some? (cell/get-escrow st4 "e1")) (some? (cell/get-vault st4 "v1"))
+                         (some? (cell/get-bounty st4 "b1")) (some? (cell/get-htlc st4 "h1"))
                          (= :active-cutover-requires-schema-v2
                             (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :protocol {:snapshot-schema-version 1 :network-genesis-cid sample-genesis}} ident)))
                          (= :active-cutover-requires-genesis-cid
                             (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :protocol {:snapshot-schema-version 2 :network-genesis-cid bad-cid}} ident)))
+                         (= :cell-mode-consensus-mismatch
+                            (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :cell-shadow-mode bad-mode :protocol {:snapshot-schema-version 3 :network-genesis-cid sample-genesis}} ident)))
+                         (= :invalid-cell-shadow-config-override
+                            (err-of #(core-mesh/build-initial-node-state {:node/id :n1 :network :devnet :cell-shadow-mode bad-mode :protocol {:snapshot-schema-version 2 :network-genesis-cid sample-genesis}} ident)))
                          (false? (:ok? lr)) (= :cell-invalid-amount (:error lr))
                          (boolean (some #(= :fx/diagnose (:fx/type %)) (:effects lr))))))))

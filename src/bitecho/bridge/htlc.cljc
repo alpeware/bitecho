@@ -90,12 +90,12 @@
    (or m {})))
 
 (defn init-htlc-ledger
-  "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :htlcs {} :used-hashlocks #{}}`
+  "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :contracts {} :used-hashlocks #{}}`
    with lowercase hex-normalized principal keys and merge-summed case collisions (`Axiom L1/L3`)."
   ([] (init-htlc-ledger {}))
   ([initial-balances]
    {:balances (normalize-balance-map initial-balances)
-    :htlcs {}
+    :contracts {}
     :used-hashlocks #{}
     :used-hashlock-expiries {}}))
 
@@ -107,7 +107,7 @@
                    (inc acc)
                    acc))
                0
-               (:htlcs ledger))))
+               (:contracts ledger))))
 
 (defn lock-htlc
   "Atomically locks `:amount` of `:asset-id` from `:sender` into an epoch-timelocked HTLC.
@@ -128,7 +128,7 @@
       (not (schema/non-blank-string? htlc-id))
       {:ok? false :error :htlc-invalid-id}
 
-      (contains? (:htlcs ledger) htlc-id)
+      (contains? (:contracts ledger) htlc-id)
       {:ok? false :error :htlc-duplicate-id :htlc-id htlc-id}
 
       (not (and (schema/valid-principal? norm-sender) (schema/valid-principal? norm-receiver)))
@@ -181,14 +181,14 @@
                    :status :locked}
             ledger' (-> ledger
                         (assoc-in [:balances [norm-sender norm-asset]] (- bal amount))
-                        (assoc-in [:htlcs htlc-id] entry)
+                        (assoc-in [:contracts htlc-id] entry)
                         (update :used-hashlocks conj norm-hl)
                         (assoc-in [:used-hashlock-expiries norm-hl] timelock-epoch))]
         {:ok? true :htlc entry :ledger ledger'}))))
 
 (defn- settle-htlc
   [ledger htlc-id current-epoch acct-k new-status check-fn]
-  (let [entry (get-in ledger [:htlcs htlc-id])]
+  (let [entry (get-in ledger [:contracts htlc-id])]
     (cond
       (nil? entry) {:ok? false :error :htlc-not-found :htlc-id htlc-id}
       (not= :locked (:status entry)) {:ok? false :error :htlc-already-settled :status (:status entry)}
@@ -202,8 +202,8 @@
               {:ok? false :error :htlc-balance-overflow :balance cur-bal :amount amt}
               {:ok? true :htlc-id htlc-id :amount amt
                :ledger (-> ledger
-                           (assoc-in [:htlcs htlc-id :status] new-status)
-                           (assoc-in [:htlcs htlc-id :settled-epoch] current-epoch)
+                           (assoc-in [:contracts htlc-id :status] new-status)
+                           (assoc-in [:contracts htlc-id :settled-epoch] current-epoch)
                            (assoc-in [:balances k] (+ cur-bal amt)))}))))))
 
 (defn claim-htlc
@@ -247,8 +247,8 @@
   (if (or (not (integer? current-epoch)) (< current-epoch 0)
           (not (integer? retain-epochs)) (< retain-epochs 0))
     ledger
-    (let [pruned-htlcs (into {} (remove (fn [[_ e]] (and (not= :locked (:status e)) (integer? (:settled-epoch e)) (>= (- current-epoch (:settled-epoch e)) retain-epochs)))) (:htlcs ledger))
-          ledger' (assoc ledger :htlcs pruned-htlcs)]
+    (let [pruned-htlcs (into {} (remove (fn [[_ e]] (and (not= :locked (:status e)) (integer? (:settled-epoch e)) (>= (- current-epoch (:settled-epoch e)) retain-epochs)))) (:contracts ledger))
+          ledger' (assoc ledger :contracts pruned-htlcs)]
       (if-not prune-expired-hashlocks?
         ledger'
         (let [eff-hl-retain (max min-safety-delta-epochs (long retain-epochs))
@@ -333,14 +333,14 @@
                {[nid :ECHO] (long (or (get-in state [:ledger nid :balance]) 0))}
                (or (:balances dur) {}))
         htlcs-view (cell-shadow/all-htlcs state)
-        res (op-fn {:balances bals :htlcs htlcs-view
+        res (op-fn {:balances bals :contracts htlcs-view
                     :used-hashlocks (or (:used-hashlocks dur) #{})
                     :used-hashlock-expiries (or (:used-hashlock-expiries dur) {})}
                    params)]
     (if-not (:ok? res)
       res
       (let [l' (if post-ledger-fn (post-ledger-fn (:ledger res)) (:ledger res))
-            dur' (cond-> (-> (dissoc dur :htlcs)
+            dur' (cond-> (-> (dissoc dur :contracts)
                              (merge (select-keys l' [:used-hashlocks :used-hashlock-expiries])))
                    (not echo?) (assoc :balances (:balances l')))
             st0 (if echo?
@@ -372,7 +372,7 @@
     (run-consensus-htlc
      state sender eff-asset lock-htlc
      (assoc params :asset-id eff-asset)
-     #(assoc-in % [:htlcs htlc-id :created-epoch] (long current-epoch))
+     #(assoc-in % [:contracts htlc-id :created-epoch] (long current-epoch))
      (fn [st res]
        (let [h (:htlc res)
              lr (cell-shadow/direct-lock-cell

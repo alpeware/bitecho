@@ -250,8 +250,6 @@
       :last-executed-finalized-epoch 0
       :receipt-seq 0
       :failed-receipts-count 0
-      :escrows {}
-      :bounty-escrows {}
       :settled-escrow-ids #{}
       :settled-escrow-order []
       ;; BIP-049 Wave 2A: Physics receipt policy & O(1) HWM rollup ledger
@@ -655,7 +653,7 @@
 (def ^:private treasury-state-override-keys
   [:validators :mesh-nodes :custody-pubkey :custody-privkey :custody-allocations
    :treasury-pubkey :treasury-privkey :validator-attested-work :mesh-attested-work
-   :bounty-escrows :vaults :chartered-vaults :rollup-ledger :root-unallocated :durable :cells
+   :chartered-vaults :rollup-ledger :root-unallocated :durable :cells
    :cell-shadow-mode])
 
 (defn- build-tick-treasury-ctx
@@ -673,7 +671,6 @@
                     :trailing-burns (treasury/extract-trailing-revenues state new-epoch n)
                     :total-minted (or (:total-minted state) 0)
                     :ledger (or (:ledger state) {})
-                    :escrows (or (:escrows state) {})
                     :carry-dust (or (:mint-dust state) 0)
                     :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
                                              (or (:bootstrap-sunset-epoch state)
@@ -4521,7 +4518,7 @@
   [m]
   (extract-defaulted-fields
    m
-   [:escrows :bounty-escrows :vaults :validator-set-history :home-sets :voucher-seqs
+   [:validator-set-history :home-sets :voucher-seqs
     :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint]
    [:total-minted :mint-dust :unclaimed-mint :total-burned :sunset-custody-burned]
    [:settled-voucher-tuples :minted-epochs]))
@@ -4533,16 +4530,15 @@
                   [:vault-spend-dacs :cells :cell-nullifiers :rev-by-origin]
                   [:root-unallocated]
                   [:chartered-vaults :settled-escrow-ids])
-                 :rollup-ledger (or (:rollup-ledger m) {:escrows {} :channels {}}))
+                 :rollup-ledger (or (:rollup-ledger m) {:channels {}}))
     (some? (:fee-scale-bps m)) (assoc :fee-scale-bps (long (:fee-scale-bps m)))
     (map? (:treasury m)) (assoc :treasury (:treasury m))))
 
 (defn- extract-v3-checkpoint-fields
   [m]
-  (-> (merge (dissoc (extract-v1-checkpoint-fields m) :escrows :bounty-escrows :vaults)
+  (-> (merge (extract-v1-checkpoint-fields m)
              (extract-v2-checkpoint-fields m))
-      (update :rollup-ledger dissoc :escrows)
-      (assoc :durable {:bridge/htlc (dissoc (or (get-in m [:durable :bridge/htlc]) {}) :htlcs)})))
+      (assoc :durable {:bridge/htlc (or (get-in m [:durable :bridge/htlc]) {})})))
 
 (def compute-checkpoint-state-digest
   "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields
@@ -4872,10 +4868,10 @@
                       (merge (extract-v2-checkpoint-fields snapshot))
                       (assoc-in [:durable :bridge/htlc] (or (get-in snapshot [:durable :bridge/htlc]) {})))
                   (= 3 snap-ver)
-                  (-> (dissoc :escrows :bounty-escrows :vaults :fee-scale-bps :treasury)
+                  (-> (dissoc :fee-scale-bps :treasury)
                       (merge (dissoc (extract-v3-checkpoint-fields snapshot) :durable))
                       (assoc :snapshot-schema-version 3)
-                      (assoc-in [:durable :bridge/htlc] (dissoc (or (get-in snapshot [:durable :bridge/htlc]) {}) :htlcs))))
+                      (assoc-in [:durable :bridge/htlc] (or (get-in snapshot [:durable :bridge/htlc]) {}))))
          :commands []}))))
 
 (defn canonical-ledger-map
@@ -5178,7 +5174,7 @@
 (defn- rollup-ledger-view
   [state dac-id]
   (let [rl (or (:rollup-ledger state) (rollup/init-rollup-ledger))]
-    (assoc rl :escrows (if-let [e (account/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
+    (assoc rl :voucher-channels (if-let [e (account/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
 
 (defn- apply-lock-rollup-escrow
   [state event]
@@ -5188,9 +5184,9 @@
       (diag-reject state (:error res) {:dac-id dac-id})
       (let [cap (long (:cap event))
             commit-fn (fn [st]
-                        (let [esc (get-in (:ledger res) [:escrows dac-id])
+                        (let [esc (get-in (:ledger res) [:voucher-channels dac-id])
                               lr (cell-shadow/direct-lock-cell
-                                  (assoc st :rollup-ledger (dissoc (:ledger res) :escrows))
+                                  (assoc st :rollup-ledger (dissoc (:ledger res) :voucher-channels))
                                   {:origin-kind :voucher-channel :origin-id dac-id :owner (:payer esc)
                                    :amount cap :asset-id (:asset-id esc) :epoch (long (or (:epoch state) 0))
                                    :expires-epoch (:expiry-epoch esc)
@@ -5224,9 +5220,9 @@
            (let [rej (diag-reject state (:error res) {:dac-id dac-id})]
              {:state (:state rej) :commands (into commands (:commands rej))})
            (let [{:keys [ledger asset-id operator-credit subnet-credit echo-burn-for-mint delta-amt]} res
-                 esc (get-in view-l [:escrows dac-id])
+                 esc (get-in view-l [:voucher-channels dac-id])
                  rem-after (max 0 (- (long (:cap esc)) (+ (long (:spent esc)) (long delta-amt))))
-                 st-rl (assoc state :rollup-ledger (dissoc ledger :escrows))
+                 st-rl (assoc state :rollup-ledger (dissoc ledger :voucher-channels))
                  cell-res (cell-shadow/direct-relock-cell
                            st-rl {:origin-kind :voucher-channel :origin-id dac-id
                                   :spend-kind :voucher-settle :new-amount rem-after :epoch cur-ep})]
@@ -5253,7 +5249,7 @@
     (if-not (:ok? res)
       (diag-reject state (:error res) {:dac-id dac-id})
       (let [cell-res (cell-shadow/direct-consume-cell
-                      (assoc state :rollup-ledger (dissoc (:ledger res) :escrows))
+                      (assoc state :rollup-ledger (dissoc (:ledger res) :voucher-channels))
                       {:origin-kind :voucher-channel :origin-id dac-id :spend-kind :refund :epoch cur-ep})]
         (if-not (:ok? cell-res)
           (diag-reject state :cell-consume-failed {:dac-id dac-id :error (:error cell-res)})
@@ -5385,7 +5381,7 @@
         (cond
           (not applied?) res0
 
-          (and (some? explicit-mode) (not= :active-cutover explicit-mode))
+          (and (some? explicit-mode) (not (cell-shadow/valid-mode? explicit-mode)))
           (let [rej (diag-reject prev-state :cell-mode-consensus-mismatch
                                  {:requested-mode explicit-mode :required-mode :active-cutover})]
             (update rej :commands #(into (vec (:commands res0)) %)))

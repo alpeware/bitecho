@@ -9,7 +9,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
-            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -635,7 +634,6 @@
   (let [{:keys [shell-node peer-conns agent-conns transport in-mem-bus identity]} ctx
         cur-st #(or (query-node-state shell-node 500) (kernel/chain-state fallback-state))
         cur-diag #(mesh-conn-diagnostics-summary (when peer-conns @peer-conns) (when agent-conns @agent-conns))
-        into-maps #(update-vals % (partial into {}))
         pr-ln #(vector 200 (str (pr-str %) "\n"))]
     (reify HttpHandler
       (handle [_ exchange]
@@ -656,23 +654,10 @@
                 "/connz" (pr-ln (cur-diag))
                 "/burnsz" (pr-ln (sm/extract-burn-window (cur-st)))
                 "/accountz"
-                (let [st (cur-st)
-                      q (.getQuery uri)
+                (let [q (.getQuery uri)
                       [pubkey nonce] (when q (mapv #(second (re-find % q)) [#"(?:^|&)pubkey=([^&]+)" #"(?:^|&)nonce=([^&]+)"]))
-                      fin-ep (schema/long0 (:last-executed-finalized-epoch st))
-                      snap (when (and pubkey nonce identity (map? st))
-                             (try (core-mesh/build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _)))]
-                  (pr-ln (cond
-                           pubkey
-                           (cond-> {:pubkey pubkey :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
-                                    :spendable (sm/spendable-balance st pubkey) :finalized-epoch fin-ep}
-                             snap (assoc :snapshot snap))
-                           (and q (str/includes? q "include-escrows=true"))
-                           {:accounts (into-maps (:ledger st)) :escrows (into-maps (cell-shadow/all-escrows st))
-                            :failed-receipts-count (schema/long0 (:failed-receipts-count st))
-                            :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                            :epoch (schema/long0 (:epoch st)) :finalized-epoch fin-ep}
-                           :else {:accounts (into-maps (:ledger st)) :finalized-epoch fin-ep})))
+                      inc-esc? (boolean (and q (str/includes? q "include-escrows=true")))]
+                  (pr-ln (core-mesh/build-accountz-response (cur-st) identity {:pubkey pubkey :nonce nonce :include-escrows? inc-esc?})))
                 [404 "not found\n"])
               resp-bytes (.getBytes ^String body StandardCharsets/UTF_8)]
           (.set (.getResponseHeaders ^HttpExchange exchange) "Content-Type" "text/plain; charset=utf-8")

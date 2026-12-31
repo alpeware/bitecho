@@ -1243,11 +1243,11 @@
 (def ^:private gen1-reset-defaults
   (into {:last-pruned-mint-epoch -1
          :head-hash "genesis"
-         :rollup-ledger {:escrows {} :channels {}}
+         :rollup-ledger {:channels {}}
          :cell-shadow nil
          :latest-checkpoint nil}
         (mapcat (fn [[v ks]] (map (fn [k] [k v]) ks))
-                [[{} [:escrows :bounty-escrows :vaults :vault-spend-dacs :cells :cell-nullifiers
+                [[{} [:vault-spend-dacs :cells :cell-nullifiers
                       :rev-by-origin :blocks :block-vote-proofs :future-votes :validator-set-history
                       :treasury :epoch-burns :epoch-settlement-takes :epoch-mint-dust :epoch-unclaimed-mint
                       :block-votes :epoch-voters :block-depths :executed-root-depths :receipt-epochs
@@ -1408,8 +1408,7 @@
                         (if (some? (get s k)) s (assoc s k d))))
                     st1
                     (select-keys gen1-reset-defaults
-                                 [:escrows :bounty-escrows :vaults :vault-spend-dacs
-                                  :rollup-ledger :settled-escrow-ids]))
+                                 [:vault-spend-dacs :rollup-ledger :settled-escrow-ids]))
          (update-in [:durable :bridge/htlc] #(or % (bridge-htlc/init-htlc-ledger)))))))
 
 (defn canonical-membership-mesh
@@ -1445,17 +1444,14 @@
 
 (defn compute-checkpoint-state-digest
   "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields.
-   - Schema v1 (`nil` or `1`, pre-genesis default): bit-for-bit identical to `924152e` (`N`/`N-1` safe);
-     ephemeral `[:cell-shadow]` is NEVER included.
-   - Schema v2 (`:snapshot-schema-version 2`, historical Gen-2): domain-separated `\"bitecho-state-checkpoint-v2\"`.
-   - Schema v3 (`:snapshot-schema-version 3`, G-C2b-2 Gen-2+): domain-separated `\"bitecho-state-checkpoint-v3\"`,
-     omitting the 5 deleted legacy maps (`:escrows`, `:vaults`, `:bounty-escrows`, `[:rollup-ledger :escrows]`,
-     `[:durable :bridge/htlc :htlcs]`) while committing `:cells`, `:cell-nullifiers`, `:rev-by-origin`,
+   - Schema v1 (`nil` or `1`): base ledger & committee core; ephemeral `[:cell-shadow]` is NEVER included.
+   - Schema v2 (`:snapshot-schema-version 2`): domain-separated `\"bitecho-state-checkpoint-v2\"`.
+   - Schema v3 (`:snapshot-schema-version 3`, Gen-2+ `:active-cutover`): domain-separated
+     `\"bitecho-state-checkpoint-v3\"`, committing `:cells`, `:cell-nullifiers`, `:rev-by-origin`,
      `:vault-spend-dacs`, `:chartered-vaults`, `:settled-escrow-ids`, `[:rollup-ledger :channels]`,
      and `[:durable :bridge/htlc {:balances :used-hashlocks :used-hashlock-expiries}]`."
   [snapshot]
   (let [l0 #(schema/long0 %)
-        sm-vals #(into (sorted-map) (map (fn [[k v]] [(str k) (into (sorted-map) v)])) (or % {}))
         schema-ver (long (or (:snapshot-schema-version snapshot) (get-in snapshot [:config :snapshot-schema-version]) 1))
         canon-vals (vec (sort (map #(if (keyword? %) (name %) (str %))
                                    (or (:validators snapshot) (get-in snapshot [:config :validators]) []))))
@@ -1487,68 +1483,51 @@
                     :treasury (canonicalize-v2-val (or (:treasury snapshot) {}))}
         htlc-core {:balances (into (sorted-map-by fressian/canonical-compare) (map (fn [[[p a] amt]] [[(str p) a] (l0 amt)])) (or (:balances htlc-dur) {}))
                    :used-hashlocks (sorted-str-vec (:used-hashlocks htlc-dur))
-                   :used-hashlock-expiries (sorted-long-map (:used-hashlock-expiries htlc-dur))}]
+                   :used-hashlock-expiries (sorted-long-map (:used-hashlock-expiries htlc-dur))}
+        v23-tail {:rollup-ledger {:channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
+                  :bridge/htlc htlc-core}]
     (case schema-ver
-      3 (sha256-hex ["bitecho-state-checkpoint-v3"
-                     (merge base-core shared-v23
-                            {:snapshot-schema-version 3
-                             :rollup-ledger {:channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
-                             :bridge/htlc htlc-core})])
-      2 (let [payload-v1 (cond-> (assoc base-core :escrows (sm-vals (:escrows snapshot)))
-                           (seq (:vaults snapshot)) (assoc :vaults (sm-vals (:vaults snapshot))))]
-          (sha256-hex ["bitecho-state-checkpoint-v2"
-                       (merge payload-v1 shared-v23
-                              {:snapshot-schema-version 2
-                               :bounty-escrows (canonicalize-sorted-map-values (:bounty-escrows snapshot))
-                               :rollup-ledger {:escrows (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :escrows]))
-                                               :channels (canonicalize-sorted-map-values (get-in snapshot [:rollup-ledger :channels]))}
-                               :bridge/htlc (assoc htlc-core :htlcs (canonicalize-sorted-map-values (:htlcs htlc-dur)))})]))
-      (let [payload-v1 (cond-> (assoc base-core :escrows (sm-vals (:escrows snapshot)))
-                         (seq (:vaults snapshot)) (assoc :vaults (sm-vals (:vaults snapshot))))]
-        (sha256-hex payload-v1)))))
+      3 (sha256-hex ["bitecho-state-checkpoint-v3" (merge base-core shared-v23 v23-tail {:snapshot-schema-version 3})])
+      2 (sha256-hex ["bitecho-state-checkpoint-v2" (merge base-core shared-v23 v23-tail {:snapshot-schema-version 2})])
+      (sha256-hex base-core))))
 
 (defn upgrade-v2-state-to-v3
   "Pure G-C2b-2 live-snapshot upgrader: upgrades a Gen-2 `:active-cutover` Schema v2 state
-   to Schema v3 (`:snapshot-schema-version 3`), stripping the 5 redundant legacy maps
-   (`:escrows`, `:bounty-escrows`, `:vaults`, `[:rollup-ledger :escrows]`, `[:durable :bridge/htlc :htlcs]`)
-   while preserving all active `:cells`, `:cell-nullifiers`, `:rev-by-origin`, auxiliary maps,
-   and exact `total-supply-ech` conservation."
+   to Schema v3 (`:snapshot-schema-version 3`), preserving all active `:cells`, `:cell-nullifiers`,
+   `:rev-by-origin`, auxiliary maps, and exact `total-supply-ech` conservation."
   [state]
-  (cond
-    (not (map? state))
-    {:ok? false :error :upgrade-v3-invalid-state}
+  (let [raw-mode (or (:cell-shadow-mode state) (get-in state [:config :cell-shadow-mode]) :active-cutover)]
+    (cond
+      (not (map? state))
+      {:ok? false :error :upgrade-v3-invalid-state}
 
-    (not= :active-cutover (account/resolve-cell-mode state))
-    {:ok? false :error :upgrade-v3-requires-active-cutover}
+      (not (cell-shadow/valid-mode? raw-mode))
+      {:ok? false :error :upgrade-v3-requires-active-cutover}
 
-    (not (map? (:cells state)))
-    {:ok? false :error :upgrade-v3-missing-cells}
+      (not (map? (:cells state)))
+      {:ok? false :error :upgrade-v3-missing-cells}
 
-    :else
-    (let [pre-supply (treasury/total-supply-ech state)
-          [sh fx] (cell-shadow/rehydrate-shadow-from-consensus-cells state {:mode :active-cutover})
-          err? (or (not (true? (:healthy? sh)))
-                   (boolean (some #(= :error (:severity %)) fx)))]
-      (if err?
-        {:ok? false :error :upgrade-v3-cells-unhealthy :effects fx}
-        (let [st-v3 (-> state
-                        (dissoc :escrows :bounty-escrows :vaults)
-                        (update :rollup-ledger #(if (map? %) (dissoc % :escrows) {:channels {}}))
-                        (update-in [:durable :bridge/htlc]
-                                   #(if (map? %) (dissoc % :htlcs) {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}}))
-                        (assoc :snapshot-schema-version 3
-                               :min-snapshot-schema-version 3
-                               :cell-shadow sh)
-                        (assoc-in [:config :snapshot-schema-version] 3)
-                        (assoc-in [:config :min-snapshot-schema-version] 3))
-              post-supply (treasury/total-supply-ech st-v3)]
-          (if (not= pre-supply post-supply)
-            {:ok? false :error :upgrade-v3-supply-mismatch :pre-supply pre-supply :post-supply post-supply}
-            {:ok? true
-             :state st-v3
-             :active-cells (count (:cells st-v3))
-             :total-supply post-supply
-             :state-digest (compute-checkpoint-state-digest st-v3)}))))))
+      :else
+      (let [pre-supply (treasury/total-supply-ech state)
+            [sh fx] (cell-shadow/rehydrate-shadow-from-consensus-cells state {:mode :active-cutover})
+            err? (or (not (true? (:healthy? sh)))
+                     (boolean (some #(= :error (:severity %)) fx)))]
+        (if err?
+          {:ok? false :error :upgrade-v3-cells-unhealthy :effects fx}
+          (let [st-v3 (-> state
+                          (assoc :snapshot-schema-version 3
+                                 :min-snapshot-schema-version 3
+                                 :cell-shadow sh)
+                          (assoc-in [:config :snapshot-schema-version] 3)
+                          (assoc-in [:config :min-snapshot-schema-version] 3))
+                post-supply (treasury/total-supply-ech st-v3)]
+            (if (not= pre-supply post-supply)
+              {:ok? false :error :upgrade-v3-supply-mismatch :pre-supply pre-supply :post-supply post-supply}
+              {:ok? true
+               :state st-v3
+               :active-cells (count (:cells st-v3))
+               :total-supply post-supply
+               :state-digest (compute-checkpoint-state-digest st-v3)})))))))
 
 (def transient-legacy-statuses
   "Transient in-flight statuses that MUST fail closed before Option B cell lift (`Lumen 830/842`)."
@@ -1560,58 +1539,6 @@
   [cells rev-by-origin]
   (sha256-hex ["bitecho-lifted-cells-v1" (canonicalize-sorted-map-values cells) (sorted-rev-map rev-by-origin)]))
 
-(defn- scan-transient-legacy-statuses
-  [st]
-  (let [htlcs (or (some #(when (and (map? %) (seq %)) %)
-                        [(:htlcs st) (get-in st [:htlc-ledger :htlcs])
-                         (get-in st [:bridge/htlc :htlcs]) (get-in st [:durable :bridge/htlc :htlcs])])
-                  {})]
-    (vec (for [[ok m] [[:escrow (:escrows st)] [:bounty-escrow (:bounty-escrows st)]
-                       [:vault (:vaults st)] [:htlc htlcs]
-                       [:voucher-channel (get-in st [:rollup-ledger :escrows])]]
-               [id v] (when (map? m) m)
-               :when (and (map? v) (contains? transient-legacy-statuses (:status v)))]
-           {:origin-kind ok :origin-id (str id) :status (:status v)}))))
-
-(defn- rebase-entry-epochs
-  [m pre-ep]
-  (let [p (long pre-ep)
-        zero-k (fn [acc k] (if (contains? acc k) (assoc acc k 0) acc))
-        reb-k (fn [acc k]
-                (if-let [e (get acc k)]
-                  (let [el (long e)]
-                    (assoc acc k (if (< el p) 0 (max 1 (- el p)))))
-                  acc))]
-    (-> (reduce zero-k m [:created-epoch :epoch :issued-epoch])
-        (reb-k :expires-epoch)
-        (reb-k :timelock-epoch)
-        (reb-k :expiry-epoch))))
-
-(defn- extract-live-rebased-legacy
-  [gen1-state pre-ep]
-  (let [keep-m (fn [m p] (into {} (keep (fn [[k v]] (when (and (map? v) (p v)) [k (rebase-entry-epochs v pre-ep)]))) (or m {})))
-        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (schema/long0 (:balance %)))))
-        raw-htlcs (or (some #(when (and (map? %) (seq %)) %)
-                            [(get-in gen1-state [:durable :bridge/htlc :htlcs]) (:htlcs gen1-state) (get-in gen1-state [:htlc-ledger :htlcs])])
-                      {})
-        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (schema/long0 (:amount %)) 0)))]
-    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (schema/long0 (:amount %)) 0)))
-     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (schema/long0 (some % [:gross-amount :reward-amount :amount])) 0)))
-     :vaults live-vlt
-     :chartered-vaults (into #{} (filter #(contains? live-vlt %)) (or (:chartered-vaults gen1-state) #{}))
-     :vault-spend-dacs (keep-m (:vault-spend-dacs gen1-state)
-                               #(and (not (:revoked? %)) (contains? live-vlt (:vault-id %))
-                                     (or (nil? (:expires-epoch %)) (>= (long (:expires-epoch %)) pre-ep))))
-     :bridge-htlc (assoc (bridge-htlc/init-htlc-ledger)
-                         :htlcs live-htlcs
-                         :used-hashlocks (into #{} (keep :hashlock) (vals live-htlcs))
-                         :used-hashlock-expiries (into {} (keep (fn [[_ v]] (when (and (:hashlock v) (some? (:timelock-epoch v)))
-                                                                              [(:hashlock v) (:timelock-epoch v)])))
-                                                       live-htlcs))
-     :rollup-escrows (keep-m (get-in gen1-state [:rollup-ledger :escrows])
-                             #(and (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO))
-                                   (pos? (- (schema/long0 (:cap %)) (schema/long0 (:spent %))))))}))
-
 (defn- optb-fail
   [err detail]
   {:ok? false
@@ -1620,71 +1547,13 @@
    :effects [(merge {:fx/type :fx/diagnose :code err :reason err :severity :error}
                     detail)]})
 
-(defn- lift-carried-legacy-to-cells
-  [base-st carried]
-  (let [ch-set (or (:chartered-vaults carried) #{})
-        l0 #(schema/long0 %)
-        [s' errs]
-        (reduce
-         (fn [acc [ok m ->op]]
-           (reduce (fn [[s es] oid]
-                     (let [r (cell-shadow/direct-lock-cell s (assoc (->op oid (m oid)) :origin-kind ok :origin-id (str oid)))]
-                       (if (:ok? r) [(:state r) es] [s (into es (:effects r))])))
-                   acc (sort-by str (keys m))))
-         [base-st []]
-         [[:escrow (:escrows carried)
-           (fn [_ e] {:owner (or (:payer e) (:depositor e) (:sender e) "") :amount (l0 (:amount e)) :asset-id :ECHO
-                      :puzzle-cid (or (:puzzle-cid e) (:puzzle-hash e)) :epoch (l0 (or (:created-epoch e) (:epoch e)))
-                      :expires-epoch (or (:expires-epoch e) (:expiry-epoch e))
-                      :meta (select-keys e [:receiver :deliverable-hash :bounty-id :take-bps])})]
-          [:bounty-escrow (:bounty-escrows carried)
-           (fn [_ b] (let [a (l0 (or (:gross-amount b) (:reward-amount b) (:amount b)))]
-                       {:owner (or (:maintainer-pubkey b) (:creator b) (:owner b) "") :amount a :asset-id :ECHO
-                        :epoch (l0 (or (:created-epoch b) (:epoch b)))
-                        :meta (assoc (select-keys b [:subnet-id :target-bip-cid :take-bps :builder-bps])
-                                     :gross-amount a :solver (or (:solver b) (:builder-pubkey b)))}))]
-          [:vault (:vaults carried)
-           (fn [vid v] {:owner (or (:owner-principal-id v) (:payer v) (:entity-uri v) (:owner v) "")
-                        :amount (l0 (:balance v)) :asset-id :ECHO :custody-bucket (:custody-bucket v)
-                        :chartered? (boolean (or (:chartered? v) (contains? ch-set vid) (contains? ch-set (str vid))))
-                        :seq (l0 (or (:vault-seq v) 1)) :puzzle-cid (or (:puzzle-cid v) (:puzzle-hash v))
-                        :owner-multisig (:owner-multisig v) :epoch (l0 (or (:created-epoch v) (:epoch v)))
-                        :expires-epoch (:expires-epoch v)
-                        :meta (select-keys v [:entity-uri :threshold :custody-bucket :payer])})]
-          [:htlc (get-in carried [:bridge-htlc :htlcs])
-           (fn [_ h] {:owner (or (:sender h) (:owner h) "") :amount (l0 (:amount h)) :asset-id (or (:asset-id h) :ECHO)
-                      :epoch (l0 (or (:created-epoch h) (:epoch h))) :expires-epoch (:timelock-epoch h)
-                      :meta (select-keys h [:receiver :hashlock :pair-role])})]
-          [:voucher-channel (:rollup-escrows carried)
-           (fn [_ r] (let [cap (l0 (:cap r))]
-                       {:owner (or (:payer r) (:owner r) (:depositor r) "") :amount (max 0 (- cap (l0 (:spent r))))
-                        :asset-id (or (:asset-id r) :ECHO) :epoch (l0 (or (:created-epoch r) (:epoch r)))
-                        :expires-epoch (:expiry-epoch r)
-                        :meta (assoc (select-keys r [:subnet-id :genesis-cid :settlement-grace-epochs])
-                                     :operator (or (:operator r) (:provider r)) :cap cap)}))]])]
-    (if (seq errs)
-      {:ok? false :error :gen1-cell-lift-failed :effects errs}
-      {:ok? true :cells (or (:cells s') {}) :rev-by-origin (or (:rev-by-origin s') {})})))
-
-(defn- gen1-legacy-supply-ech
-  "Computes total ECHO supply for a legacy Gen-1 snapshot (before `:cells` exist) during Option B migration."
-  [st]
-  (if (or (integer? (:total-supply-ech st))
-          (seq (:cells st))
-          (and (not= :active-cutover (account/resolve-cell-mode st))
-               (account/has-legacy-locked-maps? st)))
-    (treasury/total-supply-ech st)
-    (+ (treasury/total-supply-ech st) (account/sum-legacy-locked-echo st))))
-
 (defn apply-option-b-genesis-reset-snapshot
-  "Pure Gate G-C2a / G-C2b-2 Option B storage-preserving genesis reset snapshot transform:
-   1. Enforces fail-closed transient-status guard across all 5 legacy ledgers.
-   2. Lifts live Gen-1 locks directly into Gen-2 `:cells` under `(net-uri, gen2-cid)` with
-      epoch/expiry rebasing (`pre-reset-epoch -> 0`).
+  "Pure Gate G-C2a / G-C2b-2 / BIP-078B Option B storage-preserving genesis reset snapshot transform:
+   1. Enforces `:active-cutover` target mode, zero non-ECHO HTLC balances, and valid 64-hex `gen2-cid`.
+   2. Re-derives live `:cells` under `(net-uri, gen2-cid)` with epoch/expiry rebasing (`pre-reset-epoch -> 0`).
    3. Verifies optional `W4_MS` quorum-committed `:lifted-cells-cid` fail-closed.
    4. Executes `execute-balance-preserving-genesis-reset` + `reserve-genesis-v2-cell-state`,
-      installs lifted `:cells`/`:rev-by-origin`/`:cell-nullifiers {}`, and upgrades to Schema v3
-      (zero legacy maps) in `:active-cutover`.
+      installs lifted `:cells`/`:rev-by-origin`/`:cell-nullifiers {}` in Schema v3 `:active-cutover`.
    5. Asserts exact `pre == post` `total-supply-ech` conservation and computes the deterministic
       Schema v3 `compute-checkpoint-state-digest`."
   ([gen1-state reset-pointer preserved-accounts-blob]
@@ -1693,18 +1562,14 @@
    (let [target-mode (or (:target-mode opts) :active-cutover)
          preserve-live? (if (contains? opts :preserve-live-cells?) (boolean (:preserve-live-cells? opts)) true)
          pre-ep (long (or (:pre-reset-epoch opts) (:epoch gen1-state) (:last-executed-finalized-epoch gen1-state) 0))
-         pre-supply (gen1-legacy-supply-ech gen1-state)
+         pre-supply (treasury/total-supply-ech gen1-state)
          net-uri (or (:network-uri opts) (:network-uri gen1-state) (get-in gen1-state [:config :network-uri]) "devnet.bitecho.org")
          gen2-cid (schema/normalize-hex (:network-genesis-cid reset-pointer))
-         transients (scan-transient-legacy-statuses gen1-state)
          pos-htlc-bal? (boolean (some #(and (number? %) (pos? (long %)))
                                       (vals (or (get-in gen1-state [:durable :bridge/htlc :balances]) {}))))]
      (cond
-       (not (contains? #{:genesis-reserved :active-cutover} target-mode))
+       (not (cell-shadow/valid-mode? target-mode))
        (optb-fail :invalid-target-cell-shadow-mode {:target-mode target-mode})
-
-       (seq transients)
-       (optb-fail :transient-legacy-status-present {:entries transients})
 
        pos-htlc-bal?
        (optb-fail :non-zero-bridge-htlc-balances {:balances (get-in gen1-state [:durable :bridge/htlc :balances])})
@@ -1713,13 +1578,15 @@
        (optb-fail :invalid-network-genesis-cid {:network-genesis-cid (:network-genesis-cid reset-pointer)})
 
        :else
-       (let [carried (when preserve-live? (extract-live-rebased-legacy gen1-state pre-ep))
-             lift-step
-             (if-not preserve-live?
+       (let [lift-step
+             (if (or (not preserve-live?) (empty? (:cells gen1-state)))
                {:ok? true :cells {} :rev-by-origin {} :lifted-cells-cid (compute-lifted-cells-cid {} {})}
-               (let [lr (lift-carried-legacy-to-cells
-                         {:network-uri net-uri :network-genesis-cid gen2-cid :cells {} :rev-by-origin {}}
-                         carried)]
+               (let [lr (cell-shadow/lift-shadow-to-genesis-cells
+                         {:cells (:cells gen1-state)
+                          :rev-by-origin (or (:rev-by-origin gen1-state) {})
+                          :healthy? true}
+                         {:network-uri net-uri :network-genesis-cid gen2-cid
+                          :rebase-epochs? true :pre-reset-epoch pre-ep})]
                  (if-not (:ok? lr)
                    lr
                    (assoc lr :lifted-cells-cid (compute-lifted-cells-cid (:cells lr) (:rev-by-origin lr))))))]
@@ -1733,36 +1600,30 @@
                  (if-not (:ok? reset-res)
                    reset-res
                    (let [st-v2 (reserve-genesis-v2-cell-state (:state reset-res) {:network-genesis-cid gen2-cid})
-                         schema-ver (long (or (:snapshot-schema-version opts)
-                                              (if (= :active-cutover target-mode) 3 2)))
-                         st-inst (cond-> (-> st-v2
-                                             (assoc :cell-shadow-mode target-mode
-                                                    :snapshot-schema-version schema-ver
-                                                    :min-snapshot-schema-version schema-ver
-                                                    :cells (:cells lift-step)
-                                                    :cell-nullifiers {}
-                                                    :rev-by-origin (:rev-by-origin lift-step))
-                                             (assoc-in [:config :cell-shadow-mode] target-mode)
-                                             (assoc-in [:config :snapshot-schema-version] schema-ver)
-                                             (assoc-in [:config :min-snapshot-schema-version] schema-ver))
-                                   carried
-                                   (-> (assoc :chartered-vaults (:chartered-vaults carried)
-                                              :vault-spend-dacs (:vault-spend-dacs carried)
-                                              :rollup-ledger {:channels {}})
-                                       (assoc-in [:durable :bridge/htlc]
-                                                 (dissoc (:bridge-htlc carried) :htlcs)))
-                                   (= 3 schema-ver)
-                                   (-> (dissoc :escrows :bounty-escrows :vaults)
-                                       (update :rollup-ledger #(if (map? %) (dissoc % :escrows) {:channels {}}))
-                                       (update-in [:durable :bridge/htlc] #(if (map? %) (dissoc % :htlcs) {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}})))
-                                   (and carried (< schema-ver 3))
-                                   (-> (assoc :escrows (:escrows carried)
-                                              :bounty-escrows (:bounty-escrows carried)
-                                              :vaults (:vaults carried)
-                                              :rollup-ledger {:escrows (:rollup-escrows carried) :channels {}})
-                                       (assoc-in [:durable :bridge/htlc] (:bridge-htlc carried))))
+                         schema-ver (long (or (:snapshot-schema-version opts) 3))
+                         live-dacs (into {}
+                                         (keep (fn [[k v]]
+                                                 (when (and (map? v) (not (:revoked? v))
+                                                            (or (nil? (:expires-epoch v)) (>= (long (:expires-epoch v)) pre-ep)))
+                                                   [k (cond-> (assoc v :issued-epoch 0)
+                                                        (:expires-epoch v)
+                                                        (assoc :expires-epoch (let [e (long (:expires-epoch v))] (if (< e pre-ep) 0 (max 1 (- e pre-ep))))))])))
+                                         (or (:vault-spend-dacs gen1-state) {}))
+                         st-inst (-> st-v2
+                                     (assoc :cell-shadow-mode :active-cutover
+                                            :snapshot-schema-version schema-ver
+                                            :min-snapshot-schema-version schema-ver
+                                            :cells (:cells lift-step)
+                                            :cell-nullifiers {}
+                                            :rev-by-origin (:rev-by-origin lift-step)
+                                            :chartered-vaults (set (or (:chartered-vaults gen1-state) #{}))
+                                            :vault-spend-dacs live-dacs
+                                            :rollup-ledger {:channels {}})
+                                     (assoc-in [:config :cell-shadow-mode] :active-cutover)
+                                     (assoc-in [:config :snapshot-schema-version] schema-ver)
+                                     (assoc-in [:config :min-snapshot-schema-version] schema-ver))
                          [sh-post p-fx] (cell-shadow/rehydrate-shadow-from-consensus-cells
-                                         st-inst {:mode target-mode :network-uri net-uri :network-genesis-cid gen2-cid})
+                                         st-inst {:mode :active-cutover :network-uri net-uri :network-genesis-cid gen2-cid})
                          post-supply (treasury/total-supply-ech st-inst)]
                      (if (or (not= pre-supply post-supply)
                              (not (true? (:healthy? sh-post)))
@@ -1786,7 +1647,7 @@
                           :summary {:network-generation (:network-generation st-final)
                                     :network-genesis-cid gen2-cid
                                     :snapshot-schema-version schema-ver
-                                    :cell-shadow-mode target-mode
+                                    :cell-shadow-mode :active-cutover
                                     :active-cells (count (:cells st-final))
                                     :total-supply-pre pre-supply
                                     :total-supply-post post-supply

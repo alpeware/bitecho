@@ -2817,18 +2817,15 @@
           opts (make-mldsa-opts payer)
           recv-opts (make-mldsa-opts receiver)
           eid "escrow-prestage-1"
-          sm-c (assoc (make-sm-state payer receiver 120 10000 1000)
-                      :peers-map {(:ed-pub-hex payer) {:pubkey (:ed-pub-hex payer)}}
-                      :pending-receipts []
-                      :known-receipt-ids #{}
-                      :escrows {eid {:escrow-id eid
-                                     :payer (:principal-id payer)
-                                     :receiver (:principal-id receiver)
-                                     :amount 500
-                                     :deliverable-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                                     :created-epoch 110
-                                     :expires-epoch 130
-                                     :status :locked}})
+          sm-c (:state (cell-shadow/direct-lock-cell
+                        (assoc (make-sm-state payer receiver 120 10000 1000)
+                               :peers-map {(:ed-pub-hex payer) {:pubkey (:ed-pub-hex payer)}}
+                               :pending-receipts []
+                               :known-receipt-ids #{})
+                        {:origin-kind :escrow :origin-id eid :owner (:principal-id payer)
+                         :amount 500 :asset-id :ECHO :epoch 110 :expires-epoch 130
+                         :meta {:receiver (:principal-id receiver)
+                                :deliverable-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}))
           extra-rel (hub-econ/attach-event-principal-proof
                      {:type :release-intent
                       :escrow-id eid
@@ -3007,17 +3004,6 @@
                   :registry
                   (principal/apply-rotation-binding (:rotation-record auditor) dsa-prov)
                   :registry)
-          locked-bounty {"b-owned-1" {:bounty-id "b-owned-1"
-                                      :maintainer-pubkey (:principal-id maint)
-                                      :subnet-id "devnet.bitecho.org"
-                                      :gross-amount 1000
-                                      :take-bps 50
-                                      :builder-bps 8450
-                                      :protocol-take 5
-                                      :builder-net 845
-                                      :auditor-net 150
-                                      :created-epoch 119
-                                      :status :locked}}
           attacker-ev (hub-econ/attach-event-principal-proof
                        {:type :bounty-settle
                         :receipt-id "bs-hijack-1"
@@ -3038,13 +3024,16 @@
                                              :signature "00"}}
                         :epoch 120}
                        (make-mldsa-opts attacker))
-          st-noncons {:epoch 120
-                      :dsa-provider dsa-prov
-                      :rotation-registry reg
-                      :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})
-                               (:principal-id attacker) (account/map->AccountState {:balance 5000 :seq 0 :deps []})}
-                      :bounty-escrows locked-bounty
-                      :diagnostics {}}
+          st-noncons (:state (cell-shadow/direct-lock-cell
+                              {:epoch 120
+                               :dsa-provider dsa-prov
+                               :rotation-registry reg
+                               :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})
+                                        (:principal-id attacker) (account/map->AccountState {:balance 5000 :seq 0 :deps []})}
+                               :diagnostics {}}
+                              {:origin-kind :bounty-escrow :origin-id "b-owned-1" :owner (:principal-id maint)
+                               :amount 1000 :asset-id :ECHO :epoch 119
+                               :meta {:subnet-id "devnet.bitecho.org" :gross-amount 1000 :take-bps 50 :builder-bps 8450}}))
           st-cons (assoc st-noncons
                          :peers-map {(:ed-pub-hex maint) {:pubkey (:ed-pub-hex maint)}}
                          :pending-receipts []
@@ -3052,7 +3041,7 @@
           res-noncons (sm/handle-event st-noncons attacker-ev)
           res-cons (sm/handle-event st-cons attacker-ev)]
       (is (false? (sm/validate-gossiped-receipt? st-noncons attacker-ev)))
-      (is (= :locked (get-in res-noncons [:state :bounty-escrows "b-owned-1" :status])))
+      (is (= :locked (:status (cell-shadow/get-bounty (:state res-noncons) "b-owned-1"))))
       (is (= 0 (long (get-in res-noncons [:state :ledger (:principal-id builder) :balance] 0))))
       (is (empty? (get-in res-cons [:state :pending-receipts])))
       (is (= 1 (long (get-in res-cons [:state :diagnostics :invalid-bounty-settle] 0))))))

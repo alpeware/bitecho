@@ -4612,31 +4612,11 @@
                      (let [qparams (core-infra/parse-query-params query)
                            pubkey (get qparams "pubkey")
                            nonce (get qparams "nonce")
-                           include-escrows? (= "true" (get qparams "include-escrows"))
-                           snap (when (and pubkey nonce identity (map? st))
-                                  (try
-                                    (core-mesh/build-validator-chain-state-snapshot st identity pubkey nonce)
-                                    (catch :default _ nil)))
-                           resp (cond
-                                  pubkey
-                                  (cond-> {:pubkey pubkey
-                                           :account (when-let [a (get (:ledger st) pubkey)] (into (sorted-map) a))
-                                           :spendable (sm/spendable-balance st pubkey)
-                                           :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
-                                    snap (assoc :snapshot snap))
-
-                                  include-escrows?
-                                  {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
-                                   :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])
-                                                                    (cell-shadow/all-escrows st)))
-                                   :failed-receipts-count (schema/long0 (:failed-receipts-count st))
-                                   :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                   :epoch (schema/long0 (:epoch st))
-                                   :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
-
-                                  :else
-                                  {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
-                                   :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))})]
+                           resp (core-mesh/build-accountz-response
+                                 st identity
+                                 {:pubkey pubkey
+                                  :nonce nonce
+                                  :include-escrows? (= "true" (get qparams "include-escrows"))})]
                        (send-text! res 200 (str (pr-str resp) "\n") method))
 
                      :else

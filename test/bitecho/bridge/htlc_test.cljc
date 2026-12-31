@@ -74,7 +74,7 @@
 
 (defn- total-htlc-supply [ledger asset-id]
   (+ (reduce-kv (fn [acc [_ a] v] (if (= a asset-id) (+ acc v) acc)) 0 (:balances ledger))
-     (reduce-kv (fn [acc _ e] (if (and (= :locked (:status e)) (= asset-id (:asset-id e))) (+ acc (:amount e)) acc)) 0 (:htlcs ledger))))
+     (reduce-kv (fn [acc _ e] (if (and (= :locked (:status e)) (= asset-id (:asset-id e))) (+ acc (:amount e)) acc)) 0 (:contracts ledger))))
 
 ;; =============================================================================
 ;; 1. Generative Invariants (3 defspecs)
@@ -110,8 +110,8 @@
                    (let [hid (str "h-" next-id)
                          pre (make-preimage-32 hid)
                          hlock (str/lower-case (crypto/sha256-hex pre))
-                         active-id (first (keep (fn [[id h]] (when (= :locked (:status h)) id)) (:htlcs ledger)))
-                         settled-id (first (keep (fn [[id h]] (when (not= :locked (:status h)) id)) (:htlcs ledger)))
+                         active-id (first (keep (fn [[id h]] (when (= :locked (:status h)) id)) (:contracts ledger)))
+                         settled-id (first (keep (fn [[id h]] (when (not= :locked (:status h)) id)) (:contracts ledger)))
                          res (case cmd
                                :lock (htlc/lock-htlc ledger {:htlc-id hid :sender p-alice :receiver p-bob :asset-id :ECHO :amount 100 :hashlock hlock :timelock-epoch 50 :current-epoch 10})
                                :claim-ok (if active-id (htlc/claim-htlc ledger {:htlc-id active-id :caller p-bob :preimage (make-preimage-32 active-id) :current-epoch 40}) {:ok? false})
@@ -287,7 +287,7 @@
       (is (= :htlc-balance-overflow (:error (htlc/claim-htlc (:ledger ok-ovf) {:htlc-id "h-ovf" :caller taker :preimage pre1 :current-epoch 15}))))
       (is (= :htlc-self-swap-rejected (:error (htlc/lock-htlc l-cap {:htlc-id "h-self" :sender maker :receiver maker-upper :asset-id :ECHO :amount 10 :hashlock h2 :timelock-epoch 120 :current-epoch 100}))))
       (is (= :htlc-active-cap-exceeded (:error (htlc/lock-htlc (:ledger lk1) {:htlc-id "h-2" :sender maker-upper :receiver taker :asset-id :ECHO :amount 10 :hashlock h2 :timelock-epoch 120 :current-epoch 100 :max-active-per-principal 1}))))
-      (is (not (contains? (:htlcs (htlc/prune-settled-htlcs (:ledger cl1) {:current-epoch 200 :retain-epochs 10})) "h-1")))
+      (is (not (contains? (:contracts (htlc/prune-settled-htlcs (:ledger cl1) {:current-epoch 200 :retain-epochs 10})) "h-1")))
       (is (contains? (:used-hashlocks (htlc/prune-settled-htlcs (:ledger cl1) {:current-epoch 130 :retain-epochs 0 :prune-expired-hashlocks? true})) h1))
       (is (not (contains? (:used-hashlocks (htlc/prune-settled-htlcs (:ledger cl1) {:current-epoch 136 :retain-epochs 5 :prune-expired-hashlocks? true})) h1)))
       (is (= [:unauthorized-generation-bump :duplicate-bridge-swap :bridge-in-flight-cap-exceeded 2]

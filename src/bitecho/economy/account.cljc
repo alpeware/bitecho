@@ -231,9 +231,9 @@
     :total-burned           (vault-long0 opts :total-burned)
     :sunset-custody-burned  (vault-long0 opts :sunset-custody-burned)
     :ledger                 (or (:ledger opts) {})
-    :escrows                (or (:escrows opts) {})
-    :bounty-escrows         (or (:bounty-escrows opts) {})
-    :vaults                 (or (:vaults opts) {})
+    :cells                  (or (:cells opts) {})
+    :cell-nullifiers        (or (:cell-nullifiers opts) {})
+    :rev-by-origin          (or (:rev-by-origin opts) {})
     :chartered-vaults       (set (or (:chartered-vaults opts) #{}))
     :vault-spend-dacs       (or (:vault-spend-dacs opts) {})
     :diagnostics            (or (:diagnostics opts) {})}))
@@ -296,8 +296,8 @@
               (or (:cells st) (get-in st [:cell-shadow :cells]) {}))))
 
 (def valid-cell-modes
-  "Ratified 4-state default-OFF Cell-Shadow lifecycle modes."
-  #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
+  "BIP-078B: Sole ratified live Cell lifecycle mode (`:active-cutover`)."
+  #{:active-cutover})
 
 (defn- cell-schema-v3?
   [s]
@@ -314,40 +314,13 @@
                  (let [tv (or (get-in s [:config :tokenomics-version]) (:tokenomics-version s))]
                    (and (integer? tv) (>= (long tv) 2))))))))
 
-(defn- raw-cell-mode
-  [s]
-  (when (map? s)
-    (or (:cell-shadow-mode s) (get-in s [:config :cell-shadow-mode]) (get-in s [:cell-shadow :mode]))))
-
-(defn has-legacy-locked-maps?
-  "Returns true when `state` carries non-empty legacy locked maps while `:cells` are empty."
-  [s]
-  (boolean
-   (and (map? s) (not-any? seq [(:cells s) (get-in s [:cell-shadow :cells])])
-        (some seq [(:escrows s) (:bounty-escrows s) (:vaults s) (:htlcs s)
-                   (get-in s [:rollup-ledger :escrows]) (get-in s [:durable :bridge/htlc :htlcs])]))))
-
-(defn unset-cell-mode?
-  "Returns true when `state` has no explicit valid `:cell-shadow-mode` or genesis cutover marker."
-  [s]
-  (and (map? s) (not (cell-cutover-genesis? s)) (not (contains? valid-cell-modes (raw-cell-mode s)))))
-
 (defn resolve-cell-mode
-  "Single-authority Cell lifecycle mode resolver across `state`.
-   Immutable genesis/schema cutover markers (`cell-cutover-genesis?`) ALWAYS resolve to `:active-cutover`.
-   Unset states carrying non-empty legacy locked maps with empty `:cells` safely resolve to `:disabled`
-   so locked funds are never silently zeroed (BIP-072A R2a).
-   Fresh unset states default to `:active-cutover` (BIP-065 Wave 2A)."
-  [state]
-  (let [m (raw-cell-mode state)]
-    (cond
-      (or (not (map? state)) (cell-cutover-genesis? state)) :active-cutover
-      (contains? valid-cell-modes m) m
-      (has-legacy-locked-maps? state) :disabled
-      :else :active-cutover)))
+  "BIP-078B: Single-authority Cell lifecycle mode resolver. `:active-cutover` is locked unconditionally."
+  [_state]
+  :active-cutover)
 
 (defn resolve-voucher-channel
-  "Resolves a rollup escrow channel entry from single-authority `:cells` (falling back to `:escrow-channels` or legacy `[:rollup-ledger :escrows]` for read-only compatibility)."
+  "Resolves a rollup escrow channel entry from single-authority `:cells` (or `:escrow-channels`)."
   [st ch-id]
   (when (and (map? st) (string? ch-id) (not (str/blank? ch-id)))
     (let [cs (or (:cells st) (get-in st [:cell-shadow :cells]) {})
@@ -363,46 +336,27 @@
                         :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
                         :refunded? (not= :live (:status c))}]
               (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base)))
-          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id))
-          (when (map? (get-in st [:rollup-ledger :escrows])) (get-in st [:rollup-ledger :escrows ch-id]))))))
+          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id))))))
 
 (defn sum-vault-buckets
-  "Sums all 9 conservation buckets across legacy maps or active-cutover consensus Cells."
+  "Sums all 9 conservation buckets across active-cutover consensus Cells."
   [state]
-  (let [cut? (= :active-cutover (resolve-cell-mode state))
-        sc #(sum-live-echo-cells state %)
-        sum-k (fn [m f] (reduce + 0 (keep (fn [[_ v]] (f v)) m)))
-        sum-bal #(sum-k % (fn [v] (vault-long0 (or (:balance v) (:amount v)))))]
+  (let [sc #(sum-live-echo-cells state %)
+        sum-bal #(reduce + 0 (keep (fn [[_ v]] (vault-long0 (or (:balance v) (:amount v)))) %))]
     {:liquid (sum-bal (:ledger state))
-     :escrows (if cut? (sc :escrow) (sum-k (:escrows state) #(when (= :locked (:status %)) (vault-long0 % :amount))))
-     :bounties (if cut? (sc :bounty-escrow)
-                   (sum-k (:bounty-escrows state)
-                          #(when (#{:open :locked} (:status %)) (vault-long0 (or (:gross-amount %) (:reward-amount %) (:amount %))))))
-     :vaults (if cut? (sc :vault) (sum-bal (:vaults state)))
-     :rollup-escrows (if cut? (sc :voucher-channel)
-                         (sum-k (get-in state [:rollup-ledger :escrows])
-                                #(when (and (map? %) (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO)))
-                                   (max 0 (- (vault-long0 % :cap) (vault-long0 % :spent))))))
-     :htlcs (if cut? (sc :htlc)
-                (sum-k (or (seq (get-in state [:durable :bridge/htlc :htlcs])) (:htlcs state))
-                       #(when (and (map? %) (= :locked (:status %)) (= :ECHO (or (:asset-id %) :ECHO))) (vault-long0 % :amount))))
+     :escrow-cells (sc :escrow)
+     :bounties (sc :bounty-escrow)
+     :vault-cells (sc :vault)
+     :rollup-escrows (sc :voucher-channel)
+     :htlc-cells (sc :htlc)
      :root-unallocated (vault-long0 state :root-unallocated)
      :total-burned (vault-long0 state :total-burned)
      :sunset-custody-burned (vault-long0 state :sunset-custody-burned)}))
 
-(defn sum-legacy-locked-echo
-  "Sums locked non-chartered ECHO across legacy ledger maps (reusing `sum-vault-buckets`)."
-  [st]
-  (let [ch (or (:chartered-vaults st) #{})
-        b (sum-vault-buckets (assoc st :cell-shadow-mode :disabled :cell-cutover-genesis? false
-                                    :snapshot-schema-version 1 :tokenomics-version 1 :config nil
-                                    :vaults (into {} (remove (fn [[k v]] (or (= :dissolved (:status v)) (:chartered? v) (contains? ch k)))) (:vaults st))))]
-    (reduce + 0 (map b [:escrows :bounties :vaults :rollup-escrows :htlcs]))))
-
 (defn verify-7-bucket-conservation
   "Enforces the full 7-bucket 42B `INV-C1` conservation law."
   [state]
-  (let [b (dissoc (sum-vault-buckets state) :rollup-escrows :htlcs)
+  (let [b (dissoc (sum-vault-buckets state) :rollup-escrows :htlc-cells)
         lhs (reduce + 0 (vals b))
         rhs (+ (vault-long0 state :genesis-custody-supply) (vault-long0 state :total-minted))]
     (cond
