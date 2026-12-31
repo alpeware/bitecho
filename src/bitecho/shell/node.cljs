@@ -255,10 +255,14 @@
            :on-timer (:on-timer opts)
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
+           :on-http-request (:on-http-request opts)
+           :on-host-control (:on-host-control opts)
            :tmp-seq 0
            :barrier-seq 0
            :last-persist-meta nil
            :sent-stream-frames []
+           :http-requests []
+           :host-ops []
            :cas {}
            :cas-ops []
            :crypto-requests []

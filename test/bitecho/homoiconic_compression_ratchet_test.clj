@@ -59,16 +59,16 @@
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 328117
-   :max-sexprs-per-cap 6981.3
-   :min-cljc-share 0.7865
+   :max-total-sexprs 326468
+   :max-sexprs-per-cap 6946.2
+   :min-cljc-share 0.7886
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080A1; zero relocation)
-   :max-shell-total-sexprs 103044
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080B1b; zero relocation)
+   :max-shell-total-sexprs 102166
    :max-non-shell-sexprs 224307
    :max-shell-browser-sexprs 23174
-   :max-shell-node-light-sexprs 26325
+   :max-shell-node-light-sexprs 25571
    :max-shell-jvm-light-sexprs 7932
    :max-shell-node-full-sexprs 21496
    :max-shell-jvm-full-sexprs 11272
@@ -100,11 +100,11 @@
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 2B)
    :max-test-files 154
    :max-test-sexprs 337319
-   :max-test-prod-sexpr-ratio 1.02805
+   :max-test-prod-sexpr-ratio 1.03040
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.41901})
+   :min-defspec-share 0.42230})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

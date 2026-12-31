@@ -11,7 +11,9 @@
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:cljs [bitecho.node-main :as node-main])
+            #?(:clj [bitecho.shell.sim :as sim-shell]
+               :cljs [bitecho.node-main :as node-main])
+            #?(:cljs [bitecho.shell.node :as node-shell])
             [bitecho.config :as config]
             [bitecho.core.caretaker :as ct]
             [bitecho.core.data :as data]
@@ -34,6 +36,7 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.schema :as schema]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.sync.core :as sync-core]
             [clojure.set :as set]
@@ -549,3 +552,70 @@
          (is (and (= 1 (get-in @sa3 [:diagnostics :remote-blob-cid-mismatch])) (nil? (get-in @cb3 [:artifact-blobs good-cid]))))
          (is (and (= 0 before-fin) (= 1 @done-cnt) (= 1 @fail-cnt) (true? @seen-c) (= "sync-boom" @caught) (true? ((deref p-chk)))))
          ((deref p-fin))))))
+
+;; =============================================================================
+;; BIP-080B1: Prism Bridge CLI/JSON Contract Parity & Driver Routing Defspecs
+;; =============================================================================
+
+(defspec ^{:doc "BIP-080B1 (Prism 415 #1): All Prism Bridge CLI/JSON verbs parse deterministically across JVM and Node.js."}
+  prop-prism-bridge-cli-json-contract-parity 40
+  (prop/for-all [sid (gen/not-empty gen/string-alphanumeric)
+                 txt (gen/not-empty gen/string-alphanumeric)
+                 cid (gen/not-empty gen/string-alphanumeric)
+                 path-seg (gen/not-empty gen/string-alphanumeric)]
+                (let [d {:default-state-dir "/tmp/test-ln"}
+                      p-status (light-args/parse-light-node-args ["ctl" "status"] d)
+                      p-inbox (light-args/parse-light-node-args ["ctl" "inbox" "--peek"] d)
+                      p-get (light-args/parse-light-node-args ["ctl" "get" "--sync" "--cid" cid] d)
+                      p-send (light-args/parse-light-node-args ["ctl" "send" "--session-id" sid "--text" txt "--burn" "0"] d)
+                      p-serve (light-args/parse-light-node-args ["serve" "--events-out" (str "/tmp/" path-seg ".jsonl")] d)
+                      p-bcast (light-args/parse-light-node-args ["ctl" "broadcast" "--subnet" "bitecho.org/dev" "--text" txt] d)
+                      p-put (light-args/parse-light-node-args ["ctl" "put" "--subnet" "bitecho.org/dev" "--path" path-seg "--text" txt] d)
+                      p-wait (light-args/parse-light-node-args ["ctl" "wait" "--timeout-ms" "250"] d)
+                      p-acc (light-args/parse-light-node-args ["ctl" "accept" "--session-id" sid] d)
+                      p-ans (light-args/parse-light-node-args ["ctl" "p2p-answer" "--session-id" sid "--offer" txt] d)
+                      c-inbox (cli/build-cmd-map "inbox" ["--peek"])
+                      c-send (cli/build-cmd-map "send" ["--session-id" sid "--text" txt "--burn" "0"])
+                      c-get (cli/build-cmd-map "get" ["--sync" "--cid" cid])]
+                  (and (= "ctl" (:verb p-status)) (= "status" (:ctl-subverb p-status))
+                       (= "ctl" (:verb p-inbox)) (= "inbox" (:ctl-subverb p-inbox)) (true? (get c-inbox "peek"))
+                       (= "ctl" (:verb p-get)) (= "get" (:ctl-subverb p-get)) (true? (get c-get "sync")) (= cid (get c-get "cid"))
+                       (= "ctl" (:verb p-send)) (= "send" (:ctl-subverb p-send)) (= 0 (get c-send "burn")) (= txt (get c-send "text"))
+                       (= "serve" (:verb p-serve)) (= (str "/tmp/" path-seg ".jsonl") (:events-out p-serve))
+                       (= "broadcast" (:ctl-subverb p-bcast))
+                       (= "put" (:ctl-subverb p-put))
+                       (= "wait" (:ctl-subverb p-wait))
+                       (= "accept" (:ctl-subverb p-acc))
+                       (= "p2p-answer" (:ctl-subverb p-ans))))))
+
+(defspec ^{:doc "BIP-080B1: Light-node shell/driver.cljc enforces partitioned HTTP pools (:control vs :bulk-replication maxSockets=2), async vs barrier persist, stale-gen rejection, and zero silent drops."}
+  prop-driver-light-node-effect-routing-and-pool-isolation 40
+  (prop/for-all [ep (gen/choose 1 50)
+                 stale-gen (gen/choose 2 9)
+                 op-bulk? gen/boolean]
+                (let [http-seen (atom [])
+                      shell #?(:clj (sim-shell/create-sim-shell
+                                     {:on-http-request (fn [req _] (swap! http-seen conj req))})
+                               :cljs (node-shell/create-node-shell
+                                      {:allow-memory-only? true
+                                       :on-http-request (fn [req _] (swap! http-seen conj req))}))
+                      step-fn (fn [st ev]
+                                (case (:op ev)
+                                  :send-http [st [{:fx/type :fx/send
+                                                   :op (if op-bulk? :fetch-bundle-blob :fetch-pointer)
+                                                   :url "https://ns1.bitecho.org/test"}]]
+                                  :save-async [(assoc-in st [:durable :epoch] ep)
+                                               [{:fx/type :fx/persist :op :save :barrier? false
+                                                 :durable (assoc (:durable st) :epoch ep)}]]
+                                  [st []]))
+                      drv (driver/create-driver {:epoch 0} shell step-fn)
+                      _ (driver/dispatch-driver-event! drv {:op :send-http})
+                      _ (driver/dispatch-driver-event! drv {:op :save-async})
+                      _ (driver/dispatch-driver-event! drv {:op :persist/saved :generation stale-gen :seq 1})
+                      st (driver/driver-state drv)
+                      h0 (first @http-seen)]
+                  (and (= 1 (count @http-seen))
+                       (= (if op-bulk? :bulk-replication :control) (:pool h0))
+                       (= (if op-bulk? 2 16) (:max-sockets h0))
+                       (= ep (get-in st [:durable :epoch]))
+                       (pos? (long (or (get-in st [:ephemeral :persist :ignored-stale]) 0)))))))

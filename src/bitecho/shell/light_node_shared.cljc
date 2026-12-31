@@ -812,6 +812,122 @@
     (when-let [cfx (seq (hub-common/fx-cas-effects (:effects res)))]
       (f state-file cfx state-atom))))
 
+(defn- resolve-directory-fetch!
+  [cls raw-cmd-map identity opts io cont!]
+  (if (and (:directory-fetch? cls) (:fetch-directory-descriptor! io))
+    (let [nick (schema/kget raw-cmd-map "nickname" :nickname "name" :name)
+          dom (or (schema/kget raw-cmd-map "domain" :domain) "bitecho.org")]
+      (if (schema/non-blank-str? nick)
+        ((:fetch-directory-descriptor! io)
+         dom nick
+         (assoc (or opts {}) :identity identity :pubkey (identity-pubkey identity) :privkey-bytes (:privkey-bytes identity))
+         #(cont! (cond-> raw-cmd-map % (assoc "descriptor" %))))
+        (cont! raw-cmd-map)))
+    (cont! raw-cmd-map)))
+
+(defn- commit-cmd-res-and-out-file!
+  [io state-atom state-file prev-state eff-domain-verb cmd-map res0]
+  (merge-res-delta! state-atom prev-state res0)
+  (apply-cas-cache! io state-file res0 state-atom)
+  (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
+                        (mw eff-domain-verb cmd-map (hub-common/fx-reply res0) state-atom)
+                        {:applied? false})]
+    (apply-out-write-res res0 out-write-res state-atom)))
+
+(def ^:private readthrough-verbs
+  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
+    "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"})
+
+(defn- dispatch-classified-verb!
+  "Unified verb dispatch + Tier-2 cache/pointer read-through shared by `handle-serve-line!`
+   and `execute-hydrated-command-async!`."
+  [{:keys [verb cls eff-domain-verb cmd-map state-atom state-file prev-state identity relay-url opts io serve-mode?]}
+   on-res!]
+  (let [art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
+        art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map relay-url)
+        run-io! (fn [k & args]
+                  (if-let [h (k io)] (apply h args) (unsupported-verb! on-res! verb)))]
+    (cond
+      (:stage-c-verb? cls)
+      (if serve-mode?
+        ((:handle-stage-c-verb! io) verb cmd-map state-atom identity relay-url opts on-res!)
+        (run-io! :handle-stage-c-verb! verb cmd-map state-atom identity state-file relay-url opts on-res!))
+
+      (and (:faucet-claim-verb? cls) (or (not serve-mode?) (:handle-faucet-claim! io)))
+      (run-io! :handle-faucet-claim! cmd-map state-atom identity on-res!)
+
+      (and (:statusz-verb? cls) (or (not serve-mode?) (:handle-statusz! io)))
+      (run-io! :handle-statusz! cmd-map state-atom identity relay-url opts on-res!)
+
+      (and (:chunked-artifact-put-verb? cls) (or (not serve-mode?) (:handle-artifact-put-chunked! io)))
+      (run-io! :handle-artifact-put-chunked! cmd-map state-atom identity relay-url on-res!)
+
+      (and (:chunked-artifact-get-verb? cls) (or (not serve-mode?) (:handle-artifact-get-chunked! io)))
+      (run-io! :handle-artifact-get-chunked! cmd-map state-atom identity relay-url on-res!)
+
+      (and (:vcs-verb? cls) (or (not serve-mode?) (:handle-vcs! io)))
+      (if-let [h (:handle-vcs! io)]
+        (h cmd-map state-atom identity state-file relay-url on-res!)
+        (on-res! (hub-dispatch/handle-command
+                  @state-atom cmd-map (:privkey-bytes identity)
+                  (assoc (light-rt/identity->pqc-cmd-opts identity)
+                         :now-ms (now-ms) :ingress (or (:ingress opts) :cli)
+                         :generation (or (:generation opts) (:shell-generation @state-atom) (kernel/current-generation @state-atom))))))
+
+      (or (:storage-put-net? cls) (:artifact-put-net? cls))
+      (if (and (not serve-mode?) (not (:post-artifact! io)))
+        (unsupported-verb! on-res! verb)
+        (if (:storage-put-net? cls)
+          (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io on-res!)
+          (execute-artifact-put-net! state-atom cmd-map identity art-relay io on-res!)))
+
+      (light-rt/remote-mode-b-datalog-query? eff-domain-verb cmd-map)
+      (light-rt/execute-remote-mode-b-datalog-query!
+       state-atom cmd-map identity relay-url opts
+       (assoc io :storage-rpc-datalog-query! storage-rpc-datalog-query! :env2-snapshot-keys env2-snapshot-keys)
+       on-res!)
+
+      :else
+      (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
+            hyd-read? (boolean (and read-blob-cmd? state-file (:hydrate-state-for-read! io)
+                                    (or (= eff-domain-verb "artifact-get")
+                                        (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
+            run-handle!
+            (fn [st-for-cmd]
+              (when (and serve-mode? relay-url (not= eff-domain-verb "status"))
+                (when-let [pf (:probe-relay-env2-cap! opts)]
+                  (maybe-probe-relay-env2-cap!
+                   state-atom opts relay-url
+                   (or (get cmd-map "now_ms") ((or (:now-ms-fn opts) now-ms))) pf)))
+              (let [st-eff (if serve-mode? (merge st-for-cmd (select-keys @state-atom [:env2-state])) st-for-cmd)
+                    cmd-res (hub-dispatch/handle-command
+                             st-eff cmd-map (:privkey-bytes identity)
+                             (build-cmd-opts st-eff identity opts relay-url))]
+                (on-res! (cond-> cmd-res
+                           serve-mode? (assoc :effects (:effects cmd-res))
+                           hyd-read? (update :state cache/prune-inline-hot-blobs 0)))))]
+        (cond
+          (and serve-mode? (= eff-domain-verb "status"))
+          (run-handle! (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) ((:build-runtime-ctx io)))))
+
+          hyd-read?
+          ((:hydrate-state-for-read! io)
+           state-file state-atom eff-domain-verb cmd-map art-relay-urls
+           (fn [st-hyd]
+             (merge-delta! state-atom prev-state st-hyd)
+             (let [plan-cmd (cond-> cmd-map (:bitecho/sync-completed? (meta st-hyd)) (assoc :already-synced? true))]
+               (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
+                        (:hydrate-pointer-readthrough! io)
+                        (:needed? (hub-storage/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
+                 ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
+                 (run-handle! st-hyd)))))
+
+          (and (:hydrate-pointer-readthrough! io) (contains? readthrough-verbs eff-domain-verb))
+          ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
+
+          :else
+          (run-handle! @state-atom))))))
+
 (defn handle-serve-line!
   "Shared cross-platform CPS-capable command processor for `serve` mode (STDIN,
    `--cmd-file`, and control-socket). Eliminates ~350-450L of duplicated logic
@@ -855,11 +971,7 @@
                               cls2 (light-rt/classify-command-execution verb effective-map-with-now {} relay-url)
                               after-cmd!
                               (fn [res0]
-                                (merge-res-delta! state-atom prev-state res0)
-                                (apply-cas-cache! io state-file res0 state-atom)
-                                (let [out-write-res ((:maybe-write-artifact-out-file! io)
-                                                     eff-domain-verb effective-map (hub-common/fx-reply res0) state-atom)
-                                      res1 (apply-out-write-res res0 out-write-res state-atom)
+                                (let [res1 (commit-cmd-res-and-out-file! io state-atom state-file prev-state eff-domain-verb effective-map res0)
                                       art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)
                                       pre-planned-st @state-atom]
                                   (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
@@ -1086,105 +1198,12 @@
                                                      art-relay
                                                      #(after-planned! (dissoc % :blob-auth-identity)))
                                       (after-planned! res1)))))]
-                          (cond
-                            (:stage-c-verb? cls2)
-                            ((:handle-stage-c-verb! io) verb effective-map-with-now state-atom identity relay-url conn-opts after-cmd!)
-
-                            (and (:faucet-claim-verb? cls2) (:handle-faucet-claim! io))
-                            ((:handle-faucet-claim! io) effective-map-with-now state-atom identity after-cmd!)
-
-                            (and (:statusz-verb? cls2) (:handle-statusz! io))
-                            ((:handle-statusz! io) effective-map-with-now state-atom identity relay-url conn-opts after-cmd!)
-
-                            (and (:chunked-artifact-put-verb? cls2) (:handle-artifact-put-chunked! io))
-                            ((:handle-artifact-put-chunked! io) effective-map-with-now state-atom identity relay-url after-cmd!)
-
-                            (and (:chunked-artifact-get-verb? cls2) (:handle-artifact-get-chunked! io))
-                            ((:handle-artifact-get-chunked! io) effective-map-with-now state-atom identity relay-url after-cmd!)
-
-                            (and (:vcs-verb? cls2) (:handle-vcs! io))
-                            ((:handle-vcs! io) effective-map-with-now state-atom identity state-file relay-url after-cmd!)
-
-                            (:storage-put-net? cls2)
-                            (execute-storage-put-net!
-                             state-atom effective-map-with-now identity
-                             (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
-                             state-file io after-cmd!)
-
-                            (:artifact-put-net? cls2)
-                            (execute-artifact-put-net!
-                             state-atom
-                             effective-map-with-now
-                             identity
-                             (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
-                             io
-                             after-cmd!)
-
-                            (light-rt/remote-mode-b-datalog-query? eff-domain-verb effective-map-with-now)
-                            (light-rt/execute-remote-mode-b-datalog-query!
-                             state-atom effective-map-with-now identity relay-url conn-opts
-                             (assoc io :storage-rpc-datalog-query! storage-rpc-datalog-query! :env2-snapshot-keys env2-snapshot-keys)
-                             after-cmd!)
-
-                            :else
-                            (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
-                                  art-relay-urls (light-rt/extract-cmd-relay-urls effective-map-with-now relay-url)
-                                  hydrated-from-cache? (boolean (and read-blob-cmd?
-                                                                     state-file
-                                                                     (or (= eff-domain-verb "artifact-get")
-                                                                         (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
-                                  run-handle!
-                                  (fn [st-for-cmd]
-                                    (when (and relay-url (not= eff-domain-verb "status"))
-                                      (when-let [pf (:probe-relay-env2-cap! conn-opts)]
-                                        (maybe-probe-relay-env2-cap!
-                                         state-atom conn-opts relay-url
-                                         (or (get effective-map-with-now "now_ms")
-                                             ((or (:now-ms-fn conn-opts) now-ms)))
-                                         pf)))
-                                    (let [st-eff (merge st-for-cmd (select-keys @state-atom [:env2-state]))
-                                          cmd-res (hub-dispatch/handle-command
-                                                   st-eff effective-map-with-now (:privkey-bytes identity)
-                                                   (build-cmd-opts st-eff identity conn-opts relay-url))]
-                                      (after-cmd! (cond-> (assoc cmd-res :effects (:effects cmd-res))
-                                                    hydrated-from-cache?
-                                                    (update :state cache/prune-inline-hot-blobs 0)))))]
-                              (cond
-                                (= eff-domain-verb "status")
-                                (run-handle! (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) ((:build-runtime-ctx io)))))
-
-                                hydrated-from-cache?
-                                ((:hydrate-state-for-read! io)
-                                 state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls
-                                 (fn [st-hyd]
-                                   (merge-delta! state-atom prev-state st-hyd)
-                                   (let [plan-cmd (cond-> effective-map-with-now
-                                                    (:bitecho/sync-completed? (meta st-hyd))
-                                                    (assoc :already-synced? true))]
-                                     (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
-                                              (:needed? (hub-storage/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
-                                       ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
-                                       (run-handle! st-hyd)))))
-
-                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"} eff-domain-verb)
-                                ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
-
-                                :else
-                                (run-handle! @state-atom))))))]
-                  (if (:directory-fetch? cls)
-                    (let [nick (schema/kget cmd-map "nickname" :nickname "name" :name)
-                          dom (or (schema/kget cmd-map "domain" :domain) "bitecho.org")]
-                      (if (schema/non-blank-str? nick)
-                        ((:fetch-directory-descriptor! io)
-                         dom nick
-                         (assoc (or conn-opts {})
-                                :identity identity
-                                :pubkey (identity-pubkey identity)
-                                :privkey-bytes (:privkey-bytes identity))
-                         (fn [desc]
-                           (after-dir! (cond-> cmd-map desc (assoc "descriptor" desc)))))
-                        (after-dir! cmd-map)))
-                    (after-dir! cmd-map)))))]
+                          (dispatch-classified-verb!
+                           {:verb verb :cls cls2 :eff-domain-verb eff-domain-verb :cmd-map effective-map-with-now
+                            :state-atom state-atom :state-file state-file :prev-state prev-state
+                            :identity identity :relay-url relay-url :opts conn-opts :io io :serve-mode? true}
+                           after-cmd!)))]
+                  (resolve-directory-fetch! cls cmd-map identity conn-opts io after-dir!))))]
         (if sync-wanted?
           ((:sync-account! io)
            state-atom bootstrap (identity-pubkey identity) (:privkey-bytes identity)
@@ -1474,10 +1493,6 @@
     "vault-create" "vault-fund" "vault-status"
     "htlc-lock" "htlc-claim" "htlc-refund"})
 
-(def ^:private mcp-readthrough-verbs
-  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
-    "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"})
-
 (defn execute-hydrated-command-async!
   "Shared cross-platform CPS command execution pipeline used by BOTH `run-one-shot!`
    and `execute-mcp-command-async!`, ensuring 1:1 verb capability parity (`faucet-claim`,
@@ -1505,7 +1520,6 @@
                 cls (light-rt/classify-command-execution verb cmd-map opts effective-relay-url)
                 eff-domain-verb (:eff-domain-verb cls)
                 art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
-                art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map effective-relay-url)
                 peek? (boolean (or (:peek? opts) (schema/kget cmd-map "peek" :peek)))
                 explicit-sync? (:sync-wanted? cls)
                 sync-needed? (boolean (and (:sync-account! io)
@@ -1548,82 +1562,13 @@
                     (let [dispatch-once!
                           (fn [on-dispatched]
                             (let [prev-state @state-atom
-                                  done-one! (fn [res0]
-                                              (merge-res-delta! state-atom prev-state res0)
-                                              (apply-cas-cache! io state-file res0 state-atom)
-                                              (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
-                                                                    (mw eff-domain-verb cmd-map (hub-common/fx-reply res0) state-atom)
-                                                                    {:applied? false})
-                                                    res1 (apply-out-write-res res0 out-write-res state-atom)]
-                                                (on-dispatched {:prev-state prev-state :res1 res1})))
-                                  run-io! (fn [k & args]
-                                            (if-let [h (k io)] (apply h args) (unsupported-verb! done-one! verb)))]
-                              (cond
-                                (:stage-c-verb? cls) (run-io! :handle-stage-c-verb! verb cmd-map state-atom identity state-file effective-relay-url opts done-one!)
-                                (:faucet-claim-verb? cls) (run-io! :handle-faucet-claim! cmd-map state-atom identity done-one!)
-                                (:statusz-verb? cls) (run-io! :handle-statusz! cmd-map state-atom identity effective-relay-url opts done-one!)
-                                (:chunked-artifact-put-verb? cls) (run-io! :handle-artifact-put-chunked! cmd-map state-atom identity effective-relay-url done-one!)
-                                (:chunked-artifact-get-verb? cls) (run-io! :handle-artifact-get-chunked! cmd-map state-atom identity effective-relay-url done-one!)
-
-                                (:vcs-verb? cls)
-                                (if-let [h (:handle-vcs! io)]
-                                  (h cmd-map state-atom identity state-file effective-relay-url done-one!)
-                                  (done-one! (hub-dispatch/handle-command
-                                              @state-atom cmd-map (:privkey-bytes identity)
-                                              (assoc (light-rt/identity->pqc-cmd-opts identity)
-                                                     :now-ms (now-ms)
-                                                     :ingress (or (:ingress opts) :cli)
-                                                     :generation (or (:generation opts) (:shell-generation @state-atom)
-                                                                     (kernel/current-generation @state-atom))))))
-
-                                (or (:storage-put-net? cls) (:artifact-put-net? cls))
-                                (if-not (:post-artifact! io)
-                                  (unsupported-verb! done-one! verb)
-                                  (if (:storage-put-net? cls)
-                                    (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io done-one!)
-                                    (execute-artifact-put-net! state-atom cmd-map identity art-relay io done-one!)))
-
-                                (light-rt/remote-mode-b-datalog-query? eff-domain-verb cmd-map)
-                                (light-rt/execute-remote-mode-b-datalog-query!
-                                 state-atom cmd-map identity effective-relay-url opts
-                                 (assoc io :storage-rpc-datalog-query! storage-rpc-datalog-query! :env2-snapshot-keys env2-snapshot-keys)
-                                 done-one!)
-
-                                :else
-                                (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
-                                      hyd-read? (boolean (and read-blob-cmd?
-                                                              state-file
-                                                              (:hydrate-state-for-read! io)
-                                                              (or (= eff-domain-verb "artifact-get")
-                                                                  (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
-                                      run-handle!
-                                      (fn [st-for-cmd]
-                                        (let [cmd-res (hub-dispatch/handle-command
-                                                       st-for-cmd cmd-map (:privkey-bytes identity)
-                                                       (build-cmd-opts st-for-cmd identity opts effective-relay-url))]
-                                          (done-one! (cond-> cmd-res
-                                                       hyd-read? (update :state cache/prune-inline-hot-blobs 0)))))]
-                                  (cond
-                                    hyd-read?
-                                    ((:hydrate-state-for-read! io)
-                                     state-file state-atom eff-domain-verb cmd-map art-relay-urls
-                                     (fn [st-hyd]
-                                       (merge-delta! state-atom prev-state st-hyd)
-                                       (let [plan-cmd (cond-> cmd-map
-                                                        (:bitecho/sync-completed? (meta st-hyd))
-                                                        (assoc :already-synced? true))]
-                                         (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
-                                                  (:hydrate-pointer-readthrough! io)
-                                                  (:needed? (hub-storage/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
-                                           ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
-                                           (run-handle! st-hyd)))))
-
-                                    (and (:hydrate-pointer-readthrough! io)
-                                         (contains? mcp-readthrough-verbs eff-domain-verb))
-                                    ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
-
-                                    :else
-                                    (run-handle! @state-atom))))))
+                                  done-one! #(on-dispatched {:prev-state prev-state
+                                                             :res1 (commit-cmd-res-and-out-file! io state-atom state-file prev-state eff-domain-verb cmd-map %)})]
+                              (dispatch-classified-verb!
+                               {:verb verb :cls cls :eff-domain-verb eff-domain-verb :cmd-map cmd-map
+                                :state-atom state-atom :state-file state-file :prev-state prev-state
+                                :identity identity :relay-url effective-relay-url :opts opts :io io :serve-mode? false}
+                               done-one!)))
                           finalize-handle!
                           (fn [prev-state res1 accumulated-poll-envs]
                             (let [pre-net-st @state-atom
@@ -1714,20 +1659,7 @@
                  true (assoc :identity identity))
                after-sync!)
               (after-sync! nil))))]
-    (if (and (:directory-fetch? cls0) (:fetch-directory-descriptor! io))
-      (let [nick (schema/kget raw-cmd-map "nickname" :nickname "name" :name)
-            dom (or (schema/kget raw-cmd-map "domain" :domain) "bitecho.org")]
-        (if (schema/non-blank-str? nick)
-          ((:fetch-directory-descriptor! io)
-           dom nick
-           (assoc (or opts {})
-                  :identity identity
-                  :pubkey (identity-pubkey identity)
-                  :privkey-bytes (:privkey-bytes identity))
-           (fn [desc]
-             (run-cmd-with-map! (cond-> raw-cmd-map desc (assoc "descriptor" desc)))))
-          (run-cmd-with-map! raw-cmd-map)))
-      (run-cmd-with-map! raw-cmd-map))))
+    (resolve-directory-fetch! cls0 raw-cmd-map identity opts io run-cmd-with-map!)))
 
 (defn run-one-shot!
   "Executes a single CPS-capable one-shot light-node command across `node_main.cljs`
@@ -1976,6 +1908,35 @@
 ;; 7. Shared Client Callbacks, Relay Poll-Once, Wait-Event & Ctl (`Batch 4`)
 ;; =============================================================================
 
+(defn- dispatch-wire-res-followups!
+  "Shared post-wire-payload effect, stdout, P2P dial, and reactive envelope router
+   used by `make-client-callbacks` and `make-ingress-on-connection-fn`."
+  [res {:keys [io identity state-atom state-file conn-atom event-out opts p2p-peers-atom ingress-peers-atom mdns-atom
+               send-fn-atom reconnect-fn cb-opts auto-reply? exec-effects?]}]
+  (when-let [evs (and event-out (seq (hub-common/fx-stdout-events res)))]
+    (run! event-out evs))
+  (when (and exec-effects? (seq (:effects res)))
+    (kernel-exec/step-and-exec!
+     state-atom (fn [s _] [s (:effects res)]) :wire/effects
+     (wire-effect-handlers io identity state-atom state-file event-out
+                           (or (:relay-url opts) (:relay-url @state-atom)))
+     (wire-effect-exec-opts state-atom)))
+  (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
+        mesh-pid #(resolve-mesh-peer-id @state-atom conn-val opts nil)]
+    (when-let [dial-info (:p2p-dial res)]
+      ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out
+                            (assoc-dial-env2-ctx dial-info identity opts (mesh-pid))))
+    (when-let [orig-envs (seq (hub-common/fx-envelopes res))]
+      (let [envs (upgrade-reactive-envelopes! state-atom orig-envs identity opts (mesh-pid) p2p-peers-atom ingress-peers-atom)]
+        (if (and auto-reply?
+                 (not-any? #(or (hub-dispatch/env-routing-hint % :p2p-direct?)
+                                (hub-dispatch/env-routing-hint % :p2p-broadcast?))
+                           envs))
+          ((:dispatch-auto-reply! io) envs send-fn-atom state-atom conn-atom event-out reconnect-fn cb-opts)
+          ((:send-routed-envelopes! io) envs
+                                        (or send-fn-atom (when (conn-live? io conn-atom state-atom) (:send-fn conn-val)))
+                                        p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity)))))))
+
 (defn make-client-callbacks
   "Shared cross-platform DataChannel client callback builder (Rules 4 & 5)."
   [client-node channel-id connected-signal! send-fn-atom ctx io]
@@ -2032,28 +1993,12 @@
                                               cb-opts)
                                              (sync-conn-diag! io state-atom conn-atom)))))
                                   (assoc r :state next-st :effects (:effects r))))))]
-                   (when-let [evs (and event-out (seq (hub-common/fx-stdout-events res)))]
-                     (doseq [ev evs] (event-out ev)))
-                   (when-let [dial-info (:p2p-dial res)]
-                     (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
-                       ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx)
-                                             (:mdns-atom ctx) (:privkey-bytes identity) event-out
-                                             (assoc-dial-env2-ctx dial-info identity ctx
-                                                                  (resolve-mesh-peer-id @state-atom conn-val ctx nil)))))
-                   (when (seq (hub-common/fx-envelopes res))
-                     (let [orig-envs (hub-common/fx-envelopes res)
-                           conn-val (when (atom-instance? conn-atom) @conn-atom)
-                           envs (upgrade-reactive-envelopes!
-                                 state-atom orig-envs identity ctx
-                                 (resolve-mesh-peer-id @state-atom conn-val ctx nil)
-                                 (:p2p-peers-atom ctx) (:ingress-peers-atom ctx))]
-                       (if (some #(or (hub-dispatch/env-routing-hint % :p2p-direct?)
-                                      (hub-dispatch/env-routing-hint % :p2p-broadcast?))
-                                 envs)
-                         ((:send-routed-envelopes! io) envs send-fn-atom
-                                                       (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) state-atom (:privkey-bytes identity))
-                         ((:dispatch-auto-reply! io) envs send-fn-atom state-atom
-                                                     conn-atom event-out reconnect-fn cb-opts)))))))))))
+                   (dispatch-wire-res-followups!
+                    res {:io io :identity identity :state-atom state-atom :state-file state-file
+                         :conn-atom conn-atom :event-out event-out :opts ctx
+                         :p2p-peers-atom (:p2p-peers-atom ctx) :ingress-peers-atom (:ingress-peers-atom ctx)
+                         :mdns-atom (:mdns-atom ctx) :send-fn-atom send-fn-atom
+                         :reconnect-fn reconnect-fn :cb-opts cb-opts :auto-reply? true}))))))))
      :on-error
      (fn [evt]
        (when (str/includes? (str (:message evt)) "Fingerprint")
@@ -3937,29 +3882,11 @@
                           ((:execute-cache-effects! io) state-file cache-effs state-atom))
                         (when (and state-file (not= st @state-atom))
                           (save-state-safe! io state-file state-atom))
-                        (when-let [evs (and event-out (seq (hub-common/fx-stdout-events res)))]
-                          (doseq [ev evs] (event-out ev)))
-                        (when (seq (:effects res))
-                          (kernel-exec/step-and-exec!
-                           state-atom (fn [s _] [s (:effects res)]) :wire/effects
-                           (wire-effect-handlers io identity state-atom state-file event-out
-                                                 (or (:relay-url opts) (:relay-url @state-atom)))
-                           (wire-effect-exec-opts state-atom)))
-                        (when-let [dial-info (:p2p-dial res)]
-                          (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
-                            ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out
-                                                  (assoc-dial-env2-ctx dial-info identity opts
-                                                                       (resolve-mesh-peer-id @state-atom conn-val opts nil)))))
-                        (when (seq (hub-common/fx-envelopes res))
-                          (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
-                                envs (upgrade-reactive-envelopes!
-                                      state-atom (hub-common/fx-envelopes res) identity opts
-                                      (resolve-mesh-peer-id @state-atom conn-val opts nil)
-                                      p2p-peers-atom ingress-peers-atom)]
-                            ((:send-routed-envelopes! io) envs
-                                                          (when (conn-live? io conn-atom state-atom)
-                                                            (:send-fn conn-val))
-                                                          p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity)))))))))))
+                        (dispatch-wire-res-followups!
+                         res {:io io :identity identity :state-atom state-atom :state-file state-file
+                              :conn-atom conn-atom :event-out event-out :opts opts
+                              :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
+                              :mdns-atom mdns-atom :exec-effects? true}))))))))
           :on-close on-close-fn})))))
 
 ;; =============================================================================
@@ -6147,6 +6074,22 @@
                                       (try-bases (rest rem-b)))))))]
           (try-bases bases))))))
 
+(defn- make-http-rpc-opts
+  [state-atom ident opts base pk sk]
+  (merge (build-outbound-env2-opts state-atom ident opts {:relay-url base})
+         {:pubkey-hex pk :privkey-bytes sk :relay-url base :relay-only? true :wire-available? false}))
+
+(defn- with-backoff-retry!
+  "Runs `(step-fn n retry! done!)` starting at `n = 0`, retrying up to `max-r` via `schedule!`."
+  [max-r schedule! delay-fn step-fn]
+  (letfn [(attempt! [n]
+            (step-fn n
+                     (fn []
+                       (if (and (< n max-r) schedule!)
+                         (schedule! (delay-fn n) #(attempt! (inc n)))
+                         false))))]
+    (attempt! 0)))
+
 (defn replicate-published-pointer!
   "CPS-capable cross-platform `anchor-subnet` / `capability-publish` replication orchestrator:
    routes via signed `storage-rpc-put-artifact!` primary, fails closed on payment/enforce
@@ -6266,7 +6209,16 @@
                                 (emit! false st-err (err-resp-fn err)))
                               (if (schema/non-blank-str? relay-url)
                                 (submit-envelope! relay-url (:envelope rot-res) done-sub!)
-                                (done-sub! false))))]
+                                (done-sub! false))))
+            reset-live! (fn [m]
+                          (when-let [la (:live-mldsa65-atom id-map)]
+                            (reset! la {:principal-id (:principal-id m) :sig-alg (:sig-alg m)
+                                        :mldsa65-pk-hex (:pk-hex m) :mldsa65-privkey-bytes (:private-key m)})))
+            base-reply (fn [b sig-alg submitted?]
+                         {"ok" true "prev_principal_id" (:prev-principal-id b) "principal_id" (:principal-id b)
+                          "sig_alg" sig-alg "epoch" epoch "mesh_submitted" (boolean submitted?)
+                          "keystore_security_tier" "encrypted-keystore-0600" "path" enc-file})
+            with-cmd (fn [m] (cond-> m jvm-cmd-format? (assoc "cmd" "rotate-principal")))]
         (cond
           (and enc-exists? (not (:ok? existing-open)))
           (emit! false st (format-error "existing-keystore-unlock-failed"))
@@ -6276,99 +6228,50 @@
 
           (and (:ok? existing-mldsa) (:present? existing-mldsa))
           (let [rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
-                         existing-open
-                         {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
+                         existing-open {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
             (if-not (:ok? rebuilt)
-              (emit! false st
-                     (cond-> {"ok" false
-                              "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
-                              "principal_id" (:principal-id existing-mldsa)}
-                       jvm-cmd-format? (assoc "cmd" "rotate-principal")))
-              (let [rot-res (hub-dispatch/build-principal-rotate-envelope
-                             ed-pub ed-priv sub-target (:record rebuilt)
-                             {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})]
-                (maybe-submit!
-                 rot-res st
-                 #(cond-> {"ok" false "error" (name %) "principal_id" (:principal-id existing-mldsa)}
-                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))
-                 (fn [submitted?]
-                   (when-let [la (:live-mldsa65-atom id-map)]
-                     (reset! la {:principal-id (:principal-id existing-mldsa)
-                                 :sig-alg (:sig-alg existing-mldsa)
-                                 :mldsa65-pk-hex (:pk-hex existing-mldsa)
-                                 :mldsa65-privkey-bytes (:private-key existing-mldsa)}))
-                   (let [st' (if jvm-cmd-format?
-                               (assoc st :principal-id (:principal-id rebuilt) :sig-alg (:sig-alg rebuilt)
-                                      :keystore-security-tier :encrypted-keystore-0600)
-                               st)]
-                     (emit! true st'
-                            (cond-> {"ok" true
-                                     "already_rotated" true
-                                     "resubmitted" (if jvm-cmd-format? (boolean submitted?) true)
-                                     "prev_principal_id" (:prev-principal-id rebuilt)
-                                     "principal_id" (:principal-id rebuilt)
-                                     "sig_alg" (:sig-alg rebuilt)
-                                     "epoch" epoch
-                                     "mesh_submitted" (boolean submitted?)
-                                     "keystore_security_tier" "encrypted-keystore-0600"
-                                     "path" enc-file}
-                              jvm-cmd-format? (assoc "cmd" "rotate-principal")))))))))
+              (emit! false st (with-cmd {"ok" false "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
+                                         "principal_id" (:principal-id existing-mldsa)}))
+              (maybe-submit!
+               (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv sub-target (:record rebuilt)
+                                                             {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})
+               st #(with-cmd {"ok" false "error" (name %) "principal_id" (:principal-id existing-mldsa)})
+               (fn [submitted?]
+                 (reset-live! existing-mldsa)
+                 (emit! true
+                        (if jvm-cmd-format?
+                          (assoc st :principal-id (:principal-id rebuilt) :sig-alg (:sig-alg rebuilt) :keystore-security-tier :encrypted-keystore-0600)
+                          st)
+                        (with-cmd (assoc (base-reply rebuilt (:sig-alg rebuilt) submitted?)
+                                         "already_rotated" true
+                                         "resubmitted" (if jvm-cmd-format? (boolean submitted?) true))))))))
 
           :else
-          (let [bundle (kp/build-v0-to-mldsa65-rotation-bundle
-                        {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
+          (let [bundle (kp/build-v0-to-mldsa65-rotation-bundle {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
             (if-not (:ok? bundle)
-              (emit! false st
-                     (cond-> {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}
-                       jvm-cmd-format? (assoc "cmd" "rotate-principal")))
-              (let [seed (or (:seed-bytes existing-open) (kp/extract-ed25519-seed ed-priv))
-                    meta-merged (merge (when (map? existing-meta) existing-meta)
-                                       (when build-base-meta (build-base-meta))
-                                       (:metadata-patch bundle))
-                    verify-open (write-sealed-and-reopen!
+              (emit! false st (with-cmd {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}))
+              (let [verify-open (write-sealed-and-reopen!
                                  enc-file
-                                 {:pubkey ed-pub :seed-bytes seed :passphrase passphrase
-                                  :iterations (schema/long0 (:kdf-iterations opts) kp/min-kdf-iterations)
+                                 {:pubkey ed-pub :seed-bytes (or (:seed-bytes existing-open) (kp/extract-ed25519-seed ed-priv))
+                                  :passphrase passphrase :iterations (schema/long0 (:kdf-iterations opts) kp/min-kdf-iterations)
                                   :created-ms (long (or (:created-ms existing-open) (now-ms)))
-                                  :metadata meta-merged})
+                                  :metadata (merge (when (map? existing-meta) existing-meta) (when build-base-meta (build-base-meta)) (:metadata-patch bundle))})
                     verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
                 (if-not (and (:ok? verify-open) (:ok? verify-mldsa) (:present? verify-mldsa)
                              (or (not jvm-cmd-format?) (= (:principal-id bundle) (:principal-id verify-mldsa))))
-                  (emit! false st
-                         (if jvm-cmd-format?
-                           {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"}
-                           (format-error "rotation-verify-failed")))
-                  (let [st' (cond-> (assoc st :keystore-security-tier :encrypted-keystore-0600
-                                           :principal-id (:principal-id bundle)
-                                           :sig-alg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65"))
-                              (not jvm-cmd-format?) (fx/record-diag :principal-rotated))
-                        rot-res (hub-dispatch/build-principal-rotate-envelope
-                                 ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
-                                 {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})]
+                  (emit! false st (if jvm-cmd-format? {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"} (format-error "rotation-verify-failed")))
+                  (let [salg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
+                        st' (cond-> (assoc st :keystore-security-tier :encrypted-keystore-0600 :principal-id (:principal-id bundle) :sig-alg salg)
+                              (not jvm-cmd-format?) (fx/record-diag :principal-rotated))]
                     (maybe-submit!
-                     rot-res st'
-                     #(if jvm-cmd-format?
-                        {"ok" false "cmd" "rotate-principal" "error" (name %)}
-                        (format-error (name %)))
+                     (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
+                                                                   {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})
+                     st' #(if jvm-cmd-format? {"ok" false "cmd" "rotate-principal" "error" (name %)} (format-error (name %)))
                      (fn [submitted?]
-                       (when-let [la (:live-mldsa65-atom id-map)]
-                         (reset! la {:principal-id (:principal-id verify-mldsa)
-                                     :sig-alg (:sig-alg verify-mldsa)
-                                     :mldsa65-pk-hex (:pk-hex verify-mldsa)
-                                     :mldsa65-privkey-bytes (:private-key verify-mldsa)}))
+                       (reset-live! verify-mldsa)
                        (when on-rotated-commit! (on-rotated-commit! st' bundle enc-file))
-                       (emit! true st'
-                              (merge {"ok" true
-                                      "prev_principal_id" (:prev-principal-id bundle)
-                                      "principal_id" (:principal-id bundle)
-                                      "sig_alg" (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
-                                      "epoch" epoch
-                                      "mesh_submitted" (boolean submitted?)
-                                      "keystore_security_tier" "encrypted-keystore-0600"
-                                      "path" enc-file}
-                                     (if jvm-cmd-format?
-                                       {"cmd" "rotate-principal" "already_rotated" false}
-                                       {"rotated" true})))))))))))))))
+                       (emit! true st' (merge (base-reply bundle salg submitted?)
+                                              (if jvm-cmd-format? {"cmd" "rotate-principal" "already_rotated" false} {"rotated" true})))))))))))))))
 
 (defn handle-provision-or-rotate-kem-keys!
   "Cross-platform `provision-kem-keys` / `rotate-kem-keys` handler across Node.js & JVM."
@@ -6482,8 +6385,7 @@
         (if (and has-creds? send-http-rpc!)
           (storage-rpc-pointer-get!
            state-atom {:subnet eff-sub :path clean-path :voucher voucher :spend-dac-id spend-dac-id}
-           (merge (build-outbound-env2-opts state-atom ident (or conn-opts io) {:relay-url base})
-                  {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base :relay-only? true :wire-available? false})
+           (make-http-rpc-opts state-atom ident (or conn-opts io) base rpc-pk rpc-sk)
            {:send-http-rpc! send-http-rpc!}
            (fn [rpc-res] (if-let [c (classify-pointer-get-rpc-res rpc-res eff-sub clean-path)] (on-done c) (legacy-get!))))
           (legacy-get!))))))
@@ -6600,31 +6502,31 @@
   [{:keys [base-url raw-bytes content-type expected-cid max-retries signer owner-pk post-blob! parse-json schedule!]} on-done]
   (let [url (str base-url "/artifact/v1/blob")
         max-r (schema/long0 max-retries)]
-    (letfn [(attempt! [n]
-              (let [auth-hdrs (when (and signer owner-pk expected-cid)
-                                (core-infra/sign-http-blob-auth signer owner-pk expected-cid (now-ms)))
-                    hdrs (merge {"Content-Type" content-type} (when expected-cid {"X-Bitecho-Blob-Cid" expected-cid}) auth-hdrs)]
-                (post-blob!
-                 url raw-bytes hdrs
-                 (fn [{:keys [status body error retry-after]}]
-                   (let [parsed (when (and (schema/non-blank-str? body) parse-json)
-                                  (safe-parse-json parse-json body))
-                         got-cid (some-> (schema/kget parsed "cid" :cid) str str/lower-case)
-                         retry-val (or retry-after
-                                       (when (and (map? parsed) (or (= 429 status) (= 503 status)))
-                                         (when-let [ra (get parsed "retry_after_ms")]
-                                           (when (number? ra) (str (long (Math/ceil (/ (double ra) 1000.0))))))))]
-                     (cond
-                       (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
-                       (on-done {:ok? true :cid (or got-cid expected-cid)})
-                       (< n max-r)
-                       (schedule! (core-infra/compute-retry-after-delay-ms retry-val n) #(attempt! (inc n)))
-                       (and (= 200 status) expected-cid got-cid (not= got-cid expected-cid))
-                       (on-done {:ok? false :status status :error "cid-mismatch" :detail (str got-cid "!=" expected-cid)})
-                       :else
-                       (on-done {:ok? false :error (or error (when status (str "http-" status)) "blob-upload-failed")
-                                 :status status :detail (or body error)})))))))]
-      (attempt! 0))))
+    (with-backoff-retry!
+      max-r schedule! (fn [_] 0)
+      (fn [n _]
+        (let [auth-hdrs (when (and signer owner-pk expected-cid) (core-infra/sign-http-blob-auth signer owner-pk expected-cid (now-ms)))
+              hdrs (merge {"Content-Type" content-type} (when expected-cid {"X-Bitecho-Blob-Cid" expected-cid}) auth-hdrs)]
+          (post-blob!
+           url raw-bytes hdrs
+           (fn [{:keys [status body error retry-after]}]
+             (let [parsed (when (and (schema/non-blank-str? body) parse-json) (safe-parse-json parse-json body))
+                   got-cid (some-> (schema/kget parsed "cid" :cid) str str/lower-case)
+                   ra-val (or retry-after
+                              (when (and (map? parsed) (#{429 503} status))
+                                (when-let [ra (get parsed "retry_after_ms")]
+                                  (when (number? ra) (str (long (Math/ceil (/ (double ra) 1000.0))))))))]
+               (cond
+                 (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid))) (on-done {:ok? true :cid (or got-cid expected-cid)})
+                 (< n max-r) (schedule! (core-infra/compute-retry-after-delay-ms ra-val n)
+                                        #(upload-blob-with-retry!
+                                          {:base-url base-url :raw-bytes raw-bytes :content-type content-type :expected-cid expected-cid
+                                           :max-retries (dec max-r) :signer signer :owner-pk owner-pk :post-blob! post-blob! :parse-json parse-json :schedule! schedule!}
+                                          on-done))
+                 (and (= 200 status) expected-cid got-cid (not= got-cid expected-cid))
+                 (on-done {:ok? false :status status :error "cid-mismatch" :detail (str got-cid "!=" expected-cid)})
+                 :else (on-done {:ok? false :error (or error (when status (str "http-" status)) "blob-upload-failed")
+                                 :status status :detail (or body error)}))))))))))
 
 (defn- apply-fetched-pointer!
   [state-atom norm-sub norm-path raw-ptr rpc-pk]
@@ -6684,9 +6586,7 @@
                        state-atom
                        {:subnet eff-sub :path norm-path
                         :voucher (:voucher rpc-opts) :spend-dac-id (:spend-dac-id rpc-opts)}
-                       (merge (build-outbound-env2-opts state-atom (:identity rpc-opts) rpc-opts {:relay-url base})
-                              {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
-                               :relay-only? true :wire-available? false})
+                       (make-http-rpc-opts state-atom (:identity rpc-opts) rpc-opts base rpc-pk rpc-sk)
                        {:send-http-rpc! send-http-rpc!}
                        (fn [rpc-res]
                          (if-let [r (when (:ok? rpc-res)
@@ -6755,9 +6655,7 @@
            state-atom
            {:cid cid :subnet (:subnet rpc-opts) :voucher (:voucher rpc-opts)
             :spend-dac-id (:spend-dac-id rpc-opts) :max-bytes max-b}
-           (merge (build-outbound-env2-opts state-atom (:identity rpc-opts) rpc-opts {:relay-url base})
-                  {:pubkey-hex rpc-pk :privkey-bytes rpc-sk :relay-url base
-                   :relay-only? true :wire-available? false})
+           (make-http-rpc-opts state-atom (:identity rpc-opts) rpc-opts base rpc-pk rpc-sk)
            {:send-http-rpc! send-http-rpc!}
            (fn [rpc-hit]
              (cond
@@ -7088,54 +6986,44 @@
           (if-not ptr
             (on-done (if include-confirmed-replicas? ok-map {:ok? true}))
             (let [ptr-body (pr-str ptr)]
-              (letfn [(attempt! [n]
-                        (post-http!
-                         (str base-url "/artifact/v1/pointer") ptr-body "application/edn" 15000 nil
-                         (fn [r]
-                           (let [ev (eval-resp r core-infra/evaluate-artifact-pointer-upload-response {})]
-                             (cond
-                               (:ok? ev) (on-done ok-map)
-                               (and (:retryable? ev) (< n max-r) schedule!)
-                               (schedule! (* 250 (inc n)) #(attempt! (inc n)))
-                               :else (on-done (cond-> {:ok? false :status (:status ev)
-                                                       :error "artifact-pointer-upload-failed"
-                                                       :detail (or (:detail ev)
-                                                                   (when-not include-confirmed-replicas?
-                                                                     (name (or (:error ev) :pointer-upload-failed)))
-                                                                   {:endpoint base-url :status (:status ev)})}
-                                                (not include-confirmed-replicas?)
-                                                (assoc :relay-url base-url :cid resp-cid))))))))]
-                (attempt! 0)))))]
+              (with-backoff-retry!
+                max-r schedule! #(* 250 (inc %))
+                (fn [_ retry!]
+                  (post-http!
+                   (str base-url "/artifact/v1/pointer") ptr-body "application/edn" 15000 nil
+                   (fn [r]
+                     (let [ev (eval-resp r core-infra/evaluate-artifact-pointer-upload-response {})]
+                       (cond
+                         (:ok? ev) (on-done ok-map)
+                         (and (:retryable? ev) (not (false? (retry!)))) nil
+                         :else (on-done (cond-> {:ok? false :status (:status ev) :error "artifact-pointer-upload-failed"
+                                                 :detail (or (:detail ev)
+                                                             (when-not include-confirmed-replicas? (name (or (:error ev) :pointer-upload-failed)))
+                                                             {:endpoint base-url :status (:status ev)})}
+                                          (not include-confirmed-replicas?) (assoc :relay-url base-url :cid resp-cid))))))))))))]
     (if-not (and is-put? blob)
       (if (and is-put? (nil? blob))
-        (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil
-                  :detail "missing-blob-payload" :relay-url base-url :cid resp-cid})
+        (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil :detail "missing-blob-payload" :relay-url base-url :cid resp-cid})
         (post-ptr!))
       (let [cid (:blob/cid blob)
             payload (or raw-bytes (:blob/bytes blob))
             media-type (or (:blob/media-type blob) "application/octet-stream")]
         (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? payload))
-          (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil
-                    :detail "missing-blob-payload" :relay-url base-url :cid (or cid resp-cid)})
-          (letfn [(attempt! [n]
-                    (let [auth-hdrs (when (and blob-signer blob-pk cid blob-epoch)
-                                      (core-infra/sign-http-blob-auth
-                                       blob-signer blob-pk cid (now-ms) {:epoch blob-epoch}))
-                          hdrs (merge {"X-Bitecho-Blob-Cid" cid} auth-hdrs)]
-                      (post-http!
-                       (str base-url "/artifact/v1/blob") payload media-type 30000 hdrs
-                       (fn [r]
-                         (let [ev (eval-resp r core-infra/evaluate-artifact-blob-upload-response {:expected-cid cid})]
-                           (cond
-                             (:ok? ev) (post-ptr!)
-                             (and (:retryable? ev) (< n max-r) schedule!)
-                             (schedule! (core-infra/compute-retry-after-delay-ms nil n) #(attempt! (inc n)))
-                             :else (on-done (cond-> {:ok? false :status (:status ev)
-                                                     :error "artifact-blob-upload-failed"
-                                                     :detail (or (:detail ev)
-                                                                 (when-not include-confirmed-replicas?
-                                                                   (name (or (:error ev) :upload-failed)))
-                                                                 {:endpoint base-url :status (:status ev)})}
-                                              (not include-confirmed-replicas?)
-                                              (assoc :relay-url base-url :cid cid)))))))))]
-            (attempt! 0)))))))
+          (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil :detail "missing-blob-payload" :relay-url base-url :cid (or cid resp-cid)})
+          (with-backoff-retry!
+            max-r schedule! #(core-infra/compute-retry-after-delay-ms nil %)
+            (fn [_ retry!]
+              (let [auth-hdrs (when (and blob-signer blob-pk cid blob-epoch)
+                                (core-infra/sign-http-blob-auth blob-signer blob-pk cid (now-ms) {:epoch blob-epoch}))]
+                (post-http!
+                 (str base-url "/artifact/v1/blob") payload media-type 30000 (merge {"X-Bitecho-Blob-Cid" cid} auth-hdrs)
+                 (fn [r]
+                   (let [ev (eval-resp r core-infra/evaluate-artifact-blob-upload-response {:expected-cid cid})]
+                     (cond
+                       (:ok? ev) (post-ptr!)
+                       (and (:retryable? ev) (not (false? (retry!)))) nil
+                       :else (on-done (cond-> {:ok? false :status (:status ev) :error "artifact-blob-upload-failed"
+                                               :detail (or (:detail ev)
+                                                           (when-not include-confirmed-replicas? (name (or (:error ev) :upload-failed)))
+                                                           {:endpoint base-url :status (:status ev)})}
+                                        (not include-confirmed-replicas?) (assoc :relay-url base-url :cid cid)))))))))))))))
