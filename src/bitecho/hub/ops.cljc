@@ -732,9 +732,7 @@
                                         :res {:ok? false
                                               :error :datalog-query-failed
                                               :detail #?(:clj (.getMessage e) :cljs (.-message e))}}))
-                  st-with-ri (if (and ri (not (identical? ri (:read-index state))))
-                               (assoc state :read-index ri)
-                               state)
+                  st-with-ri (core-record/attach-read-index state ri)
                   qres res]
               (if (:ok? qres)
                 (let [rows (datalog-val->json (:results qres))]

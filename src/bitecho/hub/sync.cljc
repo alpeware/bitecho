@@ -1100,11 +1100,15 @@
                            :capability-cid cap-cid
                            :capability-blob cap-blob
                            :capability-pointer cap-ptr}
-                          burn-amt)]
-             (common/hub-ok (-> st-after-deduct
+                          burn-amt)
+                 cap-res (if cap-ptr
+                           (record/apply-pointer-record st-after-deduct cap-ptr
+                                                        {:capability? true
+                                                         :strict-delta? false})
+                           {:state st-after-deduct :effects []})]
+             (common/hub-ok (-> (:state cap-res)
                                 (assoc :governance (:state res))
                                 (assoc-in [:bounty-escrows bounty-id] b-escrow)
-                                (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
                                 (assoc-in [:capability-blobs cap-cid] cap-blob))
                             {"ok" true
                              "subnet_id" subnet
@@ -1119,9 +1123,10 @@
                              "path" cap-path
                              "status" "locked"
                              "burn" burn-amt}
-                            (cond-> []
-                              rep-env (conj (common/send-fx rep-env))
-                              rcpt-env (conj (common/send-fx rcpt-env)))))))))))
+                            (into (cond-> []
+                                    rep-env (conj (common/send-fx rep-env))
+                                    rcpt-env (conj (common/send-fx rcpt-env)))
+                                  (:effects cap-res))))))))))
 
 (defn valid-patch-cid?
   "BIP-026 S5.2 (B10): Patch CID must be a non-blank 64-char lowercase hex string and not all-zero 0{64}."
@@ -1474,8 +1479,7 @@
                                                  d))
                                   lock-env (common/wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac opts)
                                   cap-path (str "bounty/" bounty-id)
-                                  prev-cap-ptr (or (:pointer (get-in st-after-deduct [:capabilities [subnet cap-path]]))
-                                                   (get-in st-after-deduct [:capabilities [subnet cap-path]]))
+                                  prev-cap-ptr (record/state-resolve-capability st-after-deduct subnet cap-path)
                                   cap-seq (inc (long (:pointer/seq prev-cap-ptr 0)))
                                   packed-cap (storage/pack-capability-descriptor
                                               {:privkey privkey-bytes
@@ -1544,11 +1548,10 @@
                                                  (some? bounty-cap-type)
                                                  (assoc :capability-type bounty-cap-type))
                                   cap-rep-env (build-cap-rep-env state privkey-bytes subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map)
-                                  cap-res (record/apply-pointer-record st-after-deduct cap-ptr)
+                                  cap-res (record/apply-pointer-record st-after-deduct cap-ptr {:capability? true})
                                   next-st (-> (:state cap-res)
                                               (assoc-in [:escrows escrow-id] local-escrow)
                                               (assoc-in [:blobs cap-cid] cap-blob)
-                                              (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
                                               (assoc-in [:capability-blobs cap-cid] cap-blob)
                                               (store-bounty-entry subnet bounty-id bounty-entry)
                                               (sync-read-index-bounty state subnet bounty-id bounty-entry cap-path cap-ptr cap-blob))]
@@ -1714,8 +1717,7 @@
                                      d))
                       rel-env (common/wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac opts)
                       cap-path (str "bounty/" bounty-id)
-                      prev-cap-ptr (or (:pointer (get-in st-after-burn [:capabilities [subnet cap-path]]))
-                                       (get-in st-after-burn [:capabilities [subnet cap-path]])
+                      prev-cap-ptr (or (record/state-resolve-capability st-after-burn subnet cap-path)
                                        (:capability-pointer stored))
                       self-pub (common/normalize-pubkey-hex (:pubkey state))
                       can-refresh-cap? (and stored
@@ -1767,14 +1769,13 @@
                                                 :capability-pointer ref-cap-ptr
                                                 :capability-seq (:pointer/seq ref-cap-ptr))))
                       ref-cap-res (when refreshed-cap
-                                    (record/apply-pointer-record st-after-burn ref-cap-ptr))
+                                    (record/apply-pointer-record st-after-burn ref-cap-ptr {:capability? true}))
                       st-with-cap (if ref-cap-res (:state ref-cap-res) st-after-burn)
                       next-st (cond-> st-with-cap
                                 (get-in st-with-cap [:escrows escrow-id])
                                 (assoc-in [:escrows escrow-id :status] :release-submitted)
                                 refreshed-cap
                                 (-> (assoc-in [:blobs ref-cap-cid] ref-cap-blob)
-                                    (assoc-in [:capabilities [subnet cap-path]] ref-cap-ptr)
                                     (assoc-in [:capability-blobs ref-cap-cid] ref-cap-blob))
                                 updated-bounty
                                 (-> (store-bounty-entry subnet bounty-id updated-bounty)

@@ -193,13 +193,14 @@
                        :else nil)]
       (-> state
           record/lift-and-strip-legacy-pointers
+          record/strip-read-index
           (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
                   (contains? state :grant-revocations)
                   (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
                   true
                   (assoc :revocations (grant/hydrate-revocations state)))
-          (dissoc :event-history :broadcast-seen :read-index :read-index-ops :storage-read-cache :kernel)))))
+          (dissoc :event-history :broadcast-seen :read-index-ops :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
   "Pure helper (BIP-033 Item 2 + BIP-034 PR 1 + BIP-064 Wave 2). Hydrates canonical persisted state

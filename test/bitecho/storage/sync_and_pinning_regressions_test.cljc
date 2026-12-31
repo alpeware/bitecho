@@ -650,7 +650,7 @@
                                            :capability-pointer honest-bounty-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (some? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]])))
-        (is (some? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]])))
+        (is (some? (record/state-resolve-capability (:state res) subnet "bounty/BNT-999")))
         (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))))
 
 (deftest outer-vs-inner-subnet-and-case-normalization-pin-bypass-test
@@ -2684,3 +2684,47 @@
                        (false? (:envelope-v2-pin-enforce? pol-default))
                        (false? (:envelope-v2-pin-enforce? pol-cli-false))
                        (true? (:envelope-v2-pin-enforce? pol-ptr-true))))))
+
+;; =============================================================================
+;; BIP-078A: Canonical Record-Table Capability/Tombstone & Legacy Read Parity
+;; =============================================================================
+
+(defspec ^{:fast true
+           :doc "BIP-078A: Canonical :record-table capability/tombstone writes, legacy snapshot restart-safe read parity, and read-index/record-table helpers."}
+  prop-bip078a-canonical-record-table-and-legacy-read-parity 40
+  (prop/for-all [sub (gen/elements ["bitecho.org/dev" "global"])
+                 hex-ch (gen/elements [\a \b \c \d \e \f \1 \2])
+                 wrapped? gen/boolean
+                 s1 (gen/choose 1 20)]
+                (let [c1 (apply str (repeat 64 hex-ch))
+                      c2 (apply str (repeat 64 \9))
+                      mk #(hash-map :pointer/subnet sub :pointer/path %1 :pointer/target %2 :pointer/seq %3 :pointer/leader-term 1 :pointer/authority "alice")
+                      cp "capability/alice/svc"
+                      st1 (:state (record/apply-pointer-record {} (mk cp c1 s1) {:capability? true :strict-delta? false}))
+                      st2 (:state (record/apply-pointer-record st1 (mk "docs/a.md" nil (inc s1)) {:strict-delta? false}))
+                      st3 (:state (record/apply-pointer-record st2 (mk "docs/a.md" c2 (+ s1 2)) {:strict-delta? false}))
+                      b1 (mk "bounty/b1" c2 s1)
+                      leg {:artifact-pointers {[sub "docs/l.md"] (mk "docs/l.md" c1 s1)}
+                           :pointers {[sub "docs/tp.md"] (mk "docs/tp.md" nil (inc s1))}
+                           :artifact-tombstones {[sub "docs/tm.md"] (mk "docs/tm.md" nil (inc s1))}
+                           :capabilities {[sub "bounty/b1"] (if wrapped? {:pointer b1} b1)}}
+                      lifted (record/lift-and-strip-legacy-pointers leg)
+                      folded (:state (record/fold-tombstones {} (:artifact-tombstones leg)))
+                      ri {:idx s1}
+                      rs (record/attach-read-index {:x 1} ri)
+                      rt (record/init-record-table)]
+                  (and (nil? (:capabilities st1)) (nil? (:artifact-tombstones st2)) (nil? (:artifact-tombstones folded))
+                       (= c1 (:pointer/target (record/state-resolve-capability st1 sub cp)))
+                       (contains? (record/collect-state-pinned-cids st1) c1)
+                       (some? (record/state-resolve-tombstone st2 sub "docs/a.md"))
+                       (nil? (record/state-resolve-tombstone st3 sub "docs/a.md"))
+                       (= c2 (:pointer/target (record/state-resolve-pointer st3 sub "docs/a.md")))
+                       (every? #(and (= c1 (:pointer/target (record/state-resolve-pointer % sub "docs/l.md")))
+                                     (some? (record/state-resolve-tombstone % sub "docs/tp.md"))
+                                     (some? (record/state-resolve-tombstone % sub "docs/tm.md"))
+                                     (= c2 (:pointer/target (record/state-resolve-capability % sub "bounty/b1"))))
+                               [leg lifted])
+                       (some? (record/state-resolve-tombstone folded sub "docs/tm.md"))
+                       (identical? rs (record/attach-read-index rs ri))
+                       (not (contains? (record/strip-read-index rs) :read-index))
+                       (= rt (:record-table (record/set-record-table {} rt)))))))

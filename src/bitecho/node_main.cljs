@@ -4250,17 +4250,16 @@
                                                    cap-sub (config/normalize-subnet-id
                                                             (or (get cmd-map "subnet_id") (:subnet-id core))
                                                             (or (:network-uri core) config/default-network-uri))
-                                                   prev-cap (get-in core [:capabilities [cap-sub (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")]])
+                                                   prev-cap (core-record/state-resolve-capability core cap-sub (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services"))
                                                    pack-res (when (and should-pack? (or (seq (:rpc-services meta-map)) prev-cap))
                                                               (pack-cap-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services"
                                                                             :capability-type :capability/rpc-service :metadata meta-map
                                                                             :seq (inc (schema/long0 (:pointer/seq prev-cap)))}))]
                                                (cond
                                                  (:ok? pack-res)
-                                                 (let [{:keys [pointer cid blob path]} pack-res
-                                                       r (core-record/apply-pointer-record core pointer)]
+                                                 (let [{:keys [pointer cid blob]} pack-res
+                                                       r (core-record/apply-pointer-record core pointer {:capability? true})]
                                                    [(assoc rt1 :core (-> (:state r)
-                                                                         (assoc-in [:capabilities [cap-sub path]] pointer)
                                                                          (assoc-in [:capability-blobs cid] blob)
                                                                          (assoc-in [:blobs cid] blob)))
                                                     (:effects r)])

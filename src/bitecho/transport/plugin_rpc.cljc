@@ -1117,10 +1117,20 @@
 
 (defn- make-exec-invoke-fx
   [svc rec cur-gen svc-gen nsq kv-state active]
-  (assoc (select-keys rec [:sender :req-id :payload :payload-sha256])
-         :fx/type :fx/exec :op :execute-plugin-invoke :rpc-op (:op rec) :service-id svc :generation cur-gen
-         :service-generation svc-gen :service-seq nsq :state kv-state
-         :bounds (:effective-bounds active) :capabilities (:effective-capabilities active)))
+  {:sender (:sender rec)
+   :req-id (:req-id rec)
+   :payload (:payload rec)
+   :payload-sha256 (:payload-sha256 rec)
+   :fx/type :fx/exec
+   :op :execute-plugin-invoke
+   :rpc-op (:op rec)
+   :service-id svc
+   :generation cur-gen
+   :service-generation svc-gen
+   :service-seq nsq
+   :state kv-state
+   :bounds (:effective-bounds active)
+   :capabilities (:effective-capabilities active)})
 
 (defn- cancel-pending-for-service
   "Drains `:in-flight` and `:queue` on generation-bumping lifecycle transitions (`Lumen M3`)

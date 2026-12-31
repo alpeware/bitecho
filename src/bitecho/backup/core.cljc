@@ -8,6 +8,7 @@
    - Rule 4 purity: strips all derived runtime liveness and raw private-key fields."
   (:require [bitecho.bech32m :as bech32m]
             [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -148,7 +149,7 @@
              :petnames (sanitize-petname-map (schema/safe-map-get clean-state :petnames))
              :petname-meta (sanitize-petname-meta (schema/safe-map-get clean-state :petname-meta))
              :petname-tombstones (sanitize-petname-tombstones (schema/safe-map-get clean-state :petname-tombstones))
-             :artifact-tombstones (sanitize-artifact-tombstones (schema/safe-map-get clean-state :artifact-tombstones))
+             :artifact-tombstones (sanitize-artifact-tombstones (record/state-all-tombstones clean-state))
              :sessions sessions-map
              :session-high-water (build-session-high-water clean-state sessions-map)
              :rolodex-seq (long (or (schema/safe-map-get (schema/safe-map-get clean-state :rolodex) :seq)
@@ -443,7 +444,7 @@
                               (schema/safe-map-get payload :petname-tombstones))
         tomb-keys (set (keys merged-petname-tombs))
         merged-artifact-tombs (merge-artifact-tombstones
-                               (schema/safe-map-get base-local :artifact-tombstones)
+                               (record/state-all-tombstones base-local)
                                (schema/safe-map-get payload :artifact-tombstones))
 
         ;; Merge petnames & petname-meta, strictly excluding any tombstoned pubkey
@@ -532,11 +533,11 @@
         q-count (count quarantined-ids)
         restored-seq (max (long (or (schema/safe-map-get base-local :backup-seq) 0))
                           (long (or (schema/safe-map-get payload :seq) 0)))
-        new-state (cond-> (-> base-local
+        tomb-fold (record/fold-tombstones base-local merged-artifact-tombs)
+        new-state (cond-> (-> (:state tomb-fold)
                               (assoc :petnames clean-petnames
                                      :petname-meta clean-meta
                                      :petname-tombstones merged-petname-tombs
-                                     :artifact-tombstones merged-artifact-tombs
                                      :subscribed-subnets merged-subs
                                      :sessions sessions
                                      :session-high-water session-hwm
@@ -562,4 +563,4 @@
                :healthy-sessions (count healthy-ids)
                :quarantined-sessions q-count
                :quarantined-session-ids quarantined-ids}
-     :effects effects}))
+     :effects (into effects (:effects tomb-fold))}))

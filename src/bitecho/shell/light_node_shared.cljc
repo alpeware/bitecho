@@ -6011,7 +6011,7 @@
                                                             (hub-storage/matching-capability-entry? norm-ptr cap-id req-provider)))]
                                       (if-not matches?
                                         (step (rest rem))
-                                        (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
+                                        (let [cached-ptr (core-record/state-resolve-capability @state-atom q-sub p-path)
                                               cached-blob (get-in @state-atom [:capability-blobs cid])]
                                           (cond
                                             (and cached-ptr cached-blob

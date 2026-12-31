@@ -440,7 +440,7 @@
                              "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)]
-    (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+    (common/hub-ok (record/attach-read-index state ri)
                    {"ok" true
                     "count" (count slots)
                     "slots" slots})))
@@ -824,7 +824,6 @@
                           (record-reject-fx state rec-res)
                           (common/hub-fx (-> (:state rec-res)
                                              (assoc-in [:blobs cid] blob)
-                                             (update :artifact-tombstones dissoc [subnet path])
                                              (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
                                          {:reply (cond-> {"ok" true
                                                           "subnet_id" subnet
@@ -921,7 +920,6 @@
                     (if-not (:applied? rec-res)
                       (record-reject-fx state rec-res)
                       (common/hub-fx (-> (:state rec-res)
-                                         (assoc-in [:artifact-tombstones [subnet path]] ptr)
                                          (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
                                      {:reply {"ok" true
                                               "subnet_id" subnet
@@ -1043,11 +1041,7 @@
 
       :else
       (let [tomb (or (record/state-resolve-tombstone state subnet path)
-                     (some (fn [[[_ p] rec]]
-                             (when (and (= p path) (nil? (:target rec)))
-                               (record/record->pointer rec)))
-                           (get-in state [:record-table :records]))
-                     (some (fn [[[_ p] t]] (when (= p path) t)) (:artifact-tombstones state)))
+                     (some (fn [[[_ p] t]] (when (= p path) t)) (record/state-all-tombstones state)))
             all-ptrs (record/state-all-pointers state)
             ptr (or (record/state-resolve-pointer state subnet path)
                     (some (fn [[[_ p] candidate-ptr]] (when (= p path) candidate-ptr)) all-ptrs))
@@ -1189,7 +1183,7 @@
                              "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)
-        st-with-ri (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+        st-with-ri (record/attach-read-index state ri)
         tombs (->> (:rows (common/query-pointers-for st-with-ri {:kind :artifact
                                                                  :subnet target-subnet
                                                                  :prefix prefix
@@ -1202,7 +1196,7 @@
                            "tombstoned" true}))
                    (sort-by #(get % "path"))
                    vec)]
-    (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+    (common/hub-ok st-with-ri
                    {"ok" true
                     "count" (count items)
                     "artifacts" items
@@ -1299,12 +1293,12 @@
                                          (merge rep-payload gossip-env {:p2p-broadcast? true})))
                         rec-res (record/apply-pointer-record st-after-burn ptr
                                                              {:size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
+                                                              :capability? true
                                                               :strict-delta? false})]
                     (if-not (:applied? rec-res)
                       (record-reject-fx state rec-res)
                       (common/hub-fx (-> (:state rec-res)
                                          (assoc-in [:blobs cid] blob)
-                                         (assoc-in [:capabilities [subnet path]] ptr)
                                          (assoc-in [:capability-blobs cid] blob)
                                          (common/sync-read-index-capability st-after-burn subnet path ptr blob))
                                      {:reply (cond-> {"ok" true
@@ -1333,6 +1327,16 @@
                                                                          :envelopes [rep-envelope]}))
                                                    (:effects rec-res))}))))))))))))
 
+(defn- lookup-capability-ptr
+  [state subnet path transport-path cap-id raw-auth explicit-ptr]
+  (or explicit-ptr
+      (when path (record/state-resolve-capability state subnet (str path)))
+      (when transport-path (record/state-resolve-capability state subnet transport-path))
+      (when (and cap-id (nil? raw-auth))
+        (some (fn [[[s p] p-ptr]]
+                (when (and (= s subnet) (or (= p cap-id) (str/ends-with? p (str "/" cap-id)))) p-ptr))
+              (record/state-all-capabilities state)))))
+
 (defn exec-capability-resolve
   "Executes `capability-resolve` command purely within the storage hub."
   [state effective-map _privkey-bytes sub-id]
@@ -1358,9 +1362,7 @@
                                                              :capability-id cap-id
                                                              :provider (when raw-auth provider)}))
         ri (:ri resolved-idx)
-        state' (if (and ri (not (identical? ri (:read-index state))))
-                 (assoc state :read-index ri)
-                 state)]
+        state' (record/attach-read-index state ri)]
     ;; Fast verified-once path via derived `clj-datalog` read index when mounted and no explicit
     ;; caller-supplied blob/pointer override is provided.
     (if-let [indexed (:row resolved-idx)]
@@ -1390,17 +1392,9 @@
                           "cid" (:cid indexed)
                           "seq" (:capability/seq indexed)
                           "path" (:capability/path indexed)})))
-      (let [ptr (or explicit-ptr
-                    (get-in state [:capabilities [subnet path]])
-                    (when (and resolved-auth cap-id)
-                      (get-in state [:capabilities [subnet (str "capability/" resolved-auth "/" cap-id)]]))
-                    (when (and cap-id (nil? raw-auth))
-                      (some (fn [[[s p] p-ptr]]
-                              (when (and (= s subnet)
-                                         (or (= p cap-id)
-                                             (str/ends-with? p (str "/" cap-id))))
-                                p-ptr))
-                            (:capabilities state))))
+      (let [ptr (lookup-capability-ptr state subnet path
+                                       (when (and resolved-auth cap-id) (str "capability/" resolved-auth "/" cap-id))
+                                       cap-id raw-auth explicit-ptr)
             target-cid (when ptr (:pointer/target ptr))
             blob (or explicit-blob
                      (when target-cid (or (get-in state [:capability-blobs target-cid])
@@ -1478,7 +1472,7 @@
                      (some? now-ms) (assoc :now-ms now-ms)
                      (some? trace-scope) (assoc :trace-scope trace-scope))
             {:keys [ri res]} (common/query-cross-subnet-capabilities-for state q-opts)
-            st1 (let [base-st (if (identical? ri (:read-index state)) state (assoc state :read-index ri))]
+            st1 (let [base-st (record/attach-read-index state ri)]
                   (reduce (fn [s [code cnt]]
                             (common/bump-diag s code cnt))
                           base-st
@@ -1534,7 +1528,7 @@
                               "seq" (:capability/seq row)}))
                       (sort-by #(get % "path"))
                       vec)]
-        (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+        (common/hub-ok (record/attach-read-index state ri)
                        {"ok" true
                         "count" (count caps)
                         "capabilities" caps})))))
@@ -1926,16 +1920,7 @@
                                (str "capability/" resolved-auth "/" cap-id))
               path (or explicit-path canonical-path)
               explicit-ptr (or (get m "pointer") (:pointer m))
-              ptr (or explicit-ptr
-                      (when path (get-in state [:capabilities [subnet (str path)]]))
-                      (when transport-path (get-in state [:capabilities [subnet transport-path]]))
-                      (when (and cap-id (nil? raw-auth))
-                        (some (fn [[[s p] p-ptr]]
-                                (when (and (= s subnet)
-                                           (or (= p cap-id)
-                                               (str/ends-with? p (str "/" cap-id))))
-                                  p-ptr))
-                              (:capabilities state))))
+              ptr (lookup-capability-ptr state subnet path transport-path cap-id raw-auth explicit-ptr)
               cid (when (map? ptr) (:pointer/target ptr))
               blob (or (get m "blob") (:blob m)
                        (when cid (get-in state [:capability-blobs cid])))
@@ -2098,7 +2083,7 @@
                 [existing-ptr min-floor]
                 (case kind
                   :capability
-                  [(or (get-in state [:capabilities [p-sub p-path]])
+                  [(or (record/state-resolve-capability state p-sub p-path)
                        (record/state-resolve-pointer state p-sub p-path))
                    0]
 
@@ -2110,42 +2095,23 @@
               (let [rec-opts (cond-> {:size-bytes (if blob-bytes (fressian/count-bytes blob-bytes) 0)
                                       :min-floor min-floor
                                       :strict-delta? false}
+                               (= :capability kind) (assoc :capability? true)
                                (:principal-type v) (assoc :principal-type (:principal-type v)))
                     {st-rec :state rec-fx :effects} (record/apply-pointer-record state ptr rec-opts)
+                    blob-map {:blob/cid cid
+                              :blob/bytes blob-bytes
+                              :blob/media-type (case kind
+                                                 :anchor "application/fressian"
+                                                 :bip "text/markdown"
+                                                 :capability "application/x-bitecho-capability"
+                                                 (infer-artifact-media-type p-path (:blob/media-type ptr)))}
                     next-st
-                    (case kind
-                      (:anchor :bip :artifact-path)
-                      (let [blob-map {:blob/cid cid
-                                      :blob/bytes blob-bytes
-                                      :blob/media-type (case kind
-                                                         :anchor "application/fressian"
-                                                         :bip "text/markdown"
-                                                         (infer-artifact-media-type p-path (:blob/media-type ptr)))}]
-                        (-> st-rec
-                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
-                            (assoc-in [:artifact-blobs cid] blob-map)
-                            (assoc-in [:blobs cid] blob-map)
-                            (common/sync-read-index-pointer state p-sub p-path :artifact ptr)))
-
-                      :capability
-                      (let [blob-map {:blob/cid cid
-                                      :blob/bytes blob-bytes
-                                      :blob/media-type "application/x-bitecho-capability"}]
-                        (-> st-rec
-                            (assoc-in [:capabilities [p-sub p-path]] ptr)
-                            (assoc-in [:capability-blobs cid] blob-map)
-                            (assoc-in [:blobs cid] blob-map)
-                            (common/sync-read-index-capability state p-sub p-path ptr blob-map)))
-
-                      :storage-path
-                      (let [blob-map {:blob/cid cid
-                                      :blob/bytes blob-bytes
-                                      :blob/media-type (infer-artifact-media-type p-path (:blob/media-type ptr))}]
-                        (-> st-rec
-                            (assoc-in [:storage-blobs cid] blob-map)
-                            (assoc-in [:blobs cid] blob-map)
-                            (common/sync-read-index-pointer state p-sub p-path :storage ptr)))
-
+                    (if (#{:anchor :bip :artifact-path :capability :storage-path} kind)
+                      (let [bucket (case kind :capability :capability-blobs :storage-path :storage-blobs :artifact-blobs)
+                            st1 (-> st-rec (assoc-in [bucket cid] blob-map) (assoc-in [:blobs cid] blob-map))]
+                        (if (= :capability kind)
+                          (common/sync-read-index-capability st1 state p-sub p-path ptr blob-map)
+                          (common/sync-read-index-pointer st1 state p-sub p-path (if (= :storage-path kind) :storage :artifact) ptr)))
                       state)]
                 (cond-> {:ok? true
                          :state next-st
@@ -2154,7 +2120,7 @@
                   (seq rec-fx) (assoc :effects rec-fx))))))))))
 
 (defn- hydrate-fetched-pointer
-  [state subnet path raw-ptr verify-ctx {:keys [list-kind diag-kind idx-kind clear-tombstone?]}]
+  [state subnet path raw-ptr verify-ctx {:keys [list-kind diag-kind idx-kind]}]
   (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path verify-ctx)]
     (if-not (:ok? v)
       {:ok? false
@@ -2176,8 +2142,6 @@
                   {st-rec :state rec-fx :effects} (record/apply-pointer-record state ptr rec-opts)]
               (cond-> {:ok? true
                        :state (-> st-rec
-                                  (cond-> clear-tombstone?
-                                    (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path])))
                                   (common/sync-read-index-pointer state p-sub p-path idx-kind ptr))
                        :cid (:pointer/target ptr)
                        :pointer ptr}

@@ -1328,7 +1328,7 @@
                 "seq" 2}
                sk
                "bitecho.org/dev")
-          ptr (get-in res [:state :artifact-tombstones ["bitecho.org/dev" "anchor/test-child"]])]
+          ptr (record/state-resolve-tombstone (:state res) "bitecho.org/dev" "anchor/test-child")]
       (is (true? (get-in res [:response "ok"])))
       (is (map? ptr))
       (is (= :self (get-in ptr [:pointer/proof :proof/type])))

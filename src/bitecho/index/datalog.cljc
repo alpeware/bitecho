@@ -462,9 +462,9 @@
                       (merge (or (get-in state [:data :pointers]) {}) (or (:pointers state) {})))
           ;; 2. Artifact pointers (exclude tombstones, storage, and capability keys that may share
           ;;    the unified `:pointers` map after `hydrate-light-state-after-decode`)
-          art-tombs (or (:artifact-tombstones state) {})
+          art-tombs (core-record/state-all-tombstones state)
           stor-ptrs (or (:storage-pointers state) {})
-          cap-ptrs (or (:capabilities state) {})
+          cap-ptrs (core-record/state-all-capabilities state)
           ri2 (reduce (fn [ri [[sub path] ptr]]
                         (if (and (map? ptr)
                                  (not (pointer-tombstone? ptr))

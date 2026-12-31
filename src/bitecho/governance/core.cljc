@@ -274,7 +274,7 @@
          fallback-kp (crypto/generate-keypair (str "bounty-cap-" sub-id "-" bounty-id))
          eff-priv (or privkey (:maintainer-privkey bounty-spec) (:private fallback-kp))
          eff-pub (or (:maintainer-pubkey bounty-spec) (:hex fallback-kp))
-         prev-cap-ptr (:pointer (get-in state [:capabilities [sub-id cap-path]]))
+         prev-cap-ptr (record/state-resolve-capability state sub-id cap-path)
          cap-seq (inc (long (:pointer/seq prev-cap-ptr 0)))
          packed-cap (storage/pack-capability-descriptor
                      {:privkey eff-priv
@@ -300,15 +300,10 @@
                        :capability-cid cap-cid
                        :capability-pointer cap-ptr
                        :status :locked})
-         cap-res (record/apply-pointer-record state cap-ptr)
+         cap-res (record/apply-pointer-record state cap-ptr {:capability? true})
          st' (-> (:state cap-res)
                  (assoc :blob-store (:store put-res))
                  (assoc-in [:blobs cap-cid] cap-blob)
-                 (assoc-in [:capabilities [sub-id cap-path]]
-                           {:descriptor (:descriptor packed-cap)
-                            :cid cap-cid
-                            :blob cap-blob
-                            :pointer cap-ptr})
                  (assoc-in [:bounties [sub-id bounty-id]] entry)
                  (assoc-in [:bounties bounty-id] entry))]
      {:ok? true

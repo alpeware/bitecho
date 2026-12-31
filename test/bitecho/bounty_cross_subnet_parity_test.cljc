@@ -13,6 +13,7 @@
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [bitecho.basalt.core :as basalt]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -301,7 +302,7 @@
                                       :trace/deliverable-cid "cid-tr-1"}]}
                           (:priv payer))
               st3 (:state settle-res)
-              cap-ptr (get-in st3 [:capabilities ["sub/dev" "bounty/b-glob-1"]])
+              cap-ptr (record/state-resolve-capability st3 "sub/dev" "bounty/b-glob-1")
               cap-meta (get-in st3 [:read-index :capability-meta ["sub/dev" "bounty/b-glob-1"] :metadata])
               b-row (first (read-index/query-bounties (:read-index st3) {:subnet "sub/dev" :status :settled}))]
           (is (true? (get-in settle-res [:response "ok"])))

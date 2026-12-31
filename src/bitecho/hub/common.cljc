@@ -233,17 +233,18 @@
   [state prev-state update-fn]
   (if-let [ops (resolve-read-index-ops state)]
     (let [prev-ri (:read-index prev-state)]
-      (assoc state :read-index
-             (if ((:source-refs-fresh? ops) prev-ri prev-state)
-               ((:with-source-refs ops) (update-fn ops prev-ri) state)
-               ((:hydrate-read-index ops) state))))
+      (core-record/attach-read-index
+       state
+       (if ((:source-refs-fresh? ops) prev-ri prev-state)
+         ((:with-source-refs ops) (update-fn ops prev-ri) state)
+         ((:hydrate-read-index ops) state))))
     state))
 
 (defn hydrate-read-index-into-state
   "Hydrates `:read-index` into `state` when a read-index adapter is mounted; no-op otherwise."
   [state]
   (if-let [ops (resolve-read-index-ops state)]
-    (assoc state :read-index ((:hydrate-read-index ops) state))
+    (core-record/attach-read-index state ((:hydrate-read-index ops) state))
     state))
 
 (defn sync-read-index-pointer
@@ -264,10 +265,13 @@
 (defn- infer-ptr-kind [path]
   (let [p (str (or path ""))]
     (cond (str/starts-with? p "storage/") :storage
-          (str/starts-with? p "capability/") :capability
+          (core-record/capability-path? p) :capability
           (str/starts-with? p "dir/") :dir
           (str/starts-with? p "dns/") :dns
           :else :artifact)))
+
+(defn- infer-rec-kind [rec path]
+  (if (:capability? rec) :capability (infer-ptr-kind path)))
 
 (defn- ptr-tombstone? [ptr]
   (boolean (and (map? ptr) (or (true? (:pointer/tombstone? ptr)) (= :tombstone (:pointer/mode ptr))))))
@@ -292,30 +296,28 @@
                 auth-f (some-> authority str str/lower-case)
                 pfx (when (and prefix (not (str/blank? (str prefix))))
                       (str/replace (str/trim (str prefix)) #"^/+" ""))
-                tombs (or (:artifact-tombstones state) {})
+                tombs (core-record/state-all-tombstones state)
                 stors (or (:storage-pointers state) {})
-                caps (or (:capabilities state) {})
-                put-all (fn [m src k-fn t-fn pred]
-                          (reduce (fn [a [[s p] ptr]]
-                                    (if (and (map? ptr) (pred s p ptr))
-                                      (assoc a [(str s) (str p)] {:kind (k-fn p) :ptr ptr :tomb? (t-fn ptr)})
-                                      a))
-                                  m (or src {})))
+                caps (core-record/state-all-capabilities state)
+                put-all (fn [m src k-fn t-fn]
+                          (reduce-kv (fn [a [s p] ptr]
+                                       (if (map? ptr) (assoc a [(str s) (str p)] {:kind (k-fn p) :ptr ptr :tomb? (t-fn ptr)}) a))
+                                     m (or src {})))
                 merged (reduce-kv
                         (fn [a [s p] rec]
                           (if (map? rec)
-                            (assoc a [(str s) (str p)]
-                                   {:kind (infer-ptr-kind p) :ptr (core-record/record->pointer rec) :tomb? (nil? (:target rec))})
+                            (assoc a [(str s) (str p)] {:kind (infer-rec-kind rec p) :ptr (core-record/record->pointer rec) :tomb? (nil? (:target rec))})
                             a))
                         (-> {}
-                            (put-all (:pointers state) infer-ptr-kind ptr-tombstone? (constantly true))
-                            (put-all (:artifact-pointers state) (constantly :artifact) (constantly false)
-                                     (fn [s p ptr]
-                                       (and (not (ptr-tombstone? ptr)) (not (tombs [s p])) (not (stors [s p]))
-                                            (not (caps [s p])) (not (#{:storage :capability} (infer-ptr-kind p))))))
-                            (put-all tombs (constantly :artifact) (constantly true) (constantly true))
-                            (put-all stors (constantly :storage) (constantly false) (constantly true))
-                            (put-all caps (constantly :capability) (constantly false) (constantly true)))
+                            (put-all (:pointers state) infer-ptr-kind ptr-tombstone?)
+                            (put-all (into {} (filter (fn [[[s p] ptr]]
+                                                        (and (map? ptr) (not (ptr-tombstone? ptr)) (not (tombs [s p])) (not (stors [s p]))
+                                                             (not (caps [s p])) (not (#{:storage :capability} (infer-ptr-kind p))))))
+                                           (:artifact-pointers state))
+                                     (constantly :artifact) (constantly false))
+                            (put-all tombs (constantly :artifact) (constantly true))
+                            (put-all stors (constantly :storage) (constantly false))
+                            (put-all caps (constantly :capability) (constantly false)))
                         (or (get-in state [:record-table :records]) {}))]
             (->> merged
                  (keep (fn [[[s p] {k :kind ptr :ptr t? :tomb?}]]
@@ -343,7 +345,7 @@
                 type-f (norm-cap-type-str capability-type)
                 prov-f (some-> provider str str/lower-case)
                 blobs (merge (:blobs state) (:capability-blobs state))]
-            (->> (:capabilities state)
+            (->> (core-record/state-all-capabilities state)
                  (keep (fn [[[s p] ptr]]
                          (when-let [cid (and (map? ptr) (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str))]
                            (let [b (get blobs cid)
@@ -448,10 +450,11 @@
   "Projects telemetry digest bundles into `:read-index` via mounted `:read-index-ops`; no-op when unmounted."
   [state bundles]
   (if-let [ops (resolve-read-index-ops state)]
-    (assoc state :read-index
-           (-> ((:ensure-read-index ops) state)
-               ((:hydrate-telemetry-digests ops) bundles)
-               ((:with-source-refs ops) state)))
+    (core-record/attach-read-index
+     state
+     (-> ((:ensure-read-index ops) state)
+         ((:hydrate-telemetry-digests ops) bundles)
+         ((:with-source-refs ops) state)))
     state))
 
 (defn effective-signaling-burn-floor
@@ -1057,7 +1060,7 @@
   ([core-st {:keys [peer subnet-id]}]
    (let [peer-canon (svc-canonical-principal peer)
          sub-filter (svc-norm-str subnet-id)
-         caps-map (or (:capabilities core-st) {})
+         caps-map (core-record/state-all-capabilities core-st)
          blobs-map (merge (or (:blobs core-st) {}) (or (:capability-blobs core-st) {}))
          raw-entries
          (->> caps-map

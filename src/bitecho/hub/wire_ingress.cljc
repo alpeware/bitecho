@@ -455,7 +455,6 @@
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
         [(-> (:state rec-res)
-             (assoc :artifact-tombstones (assoc (or (:artifact-tombstones state) {}) [subnet path] ptr))
              (hub-common/sync-read-index-tombstone state subnet path :artifact ptr))
          [(hub-common/stdout-fx evt)]])
 
@@ -468,7 +467,6 @@
                  "authority" (:pointer/authority ptr)}]
         [(-> (:state rec-res)
              (cond-> valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
-             (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
              (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
          (cond-> [(hub-common/stdout-fx evt)]
            valid-blob? (conj (hub-common/cas-fx {:cid (:blob/cid blob)
@@ -484,7 +482,7 @@
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
         subnet (str (or (:subnet-id msg) (get msg "subnet_id") (when ptr (:pointer/subnet ptr)) "global"))
         path (str (or (:path msg) (get msg "path") (when ptr (:pointer/path ptr))))
-        existing-ptr (or (get-in state [:capabilities [subnet path]])
+        existing-ptr (or (record/state-resolve-capability state subnet path)
                          (record/state-resolve-pointer state subnet path))
         current-seq (long (or (when existing-ptr (:pointer/seq existing-ptr))
                               (record/state-min-seq state subnet path)
@@ -500,6 +498,7 @@
                                                {:principal-type (:principal-type ptr-ver)
                                                 :min-floor current-seq
                                                 :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                                                :capability? true
                                                 :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
@@ -519,7 +518,6 @@
         [(-> (:state rec-res)
              (assoc-in [:blobs (:blob/cid blob)] blob)
              (assoc-in [:capability-blobs (:blob/cid blob)] blob)
-             (assoc-in [:capabilities [subnet path]] ptr)
              (hub-common/sync-read-index-capability state subnet path ptr blob))
          [(hub-common/stdout-fx evt)]]))))
 
@@ -619,8 +617,7 @@
                           (data/verify-pointer cap-ptr (replication-pointer-verify-ctx state subnet cap-ptr)))]
             (if (and cap-ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
               (reject-ptr "bounty-create" subnet-mismatch? ptr-ver)
-              (let [cap-path (str "bounty/" bounty-id)
-                    gov-st' (-> gov-st0
+              (let [gov-st' (-> gov-st0
                                 (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))
                                 (assoc-in [:bounties [subnet bounty-id]] bounty)
                                 (assoc-in [:bounties bounty-id] bounty))
@@ -628,11 +625,11 @@
                     (if cap-ptr
                       (record/apply-pointer-record state cap-ptr
                                                    {:principal-type (:principal-type ptr-ver)
+                                                    :capability? true
                                                     :strict-delta? false})
                       {:state state :effects []})]
                 [(-> st1
                      (assoc :governance gov-st')
-                     (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
                      (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
                  (into [(hub-common/stdout-fx evt)] rec-fx)])))
 

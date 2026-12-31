@@ -2,6 +2,7 @@
   "Generative and unit tests for Milestone D20: Autonomous Development & Tri-Circle
    Sociocratic Governance Protocol (`INV-D20-1`..`INV-D20-4`, `A-CARB-D20-1`..`A-CARB-D20-3`, `A-D20-1`..`A-D20-3`)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
@@ -354,8 +355,8 @@
                        (:ok? settle-dev)
                        (= :settled (:status (gov/get-bounty st8 sub-dev "bounty-1")))
                        (= :locked (:status (gov/get-bounty st8 sub-child "bounty-1")))
-                       (some? (get-in st8 [:capabilities [sub-dev "bounty/bounty-1"]]))
-                       (some? (get-in st8 [:capabilities [sub-child "bounty/bounty-1"]]))
+                       (some? (record/state-resolve-capability st8 sub-dev "bounty/bounty-1"))
+                       (some? (record/state-resolve-capability st8 sub-child "bounty/bounty-1"))
                        (:ratified? eval-dev)
                        (:ratified? eval-child)
                        (= :ratified (:status (gov/get-bip st8 sub-dev "BIP-001")))

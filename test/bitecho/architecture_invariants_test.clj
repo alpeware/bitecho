@@ -65,7 +65,7 @@
    :max-diag-writes 512
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
-   :max-pointer-table-writers 29
+   :max-pointer-table-writers 0
    :max-cell-legacy-branches 151
    :max-v2-projection-sites 1
    :max-v1-fallback-decodes 1

@@ -152,7 +152,8 @@
                   :anchor-cid (schema/normalize-cid64 (or (:anchor-cid rec) (:pointer/anchor-cid rec)))
                   :chain-depth (when (some? raw-depth) (long raw-depth))
                   :zone-serial (when (some? raw-zone) (long raw-zone))}
-           (:raw-pointer rec) (assoc :raw-pointer (:raw-pointer rec)))}))))
+           (:raw-pointer rec) (assoc :raw-pointer (:raw-pointer rec))
+           (true? (:capability? rec)) (assoc :capability? true))}))))
 
 (defn- extract-term-seq-target
   [m]
@@ -569,65 +570,26 @@
           asset-cids (keep #(schema/normalize-cid64 (or (:cid %) (get % "cid"))) assets)]
       (concat top-cids asset-cids))))
 
-(defn- conj-cid!
-  [acc raw]
-  (if-let [c (schema/normalize-cid64 raw)]
-    (conj! acc c)
-    acc))
-
-(defn- conj-cids!
-  [acc xs]
-  (if (seq xs)
-    (reduce conj-cid! acc xs)
-    acc))
+(defn- conj-cid! [acc raw] (if-let [c (schema/normalize-cid64 raw)] (conj! acc c) acc))
+(defn- conj-cids! [acc xs] (reduce conj-cid! acc xs))
+(defn- conj-entry-cid! [acc e] (conj-cid! acc (if (string? e) e (or (:target e) (:cid e)))))
 
 (defn- conj-ptr-map-cids!
   [acc m]
-  (if (seq m)
-    (reduce-kv (fn [a _ v]
-                 (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
-                   (conj-cid! a (or (:pointer/target p) (:target p) (:cid p)))))
-               acc
-               m)
-    acc))
+  (reduce-kv (fn [a _ v]
+               (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
+                 (conj-cid! a (or (:pointer/target p) (:target p) (:cid p)))))
+             acc m))
 
 (defn- conj-chain-map-cids!
   [acc m]
-  (if (seq m)
-    (reduce-kv (fn [a _ c]
-                 (if (sequential? c)
-                   (reduce (fn [a2 e]
-                             (conj-cid! a2 (if (string? e) e (or (:target e) (:cid e)))))
-                           a
-                           c)
-                   a))
-               acc
-               m)
-    acc))
+  (reduce-kv (fn [a _ c] (if (sequential? c) (reduce conj-entry-cid! a c) a)) acc m))
 
 (defn- conj-archive-map-cids!
   [acc m]
-  (if (seq m)
-    (reduce-kv (fn [a _ units]
-                 (if (sequential? units)
-                   (reduce (fn [a2 u]
-                             (let [es (if (:entries u) (:entries u) [u])]
-                               (reduce (fn [a3 e]
-                                         (conj-cid! a3 (if (string? e) e (or (:target e) (:cid e)))))
-                                       a2
-                                       es)))
-                           a
-                           units)
-                   a))
-               acc
-               m)
-    acc))
+  (reduce-kv (fn [a _ us] (if (sequential? us) (reduce #(reduce conj-entry-cid! %1 (or (:entries %2) [%2])) a us) a)) acc m))
 
-(defn- conj-release-cids!
-  [acc rel]
-  (if (map? rel)
-    (reduce conj! acc (extract-release-asset-cids rel))
-    acc))
+(defn- conj-release-cids! [acc rel] (if (map? rel) (reduce conj! acc (extract-release-asset-cids rel)) acc))
 
 (defn matching-pointer-keys-for-target
   "BIP-066 Wave 1: O(1) reverse lookup of active pointer keys `[subnet path]` in `state` whose
@@ -670,26 +632,20 @@
    (BIP-017a chunk children + `config/*` deploy assets)."
   ([state] (collect-state-pinned-cids state nil))
   ([state external-cids]
-   (let [acc (transient #{})
-         acc (if-let [rt (:record-table state)] (reduce conj! acc (pinned-cids rt)) acc)
-         acc (if-let [rt (get-in state [:data :record-table])] (reduce conj! acc (pinned-cids rt)) acc)
-         acc (if-let [rt (get-in state [:governance :record-table])] (reduce conj! acc (pinned-cids rt)) acc)
+   (let [acc (reduce #(if-let [rt %2] (reduce conj! %1 (pinned-cids rt)) %1)
+                     (transient #{})
+                     [(:record-table state) (get-in state [:data :record-table]) (get-in state [:governance :record-table])])
+         acc (reduce conj-cids! acc [(:pinned-cids state) (:pinned-checkpoint-cids state)
+                                     (get-in state [:data :pinned-checkpoint-cids]) external-cids])
+         acc (reduce conj-ptr-map-cids! acc [(:pointers state) (get-in state [:data :pointers])
+                                             (:artifact-pointers state) (:storage-pointers state)
+                                             (:capabilities state) (get-in state [:governance :pointers])])
          acc (-> acc
-                 (conj-cids! (:pinned-cids state))
-                 (conj-cids! (:pinned-checkpoint-cids state))
-                 (conj-cids! (get-in state [:data :pinned-checkpoint-cids]))
-                 (conj-ptr-map-cids! (:pointers state))
-                 (conj-ptr-map-cids! (get-in state [:data :pointers]))
-                 (conj-ptr-map-cids! (:artifact-pointers state))
-                 (conj-ptr-map-cids! (:storage-pointers state))
-                 (conj-ptr-map-cids! (:capabilities state))
-                 (conj-ptr-map-cids! (get-in state [:governance :pointers]))
                  (conj-chain-map-cids! (:pointer-chains state))
                  (conj-chain-map-cids! (get-in state [:data :pointer-chains]))
                  (conj-archive-map-cids! (:pointer-archives state))
                  (conj-release-cids! (:active-release state))
-                 (conj-release-cids! (:lkg-release state))
-                 (conj-cids! external-cids))]
+                 (conj-release-cids! (:lkg-release state)))]
      (persistent! acc))))
 
 ;; =============================================================================
@@ -709,26 +665,83 @@
           (:anchor-cid rec) (assoc :pointer/anchor-cid (:anchor-cid rec))
           (some? (:chain-depth rec)) (assoc :pointer/chain-depth (:chain-depth rec))))))
 
+(defn- unwrap-cap-entry [v] (when (map? v) (if (map? (:pointer v)) (:pointer v) v)))
+(defn- records-of [state] (or (get-in state [:record-table :records]) {}))
+
+(defn- resolve-rec
+  [state subnet path live? leg-fn]
+  (when (and (map? state) subnet path)
+    (let [k [(str subnet) (str path)]
+          rt (get-in state [:record-table :records])]
+      (if (and (map? rt) (contains? rt k))
+        (let [rec (get rt k)] (when (= live? (some? (:target rec))) (record->pointer rec)))
+        (leg-fn k)))))
+
 (defn state-resolve-pointer
   "Canonical read of active non-tombstoned `:pointer/*` at `[subnet path]` from `:record-table`."
   [state subnet path]
-  (when (and (map? state) subnet path)
-    (let [k [(str subnet) (str path)]
-          rt (get-in state [:record-table :records])]
-      (if (and (map? rt) (contains? rt k))
-        (let [rec (get rt k)] (when (:target rec) (record->pointer rec)))
-        (when-let [p (some #(get-in state [% k]) [:storage-pointers :artifact-pointers :pointers])]
-          (when (:pointer/target p) p))))))
+  (resolve-rec state subnet path true
+               #(when-let [p (some (fn [ks] (get-in state [ks %])) [:storage-pointers :artifact-pointers :pointers])]
+                  (when (:pointer/target p) p))))
+
+(defn capability-path?
+  "Returns true if `path` matches a canonical capability or bounty capability path."
+  [path]
+  (boolean (re-find #"(?:^(?:capability|bounty)/|/capability/)" (str path))))
 
 (defn state-resolve-tombstone
-  "Canonical read of tombstoned `:pointer/*` at `[subnet path]` from `:record-table`."
+  "Canonical read of tombstoned `:pointer/*` at `[subnet path]` from `:record-table`
+   with restart-safe legacy fallback across `:artifact-tombstones` and nil-target `:pointers`."
   [state subnet path]
-  (when (and (map? state) subnet path)
-    (let [k [(str subnet) (str path)]
-          rt (get-in state [:record-table :records])]
-      (if (and (map? rt) (contains? rt k))
-        (let [rec (get rt k)] (when (nil? (:target rec)) (record->pointer rec)))
-        (get-in state [:artifact-tombstones k])))))
+  (resolve-rec state subnet path false
+               #(or (get-in state [:artifact-tombstones %])
+                    (when-let [p (some (fn [ks] (get-in state [ks %])) [:storage-pointers :artifact-pointers :pointers])]
+                      (when (and (map? p) (nil? (:pointer/target p))) p)))))
+
+(defn state-all-tombstones
+  "Returns `{[subnet path] ptr}` of all active tombstones from `:record-table` over legacy maps."
+  [state]
+  (if-not (map? state)
+    {}
+    (let [leg (reduce-kv #(if (and (map? %3) (nil? (:pointer/target %3))) (assoc %1 %2 %3) %1)
+                         (or (:artifact-tombstones state) {})
+                         (merge (:pointers state) (:artifact-pointers state) (:storage-pointers state)))]
+      (reduce-kv #(if (nil? (:target %3)) (assoc %1 %2 (record->pointer %3)) (dissoc %1 %2)) leg (records-of state)))))
+
+(defn state-resolve-capability
+  "Canonical read of active capability `:pointer/*` at `[subnet path]` from `:record-table`
+   with restart-safe fallback to legacy `:capabilities`."
+  [state subnet path]
+  (resolve-rec state subnet path true
+               #(when-let [p (unwrap-cap-entry (get-in state [:capabilities %]))]
+                  (when (:pointer/target p) p))))
+
+(defn state-all-capabilities
+  "Returns `{[subnet path] ptr}` of all active capability pointers from `:record-table` over legacy `:capabilities`."
+  [state]
+  (if-not (map? state)
+    {}
+    (let [leg (reduce-kv #(let [p (unwrap-cap-entry %3)] (if (:pointer/target p) (assoc %1 %2 p) %1))
+                         {} (or (:capabilities state) {}))]
+      (reduce-kv #(if (and (map? %3) (or (:capability? %3) (capability-path? (second %2)) (contains? leg %2)))
+                    (if (:target %3) (assoc %1 %2 (record->pointer %3)) (dissoc %1 %2))
+                    %1)
+                 leg (records-of state)))))
+
+(defn attach-read-index
+  "Single-authority helper attaching derived `:read-index` `ri` onto `state` when changed."
+  [state ri]
+  (if (and (map? state) (some? ri) (not (identical? ri (:read-index state)))) (assoc state :read-index ri) state))
+
+(defn strip-read-index
+  "Single-authority helper stripping ephemeral `:read-index` from `state` before persistence."
+  [state]
+  (if (map? state) (dissoc state :read-index) state))
+
+(defn set-record-table
+  "Single-authority helper attaching an updated `:record-table` onto `state`."
+  [state rt]
+  (if (map? state) (assoc state :record-table rt) state))
 
 (defn state-min-seq
   "Canonical monotonic sequence floor at `[subnet path]` from `:record-table` and legacy maps."
@@ -762,27 +775,27 @@
   [state]
   (if-not (map? state)
     {}
-    (reduce-kv
-     (fn [acc k rec] (if (:target rec) (assoc acc k (record->pointer rec)) (dissoc acc k)))
-     (merge (:pointers state) (:artifact-pointers state) (:storage-pointers state))
-     (or (get-in state [:record-table :records]) {}))))
+    (reduce-kv #(if (:target %3) (assoc %1 %2 (record->pointer %3)) (dissoc %1 %2))
+               (merge (:pointers state) (:artifact-pointers state) (:storage-pointers state))
+               (records-of state))))
 
 (defn extract-legacy-state-pointers
   "Extracts legacy pointer maps from `state` with `:raw-pointer` attached and `[sub path]` keys preserved."
   [state]
   (when (map? state)
-    (let [as-rec (fn [k v]
-                   (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
-                     (when (map? p)
-                       (cond-> (assoc p :raw-pointer p)
-                         (and (:pointer/tombstone? p) (not (contains? p :pointer/target))) (assoc :pointer/target nil)
-                         (and (vector? k) (= 2 (count k)))
-                         (assoc :pointer/subnet (or (:pointer/subnet p) (:subnet p) (first k))
-                                :pointer/path (or (:pointer/path p) (:path p) (second k)))))))]
-      (mapcat (fn [m] (keep (fn [[k v]] (as-rec k v)) m))
-              [(get-in state [:governance :pointers]) (:capabilities state)
-               (:storage-pointers state) (:artifact-tombstones state)
-               (:artifact-pointers state) (:pointers state)]))))
+    (let [as-rec (fn [cap? [k v]]
+                   (when-let [p (unwrap-cap-entry v)]
+                     (cond-> (assoc p :raw-pointer p)
+                       cap? (assoc :capability? true)
+                       (and (:pointer/tombstone? p) (not (contains? p :pointer/target))) (assoc :pointer/target nil)
+                       (and (vector? k) (= 2 (count k)))
+                       (assoc :pointer/subnet (or (:pointer/subnet p) (:subnet p) (first k))
+                              :pointer/path (or (:pointer/path p) (:path p) (second k))))))]
+      (concat
+       (keep #(as-rec true %) (:capabilities state))
+       (mapcat #(keep (partial as-rec false) %)
+               [(get-in state [:governance :pointers]) (:storage-pointers state)
+                (:artifact-tombstones state) (:artifact-pointers state) (:pointers state)])))))
 
 (defn fold-pointer-records
   "Folds `ptrs` into `(:record-table state)` via `fold-records` (`apply-record`)."
@@ -793,20 +806,27 @@
                            opts)]
      (assoc res :state (if (pos? (:applied-count res)) (assoc state :record-table (:table res)) state)))))
 
+(defn fold-tombstones
+  "Folds a `{[subnet path] tomb-entry}` map into `(:record-table state)` as canonical `nil`-target tombstones."
+  [state tombs-map]
+  (fold-pointer-records
+   state
+   (for [[k v] (or tombs-map {}) :when (and (vector? k) (= 2 (count k)) (map? v))
+         :let [p (assoc v :pointer/subnet (str (first k)) :pointer/path (str (second k)) :pointer/target nil
+                        :pointer/seq (if (contains? v :pointer/seq) (:pointer/seq v) (or (:seq v) 0))
+                        :pointer/leader-term (long (or (:pointer/leader-term v) (:leader-term v) 0)))]]
+     (assoc p :raw-pointer p))
+   {:strict-delta? false}))
+
 (defn lift-legacy-pointers-to-record-table
   "One-time read-boundary lift (`BIP-064 Wave 1–2`): folds legacy pointer maps into `:record-table`."
   [state]
-  (if-not (map? state)
-    state
-    (let [r (fold-pointer-records state (extract-legacy-state-pointers state) {:strict-delta? false})]
-      (:state r))))
+  (if (map? state) (:state (fold-pointer-records state (extract-legacy-state-pointers state) {:strict-delta? false})) state))
 
 (defn lift-and-strip-legacy-pointers
   "Persistence-boundary helper (`BIP-064 Wave 2`): lifts legacy pointers into `:record-table` and drops legacy keys."
   [state]
-  (if-not (map? state)
-    state
-    (dissoc (lift-legacy-pointers-to-record-table state) :pointers :artifact-pointers :storage-pointers)))
+  (if (map? state) (dissoc (lift-legacy-pointers-to-record-table state) :pointers :artifact-pointers :storage-pointers) state))
 
 (defn apply-pointer-record
   "Applies a signed `:pointer/*` map into `:record-table` strictly via `apply-record`."
@@ -816,12 +836,14 @@
          k [(str (or (:pointer/subnet ptr) (:subnet ptr) "")) (str (or (:pointer/path ptr) (:path ptr) ""))]
          rt1 (if (contains? (:records rt0) k)
                rt0
-               (if-let [leg (some #(get-in state [% k]) [:storage-pointers :artifact-pointers :artifact-tombstones :pointers])]
+               (if-let [leg (or (unwrap-cap-entry (get-in state [:capabilities k]))
+                                (some #(get-in state [% k]) [:storage-pointers :artifact-pointers :artifact-tombstones :pointers]))]
                  (let [ex (:record (normalize-record (assoc leg :raw-pointer leg)))
                        ch (some->> (get-in state [:storage-chains k :chain-cids]) seq (mapv #(hash-map :target % :cid %)))]
                    (cond-> rt0 ex (assoc-in [:records k] ex) ch (assoc-in [:chains k] ch)))
                  rt0))
          in-rec (cond-> (assoc ptr :raw-pointer ptr)
-                  (:size-bytes opts) (assoc :size-bytes (long (:size-bytes opts))))
+                  (:size-bytes opts) (assoc :size-bytes (long (:size-bytes opts)))
+                  (:capability? opts) (assoc :capability? true))
          res (apply-record rt1 in-rec opts)]
      (assoc res :state (if (:applied? res) (assoc state :record-table (:table res)) state)))))

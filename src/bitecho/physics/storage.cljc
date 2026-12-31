@@ -180,8 +180,8 @@
                 pinned (record/pinned-cids rt1 {:external-pinned-cids external-pinned-cids
                                                 :current-epoch current-epoch})
                 st1 (-> state
-                        (assoc :record-table rt1
-                               :pinned-cids pinned)
+                        (record/set-record-table rt1)
+                        (assoc :pinned-cids pinned)
                         (assoc-in [:blobs norm-cid] {:cid norm-cid :bytes bytes :size-bytes sz})
                         (update :blobs select-keys pinned))
                 st2 (if (pos? evict-count)
