@@ -185,7 +185,7 @@
          light-st (if root-in? (or (get-in state [:durable :light]) {}) state)
          kdiag (or (:kernel-diagnostics runtime-ctx)
                    (when root-in? (:diagnostics state))
-                   (get-in light-st [:kernel :diagnostics])
+                   (get-in runtime-ctx [:kernel :diagnostics])
                    {:dropped 0 :causes {} :info {}})
          k-dropped (long (or (:dropped kdiag) 0))
          state light-st
@@ -564,9 +564,9 @@
   [state eff-verb _cmd-map res]
   (let [base-effs (vec (or (:effects res) []))
         has-eff? (fn [k] (boolean (some #(= k (:op %)) base-effs)))
-        envs (vec (or (:net-envelopes res) []))
+        envs (common/fx-envelopes res)
         pub-art (when (and (contains? #{"anchor-subnet" "capability-publish"} eff-verb)
-                           (true? (get-in res [:response "ok"])))
+                           (true? (get (common/fx-reply res) "ok")))
                   (hub-storage/extract-publishable-pointer-artifact (or (:state res) state) eff-verb res))]
     (cond-> base-effs
       (and (seq envs) (not (has-eff? :net/send-envelopes)))
@@ -660,27 +660,25 @@
                           (assoc :seen-witness-buckets (:seen-witness-buckets res)))
                         (common/bump-diag :mode-b-queries-verified))
             rows (datalog-val->json (:tuples res))]
-        (assoc (common/native->compat
-                (common/hub-fx next-st
-                               {:reply (cond-> {"ok" true
-                                                "mode" "mode-b"
-                                                "results" rows
-                                                "count" (count rows)
-                                                "mode_b_floors" (datalog-val->json (:mode-b-floors res))}
-                                         (:basis mode-b-response) (assoc "basis" (datalog-val->json (:basis mode-b-response))))
-                                :extra (or (:effects res) [])}))
-               :ok? true
-               :effects (or (:effects res) [])))
+        (assoc (common/fx-res
+                next-st
+                {:reply (cond-> {"ok" true
+                                 "mode" "mode-b"
+                                 "results" rows
+                                 "count" (count rows)
+                                 "mode_b_floors" (datalog-val->json (:mode-b-floors res))}
+                          (:basis mode-b-response) (assoc "basis" (datalog-val->json (:basis mode-b-response))))
+                 :extra (or (:effects res) [])})
+               :ok? true))
       (let [err-k (or (:error res) :mode-b-proof-invalid)]
-        (assoc (common/native->compat
-                (common/hub-fx (common/bump-diag state err-k)
-                               {:reply {"ok" false
-                                        "mode" "mode-b"
-                                        "error" (name err-k)}
-                                :extra (or (:effects res) [])}))
+        (assoc (common/fx-res
+                (common/bump-diag state err-k)
+                {:reply {"ok" false
+                         "mode" "mode-b"
+                         "error" (name err-k)}
+                 :extra (or (:effects res) [])})
                :ok? false
-               :error err-k
-               :effects (or (:effects res) []))))))
+               :error err-k)))))
 
 (defn exec-datalog-query
   "BIP-039 Wave B (`query --datalog`) + BIP-050 Wave 2 (`W2.3`): Pure Sans-IO Datalog query execution."
@@ -943,16 +941,16 @@
 (defn vcs-fail-response
   "Pure Rule-5 failure helper incrementing `[:diagnostics err-k]` and emitting `:diagnose`."
   [state err-k & [detail op-name]]
-  (assoc (common/native->compat
-          (common/hub-fx (common/bump-diag state err-k)
-                         {:reply (cond-> {"ok" false
-                                          "cmd" "vcs"
-                                          "error" (name err-k)}
-                                   op-name (assoc "op" op-name)
-                                   detail (assoc "detail" (datalog-val->json detail)))
-                          :extra [{:fx/type :fx/diagnose
-                                   :reason err-k
-                                   :detail detail}]}))
+  (assoc (common/fx-res
+          (common/bump-diag state err-k)
+          {:reply (cond-> {"ok" false
+                           "cmd" "vcs"
+                           "error" (name err-k)}
+                    op-name (assoc "op" op-name)
+                    detail (assoc "detail" (datalog-val->json detail)))
+           :extra [{:fx/type :fx/diagnose
+                    :reason err-k
+                    :detail detail}]})
          :ok? false))
 
 (defn prepare-vcs-write
@@ -1073,10 +1071,12 @@
             detail (cond-> {:tree-cid tree-cid}
                      (:stage outcome) (assoc :stage (:stage outcome))
                      (:status outcome) (assoc :status (:status outcome))
-                     (:detail outcome) (assoc :detail (:detail outcome)))]
-        (cond-> (vcs-fail-response state err-k detail op-name)
-          (:error outcome) (assoc-in [:response "error"] (str (:error outcome)))
-          (:status outcome) (assoc-in [:response "status"] (:status outcome))))
+                     (:detail outcome) (assoc :detail (:detail outcome)))
+            base (vcs-fail-response state err-k detail op-name)
+            resp (cond-> (common/fx-reply base)
+                   (:error outcome) (assoc "error" (str (:error outcome)))
+                   (:status outcome) (assoc "status" (:status outcome)))]
+        (common/update-fx-res base (:state base) {:reply resp}))
       (let [all-blobs (if (seq upload-blobs)
                         upload-blobs
                         (cond-> (vec (for [[c b] (sort-by key (or file-blobs {}))]
@@ -1124,13 +1124,12 @@
                    commit-ptr?
                    (assoc "seq" ptr-seq
                           "burn" (long (or burn 0))))]
-        (assoc (common/native->compat
-                (common/hub-fx next-state
-                               {:reply resp
-                                :envelopes (if commit-ptr? net-envelopes [])
-                                :extra cache-effs}))
-               :ok? true
-               :effects cache-effs)))))
+        (assoc (common/fx-res
+                next-state
+                {:reply resp
+                 :envelopes (if commit-ptr? net-envelopes [])
+                 :extra cache-effs})
+               :ok? true)))))
 
 (defn exec-vcs
   "BIP-052 Wave 2 + Phase A: Pure Sans-IO `vcs` handler."
@@ -1140,7 +1139,7 @@
    (let [tokens (vcs-cmd-tokens cmd-map)
          fail! (fn [err-k detail]
                  (let [r (vcs-fail-response state err-k detail)]
-                   (common/hub-ok (:state r) (:response r) (:effects r))))
+                   [(:state r) (:effects r)]))
          parsed (vcs-checkout/parse-vcs-ctl-command tokens)
          now-ms (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil)]
      (if-not (:ok? parsed)
@@ -1274,9 +1273,7 @@
                                       state
                                       (:write-intent prep)
                                       {:ok? true :uploaded-count 0}))]
-                             (common/hub-fx (:state r) {:reply (:response r)
-                                                        :envelopes (:net-envelopes r)
-                                                        :extra (fx/normalize-effects (:effects r))}))))))))))
+                             [(:state r) (fx/normalize-effects (:effects r))])))))))))
 
            :vcs/import
            (fail! :vcs-shell-io-required {:op "import"})
@@ -2035,9 +2032,7 @@
 
           :hub.ops/commit-vcs-write
           (let [r (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event))]
-            (common/hub-fx (:state r) {:reply (:response r)
-                                       :envelopes (:net-envelopes r)
-                                       :extra (fx/normalize-effects (:effects r))}))
+            [(:state r) (fx/normalize-effects (:effects r))])
 
           :hub.ops/exec-peer-rpc-send
           (exec-peer-rpc-send st0 cmd priv eff-opts)

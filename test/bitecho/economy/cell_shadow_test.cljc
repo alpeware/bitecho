@@ -1,58 +1,59 @@
 (ns bitecho.economy.cell-shadow-test
   "Canonical Cell-Shadow, dual-read, record codec, tracker marker, single-authority mode resolver, and cell hardening test suite (graduated from BIP-059/P5/Safety-Gate-0a)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bridge.htlc :as htlc]
-            [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
-            [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.burn :as burn]
-            [bitecho.economy.cell-shadow :as cell]
-            [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.economy.treasury :as treasury]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.hub.wire-ingress :as wire-ingress]
-            [bitecho.index.tracker :as tracker]
-            [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.physics.receipt :as receipt]
-            [bitecho.physics.storage :as phys-storage]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.schema :as schema]
-            [bitecho.shell.server-shared :as server-shared]
-            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
-            [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.rpc :as rpc]
-            [clojure.edn :as edn]
-            #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            [fressian.core :as fcore]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.bridge.htlc :as htlc]
+               [bitecho.circles.vault :as vault]
+               [bitecho.config :as config]
+               [bitecho.config.flags :as flags]
+               [bitecho.core.circle :as circle]
+               [bitecho.core.data :as data]
+               [bitecho.core.grant :as grant]
+               [bitecho.core.infra :as core-infra]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.record :as record]
+               [bitecho.core.record-codec :as rc]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.deploy.core :as deploy]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.burn :as burn]
+               [bitecho.economy.cell-shadow :as cell]
+               [bitecho.economy.escrow :as escrow]
+               [bitecho.economy.puzzle :as puzzle]
+               [bitecho.economy.puzzle-ops :as puzzle-ops]
+               [bitecho.economy.treasury :as treasury]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.hub.wire-ingress :as wire-ingress]
+               [bitecho.index.tracker :as tracker]
+               [bitecho.kernel :as kernel]
+               [bitecho.light-node.args :as light-args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.physics.receipt :as receipt]
+               [bitecho.physics.storage :as phys-storage]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.schema :as schema]
+               [bitecho.shell.server-shared :as server-shared]
+               #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+               [bitecho.state-machine :as sm]
+               [bitecho.status.core :as status-core]
+               [bitecho.streamlet.core :as streamlet]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [bitecho.transport.rpc :as rpc]
+               [clojure.edn :as edn]
+               #?(:clj [clojure.java.io :as io])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]
+               [fressian.core :as fcore]))
 
 ;; =============================================================================
 ;; Graduated from bip059_cell_shadow_test.cljc
@@ -1448,7 +1449,8 @@
 ;; =============================================================================
 
 (defn- wire-storage [st m]
-  (env2-h/native->compat (wire-ingress/handle-wire-storage-replicate st m)))
+  (let [[s fx] (wire-ingress/handle-wire-storage-replicate st m)]
+    {:state s :effects fx}))
 
 (defn- det-bytes
   [seed n]
@@ -1482,7 +1484,7 @@
 (defn- diag-cause
   [res]
   (some (fn [e] (when (= "diagnostic" (get e "event")) (get e "cause")))
-        (:stdout-events res)))
+        (hub-common/fx-stdout-events res)))
 
 (defspec ^{:doc "account/resolve-cell-mode agrees with status/core, server_shared, rehydrate, and http"}
   prop-single-cell-mode-resolver-agreement
@@ -1663,7 +1665,7 @@
                        cause (diag-cause res)
                        ok? (case expected
                              :advance (= (:blob/cid b) (:target (record/resolve-record (:record-table (:state res)) subnet path)))
-                             :idempotent (and (empty? (:stdout-events res)) (= st (:state res)))
+                             :idempotent (and (empty? (hub-common/fx-stdout-events res)) (= st (:state res)))
                              :stale (= "stale-sequence" cause)
                              :equivocation (and (= "remote-pointer-equivocation" cause)
                                                 (= (inc (long (get-in st [:diagnostics :replication-equivocation] 0)))
@@ -1763,7 +1765,6 @@
       (let [self-sdac {:grant/id "g-self-1"
                        :bitecho/type :grant-v1
                        :grant/depth 0
-                       :legacy-adapter? true
                        :grant/kind :spend
                        :grant/issuer s1-pk
                        :grant/subject s1-pk
@@ -1783,7 +1784,7 @@
         (is (= :grant-issuer-subject-conflict (:error auth-res)))
         (is (= :grant-legacy-adapter-forbidden
                (:error (grant/authorized?
-                        {:grant self-sdac
+                        {:grant (assoc self-sdac :legacy-adapter? true)
                          :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
                          :policy {:allow-self-signed-root? true
                                   :current-epoch 10}}))))))))

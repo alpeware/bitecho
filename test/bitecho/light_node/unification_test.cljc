@@ -22,6 +22,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.ops :as hub-ops]
@@ -171,11 +172,11 @@
                       l-wrong (hub-dispatch/handle-command cold-st {"cmd" "directory-lookup" "domain" "bitecho.org" "nickname" nick "directory_pubkey" wrong-pub "descriptor" wire} (:privkey agent))]
                   (and (true? (:ok? cs)) (string? (get wire "directory_pubkey")) (string? (get wire "directory_signature"))
                        (integer? (get wire "issued_epoch")) (integer? (get wire "expires_epoch"))
-                       (true? (get-in l-ok [:response "ok"]))
-                       (= (:pubkey agent) (get-in l-ok [:response "descriptor" :pubkey]))
-                       (= srv-pub (get-in l-ok [:response "descriptor" :directory-pubkey]))
-                       (false? (get-in l-raw [:response "ok"])) (= "malformed-descriptor" (get-in l-raw [:response "error"]))
-                       (false? (get-in l-wrong [:response "ok"])) (= "untrusted-directory-authority" (get-in l-wrong [:response "error"]))))))
+                       (true? (hub-common/fx-reply l-ok "ok"))
+                       (= (:pubkey agent) (get-in (hub-common/fx-reply l-ok) ["descriptor" :pubkey]))
+                       (= srv-pub (get-in (hub-common/fx-reply l-ok) ["descriptor" :directory-pubkey]))
+                       (false? (hub-common/fx-reply l-raw "ok")) (= "malformed-descriptor" (hub-common/fx-reply l-raw "error"))
+                       (false? (hub-common/fx-reply l-wrong "ok")) (= "untrusted-directory-authority" (hub-common/fx-reply l-wrong "error"))))))
 
 (defspec ^{:doc "Multi authority trusted directory pubkeys."}
   prop-multi-authority-trusted-directory-pubkeys 25
@@ -198,9 +199,9 @@
                       l-empty (hub-dispatch/handle-command (assoc st-multi :trusted-directory-pubkeys #{}) {"cmd" "directory-lookup" "domain" "bitecho.org" "nickname" nick "descriptor" (:wire-map cs-ok)} (:privkey agent))
                       v-exp (hub-identity/verify-directory-descriptor (:wire-map cs-ok) (set pubs) (+ chain-ep hub-identity/default-directory-descriptor-ttl-epochs 1))
                       resolved-legacy (hub-identity/resolve-trusted-directory-pubkeys (dissoc st-multi :trusted-directory-pubkeys) {})]
-                  (and (true? (get-in l-ok [:response "ok"])) (= chosen-pub (get-in l-ok [:response "descriptor" :directory-pubkey]))
-                       (true? (get-in reg-ok [:response "ok"])) (true? (get-in reg-ok [:response "verified"]))
-                       (= "untrusted-directory-authority" (get-in l-out [:response "error"]) (get-in l-empty [:response "error"]))
+                  (and (true? (hub-common/fx-reply l-ok "ok")) (= chosen-pub (get-in (hub-common/fx-reply l-ok) ["descriptor" :directory-pubkey]))
+                       (true? (hub-common/fx-reply reg-ok "ok")) (true? (hub-common/fx-reply reg-ok "verified"))
+                       (= "untrusted-directory-authority" (hub-common/fx-reply l-out "error") (hub-common/fx-reply l-empty "error"))
                        (false? (:ok? v-exp)) (= "descriptor-expired" (:error v-exp))
                        (set/subset? config/default-trusted-directory-pubkeys resolved-legacy)))))
 
@@ -318,8 +319,8 @@
           bad-dir (hub-identity/commit-directory-register-outcome (:state unk) {:response {"ok" true "nickname" "alice"}} {:ok? true :status 200 :descriptor {"bad" "sig"}})
           committed-403 (hub-dispatch/commit-pointer-replication-compat state {:response {"ok" true "cid" "abc"}} {:ok? false :status 403 :stage :put-blob})
           sub-st (subnet/init-subnet-instance (core-infra/default-infra-policy {:subnet-id "bitecho.org/lab-01" :owner-pubkey pubkey :allowlist #{}}))
-          r-blob (subnet/reduce-subnet sub-st {:type :put-blob :blob (get-in pub-res [:response "blob"]) :sender pubkey})
-          r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer (get-in pub-res [:response "pointer"]) :sender pubkey})
+          r-blob (subnet/reduce-subnet sub-st {:type :put-blob :blob (hub-common/fx-reply pub-res "blob") :sender pubkey})
+          r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer (hub-common/fx-reply pub-res "pointer") :sender pubkey})
           migrated (hub-ops/migrate-light-state-schema (dissoc state :state-schema-version :events-cursor))
           with-cur (hub-ops/record-events-cursor migrated {:seq 42 :offset 8192})
           plan (hub-storage/plan-pointer-readthrough state "capability-list" {"subnet_id" "bitecho.org/lab-01"})]
@@ -327,18 +328,18 @@
       (is (and (not (contains? issue-m "max_amount")) (not (contains? issue-m "expires_epoch")) (= [7500 888] [(get issue-m2 "cap") (get issue-m2 "expiry_epoch")])))
       (is (= ["dac-01" "transfer" 1000 "dac-01"] [(get spend-m "dac_id") (get spend-m "op") (get spend-m "amount") (get revoke-m "dac_id")]))
       (is (or (= "hello-bitecho" (get put-m "data")) (= "hello-bitecho" (get put-m "text"))))
-      (is (false? (get-in empty-put [:response "ok"])))
-      (is (and (true? (get-in dir-reg [:response "ok"])) (or (seq (:net-envelopes dir-reg)) (seq (:effects dir-reg)))))
+      (is (false? (hub-common/fx-reply empty-put "ok")))
+      (is (and (true? (hub-common/fx-reply dir-reg "ok")) (or (seq (hub-common/fx-envelopes dir-reg)) (seq (:effects dir-reg)))))
       (is (and (= verbs (vec (sort (distinct verbs)))) (= (set verbs) (set (keys (schema/supported-command-specs))))))
-      (is (and (true? (get-in proto-res [:response "ok"])) (= "bitecho.protocols/v1" (get-in proto-res [:response "schema_version"]))
-               (some #{"protocols"} (get-in proto-res [:response "verbs"]))
-               (some #{"spend-dac-issue"} (get-in proto-res [:response "command_specs"]))
-               (= 1 (get-in proto-res [:response "capabilities_count"]))))
-      (is (and (= "protocol-mismatch" (get-in unk [:response "failure_type"]) (get-in bad-dir [:response "failure_type"]))
+      (is (and (true? (hub-common/fx-reply proto-res "ok")) (= "bitecho.protocols/v1" (hub-common/fx-reply proto-res "schema_version"))
+               (some #{"protocols"} (hub-common/fx-reply proto-res "verbs"))
+               (some #{"spend-dac-issue"} (hub-common/fx-reply proto-res "command_specs"))
+               (= 1 (hub-common/fx-reply proto-res "capabilities_count"))))
+      (is (and (= "protocol-mismatch" (hub-common/fx-reply unk "failure_type") (hub-common/fx-reply bad-dir "failure_type"))
                (= 1 (get-in unk [:state :diagnostics :protocol-mismatch]))
                (= 2 (get-in bad-dir [:state :diagnostics :protocol-mismatch]))))
-      (is (and (false? (get-in committed-403 [:response "ok"])) (= "capability-denied" (get-in committed-403 [:response "error"]))
-               (= 403 (get-in committed-403 [:response "http_status"])) (= 1 (get-in committed-403 [:state :diagnostics :capability-denied]))))
+      (is (and (false? (hub-common/fx-reply committed-403 "ok")) (= "capability-denied" (hub-common/fx-reply committed-403 "error"))
+               (= 403 (hub-common/fx-reply committed-403 "http_status")) (= 1 (get-in committed-403 [:state :diagnostics :capability-denied]))))
       (is (and (:applied? r-blob) (:applied? r-ptr)))
       (is (and (= hub-ops/current-state-schema-version (:state-schema-version migrated))
                (= {:seq 0 :offset 0} (:events-cursor migrated)) (= {:seq 42 :offset 8192} (:events-cursor with-cur))))
@@ -381,13 +382,13 @@
           b-ok (exec/eval-puzzle-via-boundary puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env)
           b-deny (exec/eval-puzzle-via-boundary "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))" {} env)
           rel-deny (hub-dispatch/handle-command state {"cmd" "release-intent" "escrow_id" "esc-1" "puzzle_source" "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))" "amount" 100 "receiver" pubkey} privkey)]
-      (is (and (= 64 (count (get-in r-def [:response "behavior_cid"])))
-               (= exec/executor-contract-version (get-in r-def [:response "executor_contract"]))
-               (= b-cid-1 (get-in r-b1 [:response "behavior_cid"])) (= b-cid-2 (get-in r-b2 [:response "behavior_cid"]))
+      (is (and (= 64 (count (hub-common/fx-reply r-def "behavior_cid")))
+               (= exec/executor-contract-version (hub-common/fx-reply r-def "executor_contract"))
+               (= b-cid-1 (hub-common/fx-reply r-b1 "behavior_cid")) (= b-cid-2 (hub-common/fx-reply r-b2 "behavior_cid"))
                (not= b-cid-1 b-cid-2)))
-      (is (and (true? (get-in r-ok [:response "valid"])) (= (puzzle/standard-htlc-cid) (get-in r-ok [:response "behavior_cid"])) (= 1 (get-in (:state r-ok) [:diagnostics :executor-ok]))))
-      (is (and (false? (get-in r-fuel [:response "valid"])) (= "fuel-exhausted" (get-in r-fuel [:response "error"]) (get-in r-fuel [:response "failure_type"]))))
-      (is (and (false? (get-in r-write [:response "valid"])) (= "store-write-denied" (get-in r-write [:response "error"]) (get-in r-write [:response "failure_type"]))))
+      (is (and (true? (hub-common/fx-reply r-ok "valid")) (= (puzzle/standard-htlc-cid) (hub-common/fx-reply r-ok "behavior_cid")) (= 1 (get-in (:state r-ok) [:diagnostics :executor-ok]))))
+      (is (and (false? (hub-common/fx-reply r-fuel "valid")) (= "fuel-exhausted" (hub-common/fx-reply r-fuel "error") (hub-common/fx-reply r-fuel "failure_type"))))
+      (is (and (false? (hub-common/fx-reply r-write "valid")) (= "store-write-denied" (hub-common/fx-reply r-write "error") (hub-common/fx-reply r-write "failure_type"))))
       (is (and (= 3 (count (get-in live-run [:trace :txs]))) (= (:final-state live-run) (:final-state replayed))
                (true? (:ok? replayed)) (true? (:trace-verified? replayed))
                (false? (:ok? tampered)) (false? (:trace-verified? tampered)) (= :tx-trace-tampered (:error tampered) (:failure-type tampered))))
@@ -395,7 +396,7 @@
                (false? (:ok? err-out)) (= :puzzle-eval-error (:error err-out)) (> (:fuel-used err-out) 1)
                (= :behavior-cid-mismatch (:error bad-cid-out)) (= :invalid-fuel-budget (:error bad-bgt-out))))
       (is (and (true? (:valid? b-ok)) (string? (:behavior-cid b-ok)) (false? (:valid? b-deny))
-               (= :store-write-denied (:error b-deny)) (= "store-write-denied" (get-in rel-deny [:response "error"]))))))
+               (= :store-write-denied (:error b-deny)) (= "store-write-denied" (hub-common/fx-reply rel-deny "error"))))))
 
   (testing "Runtime classification, P2P routing, stale-gen close, auto-sync, one-shot/serve planned effects & auto-restore"
     (let [ident (make-node "w6-orch")
@@ -510,7 +511,7 @@
                              node-main/http-post-bytes-detailed! (fn [_ _ _ _ cb] (swap! raw4 inc) (cb {:status 200 :body "ok"}))]
                  (node-main/replicate-published-pointer-async! st4 "capability-publish" auth-pub "https://ns1.bitecho.org" #(reset! cb4 %)))]
          (is (and (false? (:ok? @cb1)) (= 403 (:status @cb1)) (= 1 (get-in @st1 [:diagnostics :capability-publish-legacy-http-fallback]))))
-         (is (and (= 1 @rpc2) (= 0 @raw2) (true? (:ok? @cb2)) (true? (get-in comm2 [:response "replicated"]))))
+         (is (and (= 1 @rpc2) (= 0 @raw2) (true? (:ok? @cb2)) (true? (hub-common/fx-reply comm2 "replicated"))))
          (is (and (= 0 @raw3) (false? (:ok? @cb3)) (= 402 (:status @cb3)) (= 1 (get-in @st3 [:diagnostics :remote-pointer-publish-failed]))))
          (is (and (= 2 @raw4) (true? (:ok? @cb4)) (= 1 (get-in @st4 [:diagnostics :capability-publish-legacy-http-fallback]))))))
 

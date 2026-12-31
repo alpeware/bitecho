@@ -1,13 +1,14 @@
 (ns bitecho.dave-pilot-mcp-ux-and-redaction-test
-  (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers] [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.mcp :as mcp]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers] [bitecho.hub.sync :as hub-sync]
+               [bitecho.light-node.mcp :as mcp]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (defn- make-test-state []
   (let [st (hub-pers/init-light-state
@@ -40,7 +41,7 @@
                                    mseqs)
                         st (assoc (make-test-state) :broadcast-inbox bcasts :inbox msgs)
                         out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" cutoff "peek" peek?} nil)
-                        resp (:response out)
+                        resp (hub-common/fx-reply out)
                         ret-b (get resp "broadcasts")
                         ret-m (get resp "messages")
                         rem-b (:broadcast-inbox (:state out))
@@ -66,8 +67,8 @@
     (let [st (make-test-state)]
       (doseq [bad ["not-a-num" -5 ""]]
         (let [out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" bad} nil)]
-          (is (false? (get-in out [:response "ok"])))
-          (is (= "invalid-since-seq" (get-in out [:response "error"])))
+          (is (false? (hub-common/fx-reply out "ok")))
+          (is (= "invalid-since-seq" (hub-common/fx-reply out "error")))
           (is (= 1 (get-in out [:state :diagnostics :inbox-invalid-since-seq]))))))))
 
 (deftest faucet-spend-dac-surfacing-in-status-test
@@ -87,7 +88,7 @@
                                             "secret_proof" "must-not-leak"}}})
           st1 (:state committed)
           status-out (hub-dispatch/handle-command st1 {"cmd" "status"} nil)
-          resp (:response status-out)
+          resp (hub-common/fx-reply status-out)
           dacs (get resp "faucet_spend_dacs")]
       (is (= 1 (get resp "faucet_spend_dac_count")))
       (is (= 1 (count dacs)))

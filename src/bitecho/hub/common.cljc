@@ -836,25 +836,45 @@
             (seq stdout) (into (map stdout-fx stdout))
             (seq extra) (into (remove nil? extra)))]))
 
+(defn- ->fx
+  [x]
+  (cond
+    (map? x) (or (:effects x) [])
+    (and (vector? x) (= 2 (count x)) (map? (first x)) (sequential? (second x))) (second x)
+    (sequential? x) x
+    :else []))
+
 (defn fx-reply
-  "Extracts the reply payload from canonical `:fx/emit` (`:channel :reply`) effects."
-  [fx]
-  (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) (or fx [])))
+  "Extracts the reply payload from canonical `:fx/emit` (`:channel :reply`) effects
+   (accepts a canonical `{:state :effects}` map, `[state fx]` tuple, or `fx` seq)."
+  ([fx]
+   (or (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) (->fx fx))
+       (when (map? fx) (:response fx))))
+  ([fx k]
+   (get (fx-reply fx) k)))
 
 (defn fx-envelopes
-  "Extracts outbound net-envelopes from canonical `:fx/send` (`:op :net-envelope`) effects."
+  "Extracts outbound net-envelopes from canonical `:fx/send` (`:op :net-envelope`) effects
+   (accepts a canonical `{:state :effects}` map, `[state fx]` tuple, or `fx` seq)."
   [fx]
-  (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) (or fx [])))
+  (let [envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) (->fx fx))]
+    (if (and (empty? envs) (map? fx) (contains? fx :net-envelopes))
+      (vec (:net-envelopes fx))
+      envs)))
 
 (defn fx-stdout-events
-  "Extracts stdout event maps from canonical `:fx/emit` (`:channel :stdout`, `:op :stdout-event`) effects."
+  "Extracts stdout event maps from canonical `:fx/emit` (`:channel :stdout`, `:op :stdout-event`) effects
+   (accepts a canonical `{:state :effects}` map, `[state fx]` tuple, or `fx` seq)."
   [fx]
-  (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) (or fx [])))
+  (let [evts (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) (->fx fx))]
+    (if (and (empty? evts) (map? fx) (contains? fx :stdout-events))
+      (vec (:stdout-events fx))
+      evts)))
 
 (defn fx-cas-effects
   "Extracts canonical `:fx/cas` effects from `fx`."
   [fx]
-  (filterv #(= :fx/cas (:fx/type %)) (or fx [])))
+  (filterv #(= :fx/cas (:fx/type %)) (->fx fx)))
 
 (defn fx-p2p-dials
   "Extracts P2P dial payloads from canonical `{:fx/type :fx/stream :op :p2p-dial}` effects."
@@ -862,7 +882,7 @@
   (into []
         (keep #(when (and (= :fx/stream (:fx/type %)) (= :p2p-dial (:op %)))
                  (:dial %)))
-        (or fx [])))
+        (->fx fx)))
 
 (defn fx-p2p-close-peer
   "Extracts a P2P peer-close map from canonical `{:fx/type :fx/stream :op :close}` effects."
@@ -876,14 +896,14 @@
                      :session-id (:session-id f)
                      :reason (or (:reason f) "closed")}
               (:generation f) (assoc :generation (:generation f)))))
-        (or fx [])))
+        (->fx fx)))
 
 (defn fx-fanout-intent
   "Extracts a fanout intent from canonical `{:fx/type :fx/send :op :fanout-intent}` effects."
   [fx]
   (some #(when (and (= :fx/send (:fx/type %)) (= :fanout-intent (:op %)))
            (:intent %))
-        (or fx [])))
+        (->fx fx)))
 
 (defn defense-fx
   "Builds a canonical `:fx/emit` defense-decision metadata effect."
@@ -935,39 +955,40 @@
       (and pub-meta (nil? (:publish-intent res)))
       (merge (dissoc pub-meta :fx/type :channel :op)))))
 
-(defn native->compat
-  "Projects a native `[state fx]` hub result onto a legacy compat map
-   `{:state :response :net-envelopes :stdout-events}` (plus optional `:effects` and canonical
-   extra projections) for pre-Wave-4 light-shell boundaries."
-  [res]
-  (if (and (vector? res) (= 2 (count res)))
-    (let [[st fx] res
-          fx-vec (vec (or fx []))
-          resp (fx-reply fx-vec)
-          envs (fx-envelopes fx-vec)
-          evts (fx-stdout-events fx-vec)
-          effs (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
-                                  (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
-                        fx-vec)]
-      (project-canonical-fx-extras
-       (cond-> {:state st :net-envelopes envs :stdout-events evts}
-         (some? resp) (assoc :response resp)
-         (seq effs) (assoc :effects effs))
-       fx-vec))
-    res))
+(defn fx-extras
+  "Extracts non-reply/stdout/net-envelope effects from a canonical result or `fx` seq."
+  [fx]
+  (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
+                     (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
+           (->fx fx)))
 
-(defn compat-fx
-  "Shorthand for `(native->compat (hub-fx st opts))`."
-  [st opts]
-  (native->compat (hub-fx st opts)))
+(defn fx-res
+  "Normalizes a native `[state fx]` tuple (or `st` + `hub-fx` opts) into a canonical
+   `{:state st :effects fx}` map (preserving canonical non-legacy metadata projections)."
+  ([res]
+   (if (and (vector? res) (= 2 (count res)))
+     (let [[st fx] res
+           fx-vec (vec (or fx []))]
+       (project-canonical-fx-extras {:state st :effects fx-vec} fx-vec))
+     res))
+  ([st opts]
+   (fx-res (hub-fx st opts))))
 
-(defn update-compat
-  "Updates a compat result map `res` with `st` and field overrides in `opts`."
-  [res st opts]
-  (merge res
-         (compat-fx st (merge {:reply (:response res) :envelopes (:net-envelopes res)
-                               :stdout (:stdout-events res) :extra (:effects res)}
-                              opts))))
+(defn update-fx-res
+  "Updates a canonical `{:state :effects}` result with `st` and optional `:reply`/`:envelopes`/`:stdout`/`:extra`."
+  [res st {:keys [reply envelopes stdout extra]}]
+  (let [fx0 (vec (or (:effects res) []))
+        fx1 (if (some? reply)
+              (conj (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) fx0) (reply-fx reply))
+              fx0)
+        fx2 (if (some? envelopes)
+              (into (filterv #(not (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))) fx1) (map send-fx envelopes))
+              fx1)
+        fx3 (if (some? stdout)
+              (into (filterv #(not (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %)))) fx2) (map stdout-fx stdout))
+              fx2)
+        fx4 (if (seq extra) (into fx3 (remove nil? extra)) fx3)]
+    (project-canonical-fx-extras (assoc res :state st :effects fx4) fx4)))
 
 (defn finalize-native-hub-step
   "Finalizes a native `[st1 fx]` hub step: normalizes `:fx/diagnose` `:code`, appends

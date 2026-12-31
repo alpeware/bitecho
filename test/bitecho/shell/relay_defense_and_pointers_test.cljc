@@ -331,7 +331,7 @@
                                                               {:raw-bytes-len 256
                                                                :transport-ip "198.51.100.40"
                                                                :now-ms 9000})]
-      (is (empty? (:net-envelopes res)))
+      (is (empty? (hub-common/fx-envelopes res)))
       (is (pos? (long (get-in res [:state :diagnostics :p2p-relay-defense-rejected] 0)))))))
 
 (deftest ban-expiry-and-concurrent-flood-model-test
@@ -446,9 +446,9 @@
           ;; Forwarded hop-count=1 frame addressed to ANOTHER peer -> MUST NOT forward a 2nd hop (F2)
           hop1-fwd-msg (make-signed-hub-relay-msg auth-kp target-hex {:hop-count 1})
           res-hop1-fwd (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state res-auth) hop1-fwd-msg (:private hub-kp) nil)]
-      (is (= 1 (count (:net-envelopes res-auth))) "Open-session peer >16 KiB frame MUST be allowed & forwarded")
-      (is (= 1 (:hop-count (first (:net-envelopes res-auth)))))
-      (is (empty? (:net-envelopes res-hop1-fwd)) "hop-count=1 MUST NOT be forwarded a 2nd hop (Axiom F2)")
+      (is (= 1 (count (hub-common/fx-envelopes res-auth))) "Open-session peer >16 KiB frame MUST be allowed & forwarded")
+      (is (= 1 (:hop-count (first (hub-common/fx-envelopes res-auth)))))
+      (is (empty? (hub-common/fx-envelopes res-hop1-fwd)) "hop-count=1 MUST NOT be forwarded a 2nd hop (Axiom F2)")
       (is (= :relay-loop-or-ttl (get-in res-hop1-fwd [:defense-decision :reason])))))
 
   (testing "Axiom F3: handle-wire-p2p-link-bind enforces defense strikes & ban on forged link-bind frames"
@@ -498,8 +498,8 @@
           r-legit (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-atk) legit-msg (:private hub-kp) nil)
           ;; Axiom N3: hop-count=1 addressed to self MUST be allowed for local delivery (not rejected!)
           r-self (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-legit) hop1-self-msg (:private hub-kp) nil)]
-      (is (empty? (:net-envelopes r-atk)))
-      (is (= 1 (count (:net-envelopes r-legit))) "Legit peer MUST NOT be throttled by attacker's oversize frame")
+      (is (empty? (hub-common/fx-envelopes r-atk)))
+      (is (= 1 (count (hub-common/fx-envelopes r-legit))) "Legit peer MUST NOT be throttled by attacker's oversize frame")
       (is (= :allow (get-in r-self [:defense-decision :action])) "hop-count=1 to self MUST be allowed for local delivery"))))
 
 ;; =============================================================================
@@ -944,18 +944,18 @@
                              "intent_id" "esc-d65"
                              "solution" {"preimage" secret}}
                             (:private payer-kp))]
-                  (and (true? (get-in lock-res [:response "ok"]))
-                       (false? (get-in r-wrong [:response "ok"]))
-                       (empty? (:net-envelopes r-wrong))
+                  (and (true? (hub-common/fx-reply lock-res "ok"))
+                       (false? (hub-common/fx-reply r-wrong "ok"))
+                       (empty? (hub-common/fx-envelopes r-wrong))
                        (= 1 (long (get-in r-wrong [:state :diagnostics :release-intent-preeval-rejected] 0)))
-                       (false? (get-in r-missing [:response "ok"]))
-                       (empty? (:net-envelopes r-missing))
+                       (false? (hub-common/fx-reply r-missing "ok"))
+                       (empty? (hub-common/fx-envelopes r-missing))
                        (= 1 (long (get-in r-missing [:state :diagnostics :release-intent-preeval-rejected] 0)))
-                       (false? (get-in r-remote-bad [:response "ok"]))
-                       (empty? (:net-envelopes r-remote-bad))
+                       (false? (hub-common/fx-reply r-remote-bad "ok"))
+                       (empty? (hub-common/fx-envelopes r-remote-bad))
                        (= 1 (long (get-in r-remote-bad [:state :diagnostics :release-intent-preeval-rejected] 0)))
-                       (true? (get-in r-ok [:response "ok"]))
-                       (= 1 (count (:net-envelopes r-ok)))))))
+                       (true? (hub-common/fx-reply r-ok "ok"))
+                       (= 1 (count (hub-common/fx-envelopes r-ok)))))))
 
 (defspec ^{:doc "D4: spend-dac-issue/list/spend/revoke enforce real BIP-031 :allowed-ops, cap, and revocation invariants fail-closed."}
   prop-d4-spend-dac-ctl-lifecycle-invariants 25
@@ -1039,18 +1039,18 @@
                                    "burn_fee" 1
                                    "nonce" "n-post-rev"}
                                   (:private issuer-kp))]
-                  (and (true? (get-in r-iss [:response "ok"]))
-                       (= 730 (long (get-in r-iss [:response "expiry_epoch"] 0)))
-                       (true? (get-in r-list [:response "ok"]))
-                       (= 1 (long (get-in r-list [:response "count"] 0)))
-                       (false? (get-in r-disallowed [:response "ok"]))
-                       (= "spend-dac-op-not-permitted" (get-in r-disallowed [:response "error"]))
-                       (true? (get-in r-ok [:response "ok"]))
-                       (false? (get-in r-over [:response "ok"]))
-                       (= "allowance-cap-exceeded" (get-in r-over [:response "error"]))
-                       (true? (get-in r-rev [:response "ok"]))
-                       (false? (get-in r-post-rev [:response "ok"]))
-                       (= "allowance-revoked" (get-in r-post-rev [:response "error"]))))))
+                  (and (true? (hub-common/fx-reply r-iss "ok"))
+                       (= 730 (long (or (hub-common/fx-reply r-iss "expiry_epoch") 0)))
+                       (true? (hub-common/fx-reply r-list "ok"))
+                       (= 1 (long (or (hub-common/fx-reply r-list "count") 0)))
+                       (false? (hub-common/fx-reply r-disallowed "ok"))
+                       (= "spend-dac-op-not-permitted" (hub-common/fx-reply r-disallowed "error"))
+                       (true? (hub-common/fx-reply r-ok "ok"))
+                       (false? (hub-common/fx-reply r-over "ok"))
+                       (= "allowance-cap-exceeded" (hub-common/fx-reply r-over "error"))
+                       (true? (hub-common/fx-reply r-rev "ok"))
+                       (false? (hub-common/fx-reply r-post-rev "ok"))
+                       (= "allowance-revoked" (hub-common/fx-reply r-post-rev "error"))))))
 
 (deftest d4-vault-status-and-faucet-defaults-test
   (testing "vault-status inspects real bitecho.circles.vault state and verifies 7-bucket conservation"
@@ -1088,7 +1088,7 @@
           st (-> (hub-pers/init-light-state {:pubkey-hex root-pk} {:subnet-id "devnet.bitecho.org"})
                  (assoc :epoch 5 :vault-state (:state r-v)))
           res (hub-dispatch/handle-command st {"cmd" "vault-status"} (:private root-kp))
-          resp (:response res)]
+          resp (hub-common/fx-reply res)]
       (is (true? (get resp "ok")))
       (is (= 1 (get resp "vaults_count")))
       (is (true? (get resp "conservation_ok")))
@@ -1105,7 +1105,7 @@
                                             "dac_id" "sdac-default"
                                             "holder" (env2-h/kp->pk-hex holder-kp)}
                                            (:private issuer-kp))
-          resp (:response res)]
+          resp (hub-common/fx-reply res)]
       (is (true? (get resp "ok")))
       (is (= 1000000 (get resp "cap")))
       (is (= 820 (get resp "expiry_epoch"))))))
@@ -1169,7 +1169,7 @@
                                    st-bob0 :anchor (:subnet plan0) (:path plan0) (:pointer pub-art) (:blob-bytes pub-art))
                            plan1 (hub-storage/plan-pointer-readthrough (:state ok-hyd) "verify-subnet-anchor" cmd-verify)
                            verify-res (hub-dispatch/handle-command (:state ok-hyd) cmd-verify (:priv bob))]
-                       (and (true? (get-in anchor-res [:response "ok"]))
+                       (and (true? (hub-common/fx-reply anchor-res "ok"))
                             (map? pub-art)
                             (= parent-sid (:subnet pub-art))
                             (= (str "anchor/" child-sid) (:path pub-art))
@@ -1185,8 +1185,8 @@
                             (= :fx/diagnose (get-in bad-sub-hyd [:diagnose :fx/type]))
                             (true? (:ok? ok-hyd))
                             (false? (:needed? plan1))
-                            (true? (get-in verify-res [:response "ok"]))
-                            (true? (get-in verify-res [:response "verified"])))))))))
+                            (true? (hub-common/fx-reply verify-res "ok"))
+                            (true? (hub-common/fx-reply verify-res "verified")))))))))
 
 (deftest prop-d2-capability-publish-plan-hydrate-resolve-roundtrip
   (testing "late-joining peer plans (by authority/provider/petname), hydrates fail-closed, and resolves/lists another peer's capability"
@@ -1231,7 +1231,7 @@
                            plan1 (hub-storage/plan-pointer-readthrough (:state ok-hyd) "capability-resolve" cmd-by-provider)
                            res-prov (hub-dispatch/handle-command (:state ok-hyd) cmd-by-provider (:priv bob))
                            res-list (hub-dispatch/handle-command (:state ok-hyd) {"cmd" "capability-list" "subnet_id" subnet} (:priv bob))]
-                       (and (true? (get-in pub-res [:response "ok"]))
+                       (and (true? (hub-common/fx-reply pub-res "ok"))
                             (map? pub-art)
                             (= subnet (:subnet pub-art))
                             (some? (:blob-bytes pub-art))
@@ -1244,10 +1244,10 @@
                             (= st-bob0 (:state bad-hyd))
                             (true? (:ok? ok-hyd))
                             (false? (:needed? plan1))
-                            (true? (get-in res-prov [:response "ok"]))
-                            (= cap-id (get-in res-prov [:response "descriptor" "capability_id"]))
-                            (= (:pubkey alice) (get-in res-prov [:response "descriptor" "provider"]))
-                            (= 1 (get-in res-list [:response "count"])))))))))
+                            (true? (hub-common/fx-reply res-prov "ok"))
+                            (= cap-id (get-in (hub-common/fx-reply res-prov) ["descriptor" "capability_id"]))
+                            (= (:pubkey alice) (get-in (hub-common/fx-reply res-prov) ["descriptor" "provider"]))
+                            (= 1 (hub-common/fx-reply res-list "count")))))))))
 
 ;; =============================================================================
 ;; Graduated from d70_bip033_pr1_persistence_and_resilience_test.cljc
@@ -1751,16 +1751,16 @@
           needed-cids (cache/resolve-read-chain-cids st-persisted "storage-get" {"cmd" "storage-get" "slot" "cfg" "subnet_id" "devnet"})
           _ (is (= 2 (count needed-cids)))
           ;; Inject hydrated chain blobs (simulating Tier-2 disk cache load) and verify exec-storage-get!
-          b0-cid (get-in com0 [:response "cid"])
-          b1-cid (get-in com1 [:response "cid"])
+          b0-cid (hub-common/fx-reply com0 "cid")
+          b1-cid (hub-common/fx-reply com1 "cid")
           st-hyd (-> st-persisted
                      (cache/inject-hydrated-blob b0-cid (get-in st2 [:storage-blobs b0-cid]))
                      (cache/inject-hydrated-blob b1-cid (get-in st2 [:storage-blobs b1-cid])))
           get-res (hub-dispatch/handle-command st-hyd {"cmd" "storage-get" "slot" "cfg" "subnet_id" "devnet"} priv)]
-      (is (true? (get-in get-res [:response "ok"])))
-      (is (= doc2 (get-in get-res [:response "data"])))
+      (is (true? (hub-common/fx-reply get-res "ok")))
+      (is (= doc2 (hub-common/fx-reply get-res "data")))
       ;; normalize-artifact-pointer preserves BIP-035 optional scalar fields cleanly
-      (let [norm-v2 (core-infra/normalize-artifact-pointer (get-in com1 [:response "pointer"]))]
+      (let [norm-v2 (core-infra/normalize-artifact-pointer (hub-common/fx-reply com1 "pointer"))]
         (is (= :delta (:pointer/mode norm-v2)))
         (is (= 1 (:pointer/chain-depth norm-v2)))
         (is (= b0-cid (:pointer/anchor-cid norm-v2))))
@@ -1786,8 +1786,8 @@
           prep-fail (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "err" "mode" "reset" "data" {:x 1} "burn" 0} priv "devnet")
           com-fail (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
       (is (false? (:ok? com-fail)))
-      (is (integer? (get-in com-fail [:response "seq"])))
-      (is (= 1 (get-in com-fail [:response "seq"]))))
+      (is (integer? (hub-common/fx-reply com-fail "seq")))
+      (is (= 1 (hub-common/fx-reply com-fail "seq"))))
 
     ;; H1: Same-CID reset! keeps pin count at 1 without leaking, and delta cycle rejects duplicate CID
     (let [{:keys [priv pub]} (make-kp)
@@ -1920,7 +1920,7 @@
                                                         "data" (assoc base-doc :v 3) "burn" 0}
                                                        priv "devnet")]
         (is (false? (:ok? prep-err)))
-        (is (= "missing-delta-ancestor" (get-in prep-err [:response "error"])))))
+        (is (= "missing-delta-ancestor" (hub-common/fx-reply prep-err "error")))))
 
     ;; M2: >8-entry maps/sets with non-atomic values use fressian/canonical-compare identically across construction order
     (let [entries (for [i (range 16)] [{:id i :tag (str "k" (- 16 i))} {:v i}])

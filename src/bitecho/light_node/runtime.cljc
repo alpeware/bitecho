@@ -123,13 +123,12 @@
                                (map (fn [k] [k (if (contains? st k) (boolean (get st k)) true)])
                                     [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])))))
              stdout-evs (into (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
-                                           (:stdout-events reconciled-res)))
+                                           (hub-common/fx-stdout-events reconciled-res)))
                                     (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout-event (:op %))) (:payload %))
                                           (:effects dac-rec)))
-                              (:stdout-events gen-rec))]
-         (merge (hub-common/compat-fx st {:stdout stdout-evs :extra (:effects gen-rec)})
+                              (hub-common/fx-stdout-events gen-rec))]
+         (merge (hub-common/fx-res st {:stdout stdout-evs :extra (hub-common/fx-extras gen-rec)})
                 {:ok? true
-                 :effects (:effects gen-rec)
                  :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
                  :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res)) (seq (:effects dac-rec)) (schema/kget-some gen-rec :cleared? :recorded?)))}))))))
 
@@ -433,7 +432,7 @@
   "Pure routing decision for `handle-serve-line!` after command execution.
    Returns `{:shuttle-verb? :import-shuttle-verb? :needs-net? :deferred-forward? :has-p2p-env?}`."
   [verb cmd-map res currently-live? has-live-peers?]
-  (let [envs (:net-envelopes res)
+  (let [envs (hub-common/fx-envelopes res)
         has-envs? (boolean (seq envs))
         shuttle-verb? (contains? shuttle-verbs verb)
         import-shuttle-verb? (contains? import-shuttle-verbs verb)
@@ -487,13 +486,13 @@
   [verb res err kind]
   (if (= verb "send")
     (if (= kind :send-failed)
-      (assoc (or (:response res) {"ok" false})
+      (assoc (or (hub-common/fx-reply res) {"ok" false})
              "ok" false
              "queued" true
              "mesh_submitted" false
              "transport_error" err
              "error" err)
-      (assoc (or (:response res) {"ok" true})
+      (assoc (or (hub-common/fx-reply res) {"ok" true})
              "ok" true
              "queued" true
              "transport_error" err))
@@ -774,10 +773,10 @@
         pqc-opts (identity->pqc-cmd-opts identity)
         fail-mode-b! (fn [diag-k err-str & [extra-resp extra-diag]]
                        (let [st' (swap! state-atom fx/record-diag diag-k)]
-                         (on-done (hub-common/native->compat
-                                   (hub-common/hub-fx st'
-                                                      {:reply (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
-                                                       :extra [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]})))))]
+                         (on-done (hub-common/fx-res
+                                   st'
+                                   {:reply (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
+                                    :extra [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]}))))]
     (if-not (:ok? parsed)
       (on-done (hub-dispatch/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
       (let [parsed-q (:q parsed)
@@ -873,7 +872,8 @@
                        (let [res (hub-ops/vcs-fail-response @state-atom err-k detail op-name)]
                          (reset! state-atom (:state res))
                          (on-done (cond-> (dissoc res :ok?)
-                                    (seq extra-resp) (update :response merge extra-resp)))))
+                                    (seq extra-resp)
+                                    (hub-common/update-fx-res (:state res) {:reply (merge (hub-common/fx-reply res) extra-resp)})))))
         prune-if-disk (fn [st]
                         (if state-file
                           (cache/prune-inline-hot-blobs st 0)
@@ -1161,7 +1161,7 @@
                             cmd-res (hub-dispatch/handle-command
                                      hyd-st cmd-map (:privkey-bytes identity)
                                      (identity->pqc-cmd-opts identity))
-                            resp0 (:response cmd-res)
+                            resp0 (hub-common/fx-reply cmd-res)
                             resp1 (if (= op :vcs/fetch)
                                     (assoc resp0
                                            "fetched_blobs" (+ (if (= :fetched source) 1 0) (long (:fetched-blobs e-res)))
@@ -1171,7 +1171,7 @@
                             next-diags (get-in cmd-res [:state :diagnostics])
                             clean-st (prune-if-disk (cond-> st0 next-diags (assoc :diagnostics next-diags)))]
                         (reset! state-atom clean-st)
-                        (on-done (hub-common/update-compat cmd-res clean-st {:reply resp1}))))))))))
+                        (on-done (hub-common/update-fx-res cmd-res clean-st {:reply resp1}))))))))))
 
           :vcs/import
           (if-not (fn? (:walk-import-dir! vcs-io))
@@ -1415,8 +1415,7 @@
                (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
                  [(:state res) (assoc res :effects (vec (:effects res)))])))]
       (when r
-        (when-let [envs (seq (concat (:net-envelopes r)
-                                     (keep #(when (= :fx/send (:fx/type %)) (:envelope %)) (:effects r))))]
+        (when-let [envs (seq (hub-common/fx-envelopes r))]
           (send-routed! envs (:send-fn @conn-atom) p2p-peers-atom ingress-peers-atom state-atom skey))
         (when state-file
           (try (save-state-async! state-file @state-atom)

@@ -1,53 +1,54 @@
 (ns bitecho.economy.cell-cutover-test
   "Canonical Cell cutover, HTLC shadow mirror, 5-ledger deletion, and pre-deletion hardening test suite (graduated from Gates C1b, C2a, C2b2, E)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
-            [bitecho.bridge.htlc :as htlc]
-            [bitecho.browser-cli :as browser-cli]
-            [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
-            [bitecho.core.circle :as circle]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            #?(:clj [bitecho.crypto.key-provider :as kp])
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.economy.treasury :as treasury]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as datalog]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.physics.receipt :as receipt]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.rpc.pipeline :as pipeline]
-            [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.identity :as shell-identity])
-            #?(:clj [bitecho.shell.light-node :as jvm-ln])
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.runtime-adapter :as id-shared]
-            [bitecho.shell.server-shared :as server-shared]
-            [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
-            [bitecho.status.core :as status-core]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.bech32m :as bech32m]
+               [bitecho.bridge.htlc :as htlc]
+               [bitecho.browser-cli :as browser-cli]
+               [bitecho.circles.vault :as vault]
+               [bitecho.config :as config]
+               [bitecho.config.flags :as flags]
+               [bitecho.core.circle :as circle]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               #?(:clj [bitecho.crypto.key-provider :as kp])
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.deploy.core :as deploy]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.cell-shadow :as cell]
+               [bitecho.economy.puzzle :as puzzle]
+               [bitecho.economy.puzzle-ops :as puzzle-ops]
+               [bitecho.economy.treasury :as treasury]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.index.datalog :as datalog]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.physics.receipt :as receipt]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.rpc.pipeline :as pipeline]
+               [bitecho.shell.browser :as browser]
+               #?(:clj [bitecho.shell.identity :as shell-identity])
+               #?(:clj [bitecho.shell.light-node :as jvm-ln])
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [bitecho.shell.runtime-adapter :as id-shared]
+               [bitecho.shell.server-shared :as server-shared]
+               [bitecho.state-machine :as sm]
+               [bitecho.state.root :as state-root]
+               [bitecho.status.core :as status-core]
+               [bitecho.streamlet.core :as streamlet]
+               [bitecho.test-envelope-helpers :as env2-h]
+               #?(:clj [clojure.java.io :as io])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.io File]
                    [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
@@ -524,8 +525,8 @@
           lock-res (hub-dispatch/handle-command (mk-ln alice 10 1000)
                                                 (cli/build-cmd-map "htlc-lock" ["--htlc-id" hid "--receiver" (:principal-id bob) "--amount" "200" "--hashlock" (sha256-lower preimage) "--timelock-epoch" "40"])
                                                 (:privkey-bytes alice) (mk-opts alice))
-          lock-env (first (:net-envelopes lock-res))
-          _ (is (true? (get-in lock-res [:response "ok"])))
+          lock-env (first (hub-common/fx-envelopes lock-res))
+          _ (is (true? (hub-common/fx-reply lock-res "ok")))
           _ (is (= :htlc-lock (get-in lock-env [:event :type])))
           lock-unwrapped (wrap-u (:event lock-env) alice (mk-signer alice) 10)
           _ (is (= 2 (:envelope-version lock-unwrapped)))
@@ -547,12 +548,12 @@
             claim-res (hub-dispatch/handle-command (mk-ln bob 11 500)
                                                    (cli/build-cmd-map "htlc-claim" ["--htlc-id" hid "--preimage" (basalt/bytes->hex preimage)])
                                                    (:privkey-bytes bob) (mk-opts bob))
-            claim-unwrapped (wrap-u (:event (first (:net-envelopes claim-res))) bob (mk-signer bob) 11)
+            claim-unwrapped (wrap-u (:event (first (hub-common/fx-envelopes claim-res))) bob (mk-signer bob) 11)
             sm-direct2 (:state (sm/handle-event (assoc sm-direct1 :epoch 11) claim-unwrapped))
             sz-end (sz-of sm-direct2)]
         (is (= [200 1 true 0 true 2 0 0 1 1 800 700 true 0 0]
                [(get-in sz-mid ["totals_by_origin" "htlc"]) (get sz-mid "active_cells") (get sz-mid "healthy")
-                (get sz-mid "divergence_count") (get-in claim-res [:response "ok"]) (:envelope-version claim-unwrapped)
+                (get sz-mid "divergence_count") (hub-common/fx-reply claim-res "ok") (:envelope-version claim-unwrapped)
                 (get-in sz-end ["totals_by_origin" "htlc"]) (get sz-end "active_cells") (get sz-end "settled_cells")
                 (get sz-end "nullifiers") (get-in sm-direct2 [:ledger (:principal-id alice) :balance])
                 (get-in sm-direct2 [:ledger (:principal-id bob) :balance]) (get sz-end "healthy")
@@ -566,14 +567,14 @@
                                      :mlkem768-seed-bytes (make-bytes-n "ed-v2-eph-kem" 64)})))
             ed-ln (assoc (hub-pers/init-light-state {:pubkey (:pubkey-hex ed-alice)} {:network-uri net-uri})
                          :epoch 20 :chain-epoch 20 :account {:balance 1000 :spendable 1000 :seq 0 :deps []})
-            lock-u (wrap-u (:event (first (:net-envelopes (hub-dispatch/handle-command
-                                                           ed-ln (cli/build-cmd-map "htlc-lock" ["--htlc-id" "htlc-ed-v2-1" "--receiver" (:pubkey-hex ed-bob) "--amount" "200" "--hashlock" (sha256-lower (make-bytes-n "ed-v2-ref-pre" 32)) "--timelock-epoch" "25"])
-                                                           (:privkey-bytes ed-alice)))))
+            lock-u (wrap-u (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command
+                                                                    ed-ln (cli/build-cmd-map "htlc-lock" ["--htlc-id" "htlc-ed-v2-1" "--receiver" (:pubkey-hex ed-bob) "--amount" "200" "--hashlock" (sha256-lower (make-bytes-n "ed-v2-ref-pre" 32)) "--timelock-epoch" "25"])
+                                                                    (:privkey-bytes ed-alice)))))
                            ed-alice eph-signer nil)
-            ref-u (wrap-u (:event (first (:net-envelopes (hub-dispatch/handle-command
-                                                          (assoc ed-ln :epoch 25 :chain-epoch 25)
-                                                          (cli/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
-                                                          (:privkey-bytes ed-alice)))))
+            ref-u (wrap-u (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command
+                                                                   (assoc ed-ln :epoch 25 :chain-epoch 25)
+                                                                   (cli/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
+                                                                   (:privkey-bytes ed-alice)))))
                           ed-alice eph-signer nil)
             sm1 (:state (sm/handle-event (make-shadow-sm-state {(:pubkey-hex ed-alice) (account/map->AccountState {:balance 1000 :seq 0 :deps []})
                                                                 (:pubkey-hex ed-bob) (account/map->AccountState {:balance 0 :seq 0 :deps []})}

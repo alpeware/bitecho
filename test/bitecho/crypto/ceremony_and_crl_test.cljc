@@ -1,53 +1,54 @@
 (ns bitecho.crypto.ceremony-and-crl-test
   "Canonical PQC key ceremony, ML-DSA-65 fleet rollout, deploy quorum CRL floor, and principal proof test suite (graduated from Windows 1 & 2)."
-  (:require [bitecho.basalt.core :as basalt]
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
-            [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.faucet :as faucet]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.crypto.sealed :as sealed]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.federation :as hub-fed]
-            [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.session :as hub-session]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.shell.bootstrap-codec :as bootstrap-codec]
-            [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.discovery :as discovery])
-            #?(:cljs [bitecho.shell.server-shared :as server-shared])
-            [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
-            [bitecho.storage.chunk-constants :as cc]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               #?(:cljs [bitecho.browser-main :as browser-main])
+               [bitecho.circles.vault :as vault]
+               [bitecho.config :as config]
+               [bitecho.config.flags :as flags]
+               [bitecho.core.circle :as circle]
+               [bitecho.core.data :as data]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.protocol.faucet :as faucet]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.key-provider :as kp]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.crypto.sealed :as sealed]
+               [bitecho.deploy.core :as deploy]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.cell-shadow :as cell-shadow]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.federation :as hub-fed]
+               [bitecho.hub.identity :as hub-identity]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.session :as hub-session]
+               [bitecho.light-node.args :as light-args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.shell.bootstrap-codec :as bootstrap-codec]
+               [bitecho.shell.browser :as browser]
+               #?(:clj [bitecho.shell.discovery :as discovery])
+               #?(:cljs [bitecho.shell.server-shared :as server-shared])
+               [bitecho.state-machine :as sm]
+               [bitecho.state.root :as state-root]
+               [bitecho.status.core :as status-core]
+               [bitecho.storage.app-release :as app-release]
+               [bitecho.storage.chunk-constants :as cc]
+               [bitecho.streamlet.core :as streamlet]
+               [bitecho.test-envelope-helpers :as env2-h]
+               #?(:clj [clojure.edn :as edn]
+                  :cljs [cljs.reader :as edn])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Graduated from window1_ceremony_prep_test.cljc
@@ -208,8 +209,8 @@
                                             "session_id" "sess-classical"
                                             "text" "must-not-seal-classical"}
                                            (:private kp))]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "pqc-suite-required" (get-in res [:response "error"])))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "pqc-suite-required" (hub-common/fx-reply res "error")))
       (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))))
 
   (testing "Lumen H2: direct offer accept fails closed when :require-pqc? true and offer is classical-only"
@@ -231,8 +232,8 @@
                                            {"cmd" "accept"
                                             "session_id" "sess-cls"}
                                            (:private kp))]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "pqc-suite-required" (get-in res [:response "error"])))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "pqc-suite-required" (hub-common/fx-reply res "error")))
       (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))
       (is (some #(= :pqc-suite-required (:reason %)) (:effects res))))))
 
@@ -334,14 +335,14 @@
           st-a (:state (light-rt/hydrate-startup-state stale-a {:pubkey-hex pub-a} {} {:require-pqc? true}))
           st-b (:state (light-rt/hydrate-startup-state stale-b {:pubkey-hex pub-b} {} {:require-pqc? true}))
           offer-res (hub-dispatch/handle-command st-a {"cmd" "offer" "to" pub-b} (:private kp-a))
-          gossip-env (second (:net-envelopes offer-res))
+          gossip-env (second (hub-common/fx-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
           wire-msg {:type :receive-gossip
                     :subnet-id (get-in gossip-env [:event :subnet-id])
                     :message (get-in gossip-env [:event :message])}
           recv-res (hub-dispatch/handle-wire-payload st-b wire-msg (:private kp-b))
-          sid (get-in offer-res [:response "session_id"])]
-      (is (true? (get-in offer-res [:response "ok"])))
+          sid (hub-common/fx-reply offer-res "session_id")]
+      (is (true? (hub-common/fx-reply offer-res "ok")))
       (is (every? sealed/hybrid-suite? (:crypto-suites inner-msg)))
       (is (string? (:caller-mlkem-ek inner-msg)))
       (is (contains? (get-in recv-res [:state :pending-offers]) sid))))
@@ -357,12 +358,12 @@
           st-strict (assoc (hub-pers/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org" :require-pqc? true})
                            :epoch 240100 :epoch-initialized? true :balance 100000)
           offer-res (hub-dispatch/handle-command st-cls {"cmd" "offer" "to" pub-b} (:private kp-a))
-          gossip-env (second (:net-envelopes offer-res))
+          gossip-env (second (hub-common/fx-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-          recv-res (env2-h/native->compat (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b)))]
-      (is (empty? (get-in recv-res [:state :pending-offers])))
-      (is (= 1 (get-in recv-res [:state :diagnostics :pqc-suite-required-rejected])))
-      (is (some #(= :pqc-suite-required (:reason %)) (:effects recv-res))))))
+          [recv-st recv-fx] (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b))]
+      (is (empty? (:pending-offers recv-st)))
+      (is (= 1 (get-in recv-st [:diagnostics :pqc-suite-required-rejected])))
+      (is (some #(= :pqc-suite-required (:reason %)) recv-fx)))))
 
 #?(:cljs
    (deftest test-full-node-parse-window1-pqc-cli-flags-m1

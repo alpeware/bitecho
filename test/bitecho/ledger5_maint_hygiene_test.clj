@@ -5,22 +5,23 @@
    3. MAINT-VERIFY-POINTER-DIAGNOSE: explicit verify-pointer :diagnose counters in data/apply-pointer & light_node/core/exec-artifact-get.
    4. MAINT-PARSER-BIPS-INVENTORY: parser-backed docs/bips/INDEX.md row verification (catches swapped/cross-row CIDs).
    5. MAINT-CAPABILITY-LIST-TRUNCATION: capability-list read-through 32-entry cap surfaces :capability-list-readthrough-truncated."
-  (:require [bitecho.config :as config]
-            [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.fressian :as fressian]
-            [bitecho.governance.integrity :as integrity]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.shell.infra :as shell-infra]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.config :as config]
+               [bitecho.core.data :as data]
+               [bitecho.core.infra :as core-infra]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.fressian :as fressian]
+               [bitecho.governance.integrity :as integrity]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.economy :as hub-econ]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.shell.infra :as shell-infra]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (def ^:private gen-hex-char
   (gen/elements (vec "0123456789abcdef")))
@@ -128,9 +129,9 @@
                        (= :invalid-pointer-signature (:error d-res))
                        (= 1 (get-in d-res [:state :diagnostics :rejected-pointers] 0))
                        (some #(= :fx/diagnose (:fx/type %)) (:effects d-res))
-                       (false? (get-in g-res [:response "ok"]))
-                       (= "invalid-pointer" (get-in g-res [:response "error"]))
-                       (= "pointer-verify-failed" (get-in g-res [:response "diagnose" "reason"]))
+                       (false? (hub-common/fx-reply g-res "ok"))
+                       (= "invalid-pointer" (hub-common/fx-reply g-res "error"))
+                       (= "pointer-verify-failed" (get-in (hub-common/fx-reply g-res) ["diagnose" "reason"]))
                        (pos? (long (get-in g-res [:state :diagnostics :rejected-pointers] 0)))
                        (pos? (long (get-in g-res [:state :diagnostics :artifact-get-pointer-invalid] 0)))))))
 

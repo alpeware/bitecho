@@ -630,16 +630,16 @@
   [state cmd-map]
   (let [fail! (fn [err detail]
                 (let [st' (common/bump-diag state :faucet-claim-invalid-request)]
-                  (assoc (common/native->compat
-                          (common/hub-fx st'
-                                         {:reply {"ok" false
-                                                  "cmd" "faucet-claim"
-                                                  "claimed" false
-                                                  "error" err
-                                                  "detail" detail}
-                                          :extra [{:fx/type :fx/diagnose
-                                                   :reason :faucet-claim-invalid-request
-                                                   :detail detail}]}))
+                  (assoc (common/fx-res
+                          st'
+                          {:reply {"ok" false
+                                   "cmd" "faucet-claim"
+                                   "claimed" false
+                                   "error" err
+                                   "detail" detail}
+                           :extra [{:fx/type :fx/diagnose
+                                    :reason :faucet-claim-invalid-request
+                                    :detail detail}]})
                          :ok? false)))
         faucet-base (normalize-faucet-base-url (schema/kget cmd-map "faucet_url" "faucet-url" :faucet-url))
         raw-invite (schema/kget cmd-map "invite_code" "invite-code" :invite-code)
@@ -660,22 +660,21 @@
       (fail! "missing-holder-pubkey" "local-node-identity-pubkey-missing")
 
       :else
-      (merge (common/native->compat
-              (common/hub-fx state
-                             {:reply {"ok" true
-                                      "cmd" "faucet-claim"
-                                      "prepared" true
-                                      "faucet_url" faucet-base
-                                      "network_uri" net-uri
-                                      "holder_pubkey" holder-pk}}))
+      (merge (common/fx-res
+              state
+              {:reply {"ok" true
+                       "cmd" "faucet-claim"
+                       "prepared" true
+                       "faucet_url" faucet-base
+                       "network_uri" net-uri
+                       "holder_pubkey" holder-pk}})
              {:ok? true
               :faucet-url faucet-base
               :challenge-url (str faucet-base "/faucet/v1/challenge")
               :spend-dac-url (str faucet-base "/faucet/v1/spend-dac")
               :network-uri net-uri
               :invite-code invite-code
-              :holder-pubkey holder-pk
-              :effects []}))))
+              :holder-pubkey holder-pk}))))
 
 (defn commit-faucet-claim-outcome
   "Pure Sans-IO post-HTTP outcome reducer for `faucet-claim` (BIP-038 onboarding DX).
@@ -691,21 +690,21 @@
                          (when parsed (get parsed "error"))
                          "faucet-claim-failed"))
             st' (common/bump-diag state :faucet-claim-failed)]
-        (common/native->compat
-         (common/hub-fx st'
-                        {:reply (cond-> {"ok" false
-                                         "cmd" "faucet-claim"
-                                         "claimed" false
-                                         "error" err
-                                         "faucet_url" (:faucet-url prep)
-                                         "network_uri" (:network-uri prep)}
-                                  status (assoc "http_status" status)
-                                  stage (assoc "stage" (name stage)))
-                         :extra [{:fx/type :fx/diagnose
-                                  :reason :faucet-claim-failed
-                                  :stage stage
-                                  :status status
-                                  :detail err}]})))
+        (common/fx-res
+         st'
+         {:reply (cond-> {"ok" false
+                          "cmd" "faucet-claim"
+                          "claimed" false
+                          "error" err
+                          "faucet_url" (:faucet-url prep)
+                          "network_uri" (:network-uri prep)}
+                   status (assoc "http_status" status)
+                   stage (assoc "stage" (name stage)))
+          :extra [{:fx/type :fx/diagnose
+                   :reason :faucet-claim-failed
+                   :stage stage
+                   :status status
+                   :detail err}]}))
       (let [dac-id (or (get parsed "dac_id") (get-in parsed ["spend_dac" "dac_id"]))
             vault-id (or (get parsed "vault_id") (get-in parsed ["spend_dac" "vault_id"]))
             cap-val (or (get parsed "cap") (get parsed "cap_ech") (get-in parsed ["spend_dac" "cap"]))
@@ -720,22 +719,21 @@
                                      :faucet-url (:faucet-url prep)}
                               (map? spend-dac-map) (assoc :spend-dac spend-dac-map)))
                   state)]
-        (assoc (common/native->compat
-                (common/hub-fx st'
-                               {:reply (cond-> {"ok" true
-                                                "cmd" "faucet-claim"
-                                                "claimed" true
-                                                "faucet_url" (:faucet-url prep)
-                                                "network_uri" (:network-uri prep)
-                                                "holder_pubkey" (:holder-pubkey prep)}
-                                         status (assoc "http_status" status)
-                                         dac-id (assoc "dac_id" dac-id)
-                                         vault-id (assoc "vault_id" vault-id)
-                                         (some? cap-val) (assoc "cap" cap-val)
-                                         (contains? parsed "consensus_submitted")
-                                         (assoc "consensus_submitted" (boolean (get parsed "consensus_submitted")))
-                                         (map? spend-dac-map) (assoc "spend_dac" spend-dac-map))}))
-               :effects [])))))
+        (common/fx-res
+         st'
+         {:reply (cond-> {"ok" true
+                          "cmd" "faucet-claim"
+                          "claimed" true
+                          "faucet_url" (:faucet-url prep)
+                          "network_uri" (:network-uri prep)
+                          "holder_pubkey" (:holder-pubkey prep)}
+                   status (assoc "http_status" status)
+                   dac-id (assoc "dac_id" dac-id)
+                   vault-id (assoc "vault_id" vault-id)
+                   (some? cap-val) (assoc "cap" cap-val)
+                   (contains? parsed "consensus_submitted")
+                   (assoc "consensus_submitted" (boolean (get parsed "consensus_submitted")))
+                   (map? spend-dac-map) (assoc "spend_dac" spend-dac-map))})))))
 
 ;; =============================================================================
 ;; 3. Governance BIP & Classic / Generalized Bounty Reducers
@@ -1979,13 +1977,11 @@
 
           :hub.sync/prepare-faucet-claim
           (let [r (dissoc (prepare-faucet-claim st0 cmd-with-ts) :privkey-bytes)]
-            (common/hub-ok (or (:state r) st0)
-                           (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))
-                           (fx/normalize-effects (:effects r))))
+            [(or (:state r) st0) (fx/normalize-effects (:effects r))])
 
           :hub.sync/commit-faucet-claim
           (let [r (commit-faucet-claim-outcome st0 (:prep event) (:outcome event))]
-            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))
+            [(:state r) (fx/normalize-effects (:effects r))])
 
           :hub.sync/exec-bip-submit
           (exec-bip-submit st0 cmd-with-ts priv sub-id)

@@ -674,7 +674,7 @@
                        (and (vector? retrans) (= 2 (count retrans)))
                        [(first retrans) (common/fx-envelopes (second retrans))]
                        (map? retrans)
-                       [(:state retrans) (or (:net-envelopes retrans) [])]
+                       [(:state retrans) (common/fx-envelopes retrans)]
                        :else [base-state []])
                      evt (cond-> {"event" "p2p-connected"
                                   "session_id" session-id
@@ -738,7 +738,7 @@
                           "session_id" session-id
                           "connected" false}
                    error (assoc "error" (str error)))]
-     (:state (exec-p2p-channel-state state cmd-map)))))
+     (first (exec-p2p-channel-state state cmd-map)))))
 
 (defn resolve-subnet-policy-map
   "Resolves the effective subnet policy map for `subnet-id` from state."
@@ -1792,11 +1792,7 @@
                              [state' []])
                    [sub-st sub-fx] (if (and (vector? raw-sub) (= 2 (count raw-sub)))
                                      raw-sub
-                                     (common/hub-fx (:state raw-sub)
-                                                    {:reply (:response raw-sub)
-                                                     :envelopes (:net-envelopes raw-sub)
-                                                     :stdout (:stdout-events raw-sub)
-                                                     :extra (:effects raw-sub)}))]
+                                     [(:state raw-sub) (vec (or (:effects raw-sub) []))])]
                [sub-st (conj (vec sub-fx) (common/defense-fx decision effs))])
              (let [cur-hop (long (or (:hop-count msg) 0))
                    max-hops (defense/effective-max-relay-hops (:policy st-def))]

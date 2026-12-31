@@ -4,23 +4,24 @@
    - Child-Subnet Merkle State-Root Pointer Anchoring into Parent Subnets (`bitecho.core.subnet`).
    - Multi-Subnet Multiplexer Automatic Anchor Propagation & Inclusion Proof Verification (`bitecho.light-node.core`).
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.federation :as hub-fed]
-            [bitecho.hub.persistence :as hub-pers]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            #?(:clj [clojure.test.check.properties :refer [for-all]]
-               :cljs [clojure.test.check.properties :refer-macros [for-all]])))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.data :as data]
+               [bitecho.core.record :as record]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.federation :as hub-fed]
+               [bitecho.hub.persistence :as hub-pers]
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               #?(:clj [clojure.test.check.properties :refer [for-all]]
+                  :cljs [clojure.test.check.properties :refer-macros [for-all]])))
 
 ;; -----------------------------------------------------------------------------
 ;; Generators & Test Helpers
@@ -458,11 +459,11 @@
                   (hub-fed/register-subnet-instance child-sid child-inst))
           ;; Test command 'anchor-subnet' via handle-command on multiplexer
           anc-cmd-res (hub-dispatch/handle-command mux {"cmd" "anchor-subnet" "subnet_id" child-sid} (:private kp-parent))]
-      (is (true? (get-in anc-cmd-res [:response "ok"])) "anchor-subnet command executed successfully")
-      (is (some? (get-in anc-cmd-res [:response "anchor"])) "Response contains anchor")
+      (is (true? (hub-common/fx-reply anc-cmd-res "ok")) "anchor-subnet command executed successfully")
+      (is (some? (hub-common/fx-reply anc-cmd-res "anchor")) "Response contains anchor")
       ;; Test command 'epoch-tick' via handle-command on multiplexer
       (let [tick-cmd-res (hub-dispatch/handle-command (:state anc-cmd-res) {"cmd" "epoch-tick" "subnet_id" child-sid "epoch" 2} (:private kp-parent))]
-        (is (true? (get-in tick-cmd-res [:response "ok"])) "epoch-tick command executed successfully")))))
+        (is (true? (hub-common/fx-reply tick-cmd-res "ok")) "epoch-tick command executed successfully")))))
 
 (deftest test-p2p-self-candidate-filter
   (testing "handle-wire-p2p-answer filters out local candidates so node does not self-dial"
@@ -653,7 +654,7 @@
                                                 {"cmd" "anchor-subnet"
                                                  "subnet_id" child-sid}
                                                 (:private kp))
-          _ (is (true? (get-in anch-res [:response "ok"])) "anchor-subnet baseline succeeds")
+          _ (is (true? (hub-common/fx-reply anch-res "ok")) "anchor-subnet baseline succeeds")
           st1 (:state anch-res)
           ptr (or (get-in st1 [:subnets parent-sid :data :pointers [parent-sid (str "anchor/" child-sid)]])
                   (get-in st1 [:artifact-pointers [parent-sid (str "anchor/" child-sid)]]))
@@ -672,6 +673,6 @@
                                                 "subnet_id" child-sid
                                                 "parent_subnet" parent-sid}
                                                (:private kp))]
-      (is (true? (get-in ver-res [:response "ok"]))
-          (str "verify-subnet-anchor must succeed on {:cid :bytes} local store entry (got: " (:response ver-res) ")"))
-      (is (true? (get-in ver-res [:response "verified"]))))))
+      (is (true? (hub-common/fx-reply ver-res "ok"))
+          (str "verify-subnet-anchor must succeed on {:cid :bytes} local store entry (got: " (hub-common/fx-reply ver-res) ")"))
+      (is (true? (hub-common/fx-reply ver-res "verified"))))))

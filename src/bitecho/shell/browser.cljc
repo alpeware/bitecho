@@ -1661,7 +1661,7 @@
    BIP-028 `state-root/sanitize-state-root-for-persistence` plus allowlist-only structural
    persistence (`allowed-persistence-key?`) at every nesting depth per Rule 4."
   [state]
-  (let [state (if (map? state) (state-root/sanitize-state-root-for-persistence state) state)]
+  (let [state (if (map? state) (state-root/sanitize-state-root-for-persistence (kernel/light-state state)) state)]
     (letfn [(sanitize-val [v]
               (cond
                 (map? v)
@@ -2512,15 +2512,15 @@
         alice-offer-res (hub-dispatch/handle-command alice-st0
                                                      {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
                                                      (:private alice-kp))
-        sid-ab (get-in alice-offer-res [:response "session_id"])
+        sid-ab (get (hub-common/fx-reply alice-offer-res) "session_id")
         [alice-conn1 bob-conn1 bob-st1] (route-net-envelopes alice-conn bob-conn bob-st0 (:private bob-kp)
-                                                             (:net-envelopes alice-offer-res))
+                                                             (hub-common/fx-envelopes alice-offer-res))
         held-pending? (contains? (:pending-offers bob-st1) sid-ab)
         bob-accept-res (hub-dispatch/handle-command bob-st1
                                                     {"cmd" "accept" "session_id" sid-ab}
                                                     (:private bob-kp))
         [bob-conn2 alice-conn2 alice-st2] (route-net-envelopes bob-conn1 alice-conn1 (:state alice-offer-res) (:private alice-kp)
-                                                               (:net-envelopes bob-accept-res))
+                                                               (hub-common/fx-envelopes bob-accept-res))
 
         ;; 4. Alice sends E2E AES-256-GCM sealed message #1 to Bob; Bob decrypts & emits SACK back to Alice
         msg1-text "Browser node Alice greeting to Bob over suite-v1-aes256gcm."
@@ -2528,27 +2528,27 @@
                                                  {"cmd" "send" "session_id" sid-ab "text" msg1-text "burn" 500}
                                                  (:private alice-kp))
         [alice-conn3 bob-conn3 bob-st3] (route-net-envelopes alice-conn2 bob-conn2 (:state bob-accept-res) (:private bob-kp)
-                                                             (:net-envelopes alice-send1))
+                                                             (hub-common/fx-envelopes alice-send1))
 
         ;; 5. Bob becomes backgrounded (:visibility-change "hidden") and Carol opens & sends message #2 to Bob
         [bob-hidden bob-hidden-fx] (transition-conn bob-conn3 {:type :visibility-change :state "hidden"})
         carol-offer-res (hub-dispatch/handle-command carol-st0
                                                      {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
                                                      (:private carol-kp))
-        sid-cb (get-in carol-offer-res [:response "session_id"])
+        sid-cb (get (hub-common/fx-reply carol-offer-res) "session_id")
         [carol-conn1 bob-conn4 bob-st4] (route-net-envelopes carol-conn bob-hidden bob-st3 (:private bob-kp)
-                                                             (:net-envelopes carol-offer-res))
+                                                             (hub-common/fx-envelopes carol-offer-res))
         bob-accept2-res (hub-dispatch/handle-command bob-st4
                                                      {"cmd" "accept" "session_id" sid-cb}
                                                      (:private bob-kp))
         [bob-conn5 carol-conn2 carol-st2] (route-net-envelopes bob-conn4 carol-conn1 (:state carol-offer-res) (:private carol-kp)
-                                                               (:net-envelopes bob-accept2-res))
+                                                               (hub-common/fx-envelopes bob-accept2-res))
         msg2-text "Browser node Carol message to backgrounded Bob."
         carol-send2 (hub-dispatch/handle-command carol-st2
                                                  {"cmd" "send" "session_id" sid-cb "text" msg2-text "burn" 500}
                                                  (:private carol-kp))
         [_carol-conn3 bob-conn6 bob-st5] (route-net-envelopes carol-conn2 bob-conn5 (:state bob-accept2-res) (:private bob-kp)
-                                                              (:net-envelopes carol-send2))
+                                                              (hub-common/fx-envelopes carol-send2))
 
         ;; 6. Stale-generation callback injection (gen 0 < bob-gen)
         [bob-final stale-effects] (transition-conn bob-conn6 {:type :message :generation 0 :envelope {:type :stale}})
@@ -2896,11 +2896,10 @@
   [state cmd-or-args privkey-bytes]
   (let [{:keys [ok? error verb opts cmd-map]} (cli/parse-cli-command cmd-or-args)
         wrap (fn [st resp extra]
-               (merge (hub-common/native->compat
-                       (hub-common/hub-fx st {:reply resp
-                                              :envelopes (:envelopes extra)
-                                              :stdout (:stdout extra)
-                                              :extra (:effects extra)}))
+               (merge (hub-common/fx-res st {:reply resp
+                                             :envelopes (:envelopes extra)
+                                             :stdout (:stdout extra)
+                                             :extra (:effects extra)})
                       (dissoc extra :envelopes :stdout :effects)))]
     (if-not ok?
       (wrap state {"ok" false "error" (name (or error :invalid-verb))}
@@ -2923,22 +2922,27 @@
               cmd-in (cond-> cmd-map
                        (and (= "storage-put" (get cmd-map "cmd")) (not-any? cmd-map ["nonce" :nonce]))
                        (assoc :nonce (crypto/random-bytes 24)))
-              {:keys [response net-envelopes p2p-dial stdout-events cache-effects effects] :as res}
+              {:keys [p2p-dial cache-effects] :as res}
               (hub-dispatch/handle-command
                liveness-target cmd-in privkey-bytes
-               {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
-                :generation (or (:shell-generation liveness-target) (:shell-generation state)
-                                (kernel/current-generation liveness-target))
-                :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))})
+               (cond-> {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
+                        :generation (or (:shell-generation liveness-target) (:shell-generation state)
+                                        (kernel/current-generation (or (:kernel state) liveness-target)))
+                        :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
+                 (map? (:kernel state)) (assoc :kernel (:kernel state))))
+              response (hub-common/fx-reply res)
               legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
               next-light (if (= "status" verb)
                            (cond-> base-target legacy-cnt (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
                            (:state res))]
-          (wrap (if has-light-state? (assoc state :light-state next-light) next-light)
+          (wrap (if has-light-state?
+                  (cond-> (assoc state :light-state next-light)
+                    (:kernel res) (assoc :kernel (:kernel res)))
+                  next-light)
                 response
                 {:ok? (boolean (get response "ok" true)) :verb verb :cmd (get cmd-map "cmd")
-                 :p2p-dial p2p-dial :envelopes (or net-envelopes []) :stdout (or stdout-events [])
-                 :cache-effects (or cache-effects []) :effects (vec (or effects []))}))))))
+                 :p2p-dial p2p-dial :envelopes (hub-common/fx-envelopes res) :stdout (hub-common/fx-stdout-events res)
+                 :cache-effects (or cache-effects []) :effects (hub-common/fx-extras res)}))))))
 
 (defn- parse-semver-tuple
   [v]
@@ -3796,8 +3800,8 @@
                     (hub-identity/normalize-directory-path parsed-nick))
         norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
         mk (fn [ok? st resp effs]
-             (assoc (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra effs}))
-                    :ok? ok? :effects effs))]
+             (assoc (hub-common/fx-res st {:reply resp :extra effs})
+                    :ok? ok?))]
     (if-not (true? (:ok? outcome))
       (let [st' (fx/record-diag light-state :directory-lookup-http-failed)
             err (or (:error outcome) "directory-entry-not-found")]
@@ -3821,18 +3825,20 @@
                 v-res (hub-dispatch/handle-command light-state verify-cmd nil
                                                    {:ingress :internal
                                                     :generation (or (:shell-generation light-state)
-                                                                    (kernel/current-generation light-state))})]
-            (if (true? (get-in v-res [:response "ok"]))
+                                                                    (kernel/current-generation light-state))})
+                v-resp (hub-common/fx-reply v-res)]
+            (if (true? (get v-resp "ok"))
               (mk true (:state v-res)
-                  (cond-> (assoc (:response v-res) "remote" true "verified" true)
+                  (cond-> (assoc v-resp "remote" true "verified" true)
                     (:url outcome) (assoc "source_url" (:url outcome)))
-                  (vec (:effects v-res)))
+                  (hub-common/fx-extras (:effects v-res)))
               (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
-                  (assoc (or (:response v-res) {})
+                  (assoc v-resp
                          "ok" false
-                         "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
+                         "error" (or (get v-resp "error") "directory-descriptor-invalid")
                          "failure_type" "protocol-mismatch")
-                  (conj (vec (:effects v-res)) {:fx/type :fx/diagnose :reason :directory-lookup-verify-failed})))))))))
+                  (conj (hub-common/fx-extras (:effects v-res))
+                        {:fx/type :fx/diagnose :reason :directory-lookup-verify-failed})))))))))
 
 ;; =============================================================================
 ;; 12. PQC Live ML-DSA-65 Divergence Guard (FOLLOWUP-LUMEN0174-LIVE-KEY-DIVERGENCE-GUARD)
@@ -4890,7 +4896,7 @@
   [curr eff outcome sub iso-ts now-ms default-petnames]
   (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome
            (:light-state curr) eff (assoc (or outcome {}) :now-ms (or (:now-ms outcome) now-ms)))
-        replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (:stdout-events c))
+        replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (hub-common/fx-stdout-events c))
         pnames (or (:petnames curr) (get-in curr [:light-state :petnames]) default-petnames)
         base-hist (vec (or (:chat-history curr) []))
         next-hist (if (seq replayed-bcasts)

@@ -15,7 +15,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.index.datalog :as datalog]
-            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
@@ -1135,41 +1134,41 @@
                :capability-blobs {}
                :diagnostics {}
                :read-index (datalog/init-read-index)}
-          pub-res (env2-h/native->compat
-                   (hub-storage/exec-capability-publish
-                    st0
-                    {"capability_type" "compute/uop-kernel"
-                     "subnet_id" "bitecho.org/dev"
-                     "scope" "public"
-                     "expires_epoch" 4500
-                     "expires_at_ms" 1
-                     "seq" 1}
-                    shared-priv
-                    "bitecho.org/dev"))
-          q-ok (env2-h/native->compat
-                (hub-storage/exec-capability-list
-                 (:state pub-res)
-                 {"mode" "cross-subnet"
-                  "subnet_id" "bitecho.org/dev"
-                  "capability_type" "compute/uop-kernel"
-                  "require_trace_consent" false
-                  "current_epoch" 4100
-                  "now_ms" 9999999999999}))
-          q-exp (env2-h/native->compat
-                 (hub-storage/exec-capability-list
-                  (:state pub-res)
-                  {"mode" "cross-subnet"
-                   "subnet_id" "bitecho.org/dev"
-                   "capability_type" "compute/uop-kernel"
-                   "require_trace_consent" false
-                   "current_epoch" 4500
-                   "now_ms" 1}))]
-      (is (true? (get-in pub-res [:response "ok"])))
-      (is (= 4500 (get-in pub-res [:response "expires_epoch"])))
-      (is (= 1 (get-in q-ok [:response "count"])))
-      (is (= 4500 (get-in q-ok [:response "capabilities" 0 "expires_epoch"])))
-      (is (= 0 (get-in q-exp [:response "count"])))
-      (is (= 1 (get-in q-exp [:response "denied_counts" :capability-expired]))))))
+          [pub-st pub-fx] (hub-storage/exec-capability-publish
+                           st0
+                           {"capability_type" "compute/uop-kernel"
+                            "subnet_id" "bitecho.org/dev"
+                            "scope" "public"
+                            "expires_epoch" 4500
+                            "expires_at_ms" 1
+                            "seq" 1}
+                           shared-priv
+                           "bitecho.org/dev")
+          pub-resp (hub-common/fx-reply pub-fx)
+          q-ok-resp (hub-common/fx-reply
+                     (hub-storage/exec-capability-list
+                      pub-st
+                      {"mode" "cross-subnet"
+                       "subnet_id" "bitecho.org/dev"
+                       "capability_type" "compute/uop-kernel"
+                       "require_trace_consent" false
+                       "current_epoch" 4100
+                       "now_ms" 9999999999999}))
+          q-exp-resp (hub-common/fx-reply
+                      (hub-storage/exec-capability-list
+                       pub-st
+                       {"mode" "cross-subnet"
+                        "subnet_id" "bitecho.org/dev"
+                        "capability_type" "compute/uop-kernel"
+                        "require_trace_consent" false
+                        "current_epoch" 4500
+                        "now_ms" 1}))]
+      (is (true? (get pub-resp "ok")))
+      (is (= 4500 (get pub-resp "expires_epoch")))
+      (is (= 1 (get q-ok-resp "count")))
+      (is (= 4500 (get-in q-ok-resp ["capabilities" 0 "expires_epoch"])))
+      (is (= 0 (get q-exp-resp "count")))
+      (is (= 1 (get-in q-exp-resp ["denied_counts" :capability-expired]))))))
 
 (defspec ^{:doc "Site #6: resolve-faucet-day-bucket is strictly invariant under +/-24h wall-clock drift when epoch is provided (0 fallback diagnostics), and emits counted :faucet-day-bucket-wallclock-fallback when epoch is nil."}
   prop-faucet-day-bucket-epoch-drift-immune-and-rule5-fallback 50

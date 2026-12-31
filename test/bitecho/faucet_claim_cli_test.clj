@@ -5,21 +5,22 @@
    - CLI parsing, desugaring (`ctl`), and flag inventory registration (`--faucet-url`, `--invite-code`) (Rule 6)
    - Pure `hub-sync/prepare-faucet-claim` and `hub-sync/commit-faucet-claim-outcome`
    - Live JVM HTTP E2E `light-node/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
-  (:require [bitecho.config.flags :as config-flags]
-            [bitecho.core.protocol.faucet :as faucet]
-            [bitecho.crypto :as crypto]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.shell.http :as http-shell]
-            [bitecho.shell.light-node :as light-node]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+  (:require    [bitecho.config.flags :as config-flags]
+               [bitecho.core.protocol.faucet :as faucet]
+               [bitecho.crypto :as crypto]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.shell.http :as http-shell]
+               [bitecho.shell.light-node :as light-node]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.net InetSocketAddress]))
 
@@ -176,15 +177,15 @@
                                              "cap" 25000
                                              "holder" pk
                                              "spend_dac" {"dac_id" "dac-001" "holder" pk}}})]
-        (is (false? (get-in fail-commit [:response "ok"])))
-        (is (false? (get-in fail-commit [:response "claimed"])))
-        (is (= 403 (get-in fail-commit [:response "http_status"])))
+        (is (false? (hub-common/fx-reply fail-commit "ok")))
+        (is (false? (hub-common/fx-reply fail-commit "claimed")))
+        (is (= 403 (hub-common/fx-reply fail-commit "http_status")))
         (is (= 1 (get-in fail-commit [:state :diagnostics :faucet-claim-failed])))
         (is (some #(= :fx/diagnose (:fx/type %)) (:effects fail-commit)))
-        (is (true? (get-in ok-commit [:response "ok"])))
-        (is (true? (get-in ok-commit [:response "claimed"])))
-        (is (= "dac-001" (get-in ok-commit [:response "dac_id"])))
-        (is (= "v-faucet" (get-in ok-commit [:response "vault_id"])))
+        (is (true? (hub-common/fx-reply ok-commit "ok")))
+        (is (true? (hub-common/fx-reply ok-commit "claimed")))
+        (is (= "dac-001" (hub-common/fx-reply ok-commit "dac_id")))
+        (is (= "v-faucet" (hub-common/fx-reply ok-commit "vault_id")))
         (is (map? (get-in ok-commit [:state :faucet-spend-dacs "dac-001"])))))))
 
 (deftest test-jvm-handle-faucet-claim-e2e-against-live-http-faucet
@@ -213,13 +214,13 @@
                        "subnet_id" "devnet.bitecho.org"}
               res1 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)
               res2 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)]
-          (is (true? (get-in res1 [:response "ok"])))
-          (is (true? (get-in res1 [:response "claimed"])))
-          (is (= holder-pk (get-in res1 [:response "holder_pubkey"])))
-          (is (= "v-e2e-faucet" (get-in res1 [:response "vault_id"])))
-          (is (string? (get-in res1 [:response "dac_id"])))
-          (is (false? (get-in res2 [:response "ok"])))
-          (is (false? (get-in res2 [:response "claimed"])))
+          (is (true? (hub-common/fx-reply res1 "ok")))
+          (is (true? (hub-common/fx-reply res1 "claimed")))
+          (is (= holder-pk (hub-common/fx-reply res1 "holder_pubkey")))
+          (is (= "v-e2e-faucet" (hub-common/fx-reply res1 "vault_id")))
+          (is (string? (hub-common/fx-reply res1 "dac_id")))
+          (is (false? (hub-common/fx-reply res2 "ok")))
+          (is (false? (hub-common/fx-reply res2 "claimed")))
           (is (= 1 (get-in @state-atom [:diagnostics :faucet-claim-failed]))))
         (finally
           ((:stop! srv)))))))

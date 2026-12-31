@@ -324,8 +324,8 @@
     (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
           state {:pubkey pk :network-uri "devnet.bitecho.org" :sessions {"sid-1" {:session-id "sid-1" :phase :offered}}}
           mismatched-accept {:type :channel-accept :session-id "sid-1" :network-uri "other.network.org" :callee pk}
-          res (env2-h/native->compat (hub-session/handle-wire-accept state mismatched-accept (env2-h/kp->sk kp)))]
-      (is (pos? (long (get-in (:state res) [:diagnostics :cross-network-accept-rejected] 0))))))
+          [st1 _] (hub-session/handle-wire-accept state mismatched-accept (env2-h/kp->sk kp))]
+      (is (pos? (long (get-in st1 [:diagnostics :cross-network-accept-rejected] 0))))))
 
   (testing "handle-wire-offer rejects unscoped global offer on devnet.bitecho.org by default"
     (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
@@ -347,11 +347,11 @@
                          (assoc base :offer-hash oh :signature sig :bitecho/type :channel-offer))
           state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
-          res (env2-h/native->compat (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp)))]
-      (is (empty? (get-in res [:state :pending-offers])) "Unscoped global offer rejected by default on devnet")
+          [st-rej _] (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp))]
+      (is (empty? (:pending-offers st-rej)) "Unscoped global offer rejected by default on devnet")
       (let [state-allow (assoc state :allow-legacy-global-offers? true)
-            res-allow (env2-h/native->compat (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp)))]
-        (is (= 1 (count (get-in res-allow [:state :pending-offers]))) "Accepted when allow-legacy-global-offers? is true"))))
+            [st-allow _] (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp))]
+        (is (= 1 (count (:pending-offers st-allow))) "Accepted when allow-legacy-global-offers? is true"))))
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"
     (let [cand (hub-msg/parse-p2p-candidate "https://nexus.ingress.bitecho.org/relay/v1")]
@@ -435,7 +435,7 @@
                                                  {"cmd" "broadcast" "text" "private chat msg" "subnet_id" "chat/simon-nexus-axiom"}
                                                  (:private sender-kp)
                                                  (env2-h/v2-cmd-opts (:private sender-kp)))
-          bcast-env (first (:net-envelopes bcast-res))
+          bcast-env (first (hub-common/fx-envelopes bcast-res))
           ingest-res (hub-dispatch/handle-wire-payload st bcast-env (:private kp))]
       (is (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom")))
       (is (= #{} (:subscribed-subnets st)))
@@ -461,7 +461,7 @@
               :privkey-bytes (:private kp)}
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           poll-cmd-res (hub-dispatch/handle-command st {"cmd" "export-poll"} (:private kp))
-          poll-req (get-in poll-cmd-res [:response "poll_request"])
+          poll-req (hub-common/fx-reply poll-cmd-res "poll_request")
           captured-opts (atom nil)
           state-atom (atom st)]
       (is (= ["devnet.bitecho.org" "global"] (get poll-req "subnet_ids")))

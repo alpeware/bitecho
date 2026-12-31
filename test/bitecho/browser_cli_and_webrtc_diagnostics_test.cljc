@@ -283,18 +283,18 @@
           ;; unknown verb fails closed with counted diagnose
           r-unknown (browser-cli/dispatch-browser-cli st0 "nonexistent-verb-xyz" {} priv)]
       (is (true? (:ok? r-status)))
-      (is (true? (get-in r-status [:response "ok"])))
+      (is (true? (hub-common/fx-reply r-status "ok")))
       (is (true? (:ok? r-help)))
-      (is (vector? (get-in r-help [:response "verbs"])))
+      (is (vector? (hub-common/fx-reply r-help "verbs")))
       (is (true? (:ok? r-pn-set)))
       (is (true? (:ok? r-pn-list)))
-      (is (= pub-hex (get-in r-pn-list [:response "petnames" "alice"])))
+      (is (= pub-hex (get-in (hub-common/fx-reply r-pn-list) ["petnames" "alice"])))
       (is (true? (:ok? r-sub)))
       (is (false? (:ok? r-serve)))
-      (is (= "unsupported-in-browser" (get-in r-serve [:response "error"])))
+      (is (= "unsupported-in-browser" (hub-common/fx-reply r-serve "error")))
       (is (some #(= :unsupported-in-browser (:kind %)) (:effects r-serve)))
       (is (false? (:ok? r-unknown)))
-      (is (= "invalid-verb" (get-in r-unknown [:response "error"])))
+      (is (= "invalid-verb" (hub-common/fx-reply r-unknown "error")))
       (is (some #(= :invalid-verb (:kind %)) (:effects r-unknown)))))
 
   #?(:clj
@@ -631,7 +631,7 @@
                {:type :query-chain-state :pubkey pub-hex :epoch 0 :nonce "n1"}
                (:private-key kp))]
       (is (zero? (long (or (get-in res [:state :diagnostics :epoch-skew-dropped]) 0))))
-      (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (:stdout-events res))))))
+      (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (hub-common/fx-stdout-events res))))))
 
 (defspec ^{:doc "Rule 1 Property: rolodex-put, rolodex-status, and rolodex-restore roundtrip
                  petnames and subscribed-subnets cleanly in hub-dispatch/handle-command with
@@ -647,16 +647,16 @@
                              (assoc-in [:petname-meta peer-pub] {:petname pn-name :voice-id "af_heart" :color "#34d399"})
                              (assoc :subscribed-subnets [sub-name]))
                       put1 (hub-dispatch/handle-command st {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
-                      r1 (:response put1)
+                      r1 (hub-common/fx-reply put1)
                       st1 (:state put1)
                       put2 (hub-dispatch/handle-command st1 {"cmd" "rolodex-put" "nodeRole" "light"} (:private-key kp))
-                      r2 (:response put2)
+                      r2 (hub-common/fx-reply put2)
                       st2 (:state put2)
                       stat (hub-dispatch/handle-command st2 {"cmd" "rolodex-status"} (:private-key kp))
-                      rs (:response stat)
+                      rs (hub-common/fx-reply stat)
                       fresh (hub-pers/init-light-state pub-hex {})
                       restored (hub-dispatch/handle-command fresh {"cmd" "rolodex-restore" "snapshot" (get r2 "snapshot")} (:private-key kp))
-                      rr (:response restored)
+                      rr (hub-common/fx-reply restored)
                       st-restored (:state restored)]
                   (and (true? (get r1 "ok"))
                        (true? (get r2 "ok"))

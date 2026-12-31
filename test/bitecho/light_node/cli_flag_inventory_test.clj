@@ -604,7 +604,7 @@
     prop-catalog-signing-verbs-fail-closed-when-locked 60
     (prop/for-all [v (gen/elements (vec (sort (keep (fn [[k e]] (when (:signing? e) k)) schema/cli-verb-catalog))))]
                   (let [res (hub-dispatch/handle-command w4b-st {"cmd" v} nil)]
-                    (and (= {"ok" false "error" "keystore-locked"} (select-keys (:response res) ["ok" "error"]))
+                    (and (= {"ok" false "error" "keystore-locked"} (select-keys (hub-common/fx-reply res) ["ok" "error"]))
                          (= 1 (get-in res [:state :diagnostics :keystore-locked-write-rejected]))
                          (boolean (some #(= :keystore-locked-write-rejected (:reason %)) (:effects res)))))))
 
@@ -617,7 +617,7 @@
                                                          :light-state w4b-st :cmd-map {"cmd" v}})
                         reply (some #(when (= :light/command-result (:op %)) %) fx)
                         exp {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch"}]
-                    (and (= exp (select-keys (:response res) ["ok" "error" "failure_type"]))
+                    (and (= exp (select-keys (hub-common/fx-reply res) ["ok" "error" "failure_type"]))
                          (= 1 (get-in res [:state :diagnostics :protocol-mismatch]))
                          (boolean (some #(= :protocol-mismatch (:reason %)) (:effects res)))
                          (= exp (select-keys (get-in reply [:payload :response]) ["ok" "error" "failure_type"]))

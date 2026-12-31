@@ -6,47 +6,48 @@
    - Browser IndexedDB persistence sanitization & roundtrip.
    - Deterministic multi-peer browser subnet demo verification."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.browser-cli :as browser-cli]
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            [bitecho.config :as config]
-            [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.crypto.sealed :as sealed]
-            [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.spend-dac :as spend-dac]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.federation :as hub-fed]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.artifact-browser :as ab]
-            [bitecho.light-node.mcp-bridge :as mcp-bridge]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.schema :as schema]
-            [bitecho.shell.bootstrap-codec :as bc]
-            [bitecho.shell.browser :as browser]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.server-shared :as server-shared]
-            [bitecho.state-machine :as state-machine]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
-            #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
-            [bitecho.transport.rpc :as transport-rpc]
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.java.shell :as sh])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check :as tc]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.browser-cli :as browser-cli]
+               #?(:cljs [bitecho.browser-main :as browser-main])
+               [bitecho.config :as config]
+               [bitecho.core.data :as data]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.crypto.sealed :as sealed]
+               [bitecho.economy.cell-shadow :as cell-shadow]
+               [bitecho.economy.spend-dac :as spend-dac]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.federation :as hub-fed]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.index.artifact-browser :as ab]
+               [bitecho.light-node.mcp-bridge :as mcp-bridge]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.schema :as schema]
+               [bitecho.shell.bootstrap-codec :as bc]
+               [bitecho.shell.browser :as browser]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [bitecho.shell.server-shared :as server-shared]
+               [bitecho.state-machine :as state-machine]
+               [bitecho.status.core :as status-core]
+               [bitecho.storage.app-release :as app-release]
+               #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
+               [bitecho.transport.rpc :as transport-rpc]
+               #?(:clj [clojure.java.io :as io])
+               #?(:clj [clojure.java.shell :as sh])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check :as tc]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Generative Command Generator for Lifecycle State Machine (Rule 1)
@@ -1071,8 +1072,8 @@
                peer-off-cmd (hub-dispatch/handle-command peer-st0
                                                          {"cmd" "offer" "callee" my-pub "price" 10 "burn" 500}
                                                          peer-priv)
-               offer-env (env2-h/upgrade-env (last (:net-envelopes peer-off-cmd)) peer-priv)
-               sid-open (get (:response peer-off-cmd) "session_id")]
+               offer-env (env2-h/upgrade-env (last (hub-common/fx-envelopes peer-off-cmd)) peer-priv)
+               sid-open (hub-common/fx-reply peer-off-cmd "session_id")]
            (swap! node assoc-in [:light-state :epoch] 2)
            (swap! node assoc-in [:light-state :epoch-initialized?] true)
            (browser-main/handle-inbound-wire-envelope! node offer-env)
@@ -1102,7 +1103,7 @@
                    peer-msg-cmd (hub-dispatch/handle-command peer-st1
                                                              {"cmd" "send" "session_id" sid-open "text" "welcome from nexus"}
                                                              peer-priv)
-                   msg-env (env2-h/upgrade-env (last (:net-envelopes peer-msg-cmd)) peer-priv)]
+                   msg-env (env2-h/upgrade-env (last (hub-common/fx-envelopes peer-msg-cmd)) peer-priv)]
                (browser-main/handle-inbound-wire-envelope! node msg-env)
                (let [last-chat (last (:chat-history @node))]
                  (is (= :incoming (:direction last-chat)))
@@ -1113,7 +1114,7 @@
                (let [peer-msg2-cmd (hub-dispatch/handle-command (:state peer-msg-cmd)
                                                                 {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
                                                                 peer-priv)
-                     msg2-env (env2-h/upgrade-env (last (:net-envelopes peer-msg2-cmd)) peer-priv)
+                     msg2-env (env2-h/upgrade-env (last (hub-common/fx-envelopes peer-msg2-cmd)) peer-priv)
                      count-before (count (:chat-history @node))]
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)
@@ -1207,18 +1208,18 @@
         (let [res (browser/exec-browser-cli initial-st "status" priv)]
           (is (true? (:ok? res)))
           (is (= "status" (:verb res)))
-          (is (= pub (get-in res [:response "pubkey"])))))
+          (is (= pub (hub-common/fx-reply res "pubkey")))))
 
       (testing "exec-browser-cli storage-put and storage-get"
         (let [put-res (browser/exec-browser-cli initial-st "storage-put --subnet nexus --slot note --data 'secret-data' --seq 1 --local-only" priv)]
           (is (true? (:ok? put-res)))
           (is (= "storage-put" (:verb put-res)))
-          (is (true? (get-in put-res [:response "ok"])))
+          (is (true? (hub-common/fx-reply put-res "ok")))
           (let [st1 (:state put-res)
                 get-res (browser/exec-browser-cli st1 "storage-get --subnet nexus --slot note --min-seq 1" priv)]
             (is (true? (:ok? get-res)))
             (is (= "storage-get" (:verb get-res)))
-            (is (= "secret-data" (get-in get-res [:response "data"]))))))
+            (is (= "secret-data" (hub-common/fx-reply get-res "data"))))))
 
       (testing "exec-browser-cli invalid verb fails closed with error (Rule 5)"
         (let [res (browser/exec-browser-cli initial-st "not-a-real-verb" priv)]
@@ -1396,11 +1397,11 @@
             (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))
             (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64} "https://bitecho.org"))
             (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))
-            (get-in fmt [:response "ok"]) (:sig-verified? fmt)
+            (hub-common/fx-reply fmt "ok") (:sig-verified? fmt)
             (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))
             (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))
             (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)
-            (map? (:response (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})))]))))
+            (map? (hub-common/fx-reply (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})))]))))
 
 (deftest default-bootstrap-descriptor-verifies-under-pqc-gen2-test
   (testing "Browser fallback default-bootstrap-descriptor and repo devnet/bootstrap.{edn,txt} verify under 2-of-3 W4_MS PQC at Gen-2 epochs"

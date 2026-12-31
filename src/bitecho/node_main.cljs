@@ -1054,7 +1054,7 @@
                        (try
                          (let [t0-ns (monotonic-now-ns)
                                encoded (hub-pers/encode-light-state
-                                        (state-root/sanitize-state-root-for-persistence payload)
+                                        (state-root/sanitize-state-root-for-persistence (kernel/light-state payload))
                                         (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
                                encoded-len (fressian/count-bytes encoded)]
                            (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
@@ -1097,7 +1097,7 @@
   (if-not (not (str/blank? (str state-file)))
     (js/Promise.resolve false)
     (let [path-key (str state-file)
-          encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))
+          encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence (kernel/light-state state)))
           buf (if (.isBuffer js/Buffer encoded)
                 encoded
                 (.from js/Buffer (.-buffer encoded) (.-byteOffset encoded) (.-byteLength encoded)))
@@ -1801,9 +1801,9 @@
                                      :detail (if (:rpc-error res)
                                                (str "rpc-" (name (:rpc-error res)) "-" (:status res))
                                                (str (name (:stage res)) "-http-" (:status res)))}))
-           (cb (assoc (hub-common/native->compat
-                       (hub-common/hub-fx st' {:reply (light-rt/format-backup-put-response
-                                                       res {:subnet-id sub-id :canonical-error->wire-fn errors/canonical-error->wire})}))
+           (cb (assoc (hub-common/fx-res
+                       st' {:reply (light-rt/format-backup-put-response
+                                    res {:subnet-id sub-id :canonical-error->wire-fn errors/canonical-error->wire})})
                       :ok? (boolean (:ok? res))))))))
 
     "backup-restore"
@@ -1832,7 +1832,7 @@
                       {:pk own-pk :sk provider :method "GET" :path (str "/artifact/v1/blob/" cid) :subnet sub-id}
                       done))}
        (fn [fetched]
-         (let [emit! (fn [ok? s r] (cb (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
+         (let [emit! (fn [ok? s r] (cb (assoc (hub-common/fx-res s {:reply r}) :ok? ok?)))]
            (if-not (:ok? fetched)
              (emit! false st (light-rt/format-backup-restore-fetch-error fetched path {:cmd-key? false}))
              (let [res (restore-node-encrypted-backup
@@ -1849,7 +1849,7 @@
 
     "identity-migrate"
     (let [{:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! (ln-shared/extract-cmd-passphrase-opts cmd-map opts))
-          emit! (fn [ok? s r] (cb (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
+          emit! (fn [ok? s r] (cb (assoc (hub-common/fx-res s {:reply r}) :ok? ok?)))]
       (doseq [d diagnostics] (emit-stderr-diagnose! d))
       (if (str/blank? (str passphrase))
         (emit! false @state-atom
@@ -2269,9 +2269,7 @@
     (query-statusz!
      state-atom q-opts
      (fn [outcome]
-       (on-done (assoc (hub-common/native->compat
-                        (hub-common/hub-fx @state-atom {:reply (hub-ops/format-statusz-response outcome)}))
-                       :effects []))))))
+       (on-done (hub-common/fx-res @state-atom {:reply (hub-ops/format-statusz-response outcome)}))))))
 
 (defn- settle-rpc-on-runtime!
   "Settles an in-flight RPC response on `runtime-atom` via `transport-rpc/reduce-rpc-client`
@@ -4811,7 +4809,8 @@
                                                        {:reset-network-state? (boolean (:reset-network-state? opts))})]
                (if-not (:ok? hyd)
                  (do (emit-json-line! (:blocked-event hyd) events-out) (.exit js/process 1))
-                 (let [_ (doseq [ev (:stdout-events hyd)] (emit-json-line! ev events-out))
+                 (let [hyd-evs (hub-common/fx-stdout-events hyd)
+                       _ (doseq [ev hyd-evs] (emit-json-line! ev events-out))
                        initial-state0 (apply-startup-identity-and-load-diagnostics! (:state hyd) identity)
                        _ (node-err-json! (:security-flags-event hyd))
                        active-gen (long (or (:release-generation tr-boot)

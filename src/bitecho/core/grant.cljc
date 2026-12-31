@@ -237,7 +237,7 @@
           sub-res (if (map? sub) (principal/coerce-principal-spec sub) (principal/normalize-principal sub {:allow-v0? true}))]
       (cond
         (not= :grant-v1 (:bitecho/type grant)) (fail-grant :grant-unsupported-type nil {:type (:bitecho/type grant)})
-        (and (contains? grant :legacy-adapter?) (not ledger-committed?))
+        (and (or (contains? grant :legacy-adapter?) (contains? grant :legacy-kind)) (not ledger-committed?))
         (fail-grant :grant-legacy-adapter-forbidden)
         (and ledger-committed? (or (some? (:grant/parent-cid grant)) (not (and (nonneg-int? depth) (zero? depth)))))
         (fail-grant :grant-legacy-chaining-forbidden)
@@ -537,10 +537,13 @@
                 (recur (rest rem) (conj acc (keyword (if lowercase? (str/lower-case s) s))))))
             nil))))))
 
+(def ^:private ledger-committed-legacy-kinds
+  #{:dac-v1 :spend-dac :faucet-spend-dac :vault-dac :caretaker :reader-entitlement :peer-rpc :app-grant})
+
 (defn- legacy-grant
   [fields]
   {:ok? true
-   :grant (merge {:bitecho/type :grant-v1 :grant/depth 0 :legacy-adapter? true} fields)})
+   :grant (merge {:bitecho/type :grant-v1 :grant/depth 0} fields)})
 
 (defn dac-v1->grant
   "Read-only adapter translating a `bitecho-dac-v1` map into canonical `:admission` grant."
@@ -600,7 +603,7 @@
                    :grant/issuer (canon-id-or (:issuer sdac)) :grant/subject (canon-id-or (:holder sdac))
                    :grant/network-uri network-uri :grant/genesis-cid genesis-cid :grant/subnet subnet :grant/path-glob "*"
                    :grant/ops ops :grant/budget {:kind :cap-ech :cap cap :spent spent}
-                   :grant/not-before iss :grant/expires exp
+                   :grant/not-before 0 :grant/expires exp
                    :grant/nonce-policy {:mode :epoch-nullifier}
                    :legacy-kind :spend-dac :legacy-revoked? (true? (:revoked? sdac))
                    :legacy-expiry-inclusive? false :legacy-raw sdac}
@@ -640,7 +643,7 @@
              :grant/subnet (or (:entity-uri vault) "global") :grant/path-glob nil :grant/ops #{:vault-spend-dac-spend}
              :grant/budget {:kind :bps :vault-id (or (:vault-id dac) (:vault-id vault))
                             :max-per-epoch-bps bps :vault-balance bal :spent-by-epoch sp-map}
-             :grant/not-before iss :grant/expires exp
+             :grant/not-before 0 :grant/expires exp
              :grant/nonce-policy {:mode :sequential-hwm} :legacy-kind :vault-dac
              :legacy-revoked? (true? (:revoked? dac)) :legacy-expiry-inclusive? false :legacy-raw {:vault vault :dac dac}})))))))
 
@@ -745,9 +748,8 @@
   [{:keys [grant request policy]}]
   (let [pol (or policy {})
         req (or request {})
-        ledger-committed? (true? (:legacy-adapter? grant))
+        ledger-committed? (contains? ledger-committed-legacy-kinds (:legacy-kind grant))
         struct-res (validate-grant-structure grant ledger-committed?)
-        allow-missing-clock? (and ledger-committed? (true? (:allow-missing-clock? pol)))
         cur-ep (:current-epoch pol)
         max-stale (:max-revocation-staleness-epochs pol default-max-revocation-staleness-epochs)
         sync-ep (:revocation-sync-epoch pol)
@@ -765,8 +767,8 @@
       (and check-anchors? (or (empty? anchors) (not-any? anchors issuer-als)))
       (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer grant)
                                              :missing-trust-anchors? (empty? anchors)})
-      (or (and (nil? cur-ep) (not allow-missing-clock?))
-          (and (some? cur-ep) (not (nonneg-int? cur-ep)))
+      (or (nil? cur-ep)
+          (not (nonneg-int? cur-ep))
           (not (nonneg-int? max-stale))
           (and (some? sync-ep) (not (nonneg-int? sync-ep))))
       (fail-grant :grant-missing-clock nil {:grant-id cid})
@@ -778,7 +780,9 @@
       (and (string? (:genesis-cid pol)) (not (str/blank? (:genesis-cid pol))) (not= (:genesis-cid pol) (:grant/genesis-cid grant)))
       (fail-grant :grant-genesis-mismatch)
       (and (contains? spend-kinds (:grant/kind grant))
-           (not (and ledger-committed? (true? (:allow-issuer-equals-subject? pol))))
+           (not (or (#{:spend-dac :faucet-spend-dac} (:legacy-kind grant))
+                    (and (= :vault-dac (:legacy-kind grant))
+                         (map? (get-in grant [:legacy-raw :vault :owner-multisig])))))
            (not (principal/identity-aliases-disjoint?
                  (principal/identity-alias-set (:grant/issuer grant) (:rotation-registry pol))
                  (principal/identity-alias-set (or sub-id (:grant/subject grant)) (:rotation-registry pol)))))
@@ -787,12 +791,10 @@
       (let [nb (:grant/not-before grant)
             exp (:grant/expires grant)
             skew (when ledger-committed? (:legacy-max-future-skew-epochs grant))
-            ignore-nb? (and ledger-committed? (true? (:ignore-not-before? pol)))
             exp-ok? (or (nil? cur-ep)
                         (true? (:legacy-never-expires? grant))
                         (if (:legacy-expiry-inclusive? grant) (exact<= cur-ep exp) (exact> exp cur-ep)))
             nb-ok? (or (nil? cur-ep)
-                       ignore-nb?
                        (if skew
                          (exact<= nb (exact+ cur-ep skew))
                          (exact<= nb cur-ep)))
@@ -935,8 +937,7 @@
                                           :actor (or expected-agent-pubkey norm-agent)
                                           :op (when-not req-ops (keyword (first sorted-scopes)))
                                           :ops req-ops}
-                                :policy (cond-> {:allow-missing-clock? true
-                                                 :current-epoch current-epoch
+                                :policy (cond-> {:current-epoch (or current-epoch iss-ep)
                                                  :disallow-never-expires? (boolean disallow-never-expires?)
                                                  :revoked-ids revoked-dac-ids :rotation-registry rotation-registry}
                                           (some? trust-anchors) (assoc :trust-anchors trust-anchors))}))]

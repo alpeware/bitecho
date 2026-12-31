@@ -251,9 +251,8 @@
   [state verb-or-cmd params privkey-bytes]
   (let [norm (normalize-cli-invocation verb-or-cmd params)
         wrap (fn [st resp opts]
-               (merge (hub-common/compat-fx st {:reply resp :envelopes (:envelopes opts)
-                                                :stdout (:stdout opts) :extra (:effects opts)})
-                      {:effects (vec (or (:effects opts) []))}
+               (merge (hub-common/fx-res st {:reply resp :envelopes (:envelopes opts)
+                                             :stdout (:stdout opts) :extra (:effects opts)})
                       (dissoc opts :envelopes :stdout :effects)))]
     (if-not (:ok? norm)
       (wrap state (:response norm)
@@ -291,8 +290,9 @@
                                    :relay-fallback-active? relay-active?
                                    :connection-error conn-err}))
                                base-target)
-                res (hub-dispatch/handle-command target-state cmd-map privkey-bytes)
-                raw-resp (:response res)
+                res (hub-dispatch/handle-command target-state cmd-map privkey-bytes
+                                                 (when (map? (:kernel state)) {:kernel (:kernel state)}))
+                raw-resp (hub-common/fx-reply res)
                 enriched-resp (if (and status-cmd? mesh-diag)
                                 (assoc raw-resp
                                        "mesh_diagnostics" mesh-diag
@@ -308,18 +308,19 @@
                                (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
                              (:state res))
                 updated-state (if has-light?
-                                (-> state
-                                    (assoc :light-state next-light)
-                                    (assoc :sessions (:sessions next-light)))
+                                (cond-> (-> state
+                                            (assoc :light-state next-light)
+                                            (assoc :sessions (:sessions next-light)))
+                                  (map? (:kernel res)) (assoc :kernel (:kernel res)))
                                 next-light)]
             (wrap updated-state enriched-resp
                   {:ok? (boolean (get enriched-resp "ok" true))
                    :verb verb
                    :cmd (get cmd-map "cmd")
-                   :envelopes (vec (or (:net-envelopes res) []))
+                   :envelopes (hub-common/fx-envelopes res)
                    :p2p-dial (:p2p-dial res)
-                   :stdout (vec (or (:stdout-events res) []))
-                   :effects (vec (or (:effects res) []))})))))))
+                   :stdout (hub-common/fx-stdout-events res)
+                   :effects (hub-common/fx-extras res)})))))))
 
 ;; =============================================================================
 ;; 4. Petname / Rolodex Metadata (D40.4, BIP-016 Aligned, Pure Sans-IO)

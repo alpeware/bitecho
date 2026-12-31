@@ -73,16 +73,11 @@
           effects))
 
 (defn- coerce-step-res
-  "Normalizes either a native `[state fx]` tuple or a legacy compat map into `[state fx]`."
+  "Normalizes either a native `[state fx]` tuple or canonical `{:state :effects}` map into `[state fx]`."
   [res]
   (if (and (vector? res) (= 2 (count res)))
     res
-    (let [st (:state res)
-          resp (:response res)
-          envs (or (:net-envelopes res) [])
-          evts (or (:stdout-events res) [])
-          effs (or (:effects res) [])]
-      (common/hub-fx st {:reply resp :envelopes envs :stdout evts :extra effs}))))
+    [(:state res) (vec (or (:effects res) []))]))
 
 (defn route-multiplexed-envelope
   "Routes an incoming wire envelope to the matching registered subnet state machine by :subnet-id.

@@ -57,9 +57,9 @@
                "seq" seq-n
                "scope" scope}
               (:priv pub-node))
-         resp (:response res)
+         resp (hub-common/fx-reply res)
          pub-st (:state res)
-         rep-env (first (:net-envelopes res))
+         rep-env (first (hub-common/fx-envelopes res))
          wire-bytes (when rep-env (fressian/encode-wire (env2-h/upgrade-env rep-env (:priv pub-node))))
          peer-st (if wire-bytes
                    (:state (hub-dispatch/handle-wire-payload
@@ -80,7 +80,7 @@
                   :require-trace-consent? false})]
      (and (true? (get resp "ok"))
           (= scope (get resp "scope"))
-          (= 1 (count (:net-envelopes res)))
+          (= 1 (count (hub-common/fx-envelopes res)))
           (true? (:ok? q-pub))
           (= 1 (count (:matches q-pub)))
           (= (keyword scope) (:cap/scope (first (:matches q-pub))))
@@ -159,7 +159,7 @@
                  "trace_scope" "public"
                  "now_ms" 10000}
                 (:priv prov))
-         q-resp (:response q-res)
+         q-resp (hub-common/fx-reply q-res)
          ;; Query scenario-only research from caller-sub (must be denied!)
          q-priv (hub-dispatch/handle-command
                  st4
@@ -171,7 +171,7 @@
                   "require_trace_consent" false
                   "now_ms" 10000}
                  (:priv prov))
-         q-priv-resp (:response q-priv)
+         q-priv-resp (hub-common/fx-reply q-priv)
          expect-match? (and has-trace-consent? (not revoke-cap?))]
      (and (true? (get q-resp "ok"))
           (= "cross-subnet-datalog" (get q-resp "mode"))
@@ -194,8 +194,8 @@
                 "capability_type" "capability/code-review"
                 "scope" "world-wide-open"}
                (:priv n))]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "invalid-capability-scope" (get-in res [:response "error"])))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "invalid-capability-scope" (hub-common/fx-reply res "error")))
       (is (= 1 (get-in res [:state :diagnostics :invalid-capability-scope])))))
 
   (testing "legacy capability-list without cross_subnet keeps exact backwards-compatible response shape"
@@ -214,10 +214,10 @@
               {"cmd" "capability-list"
                "subnet_id" "devnet.bitecho.org"}
               (:priv n))]
-      (is (true? (get-in r2 [:response "ok"])))
-      (is (= 1 (get-in r2 [:response "count"])))
-      (is (nil? (get-in r2 [:response "mode"])))
-      (is (= "pin-1" (get (first (get-in r2 [:response "capabilities"])) "capability_id")))))
+      (is (true? (hub-common/fx-reply r2 "ok")))
+      (is (= 1 (hub-common/fx-reply r2 "count")))
+      (is (nil? (hub-common/fx-reply r2 "mode")))
+      (is (= "pin-1" (get (first (hub-common/fx-reply r2 "capabilities")) "capability_id")))))
 
   (testing "expiring capability fails closed when now_ms is omitted in cross-subnet capability-list"
     (let [n (make-test-node "expiry-node" "bitecho.org/alpha")
@@ -241,9 +241,9 @@
                      "capability_type" "capability/inference"
                      "require_trace_consent" false}
                     (:priv n))]
-      (is (true? (get-in q-no-now [:response "ok"])))
-      (is (= 0 (get-in q-no-now [:response "count"])))
-      (is (= 1 (get-in q-no-now [:response "denied_counts" :missing-now-ms-for-expiring-capability])))))
+      (is (true? (hub-common/fx-reply q-no-now "ok")))
+      (is (= 0 (hub-common/fx-reply q-no-now "count")))
+      (is (= 1 (get-in (hub-common/fx-reply q-no-now) ["denied_counts" :missing-now-ms-for-expiring-capability])))))
 
   (testing "Axiom M1 + L1 + L2 regressions: tombstone/revoke/verify-fail retract cross-subnet [:cap/key], cid preserved, bad expires_at_ms/revoked fail closed"
     (let [n (make-test-node "axiom-m1-l1-l2-node" "bitecho.org/alpha")
@@ -277,9 +277,9 @@
                   "seq" 1
                   "scope" "public"}
                  (:priv n))
-          pub-cid (get-in r-pub [:response "cid"])
-          pub-path (get-in r-pub [:response "path"])
-          pub-ptr (get-in r-pub [:response "pointer"])
+          pub-cid (hub-common/fx-reply r-pub "cid")
+          pub-path (hub-common/fx-reply r-pub "path")
+          pub-ptr (hub-common/fx-reply r-pub "pointer")
           q-live (hub-dispatch/handle-command
                   (:state r-pub)
                   {"cmd" "capability-list"
@@ -316,14 +316,14 @@
                   :caller-subnet "bitecho.org/beta"
                   :cap-kind :capability/inference
                   :require-trace-consent? false})]
-      (is (false? (get-in r-bad-exp [:response "ok"])))
-      (is (= "invalid-expires-at-ms" (get-in r-bad-exp [:response "error"])))
+      (is (false? (hub-common/fx-reply r-bad-exp "ok")))
+      (is (= "invalid-expires-at-ms" (hub-common/fx-reply r-bad-exp "error")))
       (is (= 1 (get-in r-bad-exp [:state :diagnostics :invalid-expires-at-ms])))
-      (is (false? (get-in r-bad-rev [:response "ok"])))
-      (is (= "invalid-revoked-flag" (get-in r-bad-rev [:response "error"])))
+      (is (false? (hub-common/fx-reply r-bad-rev "ok")))
+      (is (= "invalid-revoked-flag" (hub-common/fx-reply r-bad-rev "error")))
       (is (= 1 (get-in r-bad-rev [:state :diagnostics :invalid-revoked-flag])))
-      (is (= 1 (get-in q-live [:response "count"])))
-      (is (= pub-cid (get-in q-live [:response "capabilities" 0 "cid"])))
+      (is (= 1 (hub-common/fx-reply q-live "count")))
+      (is (= pub-cid (get-in (hub-common/fx-reply q-live) ["capabilities" 0 "cid"])))
       (is (empty? (:matches q-tomb)))
       (is (empty? (:matches q-rev)))
       (is (empty? (:matches q-bad))))))

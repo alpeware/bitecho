@@ -17,6 +17,7 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -80,14 +81,14 @@
           (is (= :sci-runtime-not-loaded (:error boundary-out)))
           (is (false? (:ok? bounty-out)))
           (is (= :sci-runtime-not-loaded (:error bounty-out)))
-          (is (false? (get-in ph-res [:response "ok"])))
-          (is (= "sci-runtime-not-loaded" (get-in ph-res [:response "error"])))
-          (is (false? (get-in pe-res [:response "ok"])))
-          (is (= "sci-runtime-not-loaded" (get-in pe-res [:response "error"])))
-          (is (false? (get-in lk-res [:response "ok"])))
-          (is (= "sci-runtime-not-loaded" (get-in lk-res [:response "error"])))
-          (is (false? (get-in rel-res [:response "ok"])))
-          (is (= "sci-runtime-not-loaded" (get-in rel-res [:response "error"]))))))))
+          (is (false? (hub-common/fx-reply ph-res "ok")))
+          (is (= "sci-runtime-not-loaded" (hub-common/fx-reply ph-res "error")))
+          (is (false? (hub-common/fx-reply pe-res "ok")))
+          (is (= "sci-runtime-not-loaded" (hub-common/fx-reply pe-res "error")))
+          (is (false? (hub-common/fx-reply lk-res "ok")))
+          (is (= "sci-runtime-not-loaded" (hub-common/fx-reply lk-res "error")))
+          (is (false? (hub-common/fx-reply rel-res "ok")))
+          (is (= "sci-runtime-not-loaded" (hub-common/fx-reply rel-res "error"))))))))
 
 #?(:clj
    (deftest browser-base-static-dependency-isolation-test

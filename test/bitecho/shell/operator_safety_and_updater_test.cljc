@@ -92,9 +92,9 @@
                                                 "price" 0
                                                 "burn" 0}
                                                (:priv (:kp a)))
-        offer-env (second (:net-envelopes offer-res))
+        offer-env (second (hub-common/fx-envelopes offer-res))
         bob-accept (rx-v2 (:state b) offer-env (:priv (:kp b)))
-        accept-env (first (:net-envelopes bob-accept))
+        accept-env (first (hub-common/fx-envelopes bob-accept))
         alice-open (rx-v2 (:state offer-res) accept-env (:priv (:kp a)))
         sid (first (keys (:sessions (:state alice-open))))]
     {:alice-kp (:kp a)
@@ -197,7 +197,7 @@
                          (contains? (:subscribed-subnets st') "bitecho.org/existing")
                          (= 1 (long (get-in st' [:diagnostics :subnet-id-reconciled] 0)))
                          (some #(= "subnet-id-reconciled" (get % "event"))
-                               (:stdout-events res)))))))
+                               (hub-common/fx-stdout-events res)))))))
 
 ;; =============================================================================
 ;; §2.2 Subscribed-Subnet Admission & Session Reply Routing
@@ -219,7 +219,7 @@
                                                   "price" 0
                                                   "burn" 0}
                                                  (:priv (:kp a)))
-          offer-env (second (:net-envelopes offer-res))
+          offer-env (second (hub-common/fx-envelopes offer-res))
           admitted (rx-v2 (:state b) offer-env (:priv (:kp b)))
           ;; Offer on unsubscribed subnet "bitecho.org/secret"
           offer-unsub (hub-dispatch/handle-command (:state a)
@@ -229,7 +229,7 @@
                                                     "price" 0
                                                     "burn" 0}
                                                    (:priv (:kp a)))
-          rejected-unsub (rx-v2 (:state b) (second (:net-envelopes offer-unsub)) (:priv (:kp b)))
+          rejected-unsub (rx-v2 (:state b) (second (hub-common/fx-envelopes offer-unsub)) (:priv (:kp b)))
           ;; Spoofed nil-subnet direct offer
           spoof-nil {:bitecho/type :channel-offer
                      :type :channel-offer
@@ -286,19 +286,19 @@
                                                   "price" 0
                                                   "burn" 0}
                                                  (:priv (:kp a)))
-          bob-accept (rx-v2 (:state b) (second (:net-envelopes offer-res)) (:priv (:kp b)))
-          alice-open (rx-v2 (:state offer-res) (first (:net-envelopes bob-accept)) (:priv (:kp a)))
+          bob-accept (rx-v2 (:state b) (second (hub-common/fx-envelopes offer-res)) (:priv (:kp b)))
+          alice-open (rx-v2 (:state offer-res) (first (hub-common/fx-envelopes bob-accept)) (:priv (:kp a)))
           sid (first (keys (:sessions (:state alice-open))))
           bob-sess (get-in (:state bob-accept) [:sessions sid])
           ;; Bob sends reply without explicit subnet_id -> must stamp "bitecho.org/dev", NOT "devnet.bitecho.org"
           bob-send (hub-dispatch/handle-command (:state bob-accept)
                                                 {"cmd" "send" "session_id" sid "text" "hello from subscribed subnet" "now_ms" 1000}
                                                 (:priv (:kp b)))
-          send-env (first (:net-envelopes bob-send))
+          send-env (first (hub-common/fx-envelopes bob-send))
           send-inner (hub-wire/unwrap-wire-message send-env)
           ;; Alice receives and emits session-ack -> must stamp "bitecho.org/dev"
           alice-rx (rx-v2 (:state alice-open) send-env (:priv (:kp a)))
-          ack-env (first (:net-envelopes alice-rx))
+          ack-env (first (hub-common/fx-envelopes alice-rx))
           ack-inner (hub-wire/unwrap-wire-message ack-env)
           ;; Bob emits p2p-answer -> must stamp "bitecho.org/dev"
           p2p-ans (hub-dispatch/handle-command (:state bob-accept)
@@ -307,7 +307,7 @@
                                                 "candidates" ["127.0.0.1:9000"]
                                                 "now_ms" 1001}
                                                (:priv (:kp b)))
-          p2p-inner (hub-wire/unwrap-wire-message (first (:net-envelopes p2p-ans)))]
+          p2p-inner (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes p2p-ans)))]
       (is (= "bitecho.org/dev" (:subnet-id bob-sess)))
       (is (= "bitecho.org/dev" (:subnet-id send-inner)))
       (is (= "bitecho.org/dev" (:subnet-id ack-inner)))
@@ -329,33 +329,33 @@
           bcast-res (hub-dispatch/handle-command (:state sender)
                                                  {"cmd" "broadcast" "text" "hello world" "subnet_id" "bitecho.org/dev"}
                                                  (:priv (:kp sender)))
-          bcast-msg (hub-wire/unwrap-wire-message (first (:net-envelopes bcast-res)))
+          bcast-msg (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes bcast-res)))
           ;; 1. Malformed envelope
-          r-malformed (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) {:sender "bad" :seq -1}))
+          [st-mal _] (hub-msg/handle-wire-broadcast (:state receiver-dac) {:sender "bad" :seq -1})
           ;; 2. Invalid signature
-          r-bad-sig (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) (assoc bcast-msg :signature "00")))
+          [st-bad fx-bad] (hub-msg/handle-wire-broadcast (:state receiver-dac) (assoc bcast-msg :signature "00"))
           ;; 3. Valid sig + requires-dac? + missing DAC
-          r-dac-missing (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg))
+          [st-miss fx-miss] (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg)
           ;; 4. Valid sig + non-map wire-dac (even when requires-dac? is false!)
-          r-dac-nonmap (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map")))]
-      (is (= 1 (get-in (:state r-malformed) [:diagnostics :broadcast-malformed])))
-      (is (= 1 (get-in (:state r-malformed) [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in (:state r-malformed) [:diagnostics :broadcast-sig-invalid] 0))))
+          [st-nm fx-nm] (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map"))]
+      (is (= 1 (get-in st-mal [:diagnostics :broadcast-malformed])))
+      (is (= 1 (get-in st-mal [:diagnostics :broadcast-rejected])))
+      (is (zero? (long (get-in st-mal [:diagnostics :broadcast-sig-invalid] 0))))
 
-      (is (= 1 (get-in (:state r-bad-sig) [:diagnostics :broadcast-sig-invalid])))
-      (is (= 1 (get-in (:state r-bad-sig) [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in (:state r-bad-sig) [:diagnostics :broadcast-dac-missing] 0))))
-      (is (= "broadcast-sig-invalid" (get (first (:stdout-events r-bad-sig)) "reason")))
+      (is (= 1 (get-in st-bad [:diagnostics :broadcast-sig-invalid])))
+      (is (= 1 (get-in st-bad [:diagnostics :broadcast-rejected])))
+      (is (zero? (long (get-in st-bad [:diagnostics :broadcast-dac-missing] 0))))
+      (is (= "broadcast-sig-invalid" (get (first (hub-common/fx-stdout-events fx-bad)) "reason")))
 
-      (is (= 1 (get-in (:state r-dac-missing) [:diagnostics :broadcast-dac-missing])))
-      (is (= 1 (get-in (:state r-dac-missing) [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in (:state r-dac-missing) [:diagnostics :broadcast-sig-invalid] 0))))
-      (is (= "dac-required-missing" (get (first (:stdout-events r-dac-missing)) "reason")))
+      (is (= 1 (get-in st-miss [:diagnostics :broadcast-dac-missing])))
+      (is (= 1 (get-in st-miss [:diagnostics :broadcast-rejected])))
+      (is (zero? (long (get-in st-miss [:diagnostics :broadcast-sig-invalid] 0))))
+      (is (= "dac-required-missing" (get (first (hub-common/fx-stdout-events fx-miss)) "reason")))
 
-      (is (= 1 (get-in (:state r-dac-nonmap) [:diagnostics :broadcast-dac-invalid])))
-      (is (= 1 (get-in (:state r-dac-nonmap) [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in (:state r-dac-nonmap) [:diagnostics :broadcast-sig-invalid] 0))))
-      (is (= "broadcast-dac-invalid" (get (first (:stdout-events r-dac-nonmap)) "reason")))
+      (is (= 1 (get-in st-nm [:diagnostics :broadcast-dac-invalid])))
+      (is (= 1 (get-in st-nm [:diagnostics :broadcast-rejected])))
+      (is (zero? (long (get-in st-nm [:diagnostics :broadcast-sig-invalid] 0))))
+      (is (= "broadcast-dac-invalid" (get (first (hub-common/fx-stdout-events fx-nm)) "reason")))
 
       ;; Actionable event types registration
       (is (contains? hub-common/actionable-event-types "broadcast-rejected"))
@@ -364,7 +364,7 @@
       (is (contains? hub-common/actionable-event-types "session-seq-mismatch"))
 
       ;; Status exposes diagnostics
-      (let [st-resp (:payload (first (second (hub-ops/exec-status (:state r-dac-missing)))))]
+      (let [st-resp (:payload (first (second (hub-ops/exec-status st-miss))))]
         (is (= 1 (get-in st-resp ["diagnostics" :broadcast-dac-missing]))))))
 
   (testing "Unauthenticated broadcast-sig-invalid flood cannot evict real messages from 256-entry :event-queue"
@@ -384,16 +384,16 @@
     (let [{:keys [alice-kp bob-kp alice bob sid]} (establish-open-session 401 402 "bitecho.org/dev")
           ;; Alice sends seq 1 and seq 2; Bob receives both
           a1 (hub-dispatch/handle-command alice {"cmd" "send" "session_id" sid "text" "msg-1" "now_ms" 1000} (:priv alice-kp))
-          b1 (rx-v2 bob (first (:net-envelopes a1)) (:priv bob-kp))
-          a1-acked (rx-v2 (:state a1) (first (:net-envelopes b1)) (:priv alice-kp))
+          b1 (rx-v2 bob (first (hub-common/fx-envelopes a1)) (:priv bob-kp))
+          a1-acked (rx-v2 (:state a1) (first (hub-common/fx-envelopes b1)) (:priv alice-kp))
           a2 (hub-dispatch/handle-command (:state a1-acked) {"cmd" "send" "session_id" sid "text" "msg-2" "now_ms" 2000} (:priv alice-kp))
-          b2 (rx-v2 (:state b1) (first (:net-envelopes a2)) (:priv bob-kp))
+          b2 (rx-v2 (:state b1) (first (hub-common/fx-envelopes a2)) (:priv bob-kp))
           ;; Simulate Alice VM-restore rollback back to state after seq 1 (tx-seq = 1), sending DIFFERENT msg at seq 2
           a-rolled-back (assoc-in (:state a1-acked) [:autonomous?] true)
           a-dup-send (hub-dispatch/handle-command a-rolled-back {"cmd" "send" "session_id" sid "text" "FORKED-msg-2" "now_ms" 3000} (:priv alice-kp))
           ;; Bob receives colliding seq 2 with different ciphertext
-          b-replay (rx-v2 (:state b2) (first (:net-envelopes a-dup-send)) (:priv bob-kp))
-          rollback-ack-env (first (:net-envelopes b-replay))
+          b-replay (rx-v2 (:state b2) (first (hub-common/fx-envelopes a-dup-send)) (:priv bob-kp))
+          rollback-ack-env (first (hub-common/fx-envelopes b-replay))
           rollback-ack-msg (hub-wire/unwrap-wire-message rollback-ack-env)
           ;; Alice receives signed rollback ACK
           a-after-ack (rx-v2 (:state a-dup-send) rollback-ack-env (:priv alice-kp))
@@ -408,7 +408,7 @@
       (is (= 2 (count (:inbox (:state b-replay))))
           "Receiver must never deliver replayed/colliding message to inbox")
       (is (= 1 (get-in (:state b-replay) [:diagnostics :session-replay-detected])))
-      (is (some #(= "session-replay-detected" (get % "event")) (:stdout-events b-replay)))
+      (is (some #(= "session-replay-detected" (get % "event")) (hub-common/fx-stdout-events b-replay)))
       (is (true? (:replay-rejected? rollback-ack-msg)))
       (is (= 2 (:rejected-seq rollback-ack-msg)))
       (is (= 2 (:peer-high-seq rollback-ack-msg)))
@@ -421,32 +421,32 @@
       (is (= 1 (get-in (:state a-after-ack) [:diagnostics :session-tx-seq-rollback-detected])))
       (is (>= (long (get-in (:state a-after-ack) [:diagnostics :session-tx-seq-rollback-evicted] 0)) 1)
           "Colliding outbox entries must be evicted BEFORE (acked? s) purge")
-      (is (some #(= "session-seq-mismatch" (get % "event")) (:stdout-events a-after-ack)))
+      (is (some #(= "session-seq-mismatch" (get % "event")) (hub-common/fx-stdout-events a-after-ack)))
       ;; Autonomous mode must auto-initiate real X25519 channel-offer (NEVER p2p-offer)
       (is (some (fn [env]
                   (= :channel-offer (:bitecho/type (hub-wire/unwrap-wire-message env))))
-                (:net-envelopes a-after-ack))
+                (hub-common/fx-envelopes a-after-ack))
           "Autonomous rollback recovery must emit a real X25519 :channel-offer")
       (is (not-any? (fn [env]
                       (= :p2p-offer (:bitecho/type (hub-wire/unwrap-wire-message env))))
-                    (:net-envelopes a-after-ack))
+                    (hub-common/fx-envelopes a-after-ack))
           "Rollback recovery must NEVER emit :p2p-offer")
       ;; Normal send refused on tainted session
-      (is (false? (get (:response a-blocked-send) "ok")))
-      (is (= "session-key-tainted-rollback" (get (:response a-blocked-send) "error")))))
+      (is (false? (hub-common/fx-reply a-blocked-send "ok")))
+      (is (= "session-key-tainted-rollback" (hub-common/fx-reply a-blocked-send "error")))))
 
   (testing ">= 64 :stale-seq rollback returns signed rollback ACK & increments :session-stale-seq-detected"
     (let [{:keys [alice-kp bob-kp alice bob sid]} (establish-open-session 411 412 "bitecho.org/dev")
           ;; Advance Alice & Bob by 70 messages so seq 1 is stale (>= 64 lag)
           a-first (hub-dispatch/handle-command alice {"cmd" "send" "session_id" sid "text" "stale-1" "now_ms" 1000} (:priv alice-kp))
-          stale-env (first (:net-envelopes a-first))
+          stale-env (first (hub-common/fx-envelopes a-first))
           ;; Fast-forward Bob's replay window to seq 70 via a valid msg at seq 70
           alice-at-69 (assoc-in (:state a-first) [:sessions sid :tx-seq] 69)
           a-70 (hub-dispatch/handle-command alice-at-69 {"cmd" "send" "session_id" sid "text" "msg-70" "now_ms" 2000} (:priv alice-kp))
-          b-70 (rx-v2 bob (first (:net-envelopes a-70)) (:priv bob-kp))
+          b-70 (rx-v2 bob (first (hub-common/fx-envelopes a-70)) (:priv bob-kp))
           ;; Now deliver stale seq 1 -> >= 64 lag
           b-stale (rx-v2 (:state b-70) stale-env (:priv bob-kp))
-          ack-msg (hub-wire/unwrap-wire-message (first (:net-envelopes b-stale)))]
+          ack-msg (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes b-stale)))]
       (is (= 1 (get-in (:state b-70) [:diagnostics :session-rx-gap-detected]))
           "Jump from 0/1 to 70 must be recorded as rx gap when rx-high-seq > 0 or gap > 1")
       (is (= 1 (get-in (:state b-stale) [:diagnostics :session-stale-seq-detected])))
@@ -458,8 +458,8 @@
   (testing "Zero legacy-signature fallback: grafting rollback fields onto legacy-signed ACK is rejected; overflow DoS rejected"
     (let [{:keys [alice-kp bob-kp alice bob sid]} (establish-open-session 421 422 "bitecho.org/dev")
           a1 (hub-dispatch/handle-command alice {"cmd" "send" "session_id" sid "text" "hi" "now_ms" 1000} (:priv alice-kp))
-          b1 (rx-v2 bob (first (:net-envelopes a1)) (:priv bob-kp))
-          normal-ack-msg (hub-wire/unwrap-wire-message (first (:net-envelopes b1)))
+          b1 (rx-v2 bob (first (hub-common/fx-envelopes a1)) (:priv bob-kp))
+          normal-ack-msg (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes b1)))
           ;; Graft :replay-rejected? true onto a legacy-signed ACK without re-signing
           forged-ack (assoc normal-ack-msg :replay-rejected? true :rejected-seq 1 :peer-high-seq 50)
           res-forged (rx-v2 (:state a1) forged-ack (:priv alice-kp))
@@ -807,7 +807,7 @@
                            :generation 4}
               :conn {:phase :open :generation 4}}
           res (browser/exec-browser-cli st "status" (:priv kp))
-          resp (:response res)]
+          resp (hub-common/fx-reply res)]
       (is (true? (get resp "ok")))
       (is (true? (get resp "connected")) "Nested :mesh-conns :peers with open peers must report connected: true")
       (is (true? (get resp "transport_healthy")) "Nested :mesh-conns :peers with open peers must report transport_healthy: true")
@@ -1071,7 +1071,7 @@
                                                         "data" payload}
                                                        (:private kp))
                       st1 (:state res)
-                      resp (:response res)]
+                      resp (hub-common/fx-reply res)]
                   (and (false? (get resp "ok"))
                        (= "storage-publish-failed" (get resp "error"))
                        (= "storage" (get resp "category"))
@@ -1110,7 +1110,7 @@
                                 {:ok? false :status 503 :error "relay-unavailable"})
                       committed (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep) outcome)
                       st1 (:state committed)
-                      resp (:response committed)]
+                      resp (hub-common/fx-reply committed)]
                   (and no-premature-commit?
                        (if net-ok?
                          (and (true? (get resp "ok"))
@@ -1137,7 +1137,7 @@
                       cmd (cli/build-cmd-map "storage-put" ["--subnet-id" sub "--slot" slot "--data" payload "--local-only"])
                       res (hub-dispatch/handle-command st0 cmd (:private kp))
                       st1 (:state res)
-                      resp (:response res)]
+                      resp (hub-common/fx-reply res)]
                   (and (true? (get cmd "local_only"))
                        (true? (get resp "ok"))
                        (false? (get resp "replicated"))
@@ -1206,7 +1206,7 @@
           pub-hex (basalt/bytes->hex (:public kp))
           st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
           res (hub-dispatch/handle-command st0 {"cmd" "send" "session_id" "missing-sess" "text" "hello"} (:private kp))
-          resp (:response res)
+          resp (hub-common/fx-reply res)
           st1 (:state res)]
       (is (false? (get resp "ok")))
       (is (= "session-not-open" (get resp "error")))
@@ -1222,7 +1222,7 @@
           st0 (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
                      :account {:balance 10 :spendable 10 :seq 0})
           res (hub-dispatch/handle-command st0 {"cmd" "broadcast" "subnet_id" "devnet.bitecho.org" "text" "hi" "burn" 500} (:private kp))
-          resp (:response res)
+          resp (hub-common/fx-reply res)
           st1 (:state res)]
       (is (false? (get resp "ok")))
       (is (= "insufficient-balance" (get resp "error")))
@@ -1264,7 +1264,7 @@
         (is (= :envelope-v2-emit-retired (:error r-false)))
         (is (false? (:ok? r-bare)))
         (is (= :envelope-v2-emit-retired (:error r-bare)))
-        (is (= 2 (:v (first (:net-envelopes upgraded)))))))))
+        (is (= 2 (:v (first (hub-common/fx-envelopes upgraded)))))))))
 
 #?(:clj
    (deftest gate-0b-n5-rule6-enforcing-flags-behavioral-reader-inventory-test
@@ -2463,11 +2463,11 @@
                                                     :reoffer-recommended? true
                                                     :quarantine-reason :stale-backup-tx-seq-rollback}))
           res (hub-dispatch/handle-command state {"cmd" "send" "session_id" "sess-q" "text" "hello"} (:private kp-map))]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "session-quarantined" (get-in res [:response "error"])))
-      (is (= "session" (get-in res [:response "category"])))
-      (is (true? (get-in res [:response "recoverable"])))
-      (is (true? (get-in res [:response "detail" "rekey_required"])))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "session-quarantined" (hub-common/fx-reply res "error")))
+      (is (= "session" (hub-common/fx-reply res "category")))
+      (is (true? (hub-common/fx-reply res "recoverable")))
+      (is (true? (get-in (hub-common/fx-reply res) ["detail" "rekey_required"])))
       (is (pos? (long (get-in res [:state :diagnostics :session-quarantined] 0)))))))
 
 (deftest test-status-core-surfaces-keystore-security-tier

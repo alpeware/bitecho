@@ -5,17 +5,18 @@
    - #6 (B3): Cold-start HTTP pointer-layer read-through for `artifact-list` and `artifact-get`
      (`--path` and `--cid`), fail-closed CID verification, and honest async `:http-relay` send
      outcome (no optimistic `ok: true` when relay rejects with `not-found`)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.core.data :as data]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (defn- make-node
   [seed & [{:keys [subnet-id subscribed-subnets balance]
@@ -60,9 +61,9 @@
           st-vec (assoc (:state n) :subscribed-subnets ["bitecho.org/dev" "global"])
           r-join (hub-dispatch/handle-command st-vec {"cmd" "subscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))
           r-leave (hub-dispatch/handle-command (:state r-join) {"cmd" "unsubscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))]
-      (is (true? (get-in r-join [:response "ok"])))
+      (is (true? (hub-common/fx-reply r-join "ok")))
       (is (set? (:subscribed-subnets (:state r-join))))
-      (is (true? (get-in r-leave [:response "ok"])))
+      (is (true? (hub-common/fx-reply r-leave "ok")))
       (is (set? (:subscribed-subnets (:state r-leave))))
       (is (not (contains? (:subscribed-subnets (:state r-leave)) "bitecho.org/matrix-v3-tmp"))))))
 
@@ -118,13 +119,13 @@
           get-cid-res (hub-dispatch/handle-command (:state h-cid) {"cmd" "artifact-get" "cid" cid} (:privkey cold-node))
           h-bad (hub-storage/hydrate-fetched-artifact-blob (:state cold-node) cid (fressian/utf8->bytes "tampered"))]
       (is (true? (:ok? h-ptr)) (pr-str h-ptr))
-      (is (= 1 (get-in list-res [:response "count"])))
+      (is (= 1 (hub-common/fx-reply list-res "count")))
       (is (true? (:ok? h-path)) (pr-str h-path))
-      (is (true? (get-in get-path-res [:response "ok"])))
-      (is (= cid (get-in get-path-res [:response "cid"])))
+      (is (true? (hub-common/fx-reply get-path-res "ok")))
+      (is (= cid (hub-common/fx-reply get-path-res "cid")))
       (is (true? (:ok? h-cid)) (pr-str h-cid))
-      (is (true? (get-in get-cid-res [:response "ok"])))
-      (is (= cid (get-in get-cid-res [:response "cid"])))
+      (is (true? (hub-common/fx-reply get-cid-res "ok")))
+      (is (= cid (hub-common/fx-reply get-cid-res "cid")))
       (is (false? (:ok? h-bad)))
       (is (= :remote-blob-cid-mismatch (:error h-bad))))))
 

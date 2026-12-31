@@ -111,11 +111,11 @@
                   "amount" 2000}
                  (:priv payer)
                  (:opts payer))
-            lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (:net-envelopes bcr))
+            lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (hub-common/fx-envelopes bcr))
             lock-ev (when lock-env
                       (assoc (:event lock-env) :sender (:principal-id payer)))]
-        (is (true? (get-in bcr [:response "ok"])) (str "bounty-create response: " (pr-str (:response bcr))))
-        (is (true? (get-in bcr [:response "generalized"])))
+        (is (true? (hub-common/fx-reply bcr "ok")) (str "bounty-create response: " (pr-str (hub-common/fx-reply bcr))))
+        (is (true? (hub-common/fx-reply bcr "generalized")))
         (is (some? lock-env) "Expected signed :lock-intent agent envelope from generalized bounty-create")
         (is (= bid (:bounty-id lock-ev)))
         (is (= take-bps (:take-bps lock-ev)))
@@ -173,7 +173,7 @@
                            "traces" traces}
                           (:priv payer)
                           (:opts payer))
-              rel-env (some #(when (= :release-intent (get-in % [:event :type])) %) (:net-envelopes settle-res))
+              rel-env (some #(when (= :release-intent (get-in % [:event :type])) %) (hub-common/fx-envelopes settle-res))
               rel-ev (when rel-env (assoc (:event rel-env) :sender (:principal-id payer)))
               cons-sm0 (assoc sm0 :peers-map {"node-1" {}})
               cons-lock-rcpt (first (:pending-receipts (:state (sm/handle-event cons-sm0 lock-ev))))
@@ -206,10 +206,10 @@
               sm-settled (when rel-ev (:state (sm/handle-event sm1 rel-ev)))
               expected-take (escrow/calculate-escrow-settlement-take 2000 take-bps)
               expected-payout (- 2000 expected-take)]
-          (is (true? (get-in settle-res [:response "ok"])) (str "bounty-settle response: " (pr-str (:response settle-res))))
-          (is (true? (get-in settle-res [:response "generalized"])))
-          (is (= expected-payout (get-in settle-res [:response "payout_ech"])))
-          (is (= expected-take (get-in settle-res [:response "protocol_take"])))
+          (is (true? (hub-common/fx-reply settle-res "ok")) (str "bounty-settle response: " (pr-str (hub-common/fx-reply settle-res))))
+          (is (true? (hub-common/fx-reply settle-res "generalized")))
+          (is (= expected-payout (hub-common/fx-reply settle-res "payout_ech")))
+          (is (= expected-take (hub-common/fx-reply settle-res "protocol_take")))
           (is (some? rel-env) "Expected :release-intent envelope")
           (is (= 1 (count (:pending-receipts (:state cons-rel))))
               "Consensus mode must verify attached :principal-proof and stage generalized :release-intent")
@@ -240,8 +240,8 @@
                              "traces" [{:trace/id "tr-1" :trace/actor-pubkey (:pubkey other-claimant) :trace/deliverable-cid "cid-1"}]}
                             (:priv payer)
                             (:opts payer))]
-            (is (false? (get-in bad-settle [:response "ok"])))
-            (is (empty? (:net-envelopes bad-settle)))
+            (is (false? (hub-common/fx-reply bad-settle "ok")))
+            (is (empty? (hub-common/fx-envelopes bad-settle)))
             (is (pos? (get-in (:state bad-settle) [:diagnostics :bounty-predicate-settle-rejected] 0))))
           ;; Malformed/missing :take-bps and non-positive amount must fail closed
           (let [missing-tb (escrow/eval-bounty-escrow-settlement
@@ -284,9 +284,9 @@
             (is (= :invalid-take-bps (:error missing-tb)))
             (is (false? (:ok? low-tb)))
             (is (= :invalid-take-bps (:error low-tb)))
-            (is (false? (get-in zero-amt [:response "ok"])))
-            (is (empty? (:net-envelopes zero-amt)))
-            (is (nil? (get-in legacy-bcr [:response "generalized"]))
+            (is (false? (hub-common/fx-reply zero-amt "ok")))
+            (is (empty? (hub-common/fx-envelopes zero-amt)))
+            (is (nil? (hub-common/fx-reply legacy-bcr "generalized"))
                 "Legacy 3-of-3 --bip-cid bounty-create must remain on exec-bounty-create")))))))
 
 (deftest generalized-bounty-mesh-and-datalog-projection-test
@@ -357,19 +357,19 @@
                                    :trace/deliverable-cid "cid-rem-1"}]}
                        (:priv remote-pqc)
                        (:opts remote-pqc))]
-    (is (true? (get-in bcr [:response "ok"])))
-    (is (true? (get-in bcr2 [:response "ok"])))
+    (is (true? (hub-common/fx-reply bcr "ok")))
+    (is (true? (hub-common/fx-reply bcr2 "ok")))
     (is (true? (read-index/source-refs-fresh? (:read-index st2) st2)))
     (is (= #{"b-gen-ed-01" "b-gen-ed-02"} (set (map :bounty/id indexed))))
     (is (= #{:locked} (set (map :bounty/status indexed))))
     (is (= #{"bounty/b-gen-ed-01" "bounty/b-gen-ed-02"} (set (map :capability/path cap-indexed))))
-    (is (= 2 (get-in clist [:response "count"])))
-    (is (= #{"governance/bounty"} (set (map #(get % "capability_type") (get-in clist [:response "capabilities"])))))
-    (is (true? (get-in remote-settle [:response "ok"])) (str "remote-settle: " (pr-str (:response remote-settle))))
-    (is (= (:principal-id remote-pqc) (get-in remote-settle [:response "claimant_pubkey"])))
+    (is (= 2 (hub-common/fx-reply clist "count")))
+    (is (= #{"governance/bounty"} (set (map #(get % "capability_type") (hub-common/fx-reply clist "capabilities")))))
+    (is (true? (hub-common/fx-reply remote-settle "ok")) (str "remote-settle: " (pr-str (hub-common/fx-reply remote-settle))))
+    (is (= (:principal-id remote-pqc) (hub-common/fx-reply remote-settle "claimant_pubkey")))
     #?(:clj
        (testing "Mesh unwrap accepts generalized :lock-intent and rejects malformed :take-bps"
-         (let [lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (:net-envelopes bcr))
+         (let [lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (hub-common/fx-envelopes bcr))
                bad-env (update lock-env :event assoc :take-bps -5)
                wire-ok (fressian/encode-wire lock-env)
                wire-bad (fressian/encode-wire bad-env)]
@@ -464,8 +464,8 @@
                "deliverable" deliv
                "traces" traces}
               (:priv payer))
-         lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (:net-envelopes bcr))
-         rel-env (some #(when (= :release-intent (get-in % [:event :type])) %) (:net-envelopes bst))
+         lock-env (some #(when (= :lock-intent (get-in % [:event :type])) %) (hub-common/fx-envelopes bcr))
+         rel-env (some #(when (= :release-intent (get-in % [:event :type])) %) (hub-common/fx-envelopes bst))
          sm0 (make-validator-state {(:pubkey payer) (+ amount-ech 1000)
                                     (:pubkey claimant) 0}
                                    curr-ep)
@@ -473,8 +473,8 @@
          sm2 (when (and sm1 rel-env) (:state (sm/handle-event sm1 (assoc (:event rel-env) :sender (:pubkey payer)))))
          exp-take (burn/calculate-settlement-take amount-ech take-bps)
          exp-payout (- amount-ech exp-take)]
-     (and (true? (get-in bcr [:response "ok"]))
-          (true? (get-in bst [:response "ok"]))
+     (and (true? (hub-common/fx-reply bcr "ok"))
+          (true? (hub-common/fx-reply bst "ok"))
           (some? sm2)
           (= :released (get-in sm2 [:escrows (:escrow-id (:event lock-env)) :status]))
           (= exp-payout (get-in sm2 [:ledger (:pubkey claimant) :balance]))

@@ -200,7 +200,7 @@
       (is (= ["/tmp/out.bin" hex] @written))
       (is (true? (:applied? bad-res)))
       (is (false? (:ok? bad-res)))
-      (is (= "artifact-out-write-failed" (get-in bad-res [:response "error"])))
+      (is (= "artifact-out-write-failed" (hub-common/fx-reply bad-res "error")))
       (is (= 1 (get-in @sa [:diagnostics :artifact-out-write-failed])))
       (is (false? (:applied? pass-res))))))
 
@@ -545,7 +545,7 @@
            (is (nil? (get-in @na-prf [:light-state :principal-id])))
            (is (nil? (get-in @na-prf [:light-state :sig-alg])))
            (is (nil? (:live-mldsa65 sanitized)))
-           (is (true? (get-in tx-res [:response "ok"])) (pr-str (:response tx-res))))))))
+           (is (true? (hub-common/fx-reply tx-res "ok")) (pr-str (hub-common/fx-reply tx-res))))))))
 
 ;; =============================================================================
 ;; Section: d89_prism_dx_cli_followups
@@ -700,7 +700,7 @@
                               :status status
                               :detail (if (= :other path-kind) "unauthorized-pointer-authority" "not-in-allowlist")
                               :confirmed-replicas []})
-                        resp (:response out)
+                        resp (hub-common/fx-reply out)
                         top-hint (get resp "hint")
                         diag-hint (get-in resp ["diagnose" "hint"])
                         expect-storage-hint? (and (= 403 status) (= :self path-kind))]
@@ -732,7 +732,7 @@
                                        "cid" cid
                                        "sync" sync?}
                                    hres (hub-dispatch/handle-command st0 cm (:privkey-bytes id))
-                                   resp (:response hres)
+                                   resp (hub-common/fx-reply hres)
                                    plan (hub-storage/plan-pointer-readthrough st0 "artifact-get" cm)
                                    rt-cid-verb (cli/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
                                (and (= "artifact-get" rt-cid-verb)
@@ -743,7 +743,7 @@
                                     (false? (get resp "ok"))
                                     (= "conflicting-artifact-targets" (get resp "error"))
                                     (= 1 (get-in hres [:state :diagnostics :artifact-get-conflicting-targets]))
-                                    (= :artifact-get-conflicting-targets (some-> hres :effects first :reason))))))]
+                                    (= :artifact-get-conflicting-targets (some-> hres hub-common/fx-extras first :reason))))))]
       (is (true? (:pass? res)) (pr-str res)))
     ;; Blank cid with path remains valid pointer-based readthrough
     (is (false? (cache/conflicting-artifact-targets? {"path" "plans/tracker.edn" "cid" "  "})))
@@ -764,11 +764,11 @@
       (is (= "unsupported-cli-flag" (get cm-map "cmd")))
       (is (= "directory-lookup" (get ok-dir "cmd")))
       (is (= "directory-lookup" (get ok-name "cmd")))
-      (is (false? (get-in res-tok [:response "ok"])))
-      (is (= "unsupported-cli-flag" (get-in res-tok [:response "error"])))
+      (is (false? (hub-common/fx-reply res-tok "ok")))
+      (is (= "unsupported-cli-flag" (hub-common/fx-reply res-tok "error")))
       (is (= 1 (get-in res-tok [:state :diagnostics :unsupported-cli-flag])))
-      (is (false? (get-in res-map [:response "ok"])))
-      (is (= "unsupported-cli-flag" (get-in res-map [:response "error"]))))))
+      (is (false? (hub-common/fx-reply res-map "ok")))
+      (is (= "unsupported-cli-flag" (hub-common/fx-reply res-map "error"))))))
 
 ;; =============================================================================
 ;; Section: d90_browser_directory_http_parity
@@ -898,16 +898,16 @@
                                       {:ok? false :status 404 :error "directory-entry-not-found"})]
                     (and (some? desc)
                          (true? (:ok? ok-res))
-                         (true? (get-in ok-res [:response "ok"]))
-                         (true? (get-in ok-res [:response "remote"]))
-                         (true? (get-in ok-res [:response "verified"]))
+                         (true? (hub-common/fx-reply ok-res "ok"))
+                         (true? (hub-common/fx-reply ok-res "remote"))
+                         (true? (hub-common/fx-reply ok-res "verified"))
                          (some? (get-in ok-res [:state :directory-cache nick]))
                          (false? (:ok? bad-sig-res))
-                         (false? (get-in bad-sig-res [:response "ok"]))
+                         (false? (hub-common/fx-reply bad-sig-res "ok"))
                          (nil? (get-in bad-sig-res [:state :directory-cache nick]))
                          (pos? (long (get-in bad-sig-res [:state :diagnostics :directory-lookup-verify-failed] 0)))
                          (false? (:ok? http-err-res))
-                         (false? (get-in http-err-res [:response "ok"]))
+                         (false? (hub-common/fx-reply http-err-res "ok"))
                          (pos? (long (get-in http-err-res [:state :diagnostics :directory-lookup-http-failed] 0))))))))
 
 (deftest test-browser-cli-exec-forwards-directory-http-post-effect
@@ -1134,7 +1134,7 @@
     (let [id (make-id "ultra-p1-serve-status")
           st0 (hub-pers/init-light-state id {})
           res (hub-dispatch/handle-command st0 {"cmd" "get"} (:privkey-bytes id))]
-      (is (true? (get-in res [:response "ok"])))
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (nil? (get-in res [:state :diagnostics :legacy-verb-used])))
       (is (not-any? #(= :legacy-verb-used (:reason %)) (:effects res))))))
 
@@ -1265,7 +1265,7 @@
                                             :detail (str "http-" status)
                                             :confirmed-replicas []}
                                    out (hub-dispatch/commit-artifact-put-compat st0 (:publish-intent prep) receipt)
-                                   resp (:response out)
+                                   resp (hub-common/fx-reply out)
                                    auth-rejected? (contains? #{401 403} status)]
                                (and (false? (:ok? out))
                                     (false? (get resp "ok"))
@@ -1299,8 +1299,8 @@
                  st0 (:publish-intent prep)
                  {:ok? false :status 403 :confirmed-replicas []
                   :replica-errors [{:status 403} {:status 503}]})]
-      (is (= "artifact-pointer-upload-rejected" (get-in all-403 [:response "error"])))
-      (is (= "artifact-replica-quorum-unmet" (get-in mixed [:response "error"]))))))
+      (is (= "artifact-pointer-upload-rejected" (hub-common/fx-reply all-403 "error")))
+      (is (= "artifact-replica-quorum-unmet" (hub-common/fx-reply mixed "error"))))))
 
 ;; =============================================================================
 ;; 4. Per-verb help <verb>, faucet-claim registration, non-zero exit on ok=false
@@ -1608,7 +1608,7 @@
                       explicit-global? (= "global" trimmed)
                       override? (and (some? trimmed) (not explicit-global?) (not= trimmed actual-persisted))
                       status-res (hub-dispatch/handle-command st1 {"cmd" "status"} (:private kp))
-                      resp (:response status-res)]
+                      resp (hub-common/fx-reply status-res)]
                   (if explicit-global?
                     (and (false? (:ok? res))
                          (true? (:blocked? res))
@@ -1677,7 +1677,7 @@
                                           :subnet-id env-sub
                                           :text "hello"}})
                       res (hub-dispatch/handle-wire-payload bob-st wire-env (:private bob-kp))
-                      dropped-mismatch? (= "subnet-mismatch" (get-in res [:response "error"]))]
+                      dropped-mismatch? (= "subnet-mismatch" (hub-common/fx-reply res "error"))]
                   (if (= target-case :unsubscribed)
                     (and dropped-mismatch?
                          (= 1 (long (or (get-in res [:state :diagnostics :subnet-mismatch-dropped]) 0))))

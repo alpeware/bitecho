@@ -18,6 +18,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
@@ -50,7 +51,7 @@
                                         "text" text
                                         "burn" burn-amt}
                                        (:priv actor))]
-    (fressian/encode-wire (first (:net-envelopes res)))))
+    (fressian/encode-wire (first (hub-common/fx-envelopes res)))))
 
 (defn- make-encrypted-broadcast-relay-envelope
   [actor subnet-id key-epoch]

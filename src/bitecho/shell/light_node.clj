@@ -1150,9 +1150,7 @@
                     :file-exists? #(.exists (io/file %))
                     :read-utf8! #(slurp (io/file %))}
         mk (fn [st resp & [effs]]
-             (cond-> (select-keys (hub-common/compat-fx st {:reply resp :extra effs})
-                                  [:state :response])
-               (some? effs) (assoc :effects effs)))]
+             (hub-common/fx-res st {:reply resp :extra effs}))]
     (case verb
       "backup-put"
       (let [res (publish-encrypted-backup! {:key-provider kp :identity identity :state state
@@ -1205,7 +1203,7 @@
                  :format-error (fn [detail] {"ok" false "cmd" "rotate-principal" "error" "keystore-unlock-failed" "detail" detail})
                  :jvm-cmd-format? true)
           %))
-       [:state :response])
+       [:state :effects])
 
       ("provision-kem-keys" "rotate-kem-keys")
       (select-keys
@@ -1217,7 +1215,7 @@
                   :enc-file-path (fn [] (.getAbsolutePath (io/file ks-path)))
                   :write-utf8-atomic! #(jvm-shell/write-atomic-fsync! (str %1) (.getBytes ^String %2 "UTF-8")))
            done)))
-       [:state :response])
+       [:state :effects])
       nil)))
 
 (defn- apply-jvm-startup-diagnostics!
@@ -1502,9 +1500,7 @@
         q-opts (cond-> (merge opts prep {:identity identity})
                  (map? target-node) (assoc :node target-node))
         outcome (query-statusz! state-atom q-opts)]
-    (assoc (hub-common/native->compat
-            (hub-common/hub-fx @state-atom {:reply (hub-ops/format-statusz-response outcome)}))
-           :effects [])))
+    (hub-common/fx-res @state-atom {:reply (hub-ops/format-statusz-response outcome)})))
 
 (def init-conn-state
   "Canonical alias for `ln-shared/init-conn-state` bound to `:jvm-light-node`."
@@ -3108,7 +3104,8 @@
                 (emit-json-line! out-writer (:blocked-event hyd) events-out)
                 (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
                                 {:error :cross-network-subnet-switch-blocked})))
-            _ (doseq [ev (:stdout-events hyd)] (emit-json-line! out-writer ev events-out))
+            hyd-evs (hub-common/fx-stdout-events hyd)
+            _ (doseq [ev hyd-evs] (emit-json-line! out-writer ev events-out))
             initial-state0 (apply-jvm-startup-diagnostics! (:state hyd) identity @load-diags-atom)
             _ (err-json! (:security-flags-event hyd))
             active-gen (long (or (:release-generation tr-boot)

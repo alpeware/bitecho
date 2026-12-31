@@ -1,33 +1,34 @@
 (ns bitecho.transport.peer-rpc-test
   "Canonical E2EE Peer-RPC, DevOps Admin Idempotency, PQC Grant-v1, and Sandboxed SCI REPL
    test suite (graduated from BIP-053 M1, PR 1 & PR 2)."
-  (:require [bitecho.config.flags :as flags]
-            [bitecho.core.grant :as grant]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.rpc.registry :as rpc-reg]
-            #?(:clj [bitecho.shell.light-node :as light-node])
-            [bitecho.shell.server-shared :as server-shared]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.peer-rpc :as peer-rpc]
-            [bitecho.transport.rpc :as transport-rpc]
-            [bitecho.transport.sci-repl :as sci-repl]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.config.flags :as flags]
+               [bitecho.core.grant :as grant]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.economy.puzzle-ops :as puzzle-ops]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.ops :as hub-ops]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.light-node.args :as args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.rpc.registry :as rpc-reg]
+               #?(:clj [bitecho.shell.light-node :as light-node])
+               [bitecho.shell.server-shared :as server-shared]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [bitecho.transport.peer-rpc :as peer-rpc]
+               [bitecho.transport.rpc :as transport-rpc]
+               [bitecho.transport.sci-repl :as sci-repl]
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Shared Peer-RPC Helpers
@@ -44,17 +45,17 @@
    (reduce (fn [{:keys [state net-envelopes stdout-events]} env]
              (let [res (hub-dispatch/handle-wire-payload state (fressian/encode-wire (env2-h/upgrade-env env)) recv-sk transport-opts)]
                {:state (:state res)
-                :net-envelopes (into net-envelopes (:net-envelopes res))
-                :stdout-events (into stdout-events (:stdout-events res))}))
+                :net-envelopes (into net-envelopes (hub-common/fx-envelopes res))
+                :stdout-events (into stdout-events (hub-common/fx-stdout-events res))}))
            {:state recv-state :net-envelopes [] :stdout-events []}
            envs)))
 
 (defn- establish-e2ee-session [alice bob]
   (let [r-offer (hub-dispatch/handle-command (:state alice) {"cmd" "offer" "to" (:pk bob) "now_ms" 1000000} (:sk alice))
-        sid (get-in r-offer [:response "session_id"])
-        d1 (deliver-envelopes (:state bob) (:sk bob) (:net-envelopes r-offer))
+        sid (hub-common/fx-reply r-offer "session_id")
+        d1 (deliver-envelopes (:state bob) (:sk bob) (hub-common/fx-envelopes r-offer))
         r-acc (hub-dispatch/handle-command (:state d1) {"cmd" "accept" "session_id" sid "now_ms" 1000001} (:sk bob))
-        d2 (deliver-envelopes (:state r-offer) (:sk alice) (:net-envelopes r-acc))]
+        d2 (deliver-envelopes (:state r-offer) (:sk alice) (hub-common/fx-envelopes r-acc))]
     {:session-id sid :alice (assoc alice :state (:state d2)) :bob (assoc bob :state (:state r-acc))}))
 
 (defn- mk-dsa [tag]
@@ -299,37 +300,37 @@
   (testing "Live E2EE session: default-deny, grant/status/repl/loop/mealy/revoke, unsolicited drop, trusted clock & Sans-IO"
     (let [{:keys [session-id alice bob]} (establish-e2ee-session (env2-h/make-peer-node 41 100) (env2-h/make-peer-node 42 100))
           r-deny (hub-dispatch/handle-command (:state alice) {"cmd" "rpc" "session_id" session-id "op" "status" "req_id" "req-deny-1" "now_ms" 1000010} (:sk alice))
-          b-deny (deliver-envelopes (:state bob) (:sk bob) (:net-envelopes r-deny))
-          a-deny (deliver-envelopes (:state r-deny) (:sk alice) (:net-envelopes b-deny))
+          b-deny (deliver-envelopes (:state bob) (:sk bob) (hub-common/fx-envelopes r-deny))
+          a-deny (deliver-envelopes (:state r-deny) (:sk alice) (hub-common/fx-envelopes b-deny))
           b-grant (hub-dispatch/handle-command (:state bob) {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status,sci-eval,mealy/spawn" "tier" "readonly" "now_ms" 1000020} (:sk bob))
           r-stat (hub-dispatch/handle-command (:state alice) {"cmd" "rpc" "session_id" session-id "op" "status" "req_id" "req-status-1" "now_ms" 1000030} (:sk alice))
-          b1 (deliver-envelopes (:state b-grant) (:sk bob) (:net-envelopes r-stat))
-          a1 (deliver-envelopes (:state r-stat) (:sk alice) (:net-envelopes b1))
+          b1 (deliver-envelopes (:state b-grant) (:sk bob) (hub-common/fx-envelopes r-stat))
+          a1 (deliver-envelopes (:state r-stat) (:sk alice) (hub-common/fx-envelopes b1))
           r-repl (hub-dispatch/handle-command (:state a1) {"cmd" "repl" "session_id" session-id "expr" "(+ 23 (repl/epoch))" "req_id" "req-repl-1" "now_ms" 1000040} (:sk alice))
-          b2 (deliver-envelopes (:state b1) (:sk bob) (:net-envelopes r-repl))
-          a2 (deliver-envelopes (:state r-repl) (:sk alice) (:net-envelopes b2))
+          b2 (deliver-envelopes (:state b1) (:sk bob) (hub-common/fx-envelopes r-repl))
+          a2 (deliver-envelopes (:state r-repl) (:sk alice) (hub-common/fx-envelopes b2))
           r-loop (hub-dispatch/handle-command (:state a2) {"cmd" "repl" "session_id" session-id "expr" "(dotimes [i 1000000000] i)" "req_id" "req-loop-1" "now_ms" 1000050} (:sk alice))
-          b3 (deliver-envelopes (:state b2) (:sk bob) (:net-envelopes r-loop))
-          a3 (deliver-envelopes (:state r-loop) (:sk alice) (:net-envelopes b3))
+          b3 (deliver-envelopes (:state b2) (:sk bob) (hub-common/fx-envelopes r-loop))
+          a3 (deliver-envelopes (:state r-loop) (:sk alice) (hub-common/fx-envelopes b3))
           r-mealy (hub-dispatch/handle-command (:state a3) {"cmd" "rpc" "session_id" session-id "op" "mealy/spawn" "payload" "{:agent \"demo\"}" "req_id" "req-mealy-1" "now_ms" 1000060} (:sk alice))
-          b4 (deliver-envelopes (:state b3) (:sk bob) (:net-envelopes r-mealy))
+          b4 (deliver-envelopes (:state b3) (:sk bob) (hub-common/fx-envelopes r-mealy))
           b-resp (hub-dispatch/handle-command (:state b4) {"cmd" "rpc-respond" "session_id" session-id "req_id" "req-mealy-1" "op" "mealy/spawn" "ok" true "result" {:spawned true :agent "demo"} "now_ms" 1000065} (:sk bob))
-          a4 (deliver-envelopes (:state r-mealy) (:sk alice) (:net-envelopes b-resp))
+          a4 (deliver-envelopes (:state r-mealy) (:sk alice) (hub-common/fx-envelopes b-resp))
           b-rev (hub-dispatch/handle-command (:state b-resp) {"cmd" "rpc-policy" "peer" (:pk alice) "revoke" true} (:sk bob))
           r-after (hub-dispatch/handle-command (:state a4) {"cmd" "rpc" "session_id" session-id "op" "status" "req_id" "req-after-revoke" "now_ms" 1000070} (:sk alice))
-          b5 (deliver-envelopes (:state b-rev) (:sk bob) (:net-envelopes r-after))
-          a5 (deliver-envelopes (:state r-after) (:sk alice) (:net-envelopes b5))
+          b5 (deliver-envelopes (:state b-rev) (:sk bob) (hub-common/fx-envelopes r-after))
+          a5 (deliver-envelopes (:state r-after) (:sk alice) (hub-common/fx-envelopes b5))
           unsol (hub-dispatch/handle-command (:state bob) {"cmd" "rpc-respond" "session_id" session-id "req_id" "req-never-sent" "op" "status" "ok" true "result" {:spoofed true} "now_ms" 1000080} (:sk bob))
-          a-unsol (deliver-envelopes (:state alice) (:sk alice) (:net-envelopes unsol))
+          a-unsol (deliver-envelopes (:state alice) (:sk alice) (hub-common/fx-envelopes unsol))
           b-ttl (hub-dispatch/handle-command (:state bob) {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status" "ttl_ms" 1000 "now_ms" 1000000} (:sk bob))
           r-exp (hub-dispatch/handle-command (:state alice) {"cmd" "rpc" "session_id" session-id "op" "status" "req_id" "req-exp-bypass" "now_ms" 1000500} (:sk alice))
-          b-exp (deliver-envelopes (:state b-ttl) (:sk bob) (:net-envelopes r-exp) {:now-ms 999999999})
-          a-exp (deliver-envelopes (:state r-exp) (:sk alice) (:net-envelopes b-exp) {:now-ms 1000510})
+          b-exp (deliver-envelopes (:state b-ttl) (:sk bob) (hub-common/fx-envelopes r-exp) {:now-ms 999999999})
+          a-exp (deliver-envelopes (:state r-exp) (:sk alice) (hub-common/fx-envelopes b-exp) {:now-ms 1000510})
           b-no-ttl (hub-dispatch/handle-command (:state b-exp) {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status" "now_ms" 1000000} (:sk bob))
           r-stale (hub-dispatch/handle-command (assoc (:state a-exp) :epoch 0 :finalized-epoch 0) {"cmd" "rpc" "session_id" session-id "op" "status" "req_id" "req-stale-ts" "now_ms" 1000000} (:sk alice))
-          b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (:net-envelopes r-stale) {:now-ms 2000000})
-          a-stale (deliver-envelopes (:state r-stale) (:sk alice) (:net-envelopes b-stale) {:now-ms 1000010})
-          get-rpc-evt #(some (fn [e] (when (= "peer-rpc-response" (get e "event")) e)) (:stdout-events %))]
+          b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (hub-common/fx-envelopes r-stale) {:now-ms 2000000})
+          a-stale (deliver-envelopes (:state r-stale) (:sk alice) (hub-common/fx-envelopes b-stale) {:now-ms 1000010})
+          get-rpc-evt #(some (fn [e] (when (= "peer-rpc-response" (get e "event")) e)) (hub-common/fx-stdout-events %))]
       (is (empty? (:inbox (:state b-deny))))
       (is (= "peer-rpc-op-denied" (get (get-rpc-evt a-deny) "error")))
       (is (= 100 (get-in (get-rpc-evt a1) ["result" :finalized-epoch])))
@@ -349,19 +350,19 @@
                                                {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "devops/service-restart,devops/disk-free" "tier" "devops-admin" "now_ms" 1000010} (:sk bob))
           exec-count (atom 0)
           r1 (hub-dispatch/handle-command (:state alice) {"cmd" "rpc" "session_id" session-id "op" "devops/service-restart" "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}" "req_id" "req-devops-42" "now_ms" 1000020} (:sk alice))
-          b1 (deliver-envelopes (:state b-grant) (:sk bob) (:net-envelopes r1))
-          exec-evt1 (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (:stdout-events b1))
+          b1 (deliver-envelopes (:state b-grant) (:sk bob) (hub-common/fx-envelopes r1))
+          exec-evt1 (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (hub-common/fx-stdout-events b1))
           _ (swap! exec-count inc)
           b1-resp (hub-dispatch/handle-command (:state b1) {"cmd" "rpc-respond" "session_id" (get exec-evt1 "session_id") "req_id" (get exec-evt1 "req_id") "op" (get exec-evt1 "op") "ok" true "result" {:status "restarted" :output "ok passphrase=TOPSECRET123"} "now_ms" 1000025} (:sk bob))
-          a1 (deliver-envelopes (:state r1) (:sk alice) (:net-envelopes b1-resp))
+          a1 (deliver-envelopes (:state r1) (:sk alice) (hub-common/fx-envelopes b1-resp))
           r2 (hub-dispatch/handle-command (:state a1) {"cmd" "rpc" "session_id" session-id "op" "devops/service-restart" "payload" "{:service \"bitecho-validator\" :idempotency-key \"idem-restart-42\"}" "req_id" "req-devops-42" "now_ms" 1000030} (:sk alice))
-          b2 (deliver-envelopes (:state b1-resp) (:sk bob) (:net-envelopes r2))
-          a2 (deliver-envelopes (:state r2) (:sk alice) (:net-envelopes b2))
-          res2 (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a2))
+          b2 (deliver-envelopes (:state b1-resp) (:sk bob) (hub-common/fx-envelopes r2))
+          a2 (deliver-envelopes (:state r2) (:sk alice) (hub-common/fx-envelopes b2))
+          res2 (some #(when (= "peer-rpc-response" (get % "event")) %) (hub-common/fx-stdout-events a2))
           spec (get (into {} (map (juxt :flag identity)) flags/flag-registry) "--enable-peer-devops-admin")]
       (is (= 1 @exec-count))
-      (is (nil? (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (:stdout-events b2))))
-      (is (some? (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (:stdout-events b2))))
+      (is (nil? (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (hub-common/fx-stdout-events b2))))
+      (is (some? (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (hub-common/fx-stdout-events b2))))
       (is (= "restarted" (get-in res2 ["result" :status])))
       (is (not (str/includes? (str (get-in res2 ["result" :output])) "TOPSECRET123")))
       (is (= ["rpc" "nexus" "status"] (mapv #(get (:cmd-map (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status"])) %) ["cmd" "peer" "op"])))

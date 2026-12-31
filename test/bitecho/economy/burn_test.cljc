@@ -1,24 +1,25 @@
 (ns bitecho.economy.burn-test
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.burn :as burn]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            #?(:clj [bitecho.shell.http :as shell-http])
-            [bitecho.state-machine :as sm]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.config :as config]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.burn :as burn]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               #?(:clj [bitecho.shell.http :as shell-http])
+               [bitecho.state-machine :as sm]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (deftest constants-test
   (testing "Burn constants match 42B-scale fee parameters"
@@ -223,7 +224,7 @@
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)
           gossip-env (env2-h/upgrade-env
-                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (hub-common/fx-envelopes offer-res)))
                       dave-sk)
           wire-bytes (fressian/encode-wire gossip-env)
           st0 (relay/init-relay-state {:min-signaling-burn 100})
@@ -250,9 +251,9 @@
                      ln-st0
                      {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
                      dave-sk)
-          _ (is (true? (get-in offer-res [:response "ok"])) (pr-str (:response offer-res)))
+          _ (is (true? (hub-common/fx-reply offer-res "ok")) (pr-str (hub-common/fx-reply offer-res)))
           gossip-env (env2-h/upgrade-env
-                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+                      (first (filter #(= :receive-gossip (get-in % [:event :type])) (hub-common/fx-envelopes offer-res)))
                       dave-sk)
           _ (is (some? gossip-env) "offer must emit :receive-gossip envelope")
           ;; 2. Infra-node relay accepts gossip-env and emits :forward-to-validators

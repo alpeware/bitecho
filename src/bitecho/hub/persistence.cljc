@@ -622,8 +622,8 @@
   [state new-genesis-cid]
   (let [new-cid (schema/normalize-cid64 new-genesis-cid)
         stored-cid (when (map? state) (schema/normalize-cid64 (:network-genesis-cid state)))
-        noop (merge (hub-common/native->compat (hub-common/hub-fx state {}))
-                    {:cleared? false :recorded? false :effects []})]
+        noop (merge (hub-common/fx-res state {})
+                    {:cleared? false :recorded? false})]
     (cond
       (or (not (map? state)) (nil? new-cid) (= stored-cid new-cid))
       noop
@@ -648,13 +648,13 @@
                       {:fx/type :fx/diagnose
                        :reason :spend-dacs-cleared-on-generation-reset
                        :cleared-count evicted-sd})]
-        (merge (hub-common/native->compat
-                (hub-common/hub-fx st'
-                                   {:stdout [{"event" "genesis-cid-cache-cleared"
-                                              "prev_genesis_cid" stored-cid
-                                              "new_genesis_cid" new-cid
-                                              "prev_finalized_epoch" prev-fin}]
-                                    :extra (cond-> [diag] sd-diag (conj sd-diag))}))
+        (merge (hub-common/fx-res
+                st'
+                {:stdout [{"event" "genesis-cid-cache-cleared"
+                           "prev_genesis_cid" stored-cid
+                           "new_genesis_cid" new-cid
+                           "prev_finalized_epoch" prev-fin}]
+                 :extra (cond-> [diag] sd-diag (conj sd-diag))})
                {:cleared? true :recorded? false
                 :prev-genesis-cid stored-cid :new-genesis-cid new-cid
                 :prev-finalized-epoch prev-fin})))))

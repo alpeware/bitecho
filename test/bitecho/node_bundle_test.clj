@@ -4,18 +4,19 @@
      dials its UDP WebRTC listener on 127.0.0.1:<free-port> using `datachannel.api/start!`,
      sends a signed :p2p-link-bind Fressian envelope on open, and verifies the Node daemon
      emits {\"event\":\"p2p-connected\",\"session_id\":sid,\"peer\":...,\"transport\":\"udp\",\"zero_burn\":true}."
-  (:require [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.light-node :as light-shell]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.data.json :as json]
-            [clojure.java.io :as io]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [datachannel.api :as api])
+  (:require    [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.messaging :as hub-msg]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.shell.light-node :as light-shell]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.data.json :as json]
+               [clojure.java.io :as io]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [datachannel.api :as api])
   (:import [java.net ServerSocket]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -35,10 +36,10 @@
                                                {"cmd" "offer" "callee" (:pubkey-hex id-node) "price" 0 "burn" 0}
                                                (:privkey-bytes id-client)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-client)))
-          sid (get-in off-res [:response "session_id"])
+          sid (hub-common/fx-reply off-res "session_id")
           node-off (reduce (fn [s env] (:state (hub-dispatch/handle-wire-payload s env (:privkey-bytes id-node))))
                            st-node
-                           (:net-envelopes off-res))
+                           (hub-common/fx-envelopes off-res))
           acc-res (hub-dispatch/handle-command node-off {"cmd" "accept" "session_id" sid}
                                                (:privkey-bytes id-node)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-node)))

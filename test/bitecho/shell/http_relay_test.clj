@@ -2,17 +2,18 @@
   "Integration test suite for HTTP Gateway Relay (/relay/v1/*) endpoints
    verifying end-to-end light-node communication, proof-of-possession auth,
    long-polling, payload limits, and chain-state over cleartext and HTTPS."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.shell.http :as http-shell]
-            [bitecho.shell.light-node :as light-node]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.data.json :as json]
-            [clojure.test :refer [deftest is testing]])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.shell.http :as http-shell]
+               [bitecho.shell.light-node :as light-node]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.data.json :as json]
+               [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]))
 
@@ -103,8 +104,8 @@
                                                      {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                      (:privkey-bytes alice-id)
                                                      (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
-                sid (get-in off-res [:response "session_id"])
-                off-envs (:net-envelopes off-res)]
+                sid (hub-common/fx-reply off-res "session_id")
+                off-envs (hub-common/fx-envelopes off-res)]
             (is (seq off-envs))
             (is (string? sid))
 
@@ -134,7 +135,7 @@
                                                            {"cmd" "accept" "session_id" sid}
                                                            (:privkey-bytes bob-id)
                                                            (env2-h/v2-cmd-opts (:privkey-bytes bob-id)))
-                      acc-envs (:net-envelopes acc-res)]
+                      acc-envs (hub-common/fx-envelopes acc-res)]
                   (is (seq acc-envs))
 
                   ;; 5. Bob sends accept envelope to relay
@@ -191,7 +192,7 @@
                                                                     {"cmd" "send" "session_id" sid "text" "relay works seamlessly!"}
                                                                     (:privkey-bytes alice-id)
                                                                     (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
-                              msg-envs (:net-envelopes send-res)]
+                              msg-envs (hub-common/fx-envelopes send-res)]
                           (is (seq msg-envs))
                           (doseq [m-env msg-envs]
                             (let [sub (light-node/submit-relay-envelope! relay-url m-env)]
@@ -206,7 +207,7 @@
                           (let [delivered-events (mapcat (fn [item]
                                                            (let [wire-env (basalt/hex->bytes (or (get item "envelope_hex") (get item "envelope")))
                                                                  r (hub-dispatch/handle-wire-payload (:state acc-res) wire-env (:privkey-bytes bob-id))]
-                                                             (:stdout-events r)))
+                                                             (hub-common/fx-stdout-events r)))
                                                          polled-msgs)]
                             (is (some (fn [ev] (and (= "message-received" (get ev "event"))
                                                     (= "relay works seamlessly!" (get ev "text"))))
@@ -472,7 +473,7 @@
                                                  {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                  (:privkey-bytes alice-id)
                                                  (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
-            off-envs (:net-envelopes off-res)]
+            off-envs (hub-common/fx-envelopes off-res)]
         (is (seq off-envs))
         ;; Submit offer to Server 1
         (doseq [env off-envs]

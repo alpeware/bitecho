@@ -8,17 +8,18 @@
    - `prepare-broadcast` MUST fail closed with `:encrypted-broadcast-missing-key` (zero
      burn deducted, zero cleartext envelopes emitted) AND emit a rate-limited
      `:http/fetch-keybox-bundle` effect to immediately hydrate the missing epoch key."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.persistence :as hub-pers]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.crypto :as crypto]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.messaging :as hub-msg]
+               [bitecho.hub.persistence :as hub-pers]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (defn- make-cold-state
   [sub-id known-epoch]
@@ -49,8 +50,8 @@
                   (and (= :missing-key (:status resolved))
                        (= ep (:key-epoch resolved))
                        (false? (:ok? prep))
-                       (= "encrypted-broadcast-missing-key" (get-in prep [:response "error"]))
-                       (empty? (:net-envelopes prep))
+                       (= "encrypted-broadcast-missing-key" (hub-common/fx-reply prep "error"))
+                       (empty? (hub-common/fx-envelopes prep))
                        (= 10000 (:balance (:state prep)))
                        (= 1 (count diag-fx))
                        (= 1 (count fetch-fx))

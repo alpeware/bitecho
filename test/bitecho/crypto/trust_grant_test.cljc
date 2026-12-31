@@ -1,48 +1,49 @@
 (ns bitecho.crypto.trust-grant-test
   "Canonical trust grant verification and revocation persistence test suite (graduated from BIP-059 S2 & P2a)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.vault :as vault]
-            [bitecho.core.caretaker :as caretaker]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.spend-dac :as spend-dac]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.identity :as hub-id]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.observability.telemetry-archive :as archive]
-            [bitecho.rpc.pipeline :as rpc-pipe]
-            [bitecho.rpc.server-ctx :as server-ctx]
-            [bitecho.rpc.service-gateway :as service-gw]
-            [bitecho.schema :as schema]
-            [bitecho.state-machine :as sm]
-            [bitecho.state.root :as state-root]
-            [bitecho.storage.app-release :as app-release]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.peer-rpc :as peer-rpc]
-            [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.circles.vault :as vault]
+               [bitecho.core.caretaker :as caretaker]
+               [bitecho.core.data :as data]
+               [bitecho.core.grant :as grant]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.deploy.core :as deploy]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.cell-shadow :as cell-shadow]
+               [bitecho.economy.escrow :as escrow]
+               [bitecho.economy.spend-dac :as spend-dac]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.economy :as hub-econ]
+               [bitecho.hub.identity :as hub-id]
+               [bitecho.hub.messaging :as hub-msg]
+               [bitecho.hub.ops :as hub-ops]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.observability.telemetry-archive :as archive]
+               [bitecho.rpc.pipeline :as rpc-pipe]
+               [bitecho.rpc.server-ctx :as server-ctx]
+               [bitecho.rpc.service-gateway :as service-gw]
+               [bitecho.schema :as schema]
+               [bitecho.state-machine :as sm]
+               [bitecho.state.root :as state-root]
+               [bitecho.storage.app-release :as app-release]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [bitecho.transport.peer-rpc :as peer-rpc]
+               [bitecho.transport.rpc :as rpc]
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Graduated from bip059_s2_trust_grant_test.cljc
@@ -461,7 +462,7 @@
       (is (empty? (:spent l')))
       (is (false? (:ok? rev-nil)))
       (is (= :missing-revocation-signature (:error rev-nil)))
-      (is (false? (get-in rev-att [:response "ok"])))
+      (is (false? (hub-common/fx-reply rev-att "ok")))
       (is (true? (:ok? v-rev)))
       (is (false? (:ok? v-reiss)))
       (is (= :vault-dac-already-exists (:error v-reiss)))))

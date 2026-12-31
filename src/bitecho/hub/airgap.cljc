@@ -149,11 +149,6 @@
              "signature" sig-hex}
       (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))))
 
-(defn- extract-wire-dials
-  [w-res]
-  (or (seq (common/fx-p2p-dials (:effects w-res)))
-      (when-let [d (:p2p-dial w-res)] [d])))
-
 (defn exec-import-poll
   "Pure reducer for import-poll. Ingests raw poll JSON, chunked lines, or hex envelopes.
    Passes each envelope through handle-wire-payload, updates :last-relay-seq and :last-broadcast-seq,
@@ -187,13 +182,13 @@
                                      bs (try (basalt/hex->bytes h) (catch #?(:clj Exception :cljs :default) _ nil))]
                                  (if-not bs
                                    acc
-                                   (let [w-res (common/native->compat
-                                                (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) [(:state acc) []]))
-                                         w-dials (extract-wire-dials w-res)]
+                                   (let [w-raw (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) [(:state acc) []])
+                                         w-st (if (vector? w-raw) (first w-raw) (:state w-raw))
+                                         w-dials (common/fx-p2p-dials w-raw)]
                                      (cond-> (-> acc
-                                                 (assoc :state (:state w-res))
-                                                 (update :events into (:stdout-events w-res))
-                                                 (update :envelopes into (:net-envelopes w-res))
+                                                 (assoc :state w-st)
+                                                 (update :events into (common/fx-stdout-events w-raw))
+                                                 (update :envelopes into (common/fx-envelopes w-raw))
                                                  (update :max-relay-seq max (:relay-seq item))
                                                  (update :max-bseq max (:broadcast-seq item))
                                                  (update :count inc))
@@ -250,15 +245,15 @@
              bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
            (common/hub-ok state {"ok" false "error" "invalid-hex-envelope"})
-           (let [w-res (common/native->compat
-                        (if (fn? wire-fn) (wire-fn state bs privkey-bytes) [state []]))
-                 events (vec (or (:stdout-events w-res) []))
-                 w-dials (extract-wire-dials w-res)
-                 extra-fx (cond-> (into (mapv common/send-fx (or (:net-envelopes w-res) []))
+           (let [w-raw (if (fn? wire-fn) (wire-fn state bs privkey-bytes) [state []])
+                 w-st (if (vector? w-raw) (first w-raw) (:state w-raw))
+                 events (common/fx-stdout-events w-raw)
+                 w-dials (common/fx-p2p-dials w-raw)
+                 extra-fx (cond-> (into (mapv common/send-fx (common/fx-envelopes w-raw))
                                         (map common/stdout-fx events))
                             (seq w-dials)
                             (into (map common/stream-dial-fx w-dials)))]
-             (common/hub-ok (:state w-res)
+             (common/hub-ok w-st
                             {"ok" true
                              "envelope_processed" true
                              "events" events}
@@ -533,11 +528,7 @@
              raw-res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes))
              [res-mux res-fx] (cond
                                 (and (vector? raw-res) (= 2 (count raw-res))) raw-res
-                                (map? raw-res) (common/hub-fx (:mux raw-res)
-                                                              {:reply (:response raw-res)
-                                                               :envelopes (:net-envelopes raw-res)
-                                                               :stdout (:stdout-events raw-res)
-                                                               :extra (fx/normalize-effects (:effects raw-res))})
+                                (map? raw-res) [(:mux raw-res) (vec (or (:effects raw-res) []))]
                                 :else [state []])
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
              resp (or (common/fx-reply res-fx) {"ok" false "error" "missing-multiplex-fn"})
@@ -585,11 +576,7 @@
        (let [raw-res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes))
              [res-mux res-fx] (cond
                                 (and (vector? raw-res) (= 2 (count raw-res))) raw-res
-                                (map? raw-res) (common/hub-fx (:mux raw-res)
-                                                              {:reply (:response raw-res)
-                                                               :envelopes (:net-envelopes raw-res)
-                                                               :stdout (:stdout-events raw-res)
-                                                               :extra (fx/normalize-effects (:effects raw-res))})
+                                (map? raw-res) [(:mux raw-res) (vec (or (:effects raw-res) []))]
                                 :else [state []])
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
              mux-st (assoc (if raw-res res-mux state) :governance gov-st)

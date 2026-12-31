@@ -1,41 +1,42 @@
 (ns bitecho.shell.soak-and-contagion-test
   "Canonical domain test suite: contagion soak and multi-epoch gate verification."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
-            [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.shell.acme :as acme]
-            [bitecho.shell.http :as http]
-            [bitecho.shell.infra :as infra]
-            [bitecho.shell.light-node :as light-shell]
-            [bitecho.shell.mesh :as mesh]
-            [bitecho.shell.upnp :as upnp]
-            [bitecho.sieve.core :as sieve]
-            [bitecho.state-machine :as sm]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.circles.vault :as vault]
+               [bitecho.config :as config]
+               [bitecho.core.circle :as circle]
+               [bitecho.core.data :as data]
+               [bitecho.core.infra :as core-infra]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.escrow :as escrow]
+               [bitecho.economy.puzzle :as puzzle]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.identity :as hub-identity]
+               [bitecho.hub.messaging :as hub-msg]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.hub.wire-ingress :as hub-wire]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.shell.acme :as acme]
+               [bitecho.shell.http :as http]
+               [bitecho.shell.infra :as infra]
+               [bitecho.shell.light-node :as light-shell]
+               [bitecho.shell.mesh :as mesh]
+               [bitecho.shell.upnp :as upnp]
+               [bitecho.sieve.core :as sieve]
+               [bitecho.state-machine :as sm]
+               [bitecho.streamlet.core :as streamlet]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop])
   (:import [java.nio.charset StandardCharsets]))
 
 ;; =============================================================================
@@ -1107,7 +1108,7 @@
               "build-validator-chain-state-snapshot must include :validator-set-history")
           (is (= v1-fin-ep (get-in l0-synced [:account :finalized-epoch]))
               "handle-wire-chain-state-snapshot must trust rotated V1 committee")
-          (is (true? (get-in cmd-res [:response "ok"]))
+          (is (true? (hub-common/fx-reply cmd-res "ok"))
               "exec-sync-account must trust rotated V1 committee"))))))
 
 ;; =============================================================================
@@ -1555,17 +1556,17 @@
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
                   {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
                   alice-sk)
-         real-sid (get-in off-res [:response "session_id"])
+         real-sid (hub-common/fx-reply off-res "session_id")
          bob-st0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
                      (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
          bob-rx (reduce (fn [acc env]
                           (let [r (hub-dispatch/handle-wire-payload (:state acc) env bob-sk)]
-                            {:state (:state r) :net-envelopes (into (:net-envelopes acc) (:net-envelopes r))}))
+                            {:state (:state r) :net-envelopes (into (hub-common/fx-envelopes acc) (hub-common/fx-envelopes r))}))
                         {:state bob-st0 :net-envelopes []}
-                        (:net-envelopes off-res))
+                        (hub-common/fx-envelopes off-res))
          alice-open (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env alice-sk)))
                             (:state off-res)
-                            (:net-envelopes bob-rx))
+                            (hub-common/fx-envelopes bob-rx))
          alice-connecting (assoc-in alice-open [:sessions real-sid :p2p]
                                     {:phase :connecting
                                      :connected? false
@@ -1586,17 +1587,17 @@
          rx-good (hub-dispatch/handle-wire-payload st-after-bad (fressian/encode-wire good-bind) alice-sk)
          st-after-good (:state rx-good)
          send-after (hub-dispatch/handle-command st-after-good {"cmd" "send" "session_id" real-sid "text" "after-verified-bind"} alice-sk)]
-     (and (= 500 (get-in send-before [:response "burn"]))
-          (false? (get-in send-before [:response "p2p"]))
+     (and (= 500 (hub-common/fx-reply send-before "burn"))
+          (false? (hub-common/fx-reply send-before "p2p"))
           (false? (get-in st-after-bad [:sessions real-sid :p2p :connected?]))
           (= 1 (get-in st-after-bad [:diagnostics :p2p-link-bind-rejected]))
-          (some #(= "p2p-link-bind-rejected" (get % "reason")) (:stdout-events rx-bad))
+          (some #(= "p2p-link-bind-rejected" (get % "reason")) (hub-common/fx-stdout-events rx-bad))
           (true? (get-in st-after-good [:sessions real-sid :p2p :connected?]))
           (= :open (get-in st-after-good [:sessions real-sid :p2p :phase]))
           (true? (get-in st-after-good [:sessions real-sid :p2p :zero-burn?]))
-          (some #(= "p2p-connected" (get % "event")) (:stdout-events rx-good))
-          (= 0 (get-in send-after [:response "burn"]))
-          (true? (get-in send-after [:response "p2p"]))))))
+          (some #(= "p2p-connected" (get % "event")) (hub-common/fx-stdout-events rx-good))
+          (= 0 (hub-common/fx-reply send-after "burn"))
+          (true? (hub-common/fx-reply send-after "p2p"))))))
 
 ;; =============================================================================
 ;; 2. Deterministic E2E Scenarios (S-D34-1..S-D34-6)
@@ -1660,11 +1661,11 @@
           l2-res (hub-dispatch/handle-command st1 cmd-l2 vec-sk)]
       (is (= "vector" (get cmd-l1 "nickname")))
       (is (= "bitecho.org" (get cmd-l1 "domain")))
-      (is (true? (get-in v-res [:response "ok"])))
-      (is (true? (get-in l1-res [:response "ok"])))
-      (is (= vec-pk (get-in l1-res [:response "descriptor" :pubkey])))
-      (is (true? (get-in l2-res [:response "ok"])))
-      (is (= vec-pk (get-in l2-res [:response "descriptor" :pubkey]))))))
+      (is (true? (hub-common/fx-reply v-res "ok")))
+      (is (true? (hub-common/fx-reply l1-res "ok")))
+      (is (= vec-pk (get-in (hub-common/fx-reply l1-res) ["descriptor" :pubkey])))
+      (is (true? (hub-common/fx-reply l2-res "ok")))
+      (is (= vec-pk (get-in (hub-common/fx-reply l2-res) ["descriptor" :pubkey]))))))
 
 (deftest scenario-s-d34-3-artifact-put-auto-relay-and-vector-allowlist-test
   (testing "S-D34-3 (P-SOAK-3 / BUG-SOAK-03): artifact-put auto-infers relay URL from bootstrap when conn-opts omits :relay-url, and default-infra-policy includes K_vector"
@@ -1775,10 +1776,10 @@
                                                    :autonomous? true})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           off-res (hub-dispatch/handle-command lumen-st {"cmd" "offer" "callee" nexus-pk "peer" nexus-pk "price" 10 "burn" 500} lumen-sk)
-          gossip-env (last (:net-envelopes off-res))
-          sid (get-in off-res [:response "session_id"])
+          gossip-env (last (hub-common/fx-envelopes off-res))
+          sid (hub-common/fx-reply off-res "session_id")
           nx-rx (hub-dispatch/handle-wire-payload nexus-st gossip-env nexus-sk)
-          acc-env (first (:net-envelopes nx-rx))
+          acc-env (first (hub-common/fx-envelopes nx-rx))
           lu-rx (hub-dispatch/handle-wire-payload (:state off-res) acc-env lumen-sk)]
       (is (= "*" (:subnet-id gossip-env)) "Burn-bearing root-subnet offer outer envelope must use wildcard '*' subnet-id")
       (is (= "*" (:subnet-id acc-env)) "Burn-bearing root-subnet accept outer envelope must use wildcard '*' subnet-id")

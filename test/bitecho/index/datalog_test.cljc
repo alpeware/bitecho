@@ -485,17 +485,17 @@
                                                      nil)]
       (is (= 0 @unpack-calls)
           "BIP-034 verified-once invariant: capability-list & capability-resolve MUST NOT re-decode/re-verify indexed capabilities")
-      (is (true? (get-in cap-list-res [:response "ok"])))
-      (is (= 1 (get-in cap-list-res [:response "count"])))
-      (is (= "pin-cheap" (get-in cap-list-res [:response "capabilities" 0 "capability_id"])))
-      (is (true? (get-in cap-resolve-res [:response "ok"])))
-      (is (= "pin-cheap" (get-in cap-resolve-res [:response "descriptor" "capability_id"])))
-      (is (= 1 (get-in art-list-res [:response "count"])))
-      (is (= "plans/bip-034.md" (get-in art-list-res [:response "artifacts" 0 "path"])))
-      (is (= 1 (count (get-in art-list-res [:response "tombstones"]))))
-      (is (= "plans/old.md" (get-in art-list-res [:response "tombstones" 0 "path"])))
-      (is (= 1 (get-in stor-list-res [:response "count"])))
-      (is (= "slot1" (get-in stor-list-res [:response "slots" 0 "slot_id"]))))))
+      (is (true? (hub-common/fx-reply cap-list-res "ok")))
+      (is (= 1 (hub-common/fx-reply cap-list-res "count")))
+      (is (= "pin-cheap" (get-in (hub-common/fx-reply cap-list-res) ["capabilities" 0 "capability_id"])))
+      (is (true? (hub-common/fx-reply cap-resolve-res "ok")))
+      (is (= "pin-cheap" (get-in (hub-common/fx-reply cap-resolve-res) ["descriptor" "capability_id"])))
+      (is (= 1 (hub-common/fx-reply art-list-res "count")))
+      (is (= "plans/bip-034.md" (get-in (hub-common/fx-reply art-list-res) ["artifacts" 0 "path"])))
+      (is (= 1 (count (hub-common/fx-reply art-list-res "tombstones"))))
+      (is (= "plans/old.md" (get-in (hub-common/fx-reply art-list-res) ["tombstones" 0 "path"])))
+      (is (= 1 (hub-common/fx-reply stor-list-res "count")))
+      (is (= "slot1" (get-in (hub-common/fx-reply stor-list-res) ["slots" 0 "slot_id"]))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Round 2 Regression Tests (Axiom M1 + Twin Reviewer A & B Catches)
@@ -530,9 +530,9 @@
           ;; Now run an unrelated synced mutation (`subscribe-subnets`)
           st-after-sub (:state (hub-dispatch/handle-command st-unhooked {"cmd" "subscribe-subnets" "subnets" "chat/team"} nil))
           art-res (hub-dispatch/handle-command st-after-sub {"cmd" "artifact-list" "subnet_id" "global"} nil)]
-      (is (= 0 (get-in art-res [:response "count"]))
+      (is (= 0 (hub-common/fx-reply art-res "count"))
           "Stale pre-tombstone artifact MUST NOT survive unrelated synced mutation")
-      (is (= 1 (count (get-in art-res [:response "tombstones"]))))))
+      (is (= 1 (count (hub-common/fx-reply art-res "tombstones"))))))
 
   (testing "Twin A #2 (HIGH): canonical nil-target tombstone (without :pointer/tombstone?) is tombstoned in upsert-pointer & hydrate-read-index"
     (let [tomb-ptr {:pointer/path "plans/nil-tomb.md" :pointer/target nil :pointer/seq 3 :pointer/authority test-pub-hex}
@@ -552,8 +552,8 @@
                                                 "capability_id" "cap-seq"
                                                 "min_seq" 5}
                                            nil)]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "stale-pointer-rollback" (get-in res [:response "error"])))))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "stale-pointer-rollback" (hub-common/fx-reply res "error")))))
 
   (testing "Twin A #4 & B #3 (HIGH): init-light-state populates :read-index immediately for fresh nodes"
     (let [fresh (hub-pers/init-light-state {:pubkey test-pub-hex} {:subnet-id "global"})]

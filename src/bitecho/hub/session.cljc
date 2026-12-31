@@ -2175,7 +2175,7 @@
                          (let [r (rpc-fn base-state session-id (:sender msg) msg-seq rpc-frame ack-env privkey-bytes (dissoc transport-opts :handle-peer-rpc-frame-fn))]
                            (if (and (vector? r) (= 2 (count r)))
                              r
-                             (common/hub-fx (:state r) {:reply (:response r) :envelopes (:net-envelopes r) :stdout (:stdout-events r) :extra (:effects r)})))
+                             [(:state r) (vec (or (:effects r) []))]))
                          [base-state (if ack-env [(common/send-fx ack-env)] [])])
 
                        rpc-like?

@@ -8,19 +8,19 @@
      sync-pointer replication, tombstone/duplicate idempotency, and `process-jsonl-line`.
    - Architectural purity gate: 0 atoms, 0 I/O, 0 wall-clock, 0 circular requires, 0 inline
      `update-in [:diagnostics ...]` (Rule 5 `bump-diag` ratchet)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.data :as data]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.hub.wire-ingress :as hub-wire]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (defn- mk-kp [label] (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes label))))
 (def ^:private alice-kp (mk-kp "wave8a-wire-ingress-alice-seed"))
@@ -61,7 +61,7 @@
   "Normalizes volatile timestamps in `:event-queue` and `:event-history` when comparing
    `hub-dispatch/handle-wire-payload` (wall-clock `now-utc-ms`) against pure `hub-wire/handle-wire-payload`."
   [res]
-  (let [res (env2-h/native->compat res)
+  (let [res (hub-common/fx-res res)
         strip-q (fn [q]
                   (if (sequential? q)
                     (mapv #(dissoc % :ts-ms :timestamp-ms "timestamp_ms") q)
@@ -147,7 +147,7 @@
           run-all (fn [f]
                     (reduce (fn [[st evs] m]
                               (let [r (strip-volatile-event-ts (f st m nil))]
-                                [(:state r) (into evs (:stdout-events r))]))
+                                [(:state r) (into evs (hub-common/fx-stdout-events r))]))
                             [st0 []]
                             msgs))
           [st-h evs-h] (run-all hub-wire/handle-wire-payload)
@@ -180,7 +180,7 @@
       (is (= rh-bad rc-bad))
       (is (= 1 (get-in rh-bad [:state :diagnostics :governance-replication-rejected])))
       (is (= rh-good rc-good))
-      (is (= "governance-replicated" (get-in rh-good [:stdout-events 0 "event"])))
+      (is (= "governance-replicated" (get (first (hub-common/fx-stdout-events rh-good)) "event")))
       (is (= "BIP-999" (get-in rh-good [:state :governance :bips "BIP-999" :bip-id])))))
 
   (testing "chain-state snapshot buffers 1 validator and applies on BFT quorum identically"
@@ -197,12 +197,12 @@
                       :network-generation 2
                       :validator-pubkey pub-hex}
                      (:private kp)))
-          r1 (env2-h/native->compat (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex)))
-          r2 (env2-h/native->compat (hub-wire/handle-wire-chain-state-snapshot (:state r1) (mk-snap val2-kp val2-pub-hex)))]
-      (is (empty? (:stdout-events r1)))
-      (is (= 42000 (get-in r2 [:state :account :balance])))
+          [s1 fx1] (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex))
+          [s2 fx2] (hub-wire/handle-wire-chain-state-snapshot s1 (mk-snap val2-kp val2-pub-hex))]
+      (is (empty? (hub-common/fx-stdout-events fx1)))
+      (is (= 42000 (get-in s2 [:account :balance])))
       (is (= ["chain-state-synced" "network-generation-resynced"]
-             (mapv #(get % "event") (:stdout-events r2)))))))
+             (mapv #(get % "event") (hub-common/fx-stdout-events fx2)))))))
 
 ;; Static source-slurp audit retired in Wave 9B.
 
@@ -217,14 +217,13 @@
          r-wire (hub-dispatch/handle-wire-payload
                  st0 {:type :sync-pointer :subnet-id "bitecho.org/dev" :path "storage/k-ts"
                       :blob (:blob s1) :pointer (:pointer s1)} nil opts)
-         put-ts #(get-in (hub-dispatch/handle-command st0 % (:private alice-kp) opts)
-                         [:net-envelopes 0 :timestamp])
+         put-ts #(:timestamp (first (hub-common/fx-envelopes (hub-dispatch/handle-command st0 % (:private alice-kp) opts))))
          bcast-out (hub-dispatch/handle-command
                     (base-state {:pubkey bob-pub-hex :account acct})
                     {"cmd" "broadcast" "text" "hi-wall" "subnet_id" "devnet.bitecho.org"}
                     (:private bob-kp) opts)
          bcast-ev (last (get-in (hub-dispatch/handle-wire-payload
-                                 st0 (:event (first (:net-envelopes bcast-out))) (:private alice-kp) opts)
+                                 st0 (:event (first (hub-common/fx-envelopes bcast-out))) (:private alice-kp) opts)
                                 [:state :event-queue]))]
      (and (= wall-ts (:timestamp-ms (last (get-in r-wire [:state :event-queue]))))
           (= wall-ts (put-ts {"cmd" "storage-put" "key" "k-put" "data" "hello" "subnet_id" "devnet.bitecho.org" "local_only" true}))

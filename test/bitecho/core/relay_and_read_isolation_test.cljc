@@ -290,13 +290,13 @@
       (is (contains? relay/allowed-relay-event-types :receive-offer-header))
       (is (contains? relay/direct-unicast-relay-event-types :receive-offer-header))
       (is (true? (:ok? offer-hdr-res)))
-      (is (= "accepted" (get-in offer-hdr-res [:response "status"])))
-      (is (false? (get-in offer-hdr-res [:response "broadcast"])))
+      (is (= "accepted" (hub-common/fx-reply offer-hdr-res "status")))
+      (is (false? (hub-common/fx-reply offer-hdr-res "broadcast")))
       (is (empty? (get-in (:state offer-hdr-res) [:broadcasts])))
       (doseq [[idx env] (map-indexed vector validator-envs)]
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms (+ 11000 idx)})]
           (is (true? (:ok? r)) (pr-str r))
-          (is (= "forwarded-validator-only" (get-in r [:response "status"]))
+          (is (= "forwarded-validator-only" (hub-common/fx-reply r "status"))
               (str "Must forward validator-only without polluting broadcast/inbox: " env))
           (is (false? (relay/should-replicate-to-peers? r {:replicated? false})))
           (is (empty? (get-in (:state r) [:broadcasts])))
@@ -492,15 +492,15 @@
           st2 (:state (relay/reduce-relay st1 {:type :relay-submit :envelope pub-env :now-ms 10010}))
           r-stranger (relay/reduce-relay st2 (make-poll-event stranger "*" "n-str-1" 10050))
           r-member (relay/reduce-relay st2 (make-poll-event member "*" "n-mem-1" 10060))]
-      (is (= 1 (count (get-in r-stranger [:response "broadcasts"])))
+      (is (= 1 (count (hub-common/fx-reply r-stranger "broadcasts")))
           "Stranger receives ONLY the public welcome-01 broadcast")
       (is (= "bitecho.org/welcome-01"
-             (:subnet-id (first (get-in r-stranger [:response "broadcasts"])))))
+             (:subnet-id (first (hub-common/fx-reply r-stranger "broadcasts")))))
       (is (pos? (get-in r-stranger [:state :diagnostics :subnet-read-denied] 0))
           "Stranger denied private broadcast increments :subnet-read-denied counter")
       (is (some #(= :subnet-read-denied (:reason %)) (:effects r-stranger))
           "Stranger denial emits explicit :diagnose effect (Rule 5)")
-      (is (= 2 (count (get-in r-member [:response "broadcasts"])))
+      (is (= 2 (count (hub-common/fx-reply r-member "broadcasts")))
           "Allowlisted member receives both private and public broadcasts"))))
 
 (deftest u3-dc-subscription-and-read-policy-fanout-test
@@ -2933,15 +2933,15 @@
                                                "domain" "devnet.bitecho.org"
                                                "local_only" true}
                                               (:private kp))]
-      (is (true? (get-in r-hier [:response "ok"])))
-      (is (= "devnet.bitecho.org/root/protocol/dev/nexus" (get-in r-hier [:response "uri"])))
-      (is (= "root/protocol/dev/nexus" (get-in r-hier [:response "nickname"])))
-      (is (true? (get-in r-qual [:response "ok"])))
-      (is (= "devnet.bitecho.org/root/inc/board" (get-in r-qual [:response "uri"])))
-      (is (= "root/inc/board" (get-in r-qual [:response "nickname"])))
-      (is (true? (get-in r-flat [:response "ok"])))
-      (is (= "devnet.bitecho.org/alice" (get-in r-flat [:response "uri"])))
-      (is (= "alice" (get-in r-flat [:response "nickname"]))))))
+      (is (true? (hub-common/fx-reply r-hier "ok")))
+      (is (= "devnet.bitecho.org/root/protocol/dev/nexus" (hub-common/fx-reply r-hier "uri")))
+      (is (= "root/protocol/dev/nexus" (hub-common/fx-reply r-hier "nickname")))
+      (is (true? (hub-common/fx-reply r-qual "ok")))
+      (is (= "devnet.bitecho.org/root/inc/board" (hub-common/fx-reply r-qual "uri")))
+      (is (= "root/inc/board" (hub-common/fx-reply r-qual "nickname")))
+      (is (true? (hub-common/fx-reply r-flat "ok")))
+      (is (= "devnet.bitecho.org/alice" (hub-common/fx-reply r-flat "uri")))
+      (is (= "alice" (hub-common/fx-reply r-flat "nickname"))))))
 
 ;; =============================================================================
 ;; 8. Axiom LIGHT Review Closures (F2, F6, F7, F8, F9, F13, F14, F15, MUT-12)

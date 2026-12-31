@@ -3,20 +3,21 @@
    Ensures that external requests attempting to spoof X-Bitecho-Relay-Replicated
    are rejected with 403 Forbidden and counted in :unauthorized-replication diagnostics,
    while legitimately authenticated requests with HMAC-SHA256 are accepted."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.shell.http :as http-shell]
-            [bitecho.shell.infra :as infra]
-            [bitecho.storage.app-release :as app-release]
-            [bitecho.storage.chunk-constants :as cc]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.data.json :as json]
-            [clojure.test :refer [deftest is testing]])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.data :as data]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.shell.http :as http-shell]
+               [bitecho.shell.infra :as infra]
+               [bitecho.storage.app-release :as app-release]
+               [bitecho.storage.chunk-constants :as cc]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.data.json :as json]
+               [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
@@ -52,7 +53,7 @@
                                                  {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 0 "burn" 0}
                                                  (:privkey-bytes alice-id)
                                                  (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
-            raw-env (first (:net-envelopes off-res))
+            raw-env (first (hub-common/fx-envelopes off-res))
             wire-hex (basalt/bytes->hex (fressian/encode-canonical raw-env))
             env-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) StandardCharsets/UTF_8)]
 

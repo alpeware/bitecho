@@ -1004,11 +1004,7 @@
              (let [r (cmd-fn state cmd-map privkey-bytes)]
                (if (and (vector? r) (= 2 (count r)))
                  r
-                 (hub-common/hub-fx (:state r)
-                                    {:reply (:response r)
-                                     :envelopes (:net-envelopes r)
-                                     :stdout (:stdout-events r)
-                                     :extra (:effects r)})))
+                 [(:state r) (vec (or (:effects r) []))]))
              (hub-common/hub-ok state {"ok" false "error" "malformed-request"})))
          (catch #?(:clj Exception :cljs :default) _
            (hub-common/hub-ok state {"ok" false "error" "malformed-request"})))))))

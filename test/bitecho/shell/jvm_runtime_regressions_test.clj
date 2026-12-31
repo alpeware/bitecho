@@ -1,36 +1,37 @@
 (ns bitecho.shell.jvm-runtime-regressions-test
   "Canonical domain test suite: JVM runtime regressions, shaped simulation, anchor cold-blob hydration, ctl drain, faucet/revoke, and UDP ICE-lite parity."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.faucet :as faucet]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.stun :as stun]
-            [bitecho.core.record :as record]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.core.wave-c :as wave-c]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.memento.constants :as mc]
-            [bitecho.memento.memory-chain :as memory-chain]
-            [bitecho.memento.rolodex :as rolodex]
-            [bitecho.shell.light-node :as light-shell]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.mesh :as mcrypto]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.data :as data]
+               [bitecho.core.infra :as core-infra]
+               [bitecho.core.protocol.faucet :as faucet]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.core.protocol.stun :as stun]
+               [bitecho.core.record :as record]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.core.wave-c :as wave-c]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.economy :as hub-econ]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.light-node.args :as args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.memento.constants :as mc]
+               [bitecho.memento.memory-chain :as memory-chain]
+               [bitecho.memento.rolodex :as rolodex]
+               [bitecho.shell.light-node :as light-shell]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [bitecho.shell.mesh :as mcrypto]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.edn :as edn]
+               [clojure.java.io :as io]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop])
   (:import [java.net DatagramPacket DatagramSocket InetAddress]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -193,7 +194,7 @@
                                                                "parent_subnet" parent-sub}
                                                    (:privkey holder))
           parent-ptr-expired (record/state-resolve-pointer (get-in (:state res-expired) [:subnets parent-sub :data]) parent-sub (str "anchor/" child-sub))]
-      (is (true? (get-in res-valid [:response "ok"])))
+      (is (true? (hub-common/fx-reply res-valid "ok")))
       (is (some? parent-ptr-valid) "Valid anchor-DAC holder MUST be admitted by parent subnet via handle-multiplexed-anchor-effects")
       (is (nil? parent-ptr-expired) "Expired anchor-DAC holder MUST be rejected by parent subnet at epoch 10"))))
 
@@ -219,7 +220,7 @@
                                (hub-dispatch/commit-artifact-put-compat (:state n)
                                                                         (:publish-intent prep)
                                                                         {:ok? true :confirmed-replicas ["ns1"]}))
-                      reported-burn (long (or (get-in commit [:response "burn"]) 0))
+                      reported-burn (long (or (hub-common/fx-reply commit "burn") 0))
                       bal-after (get-in (:state commit) [:account :balance])]
                   (and (true? (:ok? prep))
                        (true? (:ok? commit))
@@ -269,17 +270,17 @@
                                                    "subnet_id" "bitecho.org/dev"
                                                    "bip_id" "BIP-039"}
                                                   (:privkey n))]
-      (is (true? (get-in put-res [:response "ok"])))
-      (is (true? (get-in status-res [:response "ok"])) (pr-str (:response status-res)))
-      (is (= "BIP-039" (get-in status-res [:response "bip_id"])))
-      (is (= (get-in put-res [:response "cid"]) (get-in status-res [:response "cid"])))
+      (is (true? (hub-common/fx-reply put-res "ok")))
+      (is (true? (hub-common/fx-reply status-res "ok")) (pr-str (hub-common/fx-reply status-res)))
+      (is (= "BIP-039" (hub-common/fx-reply status-res "bip_id")))
+      (is (= (hub-common/fx-reply put-res "cid") (hub-common/fx-reply status-res "cid")))
       (is (true? (:needed? plan)))
       (is (= :bip (:kind plan)))
       (is (= "bip/BIP-039.md" (:path plan)))
       (is (true? (:ok? hyd-res)) (pr-str hyd-res))
       (is (some? (record/state-resolve-pointer (:state hyd-res) "bitecho.org/dev" "bip/BIP-039.md")))
-      (is (true? (get-in hyd-status [:response "ok"])) (pr-str (:response hyd-status)))
-      (is (= (:blob/cid blob) (get-in hyd-status [:response "cid"]))))))
+      (is (true? (hub-common/fx-reply hyd-status "ok")) (pr-str (hub-common/fx-reply hyd-status)))
+      (is (= (:blob/cid blob) (hub-common/fx-reply hyd-status "cid"))))))
 
 ;; =============================================================================
 ;; #21: Portability export-state / import-state via real `cli/parse-cli-command`
@@ -299,8 +300,8 @@
                                                       (:privkey n))
                       exp-parsed (cli/parse-cli-command "export-state")
                       exp-res (hub-dispatch/handle-command (:state r1) (:cmd-map exp-parsed) (:privkey n))
-                      snap-hex (get-in exp-res [:response "state_hex"])
-                      checksum (get-in exp-res [:response "sha256"])
+                      snap-hex (hub-common/fx-reply exp-res "state_hex")
+                      checksum (hub-common/fx-reply exp-res "sha256")
                       fresh (make-node (str "fresh-" pn-idx) {:epoch 0})
                       imp-parsed (cli/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " checksum))
                       imp-res (hub-dispatch/handle-command (:state fresh) (:cmd-map imp-parsed) (:privkey fresh))
@@ -317,16 +318,16 @@
                        (true? (:ok? imp-parsed))
                        (= "export-state" (get-in exp-parsed [:cmd-map "cmd"]))
                        (= "import-state" (get-in imp-parsed [:cmd-map "cmd"]))
-                       (true? (get-in exp-res [:response "ok"]))
+                       (true? (hub-common/fx-reply exp-res "ok"))
                        (string? snap-hex)
                        (= 64 (count checksum))
-                       (true? (get-in imp-res [:response "ok"]))
+                       (true? (hub-common/fx-reply imp-res "ok"))
                        (= (:pubkey peer) (get-in (:state imp-res) [:petnames petname]))
                        (= ep (long (get-in (:state imp-res) [:epoch] -1)))
-                       (false? (get-in no-sha-imp [:response "ok"]))
-                       (= "missing-state-checksum" (get-in no-sha-imp [:response "error"]))
-                       (false? (get-in bad-imp [:response "ok"]))
-                       (= "invalid-state-checksum" (get-in bad-imp [:response "error"]))))))
+                       (false? (hub-common/fx-reply no-sha-imp "ok"))
+                       (= "missing-state-checksum" (hub-common/fx-reply no-sha-imp "error"))
+                       (false? (hub-common/fx-reply bad-imp "ok"))
+                       (= "invalid-state-checksum" (hub-common/fx-reply bad-imp "error"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; #15 Live E2E Gaps (Lumen seq 180):
@@ -425,8 +426,8 @@
                                                         (:privkey holder)
                                                         "bitecho.org/dev")
           prep-other-ptr (get-in prep-other [:publish-intent :pointer])]
-      (is (true? (get-in att-res [:response "ok"])))
-      (is (true? (get-in put-anchor [:response "ok"])))
+      (is (true? (hub-common/fx-reply att-res "ok")))
+      (is (true? (hub-common/fx-reply put-anchor "ok")))
       (is (some? (get-in anchor-ptr [:pointer/proof :dac])))
       (is (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id])))
       (is (nil? (get-in other-ptr [:pointer/proof :dac])))
@@ -434,7 +435,7 @@
       (is (true? (:ok? prep-anchor)))
       (is (some? (get-in prep-anchor-ptr [:pointer/proof :dac])))
       (is (= dac-id (get-in prep-anchor-ptr [:pointer/proof :dac :dac-id])))
-      (is (true? (get-in commit-anchor [:response "ok"])))
+      (is (true? (hub-common/fx-reply commit-anchor "ok")))
       (is (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id])))
       (is (true? (:ok? prep-other)))
       (is (nil? (get-in prep-other-ptr [:pointer/proof :dac]))))))
@@ -1329,7 +1330,7 @@
                sk
                "bitecho.org/dev")
           ptr (record/state-resolve-tombstone (:state res) "bitecho.org/dev" "anchor/test-child")]
-      (is (true? (get-in res [:response "ok"])))
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (map? ptr))
       (is (= :self (get-in ptr [:pointer/proof :proof/type])))
       (is (= mock-dac (get-in ptr [:pointer/proof :dac]))
@@ -1503,17 +1504,17 @@
           state-b0 (hub-pers/init-light-state id-b {:subnet-id "devnet.bitecho.org"})
           off-res (hub-dispatch/handle-command state-a0 {"cmd" "offer" "to" (:pubkey-hex id-b)} (:privkey-bytes id-a)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
-          sid (get-in off-res [:response "session_id"])
+          sid (hub-common/fx-reply off-res "session_id")
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             state-b0
-                            (:net-envelopes off-res))
+                            (hub-common/fx-envelopes off-res))
           b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid} (:privkey-bytes id-b)
                                                  (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           state-a-open (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                                state-a-off
-                               (:net-envelopes b-acc-res))
+                               (hub-common/fx-envelopes b-acc-res))
           state-atom-a (atom state-a-open)
           state-atom-b (atom state-b-open)
           p2p-peers-a (atom {})
@@ -1566,10 +1567,10 @@
           (let [send-res (hub-dispatch/handle-command @state-atom-b
                                                       {"cmd" "send" "session_id" sid "text" "wave14a direct udp zero burn"}
                                                       (:privkey-bytes id-b))]
-            (is (= 0 (get-in send-res [:response "burn"])))
-            (is (true? (get-in send-res [:response "p2p"])))
+            (is (= 0 (hub-common/fx-reply send-res "burn")))
+            (is (true? (hub-common/fx-reply send-res "p2p")))
             (reset! state-atom-b (:state send-res))
-            (ln-shared/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (hub-common/fx-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 4000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:inbox @state-atom-a)))
@@ -1597,7 +1598,7 @@
                         (let [req-bytes (java.util.Arrays/copyOf (.getData pkt) (.getLength pkt))
                               handled (stun/handle-stun-binding-request req-bytes {:ip "198.51.100.42" :port 41234})]
                           (when (:ok? handled)
-                            (let [^bytes resp-bytes (:response handled)
+                            (let [^bytes resp-bytes (hub-common/fx-reply handled)
                                   resp-pkt (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) (.getPort pkt))]
                               (.send srv resp-pkt))))))
             st-atom (atom (hub-pers/init-light-state (make-temp-identity) {}))

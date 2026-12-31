@@ -1,43 +1,44 @@
 (ns bitecho.economy.account-test
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.faucet :as faucet]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle]
-            [bitecho.economy.spend-dac :as spend-dac]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.physics.receipt :as receipt]
-            [bitecho.rpc.pipeline :as pipeline]
-            [bitecho.rpc.server-ctx :as server-ctx]
-            #?(:clj [bitecho.shell.light-node :as jvm-ln])
-            [bitecho.state-machine :as sm]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.data.json :as json])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [clojure.test.check :as tc]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.circles.vault :as vault]
+               [bitecho.config :as config]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.protocol.faucet :as faucet]
+               [bitecho.core.protocol.relay :as relay]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.cell-shadow :as cell-shadow]
+               [bitecho.economy.escrow :as escrow]
+               [bitecho.economy.puzzle]
+               [bitecho.economy.puzzle-ops :as puzzle]
+               [bitecho.economy.spend-dac :as spend-dac]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.economy :as hub-econ]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.physics.receipt :as receipt]
+               [bitecho.rpc.pipeline :as pipeline]
+               [bitecho.rpc.server-ctx :as server-ctx]
+               #?(:clj [bitecho.shell.light-node :as jvm-ln])
+               [bitecho.state-machine :as sm]
+               [bitecho.streamlet.core :as streamlet]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [bitecho.transport.rpc :as rpc]
+               #?(:clj [clojure.data.json :as json])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               [clojure.test.check :as tc]
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (deftest account-records-test
   (testing "AccountState record creation"
@@ -588,10 +589,10 @@
                        "solution" (pr-str {:sig sig-a})}
                       (:privkey-bytes receiver))]
     (testing "release-intent accepts valid escrow-A PASS verdict and rejects cross-escrow replay on escrow-B"
-      (is (true? (get-in res-a [:response "ok"])) (pr-str (:response res-a)))
-      (is (= 1 (count (:net-envelopes res-a))))
-      (is (false? (get-in res-b-replay [:response "ok"])) (pr-str (:response res-b-replay)))
-      (is (empty? (:net-envelopes res-b-replay))))))
+      (is (true? (hub-common/fx-reply res-a "ok")) (pr-str (hub-common/fx-reply res-a)))
+      (is (= 1 (count (hub-common/fx-envelopes res-a))))
+      (is (false? (hub-common/fx-reply res-b-replay "ok")) (pr-str (hub-common/fx-reply res-b-replay)))
+      (is (empty? (hub-common/fx-envelopes res-b-replay))))))
 
 (defspec ^{:doc "Property: Escrow-bound PASS verdict signatures verify exclusively for matching escrow-id + deliverable-hash and fail closed against cross-escrow replay."}
   prop-escrow-verdict-replay-binding-invariant
@@ -680,7 +681,7 @@
                                                  "dac_id" "vdac-faucet-test-1"
                                                  "amount" gross}
                                                 priv)
-          payload (get-in (first (:net-envelopes draw-res)) [:event])
+          payload (get-in (first (hub-common/fx-envelopes draw-res)) [:event])
           v-res (vault/spend-via-vault-dac (make-faucet-vault-st pub {pub {:balance 400}} {}) payload)]
       (is (true? (:ok? v-res)) (pr-str v-res))
       (is (>= (:net-amount v-res) shortfall))
@@ -695,16 +696,16 @@
                                             "dac_id" "vdac-faucet-test-1"
                                             "amount" 1200}
                                            priv)
-          resp (:response res)
+          resp (hub-common/fx-reply res)
           st' (:state res)]
       (is (true? (get resp "ok")) (pr-str resp))
       (is (= "consensus-vault" (get resp "mode")))
       (is (= "vault-faucet-01" (get resp "vault_id")))
       (is (= pub (get resp "receiver")))
       (is (= 1200 (get resp "amount")))
-      (is (= 1 (count (:net-envelopes res))))
+      (is (= 1 (count (hub-common/fx-envelopes res))))
       (is (= 1200 (get-in st' [:faucet-spend-dacs "vdac-faucet-test-1" :drawn])))
-      (let [st-resp (:response (hub-dispatch/handle-command st' {"cmd" "status"} priv))
+      (let [st-resp (hub-common/fx-reply (hub-dispatch/handle-command st' {"cmd" "status"} priv))
             faucet-entry (first (get st-resp "faucet_spend_dacs"))]
         (is (= 1200 (get faucet-entry "drawn")))
         (is (= 3800 (get faucet-entry "remaining_cap"))))))
@@ -716,9 +717,9 @@
                                             "vault_id" "vault-wrong-99"
                                             "amount" 100}
                                            priv)]
-      (is (false? (get-in res [:response "ok"])))
-      (is (= "faucet-vault-id-mismatch" (get-in res [:response "error"])))
-      (is (empty? (:net-envelopes res)))
+      (is (false? (hub-common/fx-reply res "ok")))
+      (is (= "faucet-vault-id-mismatch" (hub-common/fx-reply res "error")))
+      (is (empty? (hub-common/fx-envelopes res)))
       (is (= 1 (get-in res [:state :diagnostics :faucet-vault-id-mismatch])))))
   (testing "Rotated echp1 account attaches :principal-proof on :vault-spend-dac-spend (M2)"
     (let [{:keys [state priv]} (make-test-node-with-faucet 0 5000)
@@ -736,9 +737,9 @@
                                             :mldsa65-pk-hex pk-pqc-hex
                                             :mldsa65-privkey-bytes (or (:secret-key kp-pqc) (:private-key kp-pqc))
                                             :dsa-provider dsa})
-          payload (get-in (first (:net-envelopes res)) [:event])
+          payload (get-in (first (hub-common/fx-envelopes res)) [:event])
           pqc-res (vault/spend-via-vault-dac (make-faucet-vault-st pid {} {:require-pqc-identity? true}) payload)]
-      (is (true? (get-in res [:response "ok"])))
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (map? (:principal-proof payload)) "Rotated echp1 vault draw must carry :principal-proof")
       (is (true? (:ok? pqc-res)) (str "Real PQC-only vault must accept :principal-proof: " (pr-str pqc-res))))))
 
@@ -751,7 +752,7 @@
                                              "to" peer
                                              "burn" 500}
                                             priv)
-          resp1 (:response res1)
+          resp1 (hub-common/fx-reply res1)
           st1 (:state res1)]
       (is (false? (get resp1 "ok")))
       (is (= "faucet-draw-submitted-retry-after-sync" (get resp1 "error")))
@@ -760,9 +761,9 @@
       (is (= 100 (get resp1 "shortfall")))
       (is (= 101 (get resp1 "gross_amount")))
       (is (>= (get resp1 "estimated_net_credit") 100))
-      (is (= 1 (count (:net-envelopes res1)))
+      (is (= 1 (count (hub-common/fx-envelopes res1)))
           "Must emit ONLY [:vault-spend-dac-spend] — never same-block gossip-env")
-      (is (= :vault-spend-dac-spend (get-in (first (:net-envelopes res1)) [:event :type])))
+      (is (= :vault-spend-dac-spend (get-in (first (hub-common/fx-envelopes res1)) [:event :type])))
       (is (= 101 (get-in st1 [:faucet-spend-dacs "vdac-faucet-test-1" :drawn])))
       (is (= 400 (get-in st1 [:account :spendable])) "Spendable unchanged until draw finalizes")
       ;; Phase 2: simulate sync finalizing net credit (+100 -> spendable 500) -> retry offer succeeds
@@ -772,8 +773,8 @@
                                                "to" peer
                                                "burn" 500}
                                               priv)]
-        (is (true? (get-in res2 [:response "ok"])) (pr-str (:response res2)))
-        (is (= 2 (count (:net-envelopes res2))))
+        (is (true? (hub-common/fx-reply res2 "ok")) (pr-str (hub-common/fx-reply res2)))
+        (is (= 2 (count (hub-common/fx-envelopes res2))))
         (is (= 0 (get-in res2 [:state :account :spendable]))))))
   (testing "offer fails closed with insufficient-funds when spendable + remaining faucet cap cannot cover gross shortfall"
     (let [{:keys [state priv peer]} (make-test-node-with-faucet 0 500)
@@ -783,12 +784,12 @@
                                             "to" peer
                                             "burn" 500}
                                            priv)
-          resp (:response res)
+          resp (hub-common/fx-reply res)
           st' (:state res)]
       (is (false? (get resp "ok")) (pr-str resp))
       (is (= "insufficient-funds" (get resp "error")))
       (is (= 502 (get resp "required_gross_draw")))
-      (is (empty? (:net-envelopes res)))
+      (is (empty? (hub-common/fx-envelopes res)))
       (is (= 0 (get-in st' [:account :spendable])))
       (is (= 1 (get-in st' [:diagnostics :insufficient-funds]))))))
 
@@ -900,18 +901,18 @@
                  res-file-att (hub-dispatch/handle-command st0 enriched-att (:privkey-bytes agent))
                  enriched-rev (#'jvm-ln/enrich-artifact-cmd-map "dac-revoke" {"cmd" "dac-revoke" "revocation_file" (.getAbsolutePath tmp-rev)})
                  res-file-rev (hub-dispatch/handle-command (:state res-file-att) enriched-rev (:privkey-bytes agent))]
-             (is (true? (get-in res-file-att [:response "ok"])) (pr-str (:response res-file-att)))
-             (is (true? (get-in res-file-rev [:response "ok"])) (pr-str (:response res-file-rev)))
+             (is (true? (hub-common/fx-reply res-file-att "ok")) (pr-str (hub-common/fx-reply res-file-att)))
+             (is (true? (hub-common/fx-reply res-file-rev "ok")) (pr-str (hub-common/fx-reply res-file-rev)))
              (is (nil? (:dac (:state res-file-rev)))))
            (finally
              (.delete tmp-dac)
              (.delete tmp-rev)))
-         (is (true? (get-in res-ok [:response "ok"])) (pr-str (:response res-ok)))
-         (is (= (:dac-id anchor-dac) (get-in res-ok [:response "dac_id"])))
-         (is (false? (get-in res-wrong [:response "ok"])))
-         (is (= "wrong-dac-schema-use-spend-dac" (get-in res-wrong [:response "error"])))
-         (is (false? (get-in res-bad [:response "ok"])))
-         (is (true? (get-in res-rev-ok [:response "ok"])) (pr-str (:response res-rev-ok)))
+         (is (true? (hub-common/fx-reply res-ok "ok")) (pr-str (hub-common/fx-reply res-ok)))
+         (is (= (:dac-id anchor-dac) (hub-common/fx-reply res-ok "dac_id")))
+         (is (false? (hub-common/fx-reply res-wrong "ok")))
+         (is (= "wrong-dac-schema-use-spend-dac" (hub-common/fx-reply res-wrong "error")))
+         (is (false? (hub-common/fx-reply res-bad "ok")))
+         (is (true? (hub-common/fx-reply res-rev-ok "ok")) (pr-str (hub-common/fx-reply res-rev-ok)))
          (is (nil? (:dac (:state res-rev-ok))))))))
 
 (deftest bip038-gate2-local-vs-vault-consensus-reconciliation-test
@@ -925,14 +926,14 @@
           r-rev (hub-dispatch/handle-command (:state r-iss)
                                              {"cmd" "spend-dac-revoke" "dac_id" "sd-loc-1"}
                                              (:privkey-bytes issuer))]
-      (is (true? (get-in r-iss [:response "ok"])))
-      (is (= "local-only" (get-in r-iss [:response "mode"])))
+      (is (true? (hub-common/fx-reply r-iss "ok")))
+      (is (= "local-only" (hub-common/fx-reply r-iss "mode")))
       ;; Axiom M1: bare spend-dac-issue defaults to default-faucet-allowed-ops (never unrestricted nil)
-      (is (seq (get-in r-iss [:response "allowed_ops"])))
-      (is (empty? (:net-envelopes r-iss)))
-      (is (true? (get-in r-rev [:response "ok"])))
-      (is (= "local-only" (get-in r-rev [:response "mode"])))
-      (is (empty? (:net-envelopes r-rev)))))
+      (is (seq (hub-common/fx-reply r-iss "allowed_ops")))
+      (is (empty? (hub-common/fx-envelopes r-iss)))
+      (is (true? (hub-common/fx-reply r-rev "ok")))
+      (is (= "local-only" (hub-common/fx-reply r-rev "mode")))
+      (is (empty? (hub-common/fx-envelopes r-rev)))))
 
   (testing "with --vault-id, exec-spend-dac-{issue,spend,revoke} emit signed consensus envelopes accepted by vault.cljc"
     (let [root (env2-h/gen-kp-hex)
@@ -960,7 +961,7 @@
                                               "expiry_epoch" 50}
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
-          iss-env (first (:net-envelopes r-iss))
+          iss-env (first (hub-common/fx-envelopes r-iss))
           iss-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed iss-env))
           v-after-iss (vault/issue-vault-spend-dac v-st0 iss-inner)
           ;; 2. Holder spends via vault-spend-dac
@@ -972,7 +973,7 @@
                                               "amount" 1000}
                                              (:privkey-bytes holder)
                                              (env2-h/v2-cmd-opts (:privkey-bytes holder)))
-          spd-env (first (:net-envelopes r-spd))
+          spd-env (first (hub-common/fx-envelopes r-spd))
           spd-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed spd-env))
           v-after-spd (vault/spend-via-vault-dac (:state v-after-iss) spd-inner)
           ;; 3. Root revokes vault-spend-dac
@@ -982,20 +983,20 @@
                                               "vault_id" vid}
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
-          rev-env (first (:net-envelopes r-rev))
+          rev-env (first (hub-common/fx-envelopes r-rev))
           rev-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed rev-env))
           v-after-rev (vault/revoke-vault-spend-dac (:state v-after-spd) rev-inner)
           ;; 4. Post-revocation spend fails closed in vault.cljc
           v-post-rev-spend (vault/spend-via-vault-dac (:state v-after-rev) (assoc spd-inner :epoch 13))]
-      (is (= "consensus-vault" (get-in r-iss [:response "mode"])))
+      (is (= "consensus-vault" (hub-common/fx-reply r-iss "mode")))
       (is (= :vault-spend-dac-issue (:type iss-inner)))
       (is (true? (:ok? v-after-iss)) (pr-str v-after-iss))
 
-      (is (= "consensus-vault" (get-in r-spd [:response "mode"])))
+      (is (= "consensus-vault" (hub-common/fx-reply r-spd "mode")))
       (is (= :vault-spend-dac-spend (:type spd-inner)))
       (is (true? (:ok? v-after-spd)) (pr-str v-after-spd))
 
-      (is (= "consensus-vault" (get-in r-rev [:response "mode"])))
+      (is (= "consensus-vault" (hub-common/fx-reply r-rev "mode")))
       (is (= :vault-spend-dac-revoke (:type rev-inner)))
       (is (true? (:ok? v-after-rev)) (pr-str v-after-rev))
 
@@ -1023,8 +1024,8 @@
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
             r-s2 (hub-dispatch/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder)
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
-            id1 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s1)))))
-            id2 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s2)))))]
+            id1 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (hub-common/fx-envelopes r-s1)))))
+            id2 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (hub-common/fx-envelopes r-s2)))))]
         (is (not= id1 id2))))))
 
 (deftest bip038-gate4-n4-fail-closed-voucher-defaults-prop-test
@@ -1132,8 +1133,8 @@
                                                  "amount" 10000}
                                             (:privkey-bytes owner))
           st1 (:state hres)
-          envs (:net-envelopes hres)
-          res (:response hres)
+          envs (hub-common/fx-envelopes hres)
+          res (hub-common/fx-reply hres)
           create-env (some #(when (= :vault-create (get-in % [:event :type]))
                               (:event %))
                            envs)]
@@ -1195,7 +1196,7 @@
           q-res (hub-sync/verify-chain-state-quorum [snap1 snap2] opts)
           holder-st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {})
           holder-st1 (hub-sync/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
-          list-res (:response (hub-dispatch/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
+          list-res (hub-common/fx-reply (hub-dispatch/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
       (is (true? (:ok? v1)) (pr-str v1))
       (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
       (is (false? (:ok? v-tampered)))
@@ -1211,7 +1212,7 @@
             snap2-r (core-mesh/build-validator-chain-state-snapshot (assoc rev-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n2")
             q-rev (hub-sync/verify-chain-state-quorum [snap1-r snap2-r] (assoc opts :expected-nonce "n2"))
             holder-st2 (hub-sync/apply-verified-chain-state-snapshot holder-st1 (:snapshot q-rev))
-            list-rev (:response (hub-dispatch/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
+            list-rev (hub-common/fx-reply (hub-dispatch/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
         (is (true? (:ok? q-rev)))
         (is (true? (get-in list-rev ["vault_spend_dacs" 0 "revoked"])))))))
 
@@ -1241,7 +1242,7 @@
                                         :peers-map {v1p (:public v1) v2p (:public v2)}))
                   (assoc :epoch 101))
           ;; 1. :vault-create with injected :rng and :sender-pubkey-bytes
-          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-fres" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-fres" "amount" 10000} (:privkey-bytes owner)))))
           r-c (sm/handle-event sm0 (assoc c-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-c (:state r-c)
           c-rcpt (first (:pending-receipts sm-c))
@@ -1253,7 +1254,7 @@
           bh-c (streamlet/hash-block blk-c)
           sm-after-c (-> sm-c (assoc-in [:blocks bh-c] blk-c) (assoc :latest-finalized-block-hash bh-c :finalized-blocks #{bh-c}) sm/execute-finalized-blocks)
           ;; 2. :vault-spend-dac-issue with injected :rng
-          i-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-fres" "vault_id" "v-fres" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          i-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-fres" "vault_id" "v-fres" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
           r-i (sm/handle-event sm-after-c (assoc i-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-i (:state r-i)
           i-rcpt (first (:pending-receipts sm-i))
@@ -1264,7 +1265,7 @@
           bh-i (streamlet/hash-block blk-i)
           sm-after-i (-> sm-i (assoc :epoch 102) (assoc-in [:blocks bh-i] blk-i) (assoc :latest-finalized-block-hash bh-i :finalized-blocks #{bh-c bh-i}) sm/execute-finalized-blocks)
           ;; 3. :vault-spend-dac-spend with injected :rng
-          s-env (:event (first (:net-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-fres" "vault_id" "v-fres" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          s-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-fres" "vault_id" "v-fres" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
           r-s (sm/handle-event sm-after-i (assoc s-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-s (:state r-s)
           s-rcpt (first (:pending-receipts sm-s))
@@ -1275,7 +1276,7 @@
           bh-s (streamlet/hash-block blk-s)
           sm-after-s (-> sm-s (assoc :epoch 103) (assoc-in [:blocks bh-s] blk-s) (assoc :latest-finalized-block-hash bh-s :finalized-blocks #{bh-c bh-i bh-s}) sm/execute-finalized-blocks)
           ;; 4. :vault-spend-dac-revoke with injected :rng
-          v-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-fres" "vault_id" "v-fres"} (:privkey-bytes owner)))))
+          v-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-fres" "vault_id" "v-fres"} (:privkey-bytes owner)))))
           r-v (sm/handle-event sm-after-s (assoc v-env :rng fake-rng :sender-pubkey-bytes fake-pub-bytes))
           sm-v (:state r-v)
           v-rcpt (first (:pending-receipts sm-v))
@@ -1306,13 +1307,13 @@
                  :ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
                  :vaults {}
                  :vault-spend-dacs {}}
-          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-ns1" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-ns1" "amount" 10000} (:privkey-bytes owner)))))
           r-c (vault/create-vault v-st0 c-env)
-          i-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-ns1" "vault_id" "v-ns1" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          i-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-ns1" "vault_id" "v-ns1" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
           r-i (when (:ok? r-c) (vault/issue-vault-spend-dac (:state r-c) i-env))
-          s-env (:event (first (:net-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-ns1" "vault_id" "v-ns1" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          s-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-ns1" "vault_id" "v-ns1" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
           r-s (when (:ok? r-i) (vault/spend-via-vault-dac (:state r-i) s-env))
-          v-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
+          v-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
           r-v (when (:ok? r-s) (vault/revoke-vault-spend-dac (:state r-s) v-env))]
       (is (true? (:ok? r-c)) (pr-str (dissoc r-c :state)))
       (is (true? (:ok? r-i)) (pr-str (dissoc r-i :state)))
@@ -1325,7 +1326,7 @@
           owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                   {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
-          c-env (:event (first (:net-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-legacy-snap" "amount" 10000} (:privkey-bytes owner)))))
+          c-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-legacy-snap" "amount" 10000} (:privkey-bytes owner)))))
           ;; Exact persisted node1/ns1 snapshot shape: :subnet-id "global", :network-uri nil, :config nil
           legacy-sm {:epoch 100
                      :subnet-id "global"
@@ -2024,19 +2025,19 @@
                         (assoc :finalized-epoch current-ep :escrows {eid escrow}))
          payer-res (hub-dispatch/handle-command payer-state {"cmd" "refund-intent" "escrow_id" eid} (:privkey-bytes payer-id))
          recv-res (hub-dispatch/handle-command recv-state {"cmd" "refund-intent" "escrow_id" eid} (:privkey-bytes recv-id))]
-     (and (true? (get-in recv-res [:response "ok"]))
-          (= "refund-submitted" (get-in recv-res [:response "status"]))
-          (= 1 (count (:net-envelopes recv-res)))
+     (and (true? (hub-common/fx-reply recv-res "ok"))
+          (= "refund-submitted" (hub-common/fx-reply recv-res "status"))
+          (= 1 (count (hub-common/fx-envelopes recv-res)))
           (if (> current-ep expires-ep)
-            (and (true? (get-in payer-res [:response "ok"]))
-                 (= "refund-submitted" (get-in payer-res [:response "status"]))
-                 (= 1 (count (:net-envelopes payer-res)))
+            (and (true? (hub-common/fx-reply payer-res "ok"))
+                 (= "refund-submitted" (hub-common/fx-reply payer-res "status"))
+                 (= 1 (count (hub-common/fx-envelopes payer-res)))
                  (= :refund-submitted (get-in payer-res [:state :escrows eid :status])))
-            (and (false? (get-in payer-res [:response "ok"]))
-                 (= "escrow-not-expired" (get-in payer-res [:response "error"]))
-                 (= current-ep (get-in payer-res [:response "current_epoch"]))
-                 (= expires-ep (get-in payer-res [:response "expires_epoch"]))
-                 (empty? (:net-envelopes payer-res))
+            (and (false? (hub-common/fx-reply payer-res "ok"))
+                 (= "escrow-not-expired" (hub-common/fx-reply payer-res "error"))
+                 (= current-ep (hub-common/fx-reply payer-res "current_epoch"))
+                 (= expires-ep (hub-common/fx-reply payer-res "expires_epoch"))
+                 (empty? (hub-common/fx-envelopes payer-res))
                  (= :locked (get-in payer-res [:state :escrows eid :status]))))))))
 
 (deftest blind-refund-intent-unknown-local-escrow-test
@@ -2044,6 +2045,6 @@
     (let [payer-id (d81-test-id)
           st (hub-pers/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch 10})
           res (hub-dispatch/handle-command st {"cmd" "refund-intent" "escrow_id" "esc-unknown-1"} (:privkey-bytes payer-id))]
-      (is (true? (get-in res [:response "ok"])))
-      (is (= "refund-submitted" (get-in res [:response "status"])))
-      (is (= 1 (count (:net-envelopes res)))))))
+      (is (true? (hub-common/fx-reply res "ok")))
+      (is (= "refund-submitted" (hub-common/fx-reply res "status")))
+      (is (= 1 (count (hub-common/fx-envelopes res)))))))

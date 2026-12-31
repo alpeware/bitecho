@@ -7,35 +7,35 @@
    - Hybrid Ed25519 + ML-DSA-65 signatures, IHybridKeyProvider, BIP-043 repo manifests,
      core/data pointers, subnet pointer-verify-ctx, Streamlet BFT blocks/votes/checkpoint QCs,
      key-substitution & pinned anti-downgrade guards, and DTLS 1.3 + X25519MLKEM768 diagnostics."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.bip043 :as bip043]
-            [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.record :as record]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.sealed :as sealed]
-            [bitecho.defense.core :as defense]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.session :as hub-session]
-            [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.light-node :as light-shell])
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
-            [bitecho.state-machine :as sm]
-            [bitecho.streamlet.core :as streamlet]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            [datachannel.buffer :as b]
-            [datachannel.dtls :as dtls]
-            [datachannel.dtls13 :as dtls13]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.bip043 :as bip043]
+               [bitecho.core.data :as data]
+               [bitecho.core.infra :as core-infra]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.core.record :as record]
+               [bitecho.core.subnet :as subnet]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.key-provider :as kp]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.sealed :as sealed]
+               [bitecho.defense.core :as defense]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.session :as hub-session]
+               [bitecho.shell.browser :as browser]
+               #?(:clj [bitecho.shell.light-node :as light-shell])
+               #?(:clj [bitecho.shell.mesh :as shell-mesh])
+               [bitecho.state-machine :as sm]
+               [bitecho.streamlet.core :as streamlet]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]
+               [datachannel.buffer :as b]
+               [datachannel.dtls :as dtls]
+               [datachannel.dtls13 :as dtls13]))
 
 ;; =============================================================================
 ;; Shared PQC Helpers & Deterministic FIPS 203 / 204 KAT Vectors
@@ -67,10 +67,12 @@
             (gen/vector (gen/choose 0 255) 32)))
 
 (defn- wire-offer [st msg priv]
-  (env2-h/native->compat (hub-session/handle-wire-offer st msg priv)))
+  (let [[s fx] (hub-session/handle-wire-offer st msg priv)]
+    {:state s :effects fx}))
 
 (defn- wire-accept [st msg priv]
-  (env2-h/native->compat (hub-session/handle-wire-accept st msg priv)))
+  (let [[s fx] (hub-session/handle-wire-accept st msg priv)]
+    {:state s :effects fx}))
 
 (defn- make-test-node [opts]
   (let [kp-ed (crypto/generate-keypair)
@@ -290,20 +292,20 @@
          offer-res (hub-dispatch/handle-command (:state alice)
                                                 {"cmd" "offer" "callee" (:pubkey bob) "price" 0 "burn" 0}
                                                 (:priv alice))
-         offer-msg (extract-gossip-payload (:net-envelopes offer-res))
-         sid (get-in offer-res [:response "session_id"])
+         offer-msg (extract-gossip-payload (hub-common/fx-envelopes offer-res))
+         sid (hub-common/fx-reply offer-res "session_id")
          bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
          bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob))
-         accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+         accept-msg (extract-gossip-payload (hub-common/fx-envelopes bob-acc))
          alice-open (wire-accept (:state offer-res) accept-msg (:priv alice))
          alice-sess (get-in alice-open [:state :sessions sid])
          bob-sess (get-in bob-acc [:state :sessions sid])
          send-res (hub-dispatch/handle-command (:state alice-open)
                                                {"cmd" "send" "session_id" sid "text" msg-text}
                                                (:priv alice))
-         sealed-msg (extract-gossip-payload (:net-envelopes send-res))
+         sealed-msg (extract-gossip-payload (hub-common/fx-envelopes send-res))
          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) sealed-msg (:priv bob))]
-     (and (true? (get-in offer-res [:response "ok"]))
+     (and (true? (hub-common/fx-reply offer-res "ok"))
           (string? (:caller-mlkem-ek offer-msg))
           (= (* 2 pqc/mlkem768-ek-bytes) (count (:caller-mlkem-ek offer-msg)))
           (string? (:caller-mlkem-sig offer-msg))
@@ -314,7 +316,7 @@
           (nil? (:ephemeral-kem-dk alice-sess))
           (= "open" (:state alice-sess))
           (= "open" (:state bob-sess))
-          (= msg-text (get (first (:stdout-events bob-msg)) "text"))))))
+          (= msg-text (get (first (hub-common/fx-stdout-events bob-msg)) "text"))))))
 
 (defspec ^{:doc "Hybrid Ed25519+ML-DSA-65 sign/verify requires BOTH valid signatures; tampering either fails closed."}
   prop-hybrid-ed25519-mldsa65-both-required 10
@@ -667,47 +669,47 @@
     (let [alice (make-test-node {})
           bob-v1 (make-test-node {:crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]})
           offer-res (hub-dispatch/handle-command (:state alice) {"cmd" "offer" "callee" (:pubkey bob-v1) "price" 0 "burn" 0} (:priv alice))
-          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
-          sid (get-in offer-res [:response "session_id"])
+          offer-msg (extract-gossip-payload (hub-common/fx-envelopes offer-res))
+          sid (hub-common/fx-reply offer-res "session_id")
           bob-recv (wire-offer (:state bob-v1) (dissoc offer-msg :caller-mlkem-ek :caller-mlkem-sig) (:priv bob-v1))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob-v1))
-          accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+          accept-msg (extract-gossip-payload (hub-common/fx-envelopes bob-acc))
           alice-open (wire-accept (:state offer-res) accept-msg (:priv alice))
           send-res (hub-dispatch/handle-command (:state alice-open) {"cmd" "send" "session_id" sid "text" "hello-v1-peer"} (:priv alice))
-          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)) (:priv bob-v1))]
+          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (hub-common/fx-envelopes send-res)) (:priv bob-v1))]
       (is (= sealed/suite-v1-aes256gcm (get-in alice-open [:state :sessions sid :suite])))
       (is (= sealed/suite-v1-aes256gcm (get-in bob-acc [:state :sessions sid :suite])))
       (is (nil? (:callee-mlkem-ct accept-msg)))
       (is (nil? (get-in alice-open [:state :sessions sid :ephemeral-kem-dk])))
-      (is (= "hello-v1-peer" (get (first (:stdout-events bob-msg)) "text"))))
+      (is (= "hello-v1-peer" (get (first (hub-common/fx-stdout-events bob-msg)) "text"))))
     (let [alice-v1 (make-test-node {:crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]})
           bob-v2 (make-test-node {})
           offer-res (hub-dispatch/handle-command (:state alice-v1) {"cmd" "offer" "callee" (:pubkey bob-v2) "price" 0 "burn" 0} (:priv alice-v1))
-          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
-          sid (get-in offer-res [:response "session_id"])
+          offer-msg (extract-gossip-payload (hub-common/fx-envelopes offer-res))
+          sid (hub-common/fx-reply offer-res "session_id")
           bob-recv (wire-offer (:state bob-v2) offer-msg (:priv bob-v2))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob-v2))
-          accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+          accept-msg (extract-gossip-payload (hub-common/fx-envelopes bob-acc))
           alice-open (wire-accept (:state offer-res) accept-msg (:priv alice-v1))
           send-res (hub-dispatch/handle-command (:state alice-open) {"cmd" "send" "session_id" sid "text" "hello-v2-peer"} (:priv alice-v1))
-          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)) (:priv bob-v2))]
+          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (hub-common/fx-envelopes send-res)) (:priv bob-v2))]
       (is (nil? (:caller-mlkem-ek offer-msg)))
       (is (nil? (:callee-mlkem-ct accept-msg)))
       (is (= sealed/suite-v1-aes256gcm (get-in alice-open [:state :sessions sid :suite])))
       (is (= sealed/suite-v1-aes256gcm (get-in bob-acc [:state :sessions sid :suite])))
-      (is (= "hello-v2-peer" (get (first (:stdout-events bob-msg)) "text")))))
+      (is (= "hello-v2-peer" (get (first (hub-common/fx-stdout-events bob-msg)) "text")))))
 
   (testing "Missing or tampered KEM ek/ct fails closed with counted :diagnostics"
     (let [alice (make-test-node {})
           bob (make-test-node {})
           offer-res (hub-dispatch/handle-command (:state alice) {"cmd" "offer" "callee" (:pubkey bob) "price" 0 "burn" 0} (:priv alice))
-          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
-          sid (get-in offer-res [:response "session_id"])
+          offer-msg (extract-gossip-payload (hub-common/fx-envelopes offer-res))
+          sid (hub-common/fx-reply offer-res "session_id")
           res-missing (wire-offer (:state bob) (dissoc offer-msg :caller-mlkem-ek) (:priv bob))
           res-tampered (wire-offer (:state bob) (update offer-msg :caller-mlkem-ek flip-first-hex) (:priv bob))
           bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob))
-          accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+          accept-msg (extract-gossip-payload (hub-common/fx-envelopes bob-acc))
           acc-missing (wire-accept (:state offer-res) (dissoc accept-msg :callee-mlkem-ct) (:priv alice))
           acc-tampered (wire-accept (:state offer-res) (update accept-msg :callee-mlkem-ct flip-first-hex) (:priv alice))]
       (is (nil? (get-in res-missing [:state :pending-offers sid])))
@@ -723,11 +725,11 @@
     (let [alice (make-test-node {})
           bob (make-test-node {})
           rend-res (hub-dispatch/handle-command (:state alice) {"cmd" "rendezvous-offer" "callee" (:pubkey bob) "burn" 0 "topic" "pqc-h1"} (:priv alice))
-          rend-msg (extract-gossip-payload (:net-envelopes rend-res))
+          rend-msg (extract-gossip-payload (hub-common/fx-envelopes rend-res))
           oh (:offer-hash rend-msg)
           bob-r (hub-dispatch/handle-wire-payload (:state bob) rend-msg (:priv bob))
           bob-ack (hub-dispatch/handle-command (:state bob-r) {"cmd" "rendezvous-accept" "offer_hash" oh} (:priv bob))
-          ack-msg (extract-gossip-payload (:net-envelopes bob-ack))
+          ack-msg (extract-gossip-payload (hub-common/fx-envelopes bob-ack))
           alice-est (hub-dispatch/handle-wire-payload (:state rend-res) ack-msg (:priv alice))
           rend-sid (get-in rend-res [:state :outbound-rendezvous oh :session-id])]
       (is (every? (complement sealed/hybrid-suite?) (:crypto-suites rend-msg)))
@@ -737,26 +739,26 @@
     (let [alice (make-test-node {})
           bob (make-test-node {})
           offer-res (hub-dispatch/handle-command (:state alice) {"cmd" "offer" "callee" (:pubkey bob) "price" 0 "burn" 0} (:priv alice))
-          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
-          sid (get-in offer-res [:response "session_id"])
+          offer-msg (extract-gossip-payload (hub-common/fx-envelopes offer-res))
+          sid (hub-common/fx-reply offer-res "session_id")
           bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
           sanitized-bob (browser/sanitize-state-for-persistence (:state bob-recv))
           sanitized-alice (browser/sanitize-state-for-persistence (:state offer-res))
           [core-sanitized-alice _] (hub-pers/sanitize-core-state-for-persistence (:state offer-res))
           bob-acc (hub-dispatch/handle-command sanitized-bob {"cmd" "accept" "session_id" sid} (:priv bob))
-          accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+          accept-msg (extract-gossip-payload (hub-common/fx-envelopes bob-acc))
           alice-open (wire-accept sanitized-alice accept-msg (:priv alice))
           send-res (hub-dispatch/handle-command (:state alice-open) {"cmd" "send" "session_id" sid "text" "post-reload-pqc-ok"} (:priv alice))
-          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)) (:priv bob))]
+          bob-msg (hub-dispatch/handle-wire-payload (:state bob-acc) (extract-gossip-payload (hub-common/fx-envelopes send-res)) (:priv bob))]
       (is (= (:caller-mlkem-ek offer-msg) (get-in sanitized-bob [:pending-offers sid :caller-mlkem-ek])))
       (is (= (:caller-mlkem-sig offer-msg) (get-in sanitized-bob [:pending-offers sid :caller-mlkem-sig])))
       (is (nil? (get-in sanitized-alice [:sessions sid :ephemeral-kem-dk])))
       (is (nil? (get-in core-sanitized-alice [:sessions sid :ephemeral-kem-dk])))
-      (is (true? (get-in bob-acc [:response "ok"])))
+      (is (true? (hub-common/fx-reply bob-acc "ok")))
       (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in bob-acc [:state :sessions sid :suite])))
       (is (= "open" (get-in alice-open [:state :sessions sid :state])))
       (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in alice-open [:state :sessions sid :suite])))
-      (is (= "post-reload-pqc-ok" (get (first (:stdout-events bob-msg)) "text"))))))
+      (is (= "post-reload-pqc-ok" (get (first (hub-common/fx-stdout-events bob-msg)) "text"))))))
 
 ;; =============================================================================
 ;; 4. Hybrid Key Provider, MTU/Defense Budgets, Key-Substitution & Pointer Ingress

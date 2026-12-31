@@ -947,54 +947,52 @@
    When a signed `:descriptor` is returned, verifies it via `exec-directory-verify`
    without ever weakening `verify-directory-descriptor`."
   [state res outcome]
-  (let [resp (or (:response res) {})
+  (let [resp (or (common/fx-reply res) {})
         ok? (true? (:ok? outcome))
         status (:status outcome)
         raw-desc (or (:descriptor outcome)
                      (get outcome "descriptor"))]
     (if-not ok?
       (let [st' (common/bump-diag state :directory-register-failed)]
-        (common/native->compat
-         (common/hub-fx st'
-                        {:reply (cond-> (assoc resp
-                                               "ok" false
-                                               "registered" false
-                                               "error" (or (:error outcome) "directory-register-failed")
-                                               "failure_type" (if (= 403 status) "capability-denied" "directory-register-failed"))
-                                  status (assoc "http_status" status))
-                         :extra [{:fx/type :fx/diagnose
-                                  :reason :directory-register-failed
-                                  :status status}]})))
+        (common/fx-res
+         st'
+         {:reply (cond-> (assoc resp
+                                "ok" false
+                                "registered" false
+                                "error" (or (:error outcome) "directory-register-failed")
+                                "failure_type" (if (= 403 status) "capability-denied" "directory-register-failed"))
+                   status (assoc "http_status" status))
+          :extra [{:fx/type :fx/diagnose
+                   :reason :directory-register-failed
+                   :status status}]}))
       (if (some? raw-desc)
         (let [nick (or (get resp "nickname") (:nickname outcome))
               [v-st v-fx] (exec-directory-verify state {"nickname" nick "descriptor" raw-desc})
               v-resp (some #(when (= :reply (:channel %)) (:payload %)) v-fx)]
           (if (true? (get v-resp "ok"))
-            (assoc (common/native->compat
-                    (common/hub-fx v-st
-                                   {:reply (assoc resp
-                                                  "ok" true
-                                                  "registered" true
-                                                  "verified" true
-                                                  "descriptor" raw-desc)}))
-                   :effects [])
-            (common/native->compat
-             (common/hub-fx (-> state
-                                (common/bump-diag :directory-register-verify-failed)
-                                (common/bump-diag :protocol-mismatch))
-                            {:reply (assoc resp
-                                           "ok" false
-                                           "registered" false
-                                           "error" (or (get v-resp "error") "directory-descriptor-invalid")
-                                           "failure_type" "protocol-mismatch")
-                             :extra [{:fx/type :fx/diagnose
-                                      :reason :protocol-mismatch
-                                      :detail :directory-register-verify-failed}]}))))
-        (assoc (common/native->compat
-                (common/hub-fx state
-                               {:reply (cond-> (assoc resp "ok" true "registered" true)
-                                         status (assoc "http_status" status))}))
-               :effects [])))))
+            (common/fx-res
+             v-st
+             {:reply (assoc resp
+                            "ok" true
+                            "registered" true
+                            "verified" true
+                            "descriptor" raw-desc)})
+            (common/fx-res
+             (-> state
+                 (common/bump-diag :directory-register-verify-failed)
+                 (common/bump-diag :protocol-mismatch))
+             {:reply (assoc resp
+                            "ok" false
+                            "registered" false
+                            "error" (or (get v-resp "error") "directory-descriptor-invalid")
+                            "failure_type" "protocol-mismatch")
+              :extra [{:fx/type :fx/diagnose
+                       :reason :protocol-mismatch
+                       :detail :directory-register-verify-failed}]})))
+        (common/fx-res
+         state
+         {:reply (cond-> (assoc resp "ok" true "registered" true)
+                   status (assoc "http_status" status))})))))
 
 ;; =============================================================================
 ;; 4. Subnet Subscriptions, Rolodex, Backup & State Export/Import Reducers

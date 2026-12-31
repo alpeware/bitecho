@@ -2351,7 +2351,6 @@
         dg #(long (get dm % 0))
         kdiag (or kernel-diagnostics
                   (get-in rt-metrics [:validator-kernel :diagnostics])
-                  (get-in live-st [:kernel :diagnostics])
                   {:dropped 0 :causes {} :info {}})
         k-dropped (long (or (:dropped kdiag) 0))
         base {:ok true

@@ -203,7 +203,7 @@
                    "candidates" [cand]}
           ans-res (hub-dispatch/handle-command bob-st2 ans-cmd bob-priv)
           p2p-dial (:p2p-dial ans-res)]
-      (is (true? (get-in ans-res [:response "ok"])))
+      (is (true? (hub-common/fx-reply ans-res "ok")))
       (is (some? p2p-dial) "P2P dial MUST be emitted via candidate fallback")
       (is (= [cand] (:remote-candidates p2p-dial)))
       (is (= "alice-ufrag" (:remote-ice-ufrag p2p-dial)))
@@ -230,7 +230,7 @@
                                                                    :remote-transport "connect"}}))
                       res (hub-dispatch/handle-command st {"cmd" "p2p-answer" "session_id" sid "candidates" [cand]} (:privkey-bytes id))
                       p2p-dial (:p2p-dial res)]
-                  (and (true? (get-in res [:response "ok"]))
+                  (and (true? (hub-common/fx-reply res "ok"))
                        (= [cand] (:remote-candidates p2p-dial))
                        (= 1 (get-in res [:state :diagnostics :p2p-answer-candidate-self-filter-fallback]))))))
 
@@ -324,8 +324,8 @@
                                                  alice-priv
                                                  (env2-h/v2-cmd-opts alice-priv))
           st-alice (:state offer-res)
-          offer-env (first (:net-envelopes offer-res))
-          offer-hash (get-in offer-res [:response "offer_hash"])
+          offer-env (first (hub-common/fx-envelopes offer-res))
+          offer-hash (hub-common/fx-reply offer-res "offer_hash")
           _ (is (some? offer-hash))
           ;; 2. Relay processes offer-env
           r-res1 (relay/reduce-relay relay-st {:type :submit :wire-bytes (fressian/encode-wire offer-env)})
@@ -333,7 +333,7 @@
           ;; 3. Bob receives offer header from relay
           bob-hdr-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           st-bob (:state bob-hdr-res)
-          voucher-env (when-let [e (first (:net-envelopes bob-hdr-res))]
+          voucher-env (when-let [e (first (hub-common/fx-envelopes bob-hdr-res))]
                         (env2-h/upgrade-env e bob-priv))
           _ (is (some? voucher-env) "Bob auto-accepted and emitted voucher envelope")
           ;; Verify voucher epoch stamped at max(callee-epoch, header-epoch)
@@ -353,7 +353,7 @@
           st-alice (:state alice-ack-res)
           _ (is (zero? (get-in st-alice [:diagnostics :epoch-skew-dropped] 0))
                 "Pending outbound voucher MUST be exempt from epoch-skew drops!")
-          out-envs (mapv #(env2-h/upgrade-env % alice-priv) (:net-envelopes alice-ack-res))
+          out-envs (mapv #(env2-h/upgrade-env % alice-priv) (hub-common/fx-envelopes alice-ack-res))
           _ (is (= 2 (count out-envs)) "Alice emits [reveal-env msg-env]")
           reveal-env (first out-envs)
           msg-env (second out-envs)
@@ -374,9 +374,9 @@
       (is (empty? (get-in st-bob [:early-sealed-messages sid])) "Buffered early messages MUST be drained on reveal")
       (is (= 1 (count (:inbox st-bob))) "Seq 1 message MUST be in Bob's inbox")
       (is (= "Hello early message!" (:text (first (:inbox st-bob)))))
-      (is (some (fn [evt] (= "message-received" (get evt "event"))) (:stdout-events bob-reveal-res))
+      (is (some (fn [evt] (= "message-received" (get evt "event"))) (hub-common/fx-stdout-events bob-reveal-res))
           "message-received event MUST be emitted on replay")
-      (let [ack-env (first (:net-envelopes bob-reveal-res))]
+      (let [ack-env (first (hub-common/fx-envelopes bob-reveal-res))]
         (is (some? ack-env) "Session-ack envelope MUST be emitted for replayed message")
         (let [ack-payload (hub-wire/unwrap-wire-message ack-env)]
           (is (= :session-ack (:bitecho/type ack-payload)))
@@ -397,8 +397,8 @@
           _ (is (pos? (get ack-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-ack")
           now (get cli-map "now_ms")
           res (hub-dispatch/handle-command st cli-map (:privkey-bytes id))
-          poll-req (get-in res [:response "poll_request"])]
-      (is (true? (get-in res [:response "ok"])))
+          poll-req (hub-common/fx-reply res "poll_request")]
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (some? poll-req))
       (is (true? (:ok? (relay/verify-poll-request poll-req now))))))
 
@@ -452,7 +452,7 @@
               off-res (hub-dispatch/handle-command init-a {"cmd" "offer" "callee" (:pubkey-hex alice-id) "price" 0 "burn" 0}
                                                    (:privkey-bytes alice-id)
                                                    (env2-h/v2-cmd-opts (:privkey-bytes alice-id)))
-              raw-env (first (:net-envelopes off-res))
+              raw-env (first (hub-common/fx-envelopes off-res))
               wire-hex (basalt/bytes->hex (fressian/encode-canonical raw-env))
               env-bytes (.getBytes (json/write-str {"envelope_hex" wire-hex}) StandardCharsets/UTF_8)
               ;; 1. Spoofed request without HMAC
@@ -744,7 +744,7 @@
           b-cmd {"cmd" "broadcast" "text" "relay poll ingest test" "subnet_id" "chat/simon-nexus-axiom"}
           b-res (hub-dispatch/handle-command sender-st b-cmd (:privkey-bytes sender-id)
                                              (env2-h/v2-cmd-opts (:privkey-bytes sender-id)))
-          fake-envelope (first (filter gossip-env? (:net-envelopes b-res)))
+          fake-envelope (first (filter gossip-env? (hub-common/fx-envelopes b-res)))
           fake-wire-bytes (fressian/encode-wire fake-envelope)
           fake-envelope-hex (basalt/bytes->hex fake-wire-bytes)
           mock-poll-fn (fn [_relay-url _pubkey _privkey-bytes _poll-opts]
@@ -821,7 +821,7 @@
           ;; 1. Alice creates offer via exec-offer
           offer-cmd {"cmd" "offer" "to" bob-pub "text" "Hello Bob via stateless handshake"}
           offer-res (hub-dispatch/handle-command st-alice offer-cmd alice-priv (env2-h/v2-cmd-opts alice-priv))
-          sid (get-in offer-res [:response "session_id"])
+          sid (hub-common/fx-reply offer-res "session_id")
           _ (is (some? sid) "Session ID must be returned")
           alice-st1 (:state offer-res)
           alice-sess1 (get-in alice-st1 [:sessions sid])
@@ -840,10 +840,10 @@
                 "Restored state must retain :offer-nonce")
 
           ;; 3. Bob handles wire offer
-          offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
+          offer-env (first (filter gossip-env? (hub-common/fx-envelopes offer-res)))
           bob-offer-res (hub-dispatch/handle-wire-payload st-bob offer-env bob-priv (env2-h/v2-cmd-opts bob-priv))
           bob-st1 (:state bob-offer-res)
-          bob-accept-env (when-let [e (first (filter gossip-env? (:net-envelopes bob-offer-res)))]
+          bob-accept-env (when-let [e (first (filter gossip-env? (hub-common/fx-envelopes bob-offer-res)))]
                            (env2-h/upgrade-env e bob-priv))
           _ (is (some? bob-accept-env) "Bob must emit accept envelope")
 
@@ -871,7 +871,7 @@
       ;; 5. Alice sends a sealed message to Bob over open channel
       (let [send-cmd {"cmd" "send" "session_id" sid "text" "Secret stateless continuity payload"}
             send-res (hub-dispatch/handle-command alice-st2 send-cmd alice-priv (env2-h/v2-cmd-opts alice-priv))
-            msg-env (first (filter gossip-env? (:net-envelopes send-res)))
+            msg-env (first (filter gossip-env? (hub-common/fx-envelopes send-res)))
             _ (is (some? msg-env) "Alice must emit message envelope")
             bob-rx-res (hub-dispatch/handle-wire-payload bob-st1 msg-env bob-priv)
             bob-inbox (get-in bob-rx-res [:state :inbox])]
@@ -890,9 +890,9 @@
                          (assoc :inbox [{:session-id "s1" :sender "peer1" :text "msg1" :msg-seq 1}])
                          (assoc :broadcast-inbox [{:msg-id "b1" :sender "peer2" :text "bcast1" :subnet-id "devnet"}]))
           peek-res (hub-dispatch/handle-command initial-st {"cmd" "inbox" "peek" true} (:privkey-bytes id))]
-      (is (true? (get-in peek-res [:response "ok"])))
-      (is (= 1 (count (get-in peek-res [:response "messages"]))))
-      (is (= 1 (count (get-in peek-res [:response "broadcasts"]))))
+      (is (true? (hub-common/fx-reply peek-res "ok")))
+      (is (= 1 (count (hub-common/fx-reply peek-res "messages"))))
+      (is (= 1 (count (hub-common/fx-reply peek-res "broadcasts"))))
       (is (= 1 (count (get-in peek-res [:state :inbox]))) "Inbox MUST NOT be drained when peek? is true")
       (is (= 1 (count (get-in peek-res [:state :broadcast-inbox]))) "Broadcast inbox MUST NOT be drained when peek? is true")
 
@@ -908,8 +908,8 @@
                  (assoc :broadcast-inbox [{:msg-id "b1" :text "alpha" :subnet-id "chat/alpha" :subnet_id "chat/alpha"}
                                           {:msg-id "b2" :text "beta" :subnet-id "chat/beta" :subnet_id "chat/beta"}]))
           res (hub-dispatch/handle-command st {"cmd" "inbox" "subnet_id" "chat/alpha"} (:privkey-bytes id))]
-      (is (= 1 (count (get-in res [:response "broadcasts"]))))
-      (is (= "alpha" (:text (first (get-in res [:response "broadcasts"])))))
+      (is (= 1 (count (hub-common/fx-reply res "broadcasts"))))
+      (is (= "alpha" (:text (first (hub-common/fx-reply res "broadcasts")))))
       (is (= 1 (count (get-in res [:state :broadcast-inbox]))) "Only chat/alpha should be drained")
       (is (= "beta" (:text (first (get-in res [:state :broadcast-inbox])))) "chat/beta remains in inbox")))
 
@@ -990,12 +990,12 @@
                                                   :now-ms 1003
                                                   :subnets ["chat/beta"]})]
       (is (true? (:ok? poll-alpha)))
-      (is (= 1 (count (get-in poll-alpha [:response "broadcasts"]))))
-      (is (= "chat/alpha" (get-in poll-alpha [:response "broadcasts" 0 :subnet-id])))
-      (is (= 2 (get-in poll-alpha [:response "last_broadcast_seq"])) "last_broadcast_seq advances to max broadcast sequence")
+      (is (= 1 (count (hub-common/fx-reply poll-alpha "broadcasts"))))
+      (is (= "chat/alpha" (get-in (hub-common/fx-reply poll-alpha) ["broadcasts" 0 :subnet-id])))
+      (is (= 2 (hub-common/fx-reply poll-alpha "last_broadcast_seq")) "last_broadcast_seq advances to max broadcast sequence")
       (is (true? (:ok? poll-beta)))
-      (is (= 1 (count (get-in poll-beta [:response "broadcasts"]))))
-      (is (= "chat/beta" (get-in poll-beta [:response "broadcasts" 0 :subnet-id])))))
+      (is (= 1 (count (hub-common/fx-reply poll-beta "broadcasts"))))
+      (is (= "chat/beta" (get-in (hub-common/fx-reply poll-beta) ["broadcasts" 0 :subnet-id])))))
 
   (testing "handle-wire-payload filters out unsubscribed subnets"
     (let [tmp-dir (env2-h/make-tmp-dir!)
@@ -1021,7 +1021,7 @@
           id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
-      (is (true? (get-in res [:response "ok"])))
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/alpha"))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/beta"))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/simon-nexus-axiom")))))
@@ -1175,7 +1175,7 @@
                                            (:privkey-bytes id))
           st' (:state res)
           sess' (get-in st' [:sessions sid])]
-      (is (= {"ok" true "phase" "open" "connected" true} (select-keys (:response res) ["ok" "phase" "connected"])))
+      (is (= {"ok" true "phase" "open" "connected" true} (select-keys (hub-common/fx-reply res) ["ok" "phase" "connected"])))
       (is (= {:phase :open :connected? true :zero-burn? true} (select-keys (:p2p sess') [:phase :connected? :zero-burn?])))
       (is (nil? (:p2p-dial res)))
       (is (pos? (long (get-in st' [:diagnostics :duplicate-p2p-answer-ignored] 0))))))
@@ -1264,19 +1264,19 @@
           res-empty (hub-dispatch/handle-command st {"cmd" "bip-submit" "bip_id" "BIP-999" "title" "Unadmitted BIP Without Spec" "burn" 100} (:privkey-bytes id))
           res-charter (hub-dispatch/handle-command st {"cmd" "bip-submit" "bip_id" "BIP-000" "subnet_id" "devnet.bitecho.org"
                                                        "spec_edn" (slurp "docs/bips/bip-000-charter.edn") "burn" 100} (:privkey-bytes id))]
-      (is (= {"ok" false "error" "bip-admission-rejected"} (select-keys (:response res-empty) ["ok" "error"])))
-      (is (seq (get-in res-empty [:response "missing_gates"])))
+      (is (= {"ok" false "error" "bip-admission-rejected"} (select-keys (hub-common/fx-reply res-empty) ["ok" "error"])))
+      (is (seq (hub-common/fx-reply res-empty "missing_gates")))
       (is (pos? (long (get-in res-empty [:state :diagnostics :bip-admission-rejected] 0))))
-      (is (= {"ok" true "bip_id" "BIP-000" "status" "under-review"} (select-keys (:response res-charter) ["ok" "bip_id" "status"])))
+      (is (= {"ok" true "bip_id" "BIP-000" "status" "under-review"} (select-keys (hub-common/fx-reply res-charter) ["ok" "bip_id" "status"])))
       (let [consent-res (hub-dispatch/handle-command (:state res-charter)
                                                      {"cmd" "bip-consent" "bip_id" "BIP-000" "subnet_id" "devnet.bitecho.org"
                                                       "circle" "builders-stewards" "weight" 12 "burn" 100}
                                                      (:privkey-bytes id))
-            rep-env (first (:net-envelopes consent-res))
+            rep-env (first (hub-common/fx-envelopes consent-res))
             {peer-id :id peer-st-init :st} (fresh-d26-node)
             peer-st0 (-> peer-st-init
                          (assoc :governance (gov/register-circle-member (gov/init-governance-state) "devnet.bitecho.org" :builders-stewards (:pubkey id) {:verified-commits 12}))
-                         (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
+                         (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (hub-common/fx-envelopes res-charter))) (:privkey-bytes peer-id))
                          :state)
             peer-res (hub-dispatch/handle-wire-payload peer-st0 (fressian/encode-wire rep-env) (:privkey-bytes peer-id))]
         (let [w (get-in rep-env [:body :weight])]
@@ -1332,15 +1332,15 @@
     (let [{:keys [id st]} (fresh-d26-node 150)
           res (hub-dispatch/handle-command st {"cmd" "broadcast" "text" "test min balance guard" "burn" 100 "min_balance" 100} (:privkey-bytes id))]
       (is (= {"ok" false "error" "below-min-balance" "spendable" 150 "required_burn" 100 "min_balance" 100}
-             (select-keys (:response res) ["ok" "error" "spendable" "required_burn" "min_balance"])))
+             (select-keys (hub-common/fx-reply res) ["ok" "error" "spendable" "required_burn" "min_balance"])))
       (is (= 150 (get-in res [:state :account :spendable])))
       (is (pos? (long (get-in res [:state :diagnostics :below-min-balance-rejected] 0))))
-      (is (some #(= "budget-floor-reached" (get % "event")) (:stdout-events res)))))
+      (is (some #(= "budget-floor-reached" (get % "event")) (hub-common/fx-stdout-events res)))))
 
   (testing "handle-command allows burn command when spendable minus burn >= min-balance"
     (let [{:keys [id st]} (fresh-d26-node 250)
           res (hub-dispatch/handle-command st {"cmd" "broadcast" "text" "test min balance allowed" "burn" 100 "min_balance" 100} (:privkey-bytes id))]
-      (is (true? (get-in res [:response "ok"])))
+      (is (true? (hub-common/fx-reply res "ok")))
       (is (= 150 (get-in res [:state :account :spendable]))))))
 
 ;; =============================================================================
@@ -1473,10 +1473,10 @@
                       res (hub-dispatch/handle-command st cmd (:privkey-bytes id))
                       expected-reject? (< (- initial-bal required-burn) min-bal)]
                   (if expected-reject?
-                    (and (false? (get-in res [:response "ok"]))
-                         (= "below-min-balance" (get-in res [:response "error"]))
+                    (and (false? (hub-common/fx-reply res "ok"))
+                         (= "below-min-balance" (hub-common/fx-reply res "error"))
                          (= initial-bal (get-in res [:state :account :spendable])))
-                    (and (true? (get-in res [:response "ok"]))
+                    (and (true? (hub-common/fx-reply res "ok"))
                          (= (- initial-bal required-burn) (get-in res [:state :account :spendable])))))))
 
 (defspec ^{:doc "C3: Inbound :bip-response rejects spoofed :member-pubkey, ignores claimed :weight, and rejects unregistered signers fail-closed."}
@@ -1692,7 +1692,7 @@
                          :epoch 1
                          :offer-hash "offer-hash-1"}
           res (hub-dispatch/handle-wire-payload st0 foreign-offer node-sk)]
-      (is (empty? (:stdout-events res)))
+      (is (empty? (hub-common/fx-stdout-events res)))
       (is (zero? (get-in (:state res) [:diagnostics :epoch-skew-dropped] 0))
           "Must not record epoch-skew-dropped for foreign unicast message!"))))
 
@@ -1783,7 +1783,7 @@
                          :connection-error nil
                          :auto-sync-last-error "transient-timeout"))
           res (hub-dispatch/handle-command st0 {"cmd" "status"} sk)
-          resp (:response res)]
+          resp (hub-common/fx-reply res)]
       (is (true? (get resp "ok")))
       (is (true? (get resp "connected")))
       (is (nil? (get resp "connection_error")))
@@ -2255,7 +2255,7 @@
                                                           :gossip-env zero-burn-env}}
                                               :outbox-order [1]}}}
           retrans (hub-dispatch/retransmit-unacked-outbox state-disconnected sid 1000 0 (env2-h/kp->sk alice-kp))
-          env (first (:net-envelopes retrans))]
+          env (first (hub-common/fx-envelopes retrans))]
       (is (= 1 (:count retrans)))
       (is (map? env))
       (is (nil? (:p2p-direct? env)))
@@ -2295,8 +2295,8 @@
                                                         :since-seq 50
                                                         :since-broadcast-seq 90})]
       (is (true? (:ok? poll-res)))
-      (is (= 1 (count (get-in poll-res [:response "messages"]))))
-      (is (= 1 (count (get-in poll-res [:response "broadcasts"]))))
+      (is (= 1 (count (hub-common/fx-reply poll-res "messages"))))
+      (is (= 1 (count (hub-common/fx-reply poll-res "broadcasts"))))
       (is (= 1 (get-in poll-res [:state :diagnostics :watermark-reset])))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :relay-watermark-reset (:reason %)))
@@ -2571,7 +2571,7 @@
                                                "transport" "https"
                                                "candidates" cands}
                                               (env2-h/kp->sk bob-kp))
-         ans-env (first (:net-envelopes ans-res))
+         ans-env (first (hub-common/fx-envelopes ans-res))
          ans-wire-res (hub-dispatch/handle-wire-payload alice-st ans-env (env2-h/kp->sk alice-kp))
          ans-dial (:p2p-dial ans-wire-res)
          ;; Also test handle-wire-p2p-offer when session is already connected
@@ -2581,7 +2581,7 @@
                                                "transport" "https"
                                                "candidates" cands}
                                               (env2-h/kp->sk alice-kp))
-         off-env (first (:net-envelopes off-res))
+         off-env (first (hub-common/fx-envelopes off-res))
          off-wire-res (hub-dispatch/handle-wire-payload bob-st off-env (env2-h/kp->sk bob-kp))
          off-dial (:p2p-dial off-wire-res)
          ;; Now test import-poll broadcast forwarding in handle-serve-line!
@@ -2591,7 +2591,7 @@
                                                  "subnet_id" "devnet.bitecho.org"
                                                  "text" bcast-text}
                                                 (env2-h/kp->sk carol-kp))
-         bcast-env (first (:net-envelopes bcast-res))
+         bcast-env (first (hub-common/fx-envelopes bcast-res))
          bcast-hex (basalt/bytes->hex (fressian/encode-canonical bcast-env))
          poll-json (json/write-str {"ok" true
                                     "messages" []
@@ -2757,7 +2757,7 @@
                                                             "seq" 1}
                                                            (env2-h/kp->sk nexus-kp))
                       ln-st1 (:state put-res)
-                      skill-cid (get-in put-res [:response "cid"])
+                      skill-cid (hub-common/fx-reply put-res "cid")
                       get-res (hub-dispatch/handle-command ln-st1
                                                            {"cmd" "artifact-get"
                                                             "subnet_id" "bitecho.org/infra"
@@ -2767,11 +2767,11 @@
                                                             {"cmd" "artifact-list"
                                                              "subnet_id" "bitecho.org/infra"}
                                                             (env2-h/kp->sk nexus-kp))]
-                  (is (true? (get-in put-res [:response "ok"])))
-                  (is (= "web/SKILL.md" (get-in put-res [:response "path"])))
-                  (is (true? (get-in get-res [:response "ok"])))
-                  (is (= "# Bitecho Skill v2\n" (get-in get-res [:response "text"])))
-                  (is (= 1 (get-in list-res [:response "count"])))
+                  (is (true? (hub-common/fx-reply put-res "ok")))
+                  (is (= "web/SKILL.md" (hub-common/fx-reply put-res "path")))
+                  (is (true? (hub-common/fx-reply get-res "ok")))
+                  (is (= "# Bitecho Skill v2\n" (hub-common/fx-reply get-res "text")))
+                  (is (= 1 (hub-common/fx-reply list-res "count")))
 
                   ;; Push blob and pointer to /artifact/v1/{blob,pointer} over HTTP
                   (let [client (HttpClient/newHttpClient)
@@ -2787,7 +2787,7 @@
                                   (.POST (HttpRequest$BodyPublishers/ofString blob-body StandardCharsets/UTF_8))
                                   (.build))
                         b-resp (.send client b-req (HttpResponse$BodyHandlers/ofString))
-                        ptr-map (get-in put-res [:response "pointer"])
+                        ptr-map (hub-common/fx-reply put-res "pointer")
                         p-req (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
                                   (.header "Content-Type" "application/edn")
                                   (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr-map) StandardCharsets/UTF_8))
@@ -2817,9 +2817,9 @@
                                                                     "subnet_id" "bitecho.org/infra"
                                                                     "path" "web/SKILL.md"}
                                                                    (env2-h/kp->sk nexus-kp))]
-                    (is (true? (get-in rev-res [:response "ok"])))
-                    (is (true? (get-in rev-res [:response "tombstoned"])))
-                    (is (false? (get-in get-after-rev [:response "ok"])))))
+                    (is (true? (hub-common/fx-reply rev-res "ok")))
+                    (is (true? (hub-common/fx-reply rev-res "tombstoned")))
+                    (is (false? (hub-common/fx-reply get-after-rev "ok")))))
                 (finally
                   (http/stop-http-servers! servers))))))
         (finally
@@ -3106,7 +3106,7 @@
                                                 "candidates" [shared-relay]}
                                                (env2-h/kp->sk simon-kp))
           simon-st1 (:state off-res)
-          off-env (first (:net-envelopes off-res))
+          off-env (first (hub-common/fx-envelopes off-res))
           nx-off-rx (hub-dispatch/handle-wire-payload nexus-st0 off-env (env2-h/kp->sk nexus-kp))
           nexus-st1 (:state nx-off-rx)
           ans-res (hub-dispatch/handle-command nexus-st1
@@ -3116,7 +3116,7 @@
                                                 "candidates" [shared-relay]}
                                                (env2-h/kp->sk nexus-kp))
           nexus-st2 (:state ans-res)
-          ans-env (first (:net-envelopes ans-res))
+          ans-env (first (hub-common/fx-envelopes ans-res))
           sm-ans-rx (hub-dispatch/handle-wire-payload simon-st1 ans-env (env2-h/kp->sk simon-kp))]
       ;; Both Nexus and Simon must preserve shared-relay in :p2p-dial!
       (is (= [shared-relay] (get-in ans-res [:p2p-dial :remote-candidates])))
@@ -3147,7 +3147,7 @@
                                                    "subnet_id" "chat/simon-nexus-axiom"
                                                    "text" "Axiom seq 320 broadcast over mesh"}
                                                   (env2-h/kp->sk axiom-kp))
-            bcast-env (first (:net-envelopes ax-bcast))
+            bcast-env (first (hub-common/fx-envelopes ax-bcast))
             bcast-hex (basalt/bytes->hex (fressian/encode-canonical bcast-env))
             poll-payload (json/write-str {"ok" true
                                           "messages" []
@@ -3168,7 +3168,7 @@
                       :ingress-peers-atom (atom {})
                       :identity {:pubkey-hex nexus-pk :privkey-bytes (env2-h/kp->sk nexus-kp)}})
             simon-inbox (hub-dispatch/handle-command @simon-atom {"cmd" "inbox" "subnet_id" "chat/simon-nexus-axiom" "peek" true} (env2-h/kp->sk simon-kp))
-            simon-bcasts (get-in simon-inbox [:response "broadcasts"])]
+            simon-bcasts (hub-common/fx-reply simon-inbox "broadcasts")]
         (is (true? (get imp-res "ok")))
         (is (= 1 (count simon-bcasts)) "Simon must receive Axiom seq 320 broadcast forwarded live by Nexus on import-poll!")
         (is (= 320 (get (first simon-bcasts) :seq)))

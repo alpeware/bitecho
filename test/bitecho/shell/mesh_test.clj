@@ -2517,13 +2517,13 @@
                     "amount" 500}
                    (:private (:ed-kp payer))
                    (make-mldsa-opts payer))
-          env (first (:net-envelopes cmd-res))
+          env (first (hub-common/fx-envelopes cmd-res))
           unwrapped-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))
           unwrapped-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))
           sm0 (make-sm-state payer receiver 120 10000 1000)
           sm1 (:state (sm/handle-event sm0 unwrapped-core))
           sm1-shell (:state (sm/handle-event sm0 unwrapped-shell))]
-      (is (true? (get-in cmd-res [:response "ok"])))
+      (is (true? (hub-common/fx-reply cmd-res "ok")))
       (is (some? unwrapped-core))
       (is (some? unwrapped-shell))
       (is (= (:principal-id payer) (:payer unwrapped-core)))
@@ -2558,8 +2558,8 @@
                      "expires_epoch" 150}
                     (:private (:ed-kp payer))
                     opts)
-          escrow-id (get-in lock-res [:response "escrow_id"])
-          lock-env (first (:net-envelopes lock-res))
+          escrow-id (hub-common/fx-reply lock-res "escrow_id")
+          lock-env (first (hub-common/fx-envelopes lock-res))
           u-lock (:event (core-mesh/unwrap-authenticated-agent-event-detailed lock-env {:current-epoch 120 :dsa-provider dsa-prov}))
           sm0 (make-sm-state payer receiver 120 10000 1000)
           sm-locked (:state (sm/handle-event sm0 u-lock))
@@ -2570,7 +2570,7 @@
                     "escrow_id" escrow-id}
                    (:private (:ed-kp payer))
                    opts)
-          rel-env (first (:net-envelopes rel-res))
+          rel-env (first (hub-common/fx-envelopes rel-res))
           u-rel (:event (core-mesh/unwrap-authenticated-agent-event-detailed rel-env {:current-epoch 125 :dsa-provider dsa-prov}))
           sm-released (:state (sm/handle-event (assoc sm-locked :epoch 125) u-rel))
           ;; Timeout PQC refund after expires_epoch
@@ -2580,10 +2580,10 @@
                     "escrow_id" escrow-id}
                    (:private (:ed-kp payer))
                    opts)
-          ref-env (first (:net-envelopes ref-res))
+          ref-env (first (hub-common/fx-envelopes ref-res))
           u-ref (:event (core-mesh/unwrap-authenticated-agent-event-detailed ref-env {:current-epoch 155 :dsa-provider dsa-prov}))
           sm-refunded (:state (sm/handle-event (assoc sm-locked :epoch 155) u-ref))]
-      (is (true? (get-in lock-res [:response "ok"])))
+      (is (true? (hub-common/fx-reply lock-res "ok")))
       (is (= (:principal-id payer) (:payer u-lock)))
       (is (= 9600 (get-in sm-locked [:ledger (:principal-id payer) :balance])))
       (is (= :locked (:status (cell-shadow/get-escrow sm-locked escrow-id))))
@@ -2636,13 +2636,13 @@
                   "receiver" (:principal-id receiver)
                   "amount" amt})
            cmd-res (hub-dispatch/handle-command ln-st cmd (:private (:ed-kp payer)) opts)
-           env (first (:net-envelopes cmd-res))
+           env (first (hub-common/fx-envelopes cmd-res))
            u-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch ep :dsa-provider dsa-prov}))
            u-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch ep :dsa-provider dsa-prov}))
            sm0 (make-sm-state payer receiver ep 100000 0)
            sm1-core (:state (sm/handle-event sm0 u-core))
            sm1-shell (:state (sm/handle-event sm0 u-shell))]
-       (and (true? (get-in cmd-res [:response "ok"]))
+       (and (true? (hub-common/fx-reply cmd-res "ok"))
             (= (:principal-id payer) (:payer u-core) (:payer u-shell))
             (= (- 100000 amt)
                (get-in sm1-core [:ledger (:principal-id payer) :balance])
@@ -2686,8 +2686,8 @@
                   :amount 500
                   :epoch 120
                   :principal-proof (:principal-proof signed-ev)}]
-        (is (false? (get-in exec-res [:response "ok"])))
-        (is (= "cannot-settle-self" (get-in exec-res [:response "error"])))
+        (is (false? (hub-common/fx-reply exec-res "ok")))
+        (is (= "cannot-settle-self" (hub-common/fx-reply exec-res "error")))
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
         (is (= 10000 (get-in sm-nc [:ledger (:principal-id payer) :balance])))
@@ -2708,8 +2708,8 @@
             sm-nc (:state (sm/handle-event sm-base (assoc ev :sender ed-only-hex)))
             sm-c (:state (sm/handle-event sm-consensus (assoc ev :sender ed-only-hex)))
             rcpt {:receipt-id "self-ed-1" :type :settle-intent :payer ed-only-hex :receiver ed-only-hex :amount 500}]
-        (is (false? (get-in exec-res [:response "ok"])))
-        (is (= "cannot-settle-self" (get-in exec-res [:response "error"])))
+        (is (false? (hub-common/fx-reply exec-res "ok")))
+        (is (= "cannot-settle-self" (hub-common/fx-reply exec-res "error")))
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120}))))
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120}))))
         (is (= 10000 (get-in sm-nc [:ledger ed-only-hex :balance])))
@@ -2757,7 +2757,7 @@
                      {"cmd" "settle-intent" "receiver" (:principal-id receiver) "amount" 300}
                      (:private (:ed-kp payer))
                      opts)
-            env (first (:net-envelopes cmd-res))
+            env (first (hub-common/fx-envelopes cmd-res))
             u-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))
             res (sm/handle-event sm-c u-core)
             staged-rcpt (first (get-in res [:state :pending-receipts]))]
@@ -2771,7 +2771,7 @@
                      {"cmd" "settle-intent" "receiver" (:principal-id receiver) "amount" 300}
                      (:private (:ed-kp payer))
                      opts)
-            victim-ev (env-inner-event (first (:net-envelopes cmd-res)))
+            victim-ev (env-inner-event (first (hub-common/fx-envelopes cmd-res)))
             rewrapped (wrap-id-v2 victim-ev attacker)
             u-rewrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed rewrapped {:current-epoch 120 :dsa-provider dsa-prov}))
             res (sm/handle-event sm-c u-rewrapped)]
@@ -2865,7 +2865,7 @@
                    "target_bip_cid" "bip-fold39"}
                   (:private (:ed-kp maint))
                   opts)
-          bc-env (some #(when (= :bounty-create (:type (env-inner-event %))) %) (:net-envelopes bc-res))
+          bc-env (some #(when (= :bounty-create (:type (env-inner-event %))) %) (hub-common/fx-envelopes bc-res))
           u-bc-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed bc-env {:current-epoch 120 :dsa-provider dsa-prov}))
           u-bc-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed bc-env {:current-epoch 120 :dsa-provider dsa-prov}))
           reg (-> (principal/init-rotation-registry)
@@ -2905,7 +2905,7 @@
                    "auditor" (:principal-id auditor)}
                   (:private (:ed-kp maint))
                   opts)
-          bs-env (some #(when (= :bounty-settle (:type (env-inner-event %))) %) (:net-envelopes bs-res))
+          bs-env (some #(when (= :bounty-settle (:type (env-inner-event %))) %) (hub-common/fx-envelopes bs-res))
           u-bs-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed bs-env {:current-epoch 121 :dsa-provider dsa-prov}))
           u-bs-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed bs-env {:current-epoch 121 :dsa-provider dsa-prov}))
           sm-staged-bs (sm/handle-event sm-after-bc u-bs-core)
@@ -4316,8 +4316,8 @@
                                             "subnet_id" "bitecho.org/dev"
                                             "text" "post-restart mesh anchor"}
                                            (:privkey-bytes id-a))
-          env (first (:net-envelopes res))
-          resp (:response res)]
+          env (first (hub-common/fx-envelopes res))
+          resp (hub-common/fx-reply res)]
       (is (not (true? (get-in restarted [:sessions "sess-old" :p2p :connected?]))))
       (is (not (true? (get-in restarted [:sessions "sess-old" :p2p-meta :connected?]))))
       (is (true? (get resp "ok")))
@@ -4354,9 +4354,9 @@
                                                "confirmed_replicas" ["ns1" "ns2"]
                                                "replica_quorum" 2}
                                               (:privkey-bytes id-pub))
-          blob (get-in ok-pub [:response "blob"])
-          ptr (get-in ok-pub [:response "pointer"])
-          cid (get-in ok-pub [:response "cid"])
+          blob (hub-common/fx-reply ok-pub "blob")
+          ptr (hub-common/fx-reply ok-pub "pointer")
+          cid (hub-common/fx-reply ok-pub "cid")
           ;; 3. Second light node has pointer + replica-blobs on ns2 only -> walks replicas and succeeds
           st-get (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr)
@@ -4376,15 +4376,15 @@
                                                  "path" "notes/round.edn"
                                                  "replicas" ["ns1" "ns2" "ns3"]}
                                                 (:privkey-bytes id-get))]
-      (is (false? (get-in fail-pub [:response "ok"])))
-      (is (= "artifact-replica-quorum-unmet" (get-in fail-pub [:response "error"])))
-      (is (true? (get-in ok-pub [:response "ok"])))
-      (is (= ["ns1" "ns2" "ns3"] (get-in ok-pub [:response "replicas"])))
-      (is (true? (get-in ok-get [:response "ok"])))
-      (is (= "ns2" (get-in ok-get [:response "served_by_replica"])))
-      (is (false? (get-in miss-get [:response "ok"])))
-      (is (= ["ns1" "ns2" "ns3"] (get-in miss-get [:response "missing_replicas"])))
-      (is (= "artifact-missing-on-replicas" (get-in miss-get [:response "diagnose" "reason"])))
+      (is (false? (hub-common/fx-reply fail-pub "ok")))
+      (is (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-pub "error")))
+      (is (true? (hub-common/fx-reply ok-pub "ok")))
+      (is (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply ok-pub "replicas")))
+      (is (true? (hub-common/fx-reply ok-get "ok")))
+      (is (= "ns2" (hub-common/fx-reply ok-get "served_by_replica")))
+      (is (false? (hub-common/fx-reply miss-get "ok")))
+      (is (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply miss-get "missing_replicas")))
+      (is (= "artifact-missing-on-replicas" (get-in (hub-common/fx-reply miss-get) ["diagnose" "reason"])))
       (is (pos? (long (get-in miss-get [:state :diagnostics :artifact-missing-on-replicas] 0)))))))
 
 (deftest s-d38-7-attest-fail-closed-test
@@ -5875,7 +5875,7 @@
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           off-res (hub-dispatch/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk
                                                (env2-h/v2-cmd-opts axiom-sk))
-          offer-env (last (:net-envelopes off-res))
+          offer-env (last (hub-common/fx-envelopes off-res))
           ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
           route-ok (state-root/route-control-plane-envelope
                     (:state off-res)
@@ -5884,7 +5884,7 @@
                      {:id :https-relay :available? true :send-ok? true}])
           ;; Lumen receives the mirrored envelope from HTTPS relay and opens the session
           lumen-rx (hub-dispatch/handle-wire-payload lumen-st offer-env lumen-sk)
-          sid (get-in off-res [:response "session_id"])
+          sid (hub-common/fx-reply off-res "session_id")
           ;; Now both transports fail -> must emit counted :control-plane-transports-exhausted
           route-fail (state-root/route-control-plane-envelope
                       (:state route-ok)

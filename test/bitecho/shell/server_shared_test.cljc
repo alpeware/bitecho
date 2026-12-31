@@ -531,7 +531,7 @@
                nil)]
       (is (= {:a 1 :b 2} (frequencies (map :code d-fx))))
       (is (not (contains? san :privkey-bytes)))
-      (is (not (contains? (:response san) :private-key)))))
+      (is (not (contains? (hub-common/fx-reply san) :private-key)))))
   (testing "hub-common/format-service-wire and format-quote-response-wire produce canonical wire maps"
     (let [sw (hub-common/format-service-wire
               {:service-id "echo" :version "1.0" :manifest-cid "c1" :ops [:plugin.echo/ping]
@@ -3609,12 +3609,12 @@
        {"file" "/nonexistent"} sa {} "https://ns1.bitecho.org/relay/v1"
        {:file-info (constantly {:exists? false})}
        #(vreset! out1 %))
-      (is (= "missing-file" (get-in @out1 [:response "error"])))
+      (is (= "missing-file" (get (hub-common/fx-reply @out1) "error")))
       (ln-shared/handle-artifact-put-chunked!
        {"file" "/tmp/a.bin"} sa {} nil
        {:file-info (constantly {:exists? true :total-bytes 4 :basename "a.bin"})}
        #(vreset! out2 %))
-      (is (= "no-relay-configured" (get-in @out2 [:response "error"])))))
+      (is (= "no-relay-configured" (get (hub-common/fx-reply @out2) "error")))))
 
   (testing "handle-artifact-get-chunked! rejects missing relay, conflicting targets, and missing targets"
     (let [sa (atom {:subnet-id "devnet.bitecho.org"})
@@ -3623,13 +3623,13 @@
           o3 (volatile! nil)]
       (ln-shared/handle-artifact-get-chunked!
        {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} sa {} nil {} #(vreset! o1 %))
-      (is (= "no-relay-configured" (get-in @o1 [:response "error"])))
+      (is (= "no-relay-configured" (get (hub-common/fx-reply @o1) "error")))
       (ln-shared/handle-artifact-get-chunked!
        {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "path" "x/y"} sa {} "https://ns1.bitecho.org/relay/v1" {} #(vreset! o2 %))
-      (is (= "conflicting-artifact-targets" (get-in @o2 [:response "error"])))
+      (is (= "conflicting-artifact-targets" (get (hub-common/fx-reply @o2) "error")))
       (ln-shared/handle-artifact-get-chunked!
        {} sa {} "https://ns1.bitecho.org/relay/v1" {} #(vreset! o3 %))
-      (is (= "missing-cid-or-path" (get-in @o3 [:response "error"]))))))
+      (is (= "missing-cid-or-path" (get (hub-common/fx-reply @o3) "error"))))))
 
 ;; =============================================================================
 ;; 3. Static Northstar Ratchets (JVM)
@@ -3779,7 +3779,7 @@
         :format-error (fn [detail] {"ok" false "error" "keystore-unlock-failed" "detail" detail})}
        #(vreset! out1 %))
       (is (false? (:ok? @out1)))
-      (is (= "missing-passphrase" (get-in @out1 [:response "detail"])))
+      (is (= "missing-passphrase" (get (hub-common/fx-reply @out1) "detail")))
       (ln-shared/handle-rotate-principal!
        {"passphrase" "secret"} sa {:pubkey-hex "pk"} nil {}
        {:resolve-passphrase! (constantly {:passphrase "secret" :diagnostics []})
@@ -3789,7 +3789,7 @@
         :format-error (fn [detail] {"ok" false "error" "keystore-unlock-failed" "detail" detail})}
        #(vreset! out2 %))
       (is (false? (:ok? @out2)))
-      (is (= "existing-keystore-unlock-failed" (get-in @out2 [:response "detail"])))))
+      (is (= "existing-keystore-unlock-failed" (get (hub-common/fx-reply @out2) "detail")))))
 
   (testing "handle-provision-or-rotate-kem-keys! fails closed on missing keystore, missing passphrase, and bad kem-seq"
     (let [sa (atom {:epoch 10})
@@ -3802,14 +3802,14 @@
         :enc-file-path (constantly "/tmp/no-ks.edn")
         :file-exists? (constantly false)}
        #(vreset! o1 %))
-      (is (= "encrypted-keystore-required" (get-in @o1 [:response "error"])))
+      (is (= "encrypted-keystore-required" (get (hub-common/fx-reply @o1) "error")))
       (ln-shared/handle-provision-or-rotate-kem-keys!
        "provision-kem-keys" {} sa {} {}
        {:resolve-passphrase! (constantly {:passphrase nil :diagnostics []})
         :enc-file-path (constantly "/tmp/ks.edn")
         :file-exists? (constantly true)}
        #(vreset! o2 %))
-      (is (= "keystore-unlock-failed" (get-in @o2 [:response "error"])))
+      (is (= "keystore-unlock-failed" (get (hub-common/fx-reply @o2) "error")))
       (ln-shared/handle-provision-or-rotate-kem-keys!
        "provision-kem-keys" {"kem_seq" "not-a-num"} sa {} {}
        {:resolve-passphrase! (constantly {:passphrase "pw" :diagnostics []})
@@ -3817,7 +3817,7 @@
         :file-exists? (constantly true)
         :read-utf8! (constantly "{}")}
        #(vreset! o3 %))
-      (is (= "invalid-kem-seq" (get-in @o3 [:response "error"]))))))
+      (is (= "invalid-kem-seq" (get (hub-common/fx-reply @o3) "error"))))))
 
 ;; =============================================================================
 ;; 3. Static Northstar Ratchets (JVM)
@@ -4539,7 +4539,7 @@
           env {:type :register-home-set :sender peer-pub :epoch 223507 :price 10 :nodes ["ns1" "ns2" "ns3"]}
           res (hub-dispatch/handle-wire-payload st env (:private-key local-kp))]
       (is (zero? (long (get-in res [:state :diagnostics :epoch-skew-dropped] 0))))
-      (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (:stdout-events res)))))
+      (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (hub-common/fx-stdout-events res)))))
 
   (testing "chunked artifact plan/manifest fail-closed, CLI --seq parsing, and runtime classification"
     (doseq [r [(chunk-const/plan-chunk-slices 0 chunk-const/default-chunk-bytes)
@@ -4962,15 +4962,15 @@
                :bump-peer-rpc-generation-fn (fn [s _] s)
                :retransmit-fn (fn [s _] {:state s :net-envelopes [] :stdout-events []})
                :dispatch-wire-payload-fn nil}
-          res-pinned (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-pinned-env nil {:transport :relay} cbs))
-          res-unp (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-unp-env nil {:transport :relay} cbs))
-          res-gossip (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs))]
-      (is (= 1 (get-in res-pinned [:state :diagnostics :env2-rejected-count])))
-      (is (= "env2-v1-wire-retired" (get (first (:stdout-events res-pinned)) "reason")))
-      (is (= 1 (long (or (get-in res-unp [:state :diagnostics :env2-rejected-count]) 0))))
-      (is (= "env2-v1-wire-retired" (get (first (:stdout-events res-unp)) "reason")))
-      (is (= 1 (long (or (get-in res-gossip [:state :diagnostics :env2-rejected-count]) 0))))
-      (is (= "env2-v1-wire-retired" (get (first (:stdout-events res-gossip)) "reason"))))))
+          [st-pinned fx-pinned] (hub-wire/handle-wire-payload base-st v1-pinned-env nil {:transport :relay} cbs)
+          [st-unp fx-unp] (hub-wire/handle-wire-payload base-st v1-unp-env nil {:transport :relay} cbs)
+          [st-gossip fx-gossip] (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs)]
+      (is (= 1 (get-in st-pinned [:diagnostics :env2-rejected-count])))
+      (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-pinned)) "reason")))
+      (is (= 1 (long (or (get-in st-unp [:diagnostics :env2-rejected-count]) 0))))
+      (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-unp)) "reason")))
+      (is (= 1 (long (or (get-in st-gossip [:diagnostics :env2-rejected-count]) 0))))
+      (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-gossip)) "reason"))))))
 
 (deftest wave46-browser-policy-alignment-test
   (testing "Gate G-A: Browser policy defaults unconditionally to enforcing at t=0 and fails closed to enforcing on invalid emit=false + enforce=true"
@@ -5218,10 +5218,10 @@
               :epoch 366200
               :finalized-epoch 366200
               :diagnostics {}}
-          res (env2-h/native->compat (hub-wire/handle-wire-payload st (fressian/encode-canonical v1-env) 1798263000000 {:transport :wire}))]
-      (is (empty? (:net-envelopes res)))
-      (is (= "env2-v1-wire-retired" (get-in res [:stdout-events 0 "reason"])))
-      (is (= 1 (long (get-in res [:state :diagnostics :env2-rejected-count] 0)))))))
+          [st1 fx1] (hub-wire/handle-wire-payload st (fressian/encode-canonical v1-env) 1798263000000 {:transport :wire})]
+      (is (empty? (hub-common/fx-envelopes fx1)))
+      (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx1)) "reason")))
+      (is (= 1 (long (get-in st1 [:diagnostics :env2-rejected-count] 0)))))))
 
 (defn- make-test-mldsa65-signer
   [seed-str]
@@ -5381,31 +5381,28 @@
                                              :state "open"
                                              :peer peer-pk
                                              :p2p {:phase :open :connected? true :generation 5}}))
-          r-huge (env2-h/native->compat
-                  (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
-                                                       "session_id" sid
-                                                       "connected" false
-                                                       "generation" 9007199254740990} nil))
-          r-neg (env2-h/native->compat
-                 (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
-                                                      "session_id" sid
-                                                      "connected" true
-                                                      "generation" -4} nil))
-          r-ok (env2-h/native->compat
-                (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
-                                                     "session_id" sid
-                                                     "connected" true
-                                                     "generation" 10} nil))]
-      (is (= false (get-in r-huge [:response "ok"])))
-      (is (= "p2p-generation-out-of-bounds" (get-in r-huge [:response "error"])))
-      (is (= 1 (get-in r-huge [:state :diagnostics :p2p-generation-out-of-bounds])))
-      (is (= 5 (get-in r-huge [:state :sessions sid :p2p :generation])))
-      (is (= true (get-in r-huge [:state :sessions sid :p2p :connected?])))
-      (is (nil? (:p2p-close-peer r-huge)))
-      (is (= false (get-in r-neg [:response "ok"])))
-      (is (= 1 (get-in r-neg [:state :diagnostics :p2p-generation-out-of-bounds])))
-      (is (= true (get-in r-ok [:response "ok"])))
-      (is (= 10 (get-in r-ok [:state :sessions sid :p2p :generation]))))))
+          [st-huge fx-huge] (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+                                                                 "session_id" sid
+                                                                 "connected" false
+                                                                 "generation" 9007199254740990} nil)
+          [st-neg fx-neg] (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+                                                               "session_id" sid
+                                                               "connected" true
+                                                               "generation" -4} nil)
+          [st-ok fx-ok] (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+                                                             "session_id" sid
+                                                             "connected" true
+                                                             "generation" 10} nil)]
+      (is (= false (hub-common/fx-reply fx-huge "ok")))
+      (is (= "p2p-generation-out-of-bounds" (hub-common/fx-reply fx-huge "error")))
+      (is (= 1 (get-in st-huge [:diagnostics :p2p-generation-out-of-bounds])))
+      (is (= 5 (get-in st-huge [:sessions sid :p2p :generation])))
+      (is (= true (get-in st-huge [:sessions sid :p2p :connected?])))
+      (is (nil? (hub-common/fx-p2p-close-peer fx-huge)))
+      (is (= false (hub-common/fx-reply fx-neg "ok")))
+      (is (= 1 (get-in st-neg [:diagnostics :p2p-generation-out-of-bounds])))
+      (is (= true (hub-common/fx-reply fx-ok "ok")))
+      (is (= 10 (get-in st-ok [:sessions sid :p2p :generation]))))))
 
 (deftest test-close-p2p-peer-entry-atomic-non-clobber
   (testing "stale session-id or generation leaves live handle untouched and counts stale diagnostic"
@@ -7845,10 +7842,9 @@
                       mesh-res (:event (core-mesh/unwrap-authenticated-agent-event-detailed v1-bytes))
                       ;; 3. hub/wire_ingress
                       wi-det (hub-wire/unwrap-wire-message-detailed v1-bytes)
-                      wi-res (env2-h/native->compat
-                              (hub-wire/handle-wire-payload
-                               {:pubkey pk :epoch 370000 :finalized-epoch 370000 :diagnostics {}}
-                               v1-bytes nil {:transport :wire}))
+                      [wi-st wi-fx] (hub-wire/handle-wire-payload
+                                     {:pubkey pk :epoch 370000 :finalized-epoch 370000 :diagnostics {}}
+                                     v1-bytes nil {:transport :wire})
                       ;; 4. shell/server_shared
                       srv-u (server-shared/unwrap-server-agent-event-and-track v1-bytes {})
                       srv-m (server-shared/record-server-env2-metric-detailed
@@ -7880,9 +7876,9 @@
                    (false? (:ok? wi-det))
                    (= :env2-v1-wire-retired (:error wi-det))
                    (= :env2-v1-wire-retired (get-in wi-det [:diagnose :reason]))
-                   (= "env2-v1-wire-retired" (get-in wi-res [:stdout-events 0 "reason"]))
-                   (= 1 (long (get-in wi-res [:state :diagnostics :env2-rejected-count] 0)))
-                   (= 1 (long (get-in wi-res [:state :diagnostics :env2-v1-wire-retired] 0)))
+                   (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events wi-fx)) "reason"))
+                   (= 1 (long (get-in wi-st [:diagnostics :env2-rejected-count] 0)))
+                   (= 1 (long (get-in wi-st [:diagnostics :env2-v1-wire-retired] 0)))
                    ;; 4. shell/server_shared
                    (nil? (:unwrapped srv-u))
                    (= :env2-v1-wire-retired (:error srv-u))
@@ -7948,7 +7944,7 @@
                    (false? (:ok? rpc-miss))
                    (some? (:diagnose rpc-miss))
                    (nil? (:envelope br-miss))
-                   (empty? (:net-envelopes disp-miss))
+                   (empty? (hub-common/fx-envelopes disp-miss))
                    (pos? (long (get-in disp-miss [:state :diagnostics :env2-sign-failed] 0)))
                    ;; Valid ML-DSA-65 signer emits valid :v 2 that unwraps cleanly
                    (true? (:ok? mesh-ok))
@@ -8124,7 +8120,7 @@
                 {"cmd" "vault-create" "vault_id" vid "amount" 10000}
                 ed-priv
                 cmd-opts)
-          v2-env (first (:net-envelopes hres))
+          v2-env (first (hub-common/fx-envelopes hres))
           wire-bytes (core-mesh/encode-agent-envelope-wire v2-env)
           unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes))
           ;; Validator has NO :network-genesis-cid in config (live devnet config.edn) + cell-shadow read-only enabled
@@ -8142,8 +8138,8 @@
                                                                       :network-uri "devnet.bitecho.org"})))
           sm1 (:state (sm/handle-event sm0 unwrapped))
           shadow-cell (cell-shadow/cell-by-origin sm1 :vault vid)]
-      (is (true? (get-in hres [:response "ok"])) (pr-str (:response hres)))
-      (is (= p-pid (get-in hres [:response "payer"])))
+      (is (true? (hub-common/fx-reply hres "ok")) (pr-str (hub-common/fx-reply hres)))
+      (is (= p-pid (hub-common/fx-reply hres "payer")))
       (is (= 2 (:v v2-env)) "vault-create outbound envelope MUST be Envelope v2")
       (is (map? unwrapped))
       (is (= :vault-create (:type unwrapped)))
@@ -9596,7 +9592,7 @@
           rctx #?(:clj (jvm-ln/build-light-runtime-ctx)
                   :cljs (node-main/build-light-runtime-ctx))
           status-res (hub-dispatch/handle-command (assoc @st-atom :runtime-ctx rctx) {"cmd" "status"} nil)
-          resp (:response status-res)
+          resp (hub-common/fx-reply status-res)
           lat (get resp "latency")
           ctl-lat (get lat "ctl_latency_ms")]
       (is (empty? effs-ok) "15ms is below 200ms :ctl-ms warn threshold")
@@ -9863,8 +9859,9 @@
                       "nickname" "kem-agent"
                       "nodes" ["ns1"]}
                      (:privkey-bytes agent))
-            pop-sent (get-in reg-res [:effects 0 :pop])]
-        (is (= :http/post-directory (get-in reg-res [:effects 0 :op])))
+            dir-fx (first (hub-common/fx-extras reg-res))
+            pop-sent (:pop dir-fx)]
+        (is (= :http/post-directory (:op dir-fx)))
         (is (map? (get pop-sent "kem_keys")))
         (is (true? (hub-identity/verify-directory-pop pop-sent)))))))
 
@@ -9943,17 +9940,17 @@
                            (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
                        {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
                        (:privkey-bytes sender))
-           r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (env2-h/upgrade-env (first (:net-envelopes clear-prep)) (:privkey-bytes sender))) (:privkey-bytes recv-ed) {:now-ms 10003})]
-       (and (true? (get-in r-ok [:response "ok"]))
+           r-clear (hub-dispatch/handle-wire-payload (:state r-ok) (fressian/encode-canonical (env2-h/upgrade-env (first (hub-common/fx-envelopes clear-prep)) (:privkey-bytes sender))) (:privkey-bytes recv-ed) {:now-ms 10003})]
+       (and (true? (hub-common/fx-reply r-ok "ok"))
             (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
             (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
-            (= "broadcast-received" (get-in r-ok [:stdout-events 0 "event"]))
-            (true? (get-in r-ok [:stdout-events 0 "encrypted"]))
-            (= txt (get-in r-ok [:stdout-events 0 "text"]))
-            (empty? (get-in r-dup [:stdout-events]))
+            (= "broadcast-received" (get (first (hub-common/fx-stdout-events r-ok)) "event"))
+            (true? (get (first (hub-common/fx-stdout-events r-ok)) "encrypted"))
+            (= txt (get (first (hub-common/fx-stdout-events r-ok)) "text"))
+            (empty? (hub-common/fx-stdout-events r-dup))
             (= 1 (count (get-in r-dup [:state :broadcast-inbox])))
             (= 1 (get-in r-dup [:state :diagnostics :broadcast-duplicates-dropped]))
-            (false? (get-in r-forged [:response "ok"]))
+            (false? (hub-common/fx-reply r-forged "ok"))
             (= 0 (count (get-in r-forged [:state :broadcast-inbox])))
             (pos? (get-in r-forged [:state :diagnostics :broadcast-sig-invalid] 0))
             (some? fetch-eff)
@@ -9961,7 +9958,7 @@
             (pos? (get-in r-miss [:state :diagnostics :encrypted-broadcast-decrypt-failed] 0))
             (true? (:ok? r-commit))
             (= txt (get-in r-commit [:state :broadcast-inbox 0 :text]))
-            (= "broadcast-received" (get-in r-commit [:stdout-events 0 "event"]))
+            (= "broadcast-received" (get (first (hub-common/fx-stdout-events r-commit)) "event"))
             (= "cleartext-ok" (get-in r-clear [:state :broadcast-inbox 1 :text])))))))
 
 (deftest test-phase1b-wire-dispatch-init-state-and-default-kdf
@@ -10044,7 +10041,7 @@
                                   s eff {:ok? true :bundle bundle :verify-opts verify-opts})]
                            (reset! res c)
                            (:state c))))
-             (doseq [ev (:stdout-events @res)]
+             (doseq [ev (hub-common/fx-stdout-events @res)]
                (eo ev))))}
         {:pubkey-hex (:pubkey-hex recv-ed) :kem-member-keys member-keys}
         st-atom nil #(swap! ev-atom conj %) "https://devnet.bitecho.org")

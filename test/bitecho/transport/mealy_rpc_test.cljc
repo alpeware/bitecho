@@ -1,26 +1,27 @@
 (ns bitecho.transport.mealy-rpc-test
   "Canonical Mealy Agent RPC, Hosted HTML Web-App Bridge, and Artifact Browser test suite
    (graduated from BIP-054 PR 1, PR 2 & BIP-055 PR 1)."
-  (:require [bitecho.browser-cli :as browser-cli]
-            [bitecho.core.data :as data]
-            #?(:clj [bitecho.crypto :as crypto])
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.artifact-browser :as ab]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.mcp-bridge :as mcp-bridge]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.transport.mealy-rpc :as mealy-rpc]
-            [bitecho.transport.peer-rpc :as peer-rpc]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.browser-cli :as browser-cli]
+               [bitecho.core.data :as data]
+               #?(:clj [bitecho.crypto :as crypto])
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.ops :as hub-ops]
+               [bitecho.hub.storage :as hub-storage]
+               [bitecho.index.artifact-browser :as ab]
+               [bitecho.light-node.args :as light-args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.light-node.mcp-bridge :as mcp-bridge]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.transport.mealy-rpc :as mealy-rpc]
+               [bitecho.transport.peer-rpc :as peer-rpc]
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (def ^:private alice-pk "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 (def ^:private bob-pk   "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -198,7 +199,7 @@
       (is (some #(= :execute-peer-rpc (:op %)) fx-ok))
       (is (not (some #(= :execute-peer-rpc (:op %)) fx-no)))
       (is (contains? mcp-bridge/read-only-ctl-cmds "rpc-responses"))
-      (is (= [true true valid-sid-1 false] [(get-in disp [:response "ok"]) (get-in disp [:response "found"]) (get-in disp [:response "response" :result :session-id]) (contains? (get-in disp [:response "response" :result]) :privkey_hex)])))))
+      (is (= [true true valid-sid-1 false] [(hub-common/fx-reply disp "ok") (hub-common/fx-reply disp "found") (get-in (hub-common/fx-reply disp) ["response" :result :session-id]) (contains? (get-in (hub-common/fx-reply disp) ["response" :result]) :privkey_hex)])))))
 
 ;; =============================================================================
 ;; 3. Hosted HTML App Bridge, SID-Smuggle Defense & Artifact Browser Core
@@ -270,4 +271,4 @@
       (is (= :artifact-cid-mismatch (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid-2 :display-media-type "text/html" :size-bytes 100}))))
       (is (= :artifact-too-large (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes 900000}))))
       (is (some #{"--req-id"} cli/known-command-flags))
-      (is (= [true "text/html" false] [(get-in get-res [:response "ok"]) (get-in get-res [:response "media_type"]) (get-in get-res [:response "signature_verified"])])))))
+      (is (= [true "text/html" false] [(hub-common/fx-reply get-res "ok") (hub-common/fx-reply get-res "media_type") (hub-common/fx-reply get-res "signature_verified")])))))

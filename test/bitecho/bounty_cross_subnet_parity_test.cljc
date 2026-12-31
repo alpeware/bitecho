@@ -223,8 +223,8 @@
                   "amount" 1000
                   "scope" "intergalactic"}
                  (:priv payer))]
-        (is (false? (get-in bad [:response "ok"])))
-        (is (= "invalid-bounty-scope" (get-in bad [:response "error"])))
+        (is (false? (hub-common/fx-reply bad "ok")))
+        (is (= "invalid-bounty-scope" (hub-common/fx-reply bad "error")))
         (is (pos? (get-in bad [:state :diagnostics :invalid-bounty-scope] 0)))
         (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :invalid-bounty-scope (:reason %)))
@@ -257,17 +257,17 @@
                      "capability_type" "storage/blob-pinning"}
                     (:priv payer))
             st2 (:state r-glob)]
-        (is (true? (get-in r-priv [:response "ok"])))
-        (is (= "subnet-only" (get-in r-priv [:response "scope"])))
-        (is (= "compute/inference" (get-in r-priv [:response "capability_type"])))
+        (is (true? (hub-common/fx-reply r-priv "ok")))
+        (is (= "subnet-only" (hub-common/fx-reply r-priv "scope")))
+        (is (= "compute/inference" (hub-common/fx-reply r-priv "capability_type")))
         (is (some #(and (= :http/replicate-pointer (:op %))
                         (= "bounty/b-priv-1" (:path %))
                         (= "sub/dev" (:subnet-id %)))
                   (:effects r-priv))
             "bounty-publish/create must emit :http/replicate-pointer parity effect")
-        (is (true? (get-in r-glob [:response "ok"])))
-        (is (= "global" (get-in r-glob [:response "scope"])))
-        (is (= "storage/blob-pinning" (get-in r-glob [:response "capability_type"])))
+        (is (true? (hub-common/fx-reply r-glob "ok")))
+        (is (= "global" (hub-common/fx-reply r-glob "scope")))
+        (is (= "storage/blob-pinning" (hub-common/fx-reply r-glob "capability_type")))
         (is (some #(and (= :http/replicate-pointer (:op %))
                         (= "bounty/b-glob-1" (:path %)))
                   (:effects r-glob)))
@@ -285,10 +285,10 @@
                            "subnet_id" "sub/dev"
                            "capability_type" "compute/inference"}
                           (:priv payer))]
-          (is (true? (get-in list-cross [:response "ok"])))
-          (is (= ["b-glob-1"] (mapv #(get % "bounty_id") (get-in list-cross [:response "bounties"])))
+          (is (true? (hub-common/fx-reply list-cross "ok")))
+          (is (= ["b-glob-1"] (mapv #(get % "bounty_id") (hub-common/fx-reply list-cross "bounties")))
               "Cross-subnet caller must only see :global bounties, never :subnet-only")
-          (is (= ["b-priv-1"] (mapv #(get % "bounty_id") (get-in list-typed [:response "bounties"])))))
+          (is (= ["b-priv-1"] (mapv #(get % "bounty_id") (hub-common/fx-reply list-typed "bounties")))))
 
         ;; Settle b-glob-1: refreshes capability descriptor at seq 2 with :status :settled + :http/replicate-pointer!
         (let [settle-res (hub-dispatch/handle-command
@@ -305,7 +305,7 @@
               cap-ptr (record/state-resolve-capability st3 "sub/dev" "bounty/b-glob-1")
               cap-meta (get-in st3 [:read-index :capability-meta ["sub/dev" "bounty/b-glob-1"] :metadata])
               b-row (first (read-index/query-bounties (:read-index st3) {:subnet "sub/dev" :status :settled}))]
-          (is (true? (get-in settle-res [:response "ok"])))
+          (is (true? (hub-common/fx-reply settle-res "ok")))
           (is (= 2 (:pointer/seq cap-ptr))
               "bounty-settle must refresh capability descriptor pointer to seq + 1")
           (is (= :settled (:status cap-meta))

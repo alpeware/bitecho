@@ -301,9 +301,7 @@
                                    :op op
                                    :amount amount
                                    :burn-fee burn-fee}
-                         :policy {:allow-issuer-equals-subject? true
-                                  :ignore-not-before? true
-                                  :current-epoch cur-ep
+                         :policy {:current-epoch cur-ep
                                   :rotation-registry (:rotation-registry ledger-state)}}))
             grant-err (cond
                         (not (:ok? g-res))

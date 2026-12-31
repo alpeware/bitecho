@@ -143,17 +143,17 @@
                                                   "receiver" target
                                                   "amount" 1000}
                                                  (:priv alice))]
-            (is (true? (get-in res [:response "ok"])) (str "transfer should succeed for " label))
-            (is (= expected-recv (get-in res [:response "receiver"])) (str "normalized receiver for " label))
-            (is (= 2 (count (:net-envelopes res))) (str "gossip + deliver envelopes for " label))))
+            (is (true? (hub-common/fx-reply res "ok")) (str "transfer should succeed for " label))
+            (is (= expected-recv (hub-common/fx-reply res "receiver")) (str "normalized receiver for " label))
+            (is (= 2 (count (hub-common/fx-envelopes res))) (str "gossip + deliver envelopes for " label))))
         (let [bad-res (hub-dispatch/handle-command st
                                                    {"cmd" "transfer"
                                                     "receiver" "ech1badchecksum000"
                                                     "amount" 1000}
                                                    (:priv alice))]
-          (is (false? (get-in bad-res [:response "ok"])))
-          (is (= "unknown-petname" (get-in bad-res [:response "error"])))
-          (is (empty? (:net-envelopes bad-res))))))))
+          (is (false? (hub-common/fx-reply bad-res "ok")))
+          (is (= "unknown-petname" (hub-common/fx-reply bad-res "error")))
+          (is (empty? (hub-common/fx-envelopes bad-res))))))))
 
 (defspec ^{:doc "Generative property: all 5 valid counterparty formats resolve and transfer cleanly."}
   prop-resolve-counterparty-and-transfer-valid-targets 25
@@ -181,9 +181,9 @@
                                                             (:priv alice))]
                     (and (true? (:ok? resolved))
                          (= expected (:pubkey resolved))
-                         (true? (get-in tx-res [:response "ok"]))
-                         (= expected (get-in tx-res [:response "receiver"]))
-                         (= 2 (count (:net-envelopes tx-res))))))))
+                         (true? (hub-common/fx-reply tx-res "ok"))
+                         (= expected (hub-common/fx-reply tx-res "receiver"))
+                         (= 2 (count (hub-common/fx-envelopes tx-res))))))))
 
 (defspec ^{:doc "Generative property: invalid counterparty targets fail closed with 0 envelopes."}
   prop-resolve-counterparty-invalid-targets-fail-closed 25
@@ -198,8 +198,8 @@
                                                             (:priv alice))]
                     (and (false? (:ok? resolved))
                          (string? (:error resolved))
-                         (false? (get-in tx-res [:response "ok"]))
-                         (empty? (:net-envelopes tx-res)))))))
+                         (false? (hub-common/fx-reply tx-res "ok"))
+                         (empty? (hub-common/fx-envelopes tx-res)))))))
 
 ;; =============================================================================
 ;; 2. Fail-Closed `(nil? privkey-bytes)` Guard Across Signing Verbs
@@ -239,9 +239,9 @@
              remaining cmds]
         (when-let [[verb cmd-map] (first remaining)]
           (let [res (hub-dispatch/handle-command st cmd-map nil)]
-            (is (false? (get-in res [:response "ok"])) (str verb " must return ok=false when privkey is nil"))
-            (is (= "keystore-locked" (get-in res [:response "error"])) (str verb " must return error=keystore-locked"))
-            (is (empty? (:net-envelopes res)) (str verb " must emit 0 net-envelopes when locked"))
+            (is (false? (hub-common/fx-reply res "ok")) (str verb " must return ok=false when privkey is nil"))
+            (is (= "keystore-locked" (hub-common/fx-reply res "error")) (str verb " must return error=keystore-locked"))
+            (is (empty? (hub-common/fx-envelopes res)) (str verb " must emit 0 net-envelopes when locked"))
             (is (= idx (get-in res [:state :diagnostics :keystore-locked-write-rejected]))
                 (str verb " must increment :keystore-locked-write-rejected diagnostic counter"))
             (is (some #(and (= :fx/diagnose (:fx/type %))
@@ -262,10 +262,10 @@
             dummy-hex (basalt/bytes->hex (fressian/utf8->bytes "dummy-poll-envelope"))
             poll-json (str "{\"messages\":[{\"relay_seq\":5,\"envelope_hex\":\"" dummy-hex "\"}]}")
             res (hub-dispatch/handle-command st0 {"cmd" "import-poll" "json" poll-json} nil)]
-        (is (true? (get-in res [:response "ok"])))
-        (is (= 1 (get-in res [:response "imported_count"])))
-        (is (= 5 (get-in res [:response "last_relay_seq"])))
-        (is (not (contains? (:response res) "ack_request")))
+        (is (true? (hub-common/fx-reply res "ok")))
+        (is (= 1 (hub-common/fx-reply res "imported_count")))
+        (is (= 5 (hub-common/fx-reply res "last_relay_seq")))
+        (is (not (contains? (hub-common/fx-reply res) "ack_request")))
         (is (= 1 (get-in res [:state :diagnostics :keystore-locked-ack-skipped])))
         (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :keystore-locked-ack-skipped (:reason %))
@@ -303,9 +303,9 @@
                                                               (:effects res)))]
                                           {:st (:state res)
                                            :ok-all? (and ok-all?
-                                                         (false? (get-in res [:response "ok"]))
-                                                         (= "keystore-locked" (get-in res [:response "error"]))
-                                                         (empty? (:net-envelopes res))
+                                                         (false? (hub-common/fx-reply res "ok"))
+                                                         (= "keystore-locked" (hub-common/fx-reply res "error"))
+                                                         (empty? (hub-common/fx-envelopes res))
                                                          (= (inc prev-cnt) next-cnt)
                                                          diag-ok?)}))
                                       {:st st0 :ok-all? true}
@@ -330,11 +330,11 @@
         (let [res (browser-cli/dispatch-browser-cli st0 verb help-params nil)]
           (is (true? (:ok? res)) (str verb " with " help-params " must return :ok? true"))
           (is (= verb (:verb res)))
-          (is (true? (get-in res [:response "ok"])))
-          (is (true? (get-in res [:response "help"])))
-          (is (= verb (get-in res [:response "verb"])))
-          (is (string? (get-in res [:response "js_method"])))
-          (is (empty? (:net-envelopes res)))
+          (is (true? (hub-common/fx-reply res "ok")))
+          (is (true? (hub-common/fx-reply res "help")))
+          (is (= verb (hub-common/fx-reply res "verb")))
+          (is (string? (hub-common/fx-reply res "js_method")))
+          (is (empty? (hub-common/fx-envelopes res)))
           (is (= st0 (:state res)))))
 
       (testing "help-flag-truthy? predicate"
@@ -358,10 +358,10 @@
                       "amount" 100}
                      (:priv alice))]
             (is (true? (:ok? res)))
-            (is (true? (get-in res [:response "ok"])))
-            (is (true? (get-in res [:response "help"])))
-            (is (= "transfer" (get-in res [:response "verb"])))
-            (is (empty? (:net-envelopes res)))
+            (is (true? (hub-common/fx-reply res "ok")))
+            (is (true? (hub-common/fx-reply res "help")))
+            (is (= "transfer" (hub-common/fx-reply res "verb")))
+            (is (empty? (hub-common/fx-envelopes res)))
             (is (= st0 (:state res))))))
 
       (testing "MED-2 residual (a): nested args {\"args\" {\"help\" true ...}} returns help via dispatch-browser-cli AND handle-command"
@@ -374,15 +374,15 @@
                                                            "amount" 100}}
                                                   (:priv alice))]
           (is (true? (:ok? r-disp)))
-          (is (true? (get-in r-disp [:response "help"])))
-          (is (= "transfer" (get-in r-disp [:response "verb"])))
-          (is (empty? (:net-envelopes r-disp)))
+          (is (true? (hub-common/fx-reply r-disp "help")))
+          (is (= "transfer" (hub-common/fx-reply r-disp "verb")))
+          (is (empty? (hub-common/fx-envelopes r-disp)))
           (is (= st0 (:state r-disp)))
 
-          (is (true? (get-in r-core [:response "ok"])))
-          (is (true? (get-in r-core [:response "help"])))
-          (is (= "transfer" (get-in r-core [:response "verb"])))
-          (is (empty? (:net-envelopes r-core)))
+          (is (true? (hub-common/fx-reply r-core "ok")))
+          (is (true? (hub-common/fx-reply r-core "help")))
+          (is (= "transfer" (hub-common/fx-reply r-core "verb")))
+          (is (empty? (hub-common/fx-envelopes r-core)))
           (is (= (:light-state st0) (:state r-core)))))
 
       (testing "MED-2 residual (b): exec-browser-cli string and map with --help unlocked NEVER executes transfer"
@@ -395,18 +395,18 @@
                                                "amount" 100}
                                               (:priv alice))]
           (is (true? (:ok? r-str)))
-          (is (true? (get-in r-str [:response "ok"])))
-          (is (true? (get-in r-str [:response "help"])))
-          (is (= "transfer" (get-in r-str [:response "verb"])))
-          (is (empty? (:net-envelopes r-str)))
+          (is (true? (hub-common/fx-reply r-str "ok")))
+          (is (true? (hub-common/fx-reply r-str "help")))
+          (is (= "transfer" (hub-common/fx-reply r-str "verb")))
+          (is (empty? (hub-common/fx-envelopes r-str)))
           (is (= (get-in st0 [:light-state :account :spendable])
                  (get-in r-str [:state :light-state :account :spendable])))
 
           (is (true? (:ok? r-map)))
-          (is (true? (get-in r-map [:response "ok"])))
-          (is (true? (get-in r-map [:response "help"])))
-          (is (= "transfer" (get-in r-map [:response "verb"])))
-          (is (empty? (:net-envelopes r-map)))
+          (is (true? (hub-common/fx-reply r-map "ok")))
+          (is (true? (hub-common/fx-reply r-map "help")))
+          (is (= "transfer" (hub-common/fx-reply r-map "verb")))
+          (is (empty? (hub-common/fx-envelopes r-map)))
           (is (= (get-in st0 [:light-state :account :spendable])
                  (get-in r-map [:state :light-state :account :spendable])))))
 
@@ -439,10 +439,10 @@
                                ["dispatch-browser-cli -h" r-disp-dash-h]
                                ["dispatch-browser-cli h str" r-disp-h-str]]]
             (is (true? (:ok? res)) (str label " must return :ok? true"))
-            (is (true? (get-in res [:response "ok"])) (str label " must return ok=true"))
-            (is (true? (get-in res [:response "help"])) (str label " must return help=true"))
-            (is (= "transfer" (get-in res [:response "verb"])) (str label " must return verb=transfer"))
-            (is (empty? (:net-envelopes res)) (str label " must emit 0 envelopes"))
+            (is (true? (hub-common/fx-reply res "ok")) (str label " must return ok=true"))
+            (is (true? (hub-common/fx-reply res "help")) (str label " must return help=true"))
+            (is (= "transfer" (hub-common/fx-reply res "verb")) (str label " must return verb=transfer"))
+            (is (empty? (hub-common/fx-envelopes res)) (str label " must emit 0 envelopes"))
             (is (= (get-in st0 [:light-state :account :spendable])
                    (get-in res [:state :light-state :account :spendable]))
                 (str label " must not deduct spendable balance"))))))))
@@ -457,10 +457,10 @@
                    help-map (gen/elements [{"help" true} {:help true}])]
                   (let [res (browser-cli/dispatch-browser-cli st0 verb help-map nil)]
                     (and (true? (:ok? res))
-                         (true? (get-in res [:response "ok"]))
-                         (true? (get-in res [:response "help"]))
-                         (= verb (get-in res [:response "verb"]))
-                         (empty? (:net-envelopes res))
+                         (true? (hub-common/fx-reply res "ok"))
+                         (true? (hub-common/fx-reply res "help"))
+                         (= verb (hub-common/fx-reply res "verb"))
+                         (empty? (hub-common/fx-envelopes res))
                          (= st0 (:state res)))))))
 
 ;; =============================================================================

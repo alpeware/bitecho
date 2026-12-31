@@ -9,6 +9,7 @@
   (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
@@ -118,22 +119,22 @@
                     {"cmd" "statusz" "relay_url" base-url "relay_only" true}
                     st3 ident base-url
                     {:wire-send! (fn [_req _cb] (throw (ex-info "should-not-call-wire" {})))})]
-          (is (true? (get-in res1 [:response "ok"])))
-          (is (= "wire" (get-in res1 [:response "transport"])))
-          (is (false? (get-in res1 [:response "fallback"])))
-          (is (= 222901 (get-in res1 [:response "statusz" "epoch"])))
+          (is (true? (hub-common/fx-reply res1 "ok")))
+          (is (= "wire" (hub-common/fx-reply res1 "transport")))
+          (is (false? (hub-common/fx-reply res1 "fallback")))
+          (is (= 222901 (get-in (hub-common/fx-reply res1) ["statusz" "epoch"])))
           (is (nil? (get-in @st1 [:diagnostics :statusz-http-fallback])))
 
-          (is (true? (get-in res2 [:response "ok"])))
-          (is (= "http" (get-in res2 [:response "transport"])))
-          (is (true? (get-in res2 [:response "fallback"])))
-          (is (= 222900 (get-in res2 [:response "statusz" "epoch"])))
+          (is (true? (hub-common/fx-reply res2 "ok")))
+          (is (= "http" (hub-common/fx-reply res2 "transport")))
+          (is (true? (hub-common/fx-reply res2 "fallback")))
+          (is (= 222900 (get-in (hub-common/fx-reply res2) ["statusz" "epoch"])))
           (is (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback])))
 
-          (is (true? (get-in res3 [:response "ok"])))
-          (is (= "http" (get-in res3 [:response "transport"])))
-          (is (false? (get-in res3 [:response "fallback"])))
-          (is (= 222900 (get-in res3 [:response "statusz" "epoch"])))
+          (is (true? (hub-common/fx-reply res3 "ok")))
+          (is (= "http" (hub-common/fx-reply res3 "transport")))
+          (is (false? (hub-common/fx-reply res3 "fallback")))
+          (is (= 222900 (get-in (hub-common/fx-reply res3) ["statusz" "epoch"])))
           (is (nil? (get-in @st3 [:diagnostics :statusz-http-fallback]))))
         (finally
           ((:stop! srv)))))))

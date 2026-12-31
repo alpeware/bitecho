@@ -2474,7 +2474,7 @@
    replication (`POST /artifact/v1/blob` + `POST /artifact/v1/pointer`), or `nil` otherwise."
   [state verb res]
   (let [v (str (or verb ""))
-        resp (:response res)]
+        resp (common/fx-reply res)]
     (when (true? (get resp "ok"))
       (case v
         "anchor-subnet"
@@ -2525,7 +2525,7 @@
    Never silently swallows non-2xx HTTP responses: `403` emits typed `:capability-denied`,
    other failures emit `:remote-pointer-publish-failed` and fail closed (`ok: false`)."
   [state res outcome]
-  (let [resp (or (:response res) {})
+  (let [resp (or (common/fx-reply res) {})
         ok? (true? (:ok? outcome))
         status (:status outcome)
         stage (:stage outcome)]

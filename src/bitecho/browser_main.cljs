@@ -439,8 +439,9 @@
                 (let [reg-res (handle-cmd (ls-of na) default-home-set-cmd eff-priv)]
                   (swap! na assoc :light-state (:state reg-res))
                   (flush-fx! na (:effects reg-res))
-                  (doseq [env (:net-envelopes reg-res)]
-                    (send-to-all-channels! na env)))
+                  (let [envs (hub-common/fx-envelopes reg-res)]
+                    (doseq [env envs]
+                      (send-to-all-channels! na env))))
                 (doseq [dc open-dcs]
                   (send-chain-state-query! na dc))))
             (hydrate-browser-kem-member-keys! na)
@@ -2262,7 +2263,7 @@
                                                  (not (map? (:kem-member-keys node))))})
                   _ (exec-browser-cache! (:cache-effects res) node-atom)
                   new-st (:state res)
-                  proj (browser/project-inbound-wire-events {:prev-st st :new-st new-st :events (:stdout-events res) :now-ms now-ms})]
+                  proj (browser/project-inbound-wire-events {:prev-st st :new-st new-st :events (hub-common/fx-stdout-events res) :now-ms now-ms})]
               (swap! node-atom
                      (fn [curr]
                        (-> curr
@@ -2274,7 +2275,8 @@
                 (when-not @anchor-state-atom (init-anchor nil))
                 (swap! anchor-state-atom hub-fed/queue-incoming-offer (pending-offer-entry sid offer)))
               (doseq [ev (:pre-routing-events proj)] (emit-browser-event! node-atom ev))
-              (doseq [reply-env (:net-envelopes res)] (route-browser-envelope! node-atom reply-env))
+              (let [reply-envs (hub-common/fx-envelopes res)]
+                (doseq [reply-env reply-envs] (route-browser-envelope! node-atom reply-env)))
               (when-let [dial-info (:p2p-dial res)] (dial-browser-p2p-peer! node-atom dial-info))
               (when (seq (:effects res)) (execute-browser-wire-keybox-effects! node-atom (:effects res)))
               (doseq [ev (:post-routing-events proj)] (emit-browser-event! node-atom ev))
@@ -2411,7 +2413,7 @@
     ;; Register home set with devnet nodes when signing key is unlocked
     (if-let [privkey (get-in @node-atom [:keypair :private-key])]
       (let [reg-res (handle-cmd (ls-of node-atom) default-home-set-cmd privkey)
-            envs (:net-envelopes reg-res)]
+            envs (hub-common/fx-envelopes reg-res)]
         (swap! node-atom assoc :light-state (:state reg-res))
         (flush-fx! node-atom (:effects reg-res))
         (if (seq envs)
@@ -2596,8 +2598,8 @@
   ([na cmd-res] (commit-hub-cmd-res! na cmd-res nil))
   ([na cmd-res {:keys [route-fn update-state-fn]}]
    (let [new-st (:state cmd-res)
-         out-envs (:net-envelopes cmd-res)
-         resp (:response cmd-res)
+         out-envs (hub-common/fx-envelopes cmd-res)
+         resp (hub-common/fx-reply cmd-res)
          cmd-ok? (boolean (get resp "ok" true))
          dispatch-fn (or route-fn route-browser-envelope!)]
      (swap! na (fn [curr]
@@ -2612,7 +2614,7 @@
        (dial-browser-p2p-peer! na dial-info))
      (when-let [close-info (:p2p-close-peer cmd-res)]
        (close-browser-p2p-peer! na close-info))
-     (when-let [evs (seq (:stdout-events cmd-res))]
+     (when-let [evs (seq (hub-common/fx-stdout-events cmd-res))]
        (let [now-ms (.now js/Date)]
          (doseq [ev evs]
            (when-let [ui-ev (browser/normalize-wire-stdout-browser-event ev now-ms)]
@@ -2756,8 +2758,8 @@
                                  cmd-map
                                  privkey)
              new-st (:state cmd-res)
-             out-envs (:net-envelopes cmd-res)
-             resp (:response cmd-res)
+             out-envs (hub-common/fx-envelopes cmd-res)
+             resp (hub-common/fx-reply cmd-res)
              cmd-ok? (and (boolean (get resp "ok" true))
                           (pos? (count out-envs)))]
          (swap! na (fn [curr]
@@ -4318,8 +4320,8 @@
                        (:state exec-res))]
        (reset! node-atom next-node)
        (exec-browser-cache! (:cache-effects exec-res) node-atom)
-       (when (seq (:net-envelopes exec-res))
-         (doseq [env (:net-envelopes exec-res)]
+       (when-let [envs (seq (hub-common/fx-envelopes exec-res))]
+         (doseq [env envs]
            (route-browser-envelope! node-atom env)))
        (when-let [dial-info (:p2p-dial exec-res)]
          (dial-browser-p2p-peer! node-atom dial-info))
@@ -4409,7 +4411,7 @@
                    (fn [node-snap hydrated-from-cache?]
                      (let [exec-res (browser/exec-browser-cli node-snap input-clj priv)
                            resp (browser/annotate-browser-keystore-error
-                                 (:response exec-res)
+                                 (hub-common/fx-reply exec-res)
                                  (detect-browser-keystore-tier node-snap))]
                        (commit-exec-cli-state! node-atom exec-res hydrated-from-cache?)
                        (handle-cli-http-result!
@@ -4451,8 +4453,8 @@
           (simple-js-error "hardware-unlock-required")
           (let [cmd-res (handle-cmd (:light-state node) cmd-map privkey)
                 new-st (:state cmd-res)
-                out-envs (:net-envelopes cmd-res)
-                resp (:response cmd-res)]
+                out-envs (hub-common/fx-envelopes cmd-res)
+                resp (hub-common/fx-reply cmd-res)]
             (swap! na assoc :light-state new-st)
             (exec-browser-cache! (:cache-effects cmd-res) na)
             (doseq [env out-envs]
@@ -4539,7 +4541,7 @@
                                   "bip_id" (str (or bip-id "BIP-006"))
                                   "subnet_id" (browser/effective-dev-subnet subnet-id)}
                                  privkey)]
-         (clj->js (:response cmd-res)))))))
+         (clj->js (hub-common/fx-reply cmd-res)))))))
 
 (defn claim-hardware-key-faucet!
   "Requests a WebAuthn challenge from `/faucet/v1/challenge` and submits a Hardware-Key Sponsored
@@ -4984,7 +4986,7 @@
                                  (:privkey-bytes @anchor-state-atom))
                         exec-res (browser-cli/dispatch-browser-cli node-snap norm-verb params-clj priv)
                         resp (browser/annotate-browser-keystore-error
-                              (:response exec-res)
+                              (hub-common/fx-reply exec-res)
                               (detect-browser-keystore-tier node-snap))]
                     (commit-exec-cli-state! node-atom exec-res)
                     (handle-cli-http-result!
@@ -5178,7 +5180,7 @@
          (swap! na assoc :light-state new-st)
          (persist-na! na)
          (notify-ui-listeners!)
-         (js/Promise.resolve #js {"ok" (boolean (get (:response cmd-res) "ok" true))
+         (js/Promise.resolve #js {"ok" (boolean (get (hub-common/fx-reply cmd-res) "ok" true))
                                   "subnets" (clj->js (vec (sort (hub-common/effective-subscribed-subnets new-st))))}))))))
 
 (defn- route-and-commit-delivery!
@@ -5201,7 +5203,7 @@
                     :error first-err
                     :now-ms (.now js/Date)})
         new-st (:state committed)
-        resp (:response committed)
+        resp (hub-common/fx-reply committed)
         cmd-ok? (boolean (:ok? committed))]
     (swap! na (fn [curr]
                 (-> curr
@@ -5209,8 +5211,9 @@
                     (assoc :sessions (:sessions new-st))
                     (update :chat-history
                             (fn [h] (conj (vec (or h [])) (make-history-entry curr cmd-ok? resp)))))))
-    (doseq [diag-ev (:stdout-events committed)]
-      (emit-diagnose-event! na diag-ev))
+    (let [diag-evs (hub-common/fx-stdout-events committed)]
+      (doseq [diag-ev diag-evs]
+        (emit-diagnose-event! na diag-ev)))
     (persist-na! na)
     (notify-ui-listeners!)
     {:ok? cmd-ok?
@@ -5263,12 +5266,12 @@
                                   "now_ms" now-ms}
                            resolved-sid (assoc "session_id" resolved-sid))
                  prep-res (hub-dispatch/prepare-send-compat (:light-state node) cmd-map privkey)
-                 out-envs (:net-envelopes prep-res)]
+                 out-envs (hub-common/fx-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res))
                  (notify-ui-listeners!)
-                 (send-error-promise "sessionId" (or resolved-sid sid) (or (get-in prep-res [:response "error"]) "no-open-session-for-peer") true))
+                 (send-error-promise "sessionId" (or resolved-sid sid) (or (get (hub-common/fx-reply prep-res) "error") "no-open-session-for-peer") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
                       na prep-res out-envs
@@ -5386,11 +5389,11 @@
                                                                   "now_ms" now-ms}
                                                                  privkey
                                                                  pqc-opts)
-                 out-envs (:net-envelopes prep-res)]
+                 out-envs (hub-common/fx-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res)) (persist-na! na) (notify-ui-listeners!)
-                 (send-error-promise "subnetId" sub-id (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed") true))
+                 (send-error-promise "subnetId" sub-id (or (get (hub-common/fx-reply prep-res) "error") "broadcast-prepare-failed") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
                       na prep-res out-envs
@@ -5943,7 +5946,7 @@
         (fn [outcome]
           (let [committed (hub-identity/commit-directory-register-outcome (ls-of node-atom) exec-res outcome)]
             (commit-light-state! node-atom (:state committed))
-            (res-js resolve (:response committed))))]
+            (res-js resolve (hub-common/fx-reply committed))))]
     (cond
       (not (:ok? plan))
       (commit-outcome! {:ok? false
@@ -5998,7 +6001,7 @@
         (fn [outcome]
           (let [committed (browser/commit-directory-lookup-http-outcome (ls-of node-atom) cmd-map outcome)]
             (commit-light-state! node-atom (:state committed))
-            (res-js resolve (or (:response committed) orig-resp))))]
+            (res-js resolve (or (hub-common/fx-reply committed) orig-resp))))]
     (if-not (:ok? plan)
       (commit-outcome! {:ok? false :error (name (or (:error plan) :invalid-nickname))})
       (let [urls (:urls plan)
@@ -6025,14 +6028,14 @@
                                                   (if (:ok? candidate)
                                                     (do
                                                       (commit-light-state! node-atom (:state candidate))
-                                                      (res-js resolve (:response candidate)))
+                                                      (res-js resolve (hub-common/fx-reply candidate)))
                                                     (do
                                                       (when (:state candidate)
                                                         (swap! node-atom assoc :light-state (:state candidate)))
                                                       (try-url! (inc idx)
                                                                 {:ok? false
                                                                  :status status
-                                                                 :error (or (get-in candidate [:response "error"])
+                                                                 :error (or (get (hub-common/fx-reply candidate) "error")
                                                                             "directory-descriptor-invalid")}))))))
                                        (.catch (fn [_]
                                                  (try-url! (inc idx)

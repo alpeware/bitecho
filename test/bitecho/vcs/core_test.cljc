@@ -4,34 +4,35 @@
    - Stateful `circle/gate-step` command-sequence model, cold replay, persistence sanitizer, W4_MS rollback.
    - Pure `bitecho.vcs.checkout` planning, materialization, ENOSPC fail-closed, `plan-export-git`,
      CLI flags/parser, remote mirror/fetch/apply async workflow, and OS filesystem E2E."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
-            [bitecho.core.circle :as circle]
-            [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.schema :as schema]
-            [bitecho.shell.browser :as browser-shell]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:clj [bitecho.shell.light-node :as jvm-shell]
-               :cljs [bitecho.node-main :as node-main])
-            [bitecho.state.root :as root]
-            [bitecho.transport.rpc :as rpc]
-            [bitecho.vcs.checkout :as vcs-checkout]
-            [bitecho.vcs.patch :as vcs-patch]
-            #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.config.flags :as flags]
+               [bitecho.core.circle :as circle]
+               [bitecho.core.record :as record]
+               [bitecho.crypto :as crypto]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.ops :as hub-ops]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.schema :as schema]
+               [bitecho.shell.browser :as browser-shell]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               #?(:clj [bitecho.shell.light-node :as jvm-shell]
+                  :cljs [bitecho.node-main :as node-main])
+               [bitecho.state.root :as root]
+               [bitecho.transport.rpc :as rpc]
+               [bitecho.vcs.checkout :as vcs-checkout]
+               [bitecho.vcs.patch :as vcs-patch]
+               #?(:clj [clojure.java.io :as io])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
 
@@ -431,8 +432,8 @@
           r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
           cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid-hub "--out" "/tmp/vcs.fi"])
           r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
-          out-git (cli/maybe-write-artifact-out-file! "vcs" cm-git (:response r-git) sa {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
-          out-chk (cli/maybe-write-artifact-out-file! "vcs" cm-chk (:response r-chk) sa {:materialize-vcs-checkout! (fn [pl dest] (swap! written assoc dest (count (:files pl))) {:ok? true :files-written (count (:files pl))})})]
+          out-git (cli/maybe-write-artifact-out-file! "vcs" cm-git (hub-common/fx-reply r-git) sa {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
+          out-chk (cli/maybe-write-artifact-out-file! "vcs" cm-chk (hub-common/fx-reply r-chk) sa {:materialize-vcs-checkout! (fn [pl dest] (swap! written assoc dest (count (:files pl))) {:ok? true :files-written (count (:files pl))})})]
       (is (= :vcs-checkout-too-large (:error (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes 4}))))
       (is (= :vcs-blob-cid-mismatch (:error (vcs-checkout/plan-checkout tree (fn [_] (fressian/utf8->bytes "evil\n"))))))
       (is (= :vcs-invalid-path (:error (vcs-checkout/plan-checkout {:schema vcs-patch/tree-schema :entries {"../escape.sh" {:cid cid :mode "100644"}}} lookup))))
@@ -455,13 +456,13 @@
       (is (= :vcs-invalid-checkout-plan (:error (vcs-checkout/materialize-checkout! (assoc plan-ok :total-bytes 999) "/tmp/ws" fs-ops))))
       (is (some #(= ["commit-1" :vcs/tree-cid tcid 100] %) (:datoms d-commit)))
       (is (= :vcs-invalid-lifecycle-entity (:error (vcs-checkout/project-vcs-lifecycle-datoms {:entity/type :entity/unknown :entity/id "x" :tx 1}))))
-      (is (true? (get-in r-chk [:response "ok"])))
+      (is (true? (hub-common/fx-reply r-chk "ok")))
       (is (some #(= :vcs-materialize-checkout (:op %)) (:effects r-chk)))
-      (is (true? (get-in r-git [:response "ok"])))
-      (is (str/includes? (get-in r-git [:response "stream"]) "README.md"))
-      (is (= "vcs-unknown-subcommand" (get-in (hub-dispatch/handle-command st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid-hub]) priv-bytes "bitecho.org/dev") [:response "error"])))
-      (is (= "vcs-missing-tree-blob" (get-in (hub-dispatch/handle-command (update st0 :artifact-blobs dissoc tree-cid-hub) cm-chk priv-bytes "bitecho.org/dev") [:response "error"])))
-      (is (= [true true nil true true 1] [(:ok? out-git) (contains? @written "/tmp/vcs.fi") (get (:response out-git) "stream") (:ok? out-chk) (:applied? out-chk) (get @written "/tmp/vcs-out")])))))
+      (is (true? (hub-common/fx-reply r-git "ok")))
+      (is (str/includes? (hub-common/fx-reply r-git "stream") "README.md"))
+      (is (= "vcs-unknown-subcommand" (hub-common/fx-reply (hub-dispatch/handle-command st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid-hub]) priv-bytes "bitecho.org/dev") "error")))
+      (is (= "vcs-missing-tree-blob" (hub-common/fx-reply (hub-dispatch/handle-command (update st0 :artifact-blobs dissoc tree-cid-hub) cm-chk priv-bytes "bitecho.org/dev") "error")))
+      (is (= [true true nil true true 1] [(:ok? out-git) (contains? @written "/tmp/vcs.fi") (hub-common/fx-reply out-git "stream") (:ok? out-chk) (:applied? out-chk) (get @written "/tmp/vcs-out")])))))
 
 ;; =============================================================================
 ;; 4. Async Remote Mirror/Fetch/Apply, Storage-RPC Caps & OS Filesystem E2E
@@ -502,36 +503,36 @@
       (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             out (atom nil)]
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa ident "/tmp/fake/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! out %))
-        (is (false? (get-in @out [:response "ok"])))
+        (is (false? (get (hub-common/fx-reply @out) "ok")))
         (is (empty? @remote-ptrs))
         (is (pos? (get-in @sa [:diagnostics :vcs-upload-failed] 0))))
       (reset! fail-on-cid nil) (reset! remote-blobs {}) (reset! remote-ptrs {}) (reset! upload-log []) (reset! disk-cache {})
       (let [sa-pub (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             imp-res (atom nil)]
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-pub ident "/tmp/pub/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! imp-res %))
-        (let [t0-cid (get-in @imp-res [:response "tree_cid"])
+        (let [t0-cid (get (hub-common/fx-reply @imp-res) "tree_cid")
               sa-dev (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
               app-res (atom nil)]
-          (is (= [true "import" 3 4 true t0-cid 1] [(get-in @imp-res [:response "ok"]) (get-in @imp-res [:response "op"]) (get-in @imp-res [:response "files_count"]) (get-in @imp-res [:response "uploaded_blobs"]) (:has-pointer? (last @upload-log)) (:cid (last @upload-log)) (get-in @remote-ptrs [["bitecho.org/dev" "vcs/demo/main"] :pointer/seq])]))
+          (is (= [true "import" 3 4 true t0-cid 1] [(get (hub-common/fx-reply @imp-res) "ok") (get (hub-common/fx-reply @imp-res) "op") (get (hub-common/fx-reply @imp-res) "files_count") (get (hub-common/fx-reply @imp-res) "uploaded_blobs") (:has-pointer? (last @upload-log)) (:cid (last @upload-log)) (get-in @remote-ptrs [["bitecho.org/dev" "vcs/demo/main"] :pointer/seq])]))
           (is (every? false? (map :has-pointer? (butlast @upload-log))))
           (is (empty? (get-in @imp-res [:state :artifact-blobs])))
           (reset! disk-cache {}) (reset! fetch-log []) (reset! upload-log [])
           (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "apply" "base_tree_cid" t0-cid "patch" "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-hello\n+hi\n world\n" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-dev ident "/tmp/dev/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! app-res %))
-          (let [t1-cid (get-in @app-res [:response "candidate_tree_cid"])
+          (let [t1-cid (get (hub-common/fx-reply @app-res) "candidate_tree_cid")
                 sa-fresh (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                 bad-fetch (atom nil) good-fetch (atom nil) chk-res (atom nil) cold-fetch (atom nil)]
-            (is (= [true 1 2 2 #{t0-cid (vcs-patch/blob-cid file-a)}] [(get-in @app-res [:response "ok"]) (get-in @app-res [:response "new_blobs_count"]) (get-in @app-res [:response "uploaded_blobs"]) (get-in @remote-ptrs [["bitecho.org/dev" "vcs/demo/main"] :pointer/seq]) (set @fetch-log)]))
+            (is (= [true 1 2 2 #{t0-cid (vcs-patch/blob-cid file-a)}] [(get (hub-common/fx-reply @app-res) "ok") (get (hub-common/fx-reply @app-res) "new_blobs_count") (get (hub-common/fx-reply @app-res) "uploaded_blobs") (get-in @remote-ptrs [["bitecho.org/dev" "vcs/demo/main"] :pointer/seq]) (set @fetch-log)]))
             (reset! disk-cache {}) (reset! fetch-log []) (reset! tamper-cid (vcs-patch/blob-cid file-b))
             (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! bad-fetch %))
-            (is (= [false "vcs-blob-hash-mismatch"] [(get-in @bad-fetch [:response "ok"]) (get-in @bad-fetch [:response "error"])]))
+            (is (= [false "vcs-blob-hash-mismatch"] [(get (hub-common/fx-reply @bad-fetch) "ok") (get (hub-common/fx-reply @bad-fetch) "error")]))
             (reset! tamper-cid nil) (reset! fetch-log [])
             (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! good-fetch %))
-            (is (= [true 2 2 3] [(get-in @good-fetch [:response "ok"]) (get-in @good-fetch [:response "fetched_blobs"]) (get-in @good-fetch [:response "cached_blobs"]) (get-in @good-fetch [:response "files_count"])]))
+            (is (= [true 2 2 3] [(get (hub-common/fx-reply @good-fetch) "ok") (get (hub-common/fx-reply @good-fetch) "fetched_blobs") (get (hub-common/fx-reply @good-fetch) "cached_blobs") (get (hub-common/fx-reply @good-fetch) "files_count")]))
             (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "checkout" "tree_cid" t1-cid "out_dir" "/tmp/out-repo" "local_only" true} sa-fresh ident "/tmp/fresh/state.fressian" nil (make-vcs-io nil) #(reset! chk-res %))
-            (is (= "hi\nworld\n" (some-> (some #(when (= "README.md" (:path %)) (:bytes %)) (get-in @chk-res [:response "_vcs_plan" :files])) fressian/bytes->utf8)))
+            (is (= "hi\nworld\n" (some-> (some #(when (= "README.md" (:path %)) (:bytes %)) (get-in (hub-common/fx-reply @chk-res) ["_vcs_plan" :files])) fressian/bytes->utf8)))
             (reset! disk-cache {})
             (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})) ident "/tmp/fresh2/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! cold-fetch %))
-            (is (= [true 4 0 3] [(get-in @cold-fetch [:response "ok"]) (get-in @cold-fetch [:response "fetched_blobs"]) (get-in @cold-fetch [:response "cached_blobs"]) (get-in @cold-fetch [:response "files_count"])]))))))
+            (is (= [true 4 0 3] [(get (hub-common/fx-reply @cold-fetch) "ok") (get (hub-common/fx-reply @cold-fetch) "fetched_blobs") (get (hub-common/fx-reply @cold-fetch) "cached_blobs") (get (hub-common/fx-reply @cold-fetch) "files_count")]))))))
 
     (testing "Hardening: pointer seq lookup fail-closed, bounded fetch cap, storage-rpc abort/negative cap & missing signing key"
       (let [fa (fressian/utf8->bytes "twelve-bytes")
@@ -562,14 +563,14 @@
             slices (atom 0) rpc-res (atom nil) neg-res (atom nil) neg-rpcs (atom 0) neg-diags (atom [])
             st-neg (atom {:diagnostics {}})]
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main"} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-fail %))
-        (is (= ["vcs-pointer-seq-lookup-failed" 0] [(get-in @out-fail [:response "error"]) @uploads]))
+        (is (= ["vcs-pointer-seq-lookup-failed" 0] [(get (hub-common/fx-reply @out-fail) "error") @uploads]))
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main" "seq" 5} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-ok %))
-        (is (= [true 5] [(get-in @out-ok [:response "ok"]) (get-in @out-ok [:response "seq"])]))
+        (is (= [true 5] [(get (hub-common/fx-reply @out-ok) "ok") (get (hub-common/fx-reply @out-ok) "seq")]))
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-tc %))
-        (is (= ["vcs-checkout-too-large" false] [(get-in @out-tc [:response "error"]) (contains? @dc t-cid)]))
+        (is (= ["vcs-checkout-too-large" false] [(get (hub-common/fx-reply @out-tc) "error") (contains? @dc t-cid)]))
         (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-c %))
         (is (= ["vcs-checkout-too-large" true false [(vcs-patch/blob-cid fb) (- cap-with-a tree-sz (fressian/count-bytes fa))]]
-               [(get-in @out-c [:response "error"]) (contains? @dc (vcs-patch/blob-cid fa)) (contains? @dc (vcs-patch/blob-cid fb)) (last @bounds)]))
+               [(get (hub-common/fx-reply @out-c) "error") (contains? @dc (vcs-patch/blob-cid fa)) (contains? @dc (vcs-patch/blob-cid fb)) (last @bounds)]))
         (ln-shared/storage-rpc-get-blob! sa {:cid (vcs-patch/blob-cid (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")) :subnet "bitecho.org/dev" :max-bytes 64}
                                          {:pubkey-hex (:pubkey-hex ident) :privkey-bytes (:privkey-bytes ident) :relay-url "https://relay.example/relay/v1" :relay-only? true :wire-available? false}
                                          {:send-http-rpc! (fn [_ _ req cb] (swap! slices inc) (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id req) true {:bytes (fressian/utf8->bytes "0123456789abcdef") :total-bytes 4096} nil)}))}
@@ -581,7 +582,7 @@
         (let [prep (hub-dispatch/prepare-vcs-write (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})
                                                    {:op :vcs/import :parsed {:path "vcs/l2/main" :burn 0 :local-only? false} :tree (:tree built) :tree-cid t-cid :tree-blob (:tree-blob built) :file-blobs (:file-blobs built)}
                                                    nil "bitecho.org/dev")]
-          (is (= [false "vcs-missing-signing-key"] [(:ok? prep) (get-in prep [:response "error"])])))))))
+          (is (= [false "vcs-missing-signing-key"] [(:ok? prep) (hub-common/fx-reply prep "error")])))))))
 
 (deftest vcs-real-filesystem-import-apply-checkout-and-symlink-rejection-test
   #?(:clj
@@ -600,23 +601,23 @@
            (.mkdirs sub-dir) (spit (io/file src-dir "README.md") "line1\nline2\n")
            (spit script-f "#!/bin/sh\necho hi\n") (.setExecutable script-f true false))
          (let [imp (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath src-dir) "--local-only"]) sa ident state-file nil)
-               t0-cid (get-in imp [:response "tree_cid"])]
-           (is (= [true 2] [(get-in imp [:response "ok"]) (get-in imp [:response "files_count"])]))
+               t0-cid (hub-common/fx-reply imp "tree_cid")]
+           (is (= [true 2] [(hub-common/fx-reply imp "ok") (hub-common/fx-reply imp "files_count")]))
            (spit patch-file "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2-patched\n")
            (let [app (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath patch-file) "--local-only"]) sa ident state-file nil)
-                 t1-cid (get-in app [:response "candidate_tree_cid"])
+                 t1-cid (hub-common/fx-reply app "candidate_tree_cid")
                  chk (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" (.getAbsolutePath checkout-dir) "--local-only"]) sa ident state-file nil)
-                 mat (cli/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)} (:response chk) sa @#'jvm-shell/jvm-artifact-io)
+                 mat (cli/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)} (hub-common/fx-reply chk) sa @#'jvm-shell/jvm-artifact-io)
                  sym-dir (io/file tmp-root "sym-src")
                  sym-patch (io/file tmp-root "sym.patch")]
-             (is (= [true true true false] [(get-in app [:response "ok"]) (get-in chk [:response "ok"]) (:ok? mat) (.exists (io/file checkout-dir ".git"))]))
+             (is (= [true true true false] [(hub-common/fx-reply app "ok") (hub-common/fx-reply chk "ok") (:ok? mat) (.exists (io/file checkout-dir ".git"))]))
              (is (= "line1\nline2-patched\n" (slurp (io/file checkout-dir "README.md"))))
              (is (.canExecute (io/file checkout-dir "bin" "hello.sh")))
              (.mkdirs sym-dir)
              (Files/createSymbolicLink (.toPath (io/file sym-dir "link.txt")) (.toPath (io/file src-dir "README.md")) (into-array FileAttribute []))
              (Files/createSymbolicLink (.toPath sym-patch) (.toPath patch-file) (into-array FileAttribute []))
-             (is (= "vcs-symlink-not-supported" (get-in (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"]) sa ident state-file nil) [:response "error"])))
-             (is (= "vcs-symlink-not-supported" (get-in (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath sym-patch) "--local-only"]) sa ident state-file nil) [:response "error"])))))
+             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"]) sa ident state-file nil) "error")))
+             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath sym-patch) "--local-only"]) sa ident state-file nil) "error")))))
          (finally
            (delete-tree-rf! tmp-root))))
      :cljs
@@ -639,25 +640,25 @@
          (.chmodSync fs (.join npath src-dir "bin" "hello.sh") 0755)
          (let [imp (atom nil) app (atom nil) chk (atom nil)]
            (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" src-dir "--local-only"]) sa ident state-file nil #(reset! imp %))
-           (let [t0-cid (get-in @imp [:response "tree_cid"])]
-             (is (= [true 2] [(get-in @imp [:response "ok"]) (get-in @imp [:response "files_count"])]))
+           (let [t0-cid (get (hub-common/fx-reply @imp) "tree_cid")]
+             (is (= [true 2] [(get (hub-common/fx-reply @imp) "ok") (get (hub-common/fx-reply @imp) "files_count")]))
              (.writeFileSync fs patch-file "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2-node\n")
              (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" patch-file "--local-only"]) sa ident state-file nil #(reset! app %))
-             (let [t1-cid (get-in @app [:response "candidate_tree_cid"])]
+             (let [t1-cid (get (hub-common/fx-reply @app) "candidate_tree_cid")]
                (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" checkout-dir "--local-only"]) sa ident state-file nil #(reset! chk %))
-               (let [mat (node-main/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" checkout-dir} (:response @chk) sa)
+               (let [mat (node-main/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" checkout-dir} (hub-common/fx-reply @chk) sa)
                      sym-dir (.join npath tmp-root "sym-src")
                      sym-patch (.join npath tmp-root "sym.patch")
                      sym-res (atom nil) sym-app (atom nil)]
                  (is (= [true true false "line1\nline2-node\n"]
-                        [(get-in @chk [:response "ok"]) (:ok? mat) (.existsSync fs (.join npath checkout-dir ".git")) (.readFileSync fs (.join npath checkout-dir "README.md") "utf8")]))
+                        [(get (hub-common/fx-reply @chk) "ok") (:ok? mat) (.existsSync fs (.join npath checkout-dir ".git")) (.readFileSync fs (.join npath checkout-dir "README.md") "utf8")]))
                  (is (pos? (bit-and (.-mode (.lstatSync fs (.join npath checkout-dir "bin" "hello.sh"))) 0111)))
                  (.mkdirSync fs sym-dir #js {:recursive true})
                  (.symlinkSync fs (.join npath src-dir "README.md") (.join npath sym-dir "link.txt"))
                  (.symlinkSync fs patch-file sym-patch)
                  (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" sym-dir "--local-only"]) sa ident state-file nil #(reset! sym-res %))
                  (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" sym-patch "--local-only"]) sa ident state-file nil #(reset! sym-app %))
-                 (is (= "vcs-symlink-not-supported" (get-in @sym-res [:response "error"]) (get-in @sym-app [:response "error"])))
+                 (is (= "vcs-symlink-not-supported" (get (hub-common/fx-reply @sym-res) "error") (get (hub-common/fx-reply @sym-app) "error")))
                  ;; nofollow zero fallback
                  (is (= :vcs-symlink-not-supported (:error (node-main/read-node-regular-nofollow-bounded (.join npath sym-dir "link.txt") "link.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))
                  (is (= true (:ok? (node-main/read-node-regular-nofollow-bounded (.join npath src-dir "README.md") "README.md" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))))))

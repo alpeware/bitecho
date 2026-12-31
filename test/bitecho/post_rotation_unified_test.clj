@@ -6,25 +6,26 @@
    3. Light-node ML-DSA-65 `:principal-proof` signing in `exec-transfer` (without storing private keys in state).
    4. No orphan signaling burn when gossip carries a rejected `:transfer`.
    5. Fail-closed DTLS fingerprint pinning in `connect-validators!` + truthful `:transport` in `build-serve-ready-event`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.account :as account]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.shell.agent-sim :as agent-sim]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.state-machine :as sm]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.config :as config]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.economy.account :as account]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.shell.agent-sim :as agent-sim]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [bitecho.state-machine :as sm]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]))
 
 (def ^:private stub-dsa (pqc/default-mldsa65-provider))
 
@@ -184,9 +185,9 @@
                  ln-state
                  {"cmd" "transfer" "receiver" bob-pk "amount" 1000 "burn" 500}
                  (:private (:ed-kp alice)))]
-        (is (false? (get-in res [:response "ok"])))
-        (is (= "missing-mldsa65-keypair" (get-in res [:response "error"])))
-        (is (empty? (:net-envelopes res)))
+        (is (false? (hub-common/fx-reply res "ok")))
+        (is (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error")))
+        (is (empty? (hub-common/fx-envelopes res)))
         (is (= 1 (get-in res [:state :diagnostics :transfer-missing-mldsa65-keypair])))))
 
     (testing "rotated light-node with ML-DSA-65 keypair in opts produces valid PQC transfer and never stores secret in state"
@@ -197,7 +198,7 @@
                  {:mldsa65-pk-hex (:mldsa-pk-hex alice)
                   :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))
                   :dsa-provider stub-dsa})
-            env (first (:net-envelopes res))
+            env (first (hub-common/fx-envelopes res))
             payload-bytes (get-in env [:event :message :payload])
             thawed (fressian/decode payload-bytes)
             tx (account/map->Transfer (:transfer thawed))
@@ -206,7 +207,7 @@
                             (:rotation-record alice)
                             stub-dsa))
             sender-acct (account/map->AccountState {:balance 50000 :seq 0 :deps []})]
-        (is (true? (get-in res [:response "ok"])))
+        (is (true? (hub-common/fx-reply res "ok")))
         (is (nil? (:mldsa65-privkey-bytes (:state res))) "private key must NEVER be stored in light-node state")
         (is (= (:principal-id alice) (:sender tx)))
         (is (map? (:principal-proof tx)))
@@ -341,7 +342,7 @@
                        {"cmd" "settle-intent" "receiver" (:ed-pub-hex bob) "amount" 1000}
                        (:private (:ed-kp alice))
                        pqc-opts)
-            settle-ev (assoc (:event (first (:net-envelopes ln-settle)))
+            settle-ev (assoc (:event (first (hub-common/fx-envelopes ln-settle)))
                              :sender (:ed-pub-hex alice))
             res-settle (sm/handle-event st0 settle-ev)
             ln-lock (hub-dispatch/handle-command
@@ -353,13 +354,13 @@
                       "expires_epoch" 20}
                      (:private (:ed-kp alice))
                      pqc-opts)
-            lock-ev (assoc (:event (first (:net-envelopes ln-lock)))
+            lock-ev (assoc (:event (first (hub-common/fx-envelopes ln-lock)))
                            :sender (:ed-pub-hex alice))
             res-lock (sm/handle-event (:state res-settle) lock-ev)]
-        (is (true? (get-in ln-settle [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-settle "ok")))
         (is (= 49000 (get-in res-settle [:state :ledger (:principal-id alice) :balance])))
         (is (> (get-in res-settle [:state :ledger (:principal-id bob) :balance]) 10000))
-        (is (true? (get-in ln-lock [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-lock "ok")))
         (is (= 47000 (get-in res-lock [:state :ledger (:principal-id alice) :balance])))))
 
     (testing "HIGH-1 & HIGH-2: gossip-burn: prefix spoofing and unsigned echp1 receipts are rejected; consensus-mode PQC receipts validate on peer"
@@ -400,7 +401,7 @@
                        {"cmd" "settle-intent" "receiver" (:ed-pub-hex bob) "amount" 1000}
                        (:private (:ed-kp alice))
                        pqc-opts)
-            settle-ev (assoc (:event (first (:net-envelopes ln-settle))) :sender (:ed-pub-hex alice))
+            settle-ev (assoc (:event (first (hub-common/fx-envelopes ln-settle))) :sender (:ed-pub-hex alice))
             staged-settle (sm/handle-event cons-st settle-ev)
             rcpt-settle (first (:pending-receipts (:state staged-settle)))
             ln-lock (hub-dispatch/handle-command
@@ -412,7 +413,7 @@
                       "expires_epoch" 20}
                      (:private (:ed-kp alice))
                      pqc-opts)
-            lock-ev (assoc (:event (first (:net-envelopes ln-lock))) :sender (:ed-pub-hex alice))
+            lock-ev (assoc (:event (first (hub-common/fx-envelopes ln-lock))) :sender (:ed-pub-hex alice))
             staged-lock (sm/handle-event cons-st lock-ev)
             rcpt-lock (first (:pending-receipts (:state staged-lock)))]
         (is (false? (sm/validate-gossiped-receipt? cons-st spoof-settle)))
@@ -453,15 +454,15 @@
                        "expires_epoch" 20}
                       (:private (:ed-kp alice))
                       pqc-opts)
-            eid1 (get-in ln-lock1 [:response "escrow_id"])
-            st-locked1 (:state (sm/handle-event st0 (assoc (:event (first (:net-envelopes ln-lock1))) :sender (:ed-pub-hex alice))))
+            eid1 (hub-common/fx-reply ln-lock1 "escrow_id")
+            st-locked1 (:state (sm/handle-event st0 (assoc (:event (first (hub-common/fx-envelopes ln-lock1))) :sender (:ed-pub-hex alice))))
             cons-locked1 (assoc st-locked1 :peers-map {"p1" {:pubkey val-pk}})
             ln-rel1 (hub-dispatch/handle-command
                      (:state ln-lock1)
                      {"cmd" "release-intent" "escrow_id" eid1}
                      (:private (:ed-kp alice))
                      pqc-opts)
-            rel-ev1 (assoc (:event (first (:net-envelopes ln-rel1))) :sender (:ed-pub-hex alice))
+            rel-ev1 (assoc (:event (first (hub-common/fx-envelopes ln-rel1))) :sender (:ed-pub-hex alice))
             staged-rel1 (sm/handle-event cons-locked1 rel-ev1)
             rcpt-rel1 (first (:pending-receipts (:state staged-rel1)))
             ;; 3. lock-intent -> refund-intent (receiver voluntary ML-DSA-65 proof) in consensus mode
@@ -475,7 +476,7 @@
                      {"cmd" "refund-intent" "escrow_id" eid1}
                      (:private (:ed-kp bob))
                      bob-pqc-opts)
-            ref-ev1 (assoc (:event (first (:net-envelopes ln-ref1))) :sender (:ed-pub-hex bob))
+            ref-ev1 (assoc (:event (first (hub-common/fx-envelopes ln-ref1))) :sender (:ed-pub-hex bob))
             staged-ref1 (sm/handle-event cons-locked1 ref-ev1)
             rcpt-ref1 (first (:pending-receipts (:state staged-ref1)))
             ;; 4. bounty-create & bounty-settle with ML-DSA-65 :principal-proof
@@ -487,7 +488,7 @@
                     "target_bip_cid" "bip-test"}
                    (:private (:ed-kp alice))
                    pqc-opts)
-            bc-rcpt (some #(when (= :bounty-create (get-in % [:event :type])) (:event %)) (:net-envelopes ln-bc))
+            bc-rcpt (some #(when (= :bounty-create (get-in % [:event :type])) (:event %)) (hub-common/fx-envelopes ln-bc))
             auditor-kp (crypto/generate-keypair)
             auditor-pk (basalt/bytes->hex (:public auditor-kp))
             ln-bs (hub-dispatch/handle-command
@@ -499,7 +500,7 @@
                     "auditor" auditor-pk}
                    (:private (:ed-kp alice))
                    pqc-opts)
-            bs-rcpt (some #(when (= :bounty-settle (get-in % [:event :type])) (:event %)) (:net-envelopes ln-bs))
+            bs-rcpt (some #(when (= :bounty-settle (get-in % [:event :type])) (:event %)) (hub-common/fx-envelopes ln-bs))
             cons-with-bounty (assoc-in cons-st [:bounty-escrows "b-pqc-1"]
                                        {:bounty-id "b-pqc-1"
                                         :maintainer-pubkey (:principal-id alice)
@@ -513,20 +514,20 @@
                                  :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))})
             after-rot (light-rt/identity->pqc-cmd-opts ident-live)]
         (is (true? (sm/validate-gossiped-receipt? cons-st rhs-rcpt)))
-        (is (true? (get-in ln-rel1 [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-rel1 "ok")))
         (is (some? rcpt-rel1))
         (is (map? (:principal-proof rcpt-rel1)))
         (is (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-rel1)))
-        (is (true? (get-in ln-ref1 [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-ref1 "ok")))
         (is (some? rcpt-ref1))
         (is (map? (:principal-proof rcpt-ref1)))
         (is (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-ref1)))
-        (is (true? (get-in ln-bc [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-bc "ok")))
         (is (some? bc-rcpt))
         (is (= (:principal-id alice) (:maintainer-pubkey bc-rcpt)))
         (is (map? (:principal-proof bc-rcpt)))
         (is (true? (sm/validate-gossiped-receipt? cons-st bc-rcpt)))
-        (is (true? (get-in ln-bs [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-bs "ok")))
         (is (some? bs-rcpt))
         (is (= (:principal-id alice) (:maintainer-pubkey bs-rcpt)))
         (is (map? (:principal-proof bs-rcpt)))
@@ -578,10 +579,10 @@
                      :mldsa65-pk-hex (:mldsa-pk-hex alice)
                      :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))
                      :dsa-provider stub-dsa})
-            deliver-env (first (filter #(= :on-deliver (get-in % [:event :type])) (:net-envelopes ln-res)))
+            deliver-env (first (filter #(= :on-deliver (get-in % [:event :type])) (hub-common/fx-envelopes ln-res)))
             decoded (when deliver-env
                       (fressian/decode (byte-array (map unchecked-byte (get-in deliver-env [:event :payload])))))]
-        (is (true? (get-in ln-res [:response "ok"])))
+        (is (true? (hub-common/fx-reply ln-res "ok")))
         (is (some? deliver-env))
         (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
         (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))

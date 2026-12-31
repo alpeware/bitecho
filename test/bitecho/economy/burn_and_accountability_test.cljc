@@ -838,7 +838,7 @@
                                                     "text" text
                                                     "burn" burn-amt}
                                                    (:privkey-bytes sender-id))]
-    (env2-h/upgrade-env (first (:net-envelopes res)) (:privkey-bytes sender-id))))
+    (env2-h/upgrade-env (first (hub-common/fx-envelopes res)) (:privkey-bytes sender-id))))
 
 (deftest test-config-zero-burn-subnet-predicates
   (testing "Canonical zero-burn subnets are recognized while paid subnets are not"
@@ -891,13 +891,13 @@
                                                 "text" "spam"
                                                 "burn" bad-burn}
                                                priv-a)
-              resp (:response res)
+              resp (hub-common/fx-reply res)
               st1 (:state res)]
           (is (false? (get resp "ok")))
           (is (= "burn-below-floor" (get resp "error")))
           (is (= 100 (get resp "required_floor")))
           (is (= bad-burn (get resp "provided")))
-          (is (empty? (:net-envelopes res)))
+          (is (empty? (hub-common/fx-envelopes res)))
           (is (= 1000 (get-in st1 [:account :spendable])))
           (is (= 1 (long (get-in st1 [:diagnostics :burn-below-floor] 0))))
           (is (some #(and (= :fx/diagnose (:fx/type %))
@@ -910,9 +910,9 @@
                                                 "text" "bad"
                                                 "burn" bad-val}
                                                priv-a)]
-          (is (false? (get-in res [:response "ok"])))
-          (is (= "invalid-burn" (get-in res [:response "error"])))
-          (is (empty? (:net-envelopes res))))))
+          (is (false? (hub-common/fx-reply res "ok")))
+          (is (= "invalid-burn" (hub-common/fx-reply res "error")))
+          (is (empty? (hub-common/fx-envelopes res))))))
 
     (testing "Paid subnet defaults omitted --burn to effective floor (100 ECH)"
       (let [res (hub-dispatch/handle-command st-paid
@@ -920,10 +920,10 @@
                                               "subnet_id" "homebrew-cafe"
                                               "text" "paid default"}
                                              priv-a)
-            env (first (:net-envelopes res))]
-        (is (true? (get-in res [:response "ok"])))
-        (is (= 100 (get-in res [:response "burn"])))
-        (is (false? (get-in res [:response "zero_burn"])))
+            env (first (hub-common/fx-envelopes res))]
+        (is (true? (hub-common/fx-reply res "ok")))
+        (is (= 100 (hub-common/fx-reply res "burn")))
+        (is (false? (hub-common/fx-reply res "zero_burn")))
         (is (= 900 (get-in res [:state :account :spendable])))
         (is (= 100 (get-in env [:event :message :burn-amount])))))
 
@@ -935,9 +935,9 @@
                                                 "text" "free hello"
                                                 "burn" 0}
                                                priv-a)]
-          (is (true? (get-in res [:response "ok"])) (str "Zero burn failed on " free-sub))
-          (is (= 0 (get-in res [:response "burn"])))
-          (is (true? (get-in res [:response "zero_burn"])))
+          (is (true? (hub-common/fx-reply res "ok")) (str "Zero burn failed on " free-sub))
+          (is (= 0 (hub-common/fx-reply res "burn")))
+          (is (true? (hub-common/fx-reply res "zero_burn")))
           (is (= 1000 (get-in res [:state :account :spendable]))))))
 
     (testing "Valid broadcast Spend-DAC exempts paid subnet broadcast floor; non-broadcast DAC does not"
@@ -955,11 +955,11 @@
                                                   "text" "missing scope"
                                                   "burn" 0}
                                                  priv-a)]
-        (is (true? (get-in ok-res [:response "ok"])))
-        (is (= 0 (get-in ok-res [:response "burn"])))
-        (is (true? (get-in ok-res [:response "zero_burn"])))
-        (is (false? (get-in bad-res [:response "ok"])))
-        (is (= "burn-below-floor" (get-in bad-res [:response "error"])))))))
+        (is (true? (hub-common/fx-reply ok-res "ok")))
+        (is (= 0 (hub-common/fx-reply ok-res "burn")))
+        (is (true? (hub-common/fx-reply ok-res "zero_burn")))
+        (is (false? (hub-common/fx-reply bad-res "ok")))
+        (is (= "burn-below-floor" (hub-common/fx-reply bad-res "error")))))))
 
 (deftest test-relay-p2p-broadcast-burn-floor-enforcement
   (let [alice (make-test-identity "d84-relay-alice")
@@ -1023,8 +1023,8 @@
                                                        (:privkey-bytes d84-prop-id))
                       exempt? (config/zero-burn-subnet? sub)]
                   (if (or exempt? (>= burn-amt 100))
-                    (and (true? (get-in res [:response "ok"]))
+                    (and (true? (hub-common/fx-reply res "ok"))
                          (= (- 1000 burn-amt) (get-in res [:state :account :spendable])))
-                    (and (false? (get-in res [:response "ok"]))
-                         (= "burn-below-floor" (get-in res [:response "error"]))
+                    (and (false? (hub-common/fx-reply res "ok"))
+                         (= "burn-below-floor" (hub-common/fx-reply res "error"))
                          (= 1000 (get-in res [:state :account :spendable])))))))

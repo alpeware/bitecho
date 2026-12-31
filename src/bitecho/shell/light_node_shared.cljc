@@ -102,14 +102,14 @@
 (defn- safe-deref-state [state-atom] (when (atom-instance? state-atom) @state-atom))
 
 (defn- finalize-publish-commit [committed net-receipt prep]
-  (hub-common/update-compat
+  (hub-common/update-fx-res
    (dissoc committed :ok?) (:state committed)
    {:envelopes (if (and (:ok? committed) (emit-legacy-artifact-rep-envelopes? net-receipt))
-                 (:net-envelopes prep) [])}))
+                 (hub-common/fx-envelopes prep) [])}))
 
 (defn- apply-out-write-res [res0 out-write-res state-atom]
   (if (:applied? out-write-res)
-    (hub-common/update-compat res0 @state-atom {:reply (:response out-write-res)})
+    (hub-common/update-fx-res res0 @state-atom {:reply (hub-common/fx-reply out-write-res)})
     res0))
 
 (defn- close-entry! [entry]
@@ -445,13 +445,13 @@
          envs
          (let [u (hub-dispatch/maybe-upgrade-command-envelopes st envs (:privkey-bytes identity) env2-opts)]
            (merge-diagnostics-deltas! state-atom (:diagnostics st) (:diagnostics (:state u)))
-           (:net-envelopes u)))))))
+           (hub-common/fx-envelopes u)))))))
 
 (defn- upgrade-raw-envelopes
   "Upgrades raw v1 session/recovery envelopes to Envelope v2 when emit is enabled."
   [st envs identity cli-opts peer-id]
   (if (seq envs)
-    (:net-envelopes
+    (hub-common/fx-envelopes
      (hub-dispatch/maybe-upgrade-command-envelopes
       st envs (:privkey-bytes identity)
       (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id}))))
@@ -662,7 +662,7 @@
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
                           next-hs-st (:state upgraded-replays)
-                          envs (into (vec (:net-envelopes upgraded-replays)) (:net-envelopes hs-res))]
+                          envs (into (vec (hub-common/fx-envelopes upgraded-replays)) (hub-common/fx-envelopes hs-res))]
                       (if (seq envs)
                         (if (and conn-atom
                                  ((:connection-live? io) @conn-atom @state-atom)
@@ -831,11 +831,11 @@
                                   (reset! state-atom (:state res0)))
                                 (apply-cas-cache! io state-file res0 state-atom)
                                 (let [out-write-res ((:maybe-write-artifact-out-file! io)
-                                                     eff-domain-verb effective-map (:response res0) state-atom)
+                                                     eff-domain-verb effective-map (hub-common/fx-reply res0) state-atom)
                                       res1 (apply-out-write-res res0 out-write-res state-atom)
                                       art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)]
                                   (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
-                                    ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
+                                    ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (hub-common/fx-reply res1)))
                                   (let [after-planned!
                                         (fn [res]
                                           (when (:state res)
@@ -857,7 +857,7 @@
                                           (let [finish-resp!
                                                 (fn [resp]
                                                   (if (and (contains? #{"offer" "connect" "rendezvous-offer"} verb) (pos? wait-ms))
-                                                    (let [sid (or (schema/kget resp "session_id" "session-id" :session-id) (get-in res [:response "session_id"]))]
+                                                    (let [sid (or (schema/kget resp "session_id" "session-id" :session-id) (get (hub-common/fx-reply res) "session_id"))]
                                                       ((:maybe-wait-open! io) resp sid wait-ms state-atom conn-opts relay-url emit! on-done))
                                                     (finish-immediate! resp)))
                                                 currently-live? (boolean (conn-live? io conn-atom state-atom))
@@ -873,8 +873,8 @@
                                                                      intent
                                                                      (assoc outcome :now-ms (now-ms)))]
                                                       (reset! state-atom (:state committed))
-                                                      (:response committed))
-                                                    (:response res-map)))
+                                                      (hub-common/fx-reply committed))
+                                                    (hub-common/fx-reply res-map)))
                                                 sync-and-save!
                                                 (fn []
                                                   (sync-conn-diag! io state-atom conn-atom)
@@ -915,16 +915,16 @@
                                               (let [final-resp (if deferred-forward?
                                                                  (do
                                                                    (swap! state-atom update-in [:diagnostics :shuttle-import-forward-deferred] inc0)
-                                                                   (assoc (:response res) "pending_forward_count" (count (:net-envelopes res))))
-                                                                 (:response res))]
+                                                                   (assoc (hub-common/fx-reply res) "pending_forward_count" (count (hub-common/fx-envelopes res))))
+                                                                 (hub-common/fx-reply res))]
                                                 (sync-and-save!)
                                                 (finish-resp! final-resp))
                                               (let [raw-replays (when (= verb "register-home-set")
                                                                   (hub-session/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity)))
                                                     replay-envs (upgrade-raw-envelopes @state-atom raw-replays identity conn-opts relay-url)
                                                     live-envs (if (seq replay-envs)
-                                                                (into (vec replay-envs) (:net-envelopes res))
-                                                                (:net-envelopes res))]
+                                                                (into (vec replay-envs) (hub-common/fx-envelopes res))
+                                                                (hub-common/fx-envelopes res))]
                                                 (if has-p2p-env?
                                                   (let [do-p2p-route!
                                                         (fn []
@@ -1020,7 +1020,7 @@
                                                                                                 (hub-session/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
                                                                                                 identity conn-opts
                                                                                                 (or (get-in reconn [:node :id]) relay-url))
-                                                                                  all-envs (into (vec replay-envs2) (:net-envelopes res))]
+                                                                                  all-envs (into (vec replay-envs2) (hub-common/fx-envelopes res))]
                                                                               (send-async!
                                                                                reconn
                                                                                all-envs
@@ -1262,7 +1262,8 @@
       (when (and state-file save-state!)
         (try-nil #(save-state! state-file (:state cmd-res))))
       (when emit-event!
-        (doseq [ev (concat (:stdout-events cmd-res) (filter fx/diagnose? (:effects cmd-res)))] (emit-event! ev)))
+        (let [evs (concat (hub-common/fx-stdout-events cmd-res) (filter fx/diagnose? (:effects cmd-res)))]
+          (doseq [ev evs] (emit-event! ev))))
       cmd-res)))
 
 (defn ingest-p2p-wire-payload!
@@ -1278,13 +1279,14 @@
               {:transport-ip transport-ip :now-ms (now-ms)})]
        (reset! state-atom (:state r))
        (when emit-event!
-         (doseq [ev (concat (:stdout-events r) (filter fx/diagnose? (:effects r)))] (emit-event! ev)))
-       (when (and send-routed! (seq (:net-envelopes r)))
+         (let [evs (concat (hub-common/fx-stdout-events r) (filter fx/diagnose? (:effects r)))]
+           (doseq [ev evs] (emit-event! ev))))
+       (when (and send-routed! (seq (hub-common/fx-envelopes r)))
          (let [envs (if (map? (:identity env2-ctx))
                       (upgrade-reactive-envelopes!
-                       state-atom (:net-envelopes r) (:identity env2-ctx) (:opts env2-ctx)
+                       state-atom (hub-common/fx-envelopes r) (:identity env2-ctx) (:opts env2-ctx)
                        (:peer-id env2-ctx) p2p-peers-atom ingress-peers-atom)
-                      (:net-envelopes r))]
+                      (hub-common/fx-envelopes r))]
            (send-routed! envs nil p2p-peers-atom ingress-peers-atom state-atom privkey-bytes)))
        r))))
 
@@ -1528,7 +1530,7 @@
                                               (when (:state res0) (reset! state-atom (:state res0)))
                                               (apply-cas-cache! io state-file res0 state-atom)
                                               (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
-                                                                    (mw eff-domain-verb cmd-map (:response res0) state-atom)
+                                                                    (mw eff-domain-verb cmd-map (hub-common/fx-reply res0) state-atom)
                                                                     {:applied? false})
                                                     res1 (apply-out-write-res res0 out-write-res state-atom)]
                                                 (on-dispatched {:prev-state prev-state :res1 res1})))
@@ -1606,11 +1608,11 @@
                                   (fn [res]
                                     (when (:state res) (reset! state-atom (:state res)))
                                     (let [new-state (or (:state res) @state-atom)
-                                          save-fin! (fn [] (save-state! new-state) (finish! (:response res)))
+                                          save-fin! (fn [] (save-state! new-state) (finish! (hub-common/fx-reply res)))
                                           fail-fin! (fn [err] (finish! {"ok" false "error" err}))
                                           rollback-fin! (fn [err] (reset! state-atom prev-state) (fail-fin! err))
                                           all-envs (into (vec (or accumulated-poll-envs []))
-                                                         (:net-envelopes res))
+                                                         (hub-common/fx-envelopes res))
                                           connect-wanted? (if (contains? opts :connect?)
                                                             (boolean (:connect? opts))
                                                             (not (:shuttle-verb? cls)))
@@ -1643,7 +1645,7 @@
                                                 (fn [sent?]
                                                   (if sent? (save-fin!) (fail-fin! "connection-closed")))))))))))]
                               (when (and (= "artifact-revoke" eff-domain-verb) art-relay (:post-artifact-fire-and-forget! io))
-                                ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
+                                ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (hub-common/fx-reply res1)))
                               (if-let [exec-planned! (:execute-planned-effects! io)]
                                 (exec-planned! state-atom eff-domain-verb cmd-map
                                                (assoc res1 :blob-auth-identity identity)
@@ -1664,7 +1666,7 @@
                                         (let [plan (when has-wait-poller?
                                                      (light-rt/plan-mcp-wait-poll
                                                       {:verb verb
-                                                       :resp (:response res1)
+                                                       :resp (hub-common/fx-reply res1)
                                                        :remaining-ms rem-ms
                                                        :poll-interval-ms wait-interval-ms
                                                        :has-poller? has-wait-poller?
@@ -1755,7 +1757,8 @@
                         (do
                           (emit! (:blocked-event hyd))
                           ((:on-subnet-blocked! io) (:blocked-event hyd)))
-                        (let [_ (doseq [ev (:stdout-events hyd)] (emit! ev))
+                        (let [hyd-evs (hub-common/fx-stdout-events hyd)
+                              _ (doseq [ev hyd-evs] (emit! ev))
                               initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
                               _ ((:emit-stderr! io) (:security-flags-event hyd))
                               _ (when (:needs-save? hyd)
@@ -1865,8 +1868,9 @@
               ((:execute-cache-effects! io) state-file (:cache-effects r) state-atom))
             (when state-file
               (save-state-safe! io state-file state-atom))
-            (doseq [ev (:stdout-events r)]
-              ((:event-out io) ev))
+            (let [evs (hub-common/fx-stdout-events r)]
+              (doseq [ev evs]
+                ((:event-out io) ev)))
             (when (and state-atom (seq (:effects r)))
               (kernel-exec/step-and-exec!
                state-atom (fn [st _] [st (:effects r)]) :wire/effects
@@ -1875,9 +1879,9 @@
             (when-let [dial-info (:p2p-dial r)]
               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) (:event-out io)
                                     (assoc-dial-env2-ctx dial-info identity (:opts io) effective-relay-url)))
-            (when (seq (:net-envelopes r))
+            (when (seq (hub-common/fx-envelopes r))
               (let [envs (upgrade-reactive-envelopes!
-                          state-atom (:net-envelopes r) identity (:opts io)
+                          state-atom (hub-common/fx-envelopes r) identity (:opts io)
                           (resolve-mesh-peer-id @state-atom conn-res (:opts io) effective-relay-url)
                           p2p-peers-atom ingress-peers-atom)]
                 ((:send-routed-envelopes! io) envs (:send-fn conn-res)
@@ -1905,16 +1909,17 @@
                (reset! state-atom (:state rx-res))
                (when (some? state-file)
                  ((:save-state-async! io) state-file @state-atom))
-               (when (seq (:net-envelopes rx-res))
+               (when (seq (hub-common/fx-envelopes rx-res))
                  (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
                        envs (upgrade-reactive-envelopes!
-                             state-atom (:net-envelopes rx-res) identity opts
+                             state-atom (hub-common/fx-envelopes rx-res) identity opts
                              (resolve-mesh-peer-id @state-atom conn-val opts nil)
                              p2p-peers-atom ingress-peers-atom)]
                    ((:send-routed-envelopes! io) envs (:send-fn conn-val)
                                                  p2p-peers-atom ingress-peers-atom state-atom (:privkey-bytes identity))))
-               (doseq [evt (:stdout-events rx-res)]
-                 ((:emit! io) evt))))))
+               (let [evts (hub-common/fx-stdout-events rx-res)]
+                 (doseq [evt evts]
+                   ((:emit! io) evt)))))))
        (doseq [{:keys [session-id cmd]} (light-rt/plan-auto-reoffer-commands @state-atom t (:autonomous? opts))]
          (swap! state-atom hub-dispatch/record-reoffer-attempt session-id t)
          (when (some? state-file)
@@ -2005,16 +2010,16 @@
                                               cb-opts)
                                              (sync-conn-diag! io state-atom conn-atom)))))
                                   (assoc r :state next-st :effects (:effects r))))))]
-                   (when (and event-out (seq (:stdout-events res)))
-                     (doseq [ev (:stdout-events res)] (event-out ev)))
+                   (when-let [evs (and event-out (seq (hub-common/fx-stdout-events res)))]
+                     (doseq [ev evs] (event-out ev)))
                    (when-let [dial-info (:p2p-dial res)]
                      (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
                        ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx)
                                              (:mdns-atom ctx) (:privkey-bytes identity) event-out
                                              (assoc-dial-env2-ctx dial-info identity ctx
                                                                   (resolve-mesh-peer-id @state-atom conn-val ctx nil)))))
-                   (when (seq (:net-envelopes res))
-                     (let [orig-envs (:net-envelopes res)
+                   (when (seq (hub-common/fx-envelopes res))
+                     (let [orig-envs (hub-common/fx-envelopes res)
                            conn-val (when (atom-instance? conn-atom) @conn-atom)
                            envs (upgrade-reactive-envelopes!
                                  state-atom orig-envs identity ctx
@@ -2109,7 +2114,7 @@
                                                 (:mdns-atom opts) priv-bytes (:event-out opts)
                                                 (assoc-dial-env2-ctx (:p2p-dial r) identity opts relay-url)))
                         (into acc (upgrade-reactive-envelopes!
-                                   state-atom (:net-envelopes r) identity opts relay-url
+                                   state-atom (hub-common/fx-envelopes r) identity opts relay-url
                                    (:p2p-peers-atom opts) (:ingress-peers-atom opts)))))))
                 []
                 all-items)]
@@ -3912,8 +3917,8 @@
                           ((:execute-cache-effects! io) state-file cache-effs state-atom))
                         (when (and state-file (not= st @state-atom))
                           (save-state-safe! io state-file state-atom))
-                        (when (and event-out (seq (:stdout-events res)))
-                          (doseq [ev (:stdout-events res)] (event-out ev)))
+                        (when-let [evs (and event-out (seq (hub-common/fx-stdout-events res)))]
+                          (doseq [ev evs] (event-out ev)))
                         (when (seq (:effects res))
                           (kernel-exec/step-and-exec!
                            state-atom (fn [s _] [s (:effects res)]) :wire/effects
@@ -3925,10 +3930,10 @@
                             ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out
                                                   (assoc-dial-env2-ctx dial-info identity opts
                                                                        (resolve-mesh-peer-id @state-atom conn-val opts nil)))))
-                        (when (seq (:net-envelopes res))
+                        (when (seq (hub-common/fx-envelopes res))
                           (let [conn-val (when (atom-instance? conn-atom) @conn-atom)
                                 envs (upgrade-reactive-envelopes!
-                                      state-atom (:net-envelopes res) identity opts
+                                      state-atom (hub-common/fx-envelopes res) identity opts
                                       (resolve-mesh-peer-id @state-atom conn-val opts nil)
                                       p2p-peers-atom ingress-peers-atom)]
                             ((:send-routed-envelopes! io) envs
@@ -4099,13 +4104,13 @@
                                       (fx/record-diag :local-state-corrupt-auto-restored)))
                (when-let [save! (:save-state-async! io)]
                  (try-nil #(save! @state-atom)))
-               (let [cid (or (:cid res) (get-in res [:response "cid"]) "restored")]
+               (let [cid (or (:cid res) (get (hub-common/fx-reply res) "cid") "restored")]
                  ((:emit-stderr-diagnose! io) {:reason :local-state-corrupt-auto-restored :detail cid})
                  (cond-> {:ok? true :reason :local-state-corrupt-auto-restored :cid cid}
                    (:seq res) (assoc :seq (:seq res))
                    (:summary res) (assoc :summary (:summary res)))))
              (let [err-str (or (when (:error res) (name (:error res)))
-                               (get-in res [:response "error"])
+                               (get (hub-common/fx-reply res) "error")
                                "backup-restore-failed")
                    reason (if (= "backup-not-found" err-str)
                             :local-state-corrupt-no-backup
@@ -4919,7 +4924,9 @@
   (when-let [c (kernel-exec/swap-transition!
                 state-atom #(let [r (hub-dispatch/commit-keybox-bundle-fetch-outcome % eff (with-now-ms (or outcome {})))]
                               [(:state r) r]))]
-    (when event-out (run! event-out (:stdout-events c)))
+    (when event-out
+      (let [evs (hub-common/fx-stdout-events c)]
+        (run! event-out evs)))
     (when (and state-file save-state-async!) (try-nil #(save-state-async! state-file @state-atom)))
     c))
 
@@ -5601,16 +5608,18 @@
     (assoc ev-res :diag-reasons (into (vec (keep #(when (string? %) :cache-blob-evicted) f1)) f2))))
 
 (defn save-light-state-sync!
-  "Synchronous sanitized light-node state saver honoring `:migration-deferred?` (BIP-025 F2)."
+  "Synchronous sanitized light-node state saver honoring `:migration-deferred?` (BIP-025 F2).
+   Always normalizes via `kernel/light-state` so `state.fressian` on disk remains a flat light-state map."
   [state-file state {:keys [on-deferred! write-atomic!]}]
   (when (not (str/blank? (str state-file)))
-    (if (true? (:migration-deferred? state))
-      (do
-        (when on-deferred! (on-deferred!))
-        false)
-      (let [encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
-        (write-atomic! (str state-file) encoded)
-        true))))
+    (let [flat-st (kernel/light-state state)]
+      (if (true? (:migration-deferred? flat-st))
+        (do
+          (when on-deferred! (on-deferred!))
+          false)
+        (let [encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence flat-st))]
+          (write-atomic! (str state-file) encoded)
+          true)))))
 
 (defn decode-and-migrate-light-state!
   "Shared Fressian state decode, corrupt fallback diagnostic, `.v0238.bak` backup,
@@ -5634,7 +5643,7 @@
       (do
         (when (and backup-v0238! (hub-pers/legacy-v0238-state? decoded))
           (backup-v0238! (str state-file ".v0238.bak") raw-bytes))
-        (let [migrated-v0238 (hub-pers/migrate-light-state decoded)
+        (let [migrated-v0238 (hub-pers/migrate-light-state (kernel/light-state decoded))
               mig-res (migrate-legacy! (str state-file) migrated-v0238 opts)]
           (if (:ok? mig-res)
             (dissoc (:state mig-res) :migration-deferred?)
@@ -6178,7 +6187,7 @@
                 blob-map {:blob/cid blob-cid
                           :blob/bytes (:blob-bytes pub-art)
                           :blob/media-type (or (:media-type pub-art) "application/octet-stream")}
-                resp (:response res)
+                resp (hub-common/fx-reply res)
                 rpc-put! (or storage-rpc-put! storage-rpc-put-artifact!)]
             (rpc-put!
              state-atom
@@ -6219,7 +6228,7 @@
            on-rotated-commit! jvm-cmd-format?]}
    on-done]
   (let [st @state-atom
-        emit! #(on-done (assoc (hub-common/compat-fx %2 {:reply %3}) :ok? %1))
+        emit! #(on-done (assoc (hub-common/fx-res %2 {:reply %3}) :ok? %1))
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (if (str/blank? (str passphrase))
@@ -6357,7 +6366,7 @@
         enc-file (enc-file-path)
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))
         st @state-atom
-        emit! #(on-done (assoc (hub-common/compat-fx %2 {:reply %3}) :ok? %1))]
+        emit! #(on-done (assoc (hub-common/fx-res %2 {:reply %3}) :ok? %1))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (cond
       (not (file-exists? enc-file))

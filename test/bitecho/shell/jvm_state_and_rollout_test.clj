@@ -62,11 +62,11 @@
                                                   "price" 0
                                                   "burn" 500}
                                                  (:privkey alice))
-          sid (get-in offer-res [:response "session_id"])
-          _ (is (true? (get-in offer-res [:response "ok"])))
+          sid (hub-common/fx-reply offer-res "session_id")
+          _ (is (true? (hub-common/fx-reply offer-res "ok")))
           _ (is (string? sid))
           ;; Deliver offer gossip envelope to Bob
-          offer-gossip (env2-h/upgrade-env (last (:net-envelopes offer-res)) (:privkey alice))
+          offer-gossip (env2-h/upgrade-env (last (hub-common/fx-envelopes offer-res)) (:privkey alice))
           bob-recv (hub-dispatch/handle-wire-payload (:state bob)
                                                      (fressian/encode-wire offer-gossip)
                                                      (:privkey bob))
@@ -79,14 +79,14 @@
                                                 "peer" (:pubkey alice)}
                                                (:privkey bob))
           bob-sess (get-in bob-acc [:state :sessions sid])]
-      (is (true? (get-in bob-acc [:response "ok"]))
-          (str "Expected ok accept response, got: " (:response bob-acc)))
-      (is (= "open" (get-in bob-acc [:response "state"])))
+      (is (true? (hub-common/fx-reply bob-acc "ok"))
+          (str "Expected ok accept response, got: " (hub-common/fx-reply bob-acc)))
+      (is (= "open" (hub-common/fx-reply bob-acc "state")))
       (is (= "open" (:state bob-sess)))
       (is (= 1 (count (get-in bob-acc [:state :sessions])))
           "Must have exactly 1 session on Bob (zero counter-offers)")
       ;; Deliver Bob's accept envelope back to Alice
-      (let [acc-env (env2-h/upgrade-env (first (:net-envelopes bob-acc)) (:privkey bob))
+      (let [acc-env (env2-h/upgrade-env (first (hub-common/fx-envelopes bob-acc)) (:privkey bob))
             alice-recv (hub-dispatch/handle-wire-payload (:state offer-res)
                                                          (fressian/encode-wire acc-env)
                                                          (:privkey alice))
@@ -110,9 +110,9 @@
                                                                      "peer" (:pubkey bob)
                                                                      "burn" 500}
                                                                     (:privkey alice))]
-                               (and (false? (get-in out [:response "ok"]))
-                                    (= "invalid-offer-action" (get-in out [:response "error"]))
-                                    (empty? (:net-envelopes out))
+                               (and (false? (hub-common/fx-reply out "ok"))
+                                    (= "invalid-offer-action" (hub-common/fx-reply out "error"))
+                                    (empty? (hub-common/fx-envelopes out))
                                     (= 50000 (get-in out [:state :account :spendable]))
                                     (pos? (long (get-in out [:state :diagnostics :invalid-offer-action] 0)))))))]
       (is (:pass? res) (pr-str res)))))
@@ -153,7 +153,7 @@
   (testing "Fresh init-light-state honors :subscribe-subnets and surfaces them in status"
     (let [node (make-test-node {:subscribe-subnets "hive/poc,chat/simon-nexus-axiom"})
           status-res (hub-dispatch/handle-command (:state node) {"cmd" "status"} (:privkey node))
-          subs (set (get-in status-res [:response "subscribed_subnets"]))]
+          subs (set (hub-common/fx-reply status-res "subscribed_subnets"))]
       (is (contains? subs "hive/poc"))
       (is (contains? subs "chat/simon-nexus-axiom"))))
 
@@ -186,8 +186,8 @@
                                    peer (make-test-node)
                                    cmd-map (light-shell/build-one-shot-cmd-map "petname-set" [flag pname "--pubkey" (:pubkey peer)])
                                    out (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
-                               (and (true? (get-in out [:response "ok"]))
-                                    (= (str/lower-case pname) (get-in out [:response "petname"]))))))]
+                               (and (true? (hub-common/fx-reply out "ok"))
+                                    (= (str/lower-case pname) (hub-common/fx-reply out "petname"))))))]
       (is (:pass? res) (pr-str res))))
 
   (testing "Direct cmd-map with 'nickname' key works and invalid petname returns documented reason"
@@ -199,12 +199,12 @@
           bad-res (hub-dispatch/handle-command (:state node)
                                                {"cmd" "petname-set" "nickname" "bad name!" "pubkey" (:pubkey peer)}
                                                (:privkey node))]
-      (is (true? (get-in ok-res [:response "ok"])))
-      (is (= "lumen" (get-in ok-res [:response "petname"])))
-      (is (false? (get-in bad-res [:response "ok"])))
-      (is (= "invalid-petname" (get-in bad-res [:response "error"])))
-      (is (string? (get-in bad-res [:response "reason"])))
-      (is (str/includes? (get-in bad-res [:response "reason"]) "1-64")))))
+      (is (true? (hub-common/fx-reply ok-res "ok")))
+      (is (= "lumen" (hub-common/fx-reply ok-res "petname")))
+      (is (false? (hub-common/fx-reply bad-res "ok")))
+      (is (= "invalid-petname" (hub-common/fx-reply bad-res "error")))
+      (is (string? (hub-common/fx-reply bad-res "reason")))
+      (is (str/includes? (hub-common/fx-reply bad-res "reason") "1-64")))))
 
 ;; ---------------------------------------------------------------------------
 ;; S6.6 — One-command agent provisioning script exists and passes syntax check
@@ -236,7 +236,7 @@
                                                   "subnet_id" "chat/simon-nexus-axiom"
                                                   "text" "hello browser circle"}
                                                  (:privkey sender))
-          env (env2-h/upgrade-env (first (:net-envelopes bcast-res)) (:privkey sender))
+          env (env2-h/upgrade-env (first (hub-common/fx-envelopes bcast-res)) (:privkey sender))
           recv-res (hub-dispatch/handle-wire-payload (:state receiver)
                                                      (fressian/encode-wire env)
                                                      (:privkey receiver))]

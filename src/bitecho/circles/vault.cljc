@@ -708,9 +708,7 @@
                                :actor (or eff-holder holder-pk)
                                :op :vault-spend-dac-spend
                                :amount amt}
-                     :policy {:allow-issuer-equals-subject? (map? (:owner-multisig v))
-                              :ignore-not-before? true
-                              :current-epoch ep
+                     :policy {:current-epoch ep
                               :vault-balance (long (or (:balance v) 0))
                               :spent-by-epoch (or (:epoch-spent dac) {})
                               :rotation-registry rot}}))

@@ -1,39 +1,40 @@
 (ns bitecho.shell.light-node-test
   "Unit, integration, and E2E tests for the Bitecho light-node boundary shell."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.sealed :as sealed]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.light-node.runtime :as light-rt]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.agent-sim :as agent-sim]
-            [bitecho.shell.identity :as identity]
-            [bitecho.shell.light-node :as light-shell]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.mesh :as mesh]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [clojure.data.json :as json]
-            [clojure.java.io :as io]
-            [clojure.set :as set]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            [datachannel.api :as api]
-            [datachannel.core :as dc-core]
-            [datachannel.mdns :as mdns])
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.core.mesh :as core-mesh]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.key-provider :as kp]
+               [bitecho.crypto.sealed :as sealed]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.identity :as hub-identity]
+               [bitecho.hub.messaging :as hub-msg]
+               [bitecho.hub.ops :as hub-ops]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.light-node.args :as light-args]
+               [bitecho.light-node.cli :as cli]
+               [bitecho.light-node.conn :as conn-core]
+               [bitecho.light-node.runtime :as light-rt]
+               [bitecho.rpc.envelope-v2 :as env2]
+               [bitecho.shell.agent-sim :as agent-sim]
+               [bitecho.shell.identity :as identity]
+               [bitecho.shell.light-node :as light-shell]
+               [bitecho.shell.light-node-shared :as ln-shared]
+               [bitecho.shell.mesh :as mesh]
+               [bitecho.test-envelope-helpers :as env2-h]
+               [clojure.data.json :as json]
+               [clojure.java.io :as io]
+               [clojure.set :as set]
+               [clojure.string :as str]
+               [clojure.test :refer [deftest is testing]]
+               [clojure.test.check.clojure-test :refer [defspec]]
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]
+               [datachannel.api :as api]
+               [datachannel.core :as dc-core]
+               [datachannel.mdns :as mdns])
   (:import [java.io PrintWriter StringWriter]
            [java.net ServerSocket Socket]
            [java.nio.charset StandardCharsets]
@@ -345,19 +346,19 @@
                                                   {"cmd" "register-home-set" "price" 10}
                                                   (:privkey-bytes bob-id))]
           (reset! st-bob (:state hs-res))
-          (is (= true (get-in hs-res [:response "ok"])))
-          (doseq [env (:net-envelopes hs-res)]
+          (is (= true (hub-common/fx-reply hs-res "ok")))
+          (doseq [env (hub-common/fx-envelopes hs-res)]
             ((:send-fn bob-conn) env)))
 
         ;; 2. Alice creates channel offer to Bob
         (let [offer-res (hub-dispatch/handle-command @st-alice
                                                      {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                                      (:privkey-bytes alice-id))
-              session-id (get-in offer-res [:response "session_id"])]
+              session-id (hub-common/fx-reply offer-res "session_id")]
           (reset! st-alice (:state offer-res))
           (is (some? session-id))
           ;; Alice sends gossip envelope over WebRTC DataChannel to validator
-          (doseq [env (:net-envelopes offer-res)]
+          (doseq [env (hub-common/fx-envelopes offer-res)]
             ((:send-fn alice-conn) env))
 
           ;; Wait for Bob to receive offer, autonomous-accept, and send accept back
@@ -378,8 +379,8 @@
                                                       {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                                       (:privkey-bytes alice-id))]
             (reset! st-alice (:state send-res))
-            (is (= true (get-in send-res [:response "ok"])))
-            (doseq [env (:net-envelopes send-res)]
+            (is (= true (hub-common/fx-reply send-res "ok")))
+            (doseq [env (hub-common/fx-envelopes send-res)]
               ((:send-fn alice-conn) env))
 
             ;; Wait for Bob to receive the sealed message in inbox
@@ -390,7 +391,7 @@
 
             ;; Bob reads inbox
             (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
-                  messages (get-in inbox-res [:response "messages"])]
+                  messages (hub-common/fx-reply inbox-res "messages")]
               (reset! st-bob (:state inbox-res))
               (is (= 1 (count messages)))
               (is (= secret-msg (:text (first messages)))))))
@@ -472,19 +473,19 @@
                                                   {"cmd" "register-home-set" "price" 10}
                                                   (:privkey-bytes bob-id))]
           (reset! st-bob (:state hs-res))
-          (is (= true (get-in hs-res [:response "ok"])))
-          (doseq [env (:net-envelopes hs-res)]
+          (is (= true (hub-common/fx-reply hs-res "ok")))
+          (doseq [env (hub-common/fx-envelopes hs-res)]
             ((:send-fn bob-conn) env)))
 
         ;; 2. Alice creates channel offer to Bob
         (let [offer-res (hub-dispatch/handle-command @st-alice
                                                      {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                                      (:privkey-bytes alice-id))
-              session-id (get-in offer-res [:response "session_id"])]
+              session-id (hub-common/fx-reply offer-res "session_id")]
           (reset! st-alice (:state offer-res))
           (is (some? session-id))
           ;; Alice sends gossip envelope over TCP DataChannel to validator
-          (doseq [env (:net-envelopes offer-res)]
+          (doseq [env (hub-common/fx-envelopes offer-res)]
             ((:send-fn alice-conn) env))
 
           ;; Wait for Bob to receive offer, autonomous-accept, and send accept back
@@ -505,8 +506,8 @@
                                                       {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                                       (:privkey-bytes alice-id))]
             (reset! st-alice (:state send-res))
-            (is (= true (get-in send-res [:response "ok"])))
-            (doseq [env (:net-envelopes send-res)]
+            (is (= true (hub-common/fx-reply send-res "ok")))
+            (doseq [env (hub-common/fx-envelopes send-res)]
               ((:send-fn alice-conn) env))
 
             ;; Wait for Bob to receive the sealed message in inbox
@@ -517,7 +518,7 @@
 
             ;; Bob reads inbox
             (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
-                  messages (get-in inbox-res [:response "messages"])]
+                  messages (hub-common/fx-reply inbox-res "messages")]
               (reset! st-bob (:state inbox-res))
               (is (= 1 (count messages)))
               (is (= secret-msg (:text (first messages)))))))
@@ -643,17 +644,17 @@
                                             {"cmd" "register-home-set" "price" 10}
                                             (:privkey-bytes bob-id))]
     (reset! st-bob (:state hs-res))
-    (is (= true (get-in hs-res [:response "ok"])))
-    (doseq [env (:net-envelopes hs-res)]
+    (is (= true (hub-common/fx-reply hs-res "ok")))
+    (doseq [env (hub-common/fx-envelopes hs-res)]
       ((:send-fn bob-conn) env)))
 
   (let [offer-res (hub-dispatch/handle-command @st-alice
                                                {"cmd" "offer" "callee" (:pubkey-hex bob-id) "price" 10 "burn" 500}
                                                (:privkey-bytes alice-id))
-        session-id (get-in offer-res [:response "session_id"])]
+        session-id (hub-common/fx-reply offer-res "session_id")]
     (reset! st-alice (:state offer-res))
     (is (some? session-id))
-    (doseq [env (:net-envelopes offer-res)]
+    (doseq [env (hub-common/fx-envelopes offer-res)]
       ((:send-fn alice-conn) env))
 
     (let [deadline (+ (System/currentTimeMillis) 4000)]
@@ -669,8 +670,8 @@
                                                 {"cmd" "send" "session_id" session-id "text" secret-msg "burn" 500}
                                                 (:privkey-bytes alice-id))]
       (reset! st-alice (:state send-res))
-      (is (= true (get-in send-res [:response "ok"])))
-      (doseq [env (:net-envelopes send-res)]
+      (is (= true (hub-common/fx-reply send-res "ok")))
+      (doseq [env (hub-common/fx-envelopes send-res)]
         ((:send-fn alice-conn) env))
 
       (let [deadline (+ (System/currentTimeMillis) 4000)]
@@ -679,7 +680,7 @@
           (Thread/sleep 50)))
 
       (let [inbox-res (hub-dispatch/handle-command @st-bob {"cmd" "inbox"} (:privkey-bytes bob-id))
-            messages (get-in inbox-res [:response "messages"])]
+            messages (hub-common/fx-reply inbox-res "messages")]
         (reset! st-bob (:state inbox-res))
         (is (= 1 (count messages)))
         (is (= secret-msg (:text (first messages))))))))
@@ -1254,15 +1255,15 @@
       (try
         ;; 1. Valid explicit node ID succeeds
         (let [res-valid (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["node1"]} (:privkey-bytes id))]
-          (is (= true (get-in res-valid [:response "ok"])))
-          (is (= ["node1"] (get-in res-valid [:response "home_nodes"])))
-          (is (seq (:net-envelopes res-valid))))
+          (is (= true (hub-common/fx-reply res-valid "ok")))
+          (is (= ["node1"] (hub-common/fx-reply res-valid "home_nodes")))
+          (is (seq (hub-common/fx-envelopes res-valid))))
 
         ;; 2. Bogus node ID fails closed with "unknown-home-node" and [] envelopes
         (let [res-bogus (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["bogus-node-99"]} (:privkey-bytes id))]
-          (is (= false (get-in res-bogus [:response "ok"])))
-          (is (= "unknown-home-node" (get-in res-bogus [:response "error"])))
-          (is (= [] (:net-envelopes res-bogus))))
+          (is (= false (hub-common/fx-reply res-bogus "ok")))
+          (is (= "unknown-home-node" (hub-common/fx-reply res-bogus "error")))
+          (is (= [] (hub-common/fx-envelopes res-bogus))))
         (finally
           (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
                 (reverse (file-seq (io/file state-dir)))))))))
@@ -2080,15 +2081,15 @@
           res-empty (hub-dispatch/handle-command st-open {"cmd" "send" "session_id" sess-id "text" ""} (:private alice-kp))
           ;; 3. Valid "message" alias + "session-id" hyphen alias -> succeeds
           res-msg (hub-dispatch/handle-command st-open {"cmd" "send" "session-id" sess-id "message" "hello axiom"} (:private alice-kp))]
-      (is (false? (get-in res-missing [:response "ok"])))
-      (is (= "empty-payload" (get-in res-missing [:response "error"])))
-      (is (empty? (:net-envelopes res-missing)))
-      (is (false? (get-in res-empty [:response "ok"])))
-      (is (= "empty-payload" (get-in res-empty [:response "error"])))
-      (is (empty? (:net-envelopes res-empty)))
-      (is (true? (get-in res-msg [:response "ok"])))
-      (is (= 11 (get-in res-msg [:response "bytes_sent"])))
-      (is (= 1 (count (:net-envelopes res-msg)))))))
+      (is (false? (hub-common/fx-reply res-missing "ok")))
+      (is (= "empty-payload" (hub-common/fx-reply res-missing "error")))
+      (is (empty? (hub-common/fx-envelopes res-missing)))
+      (is (false? (hub-common/fx-reply res-empty "ok")))
+      (is (= "empty-payload" (hub-common/fx-reply res-empty "error")))
+      (is (empty? (hub-common/fx-envelopes res-empty)))
+      (is (true? (hub-common/fx-reply res-msg "ok")))
+      (is (= 11 (hub-common/fx-reply res-msg "bytes_sent")))
+      (is (= 1 (count (hub-common/fx-envelopes res-msg)))))))
 
 (deftest test-light-node-encode-or-send-failure-emits-counted-diagnose
   (testing "H-1/A-3: transition-conn tracks :encode-failed and :send-failed with counted :diagnose and :consecutive_send_failures"
@@ -2528,18 +2529,18 @@
                                                {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
                                                (:privkey-bytes id-a)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
-          sid (get-in off-res [:response "session_id"])
+          sid (hub-common/fx-reply off-res "session_id")
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
-                            (:net-envelopes off-res))
+                            (hub-common/fx-envelopes off-res))
           b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid}
                                                  (:privkey-bytes id-b)
                                                  (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
-                            (:net-envelopes b-acc-res))
+                            (hub-common/fx-envelopes b-acc-res))
           state-a-open a-acc-res
           state-atom-a (atom state-a-open)
           state-atom-b (atom state-b-open)
@@ -2584,11 +2585,11 @@
                                                       {"cmd" "send" "session_id" sid "text" "direct zero burn payload"}
                                                       (:privkey-bytes id-b)
                                                       (env2-h/v2-cmd-opts (:privkey-bytes id-b)))]
-            (is (= 0 (get-in send-res [:response "burn"])) "Send burned 0 ECH")
-            (is (true? (get-in send-res [:response "p2p"])) "Send flagged as direct p2p")
-            (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes send-res)) :p2p-direct?)) "Envelope flagged :p2p-direct?")
+            (is (= 0 (hub-common/fx-reply send-res "burn")) "Send burned 0 ECH")
+            (is (true? (hub-common/fx-reply send-res "p2p")) "Send flagged as direct p2p")
+            (is (true? (hub-dispatch/env-routing-hint (first (hub-common/fx-envelopes send-res)) :p2p-direct?)) "Envelope flagged :p2p-direct?")
             (reset! state-atom-b (:state send-res))
-            (ln-shared/route-net-envelope! (first (:net-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (hub-common/fx-envelopes send-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:inbox @state-atom-a)))
@@ -2600,10 +2601,10 @@
                                                        {"cmd" "broadcast" "text" "mesh broadcast zero burn"}
                                                        (:privkey-bytes id-b)
                                                        (env2-h/v2-cmd-opts (:privkey-bytes id-b)))]
-            (is (true? (get-in bcast-res [:response "zero_burn"])) "Broadcast flagged zero_burn")
-            (is (true? (hub-dispatch/env-routing-hint (first (:net-envelopes bcast-res)) :p2p-broadcast?)) "Envelope flagged :p2p-broadcast?")
+            (is (true? (hub-common/fx-reply bcast-res "zero_burn")) "Broadcast flagged zero_burn")
+            (is (true? (hub-dispatch/env-routing-hint (first (hub-common/fx-envelopes bcast-res)) :p2p-broadcast?)) "Envelope flagged :p2p-broadcast?")
             (reset! state-atom-b (:state bcast-res))
-            (ln-shared/route-net-envelope! (first (:net-envelopes bcast-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
+            (ln-shared/route-net-envelope! (first (hub-common/fx-envelopes bcast-res)) nil p2p-peers-b ingress-peers-b state-atom-b (:privkey-bytes id-b))
             (let [deadline (+ (System/currentTimeMillis) 3000)]
               (while (and (< (System/currentTimeMillis) deadline)
                           (empty? (:broadcast-inbox @state-atom-a)))
@@ -2633,18 +2634,18 @@
                                                {"cmd" "offer" "callee" (:pubkey-hex id-b) "price" 0 "burn" 0}
                                                (:privkey-bytes id-a)
                                                (env2-h/v2-cmd-opts (:privkey-bytes id-a)))
-          sid (get-in off-res [:response "session_id"])
+          sid (hub-common/fx-reply off-res "session_id")
           state-a-off (:state off-res)
           b-off-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-b))))
                             init-b
-                            (:net-envelopes off-res))
+                            (hub-common/fx-envelopes off-res))
           b-acc-res (hub-dispatch/handle-command b-off-res {"cmd" "accept" "session_id" sid}
                                                  (:privkey-bytes id-b)
                                                  (env2-h/v2-cmd-opts (:privkey-bytes id-b)))
           state-b-open (:state b-acc-res)
           a-acc-res (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:privkey-bytes id-a))))
                             state-a-off
-                            (:net-envelopes b-acc-res))
+                            (hub-common/fx-envelopes b-acc-res))
           state-a-open a-acc-res
           state-atom-a (atom state-a-open)
           state-atom-b (atom state-b-open)
@@ -2683,7 +2684,7 @@
                                                    (env2-h/v2-cmd-opts (:privkey-bytes id-a)))]
           (reset! state-atom-a (:state p2p-off))
           ;; Feed A's offer envelope to Node B
-          (doseq [env (:net-envelopes p2p-off)]
+          (doseq [env (hub-common/fx-envelopes p2p-off)]
             (let [res (hub-dispatch/handle-wire-payload @state-atom-b env (:privkey-bytes id-b))]
               (reset! state-atom-b (:state res))))
           (is (= :offer-received (get-in @state-atom-b [:sessions sid :p2p :phase])) "Node B received P2P offer")
@@ -2867,10 +2868,10 @@
             (is (str/starts-with? (str (:principal-id id1)) "echp1"))
             (is (= "mldsa65" (:sig-alg id1)))
             (is (= (:principal-id id1) (:principal-id id2)))
-            (is (true? (get-in rot-res [:response "ok"])))
-            (is (true? (get-in rot-res [:response "already_rotated"])))
-            (is (false? (get-in rot-res [:response "resubmitted"])))
-            (is (= (:principal-id id1) (get-in rot-res [:response "principal_id"]))))
+            (is (true? (hub-common/fx-reply rot-res "ok")))
+            (is (true? (hub-common/fx-reply rot-res "already_rotated")))
+            (is (false? (hub-common/fx-reply rot-res "resubmitted")))
+            (is (= (:principal-id id1) (hub-common/fx-reply rot-res "principal_id"))))
           (finally
             (delete-tree! tmp-dir)))))
 
@@ -2898,11 +2899,11 @@
                 reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
                 live-pqc (light-rt/identity->pqc-cmd-opts loaded)]
             (is (nil? (:principal-id loaded)))
-            (is (false? (get-in missing-pw [:response "ok"])))
-            (is (false? (get-in wrong-pw [:response "ok"])))
-            (is (true? (get-in rot-res [:response "ok"])))
-            (is (false? (boolean (get-in rot-res [:response "already_rotated"]))))
-            (is (= (get-in rot-res [:response "principal_id"]) (:principal-id reloaded)))
+            (is (false? (hub-common/fx-reply missing-pw "ok")))
+            (is (false? (hub-common/fx-reply wrong-pw "ok")))
+            (is (true? (hub-common/fx-reply rot-res "ok")))
+            (is (false? (boolean (hub-common/fx-reply rot-res "already_rotated"))))
+            (is (= (hub-common/fx-reply rot-res "principal_id") (:principal-id reloaded)))
             (is (= (:principal-id reloaded) (:principal-id live-pqc)))
             (is (some? (:mldsa65-privkey-bytes live-pqc))))
           (finally

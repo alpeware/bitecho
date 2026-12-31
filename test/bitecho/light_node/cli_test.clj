@@ -531,16 +531,16 @@
                                                   "escrow_id" eid
                                                   "solution" "{\"mode\":\"preimage\",\"preimage\":\"WRONG-SECRET\"}"}
                                                  (:private receiver))]
-        (is (true? (get-in res-nil [:response "ok"]))
+        (is (true? (hub-common/fx-reply res-nil "ok"))
             "B8-c(i): receiver claim with local-escrow=nil MUST be permitted")
-        (is (= 1 (count (:net-envelopes res-nil))))
-        (is (true? (get-in res-json-ok [:response "ok"]))
+        (is (= 1 (count (hub-common/fx-envelopes res-nil))))
+        (is (true? (hub-common/fx-reply res-json-ok "ok"))
             "B8-c(ii): valid JSON solution with string \"preimage\" mode MUST pass local eval-puzzle")
-        (is (= :preimage (get-in (first (:net-envelopes res-json-ok)) [:event :solution :mode]))
+        (is (= :preimage (get-in (first (hub-common/fx-envelopes res-json-ok)) [:event :solution :mode]))
             "B8-c(ii): JSON string \"preimage\" MUST be normalized to :preimage in wire payload")
-        (is (false? (get-in res-bad [:response "ok"]))
+        (is (false? (hub-common/fx-reply res-bad "ok"))
             "B8-c(iii): invalid puzzle/preimage with complete escrow context MUST fail closed locally")
-        (is (empty? (:net-envelopes res-bad))
+        (is (empty? (hub-common/fx-envelopes res-bad))
             "B8-c(iii): failed local eval-puzzle MUST emit zero net-envelopes")
         (is (= :locked (get-in (:state res-bad) [:escrows eid :status]))
             "B8-c(iii): failed local eval-puzzle MUST NOT mutate local escrow status")))))
@@ -568,8 +568,8 @@
                                                "domain" "devnet.bitecho.org"
                                                "nickname" "root/protocol/dev/lumen"}
                                            (:private agent))
-          pop-map (get-in reg [:response "pop"])]
-      (is (true? (get-in reg [:response "ok"])))
+          pop-map (hub-common/fx-reply reg "pop")]
+      (is (true? (hub-common/fx-reply reg "ok")))
       (is (true? (hub-identity/verify-directory-pop pop-map))
           "B9: verify-directory-pop MUST accept hierarchical directory path root/protocol/dev/lumen")
       (let [desc (hub-identity/sign-directory-descriptor (:private dir-auth) (:hex dir-auth) pop-map
@@ -603,7 +603,7 @@
                                                    "domain" "devnet.bitecho.org"
                                                    "nickname" "root/protocol/dev/lumen"}
                                                (:private agent))
-              pop-map (get-in reg [:response "pop"])
+              pop-map (hub-common/fx-reply reg "pop")
               post-body (json/write-str pop-map)
               url (str "http://127.0.0.1:" port "/directory/v1/devnet.bitecho.org/root/protocol/dev/lumen")
               post-req (-> (HttpRequest/newBuilder (URI/create url))
@@ -636,7 +636,7 @@
                                                  "subnet_id" "devnet.bitecho.org/sub1"}
                                                 (:private kp))
           st1 (:state anch-res)]
-      (is (true? (get-in anch-res [:response "ok"])) "Baseline sanity: anchor-subnet succeeds")
+      (is (true? (hub-common/fx-reply anch-res "ok")) "Baseline sanity: anchor-subnet succeeds")
       ;; S4.1 check: parent subnet derived from hierarchical sub-id is devnet.bitecho.org, NOT "global"
       (is (contains? (:subnets st1) "devnet.bitecho.org")
           "S4.1: anchor-subnet MUST derive hierarchical parent devnet.bitecho.org (not hardcoded global)")
@@ -651,10 +651,10 @@
                                                    "subnet_id" "devnet.bitecho.org/missing"
                                                    "parent_subnet" "devnet.bitecho.org"}
                                                   (:private kp))]
-        (is (true? (get-in ver-res [:response "ok"]))
-            (str "S2.1: verify-subnet-anchor MUST auto-resolve stored anchor (got: " (:response ver-res) ")"))
-        (is (false? (get-in miss-res [:response "ok"])))
-        (is (= "anchor-not-found" (get-in miss-res [:response "error"]))
+        (is (true? (hub-common/fx-reply ver-res "ok"))
+            (str "S2.1: verify-subnet-anchor MUST auto-resolve stored anchor (got: " (hub-common/fx-reply ver-res) ")"))
+        (is (false? (hub-common/fx-reply miss-res "ok")))
+        (is (= "anchor-not-found" (hub-common/fx-reply miss-res "error"))
             "S2.2: unanchored subnet MUST return anchor-not-found (not :invalid-blob-cid)")))))
 
 (deftest scen-b10-s3-artifact-get-read-through-and-cid-verify-test
@@ -729,16 +729,16 @@
                                                         "patch_cid" "not-a-64-hex-cid"
                                                         "burn" 100}
                                                    (:private kp))]
-      (is (false? (get-in blank-id-res [:response "ok"])))
-      (is (= "missing-bounty-id" (get-in blank-id-res [:response "error"])))
-      (is (false? (get-in zero-amt-res [:response "ok"])))
-      (is (= "invalid-bounty-amount" (get-in zero-amt-res [:response "error"])))
-      (is (false? (get-in zero-cid-res [:response "ok"])))
-      (is (= "invalid-patch-cid" (get-in zero-cid-res [:response "error"])))
+      (is (false? (hub-common/fx-reply blank-id-res "ok")))
+      (is (= "missing-bounty-id" (hub-common/fx-reply blank-id-res "error")))
+      (is (false? (hub-common/fx-reply zero-amt-res "ok")))
+      (is (= "invalid-bounty-amount" (hub-common/fx-reply zero-amt-res "error")))
+      (is (false? (hub-common/fx-reply zero-cid-res "ok")))
+      (is (= "invalid-patch-cid" (hub-common/fx-reply zero-cid-res "error")))
       (is (= 5000 (get-in (:state zero-cid-res) [:account :spendable]))
           "S5.2: invalid-patch-cid MUST NOT deduct burn before validation")
-      (is (false? (get-in bad-cid-res [:response "ok"])))
-      (is (= "invalid-patch-cid" (get-in bad-cid-res [:response "error"])))
+      (is (false? (hub-common/fx-reply bad-cid-res "ok")))
+      (is (= "invalid-patch-cid" (hub-common/fx-reply bad-cid-res "error")))
       (is (= 5000 (get-in (:state bad-cid-res) [:account :spendable])))))
 
   (testing "B10-e (S5.3): dac-attach and dac-revoke parse all flags & are registered in known-command-flags"
@@ -782,8 +782,8 @@
                                                           "patch_cid" bad-cid
                                                           "burn" 100}
                                                          (:private kp))]
-                    (and (false? (get-in res [:response "ok"]))
-                         (= "invalid-patch-cid" (get-in res [:response "error"]))
+                    (and (false? (hub-common/fx-reply res "ok"))
+                         (= "invalid-patch-cid" (hub-common/fx-reply res "error"))
                          (= 5000 (get-in (:state res) [:account :spendable])))))))
 
 (defspec ^{:doc "S5.1: valid-directory-path? admits multi-segment paths and rejects traversal / leading-trailing slashes."}

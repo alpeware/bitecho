@@ -1,17 +1,18 @@
 (ns bitecho.browser-webcrypto-restore-test
-  (:require [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
-            [clojure.string :as str]
-            #?(:cljs [cljs.test :refer [deftest is testing async]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:cljs [bitecho.basalt.core :as basalt])
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.crypto :as crypto])
-            #?(:cljs [bitecho.crypto.key-provider :as kp])
-            #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [goog.object :as gobj])))
+  (:require    [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
+               [clojure.string :as str]
+               #?(:cljs [cljs.test :refer [deftest is testing async]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]
+               #?(:cljs [bitecho.basalt.core :as basalt])
+               #?(:cljs [bitecho.browser-main :as browser-main])
+               #?(:cljs [bitecho.crypto :as crypto])
+               #?(:cljs [bitecho.crypto.key-provider :as kp])
+               #?(:cljs [bitecho.fressian :as fressian])
+               #?(:cljs [goog.object :as gobj])))
 
 (defspec ^{:doc "Invoking signing verbs with nil privkey-bytes fails closed with keystore-locked + accurate tier & hint (incl. string tier coercion)"}
   prop-nil-privkey-surfaces-accurate-tier-and-hint-test
@@ -24,7 +25,7 @@
                    tier (gen/elements tiers)]
                   (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
                         out (hub-dispatch/handle-command st {"cmd" verb} nil)
-                        resp (:response out)
+                        resp (hub-common/fx-reply out)
                         diag (first (:effects out))
                         exp-tier-str (if (keyword? tier) (name tier) tier)]
                     (and (false? (get resp "ok"))
@@ -152,8 +153,8 @@
                                                                           "amount" 100}
                                                                          restored-priv)]
                                  (is (some? restored-priv))
-                                 (is (true? (get-in tx-res [:response "ok"])) (pr-str (:response tx-res)))
-                                 (is (pos? (count (:net-envelopes tx-res)))))
+                                 (is (true? (hub-common/fx-reply tx-res "ok")) (pr-str (hub-common/fx-reply tx-res)))
+                                 (is (pos? (count (hub-common/fx-envelopes tx-res)))))
                              ;; Mismatched pubkey fails closed with counted diagnostic
                                (browser-main/restore-webcrypto-key-provider-from-idb! na-mismatch)))
                       (.then (fn [res-mis]

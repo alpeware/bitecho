@@ -301,14 +301,14 @@
                                                   :signature "00"
                                                   :now-ms now-ms})]
       (is (true? (:ok? r-v2)) (pr-str r-v2))
-      (is (= 1 (get-in r-v2 [:response "pruned"])))
+      (is (= 1 (hub-common/fx-reply r-v2 "pruned")))
       (is (zero? (long (or (get-in r-v2 [:state :diagnostics :legacy-wallclock-poll-auth]) 0))))
       (is (false? (:ok? r-rep)))
       (is (= :poll-replay-rejected (:error r-rep)))
-      (is (true? (get-in r-rep [:response "auth_v2"])))
+      (is (true? (hub-common/fx-reply r-rep "auth_v2")))
       (is (false? (:ok? r-cold)))
       (is (= :poll-epoch-unsynced (:error r-cold)))
-      (is (true? (get-in r-cold [:response "auth_v2"])))
+      (is (true? (hub-common/fx-reply r-cold "auth_v2")))
       (is (= 1 (get-in r-cold [:state :diagnostics :epoch-unsynced])))
       (is (false? (:ok? r-v1)) (pr-str r-v1))
       (is (= :legacy-wallclock-auth-retired (:error r-v1)))
@@ -421,9 +421,9 @@
       (let [r-send (hub-dispatch/handle-command st3
                                                 {"cmd" "send" "session_id" sid "text" "hello zero-burn"}
                                                 (:private-key alice-kp))]
-        (is (true? (get-in r-send [:response "ok"])))
-        (is (= 0 (long (or (get-in r-send [:response "burn"]) -1))))
-        (is (true? (:p2p-direct? (first (:net-envelopes r-send)))))))))
+        (is (true? (hub-common/fx-reply r-send "ok")))
+        (is (= 0 (long (or (hub-common/fx-reply r-send "burn") -1))))
+        (is (true? (:p2p-direct? (first (hub-common/fx-envelopes r-send)))))))))
 
 (deftest test-empty-candidates-answer-preserves-open-even-if-force-redial-and-nonempty-disconnected-still-dials
   (testing "Defense-in-depth: empty-candidates :p2p-answer preserves open leg even if :force-redial? is true; non-empty on disconnected leg still dials"
@@ -469,7 +469,7 @@
                                                      sid true {:transport "webrtc" :generation 2})
                                                     (:private-key alice-kp))
           st1 (:state r-stale-conn)]
-      (is (true? (get-in r-stale-conn [:response "ignored_stale"])))
+      (is (true? (hub-common/fx-reply r-stale-conn "ignored_stale")))
       (is (false? (get-in st1 [:sessions sid :p2p :connected?])))
       (is (true? (get-in st1 [:sessions sid :p2p :force-redial?])))
       (is (= 1 (long (or (get-in st1 [:diagnostics :ignored-stale]) 0))))
@@ -485,7 +485,7 @@
                                                       (:private-key alice-kp))]
         (is (true? (get-in st2 [:sessions sid :p2p :connected?])))
         (is (false? (get-in st2 [:sessions sid :p2p :force-redial?])))
-        (is (true? (get-in r-stale-disc [:response "ignored_stale"])))
+        (is (true? (hub-common/fx-reply r-stale-disc "ignored_stale")))
         (is (true? (get-in r-stale-disc [:state :sessions sid :p2p :connected?])))
         (is (nil? (:p2p-close-peer r-stale-disc)))
         (is (= 2 (long (or (get-in r-stale-disc [:state :diagnostics :ignored-stale]) 0))))
@@ -2022,12 +2022,12 @@
                                                         "transport" eff-tr}
                                                        (:private self-kp))
                       st1 (:state res)
-                      evt (first (:stdout-events res))
+                      evt (first (hub-common/fx-stdout-events res))
                       rendered-from-sess (status-core/render-status st1 {})
                       rendered-from-rctx (status-core/render-status st0 {:p2p-open-peers [peer-pk]})]
                   (and (= (name tr-kw) eff-tr)
-                       (true? (get-in res [:response "ok"]))
-                       (= (name tr-kw) (get-in res [:response "transport"]))
+                       (true? (hub-common/fx-reply res "ok"))
+                       (= (name tr-kw) (hub-common/fx-reply res "transport"))
                        (= (name tr-kw) (get evt "transport"))
                        (= (name tr-kw) (get-in st1 [:sessions sid :p2p :transport]))
                        (= 1 (get-in rendered-from-sess ["peers" "open_count"]))
@@ -2053,9 +2053,9 @@
                                                         "text" (str "hello-" msg-num)
                                                         "live_p2p_peers" {peer-pk {:transport tr-str}}}
                                                        (:private self-kp))
-                      env (first (:net-envelopes res))
+                      env (first (hub-common/fx-envelopes res))
                       intent (:fanout-intent res)]
-                  (and (true? (get-in res [:response "ok"]))
+                  (and (true? (hub-common/fx-reply res "ok"))
                        (true? (:p2p-direct? env))
                        (zero? (long (:burn intent -1)))
                        (true? (:p2p-open? intent))
@@ -2087,10 +2087,10 @@
                                                             "transport" "https"
                                                             "candidates" [new-cand]}
                                                            (:private peer-kp))
-                      ans-env (env2-h/upgrade-env (first (:net-envelopes ans-cmd)) (:private peer-kp))
+                      ans-env (env2-h/upgrade-env (first (hub-common/fx-envelopes ans-cmd)) (:private peer-kp))
                       ans-res (hub-dispatch/handle-wire-payload st1 ans-env (:private self-kp))
                       dial-info (:p2p-dial ans-res)]
-                  (and (true? (get-in offer-res [:response "ok"]))
+                  (and (true? (hub-common/fx-reply offer-res "ok"))
                        (true? (get-in st1 [:sessions sid :p2p :force-redial?]))
                        (false? (get-in st1 [:sessions sid :p2p :connected?]))
                        (some? dial-info)
@@ -2152,10 +2152,10 @@
                 (let [req (stun/encode-binding-request tx-id)
                       handled (stun/handle-stun-binding-request req {:ip ip :port port})
                       decoded (when (:ok? handled)
-                                (stun/decode-binding-response (:response handled) tx-id))
+                                (stun/decode-binding-response (hub-common/fx-reply handled) tx-id))
                       same-tx? (= (stun/bytes->vec tx-id) (stun/bytes->vec tx-id-other))
                       mismatch (when (and (:ok? handled) (not same-tx?))
-                                 (stun/decode-binding-response (:response handled) tx-id-other))]
+                                 (stun/decode-binding-response (hub-common/fx-reply handled) tx-id-other))]
                   (and (= 20 (count (stun/bytes->vec req)))
                        (true? (stun/stun-binding-request? req))
                        (true? (:ok? handled))
@@ -2219,7 +2219,7 @@
                    :cljs (js/Uint8Array. #js [1 2 3 4 5 6 7 8 9 10 11 12]))
           req (stun/encode-binding-request tx-id)
           handled (stun/handle-stun-binding-request req {:ip "2001:db8::1" :port 44123})
-          decoded (stun/decode-binding-response (:response handled) tx-id)]
+          decoded (stun/decode-binding-response (hub-common/fx-reply handled) tx-id)]
       (is (true? (:ok? handled)))
       (is (= :ipv6 (:family handled)))
       (is (true? (:ok? decoded)))

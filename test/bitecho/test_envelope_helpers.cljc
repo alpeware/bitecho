@@ -20,8 +20,6 @@
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.schema :as schema]))
 
-(declare native->compat)
-
 (defonce ^:private signer-cache (atom {}))
 
 (defn signer-for-key
@@ -270,13 +268,12 @@
                                             :epoch 10
                                             :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (native->compat
-             (hub-msg/prepare-broadcast st0
-                                        {"subnet_id" subnet-id
-                                         "text" text
-                                         "burn" burn-amt}
-                                        (:privkey-bytes sender-id)))
-        env0 (first (:net-envelopes res))
+        [_ fx] (hub-msg/prepare-broadcast st0
+                                          {"subnet_id" subnet-id
+                                           "text" text
+                                           "burn" burn-amt}
+                                          (:privkey-bytes sender-id))
+        env0 (first (hub-common/fx-envelopes fx))
         inner (assoc (fressian/decode-wire (get-in env0 [:event :message :payload]))
                      :sender (:principal-id sender-id)
                      :from (:principal-id sender-id))
@@ -341,25 +338,6 @@
      :public (:public kp)
      :private (:private kp)
      :pub-hex (fressian/bytes->hex (:public kp))}))
-
-(defn native->compat
-  "Projects a native `[state fx]` hub result onto `{:state :response :net-envelopes :stdout-events :effects}`
-   (plus canonical extra projections via `hub-common/native->compat`)."
-  [res]
-  (let [c (hub-common/native->compat res)
-        resp (:response c)]
-    (cond-> c
-      (and (map? resp) (not (contains? c :ok?)) (or (contains? resp "ok") (contains? resp "pending")))
-      (assoc :ok? (or (true? (get resp "ok")) (true? (get resp "pending"))))
-      (and (map? resp) (contains? resp "count") (not (contains? c :count)))
-      (assoc :count (long (get resp "count")))
-      (and (map? resp) (contains? resp "paused") (not (contains? c :paused?)))
-      (assoc :paused? (boolean (get resp "paused")))
-      (and (map? resp) (contains? resp "gap_detected") (not (contains? c :gap-detected?)))
-      (assoc :gap-detected? (boolean (get resp "gap_detected"))
-             :missed-slots (long (or (get resp "missed_slots") 0)))
-      (and (map? resp) (contains? resp "delivered_count") (not (contains? c :delivered-count)))
-      (assoc :delivered-count (long (get resp "delivered_count"))))))
 
 (defn admit-dl-pipeline
   "Test helper: admits a native `:datalog-query` call on `rpc/pipeline` and acks its `:reserve` WAL write."

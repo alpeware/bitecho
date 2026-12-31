@@ -16,6 +16,7 @@
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
@@ -207,9 +208,9 @@
                           (true? (:ok? h-adv))
                           (= high-seq (:pointer/seq (record/state-resolve-pointer (:state h-adv) sub path)))
                           (= high-seq (record/state-min-seq (:state h-adv) sub path))
-                          (= high-seq (get-in list-after [:response "artifacts" 0 "seq"]))
-                          (= high-seq (get-in get-after [:response "seq"]))
-                          (= (str "{:seq " high-seq "}") (get-in get-after [:response "text"]))))))))
+                          (= high-seq (get-in (hub-common/fx-reply list-after) ["artifacts" 0 "seq"]))
+                          (= high-seq (hub-common/fx-reply get-after "seq"))
+                          (= (str "{:seq " high-seq "}") (hub-common/fx-reply get-after "text"))))))))
 
 ;; =============================================================================
 ;; 4. `S-STORAGE-SYNC`: Daemon Serve-Line, Tier-2 Cache Eviction & Ctl `--sync`

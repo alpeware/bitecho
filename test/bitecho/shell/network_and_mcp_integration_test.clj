@@ -327,20 +327,20 @@
                      nexus-st0
                      (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
                      (env2-h/kp->sk nexus-kp))
-            sid (get-in off-res [:response "session_id"])
+            sid (hub-common/fx-reply off-res "session_id")
             nexus-st1 (:state off-res)
             ;; Deliver offer to Axiom over :mesh (autonomous auto-accept)
             ax-wire-res (reduce (fn [{:keys [state net-envelopes]} env]
                                   (let [r (hub-dispatch/handle-wire-payload state env (env2-h/kp->sk axiom-kp))]
                                     {:state (:state r)
-                                     :net-envelopes (into net-envelopes (:net-envelopes r))}))
+                                     :net-envelopes (into net-envelopes (hub-common/fx-envelopes r))}))
                                 {:state axiom-st0 :net-envelopes []}
-                                (:net-envelopes off-res))
+                                (hub-common/fx-envelopes off-res))
             ax-off (:state ax-wire-res)
             ;; Deliver Axiom's accept back to Nexus
             nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk nexus-kp))))
                               nexus-st1
-                              (:net-envelopes ax-wire-res))]
+                              (hub-common/fx-envelopes ax-wire-res))]
         (is (string? sid))
         (is (= "open" (get-in ax-off [:sessions sid :state])))
         (is (= "open" (get-in nexus-st2 [:sessions sid :state])))
@@ -354,7 +354,7 @@
                        (:state p2p-udp)
                        (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
                        (env2-h/kp->sk nexus-kp))
-              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (:net-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
+              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (hub-common/fx-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :connect (TCP proxy tunnel)
               p2p-connect (hub-dispatch/handle-command
                            (:state msg-udp)
@@ -364,7 +364,7 @@
                            (:state p2p-connect)
                            (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
                            (env2-h/kp->sk nexus-kp))
-              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (:net-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
+              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (hub-common/fx-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :http-relay (https shared relay on ns1)
               p2p-relay (hub-dispatch/handle-command
                          (:state msg-connect)
@@ -374,24 +374,24 @@
                          (:state p2p-relay)
                          (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
                          (env2-h/kp->sk nexus-kp))
-              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (:net-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
+              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (hub-common/fx-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
               ;; Leg 5 (:offline air-gapped shuttle): Lumen broadcasts via offline export/import
               lumen-bcast (hub-dispatch/handle-command
                            lumen-st0
                            (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
                            (env2-h/kp->sk lumen-kp))
-              shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (:net-envelopes lumen-bcast))))
+              shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (hub-common/fx-envelopes lumen-bcast))))
               ax-after-shuttle (:state (hub-dispatch/handle-command
                                         ax-after-relay
                                         (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
                                         (env2-h/kp->sk axiom-kp)))
-              ax-inbox (:response (hub-dispatch/handle-command
-                                   ax-after-shuttle
-                                   (cli/build-cmd-map "inbox" ["--peek"])
-                                   (env2-h/kp->sk axiom-kp)))
+              ax-inbox (hub-common/fx-reply (hub-dispatch/handle-command
+                                             ax-after-shuttle
+                                             (cli/build-cmd-map "inbox" ["--peek"])
+                                             (env2-h/kp->sk axiom-kp)))
               sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
               bcast-msgs (get ax-inbox "broadcasts")]
-          (is (= 0 (get-in msg-udp [:response "burn"])) "Direct P2P leg uses 0-burn routing")
+          (is (= 0 (hub-common/fx-reply msg-udp "burn")) "Direct P2P leg uses 0-burn routing")
           (is (= 3 (count sealed-msgs)))
           (is (= ["msg-over-udp-leg" "msg-over-connect-leg" "msg-over-http-relay-leg"]
                  (mapv #(or (:text %) (get % "text")) sealed-msgs)))
@@ -424,7 +424,7 @@
                                                 "--seq" "1"
                                                 "--burn" "250"])
               put-res (hub-dispatch/handle-command nexus-st0 put-cmd (env2-h/kp->sk nexus-kp))
-              sync-env (first (:net-envelopes put-res))
+              sync-env (first (hub-common/fx-envelopes put-res))
               nexus-st1 (:state put-res)
               ;; Axiom ingests `:sync-pointer`
               ax-ing1 (hub-dispatch/handle-wire-payload axiom-st0 sync-env (env2-h/kp->sk axiom-kp))
@@ -433,16 +433,16 @@
                       axiom-st1
                       (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "web/SKILL.md"])
                       (env2-h/kp->sk axiom-kp))]
-          (is (true? (get-in put-res [:response "ok"])))
-          (is (= 250 (get-in put-res [:response "burn"])))
+          (is (true? (hub-common/fx-reply put-res "ok")))
+          (is (= 250 (hub-common/fx-reply put-res "burn")))
           (is (= 4750 (get-in nexus-st1 [:account :spendable])) "F-U2: put --burn 250 deducts 250 ECH")
           (is (= "*" (:subnet-id sync-env)) "F-U2: paid pointer write sets outer-subnet = '*'")
           (is (contains? #{:sync-pointer :artifact-replicate} (:bitecho/type sync-env)))
-          (is (true? (get-in ax-get [:response "ok"])))
-          (is (= "# Unified Skill v0.23.9\n" (get-in ax-get [:response "text"])))
+          (is (true? (hub-common/fx-reply ax-get "ok")))
+          (is (= "# Unified Skill v0.23.9\n" (hub-common/fx-reply ax-get "text")))
           ;; Unified `:pointers` and `:blobs` projection maintained
           (is (some? (get-in axiom-st1 [:pointers [subnet "web/SKILL.md"]])))
-          (is (some? (get-in axiom-st1 [:blobs (get-in put-res [:response "cid"])])))
+          (is (some? (get-in axiom-st1 [:blobs (hub-common/fx-reply put-res "cid")])))
 
           ;; 2. Legacy v0.23.8 `:artifact-replicate`, `:storage-replicate`, and `:capability-replicate` frames
           ;;    are seamlessly ingested by v0.23.9 nodes
@@ -474,15 +474,15 @@
                          axiom-st2
                          (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
                          (env2-h/kp->sk axiom-kp))]
-            (is (true? (get-in ax-get2 [:response "ok"])))
-            (is (= "legacy-v0238-artifact" (get-in ax-get2 [:response "text"])))
+            (is (true? (hub-common/fx-reply ax-get2 "ok")))
+            (is (= "legacy-v0238-artifact" (hub-common/fx-reply ax-get2 "text")))
             (is (some? (get-in axiom-st2 [:pointers [subnet "blog/v0238.md"]]))))
 
           ;; 3. F-U5: Loading a v0.23.8 state.fressian automatically creates state.fressian.v0238.bak
           ;;    and migrates legacy stores into unified `:pointers` and `:blobs`
           (let [legacy-state (-> (dissoc axiom-st1 :pointers :blobs :state-schema-version)
-                                 (assoc :artifact-pointers {[subnet "web/SKILL.md"] (get-in put-res [:response "pointer"])}
-                                        :artifact-blobs {(get-in put-res [:response "cid"]) (get-in put-res [:response "blob"])}))
+                                 (assoc :artifact-pointers {[subnet "web/SKILL.md"] (hub-common/fx-reply put-res "pointer")}
+                                        :artifact-blobs {(hub-common/fx-reply put-res "cid") (hub-common/fx-reply put-res "blob")}))
                 state-file (io/file tmp-dir "state.fressian")
                 bak-file (io/file tmp-dir "state.fressian.v0238.bak")]
             (light-shell/save-light-state! state-file legacy-state)
@@ -491,7 +491,7 @@
             (let [loaded (light-shell/load-light-state! state-file)]
               (is (.exists bak-file) "F-U5: load-light-state! must create state.fressian.v0238.bak when migrating v0.23.8 state")
               (is (some? (get-in loaded [:pointers [subnet "web/SKILL.md"]])))
-              (is (some? (get-in loaded [:blobs (get-in put-res [:response "cid"])]))))))
+              (is (some? (get-in loaded [:blobs (hub-common/fx-reply put-res "cid")]))))))
         (finally
           (env2-h/delete-dir-recursively! tmp-dir))))))
 
@@ -617,11 +617,11 @@
               status-cmd (cli/build-cmd-map "get" ["--subnet-id" "bitecho.org/dev"
                                                    "--bip-id" "BIP-005"])
               status-res (hub-dispatch/handle-command st4 status-cmd (env2-h/kp->sk nexus-kp))]
-          (is (true? (get-in sub-res [:response "ok"])))
-          (is (= 500 (get-in sub-res [:response "burn"])))
-          (is (= "*" (:subnet-id (first (:net-envelopes sub-res)))) "F-U2: paid BIP submit sets outer-subnet = '*'")
-          (is (true? (get-in c3-res [:response "ratified"])))
-          (is (true? (get-in status-res [:response "ratified"])))
+          (is (true? (hub-common/fx-reply sub-res "ok")))
+          (is (= 500 (hub-common/fx-reply sub-res "burn")))
+          (is (= "*" (:subnet-id (first (hub-common/fx-envelopes sub-res)))) "F-U2: paid BIP submit sets outer-subnet = '*'")
+          (is (true? (hub-common/fx-reply c3-res "ratified")))
+          (is (true? (hub-common/fx-reply status-res "ratified")))
           (is (= 8000 (get-in st4 [:account :spendable])) "4 commands x 500 burn = 2000 ECH deducted"))
 
         ;; 3. F-D31-BUG-3: `infra/merge-upgraded-policy` merges newly added `:subnet/path-acl` rules
@@ -712,7 +712,7 @@
                      sender-st
                      {"cmd" "broadcast" "subnet_id" "chat/private-room" "text" "unsubscribed broadcast"}
                      (env2-h/kp->sk sender-kp))
-          bcast-env (first (:net-envelopes bcast-res))
+          bcast-env (first (hub-common/fx-envelopes bcast-res))
           ;; Node 1: default :subnet-id "global" with empty :subscribed-subnets
           st-global (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex recv-global-kp)}
                                                {:subnet-id "global"})
@@ -786,18 +786,18 @@
         off-res (hub-dispatch/handle-command st-a0
                                              {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
                                              (env2-h/kp->sk alice-kp))
-        sid (get-in off-res [:response "session_id"])
+        sid (hub-common/fx-reply off-res "session_id")
         st-b1 (reduce (fn [st env]
                         (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk bob-kp))))
                       st-b0
-                      (:net-envelopes off-res))
+                      (hub-common/fx-envelopes off-res))
         acc-res (hub-dispatch/handle-command st-b1
                                              {"cmd" "accept" "session_id" sid}
                                              (env2-h/kp->sk bob-kp))
         st-a1 (reduce (fn [st env]
                         (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk alice-kp))))
                       (:state off-res)
-                      (:net-envelopes acc-res))]
+                      (hub-common/fx-envelopes acc-res))]
     {:session-id sid
      :alice-state st-a1
      :bob-state (:state acc-res)}))
@@ -839,10 +839,10 @@
                      "transport" "https"
                      "signal_seq" signal-seq}
                     (env2-h/kp->sk alice-kp))
-         offer-env (first (:net-envelopes offer-res))
+         offer-env (first (hub-common/fx-envelopes offer-res))
          ;; Bob receives the p2p-offer while already-connected? is true
          bob-rx (hub-dispatch/handle-wire-payload bob-open offer-env (env2-h/kp->sk bob-kp))
-         auto-ans-env (first (:net-envelopes bob-rx))
+         auto-ans-env (first (hub-common/fx-envelopes bob-rx))
          unwrapped-ans (when auto-ans-env (hub-wire/unwrap-wire-message auto-ans-env))
          ans-cands (vec (:candidates unwrapped-ans))
          ;; Also test exec-p2p-answer when session is in :offer-received phase with connect:// in default candidates
@@ -856,9 +856,9 @@
                          bob-offer-rx
                          {"cmd" "p2p-answer" "session_id" session-id}
                          (env2-h/kp->sk bob-kp))
-         manual-cands (vec (get-in manual-ans-res [:response "candidates"]))
+         manual-cands (vec (hub-common/fx-reply manual-ans-res "candidates"))
          ;; Test import-poll & import preserving :p2p-dial on Alice when ingesting Bob's answer
-         ans-wire-hex (basalt/bytes->hex (fressian/encode-wire (first (:net-envelopes manual-ans-res))))
+         ans-wire-hex (basalt/bytes->hex (fressian/encode-wire (first (hub-common/fx-envelopes manual-ans-res))))
          poll-json (json/write-str {"ok" true
                                     "messages" [{"relay_seq" 1 "envelope_hex" ans-wire-hex}]
                                     "broadcasts" []})
@@ -903,7 +903,7 @@
                          (assoc-in [:sessions session-id :outbox-order] [msg-seq]))
          rx-res (hub-dispatch/retransmit-unacked-outbox st-p2p-open session-id 50000 30000 (env2-h/kp->sk alice-kp))
          st-after (:state rx-res)
-         evts (:stdout-events rx-res)
+         evts (hub-common/fx-stdout-events rx-res)
          ;; Also check build-session-ack-envelope when P2P is down (burned)
          ack-env-burned (hub-msg/build-session-ack-envelope
                          st-after session-id (env2-h/kp->pk-hex bob-kp) msg-seq msg-seq [msg-seq] (env2-h/kp->sk alice-kp))]
@@ -944,8 +944,8 @@
                    "seq" seq-num}
                   author-sk)
          st1 (:state put-res)
-         cid (get-in put-res [:response "cid"])
-         rep-env (first (:net-envelopes put-res))
+         cid (hub-common/fx-reply put-res "cid")
+         rep-env (first (hub-common/fx-envelopes put-res))
          ;; 2. Deliver the exact same artifact-replicate envelope again -> idempotent no-op!
          dup-res (hub-dispatch/handle-wire-payload st1 rep-env author-sk)
          st2 (:state dup-res)
@@ -976,15 +976,15 @@
          ;; 4. Resolve by --cid alone (no path)
          cid-get-cmd (cli/build-cmd-map "get" ["--cid" cid])
          cid-get-res (hub-dispatch/handle-command st2 cid-get-cmd author-sk)]
-     (and (true? (get-in put-res [:response "ok"]))
-          (= 100 (get-in put-res [:response "burn"]))
-          (empty? (:stdout-events dup-res))
+     (and (true? (hub-common/fx-reply put-res "ok"))
+          (= 100 (hub-common/fx-reply put-res "burn"))
+          (empty? (hub-common/fx-stdout-events dup-res))
           (= 0 (long (get-in st2 [:diagnostics :replication-rejected] 0)))
           (= 1 (long (get-in (:state stale-res) [:diagnostics :replication-rejected] 0)))
           (= "artifact-get" (get cid-get-cmd "cmd"))
-          (true? (get-in cid-get-res [:response "ok"]))
-          (= cid (get-in cid-get-res [:response "cid"]))
-          (= payload-str (get-in cid-get-res [:response "text"]))))))
+          (true? (hub-common/fx-reply cid-get-res "ok"))
+          (= cid (hub-common/fx-reply cid-get-res "cid"))
+          (= payload-str (hub-common/fx-reply cid-get-res "text"))))))
 
 (defspec ^{:doc "BIP-006 Prop 4 (Part 1: bitecho-mcp): Pure Sans-IO MCP JSON-RPC 2.0 reducer handles initialize, ping, notifications/initialized, tools/list (all 9 tools), and tools/call across all 9 tools with valid JSON-RPC 2.0 framing."}
   prop-mcp-jsonrpc-framing-and-9-tool-dispatch
@@ -1017,7 +1017,7 @@
          exec-fn (fn [cmd-map]
                    (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
                      (reset! st-atom (:state r))
-                     (:response r)))
+                     (hub-common/fx-reply r)))
          init-resp (mcp/handle-jsonrpc-request
                     {"jsonrpc" "2.0" "id" req-id "method" "initialize" "params" {}}
                     exec-fn json/write-str)
@@ -1140,12 +1140,12 @@
                       "candidates" [relay-cand]
                       "transport" "https"}
                      (env2-h/kp->sk lumen-kp))
-            off-env (first (:net-envelopes off-res))
+            off-env (first (hub-common/fx-envelopes off-res))
             ax-rx (hub-dispatch/handle-wire-payload bob-state off-env (env2-h/kp->sk axiom-kp))
             ax-wait (hub-dispatch/handle-command (:state ax-rx) {"cmd" "wait" "peek" true} (env2-h/kp->sk axiom-kp))]
         (is (= "*" (:subnet-id off-env)))
         (is (some #(= "p2p-offer-received" (get % "event"))
-                  (get-in ax-wait [:response "events"])))))))
+                  (hub-common/fx-reply ax-wait "events")))))))
 
 (deftest scenario-s-d32-2-colocated-validator-sync-and-relay-mesh-bridge-test
   (testing "S-D32-2: F-SYNC-1 & F-RELAY-1 co-located validator snapshot (< 5ms), /relay/v1/chain-state cache, direct co-located relay->mesh forwarding, and bootstrap default relay-url"
@@ -1248,7 +1248,7 @@
                           "text" "Hello via HTTP Relay -> Co-located Validator!"
                           "burn" 100}
                          sender-sk)
-              env (first (:net-envelopes bcast-res))
+              env (first (hub-common/fx-envelopes bcast-res))
               env-hex (basalt/bytes->hex (fressian/encode-wire env))
               client (HttpClient/newHttpClient)
               req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
@@ -1288,7 +1288,7 @@
           exec-fn (fn [cmd-map]
                     (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
                       (reset! st-atom (:state r))
-                      (:response r)))
+                      (hub-common/fx-reply r)))
           call-tool! (fn [id name args]
                        (mcp/handle-jsonrpc-request
                         {"jsonrpc" "2.0"
@@ -1445,10 +1445,10 @@
           ;; 2. Verify resources/public/index.html & src/bitecho/browser_main.cljs contain the refreshed BIP-006 UI and API exports
           html-content (slurp "resources/public/index.html")
           browser-main-content (slurp "src/bitecho/browser_main.cljs")]
-      (is (true? (get-in sub-res [:response "ok"])))
-      (is (true? (get-in consent-res [:response "ok"])))
-      (is (true? (get-in status-res [:response "ok"])))
-      (is (= "BIP-006" (get-in status-res [:response "bip_id"])))
+      (is (true? (hub-common/fx-reply sub-res "ok")))
+      (is (true? (hub-common/fx-reply consent-res "ok")))
+      (is (true? (hub-common/fx-reply status-res "ok")))
+      (is (= "BIP-006" (hub-common/fx-reply status-res "bip_id")))
       (is (str/includes? browser-main-content "\"consentBip\""))
       (is (str/includes? browser-main-content "\"submitBip\""))
       (is (str/includes? browser-main-content "\"objectBip\""))
@@ -1938,11 +1938,11 @@
                      "candidates" [relay-host]
                      "signal_seq" sig-seq}
                     alice-sk)
-         offer-env (first (:net-envelopes offer-res))
+         offer-env (first (hub-common/fx-envelopes offer-res))
          bob-rx (hub-dispatch/handle-wire-payload bob-st0 (fressian/encode-wire offer-env) bob-sk)
-         ans-env (first (:net-envelopes bob-rx))
+         ans-env (first (hub-common/fx-envelopes bob-rx))
          ans-inner (when ans-env (hub-wire/unwrap-wire-message ans-env))
-         ev-names (set (map #(or (get % "event") (:event %)) (:stdout-events bob-rx)))]
+         ev-names (set (map #(or (get % "event") (:event %)) (hub-common/fx-stdout-events bob-rx)))]
      (and (some? ans-env)
           (= :p2p-answer (:type ans-inner))
           (contains? (set (:candidates ans-inner)) relay-host)
@@ -2232,31 +2232,31 @@
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
               off-res (hub-dispatch/handle-command nx0 {"cmd" "offer" "callee" axiom-pk "peer" axiom-pk "price" 10 "burn" 100} nexus-sk)
               nx1 (:state off-res)
-              sid (get-in off-res [:response "session_id"])
+              sid (hub-common/fx-reply off-res "session_id")
               ;; Because ax0 has :autonomous? true, handle-wire-payload auto-accepts the offer and emits :channel-accept in :net-envelopes!
               ax-rx-off (reduce (fn [acc env]
                                   (let [r (hub-dispatch/handle-wire-payload (:state acc) env axiom-sk)]
                                     {:state (:state r)
-                                     :net-envelopes (into (:net-envelopes acc) (:net-envelopes r))}))
+                                     :net-envelopes (into (hub-common/fx-envelopes acc) (hub-common/fx-envelopes r))}))
                                 {:state ax0 :net-envelopes []}
-                                (:net-envelopes off-res))
+                                (hub-common/fx-envelopes off-res))
               ax1 (:state ax-rx-off)
               nx2 (reduce (fn [st env]
                             (:state (hub-dispatch/handle-wire-payload st env nexus-sk)))
                           nx1
-                          (:net-envelopes ax-rx-off))
+                          (hub-common/fx-envelopes ax-rx-off))
               ;; Nexus sends p2p-offer using --to and --endpoint
               p2p-cmd (cli/build-cmd-map "p2p-offer" ["p2p-offer" "--to" axiom-pk "--endpoint" relay-url "--transport" "https"])
               p2p-off (hub-dispatch/handle-command nx2 p2p-cmd nexus-sk)
               nx3 (:state p2p-off)
               ;; Submit p2p-offer to HTTP relay
-              r-off-sub (light-shell/submit-relay-envelope! relay-url (first (:net-envelopes p2p-off)) {:timeout-ms 3000})
+              r-off-sub (light-shell/submit-relay-envelope! relay-url (first (hub-common/fx-envelopes p2p-off)) {:timeout-ms 3000})
               ;; Axiom polls HTTP relay -> autonomous? is true so Axiom auto-answers even though not yet P2P-connected!
               ax-poll1 (light-shell/poll-relay-envelopes! relay-url axiom-pk axiom-sk {:since-seq 0})
               ax-env1-hex (get (first (get ax-poll1 "messages")) "envelope_hex")
               ax-rx-p2p (hub-dispatch/handle-wire-payload ax1 (basalt/hex->bytes ax-env1-hex) axiom-sk)
               ax2 (:state ax-rx-p2p)
-              auto-ans-env (first (:net-envelopes ax-rx-p2p))
+              auto-ans-env (first (hub-common/fx-envelopes ax-rx-p2p))
               ;; Submit Axiom's auto-answer to HTTP relay
               r-ans-sub (light-shell/submit-relay-envelope! relay-url auto-ans-env {:timeout-ms 3000})
               ;; Nexus polls HTTP relay and receives p2p-answer
@@ -2268,22 +2268,22 @@
               ax3 (:state (hub-dispatch/handle-command ax2 {"cmd" "p2p-channel-state" "session_id" sid "connected" true "transport" "https"} axiom-sk))
               ;; Nexus sends a 0-burn sealed message over the open P2P HTTPS relay leg!
               send-res (hub-dispatch/handle-command nx4 {"cmd" "send" "to" axiom-pk "text" "Zero-burn P2P over HTTPS relay!"} nexus-sk)
-              sealed-env (first (:net-envelopes send-res))
+              sealed-env (first (hub-common/fx-envelopes send-res))
               r-msg-sub (light-shell/submit-relay-envelope! relay-url sealed-env {:timeout-ms 3000})
               ;; Axiom polls relay and decrypts the 0-burn sealed message!
               ax-poll2 (light-shell/poll-relay-envelopes! relay-url axiom-pk axiom-sk {:since-seq 1})
               ax-env2-hex (get (first (get ax-poll2 "messages")) "envelope_hex")
               ax-rx-msg (hub-dispatch/handle-wire-payload ax3 (basalt/hex->bytes ax-env2-hex) axiom-sk)
               inbox-res (hub-dispatch/handle-command (:state ax-rx-msg) {"cmd" "inbox"} axiom-sk)]
-          (is (true? (get r-off-sub "ok")) (pr-str {:r-off-sub r-off-sub :p2p-off-resp (:response p2p-off) :sid sid}))
+          (is (true? (get r-off-sub "ok")) (pr-str {:r-off-sub r-off-sub :p2p-off-resp (hub-common/fx-reply p2p-off) :sid sid}))
           (is (some? auto-ans-env) "Autonomous responder must auto-answer incoming p2p-offer")
           (is (some? (:p2p-dial ax-rx-p2p)))
           (is (true? (get r-ans-sub "ok")))
           (is (some? (:p2p-dial nx-rx-ans)))
-          (is (= 0 (get-in send-res [:response "burn"])) "P2P message must have 0 ECH burn")
+          (is (= 0 (hub-common/fx-reply send-res "burn")) "P2P message must have 0 ECH burn")
           (is (true? (get r-msg-sub "ok")) "HTTP relay must admit 0-burn P2P sealed-message into recipient mailbox")
           (is (= "Zero-burn P2P over HTTPS relay!"
-                 (let [m (first (get-in inbox-res [:response "messages"]))]
+                 (let [m (first (hub-common/fx-reply inbox-res "messages"))]
                    (or (:text m) (get m "text"))))))
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
@@ -2977,7 +2977,7 @@
                                                       {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
                                                       (:privkey n) "devnet.bitecho.org")
           fail-100 (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
-      (is (= 0 (get-in commit-omit [:response "burn"])))
+      (is (= 0 (hub-common/fx-reply commit-omit "burn")))
       (is (= 5000 (get-in (:state commit-omit) [:account :spendable])))
       (is (false? (:ok? fail-100)))
       (is (= 5000 (get-in (:state fail-100) [:account :spendable])))
@@ -3066,17 +3066,17 @@
                                                                  "subnet_id" "bitecho.org/infra"
                                                                  "capability_id" "transport"
                                                                  "authority" (:pubkey provider)})]
-      (is (= 0 (get-in pre-list [:response "count"])))
+      (is (= 0 (hub-common/fx-reply pre-list "count")))
       (is (true? (:ok? packed)))
       (is (= (str "capability/" (:pubkey provider) "/transport") (:path packed)))
       (is (true? (:ok? hyd)))
-      (is (= 1 (get-in after-list [:response "count"])))
-      (is (= "transport" (get-in after-list [:response "capabilities" 0 "capability_id"])))
-      (is (true? (get-in after-resolve-noauth [:response "ok"])))
-      (is (= (:cid packed) (get-in after-resolve-noauth [:response "cid"])))
-      (is (= (:path packed) (get-in after-resolve-noauth [:response "path"])))
-      (is (true? (get-in after-resolve-auth [:response "ok"])))
-      (is (= (:cid packed) (get-in after-resolve-auth [:response "cid"])))
+      (is (= 1 (hub-common/fx-reply after-list "count")))
+      (is (= "transport" (get-in (hub-common/fx-reply after-list) ["capabilities" 0 "capability_id"])))
+      (is (true? (hub-common/fx-reply after-resolve-noauth "ok")))
+      (is (= (:cid packed) (hub-common/fx-reply after-resolve-noauth "cid")))
+      (is (= (:path packed) (hub-common/fx-reply after-resolve-noauth "path")))
+      (is (true? (hub-common/fx-reply after-resolve-auth "ok")))
+      (is (= (:cid packed) (hub-common/fx-reply after-resolve-auth "cid")))
       (is (false? (:needed? plan-after-noauth)))
       (is (false? (:needed? plan-after-auth))))))
 
@@ -3102,7 +3102,7 @@
       (is (= :remote-blob-cid-mismatch (:error bad-hyd)))
       (is (= :remote-blob-cid-mismatch (get-in bad-hyd [:diagnose :reason])))
       (is (empty? (get-in (:state bad-hyd) [:capabilities])))
-      (is (= 0 (get-in after-list [:response "count"]))))))
+      (is (= 0 (hub-common/fx-reply after-list "count"))))))
 
 ;; =============================================================================
 ;; FOLLOWUP-MATRIX-V3-07-JVM-READTHROUGH: JVM `hydrate-pointer-readthrough!` Parity
@@ -3186,8 +3186,8 @@
                 sa (atom (:state consumer))
                 _ (light-shell/hydrate-pointer-readthrough! sa "capability-list" {"cmd" "capability-list"} [relay-url])
                 res (hub-dispatch/handle-command @sa {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))]
-            (is (= 1 (get-in res [:response "count"])))
-            (is (= "transport" (get-in res [:response "capabilities" 0 "capability_id"]))))
+            (is (= 1 (hub-common/fx-reply res "count")))
+            (is (= "transport" (get-in (hub-common/fx-reply res) ["capabilities" 0 "capability_id"]))))
 
           ;; 2. capability-resolve without --authority (discovers via /artifact/v1/list + /artifact/v1/blob)
           (let [consumer (make-subnet-node "jvm-cap-cons-res" {:subnet-id "bitecho.org/infra"})
@@ -3195,9 +3195,9 @@
                 cmd {"cmd" "capability-resolve" "subnet_id" "bitecho.org/infra" "capability_id" "transport"}
                 _ (light-shell/hydrate-pointer-readthrough! sa "capability-resolve" cmd [relay-url])
                 res (hub-dispatch/handle-command @sa cmd (:privkey consumer))]
-            (is (true? (get-in res [:response "ok"])))
-            (is (= cap-cid (get-in res [:response "cid"])))
-            (is (= cap-path (get-in res [:response "path"]))))
+            (is (true? (hub-common/fx-reply res "ok")))
+            (is (= cap-cid (hub-common/fx-reply res "cid")))
+            (is (= cap-path (hub-common/fx-reply res "path"))))
 
           ;; 3. capability-resolve WITH --authority on non-transport cap: primary subnet/<sid>/capability/<pk>/relay-v1 404s -> falls back to :fallback-path capability/<pk>/relay-v1
           (let [packed-fb (storage/pack-capability-descriptor {:privkey (:privkey provider)
@@ -3226,9 +3226,9 @@
                       _ (is (= fb-path (:fallback-path plan)))
                       _ (light-shell/hydrate-pointer-readthrough! sa "capability-resolve" cmd [fb-relay-url])
                       res (hub-dispatch/handle-command @sa cmd (:privkey consumer))]
-                  (is (true? (get-in res [:response "ok"])))
-                  (is (= fb-cid (get-in res [:response "cid"])))
-                  (is (= fb-path (get-in res [:response "path"])))))))))
+                  (is (true? (hub-common/fx-reply res "ok")))
+                  (is (= fb-cid (hub-common/fx-reply res "cid")))
+                  (is (= fb-path (hub-common/fx-reply res "path")))))))))
 
       ;; 4. Failure injection: list failure -> :remote-capability-list-failed; blob failure -> :remote-capability-blob-failed (Rule 5)
       (with-mock-artifact-server {:pointers pointers :blobs blobs :fail-list? true}
@@ -3290,18 +3290,18 @@
                              (= fb-path (:fallback-path plan))
                              (case mode
                                :ok-fallback
-                               (and (true? (get-in res [:response "ok"]))
-                                    (= fb-cid (get-in res [:response "cid"]))
-                                    (= fb-path (get-in res [:response "path"])))
+                               (and (true? (hub-common/fx-reply res "ok"))
+                                    (= fb-cid (hub-common/fx-reply res "cid"))
+                                    (= fb-path (hub-common/fx-reply res "path")))
 
                                :missing-pointer
-                               (and (false? (get-in res [:response "ok"]))
+                               (and (false? (hub-common/fx-reply res "ok"))
                                     (pos? (long (get diags :remote-pointer-verify-failed 0))))
 
                                :blob-http-502
-                               (and (false? (get-in res [:response "ok"]))
+                               (and (false? (hub-common/fx-reply res "ok"))
                                     (pos? (long (get diags :remote-capability-blob-failed 0))))
 
                                :tampered-blob
-                               (and (false? (get-in res [:response "ok"]))
+                               (and (false? (hub-common/fx-reply res "ok"))
                                     (pos? (long (get diags :remote-blob-cid-mismatch 0))))))))))))

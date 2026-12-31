@@ -56,7 +56,7 @@
   {:max-zero-caller-primitives 0
    :max-mutable-cells 170
    :max-effect-executors-broad 10
-   :max-legacy-effect-shapes 20
+   :max-legacy-effect-shapes 18
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
@@ -72,7 +72,7 @@
    :max-unbounded-wire-decodes 0
    :max-raw-signing-calls 0
    :max-pipe-signing-strings 45
-   :max-legacy-adapter-bypass 6
+   :max-legacy-adapter-bypass 0
    :max-revocation-stores 19
    :max-domain-fns-in-config 0
    :max-node-unhandled-snapshot-ops 0

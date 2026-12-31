@@ -799,7 +799,7 @@
                        (false? (:recorded? res))
                        (= st (:state res))
                        (empty? (:effects res))
-                       (empty? (:stdout-events res))
+                       (empty? (hub-common/fx-stdout-events res))
                        (nil? (get-in res [:state :diagnostics :genesis-cid-cache-cleared]))))))
 
 (defspec ^{:fast true
@@ -822,7 +822,7 @@
                        (= (select-keys st preserved-user-keys)
                           (select-keys st' preserved-user-keys))
                        (empty? (:effects res))
-                       (empty? (:stdout-events res))))))
+                       (empty? (hub-common/fx-stdout-events res))))))
 
 (defspec ^{:fast true
            :doc "Absent/nil/malformed observed :network-genesis-cid is a strict no-op (live devnet safe)."}
@@ -836,7 +836,7 @@
                        (false? (:recorded? res))
                        (= st (:state res))
                        (empty? (:effects res))
-                       (empty? (:stdout-events res))))))
+                       (empty? (hub-common/fx-stdout-events res))))))
 
 (defspec ^{:fast true
            :doc "Changed 64-hex genesis CID clears ONLY chain/consensus cache, strictly preserves user/E2EE state, and emits counted Rule 5 :diagnose."}
@@ -846,7 +846,8 @@
                 (let [st (make-rich-persisted-state old-cid fin-ep)
                       res (hub-pers/reconcile-network-genesis-cid st new-cid)
                       st' (:state res)
-                      diag (first (:effects res))
+                      extras (hub-common/fx-extras res)
+                      diag (first extras)
                       status (status-core/render-status st' {:runtime :jvm :now-ms 1000})]
                   (and (true? (:cleared? res))
                        (false? (:recorded? res))
@@ -882,8 +883,7 @@
                           (select-keys st' preserved-user-keys))
                        (= 4 (get-in st' [:diagnostics :env2-rx-count]))
                        ;; Rule 5 counted :diagnose effect + status diagnostics surfacing
-                       (= 1 (count (:effects res)))
-                       (= :fx/diagnose (:fx/type diag))
+                       (= 1 (count extras))
                        (= :fx/diagnose (:fx/type diag))
                        (= :genesis-cid-cache-cleared (:reason diag))
                        (= old-cid (:prev-genesis-cid diag))
@@ -891,7 +891,7 @@
                        (= fin-ep (:prev-finalized-epoch diag))
                        (= 1 (get-in st' [:diagnostics :genesis-cid-cache-cleared]))
                        (= 1 (get-in status ["diagnostics" "genesis_cid_cache_cleared"]))
-                       (= "genesis-cid-cache-cleared" (get (first (:stdout-events res)) "event"))))))
+                       (= "genesis-cid-cache-cleared" (get (first (hub-common/fx-stdout-events res)) "event"))))))
 
 (defspec ^{:fast true
            :doc "Repeated calls with the same new genesis CID are strictly idempotent (zero double-count)."}
@@ -906,7 +906,7 @@
                        (false? (:recorded? r2))
                        (= (:state r1) (:state r2))
                        (empty? (:effects r2))
-                       (empty? (:stdout-events r2))
+                       (empty? (hub-common/fx-stdout-events r2))
                        (= 1 (get-in r2 [:state :diagnostics :genesis-cid-cache-cleared]))))))
 
 (defspec ^{:fast true
@@ -963,7 +963,7 @@
         (is (= (:keybox-known-epochs loaded) (get-in hyd [:state :keybox-known-epochs])))
         (is (= (:sessions loaded) (get-in hyd [:state :sessions])))
         (is (= 1 (get-in hyd [:state :diagnostics :genesis-cid-cache-cleared])))
-        (is (some #(= "genesis-cid-cache-cleared" (get % "event")) (:stdout-events hyd)))
+        (is (some #(= "genesis-cid-cache-cleared" (get % "event")) (hub-common/fx-stdout-events hyd)))
         (is (some #(= :genesis-cid-cache-cleared (:reason %)) (:effects hyd)))))
 
     (testing "Fressian persistence roundtrip preserves reconciled :network-genesis-cid & diagnostics"
@@ -2572,11 +2572,11 @@
                           (:privkey-bytes alice-id)))
                   intent (hub-common/fx-fanout-intent (:effects prep))
                   ;; Pre-commit MUST NOT claim ok:true or mesh_submitted:true
-                  prep-honest? (and (false? (get-in prep [:response "ok"]))
-                                    (false? (get-in prep [:response "mesh_submitted"]))
-                                    (true? (get-in prep [:response "pending"]))
+                  prep-honest? (and (false? (hub-common/fx-reply prep "ok"))
+                                    (false? (hub-common/fx-reply prep "mesh_submitted"))
+                                    (true? (hub-common/fx-reply prep "pending"))
                                     (map? intent)
-                                    (= 1 (count (:net-envelopes prep))))
+                                    (= 1 (count (hub-common/fx-envelopes prep))))
                   outcome {:mesh-submitted? (:mesh-ok? op)
                            :p2p-direct? (:p2p-ok? op)
                            :mesh-peers-targeted (if (:mesh-ok? op) (max 1 (:mesh-peers op)) 0)
@@ -2586,14 +2586,14 @@
                   committed (hub-dispatch/commit-delivery-outcome (:state prep) intent outcome)
                   expected-ok? (or (:mesh-ok? op) (:p2p-ok? op))
                   expected-peers (+ (:mesh-peers-targeted outcome) (:p2p-peers-targeted outcome))
-                  commit-honest? (and (= expected-ok? (get-in committed [:response "ok"]))
-                                      (= (:mesh-ok? op) (get-in committed [:response "mesh_submitted"]))
-                                      (= (:p2p-ok? op) (get-in committed [:response "p2p_direct"]))
-                                      (= expected-peers (get-in committed [:response "peers_targeted"]))
+                  commit-honest? (and (= expected-ok? (hub-common/fx-reply committed "ok"))
+                                      (= (:mesh-ok? op) (hub-common/fx-reply committed "mesh_submitted"))
+                                      (= (:p2p-ok? op) (hub-common/fx-reply committed "p2p_direct"))
+                                      (= expected-peers (hub-common/fx-reply committed "peers_targeted"))
                                       (if expected-ok?
                                         true
                                         (some #(= "mesh-submit-failed" (get % "reason"))
-                                              (:stdout-events committed))))
+                                              (hub-common/fx-stdout-events committed))))
                   ring (get-in (:state committed) [:delivery-telemetry :ring-buffer] [])
                   ring-bounded? (and (<= (count ring) 256)
                                      (every? #(<= (fressian/count-bytes (fressian/utf8->bytes (pr-str %))) 1024)
@@ -2740,7 +2740,7 @@
                 "burn" burn
                 "now_ms" 1795000000000}
                (:privkey-bytes alice-id))
-         env (first (:net-envelopes prep))
+         env (first (hub-common/fx-envelopes prep))
          v2-env (env2-h/upgrade-env env (:privkey-bytes alice-id))
          wire-bytes (fressian/encode-wire v2-env)
          inner (hub-pers/thaw-payload (get-in env [:event :message :payload]))
@@ -2765,7 +2765,7 @@
          sub2 (relay/reduce-relay (:state sub1) {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001100})
          ;; Bob receives broadcast in :broadcast-inbox and emits broadcast_seq
          rx-bob (hub-dispatch/handle-wire-payload bob-state v2-env (:privkey-bytes bob-id))
-         bob-evt (first (:stdout-events rx-bob))
+         bob-evt (first (hub-common/fx-stdout-events rx-bob))
          bob-inbox-item (first (:broadcast-inbox (:state rx-bob)))]
      (and no-route-meta?
           sig-ok?
@@ -2790,8 +2790,8 @@
                      (:state prep-dev)
                      {"subnet_id" "homebrew-cafe" "text" "cafe-msg" "burn" 100 "now_ms" 1795000001000}
                      (:privkey-bytes alice-id))
-          env-dev (first (:net-envelopes prep-dev))
-          env-cafe (first (:net-envelopes prep-cafe))
+          env-dev (first (hub-common/fx-envelopes prep-dev))
+          env-cafe (first (hub-common/fx-envelopes prep-cafe))
           _ (is (= "*" (:subnet-id env-dev)))
           _ (is (= "*" (:subnet-id env-cafe)))
           r0 (relay/init-relay-state {:relay-id "ns1"
@@ -2803,12 +2803,12 @@
           r1 (:state (relay/reduce-relay r0 {:type :relay-submit :wire-bytes (fressian/encode-wire (env2-h/upgrade-env env-dev (:privkey-bytes alice-id))) :now-ms 1795000002000}))
           r2 (:state (relay/reduce-relay r1 {:type :relay-submit :wire-bytes (fressian/encode-wire (env2-h/upgrade-env env-cafe (:privkey-bytes alice-id))) :now-ms 1795000003000}))
           poll-dev (relay/reduce-relay r2 (make-relay-poll-event bob-id {:subnets ["bitecho.org/dev"] :now-ms 1795000004000}))
-          bcasts (get-in poll-dev [:response "broadcasts"])]
+          bcasts (hub-common/fx-reply poll-dev "broadcasts")]
       (is (:ok? poll-dev))
       (is (= 1 (count bcasts)))
       (is (= "bitecho.org/dev" (:subnet-id (first bcasts))))
-      (is (= 1 (get-in poll-dev [:response "min_available_broadcast_seq"])))
-      (is (= "ns1" (get-in poll-dev [:response "relay_id"]))))))
+      (is (= 1 (hub-common/fx-reply poll-dev "min_available_broadcast_seq")))
+      (is (= "ns1" (hub-common/fx-reply poll-dev "relay_id"))))))
 
 (deftest test-broadcast-seen-bounded-1024-entries
   (testing ":broadcast-seen is capped at 1024 entries (e2-micro bound)"
@@ -2932,25 +2932,25 @@
                         {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
                         (:privkey-bytes alice-id))
                   sub (relay/reduce-relay r {:type :relay-submit
-                                             :wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (:net-envelopes prep)) (:privkey-bytes alice-id)))
+                                             :wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (hub-common/fx-envelopes prep)) (:privkey-bytes alice-id)))
                                              :now-ms (+ 1795000000000 i)})]
               [(:state prep) (:state sub)]))
           [alice-state r0]
           (range total))
          poll-res (relay/reduce-relay r-final (make-relay-poll-event bob-id {:since-broadcast-seq 1 :now-ms 1795000010000}))
-         min-avail (get-in poll-res [:response "min_available_broadcast_seq"])
-         relay-id (get-in poll-res [:response "relay_id"])
+         min-avail (hub-common/fx-reply poll-res "min_available_broadcast_seq")
+         relay-id (hub-common/fx-reply poll-res "relay_id")
          gap-res (hub-dispatch/detect-relay-broadcast-gap
                   alice-state
                   {:relay-id relay-id
                    :local-cursor 1
                    :min-available-broadcast-seq min-avail
-                   :last-broadcast-seq (get-in poll-res [:response "last_broadcast_seq"])})]
+                   :last-broadcast-seq (hub-common/fx-reply poll-res "last_broadcast_seq")})]
      (and (= (inc extra-count) min-avail)
           (= "ns2" relay-id)
           (true? (:gap-detected? gap-res))
           (= 1 (get-in (:state gap-res) [:diagnostics :broadcast-gap-detected]))
-          (some #(= "broadcast-gap-detected" (get % "reason")) (:stdout-events gap-res))))))
+          (some #(= "broadcast-gap-detected" (get % "reason")) (hub-common/fx-stdout-events gap-res))))))
 
 (deftest test-unified-wait-filter-non-destructive-cursor-and-foreign-unicast
   (testing "Unified event-matches-wait-filter? supports broadcast_seq and equivalent-subnet-id?"
@@ -3020,7 +3020,7 @@
                 alice-state
                 {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
                 (:privkey-bytes alice-id))
-          wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (:net-envelopes prep)) (:privkey-bytes alice-id)))
+          wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (hub-common/fx-envelopes prep)) (:privkey-bytes alice-id)))
           ns1-0 (relay/init-relay-state {:relay-id "ns1" :rotation-registry (env2-h/rot-reg-for alice-id)})
           ns3-0 (relay/init-relay-state {:relay-id "ns3" :rotation-registry (env2-h/rot-reg-for alice-id)})
           ;; 1. Client submits zero-burn subnet broadcast to ns1 /relay/v1/send
@@ -3040,7 +3040,7 @@
           poll-carol (relay/reduce-relay (:state ns3-sub)
                                          (make-relay-poll-event carol {:subnets ["bitecho.org/welcome-01"]
                                                                        :now-ms 1795000002000}))
-          bcasts (get-in poll-carol [:response "broadcasts"])]
+          bcasts (hub-common/fx-reply poll-carol "broadcasts")]
       (is (:ok? poll-carol))
       (is (= 1 (count bcasts)))
       (is (= "bitecho.org/welcome-01" (:subnet-id (first bcasts))))
@@ -3082,10 +3082,10 @@
                         :p2p-peers-targeted 0
                         :now-ms 1795000001050})
           dt (get (:payload (first (second (hub-ops/exec-status (:state s-committed) 1795000002000)))) "delivery_telemetry")]
-      (is (true? (get-in b-committed [:response "ok"])))
-      (is (true? (get-in b-committed [:response "mesh_submitted"])))
-      (is (true? (get-in b-committed [:response "p2p_direct"])))
-      (is (nil? (get-in b-committed [:response "pending_delivery"])))
+      (is (true? (hub-common/fx-reply b-committed "ok")))
+      (is (true? (hub-common/fx-reply b-committed "mesh_submitted")))
+      (is (true? (hub-common/fx-reply b-committed "p2p_direct")))
+      (is (nil? (hub-common/fx-reply b-committed "pending_delivery")))
       (is (= 2 (get dt "sent")))
       (is (= 2 (get-in dt ["fanout" "mesh_submitted"])))
       (is (= 1 (get-in dt ["fanout" "p2p_direct"])))

@@ -31,7 +31,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sync.core :as sync-core]
-            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -559,7 +558,7 @@
             (is (nil? (get-in (:state res) [state-key [subnet path]])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-            (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause")))))
+            (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": classical Ed25519 downgrade for pinned authority is REJECTED fail-closed")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
@@ -571,7 +570,7 @@
             (is (nil? (get-in (:state res) [state-key [subnet path]])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-            (is (= "pqc-downgrade-rejected" (get (first (:stdout-events res)) "cause")))))
+            (is (= "pqc-downgrade-rejected" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": honest pinned ML-DSA-65 hybrid pointer is ACCEPTED and cached")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
@@ -613,7 +612,7 @@
         (is (nil? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]])))
         (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
         (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-        (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause")))))
+        (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
     (testing ":governance-replicate :bip-submit accepts honest pinned embedded pointer"
       (let [env (make-signed-gov-envelope subnet :bip-submit actor 500
@@ -639,7 +638,7 @@
         (is (nil? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]])))
         (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
         (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-        (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause")))))
+        (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
     (testing ":governance-replicate :bounty-create accepts honest pinned capability-pointer"
       (let [env (make-signed-gov-envelope subnet :bounty-create actor 500
@@ -677,7 +676,7 @@
           (is (nil? (get-in (:state res) [:pointers ["  BITECHO.ORG/DEV  " path]])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-          (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause"))))))
+          (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause"))))))
 
     (testing "Spoofed unpinned outer :subnet-id carrying pinned inner :pointer/subnet fails closed (pointer-subnet-mismatch)"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
@@ -693,7 +692,7 @@
           (is (nil? (get-in (:state res) [:capabilities ["unpinned-spoof" path]])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
-          (is (= "pointer-subnet-mismatch" (get (first (:stdout-events res)) "cause"))))))))
+          (is (= "pointer-subnet-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause"))))))))
 
 (defspec ^{:doc "Property: Under subnet ML-DSA-65 pinning, CRQC-substituted pointers are ALWAYS rejected across all replication handlers with zero cache mutation."}
   prop-pinned-replication-always-rejects-crqc-substitution
@@ -1688,48 +1687,44 @@
         pqc-opts {:mldsa65-pk-hex (get-in k1 [:live :mldsa65-pk-hex])
                   :mldsa65-privkey-bytes (get-in k1 [:live :mldsa65-privkey-bytes])}]
     (testing "Rotated echp1 prepare-broadcast and handle-command reject nil PQC opts on encrypted subnet even when :require-pqc? false (no Ed25519 downgrade, zero burn deducted)"
-      (let [prep-fail (env2-h/native->compat
-                       (hub-msg/prepare-broadcast st-rot-enc
-                                                  {"subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
+      (let [prep-fail (hub-msg/prepare-broadcast st-rot-enc
+                                                 {"subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                 ed-priv
+                                                 nil)
+            cmd-fail (hub-dispatch/handle-command st-rot-enc
+                                                  {"cmd" "broadcast" "subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
                                                   ed-priv
-                                                  nil))
-            cmd-fail (env2-h/native->compat
-                      (hub-dispatch/handle-command st-rot-enc
-                                                   {"cmd" "broadcast" "subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                   ed-priv
-                                                   nil))
-            ed-downgrade (env2-h/native->compat
-                          (hub-msg/prepare-broadcast st-rot-enc
-                                                     {"subnet_id" sub "text" "downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                     ed-priv
-                                                     (assoc pqc-opts :sig-alg :ed25519)))]
-        (doseq [res [prep-fail cmd-fail ed-downgrade]]
-          (is (false? (get-in res [:response "ok"])))
-          (is (= "missing-mldsa65-keypair" (get-in res [:response "error"])))
-          (is (empty? (:net-envelopes res)))
-          (is (= 5000 (get-in res [:state :account :spendable])))
-          (is (= 1 (get-in res [:state :diagnostics :broadcast-missing-mldsa65-keypair]))))))
+                                                  nil)
+            ed-downgrade (hub-msg/prepare-broadcast st-rot-enc
+                                                    {"subnet_id" sub "text" "downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                    ed-priv
+                                                    (assoc pqc-opts :sig-alg :ed25519))]
+        (doseq [res [prep-fail cmd-fail ed-downgrade]
+                :let [st (if (vector? res) (first res) (:state res))]]
+          (is (false? (hub-common/fx-reply res "ok")))
+          (is (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error")))
+          (is (empty? (hub-common/fx-envelopes res)))
+          (is (= 5000 (get-in st [:account :spendable])))
+          (is (= 1 (get-in st [:diagnostics :broadcast-missing-mldsa65-keypair]))))))
 
     (testing "Rotated echp1 also refuses cleartext Ed25519 fallback when ML-DSA-65 credentials are nil"
-      (let [clear-fail (env2-h/native->compat
-                        (hub-msg/prepare-broadcast st-rot-clear
-                                                   {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                   ed-priv
-                                                   nil))]
-        (is (false? (:ok? clear-fail)))
-        (is (= "missing-mldsa65-keypair" (get-in clear-fail [:response "error"])))
-        (is (empty? (:net-envelopes clear-fail)))
-        (is (= 5000 (get-in clear-fail [:state :account :spendable])))))
+      (let [[cf-st cf-fx] (hub-msg/prepare-broadcast st-rot-clear
+                                                     {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                     ed-priv
+                                                     nil)]
+        (is (false? (hub-common/fx-reply cf-fx "ok")))
+        (is (= "missing-mldsa65-keypair" (hub-common/fx-reply cf-fx "error")))
+        (is (empty? (hub-common/fx-envelopes cf-fx)))
+        (is (= 5000 (get-in cf-st [:account :spendable])))))
 
     (testing "Rotated echp1 with valid ML-DSA-65 credentials seals Hybrid Ed25519+ML-DSA-65 cleanly"
-      (let [ok-prep (env2-h/native->compat
-                     (hub-msg/prepare-broadcast st-rot-enc
-                                                {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
-                                                ed-priv
-                                                pqc-opts))
-            wire-env (first (:net-envelopes ok-prep))
+      (let [[_ ok-fx] (hub-msg/prepare-broadcast st-rot-enc
+                                                 {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
+                                                 ed-priv
+                                                 pqc-opts)
+            wire-env (first (hub-common/fx-envelopes ok-fx))
             inner (when wire-env (hub-wire/unwrap-wire-message wire-env))]
-        (is (true? (:ok? ok-prep)))
+        (is (true? (hub-common/fx-reply ok-fx "pending")))
         (is (= :p2p-encrypted-broadcast (:bitecho/type inner)))
         (is (= :hybrid-ed25519-mldsa65 (:sig-alg inner)))))))
 
@@ -1954,9 +1949,9 @@
       (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
                  :epoch 600
                  :rotation-registry rot-reg}
-            r1 (env2-h/native->compat (hub-wire/handle-wire-payload st0 (fressian/encode-canonical v1-gossip) 1798213001000 {:transport :wire}))
-            r2 (env2-h/native->compat (hub-wire/handle-wire-payload (:state r1) (fressian/encode-canonical v1-unicast) 1798213002000 {:transport :wire}))
-            st2-resp (get (:payload (first (second (hub-ops/exec-status (:state r2) 1798213000000)))) "envelope_v2")
+            [s1 _] (hub-wire/handle-wire-payload st0 (fressian/encode-canonical v1-gossip) 1798213001000 {:transport :wire})
+            [s2 _] (hub-wire/handle-wire-payload s1 (fressian/encode-canonical v1-unicast) 1798213002000 {:transport :wire})
+            st2-resp (get (:payload (first (second (hub-ops/exec-status s2 1798213000000)))) "envelope_v2")
             node0 {:light-state {:epoch 600 :rotation-registry rot-reg}}
             b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
             b-unicast {:type :sealed-message :from ed-spki}
@@ -2395,10 +2390,10 @@
                                        (fressian/decode-wire p)))
                                    envs))
         off (hub-dispatch/handle-command a0 {"cmd" "offer" "callee" bob-pub "price" 0 "burn" 0} alice-sk)
-        sid (get-in off [:response "session_id"])
-        b1 (first (hub-session/handle-wire-offer b0 (extract-gossip-msg (:net-envelopes off)) bob-sk))
+        sid (hub-common/fx-reply off "session_id")
+        b1 (first (hub-session/handle-wire-offer b0 (extract-gossip-msg (hub-common/fx-envelopes off)) bob-sk))
         acc (hub-dispatch/handle-command b1 {"cmd" "accept" "session_id" sid} bob-sk)
-        a1 (first (hub-session/handle-wire-accept (:state off) (extract-gossip-msg (:net-envelopes acc)) alice-sk))
+        a1 (first (hub-session/handle-wire-accept (:state off) (extract-gossip-msg (hub-common/fx-envelopes acc)) alice-sk))
         a2-send (hub-dispatch/handle-command a1 {"cmd" "send" "session_id" sid "text" (str "rto-" seed-str)} alice-sk)
         alice-st (-> (:state a2-send)
                      (update-in [:sessions sid :outbox]
@@ -2407,7 +2402,7 @@
                             :env2-state {:peer-caps {(ln-shared/normalize-env2-peer-key relay-url)
                                                      {:max-v 2 :supports-v2? true :source :probe}}}))
         bob-send (hub-dispatch/handle-command (:state acc) {"cmd" "send" "session_id" sid "text" (str "hi-alice-" seed-str)} bob-sk)
-        bob-env (first (:net-envelopes bob-send))
+        bob-env (first (hub-common/fx-envelopes bob-send))
         bob-dsa (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "bob-dsa-" seed-str))))
         bob-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key bob-dsa)))
         bob-v2-signed (core-mesh/wrap-agent-event-detailed

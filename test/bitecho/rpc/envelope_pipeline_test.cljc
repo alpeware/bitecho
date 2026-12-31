@@ -1978,17 +1978,17 @@
 
 (defn- diag-cause
   [res]
-  (some #(when (= "diagnostic" (get % "event")) (get % "cause")) (:stdout-events res)))
+  (some #(when (= "diagnostic" (get % "event")) (get % "cause")) (hub-common/fx-stdout-events res)))
 
 (defn- classify-wire-res
   [res prev-ptr]
   (let [cause (diag-cause res)
-        ev-names (set (map #(get % "event") (:stdout-events res)))]
+        ev-names (set (map #(get % "event") (hub-common/fx-stdout-events res)))]
     (cond
       (= "remote-pointer-equivocation" cause) :equivocation
       (= "stale-sequence" cause) :stale
       (some ev-names #{"storage-replicated" "artifact-replicated" "artifact-revoked" "capability-published"}) :advance
-      (and (empty? (:stdout-events res)) (some? prev-ptr)) :idempotent
+      (and (empty? (hub-common/fx-stdout-events res)) (some? prev-ptr)) :idempotent
       :else :other)))
 
 (defspec ^{:doc "Property: R4 differential parity holds across all replication handlers."}
@@ -2030,8 +2030,8 @@
                                     expected-ord (record/compare-record-order existing ptr
                                                                               {:principal-type (:principal-type ptr-ver)
                                                                                :min-floor cur-seq})
-                                    w-res (env2-h/native->compat (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob}))
-                                    actual-ord (classify-wire-res w-res existing)
+                                    [w-st' w-fx] (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob})
+                                    actual-ord (classify-wire-res w-fx existing)
                                     d-st0 (if blob (assoc-in d-st [:blobs (:blob/cid blob)] blob) d-st)
                                     d-res (data/apply-pointer d-st0 ptr nil)
                                     d-ord (cond
@@ -2041,12 +2041,12 @@
                                             :else :other)
                                     equiv-diag-ok? (if (= :equivocation expected-ord)
                                                      (= (inc (long (get-in w-st [:diagnostics :replication-equivocation] 0)))
-                                                        (long (get-in (:state w-res) [:diagnostics :replication-equivocation] 0)))
+                                                        (long (get-in w-st' [:diagnostics :replication-equivocation] 0)))
                                                      true)]
                                 (if (and (= expected-ord actual-ord)
                                          (= expected-ord d-ord)
                                          equiv-diag-ok?)
-                                  (recur (rest rem) (:state w-res) (:state d-res))
+                                  (recur (rest rem) w-st' (:state d-res))
                                   false))))))
                       [:storage :artifact :capability]))]
     prop-parity))
@@ -2056,8 +2056,9 @@
         pub-hex (basalt/bytes->hex (:public ed-kp))
         subnet "devnet.bitecho.org"
         apply-p (fn [h st path sq tm tag]
-                  (let [{:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path sq tm tag)]
-                    (env2-h/native->compat (h st (cond-> {:subnet-id subnet :path path :pointer ptr} blob (assoc :blob blob))))))]
+                  (let [{:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path sq tm tag)
+                        [s fx] (h st (cond-> {:subnet-id subnet :path path :pointer ptr} blob (assoc :blob blob)))]
+                    {:state s :effects fx}))]
     (testing "Non-leader cannot advance by bumping :pointer/leader-term without increasing :pointer/seq"
       (doseq [[label h path] [[:storage wire-ingress/handle-wire-storage-replicate (str "storage/" pub-hex "/nl")]
                               [:artifact wire-ingress/handle-wire-artifact-replicate (str "artifacts/" pub-hex "/nl")]
@@ -2070,7 +2071,7 @@
                  (= "remote-pointer-equivocation" (diag-cause r-eq-diff))
                  (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-equivocation]))
                  (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-rejected]))
-                 (empty? (:stdout-events r-eq-same)))
+                 (empty? (hub-common/fx-stdout-events r-eq-same)))
             (str label))))
 
     (testing "Equal (term, seq) live CID vs nil tombstone on artifact-replicate is remote-pointer-equivocation"
@@ -2213,8 +2214,8 @@
                                      :current-epoch ep :rotation-registry rot :now-ms now})
                       rm (relay/reduce-relay st0 (mk med (str "m-" seed))) rs (relay/reduce-relay (:state rm) (mk st (str "s-" seed)))
                       dd (first (filter #(= :subnet-read-denied (:reason %)) (:effects rs)))]
-                  (and (:ok? rm) (= 1 (count (get-in rm [:response "broadcasts"]))) (empty? (:effects rm))
-                       (:ok? rs) (empty? (get-in rs [:response "broadcasts"])) (contains? (set (:subnets dd)) sub)))))
+                  (and (:ok? rm) (= 1 (count (hub-common/fx-reply rm "broadcasts"))) (empty? (:effects rm))
+                       (:ok? rs) (empty? (hub-common/fx-reply rs "broadcasts")) (contains? (set (:subnets dd)) sub)))))
 
 (defspec ^{:doc "Generative (Rule 1): core-mesh broadcast admission & plan-relay-agent-forward with :rotation-registry admit rotated classical WebRTC peer and drop strangers"}
   prop-mesh-fanout-rotation-registry-admits-rotated-peer 10

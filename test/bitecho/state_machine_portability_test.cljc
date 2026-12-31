@@ -2,45 +2,46 @@
   "Cross-runtime portability tests verifying that Bitecho's pure state machine
    initializes, transitions, and preserves invariants identically on both JVM and Node/CLJS."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.economy.account :as account]
-            [bitecho.economy.attestation :as attestation]
-            [bitecho.economy.burn :as burn]
-            [bitecho.economy.treasury :as treasury]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.rendezvous.core :as rdv]
-            [bitecho.sieve.core :as sieve]
-            [bitecho.state-machine :as sm]
-            [bitecho.streamlet.core :as streamlet]
-            #?(:cljs [bitecho.light-node.conn :as conn-core])
-            #?(:cljs [bitecho.node-main :as node-main])
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            [datachannel.api :as dc-api]
-            [datachannel.buffer :as dc-buf]
-            [datachannel.core :as dc-core]
-            [datachannel.dcep :as dc-dcep]
-            [datachannel.dtls :as dc-dtls]
-            [datachannel.sctp :as dc-sctp]
-            [datachannel.sdp :as dc-sdp]
-            [datachannel.stun :as dc-stun]
-            [datachannel.tcp :as dc-tcp]
-            [datachannel.turn :as dc-turn]))
+  (:require    [bitecho.basalt.core :as basalt]
+               [bitecho.config :as config]
+               [bitecho.crypto :as crypto]
+               [bitecho.crypto.pqc :as pqc]
+               [bitecho.crypto.principal :as principal]
+               [bitecho.deploy.core :as deploy]
+               [bitecho.economy.account :as account]
+               [bitecho.economy.attestation :as attestation]
+               [bitecho.economy.burn :as burn]
+               [bitecho.economy.treasury :as treasury]
+               [bitecho.fressian :as fressian]
+               [bitecho.hub.common :as hub-common]
+               [bitecho.hub.dispatch :as hub-dispatch]
+               [bitecho.hub.economy :as hub-econ]
+               [bitecho.hub.identity :as hub-identity]
+               [bitecho.hub.persistence :as hub-pers]
+               [bitecho.hub.sync :as hub-sync]
+               [bitecho.rendezvous.core :as rdv]
+               [bitecho.sieve.core :as sieve]
+               [bitecho.state-machine :as sm]
+               [bitecho.streamlet.core :as streamlet]
+               #?(:cljs [bitecho.light-node.conn :as conn-core])
+               #?(:cljs [bitecho.node-main :as node-main])
+               [clojure.string :as str]
+               #?(:clj [clojure.test :refer [deftest is testing]]
+                  :cljs [cljs.test :refer-macros [deftest is testing]])
+               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+               [clojure.test.check.generators :as gen]
+               [clojure.test.check.properties :as prop]
+               [datachannel.api :as dc-api]
+               [datachannel.buffer :as dc-buf]
+               [datachannel.core :as dc-core]
+               [datachannel.dcep :as dc-dcep]
+               [datachannel.dtls :as dc-dtls]
+               [datachannel.sctp :as dc-sctp]
+               [datachannel.sdp :as dc-sdp]
+               [datachannel.stun :as dc-stun]
+               [datachannel.tcp :as dc-tcp]
+               [datachannel.turn :as dc-turn]))
 
 (defn- make-peer [i]
   (let [kp (crypto/generate-keypair)
@@ -232,15 +233,15 @@
           reg-res (hub-dispatch/handle-command st0 {"cmd" "directory-register"
                                                     "nickname" "alice"
                                                     "domain" "bitecho.org"} priv)
-          _ (is (= true (get-in reg-res [:response "ok"])))
-          _ (is (= "alice" (get-in reg-res [:response "nickname"])))
+          _ (is (= true (hub-common/fx-reply reg-res "ok")))
+          _ (is (= "alice" (hub-common/fx-reply reg-res "nickname")))
 
           ;; 4b. transfer
           tf-res (hub-dispatch/handle-command st0 {"cmd" "transfer"
                                                    "receiver" peer-pub-hex
                                                    "amount" 250} priv)
-          _ (is (= true (get-in tf-res [:response "ok"])))
-          _ (is (pos? (count (:net-envelopes tf-res))))
+          _ (is (= true (hub-common/fx-reply tf-res "ok")))
+          _ (is (pos? (count (hub-common/fx-envelopes tf-res))))
 
           ;; 4c. lock-intent
           d-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "secret-deliverable")))
@@ -249,30 +250,30 @@
                                                      "amount" 300
                                                      "deliverable_hash" d-hash
                                                      "expires_epoch" 25} priv)
-          _ (is (= true (get-in lock-res [:response "ok"])))
-          eid (get-in lock-res [:response "escrow_id"])
+          _ (is (= true (hub-common/fx-reply lock-res "ok")))
+          eid (hub-common/fx-reply lock-res "escrow_id")
           _ (is (string? eid))
           st-locked (:state lock-res)
 
           ;; 4d. release-intent
           rel-res (hub-dispatch/handle-command st-locked {"cmd" "release-intent"
                                                           "escrow_id" eid} priv)
-          _ (is (= true (get-in rel-res [:response "ok"])))
-          _ (is (= "release-submitted" (get-in rel-res [:response "status"])))
+          _ (is (= true (hub-common/fx-reply rel-res "ok")))
+          _ (is (= "release-submitted" (hub-common/fx-reply rel-res "status")))
 
           ;; 4e. refund-intent (after expires_epoch 25)
           ref-res (hub-dispatch/handle-command (assoc st-locked :epoch 26) {"cmd" "refund-intent"
                                                                             "escrow_id" eid} priv)
-          _ (is (= true (get-in ref-res [:response "ok"])))
-          _ (is (= "refund-submitted" (get-in ref-res [:response "status"])))
+          _ (is (= true (hub-common/fx-reply ref-res "ok")))
+          _ (is (= "refund-submitted" (hub-common/fx-reply ref-res "status")))
 
           ;; 4f. rendezvous-offer
           rdv-res (hub-dispatch/handle-command st0 {"cmd" "rendezvous-offer"
                                                     "callee" peer-pub-hex
                                                     "burn" 150
                                                     "topic" "chat"} priv)
-          _ (is (= true (get-in rdv-res [:response "ok"])))
-          _ (is (= 1 (count (:net-envelopes rdv-res))))
+          _ (is (= true (hub-common/fx-reply rdv-res "ok")))
+          _ (is (= 1 (count (hub-common/fx-envelopes rdv-res))))
 
           ;; 5. verify-chain-state-quorum
           val-kps [(crypto/generate-keypair) (crypto/generate-keypair) (crypto/generate-keypair)]
