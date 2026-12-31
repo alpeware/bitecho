@@ -241,9 +241,10 @@
   ([opts]
    (->BrowserShell
     (atom (merge {:last-persist-meta nil :sent-stream-frames [] :cas {} :cas-order []
-                  :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
+                  :cas-ops [] :crypto-requests [] :http-requests [] :host-ops [] :timers [] :telemetry []}
                  (select-keys opts [:persist-adapter :key-provider :dsa-provider
-                                    :on-cas :on-persist :on-timer :on-stream-send :on-telemetry])
+                                    :on-cas :on-persist :on-timer :on-stream-send
+                                    :on-http-request :on-host-control :on-telemetry])
                  {:storage-key (or (when (schema/non-blank-str? (:storage-key opts)) (str/trim (:storage-key opts)))
                                    (principal-storage-key (:principal-id opts)))
                   :allow-memory-only? (boolean (:allow-memory-only? opts))

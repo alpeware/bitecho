@@ -1268,7 +1268,11 @@
            (gobj/set req "onsuccess"
                      (fn [e]
                        (let [db (gobj/get (gobj/get e "target") "result")
-                             tx (.call (gobj/get db "transaction") db #js [store-name] mode)
+                             tx-fn (gobj/get db "transaction")
+                             tx (if (= mode "readwrite")
+                                  (try (.call tx-fn db #js [store-name] mode #js {:durability "strict"})
+                                       (catch :default _ (.call tx-fn db #js [store-name] mode)))
+                                  (.call tx-fn db #js [store-name] mode))
                              store (.call (gobj/get tx "objectStore") tx store-name)]
                          (on-store store))))
            (gobj/set req "onerror" (fn [err] (on-fallback err))))
@@ -1628,25 +1632,6 @@
                      (update :p2p-dial-conns dissoc peer-pk))
                  st))))))
 
-(defn install-visibility-listener!
-  "Installs a document 'visibilitychange' listener that dispatches :visibility-change
-   events into conn-atom via transition-conn (Rule 4). Returns a cleanup fn."
-  ([conn-atom] (install-visibility-listener! conn-atom nil))
-  ([_conn-atom _on-change-fn]
-   #?(:cljs
-      (if (and (exists? js/document) (some? (.-addEventListener js/document)))
-        (let [handler (fn [_]
-                        (let [vis-state (if (= (.-visibilityState js/document) "hidden") "hidden" "visible")
-                              effects (dispatch-conn-event! _conn-atom
-                                                            {:type :visibility-change :state vis-state}
-                                                            _on-change-fn)]
-                          (when _on-change-fn
-                            (_on-change-fn vis-state effects))))]
-          (.addEventListener js/document "visibilitychange" handler)
-          (fn [] (.removeEventListener js/document "visibilitychange" handler)))
-        (fn [] nil))
-      :clj (fn [] nil))))
-
 (defn format-validator-sdp-answer
   "Generates passive WebRTC SDP answer (ice-lite, setup:passive) for connecting to a Bitecho validator or peer."
   [node-cfg]
@@ -1862,22 +1847,10 @@
 
 (defn run-browser-subnet-demo
   "Executes a deterministic multi-peer browser-only subnet simulation driving real
-   bitecho.light-node.core state machines across 3 browser nodes (Alice, Bob, Carol):
-   - 3 browser nodes (browser-alice, browser-bob, browser-carol) with real Ed25519 identities
-   - fressian-v1 wire format (encode-wire / decode-wire)
-   - suite-v2-x25519-mlkem768-aes256gcm negotiated hybrid PQC encryption on all sessions
-   - Autonomous OFF (:autonomous? false) requiring explicit human-anchor/callee approval
-   - E2E AES-256-GCM sealed messages with signed SACK acknowledgments
-   - Local burn accounting (:burned-ech) computed by light-node.core
-   - Visibility change event handling (:background-throttled-events)
-   - Stale-generation callback injection and counted rejection (:ignored-stale)
-
-   Returns a structured summary map asserting all invariants."
+   `bitecho.hub.dispatch` state machines across 3 browser nodes (Alice, Bob, Carol)."
   []
-  (let [mk-node (fn []
-                  (let [kp (crypto/generate-keypair)
-                        pub (basalt/bytes->hex (:public kp))]
-                    [kp pub (hub-pers/init-light-state {:pubkey-hex pub} {:autonomous? false})]))
+  (let [mk-node #(let [kp (crypto/generate-keypair) pub (basalt/bytes->hex (:public kp))]
+                   [kp pub (hub-pers/init-light-state {:pubkey-hex pub} {:autonomous? false})])
         [alice-kp _ alice-st0] (mk-node)
         [bob-kp bob-pub bob-st0] (mk-node)
         [carol-kp _ carol-st0] (mk-node)
@@ -1890,45 +1863,41 @@
         [carol-conn carol-fx] (open-demo "browser-bob" "rtc://bob" :carol-dc)
         cmd #(hub-dispatch/handle-command %1 %2 (:private %3))
         route #(route-net-envelopes %1 %2 %3 (:private %4) (hub-common/fx-envelopes %5))
-        alice-offer (cmd alice-st0 {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500} alice-kp)
-        sid-ab (get (hub-common/fx-reply alice-offer) "session_id")
-        [ac1 bc1 bs1] (route alice-conn bob-conn bob-st0 bob-kp alice-offer)
-        held-pending? (contains? (:pending-offers bs1) sid-ab)
-        bob-accept (cmd bs1 {"cmd" "accept" "session_id" sid-ab} bob-kp)
-        [bc2 ac2 as2] (route bc1 ac1 (:state alice-offer) alice-kp bob-accept)
+        exchange (fn [s-conn s-st s-kp r-conn r-st r-kp text]
+                   (let [off (cmd s-st {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500} s-kp)
+                         sid (get (hub-common/fx-reply off) "session_id")
+                         [sc1 rc1 rs1] (route s-conn r-conn r-st r-kp off)
+                         held? (contains? (:pending-offers rs1) sid)
+                         acc (cmd rs1 {"cmd" "accept" "session_id" sid} r-kp)
+                         [rc2 sc2 ss2] (route rc1 sc1 (:state off) s-kp acc)
+                         snd (cmd ss2 {"cmd" "send" "session_id" sid "text" text "burn" 500} s-kp)
+                         [sc3 rc3 rs3] (route sc2 rc2 (:state acc) r-kp snd)]
+                     {:sid sid :held? held? :sc sc3 :rc rc3 :rs rs3 :send-st (:state snd)}))
         msg1 "Browser node Alice greeting to Bob over suite-v1-aes256gcm."
-        alice-send1 (cmd as2 {"cmd" "send" "session_id" sid-ab "text" msg1 "burn" 500} alice-kp)
-        [ac3 bc3 bs3] (route ac2 bc2 (:state bob-accept) bob-kp alice-send1)
-        [bob-hidden bh-fx] (transition-conn bc3 {:type :visibility-change :state "hidden"})
-        carol-offer (cmd carol-st0 {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500} carol-kp)
-        sid-cb (get (hub-common/fx-reply carol-offer) "session_id")
-        [cc1 bc4 bs4] (route carol-conn bob-hidden bs3 bob-kp carol-offer)
-        bob-accept2 (cmd bs4 {"cmd" "accept" "session_id" sid-cb} bob-kp)
-        [bc5 cc2 cs2] (route bc4 cc1 (:state carol-offer) carol-kp bob-accept2)
         msg2 "Browser node Carol message to backgrounded Bob."
-        carol-send2 (cmd cs2 {"cmd" "send" "session_id" sid-cb "text" msg2 "burn" 500} carol-kp)
-        [_ bc6 bs5] (route cc2 bc5 (:state bob-accept2) bob-kp carol-send2)
-        [bob-final stale-fx] (transition-conn bc6 {:type :message :generation 0 :envelope {:type :stale}})
-        suite (get-in bs5 [:sessions sid-ab :suite])
+        ab (exchange alice-conn alice-st0 alice-kp bob-conn bob-st0 bob-kp msg1)
+        [bob-hidden bh-fx] (transition-conn (:rc ab) {:type :visibility-change :state "hidden"})
+        cb (exchange carol-conn carol-st0 carol-kp bob-hidden (:rs ab) bob-kp msg2)
+        [bob-final stale-fx] (transition-conn (:rc cb) {:type :message :generation 0 :envelope {:type :stale}})
+        bs5 (:rs cb)
+        suite (get-in bs5 [:sessions (:sid ab) :suite])
         inbox (:inbox bs5)
-        burned #(+ (get-in (:state alice-send1) [:local-accounting :burned-ech] 0)
-                   (get-in bs5 [:local-accounting :burned-ech] 0)
-                   (get-in (:state carol-send2) [:local-accounting :burned-ech] 0))]
-    {:ok? (and held-pending? (= suite "suite-v2-x25519-mlkem768-aes256gcm") (= 2 (count inbox))
+        bdiag (:diagnostics bob-final)
+        bg-th (:background-throttled-events bdiag)
+        ig-st (:ignored-stale bdiag)]
+    {:ok? (and (:held? ab) (= suite "suite-v2-x25519-mlkem768-aes256gcm") (= 2 (count inbox))
                (= msg1 (:text (first inbox))) (= msg2 (:text (second inbox)))
-               (pos? (get-in bob-final [:diagnostics :background-throttled-events]))
-               (= 1 (get-in bob-final [:diagnostics :ignored-stale]))
-               (= :ignored-stale (:kind (first stale-fx))))
+               (pos? bg-th) (= 1 ig-st) (= :ignored-stale (:kind (first stale-fx))))
      :demo "browser-subnet-v1" :nodes-count 3 :nodes ["browser-alice" "browser-bob" "browser-carol"]
-     :keys-verified? (and (some? dial-effects) (= (:phase ac3) :open) held-pending?)
+     :keys-verified? (and (some? dial-effects) (= (:phase (:sc ab)) :open) (:held? ab))
      :wire-format "fressian-v1" :crypto-suite suite
-     :autonomous-off? (and (false? (:autonomous? alice-st0)) (false? (:autonomous? bob-st0)) (false? (:autonomous? carol-st0)) held-pending?)
-     :messages-exchanged (count inbox) :total-burned-ech (burned)
+     :autonomous-off? (and (every? #(false? (:autonomous? %)) [alice-st0 bob-st0 carol-st0]) (:held? ab))
+     :messages-exchanged (count inbox)
+     :total-burned-ech (reduce + 0 (map #(get-in % [:local-accounting :burned-ech] 0) [(:send-st ab) bs5 (:send-st cb)]))
      :visibility-state (:visibility-state bob-final)
-     :background-throttled-events (get-in bob-final [:diagnostics :background-throttled-events])
-     :stale-generation-ignored (get-in bob-final [:diagnostics :ignored-stale])
-     :demo-effects-count (count (concat dial-effects bob-fx carol-fx bh-fx stale-fx))
-     :diagnostics (:diagnostics bob-final)}))
+     :background-throttled-events bg-th :stale-generation-ignored ig-st
+     :demo-effects-count (+ (count dial-effects) (count bob-fx) (count carol-fx) (count bh-fx) (count stale-fx))
+     :diagnostics bdiag}))
 
 ;; =============================================================================
 ;; 10b. BIP-021 §2.5.1-§2.5.2 Honest Liveness Projection & Visibility Auto-Sync
@@ -3090,135 +3059,73 @@
   ([expected-principal-id live-mldsa65]
    (verify-live-mldsa65-principal-binding expected-principal-id live-mldsa65 nil))
   ([expected-principal-id live-mldsa65 ed25519-pk]
-   (cond
-     (nil? expected-principal-id)
-     {:ok? true :bound? false :live live-mldsa65}
+   (let [fail (fn [err cause exp extra guidance]
+                (merge {:ok? false :error err
+                        :diagnose (merge {:fx/type :fx/diagnose :reason :live-mldsa65-principal-divergence
+                                          :expected-principal-id exp :guidance guidance}
+                                         (when cause {:cause cause}) extra)}
+                       extra))]
+     (cond
+       (nil? expected-principal-id)
+       {:ok? true :bound? false :live live-mldsa65}
 
-     (not (string? expected-principal-id))
-     {:ok? false
-      :error :invalid-expected-principal-id
-      :diagnose {:fx/type :fx/diagnose
-                 :reason :live-mldsa65-principal-divergence
-                 :cause :non-string-expected-principal-id
-                 :expected-principal-id (pr-str expected-principal-id)
-                 :guidance "Malformed non-string principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
+       (not (string? expected-principal-id))
+       (fail :invalid-expected-principal-id :non-string-expected-principal-id (pr-str expected-principal-id) nil
+             "Malformed non-string principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal.")
 
-     (str/blank? expected-principal-id)
-     {:ok? true :bound? false :live live-mldsa65}
+       (str/blank? expected-principal-id)
+       {:ok? true :bound? false :live live-mldsa65}
 
-     :else
-     (let [exp-raw (str/lower-case (str/trim expected-principal-id))]
-       (if-not (str/starts-with? exp-raw "echp1")
-         (let [v0-chk (principal/normalize-id exp-raw {:allow-v0? true})]
-           (if (and (:ok? v0-chk) (= :v0 (:version v0-chk)))
-             {:ok? true :bound? false :live live-mldsa65}
-             {:ok? false
-              :error :invalid-expected-principal-id
-              :diagnose {:fx/type :fx/diagnose
-                         :reason :live-mldsa65-principal-divergence
-                         :cause :invalid-expected-principal-id
-                         :expected-principal-id exp-raw
-                         :guidance "Malformed principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}))
-         (let [v1-chk (principal/normalize-id exp-raw {:allow-v0? false})]
-           (if-not (:ok? v1-chk)
-             {:ok? false
-              :error :invalid-expected-principal-id
-              :diagnose {:fx/type :fx/diagnose
-                         :reason :live-mldsa65-principal-divergence
-                         :cause (or (:error v1-chk) :invalid-expected-principal-id)
-                         :expected-principal-id exp-raw
-                         :guidance "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal."}}
-             (let [norm-exp (:principal-id v1-chk)
-                   pk (when (map? live-mldsa65)
-                        (schema/kget live-mldsa65 :mldsa65-pk-hex :public-key))
-                   dsa-res (when (some? pk)
-                             (try
-                               (principal/derive-principal-id :mldsa65 pk)
-                               (catch #?(:clj Throwable :cljs :default) _ nil)))
-                   hyb-res (when (and (some? pk) (some? ed25519-pk))
-                             (try
-                               (principal/derive-principal-id :hybrid-ed25519-mldsa65
-                                                              {:ed25519-pk ed25519-pk
-                                                               :mldsa65-pk pk})
-                               (catch #?(:clj Throwable :cljs :default) _ nil)))
-                   dsa-pid (when (:ok? dsa-res) (:principal-id dsa-res))
-                   hyb-pid (when (:ok? hyb-res) (:principal-id hyb-res))]
-               (if (and (some? dsa-pid) (or (= norm-exp dsa-pid) (= norm-exp hyb-pid)))
-                 {:ok? true
-                  :bound? true
-                  :principal-id norm-exp
-                  :live (assoc live-mldsa65 :principal-id norm-exp)}
-                 {:ok? false
-                  :error :live-mldsa65-principal-divergence
-                  :expected-principal-id norm-exp
-                  :derived-principal-id dsa-pid
-                  :hybrid-principal-id hyb-pid
-                  :diagnose {:fx/type :fx/diagnose
-                             :reason :live-mldsa65-principal-divergence
-                             :expected-principal-id norm-exp
-                             :derived-principal-id dsa-pid
-                             :hybrid-principal-id hyb-pid
-                             :guidance "Derived :live-mldsa65 key diverges from rotated [:light-state :principal-id]; unlock with original WebAuthn PRF tap or re-run rotatePrincipal."}})))))))))
+       :else
+       (let [exp-raw (str/lower-case (str/trim expected-principal-id))]
+         (if-not (str/starts-with? exp-raw "echp1")
+           (let [v0-chk (principal/normalize-id exp-raw {:allow-v0? true})]
+             (if (and (:ok? v0-chk) (= :v0 (:version v0-chk)))
+               {:ok? true :bound? false :live live-mldsa65}
+               (fail :invalid-expected-principal-id :invalid-expected-principal-id exp-raw nil
+                     "Malformed principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal.")))
+           (let [v1-chk (principal/normalize-id exp-raw {:allow-v0? false})]
+             (if-not (:ok? v1-chk)
+               (fail :invalid-expected-principal-id (or (:error v1-chk) :invalid-expected-principal-id) exp-raw nil
+                     "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal.")
+               (let [norm-exp (:principal-id v1-chk)
+                     pk (when (map? live-mldsa65) (schema/kget live-mldsa65 :mldsa65-pk-hex :public-key))
+                     try-pid #(when %2 (try (let [r (principal/derive-principal-id %1 %2)] (when (:ok? r) (:principal-id r)))
+                                            (catch #?(:clj Throwable :cljs :default) _ nil)))
+                     dsa-pid (try-pid :mldsa65 pk)
+                     hyb-pid (when (and pk ed25519-pk) (try-pid :hybrid-ed25519-mldsa65 {:ed25519-pk ed25519-pk :mldsa65-pk pk}))]
+                 (if (and dsa-pid (or (= norm-exp dsa-pid) (= norm-exp hyb-pid)))
+                   {:ok? true :bound? true :principal-id norm-exp :live (assoc live-mldsa65 :principal-id norm-exp)}
+                   (fail :live-mldsa65-principal-divergence nil norm-exp
+                         {:expected-principal-id norm-exp :derived-principal-id dsa-pid :hybrid-principal-id hyb-pid}
+                         "Derived :live-mldsa65 key diverges from rotated [:light-state :principal-id]; unlock with original WebAuthn PRF tap or re-run rotatePrincipal.")))))))))))
 
 (defn close-p2p-channel-and-transport!
   "Idempotent browser P2P teardown helper (`Wave 12A` / Axiom L1, Rules 4 & 5):
-   Closes BOTH the `RTCDataChannel` (`dc.close()`) AND the underlying `RTCPeerConnection`
-   (`pc.close()`, emitting DTLS `close_notify` so remote Node/JVM peers never stay stuck on
-   a half-closed `state=closing` SCTP stream).
-   Supports both real JS handles (`:channel`, `:transport`) and test doubles
-   (`:channel-close!`, `:transport-close!`). Never swallows errors silently."
+   Closes BOTH the `RTCDataChannel` and underlying `RTCPeerConnection`."
   [entry]
   (if-not (map? entry)
     {:dc-closed? false :pc-closed? false :already-closed? false :error nil}
     (let [closed-a (:closed-atom entry)
+          ch (:channel entry) pc (:transport entry)
           already-closed? (cond
-                            (some? closed-a)
-                            (not (compare-and-set! closed-a false true))
-
-                            #?@(:cljs
-                                [(and (some? (:channel entry))
-                                      (true? (aget (:channel entry) "__bitechoP2pClosed")))
-                                 true
-                                 (and (some? (:transport entry))
-                                      (true? (aget (:transport entry) "__bitechoP2pClosed")))
-                                 true])
-
+                            (some? closed-a) (not (compare-and-set! closed-a false true))
+                            #?@(:cljs [(or (and ch (true? (aget ch "__bitechoP2pClosed")))
+                                           (and pc (true? (aget pc "__bitechoP2pClosed")))) true])
                             :else false)]
       (if already-closed?
         {:dc-closed? false :pc-closed? false :already-closed? true :error nil}
-        (let [_ #?(:cljs (do
-                           (when-let [ch (:channel entry)]
-                             (try (aset ch "__bitechoP2pClosed" true) (catch :default _ nil)))
-                           (when-let [pc (:transport entry)]
-                             (try (aset pc "__bitechoP2pClosed" true) (catch :default _ nil))))
-                   :clj nil)
-              dc-res (let [dc-fn (or (:channel-close! entry)
-                                     #?(:cljs (when-let [^js ch (:channel entry)]
-                                                (fn [] (.close ch)))
-                                        :clj nil))]
-                       (if-not dc-fn
-                         {:ok? false :err nil}
-                         (try
-                           (dc-fn)
-                           {:ok? true :err nil}
-                           (catch #?(:clj Throwable :cljs :default) ex
-                             {:ok? false :err (str "dc-close:" (or (ex-message ex) (str ex)))}))))
-              pc-res (let [pc-fn (or (:transport-close! entry)
-                                     #?(:cljs (when-let [^js pc (:transport entry)]
-                                                (fn [] (.close pc)))
-                                        :clj nil))]
-                       (if-not pc-fn
-                         {:ok? false :err nil}
-                         (try
-                           (pc-fn)
-                           {:ok? true :err nil}
-                           (catch #?(:clj Throwable :cljs :default) ex
-                             {:ok? false :err (str "pc-close:" (or (ex-message ex) (str ex)))}))))
+        (let [#?@(:cljs [_ (doseq [h [ch pc] :when h] (try (aset h "__bitechoP2pClosed" true) (catch :default _ nil)))])
+              close-one! (fn [k-fn #?(:cljs h :clj _h) prefix]
+                           (if-let [f (or (get entry k-fn) #?(:cljs (when h #(.close ^js h)) :clj nil))]
+                             (try (f) {:ok? true :err nil}
+                                  (catch #?(:clj Throwable :cljs :default) ex {:ok? false :err (str prefix (or (ex-message ex) (str ex)))}))
+                             {:ok? false :err nil}))
+              dc-res (close-one! :channel-close! ch "dc-close:")
+              pc-res (close-one! :transport-close! pc "pc-close:")
               errs (vec (remove nil? [(:err dc-res) (:err pc-res)]))]
-          {:dc-closed? (true? (:ok? dc-res))
-           :pc-closed? (true? (:ok? pc-res))
-           :already-closed? false
-           :error (when (seq errs) (str/join "; " errs))})))))
+          {:dc-closed? (true? (:ok? dc-res)) :pc-closed? (true? (:ok? pc-res))
+           :already-closed? false :error (when (seq errs) (str/join "; " errs))})))))
 
 (defn guard-browser-live-mldsa65-node
   "Pure node-map guard verifying `live-candidate` against `[:light-state :principal-id]`.
@@ -4416,6 +4323,50 @@
          :path path
          :sub-id sub-id
          :relay-base relay-base}))))
+
+(defn plan-backup-restore-transport
+  "Pure planner for `browser-backup-restore-v1` transport selection (BIP-080C1).
+   Prefers WebRTC Storage-RPC (`:pointer-get` + `:blob-get-chunk`) whenever `can-rpc?`
+   is true, `:relay-only?` is false, and at least one WebRTC peer is open (avoiding
+   relay HTTP 402 on `/artifact/v1/list` and `/artifact/v1/blob/`)."
+  [{:keys [can-rpc? open-peers relay-only?]}]
+  (let [peer (when (and can-rpc? (not relay-only?))
+               (select-open-storage-rpc-peer open-peers nil))]
+    (if peer
+      {:transport :webrtc-rpc :peer-id peer}
+      {:transport :http-fallback
+       :reason (cond
+                 (not can-rpc?) "missing-signing-credentials"
+                 relay-only? "relay-only-requested"
+                 :else "no-open-webrtc-peers")})))
+
+(defn extract-backup-pointer-rpc-result
+  "Extracts `{:ok? true :cid :pointer}` or `{:ok? false :not-found? bool :error kw}`
+   from a Storage-RPC `:pointer-get` response."
+  [rpc-res sub-id path]
+  (let [err (schema/kget rpc-res :rpc-error :error)
+        d (:data rpc-res)
+        raw-ptr (when (:ok? rpc-res)
+                  (or (schema/kget d :pointer "pointer")
+                      (:pointer rpc-res)
+                      (when (and (map? d) (schema/kget d :pointer/target :cid "cid" :pointer/path :path "path")) d)))]
+    (cond
+      (and (:ok? rpc-res) (map? raw-ptr))
+      (let [cid (or (:pointer/target raw-ptr) (schema/kget raw-ptr "cid" :cid "target" :target))]
+        (if (schema/non-blank-str? cid)
+          {:ok? true :cid cid
+           :pointer (if (:pointer/target raw-ptr)
+                      raw-ptr
+                      (:pointer (backup-list-match->pointer-map
+                                 (assoc raw-ptr "cid" cid "path" (or (schema/kget raw-ptr "path" :path) path))
+                                 sub-id)))}
+          {:ok? false :not-found? true :error :backup-not-found}))
+
+      (or (and (:ok? rpc-res) (nil? raw-ptr)) (#{:not-found :pointer-not-found} err) (= 404 (:status rpc-res)))
+      {:ok? false :not-found? true :error :backup-not-found}
+
+      :else
+      {:ok? false :not-found? false :error (or err :pointer-get-failed)})))
 
 (def trusted-artifact-origins
   "Canonical trusted Bitecho artifact origins permitted for browser remote read-through."

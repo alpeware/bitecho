@@ -54,8 +54,8 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 166
-   :max-effect-executors-broad 9
+   :max-mutable-cells 165
+   :max-effect-executors-broad 8
    :max-legacy-effect-shapes 18
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
@@ -85,7 +85,7 @@
    :max-unhandled-emitted-fx-ops 0
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
-   :max-core-shell-requires 2
+   :max-core-shell-requires 1
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
    :max-core-io-calls 744
@@ -1363,12 +1363,10 @@
       (vec (sort @hits)))))
 
 (def ^:private pre-existing-core-shell-requires
-  "Audited pre-existing non-shell -> bitecho.shell.* requires on main (3e87e280):
-   - browser_cli.cljc -> shell.browser (browser-only CLI wrapper)
-   - hub/federation.cljc -> shell.bootstrap-codec (pure leaf codec in shell/).
+  "Audited pre-existing non-shell -> bitecho.shell.* requires on main (BIP-080C1 burned
+   browser_cli.cljc -> shell.browser, leaving only hub/federation.cljc -> shell.bootstrap-codec).
    Zero NEW core->shell requires are permitted."
-  #{["src/bitecho/browser_cli.cljc" 'bitecho.shell.browser]
-    ["src/bitecho/hub/federation.cljc" 'bitecho.shell.bootstrap-codec]})
+  #{["src/bitecho/hub/federation.cljc" 'bitecho.shell.bootstrap-codec]})
 
 (defn collect-core-shell-requires
   "BIP-069 Wave 2B: Pure static AST/require scanner flagging any `bitecho.shell.*`

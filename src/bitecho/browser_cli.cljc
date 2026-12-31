@@ -10,7 +10,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
-            [bitecho.shell.browser :as browser]
             [clojure.string :as str]))
 
 (def api-version
@@ -248,79 +247,61 @@
    - `params`: optional map of parameters (camelCase, kebab-case, or snake_case)
    - `privkey-bytes`: signing private key bytes (or nil if hardware-locked)
    Returns `{:ok? bool :verb str :response map :state updated-state :net-envelopes vec :p2p-dial map-or-nil :effects vec}`."
-  [state verb-or-cmd params privkey-bytes]
-  (let [norm (normalize-cli-invocation verb-or-cmd params)
-        wrap (fn [st resp opts]
-               (merge (hub-common/fx-res st {:reply resp :envelopes (:envelopes opts)
-                                             :stdout (:stdout opts) :extra (:effects opts)})
-                      (dissoc opts :envelopes :stdout :effects)))]
-    (if-not (:ok? norm)
-      (wrap state (:response norm)
-            {:ok? false :error (:error norm) :verb (:verb norm)
-             :effects (if (:diagnose norm) [(:diagnose norm)] [])})
-      (let [verb (:verb norm)
-            cmd-map (:cmd-map norm)]
-        (cond
-          (or (cli/help-requested? cmd-map)
-              (cli/help-requested? params))
-          (wrap state (build-browser-help verb) {:ok? true :verb verb})
+  ([state verb-or-cmd params privkey-bytes]
+   (dispatch-browser-cli state verb-or-cmd params privkey-bytes nil))
+  ([state verb-or-cmd params privkey-bytes opts]
+   (let [norm (normalize-cli-invocation verb-or-cmd params)
+         wrap (fn [st resp o]
+                (merge (hub-common/fx-res st {:reply resp :envelopes (:envelopes o)
+                                              :stdout (:stdout o) :extra (:effects o)})
+                       (dissoc o :envelopes :stdout :effects)))]
+     (if-not (:ok? norm)
+       (wrap state (:response norm)
+             {:ok? false :error (:error norm) :verb (:verb norm)
+              :effects (if (:diagnose norm) [(:diagnose norm)] [])})
+       (let [verb (:verb norm)
+             cmd-map (:cmd-map norm)]
+         (cond
+           (or (cli/help-requested? cmd-map)
+               (cli/help-requested? params))
+           (wrap state (build-browser-help verb) {:ok? true :verb verb})
 
-          (= verb "help")
-          (wrap state (build-browser-help (or (get cmd-map "verb") (get cmd-map "topic")))
-                {:ok? true :verb "help"})
+           (= verb "help")
+           (wrap state (build-browser-help (or (get cmd-map "verb") (get cmd-map "topic")))
+                 {:ok? true :verb "help"})
 
-          :else
-          (let [has-light? (map? (:light-state state))
-                base-target (if has-light? (:light-state state) state)
-                mesh-diag (when (map? (:mesh-conns state))
-                            (browser/summarize-mesh-diagnostics (:mesh-conns state)))
-                status-cmd? (= (get cmd-map "cmd") "status")
-                target-state (if (and has-light? status-cmd?)
-                               (let [open-peers (long (or (count (:open-peers mesh-diag))
-                                                          (:mesh-open-peers state)
-                                                          0))
-                                     conn-err (or (:last-error mesh-diag)
-                                                  (get-in state [:conn :last-error])
-                                                  (:connection-error state))
-                                     relay-active? (boolean (or (:relay-fallback-healthy? state)
-                                                                (:relay-fallback-active? state)))]
-                                 (browser/project-light-state-liveness
-                                  base-target
-                                  {:mesh-open-peers open-peers
-                                   :relay-fallback-active? relay-active?
-                                   :connection-error conn-err}))
-                               base-target)
-                res (hub-dispatch/handle-command target-state cmd-map privkey-bytes
-                                                 (when (map? (:kernel state)) {:kernel (:kernel state)}))
-                raw-resp (hub-common/fx-reply res)
-                enriched-resp (if (and status-cmd? mesh-diag)
-                                (assoc raw-resp
-                                       "mesh_diagnostics" mesh-diag
-                                       "connected_nodes" (:open-peers mesh-diag)
-                                       "closed_nodes" (:closed-peers mesh-diag)
-                                       "degraded" (:degraded? mesh-diag))
-                                raw-resp)
-                ;; Rule 4: never persist projected liveness back into :light-state,
-                ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
-                legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
-                next-light (if status-cmd?
-                             (cond-> base-target
-                               (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
-                             (:state res))
-                updated-state (if has-light?
-                                (cond-> (-> state
-                                            (assoc :light-state next-light)
-                                            (assoc :sessions (:sessions next-light)))
-                                  (map? (:kernel res)) (assoc :kernel (:kernel res)))
-                                next-light)]
-            (wrap updated-state enriched-resp
-                  {:ok? (boolean (get enriched-resp "ok" true))
-                   :verb verb
-                   :cmd (get cmd-map "cmd")
-                   :envelopes (hub-common/fx-envelopes res)
-                   :p2p-dial (:p2p-dial res)
-                   :stdout (hub-common/fx-stdout-events res)
-                   :effects (hub-common/fx-extras res)})))))))
+           :else
+           (let [has-light? (map? (:light-state state))
+                 base-target (if has-light? (:light-state state) state)
+                 mesh-diag (or (:mesh-diag opts)
+                               (when-let [f (:summarize-mesh-diagnostics opts)]
+                                 (when (map? (:mesh-conns state)) (f (:mesh-conns state)))))
+                 status-cmd? (= (get cmd-map "cmd") "status")
+                 proj-fn (:project-light-state-liveness opts)
+                 target-state (if (and has-light? status-cmd? (fn? proj-fn))
+                                (proj-fn base-target
+                                         {:mesh-open-peers (long (or (count (:open-peers mesh-diag)) (:mesh-open-peers state) 0))
+                                          :relay-fallback-active? (boolean (or (:relay-fallback-healthy? state) (:relay-fallback-active? state)))
+                                          :connection-error (or (:last-error mesh-diag) (get-in state [:conn :last-error]) (:connection-error state))})
+                                base-target)
+                 res (hub-dispatch/handle-command target-state cmd-map privkey-bytes (when (map? (:kernel state)) {:kernel (:kernel state)}))
+                 raw-resp (hub-common/fx-reply res)
+                 enriched-resp (if (and status-cmd? mesh-diag)
+                                 (assoc raw-resp "mesh_diagnostics" mesh-diag "connected_nodes" (:open-peers mesh-diag)
+                                        "closed_nodes" (:closed-peers mesh-diag) "degraded" (:degraded? mesh-diag))
+                                 raw-resp)
+                 legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
+                 next-light (if status-cmd?
+                              (cond-> base-target (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
+                              (:state res))
+                 updated-state (if has-light?
+                                 (cond-> (assoc state :light-state next-light :sessions (:sessions next-light))
+                                   (map? (:kernel res)) (assoc :kernel (:kernel res)))
+                                 next-light)]
+             (wrap updated-state enriched-resp
+                   {:ok? (boolean (get enriched-resp "ok" true)) :verb verb :cmd (get cmd-map "cmd")
+                    :envelopes (hub-common/fx-envelopes res) :p2p-dial (:p2p-dial res)
+                    :stdout (hub-common/fx-stdout-events res) :effects (hub-common/fx-extras res)}))))))))
 
 ;; =============================================================================
 ;; 4. Petname / Rolodex Metadata (D40.4, BIP-016 Aligned, Pure Sans-IO)
@@ -727,35 +708,18 @@
   "Converts a normalized browser event map into a Closure `:advanced`-safe string-keyed
    camelCase map for JS subscribers."
   [ev]
-  (cond-> {"eventId" (:event-id ev)
-           "type" (:type ev)
-           "sessionId" (:session-id ev)
-           "subnetId" (:subnet-id ev)
-           "from" (:from ev)
-           "fromPetname" (:from-petname ev)
-           "voiceId" (:voice-id ev)
-           "color" (:color ev)
-           "seq" (:seq ev)
-           "text" (:text ev)
-           "timestampMs" (:timestamp-ms ev)}
-    (some? (:kind ev)) (assoc "kind" (:kind ev))
-    (some? (:reason ev)) (assoc "reason" (:reason ev))
-    (some? (:phase ev)) (assoc "phase" (:phase ev))
-    (some? (:generation ev)) (assoc "generation" (:generation ev))
-    (some? (:encrypted ev)) (assoc "encrypted" (:encrypted ev))
-    (some? (:msg-id ev)) (assoc "msgId" (:msg-id ev))
-    (some? (:broadcast-seq ev)) (assoc "broadcastSeq" (:broadcast-seq ev))
-    (some? (:key-epoch ev)) (assoc "keyEpoch" (:key-epoch ev))
-    (some? (:suite-id ev)) (assoc "suiteId" (:suite-id ev))
-    (some? (:peer ev)) (assoc "peer" (:peer ev))
-    (some? (:peer-petname ev)) (assoc "peerPetname" (:peer-petname ev))
-    (some? (:transport ev)) (assoc "transport" (:transport ev))
-    (some? (:candidates ev)) (assoc "candidates" (:candidates ev))
-    (some? (:zero-burn ev)) (assoc "zeroBurn" (:zero-burn ev))
-    (some? (:relay-fallback ev)) (assoc "relayFallback" (:relay-fallback ev))
-    (some? (:offer-hash ev)) (assoc "offerHash" (:offer-hash ev))
-    (some? (:burn ev)) (assoc "burn" (:burn ev))
-    (some? (:topic ev)) (assoc "topic" (:topic ev))))
+  (let [base (reduce (fn [m [sk dk]] (assoc m dk (get ev sk)))
+                     {}
+                     (partition 2 [:event-id "eventId" :type "type" :session-id "sessionId" :subnet-id "subnetId"
+                                   :from "from" :from-petname "fromPetname" :voice-id "voiceId" :color "color"
+                                   :seq "seq" :text "text" :timestamp-ms "timestampMs"]))]
+    (reduce (fn [m [sk dk]] (if-some [v (get ev sk)] (assoc m dk v) m))
+            base
+            (partition 2 [:kind "kind" :reason "reason" :phase "phase" :generation "generation"
+                          :encrypted "encrypted" :msg-id "msgId" :broadcast-seq "broadcastSeq"
+                          :key-epoch "keyEpoch" :suite-id "suiteId" :peer "peer" :peer-petname "peerPetname"
+                          :transport "transport" :candidates "candidates" :zero-burn "zeroBurn"
+                          :relay-fallback "relayFallback" :offer-hash "offerHash" :burn "burn" :topic "topic"]))))
 
 ;; =============================================================================
 ;; 6. Multi-Line UTF-8 Safe Messaging & Broadcast Arg Normalization (D40.4)

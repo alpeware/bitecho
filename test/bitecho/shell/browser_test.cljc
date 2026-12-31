@@ -31,6 +31,8 @@
                [bitecho.schema :as schema]
                [bitecho.shell.bootstrap-codec :as bc]
                [bitecho.shell.browser :as browser]
+               #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
+               #?(:cljs [bitecho.shell.driver :as driver])
                [bitecho.shell.light-node-shared :as ln-shared]
                [bitecho.shell.server-shared :as server-shared]
                [bitecho.state-machine :as state-machine]
@@ -3422,4 +3424,79 @@
                        (= [true :v2 n-ptrs]
                           [(:ok? dp) (:env2-kind dp) (count (get-in (env2/extract-wire-rpc-res (:value dp)) [:data :pointers]))])
                        (> (long (get-in dp [:stats :nodes] 0)) 4096)))))
+
+(defspec ^{:doc "BIP-080C1: WebRTC-first backupRestore transport planning & :pointer-get RPC extraction."}
+  prop-backup-restore-transport-and-pointer-rpc 30
+  (prop/for-all [can-rpc? gen/boolean
+                 relay-only? gen/boolean
+                 open-peers (gen/vector-distinct (gen/elements ["node1" "ns1" "ns2" "ns3"]))
+                 cid-sfx (gen/not-empty gen/string-alphanumeric)]
+                (let [plan (browser/plan-backup-restore-transport
+                            {:can-rpc? can-rpc? :open-peers open-peers :relay-only? relay-only?})
+                      want-rtc? (and can-rpc? (not relay-only?) (boolean (some #{"ns1" "ns2" "ns3"} open-peers)))
+                      cid (str "cid-" cid-sfx)
+                      path (str "backups/" cid-sfx "/default")
+                      ok-ex (browser/extract-backup-pointer-rpc-result
+                             {:ok? true :data {:pointer {:pointer/subnet "devnet" :pointer/path path :pointer/target cid :pointer/seq 2}}}
+                             "devnet" path)
+                      nf-ex (browser/extract-backup-pointer-rpc-result {:ok? false :error :not-found} "devnet" path)
+                      err-ex (browser/extract-backup-pointer-rpc-result {:ok? false :error :timeout} "devnet" path)]
+                  (and (if want-rtc?
+                         (and (= :webrtc-rpc (:transport plan)) (contains? (set open-peers) (:peer-id plan)))
+                         (and (= :http-fallback (:transport plan)) (schema/non-blank-str? (:reason plan))))
+                       (= [true cid path] [(:ok? ok-ex) (:cid ok-ex) (get-in ok-ex [:pointer :pointer/path])])
+                       (= [false true :backup-not-found] [(:ok? nf-ex) (:not-found? nf-ex) (:error nf-ex)])
+                       (= [false false :timeout] [(:ok? err-ex) (:not-found? err-ex) (:error err-ex)])))))
+
+(defspec ^{:doc "BIP-080C1: browser-cli/dispatch-browser-cli works without shell.browser require and injects liveness/mesh-diag cleanly."}
+  prop-browser-cli-injected-hooks-no-shell-require 20
+  (prop/for-all [relay-active? gen/boolean
+                 has-err? gen/boolean]
+                (let [kp (crypto/generate-keypair)
+                      pub-hex (fressian/bytes->hex (:public-key kp))
+                      st0 {:light-state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet"})
+                           :mesh-conns (browser/initial-mesh-conns-state)
+                           :relay-fallback-active? relay-active?
+                           :connection-error (when has-err? "ice-failed")}
+                      r4 (browser-cli/dispatch-browser-cli st0 "status" {} (:private-key kp))
+                      r5 (browser-cli/dispatch-browser-cli
+                          st0 "status" {} (:private-key kp)
+                          {:summarize-mesh-diagnostics browser/summarize-mesh-diagnostics
+                           :project-light-state-liveness browser/project-light-state-liveness})]
+                  (and (true? (:ok? r4))
+                       (true? (:ok? r5))
+                       (map? (get (hub-common/fx-reply r5) "mesh_diagnostics"))
+                       (nil? (get-in r5 [:state :light-state :connected?]))
+                       (nil? (get-in r5 [:state :light-state :connection-error]))))))
+
+#?(:cljs
+   (defspec ^{:doc "BIP-080C1: BrowserShell + shell/driver.cljc refuses :barrier? true loudly with :durable-barrier-unsupported and routes async persist/http/host ops."}
+     prop-browser-shell-driver-routing-and-barrier-refusal 20
+     (prop/for-all [k-sfx (gen/not-empty gen/string-alphanumeric)]
+                   (let [persisted (atom [])
+                         http-reqs (atom [])
+                         host-ops (atom [])
+                         sh (browser-shell/create-browser-shell
+                             {:allow-memory-only? true
+                              :on-persist #(swap! persisted conj %)
+                              :on-http-request (fn [req _] (swap! http-reqs conj req))
+                              :on-host-control (fn [fx _] (swap! host-ops conj fx))})
+                         drv (driver/create-driver {:k k-sfx} sh (fn [st ev] [st (:effects ev)]))
+                         _ (driver/dispatch-driver-event!
+                            drv {:op :browser/dispatch-fx
+                                 :effects [{:fx/type :fx/persist :op :save :barrier? false :durable {:v k-sfx}}
+                                           {:fx/type :fx/send :op :fetch-pointer :url "https://bitecho.org/p"}
+                                           {:fx/type :fx/host :op :stage-light-bundle :cid k-sfx}]})
+                         _ (driver/dispatch-driver-event!
+                            drv {:op :browser/dispatch-fx
+                                 :effects [{:fx/type :fx/persist :op :save-root :barrier? true :durable {:v "blocked"}}]})
+                         sh-st @(:state-atom sh)
+                         drv-st (driver/driver-state drv)]
+                     (and (= 1 (count @persisted))
+                          (= 1 (count @http-reqs))
+                          (= :control (:pool (first @http-reqs)))
+                          (= 1 (count @host-ops))
+                          (some #(= :durable-barrier-unsupported (:cause %)) (:telemetry sh-st))
+                          (pos? (long (or (get-in drv-st [:diagnostics :persist-barrier-failed]) 0)))
+                          (= :idle (get-in drv-st [:ephemeral :persist :phase])))))))
 
