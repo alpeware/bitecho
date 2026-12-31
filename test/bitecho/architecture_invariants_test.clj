@@ -54,8 +54,8 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 170
-   :max-effect-executors-broad 10
+   :max-mutable-cells 166
+   :max-effect-executors-broad 9
    :max-legacy-effect-shapes 18
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0

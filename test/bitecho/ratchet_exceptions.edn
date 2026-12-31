@@ -11,8 +11,8 @@
 ;;      so a previously granted exception can NEVER be reused for a future bump.
 ;;   3. Each entry MUST have a non-blank `:reason` and cite `BIP-NNN` or `INC-YYYY-MM-DD`.
 {:v2 {:max-test-prod-sexpr-ratio
-      {:from 1.02805 :to 1.03040 :bip "BIP-080"
-       :reason "Denominator shrink from -650 net prod shell deletion across BIP-080B1a+B1b (+2 new defspecs); absolute :max-test-sexprs remains strictly monotonic (<= 337319)."}}
+      {:from 1.03040 :to 1.03220 :bip "BIP-080"
+       :reason "Denominator shrink from -384 net prod shell/CLI deletion in BIP-080B2 (+2 new defspecs); absolute :max-test-sexprs remains strictly monotonic (337319 -> 336600)."}}
  :v3 {:max-mutable-cells
       {:from 167 :to 179 :bip "BIP-073"
        :reason "Hardened mutable-cells scanner to include AtomicLong (7) and AtomicBoolean (5) (167 -> 179)."}

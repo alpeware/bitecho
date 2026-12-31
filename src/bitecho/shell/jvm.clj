@@ -14,10 +14,73 @@
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.java.io :as io])
-  (:import [java.nio ByteBuffer]
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpClient$Redirect HttpClient$Version HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
+           [java.nio.charset StandardCharsets]
            [java.nio.file AtomicMoveNotSupportedException Files Paths StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute FileAttribute PosixFilePermissions]))
+           [java.nio.file.attribute FileAttribute PosixFilePermissions]
+           [java.time Duration]
+           [java.util.concurrent Executors ThreadFactory]))
+
+(defn daemon-thread-factory
+  "Creates a daemon `ThreadFactory` naming threads `tname`."
+  [^String tname]
+  (reify ThreadFactory
+    (newThread [_ r]
+      (doto (Thread. ^Runnable r) (.setName tname) (.setDaemon true)))))
+
+(def ^:private shared-http-executor
+  (delay (Executors/newCachedThreadPool (daemon-thread-factory "bitecho-shared-http-client"))))
+
+(def ^:private shared-http-client
+  (delay
+    (-> (HttpClient/newBuilder)
+        (.connectTimeout (Duration/ofMillis 5000))
+        (.followRedirects HttpClient$Redirect/NORMAL)
+        (.executor @shared-http-executor)
+        (.build))))
+
+(def ^:private shared-http11-client
+  (delay
+    (-> (HttpClient/newBuilder)
+        (.version HttpClient$Version/HTTP_1_1)
+        (.connectTimeout (Duration/ofMillis 5000))
+        (.followRedirects HttpClient$Redirect/NORMAL)
+        (.executor @shared-http-executor)
+        (.build))))
+
+(defn shared-http-client!
+  "Returns the process-wide shared `java.net.http.HttpClient` instance."
+  ^HttpClient []
+  @shared-http-client)
+
+(defn shared-http11-client!
+  "Returns the process-wide shared HTTP/1.1 `java.net.http.HttpClient` instance."
+  ^HttpClient []
+  @shared-http11-client)
+
+(defn http-send!
+  "Shared JVM `java.net.http.HttpClient` request builder & sender."
+  [{:keys [client url method headers body timeout-ms as]
+    :or {method :get timeout-ms 15000 as :string}}]
+  (let [bldr (-> (HttpRequest/newBuilder (URI/create (str url)))
+                 (.timeout (Duration/ofMillis (long timeout-ms))))]
+    (doseq [[k v] headers :when (some? v)]
+      (.header bldr (str k) (str v)))
+    (if (= :post method)
+      (.POST bldr (cond
+                    (bytes? body) (HttpRequest$BodyPublishers/ofByteArray ^bytes body)
+                    (string? body) (HttpRequest$BodyPublishers/ofString ^String body StandardCharsets/UTF_8)
+                    :else (HttpRequest$BodyPublishers/noBody)))
+      (.GET bldr))
+    (.send ^HttpClient (or client (shared-http-client!))
+           (.build bldr)
+           (case as
+             :bytes (HttpResponse$BodyHandlers/ofByteArray)
+             :stream (HttpResponse$BodyHandlers/ofInputStream)
+             (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8)))))
 
 (defn- fsync-parent-dir!
   "Fsyncs `parent-path` after `ATOMIC_MOVE` so rename durability survives power loss (`M2`).

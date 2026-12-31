@@ -19,7 +19,10 @@
                [bitecho.light-node.runtime :as light-rt]
                [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.shell.agent-sim :as agent-sim]
+               [bitecho.shell.discovery :as discovery]
+               [bitecho.shell.driver :as driver]
                [bitecho.shell.identity :as identity]
+               [bitecho.shell.jvm :as jvm-shell]
                [bitecho.shell.light-node :as light-shell]
                [bitecho.shell.light-node-shared :as ln-shared]
                [bitecho.shell.mesh :as mesh]
@@ -2908,3 +2911,55 @@
             (is (some? (:mldsa65-privkey-bytes live-pqc))))
           (finally
             (delete-tree! tmp-dir)))))))
+
+(defspec ^{:doc "BIP-080B2: JvmShell + shell/driver.cljc enforce partitioned HTTP pools, SC-4 persist fencing, stale-gen rejection, and clean durable state."}
+  prop-jvm-shell-driver-routing-and-barrier-invariants 30
+  (prop/for-all [pool (gen/elements [:control :bulk-replication])
+                 stale-gen (gen/choose 2 9)
+                 epoch (gen/choose 1 100)]
+                (let [jsh (jvm-shell/create-jvm-shell {:allow-memory-only? true})
+                      drv (driver/create-driver {:epoch epoch} jsh
+                                                (fn [st ev]
+                                                  (case (:type ev)
+                                                    :http-req [st [{:fx/type :fx/send :op (if (= :bulk-replication (:pool ev)) :eager-push-blob :fetch-pointer) :url "http://127.0.0.1/x"}]]
+                                                    :barrier-send [st [{:fx/type :fx/persist :op :save-root :barrier? true :durable {:epoch (inc epoch)}}
+                                                                       {:fx/type :fx/send :op :net-envelope :payload :after-barrier}]]
+                                                    [st []])))]
+                  (driver/dispatch-driver-event! drv {:type :http-req :pool pool})
+                  (driver/dispatch-driver-event! drv {:type :barrier-send})
+                  (driver/dispatch-driver-event! drv {:op :persist/saved :generation stale-gen :seq 1})
+                  (let [st (driver/driver-state drv)
+                        req (first (:http-requests @(:state-atom jsh)))]
+                    (and (= pool (:pool req))
+                         (= (if (= :bulk-replication pool) 2 16) (:max-sockets req))
+                         (= (inc epoch) (get-in st [:durable :epoch]))
+                         (= 1 (get-in st [:ephemeral :persist :ignored-stale]))
+                         (pos? (count (:sent-stream-frames @(:state-atom jsh)))))))))
+
+(defspec ^{:doc "BIP-080B2: Embedded JVM light-node serve exposes driver/create-driver + JvmShell and preserves status/inbox/get/put/send/broadcast parity."}
+  prop-jvm-light-node-driver-serve-and-ctl-parity 4
+  (prop/for-all [msg-text (gen/not-empty gen/string-alphanumeric)]
+                (let [tmp-dir (str (Files/createTempDirectory "bitecho-b2-drv-" (into-array FileAttribute [])))
+                      srv (with-redefs [discovery/load-bootstrap-descriptor!
+                                        (fn [_ _] {:subnet-id "devnet.bitecho.org" :nodes {}})]
+                            (light-shell/run-serve! {:state-dir tmp-dir :bootstrap "mock"
+                                                     :control-port 0 :embedded? true :connect? false :no-poll? true
+                                                     :auto-sync? false :skip-single-instance-lock? true
+                                                     :passphrase "b2-test-pass" :kdf-iterations 100}))]
+                  (try
+                    (let [ctx {:state-atom (:state-atom srv) :conn-atom (:conn-atom srv)
+                               :out-writer (PrintWriter. (StringWriter.) true)
+                               :state-file (str (io/file tmp-dir "state.fressian"))
+                               :identity (:identity srv) :bootstrap nil :conn-opts {}}
+                          st-res (light-shell/handle-serve-line! {"cmd" "status"} ctx)
+                          in-res (light-shell/handle-serve-line! {"cmd" "inbox" "peek" true} ctx)
+                          bc-res (light-shell/handle-serve-line! {"cmd" "broadcast" "message" msg-text} ctx)]
+                      (and (map? (:driver srv))
+                           (= (:jvm-shell srv) (get-in srv [:driver :shell]))
+                           (true? (get st-res "ok"))
+                           (true? (get in-res "ok"))
+                           (map? bc-res)))
+                    (finally
+                      (when-let [stop! (:stop! srv)] (stop!))
+                      (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
+                            (reverse (file-seq (io/file tmp-dir)))))))))

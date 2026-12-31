@@ -59,17 +59,17 @@
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 326468
-   :max-sexprs-per-cap 6946.2
-   :min-cljc-share 0.7886
+   :max-total-sexprs 326084
+   :max-sexprs-per-cap 6938.0
+   :min-cljc-share 0.7895
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080B1b; zero relocation)
-   :max-shell-total-sexprs 102166
-   :max-non-shell-sexprs 224307
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080B2; zero relocation)
+   :max-shell-total-sexprs 102001
+   :max-non-shell-sexprs 224083
    :max-shell-browser-sexprs 23174
    :max-shell-node-light-sexprs 25571
-   :max-shell-jvm-light-sexprs 7932
+   :max-shell-jvm-light-sexprs 7667
    :max-shell-node-full-sexprs 21496
    :max-shell-jvm-full-sexprs 11272
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
@@ -79,7 +79,7 @@
    :max-crypto-atoms 0
    :max-shell-atoms 17
    :max-economy-atoms 0
-   :max-volatiles 30
+   :max-volatiles 27
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 0
    :max-duplicate-defn-names 4
@@ -97,10 +97,10 @@
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 2B)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-080B2)
    :max-test-files 154
-   :max-test-sexprs 337319
-   :max-test-prod-sexpr-ratio 1.03040
+   :max-test-sexprs 336600
+   :max-test-prod-sexpr-ratio 1.03220
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
