@@ -58,31 +58,58 @@
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
+(defn merge-state-delta
+  "Pure 3-way state-delta merge applying `base -> target` changes onto `live-st`
+   without clobbering concurrent updates to unrelated keys or `:diagnostics`."
+  [live-st base target]
+  (if (and (map? live-st) (map? target))
+    (let [b (if (map? base) base {})]
+      (reduce #(if (contains? target %2) %1 (dissoc %1 %2))
+              (reduce-kv
+               (fn [acc k v]
+                 (let [bv (get b k)]
+                   (cond
+                     (= v bv) acc
+                     (and (= k :diagnostics) (map? v))
+                     (assoc acc :diagnostics
+                            (reduce-kv (fn [d dk dv]
+                                         (let [bdv (get bv dk)]
+                                           (cond
+                                             (= dv bdv) d
+                                             (and (number? dv) (number? (or bdv 0)))
+                                             (assoc d dk (+ (schema/long0 (get d dk)) (- (long dv) (schema/long0 bdv))))
+                                             :else (assoc d dk dv))))
+                                       (or (:diagnostics acc) {}) v))
+                     :else (assoc acc k v))))
+               live-st target)
+              (keys b)))
+    (or target live-st)))
+
 (defn step-light-state!
-  "BIP-079B: Canonical single-authority light-node shell state commit routed through
-   `kernel-exec/step-and-exec!`. Accepts a pure reducer `(f state) -> state'` (or
-   `[state' fx]` when `:with-fx? true` in `opts`), or a replacement state map when
-   `f-or-state` is a map, executes any emitted effects via `handlers`/`opts`, and
-   returns the committed state."
-  ([state-atom f-or-state] (step-light-state! state-atom f-or-state nil nil))
-  ([state-atom f-or-state handlers opts]
+  "BIP-079B / BIP-080A0: Canonical single-authority light-node shell state commit routed through
+   `kernel-exec/step-and-exec!`. Accepts ONLY a pure reducer `(f state) -> state'` (or
+   `[state' fx]` when `:with-fx? true` in `opts`), rejecting bare map replacement loudly with
+   a counted `:invalid-light-state-commit` `:fx/diagnose`."
+  ([state-atom f] (step-light-state! state-atom f nil nil))
+  ([state-atom f handlers opts]
    (when (atom-instance? state-atom)
      (let [step-fn (cond
-                     (and (:with-fx? opts) (fn? f-or-state)) (fn [st _] (f-or-state st))
-                     (fn? f-or-state) (fn [st _] [(f-or-state st) []])
-                     (map? f-or-state) (fn [_ _] [f-or-state []])
-                     :else (fn [st _] [st [{:fx/type :fx/diagnose :code :invalid-light-state-commit :reason :invalid-light-state-commit}]]))]
+                     (and (:with-fx? opts) (fn? f)) (fn [st _] (f st))
+                     (fn? f) (fn [st _] [(f st) []])
+                     :else (fn [st _]
+                             [(core-infra/bump-diagnostic-counter st :invalid-light-state-commit)
+                              [{:fx/type :fx/diagnose :code :invalid-light-state-commit :reason :invalid-light-state-commit}]]))]
        (kernel-exec/step-and-exec! state-atom step-fn nil handlers opts)
        @state-atom))))
 
-(defn- commit-res-state!
-  [state-atom res]
-  (when-let [st (:state res)]
-    (step-light-state! state-atom st)))
+(defn- merge-delta!
+  [state-atom base-st target]
+  (when (map? target)
+    (step-light-state! state-atom #(merge-state-delta % base-st target))))
 
-(defn- set-conn-status!
-  [state-atom connected? err]
-  (step-light-state! state-atom #(assoc % :connected? (boolean connected?) :connection-error err)))
+(defn- merge-res-delta!
+  [state-atom base-st res]
+  (merge-delta! state-atom base-st (:state res)))
 
 (defn inc-diag!
   "Increments diagnostic counter `k` on atom `a` via `step-light-state!` when present."
@@ -96,12 +123,9 @@
   (try-nil fressian/read-edn-bounded body))
 
 (defn- resp-ok? [resp]
-  (if (map? resp)
-    (true? (cond
-             (contains? resp :ok?) (:ok? resp)
-             (contains? resp :ok) (:ok resp)
-             :else (get resp "ok")))
-    (true? resp)))
+  (true? (if (map? resp)
+           (cond (contains? resp :ok?) (:ok? resp) (contains? resp :ok) (:ok resp) :else (get resp "ok"))
+           resp)))
 
 (defn- conn-live? [io conn-atom state-atom]
   (and conn-atom ((:connection-live? io) @conn-atom @state-atom)))
@@ -317,14 +341,9 @@
    advertises `security_flags.env2_read == true` (keyword or string keys). Returns `false`
    for legacy/unknown/false responses so N-1 safety (`M3`) is preserved."
   [statusz]
-  (if-not (map? statusz)
-    false
-    (let [sf (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags")]
-      (boolean
-       (and (map? sf)
-            (or (true? (get sf :env2_read))
-                (true? (get sf "env2_read"))
-                (true? (get sf :envelope-v2-read?))))))))
+  (boolean
+   (when-let [sf (when (map? statusz) (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags"))]
+     (and (map? sf) (some #(true? (get sf %)) [:env2_read "env2_read" :envelope-v2-read?])))))
 
 (defn record-peer-env2-capability
   "Wave 30B (W2) + Wave 34A + Wave 45e (Finding F): Records in-memory peer v2 read capability
@@ -388,9 +407,7 @@
          signer (when emit? (or (identity->mldsa65-signer ident) (opt :mldsa65-signer)))
          base-env2-state (some #(when (map? (:env2-state %)) (:env2-state %)) [st extra-opts cli-opts])
          peer-caps (:peer-caps base-env2-state)
-         cand-keys (distinct (mapcat #(env2-peer-keys (get %1 %2))
-                                     [extra-opts extra-opts extra-opts cli-opts cli-opts cli-opts]
-                                     [:peer-id :relay-url :http-url :peer-id :relay-url :http-url]))
+         cand-keys (distinct (for [m [extra-opts cli-opts] k [:peer-id :relay-url :http-url] pk (env2-peer-keys (get m k))] pk))
          peer-id (or (when (map? peer-caps) (some #(when (contains? peer-caps %) %) cand-keys))
                      (first cand-keys))
          ep (or (opt :epoch) (schema/kget st :finalized-epoch :epoch))]
@@ -437,21 +454,8 @@
   "Merges per-key numeric diagnostic counter deltas (and changed non-numeric entries)
    from `before-diag` -> `after-diag` into `state-atom` without overwriting concurrent updates."
   [state-atom before-diag after-diag]
-  (when (and (atom-instance? state-atom) (not= before-diag after-diag))
-    (when-let [changes (seq
-                        (keep (fn [[k v]]
-                                (let [prev (get before-diag k)]
-                                  (when (not= prev v)
-                                    (if (and (number? v) (number? (or prev 0)))
-                                      [:inc k (- (long v) (schema/long0 prev))]
-                                      [:set k v]))))
-                              after-diag))]
-      (step-light-state! state-atom
-                         #(reduce (fn [acc [op k v]]
-                                    (if (= :inc op)
-                                      (update-in acc [:diagnostics k] (fnil + 0) v)
-                                      (assoc-in acc [:diagnostics k] v)))
-                                  % changes)))))
+  (when (and (atom-instance? state-atom) (map? after-diag) (not= before-diag after-diag))
+    (step-light-state! state-atom #(merge-state-delta % {:diagnostics before-diag} {:diagnostics after-diag}))))
 
 (defn upgrade-reactive-envelopes!
   "Wave 45d (Finding E) / Wave 49 H2: Upgrades ALL reactive/maintenance `:net-envelopes`
@@ -570,12 +574,15 @@
             direct-send (or (:send-fn p2p-entry) ingress-send)
             mark-disconnected! (fn [err-str]
                                  (when (and state-atom p2p-sid)
-                                   (let [cmd-res (handle-cmd-now
-                                                  @state-atom
-                                                  (light-rt/build-p2p-channel-state-cmd
-                                                   p2p-sid false {:error err-str})
-                                                  privkey-bytes)]
-                                     (step-light-state! state-atom (fx/fold-state-fx (:state cmd-res) (:effects cmd-res))))))]
+                                   (step-light-state!
+                                    state-atom
+                                    (fn [st]
+                                      (let [cmd-res (handle-cmd-now
+                                                     st
+                                                     (light-rt/build-p2p-channel-state-cmd
+                                                      p2p-sid false {:error err-str})
+                                                     privkey-bytes)]
+                                        (fx/fold-state-fx (:state cmd-res) (:effects cmd-res)))))))]
         (if direct-send
           (let [direct-ok? (try
                              (let [r (direct-send env)]
@@ -649,10 +656,11 @@
               (if (:ok? res)
                 (let [finish!
                       (fn []
-                        (let [{:keys [sync-state state effects finalized-epoch]}
-                              (light-rt/apply-auto-sync-fetch-ok @sync-atom @state-atom res cur-gen (now-fn))]
+                        (let [prev-st @state-atom
+                              {:keys [sync-state state effects finalized-epoch]}
+                              (light-rt/apply-auto-sync-fetch-ok @sync-atom prev-st res cur-gen (now-fn))]
                           (reset! sync-atom sync-state)
-                          (step-light-state! state-atom state)
+                          (merge-delta! state-atom prev-st state)
                           (when state-file
                             (save-state-safe! io state-file state-atom))
                           (kernel-exec/exec-effects!
@@ -672,23 +680,24 @@
                             (when on-done (on-done out))
                             out)))]
                   (if (:auto-register-home-set? conn-opts)
-                    (let [price (schema/long0 (:home-set-price conn-opts) 10)
+                    (let [base-st @state-atom
+                          price (schema/long0 (:home-set-price conn-opts) 10)
                           env2-opts (build-outbound-env2-opts
-                                     @state-atom identity conn-opts
+                                     base-st identity conn-opts
                                      {:relay-url (schema/kget conn-opts :relay-url :http-url)})
                           hs-res (hub-dispatch/handle-command
-                                  @state-atom {"cmd" "register-home-set" "price" price} privkey
+                                  base-st {"cmd" "register-home-set" "price" price} privkey
                                   (merge {:now-ms (now-fn) :ingress :internal
-                                          :generation (or (:shell-generation @state-atom)
-                                                          (kernel/current-generation @state-atom))}
+                                          :generation (or (:shell-generation base-st)
+                                                          (kernel/current-generation base-st))}
                                          (light-rt/identity->pqc-cmd-opts identity) env2-opts))
-                          raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey nil env2-opts)
+                          raw-replays (hub-session/build-unacked-replay-envelopes base-st privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
                           next-hs-st (:state upgraded-replays)
                           envs (into (vec (hub-common/fx-envelopes upgraded-replays)) (hub-common/fx-envelopes hs-res))]
                       (if (seq envs)
-                        (let [ok-hs! #(step-light-state! state-atom (assoc next-hs-st :connected? true :connection-error nil))
+                        (let [ok-hs! #(merge-delta! state-atom base-st next-hs-st)
                               fail-hs! #(when conn-atom
                                           ((:apply-conn-event! io) conn-atom {:type :send-failed :error "auto-register-home-set-send-failed"} conn-opts)
                                           (sync-conn-diag! io state-atom conn-atom))]
@@ -706,10 +715,11 @@
                               (do (fail-hs!) (finish!)))))
                         (finish!)))
                     (finish!)))
-                (let [{:keys [sync-state state effects error]}
-                      (light-rt/apply-auto-sync-fetch-error @sync-atom @state-atom (:error res) cur-gen (now-fn))]
+                (let [prev-st @state-atom
+                      {:keys [sync-state state effects error]}
+                      (light-rt/apply-auto-sync-fetch-error @sync-atom prev-st (:error res) cur-gen (now-fn))]
                   (reset! sync-atom sync-state)
-                  (step-light-state! state-atom state)
+                  (merge-delta! state-atom prev-st state)
                   (when conn-atom
                     ((:apply-conn-event! io) conn-atom {:type :auto-sync-failed :error error} conn-opts)
                     (sync-conn-diag! io state-atom conn-atom))
@@ -845,19 +855,18 @@
                               cls2 (light-rt/classify-command-execution verb effective-map-with-now {} relay-url)
                               after-cmd!
                               (fn [res0]
-                                (when (:state res0)
-                                  (commit-res-state! state-atom res0))
+                                (merge-res-delta! state-atom prev-state res0)
                                 (apply-cas-cache! io state-file res0 state-atom)
                                 (let [out-write-res ((:maybe-write-artifact-out-file! io)
                                                      eff-domain-verb effective-map (hub-common/fx-reply res0) state-atom)
                                       res1 (apply-out-write-res res0 out-write-res state-atom)
-                                      art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)]
+                                      art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)
+                                      pre-planned-st @state-atom]
                                   (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
                                     ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (hub-common/fx-reply res1)))
                                   (let [after-planned!
                                         (fn [res]
-                                          (when (:state res)
-                                            (commit-res-state! state-atom res))
+                                          (merge-res-delta! state-atom pre-planned-st res)
                                           (when (and state-atom (seq (:effects res)))
                                             (kernel-exec/step-and-exec!
                                              state-atom (fn [st _] [st (:effects res)]) :wire/effects
@@ -886,11 +895,12 @@
                                                 commit-intent!
                                                 (fn [res-map outcome]
                                                   (if-let [intent (:fanout-intent res-map)]
-                                                    (let [committed (hub-dispatch/commit-delivery-outcome
-                                                                     @state-atom
+                                                    (let [st0 @state-atom
+                                                          committed (hub-dispatch/commit-delivery-outcome
+                                                                     st0
                                                                      intent
                                                                      (assoc outcome :now-ms (now-ms)))]
-                                                      (commit-res-state! state-atom committed)
+                                                      (merge-res-delta! state-atom st0 committed)
                                                       (hub-common/fx-reply committed))
                                                     (hub-common/fx-reply res-map)))
                                                 sync-and-save!
@@ -899,34 +909,29 @@
                                                   (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
                                                     ((:save-state-async! io) state-file @state-atom)))
                                                 route-cp-fail!
-                                                (fn [env err]
+                                                (fn [env _err]
                                                   (step-light-state! state-atom
                                                                      (fn [st]
                                                                        (:state (state-root/route-control-plane-envelope
-                                                                                (assoc st :connected? false :connection-error err)
+                                                                                st
                                                                                 env
                                                                                 (light-rt/build-control-plane-failure-channels relay-url))))))
                                                 finish-send-err!
-                                                (fn [err kind {:keys [commit-intent? keep-connected? mark-disconnected?]}]
+                                                (fn [err kind {:keys [commit-intent? mark-disconnected?]}]
                                                   (if (= verb "send")
                                                     (do
                                                       (when commit-intent?
                                                         (when-let [intent (:fanout-intent res)]
                                                           (step-light-state! state-atom #(:state (hub-dispatch/commit-delivery-outcome
                                                                                                   % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)})))))
-                                                      (when keep-connected?
-                                                        (set-conn-status! state-atom true nil))
                                                       (sync-and-save!)
                                                       (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))
                                                     (do
                                                       (step-light-state! state-atom
                                                                          (fn [st]
-                                                                           (let [rolled (if (some? mark-disconnected?)
-                                                                                          (light-rt/merge-p2p-sessions-on-rollback prev-state st err {:mark-disconnected? mark-disconnected?})
-                                                                                          (light-rt/merge-p2p-sessions-on-rollback prev-state st err))]
-                                                                             (if keep-connected?
-                                                                               (assoc rolled :connected? true :connection-error nil)
-                                                                               rolled))))
+                                                                           (if (some? mark-disconnected?)
+                                                                             (light-rt/merge-p2p-sessions-on-rollback prev-state st err {:mark-disconnected? mark-disconnected?})
+                                                                             (light-rt/merge-p2p-sessions-on-rollback prev-state st err))))
                                                       (sync-conn-diag! io state-atom conn-atom)
                                                       (finish-immediate! (light-rt/build-send-failure-response verb res err kind)))))]
                                             (if-not needs-net?
@@ -1000,7 +1005,6 @@
                                                                                         :p2p-direct? sent-ingress?
                                                                                         :mesh-peers-targeted (if mesh-ok? 1 0)
                                                                                         :p2p-peers-targeted (if sent-ingress? 1 0)})]
-                                                                   (set-conn-status! state-atom true nil)
                                                                    (sync-and-save!)
                                                                    (finish-resp! committed-resp))
 
@@ -1016,7 +1020,6 @@
 
                                                                  :else
                                                                  (do
-                                                                   (set-conn-status! state-atom false "send-failed")
                                                                    (when conn-atom
                                                                      ((:apply-conn-event! io) conn-atom {:type :dial-started} conn-opts))
                                                                    (let [target-gen (if conn-atom (:generation @conn-atom 0) 1)
@@ -1050,7 +1053,6 @@
                                                                                                           :p2p-direct? false
                                                                                                           :mesh-peers-targeted 1
                                                                                                           :p2p-peers-targeted 0})]
-                                                                                     (set-conn-status! state-atom true nil)
                                                                                      (sync-and-save!)
                                                                                      (finish-resp! committed-resp))
                                                                                    (let [perm2? (and (map? sent2-res) (true? (:permanent? sent2-res)))
@@ -1064,7 +1066,7 @@
                                                                                             (cond-> {:type :send-rejected :error err :generation target-gen}
                                                                                               (some? st2) (assoc :status st2))
                                                                                             conn-opts))
-                                                                                         (finish-send-err! err :send-failed {:commit-intent? true :keep-connected? true :mark-disconnected? false}))
+                                                                                         (finish-send-err! err :send-failed {:commit-intent? true :mark-disconnected? false}))
                                                                                        (do
                                                                                          (route-cp-fail! (first all-envs) err)
                                                                                          (when conn-atom
@@ -1155,7 +1157,7 @@
                                 ((:hydrate-state-for-read! io)
                                  state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls
                                  (fn [st-hyd]
-                                   (step-light-state! state-atom st-hyd)
+                                   (merge-delta! state-atom prev-state st-hyd)
                                    (let [plan-cmd (cond-> effective-map-with-now
                                                     (:bitecho/sync-completed? (meta st-hyd))
                                                     (assoc :already-synced? true))]
@@ -1272,11 +1274,12 @@
    and `state-file` are provided, and emits stdout events."
   [state-atom privkey-bytes emit-event! sid connected? opts state-file save-state!]
   (when state-atom
-    (let [cmd-res (handle-cmd-now
-                   @state-atom
+    (let [st0 @state-atom
+          cmd-res (handle-cmd-now
+                   st0
                    (light-rt/build-p2p-channel-state-cmd sid connected? opts)
                    privkey-bytes)]
-      (commit-res-state! state-atom cmd-res)
+      (merge-res-delta! state-atom st0 cmd-res)
       (when (and state-file save-state!)
         (try-nil #(save-state! state-file (:state cmd-res))))
       (when emit-event!
@@ -1292,10 +1295,11 @@
    (ingest-p2p-wire-payload! state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom nil))
   ([state-atom payload privkey-bytes transport-ip emit-event! send-routed! p2p-peers-atom ingress-peers-atom env2-ctx]
    (when (and payload state-atom)
-     (let [r (hub-dispatch/handle-wire-payload
-              @state-atom payload privkey-bytes
+     (let [st0 @state-atom
+           r (hub-dispatch/handle-wire-payload
+              st0 payload privkey-bytes
               {:transport-ip transport-ip :now-ms (now-ms)})]
-       (commit-res-state! state-atom r)
+       (merge-res-delta! state-atom st0 r)
        (when emit-event!
          (let [evs (concat (hub-common/fx-stdout-events r) (filter fx/diagnose? (:effects r)))]
            (doseq [ev evs] (emit-event! ev))))
@@ -1545,7 +1549,7 @@
                           (fn [on-dispatched]
                             (let [prev-state @state-atom
                                   done-one! (fn [res0]
-                                              (commit-res-state! state-atom res0)
+                                              (merge-res-delta! state-atom prev-state res0)
                                               (apply-cas-cache! io state-file res0 state-atom)
                                               (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
                                                                     (mw eff-domain-verb cmd-map (hub-common/fx-reply res0) state-atom)
@@ -1604,7 +1608,7 @@
                                     ((:hydrate-state-for-read! io)
                                      state-file state-atom eff-domain-verb cmd-map art-relay-urls
                                      (fn [st-hyd]
-                                       (step-light-state! state-atom st-hyd)
+                                       (merge-delta! state-atom prev-state st-hyd)
                                        (let [plan-cmd (cond-> cmd-map
                                                         (:bitecho/sync-completed? (meta st-hyd))
                                                         (assoc :already-synced? true))]
@@ -1622,13 +1626,14 @@
                                     (run-handle! @state-atom))))))
                           finalize-handle!
                           (fn [prev-state res1 accumulated-poll-envs]
-                            (let [after-net-prep!
+                            (let [pre-net-st @state-atom
+                                  after-net-prep!
                                   (fn [res]
-                                    (commit-res-state! state-atom res)
+                                    (merge-res-delta! state-atom pre-net-st res)
                                     (let [new-state (or (:state res) @state-atom)
                                           save-fin! (fn [] (save-state! new-state) (finish! (hub-common/fx-reply res)))
                                           fail-fin! (fn [err] (finish! {"ok" false "error" err}))
-                                          rollback-fin! (fn [err] (step-light-state! state-atom prev-state) (fail-fin! err))
+                                          rollback-fin! (fn [err] (merge-delta! state-atom new-state prev-state) (fail-fin! err))
                                           all-envs (into (vec (or accumulated-poll-envs []))
                                                          (hub-common/fx-envelopes res))
                                           connect-wanted? (if (contains? opts :connect?)
@@ -1841,7 +1846,6 @@
            (do
              (when conn-atom
                ((:apply-conn-event! io) conn-atom (assoc reconn :type :dial-ok :generation target-gen) copts))
-             (set-conn-status! state-atom true nil)
              (sync-conn-diag! io state-atom conn-atom)
              (let [recovery-envs (upgrade-raw-envelopes
                                   @state-atom
@@ -1854,7 +1858,6 @@
            (let [err (or (:error reconn) "listener-disabled")]
              (when conn-atom
                ((:apply-conn-event! io) conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} copts))
-             (set-conn-status! state-atom false err)
              (sync-conn-diag! io state-atom conn-atom)
              (on-done reconn))))))))
 
@@ -1869,7 +1872,7 @@
         last-bseq (schema/kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
         all-items (concat msgs bcasts)
         new-mseq (last-relay-seq msgs since-mseq)
-        new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))]
+        new-bseq (long (or last-bseq (schema/kget (last bcasts) "broadcast_seq" "broadcast-seq") since-bseq))]
     (when (or (not= new-mseq since-mseq) (not= new-bseq since-bseq))
       (step-light-state! state-atom #(assoc % :relay-since-seq new-mseq :relay-since-broadcast-seq new-bseq)))
     (doseq [item all-items]
@@ -1881,7 +1884,7 @@
                    st0 wire-bytes (:privkey-bytes identity)
                    {:transport-ip (str "relay:" (or (:relay-url st0) "http-relay"))
                     :now-ms (now-ms)})]
-            (commit-res-state! state-atom r)
+            (merge-res-delta! state-atom st0 r)
             (when (and state-file (seq (:cache-effects r)))
               ((:execute-cache-effects! io) state-file (:cache-effects r) state-atom))
             (when state-file
@@ -1922,9 +1925,10 @@
            st @state-atom]
        (doseq [[sid _] (:sessions st)]
          (try-nil
-          #(let [rx-res (hub-dispatch/retransmit-unacked-outbox @state-atom sid t 30000)]
-             (when (not= @state-atom (:state rx-res))
-               (commit-res-state! state-atom rx-res)
+          #(let [st0 @state-atom
+                 rx-res (hub-dispatch/retransmit-unacked-outbox st0 sid t 30000)]
+             (when (not= st0 (:state rx-res))
+               (merge-res-delta! state-atom st0 rx-res)
                (when (some? state-file)
                  ((:save-state-async! io) state-file @state-atom))
                (when (seq (hub-common/fx-envelopes rx-res))
@@ -2013,7 +2017,7 @@
                                        {:transport-ip ((:node-transport-ip io) client-node)
                                         :now-ms (now-ms)})
                                     cache-effs (:cache-effects r)]
-                                (commit-res-state! state-atom r)
+                                (merge-res-delta! state-atom st r)
                                 (when (and state-file (seq cache-effs))
                                   ((:execute-cache-effects! io) state-file cache-effs state-atom))
                                 (let [next-st @state-atom]
@@ -2073,15 +2077,10 @@
                 conn-atom
                 (cond-> {:type :on-close} (some? generation) (assoc :generation generation))
                 cb-opts)
-               (when state-atom
-                 (set-conn-status! state-atom false "connection-closed"))
                (sync-conn-diag! io state-atom conn-atom)
                (when (and reconnect-fn (not= :down (:phase @conn-atom)))
                  ((:proactive-reconnect! io) reconnect-fn ctx)))))
-         (do
-           (when (atom-instance? channel-id) (reset! channel-id nil))
-           (when state-atom
-             (set-conn-status! state-atom false "connection-closed")))))}))
+         (when (atom-instance? channel-id) (reset! channel-id nil))))}))
 
 (defn poll-and-ingest-relay-once!
   "Shared cross-platform CPS-capable single relay poll + ingest + ack helper."
@@ -2104,7 +2103,7 @@
              bcasts (or (schema/kget poll-res "broadcasts" :broadcasts) [])
              last-bseq (schema/kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
              new-mseq (last-relay-seq msgs since-mseq)
-             new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))
+             new-bseq (long (or last-bseq (schema/kget (last bcasts) "broadcast_seq" "broadcast-seq") since-bseq))
              all-items (concat msgs bcasts)]
          (when (and (not (:peek? opts)) (or (not= new-mseq since-mseq) (not= new-bseq since-bseq)))
            (step-light-state! state-atom #(assoc % :relay-since-seq new-mseq :relay-since-broadcast-seq new-bseq)))
@@ -2115,11 +2114,12 @@
                         wire-bytes (when env-raw (try-nil (:hex->bytes io) (str env-raw)))]
                     (if-not wire-bytes
                       acc
-                      (let [r (hub-dispatch/handle-wire-payload
-                               @state-atom wire-bytes priv-bytes
+                      (let [st0 @state-atom
+                            r (hub-dispatch/handle-wire-payload
+                               st0 wire-bytes priv-bytes
                                {:transport-ip (str "relay:" (or (:relay-url opts) "http-relay"))
                                 :now-ms (now-ms)})]
-                        (commit-res-state! state-atom r)
+                        (merge-res-delta! state-atom st0 r)
                         (when (and state-file (seq (:cache-effects r)))
                           ((:execute-cache-effects! io) state-file (:cache-effects r) state-atom))
                         (when (and state-atom (seq (:effects r)))
@@ -2447,9 +2447,11 @@
                                 "spendable" (:spendable resp)
                                 "seq" (get-in resp [:account :seq] 0)
                                 "deps" (vec (get-in resp [:account :deps] []))
-                                "finalized_epoch" (:finalized-epoch resp 0)}
-                           res (handle-cmd-now @state-atom cmd privkey-bytes)]
-                       (step-light-state! state-atom (fx/fold-state-fx (:state res) (:effects res)))
+                                "finalized_epoch" (:finalized-epoch resp 0)}]
+                       (step-light-state!
+                        state-atom
+                        #(let [res (handle-cmd-now % cmd privkey-bytes)]
+                           (fx/fold-state-fx (:state res) (:effects res))))
                        (on-done {:ok? true :state @state-atom :accountz resp}))
                      (on-done {:ok? false :error "no-account-in-accountz"}))
                    (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
@@ -3930,7 +3932,7 @@
                             (when (and p2p-peers-atom (get @p2p-peers-atom norm-sender))
                               (upd-peer! :bound-sender norm-sender)
                               (swap! p2p-peers-atom update norm-sender #(merge {:send-fn peer-send! :close-fn peer-close!} %)))))
-                        (step-light-state! state-atom new-st)
+                        (merge-delta! state-atom st1 new-st)
                         (when (and state-file (seq cache-effs))
                           ((:execute-cache-effects! io) state-file cache-effs state-atom))
                         (when (and state-file (not= st @state-atom))
@@ -4659,7 +4661,6 @@
    {:keys [apply-conn-event! sync-conn-diagnostics! reconnect-mode]}]
   (let [record-fail! (fn [err]
                        (when conn-atom (apply-conn-event! conn-atom {:type :send-failed :error err} conn-opts))
-                       (set-conn-status! state-atom false err)
                        (sync-conn-diagnostics! state-atom conn-atom)
                        (when event-out (event-out {"event" "connection-failed" "connected" false "error" err})))
         finish! #(when-not (and (:ok? %) (send-all-envelopes! (:send-fn %) envelopes))
@@ -6001,9 +6002,10 @@
             fallback-path (:fallback-path plan)
             commit-ptr-blob!
             (fn [k q-sub p-path raw-ptr bs]
-              (let [hyd (hub-storage/hydrate-fetched-pointer-and-blob @state-atom k q-sub p-path raw-ptr bs)]
+              (let [st0 @state-atom
+                    hyd (hub-storage/hydrate-fetched-pointer-and-blob st0 k q-sub p-path raw-ptr bs)]
                 (if (:ok? hyd)
-                  (do (commit-res-state! state-atom hyd) true)
+                  (do (merge-res-delta! state-atom st0 hyd) true)
                   (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
                     (inc-diag! state-atom reason)
                     false))))
@@ -6067,9 +6069,10 @@
                                      (if-not (or (map? parsed) (sequential? parsed))
                                        (do (inc-diag! state-atom :remote-capability-list-failed)
                                            (run-q (rest rem-q) any-ok?))
-                                       (let [planned (hub-storage/plan-capability-list-readthrough-entries
-                                                      @state-atom q-sub (extract-list-entries parsed))
-                                             _ (commit-res-state! state-atom planned)
+                                       (let [st0 @state-atom
+                                             planned (hub-storage/plan-capability-list-readthrough-entries
+                                                      st0 q-sub (extract-list-entries parsed))
+                                             _ (merge-res-delta! state-atom st0 planned)
                                              entries (:entries planned)]
                                          (if (seq entries)
                                            (hydrate-matching! q-sub entries #(run-q (rest rem-q) true))
@@ -6104,9 +6107,10 @@
                    (fn [res]
                      (if-not (:ok? res)
                        (done-base! false)
-                       (let [hyd (hub-storage/hydrate-fetched-artifact-blob @state-atom cid (compact (:bytes res)))]
+                       (let [st0 @state-atom
+                             hyd (hub-storage/hydrate-fetched-artifact-blob st0 cid (compact (:bytes res)))]
                          (if (:ok? hyd)
-                           (do (commit-res-state! state-atom hyd) (done-base! true))
+                           (do (merge-res-delta! state-atom st0 hyd) (done-base! true))
                            (do (inc-diag! state-atom :remote-blob-cid-mismatch) (done-base! false))))))))
 
                 :else
@@ -6415,10 +6419,9 @@
             (if-not persist-ok?
               (emit! false st {"ok" false "cmd" verb "error" "keystore-kem-verify-failed"})
               (let [kem-pub (:kem-keys prov)
-                    st' (assoc st :kem-keys kem-pub :keystore-security-tier :encrypted-keystore-0600)]
-                (when-let [ka (:live-kem-keys-atom id-map)]
-                  (reset! ka {:kem-keys kem-pub :kem-member-keys (:member-keys prov)}))
-                (step-light-state! state-atom st')
+                    _ (when-let [ka (:live-kem-keys-atom id-map)]
+                        (reset! ka {:kem-keys kem-pub :kem-member-keys (:member-keys prov)}))
+                    st' (step-light-state! state-atom #(assoc % :kem-keys kem-pub :keystore-security-tier :encrypted-keystore-0600))]
                 (when on-committed! (on-committed! st'))
                 (emit! true st'
                        {"ok" true "cmd" verb "provisioned" true
@@ -6958,13 +6961,15 @@
   "CPS cross-platform BIP-038 `faucet-claim` orchestrator (`POST /faucet/v1/challenge` ->
    sign canonical v2 Fressian holder PoP -> `POST /faucet/v1/spend-dac` -> `commit-faucet-claim-outcome`)."
   [cmd-map state-atom ident {:keys [post-json! parse-json]} on-done]
-  (let [prep (hub-sync/prepare-faucet-claim @state-atom cmd-map)]
+  (let [st0 @state-atom
+        prep (hub-sync/prepare-faucet-claim st0 cmd-map)]
     (if-not (:ok? prep)
-      (do (commit-res-state! state-atom prep)
+      (do (merge-res-delta! state-atom st0 prep)
           (on-done (dissoc prep :ok?)))
       (let [commit! (fn [outcome]
-                      (let [committed (hub-sync/commit-faucet-claim-outcome @state-atom prep outcome)]
-                        (commit-res-state! state-atom committed)
+                      (let [st1 @state-atom
+                            committed (hub-sync/commit-faucet-claim-outcome st1 prep outcome)]
+                        (merge-res-delta! state-atom st1 committed)
                         (on-done committed)))
             parse-resp (fn [body]
                          (when (and (string? body) parse-json)
@@ -7032,9 +7037,9 @@
   [state-atom eff-domain-verb cmd-map res relay-url
    {:keys [send-envs-fn replicate-pointer! post-directory! merge-and-commit?]}
    on-done]
-  (let [finish-committed! (fn [committed]
+  (let [finish-committed! (fn [base-st committed]
                             (if merge-and-commit?
-                              (do (commit-res-state! state-atom committed)
+                              (do (merge-res-delta! state-atom base-st committed)
                                   (on-done (merge res committed)))
                               (on-done committed)))
         [kind eff] (first (:follow-up-events
@@ -7049,11 +7054,13 @@
        state-atom eff-domain-verb res relay-url
        #(if (:skipped? %)
           (on-done res)
-          (finish-committed! (hub-dispatch/commit-pointer-replication-compat @state-atom res %))))
+          (let [st0 @state-atom]
+            (finish-committed! st0 (hub-dispatch/commit-pointer-replication-compat st0 res %)))))
       :post-dir
       (post-directory!
        eff relay-url
-       #(finish-committed! (hub-identity/commit-directory-register-outcome @state-atom res %)))
+       #(let [st0 @state-atom]
+          (finish-committed! st0 (hub-identity/commit-directory-register-outcome st0 res %))))
       (on-done res))))
 
 (defn legacy-http-upload-artifact!

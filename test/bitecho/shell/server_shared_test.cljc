@@ -2621,12 +2621,12 @@
        ["e2"] (atom (fn [_] false)) sa ca #(swap! events conj %)
        (fn [] {:ok? true :send-fn (fn [e] (swap! sent conj e) true)}) {} io-opts)
       (is (= ["e1" "e2"] @sent))
-      ;; CPS reconnect fails -> fail-closed diagnostic + event
+      ;; CPS reconnect fails -> fail-closed diagnostic + event (single-authority conn-atom, Rule 4)
       (ln-shared/dispatch-auto-reply!
        ["e3"] (atom nil) sa ca #(swap! events conj %)
        (fn [cb] (cb {:ok? false :error "dial-err"})) {} (assoc io-opts :reconnect-mode :cps))
-      (is (false? (:connected? @sa)))
-      (is (= "dial-err" (:connection-error @sa)))
+      (is (false? (:ok? @ca)))
+      (is (= "dial-err" (:error @ca)))
       (is (= "connection-failed" (get (first @events) "event")))))
 
   (testing "check-fd-pressure! supports both root telemetry atom (Node) and nested [:telemetry] (JVM)"

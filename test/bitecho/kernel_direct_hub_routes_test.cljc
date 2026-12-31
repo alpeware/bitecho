@@ -10065,24 +10065,111 @@
                        (= [ep bal] [(:epoch ls) (get-in ls [:account :balance])])))))
 
 (defspec ^{:fast true
-           :doc "BIP-079B: step-light-state!, inc-diag!, and set-conn-status! route through kernel-exec/step-and-exec!, preserve Rule 5 counted diagnostics, and never drop invalid commits silently."}
+           :doc "BIP-079B / BIP-080A0: step-light-state! and inc-diag! route through kernel-exec/step-and-exec!, reject bare map replacement loudly with counted :invalid-light-state-commit, and preserve concurrent updates."}
   prop-bip079b-commit-light-state-step-and-exec-invariants 30
   (prop/for-all [ep (gen/choose 1 5000)
                  diag-k (gen/elements [:ignored-stale :dial-plan-failed :remote-blob-cid-mismatch])
-                 conn? gen/boolean
-                 err-s (gen/elements [nil "send-failed" "connection-closed"])]
+                 stale-ep (gen/choose 5001 9999)]
                 (let [sa (atom {:epoch 0 :diagnostics {}})
                       diags (atom [])
                       s1 (ln-shared/step-light-state! sa #(assoc % :epoch ep))
                       _ (ln-shared/inc-diag! sa diag-k)
-                      s2 (ln-shared/step-light-state! sa (assoc @sa :connected? conn? :connection-error err-s))
+                      s2 (ln-shared/step-light-state! sa {:epoch stale-ep} nil {:on-diagnose! #(swap! diags conj %)})
                       _ (ln-shared/step-light-state! sa :not-a-fn-or-map nil {:on-diagnose! #(swap! diags conj %)})
-                      nil-res (ln-shared/step-light-state! nil {:epoch 99})]
-                  (and (= ep (:epoch s1) (:epoch @sa))
+                      nil-res (ln-shared/step-light-state! nil #(assoc % :epoch 99))]
+                  (and (= ep (:epoch s1) (:epoch s2) (:epoch @sa))
                        (= 1 (get-in @sa [:diagnostics diag-k]))
-                       (= [conn? err-s] [(:connected? s2) (:connection-error s2)])
-                       (= :invalid-light-state-commit (:code (first @diags)))
+                       (= 2 (get-in @sa [:diagnostics :invalid-light-state-commit]))
+                       (= [:invalid-light-state-commit :invalid-light-state-commit] (mapv :code @diags))
                        (nil? nil-res)))))
+
+(defn- contains-buried-crypto-effect?
+  [x]
+  (cond
+    (map? x)
+    (or (some? (schema/safe-map-get x :crypto-effect nil))
+        (some contains-buried-crypto-effect? (vals x)))
+    (coll? x)
+    (boolean (some contains-buried-crypto-effect? x))
+    :else false))
+
+(defspec ^{:fast true
+           :doc "BIP-080A0 (RED-first): hub/airgap exec-ack and exec-import-poll never bury :crypto-effect inside reply maps, emit canonical :fx/crypto on :defer-crypto, and fail closed with counted :keystore-locked-ack-skipped when privkey is nil."}
+  prop-bip080a0-airgap-zero-buried-crypto-effect-and-fail-closed-ack 30
+  (let [{:keys [state pubkey privkey]} (p1c-fresh-light-state)
+        state-with-sorted (assoc state :petnames (sorted-map "alice" pubkey))]
+    (prop/for-all [seq-n (gen/choose 1 1000)
+                   ts (gen/choose 1000 9999999)]
+                  (let [ack-cmd {"cmd" "ack" "up_to_seq" seq-n "now_ms" ts}
+                        ack-def (hub-airgap/exec-ack state-with-sorted ack-cmd :defer-crypto)
+                        ack-nil (hub-airgap/exec-ack state-with-sorted ack-cmd nil)
+                        ack-sig (hub-airgap/exec-ack state-with-sorted ack-cmd privkey)
+                        poll-json (str "{\"messages\":[{\"relay_seq\":" seq-n ",\"envelope_hex\":\"deadbeef\"}]}")
+                        poll-cmd {"cmd" "import-poll" "json" poll-json}
+                        poll-opts {:handle-wire-payload (fn [st _ _] [st []])}
+                        poll-def (hub-airgap/exec-import-poll state-with-sorted poll-cmd :defer-crypto poll-opts)
+                        poll-nil (hub-airgap/exec-import-poll state-with-sorted poll-cmd nil poll-opts)
+                        poll-sig (hub-airgap/exec-import-poll state-with-sorted poll-cmd privkey poll-opts)
+                        all-replies (map hub-common/fx-reply [ack-def ack-nil ack-sig poll-def poll-nil poll-sig])]
+                    (and (not-any? contains-buried-crypto-effect? all-replies)
+                         ;; :defer-crypto emits canonical :fx/crypto in :effects and omits unsigned ack_request
+                         (some #(= :fx/crypto (:fx/type %)) (second ack-def))
+                         (nil? (get (hub-common/fx-reply ack-def) "ack_request"))
+                         (some #(= :fx/crypto (:fx/type %)) (second poll-def))
+                         (nil? (get (hub-common/fx-reply poll-def) "ack_request"))
+                         ;; nil privkey fails closed with counted :keystore-locked-ack-skipped
+                         (false? (get (hub-common/fx-reply ack-nil) "ok"))
+                         (nil? (get (hub-common/fx-reply ack-nil) "ack_request"))
+                         (= 1 (get-in (first ack-nil) [:diagnostics :keystore-locked-ack-skipped]))
+                         (some #(= :keystore-locked-ack-skipped (:code %)) (second ack-nil))
+                         (nil? (get (hub-common/fx-reply poll-nil) "ack_request"))
+                         (= 1 (get-in (first poll-nil) [:diagnostics :keystore-locked-ack-skipped]))
+                         (some #(= :keystore-locked-ack-skipped (:code %)) (second poll-nil))
+                         ;; valid privkey returns signed ack_request
+                         (string? (get-in (hub-common/fx-reply ack-sig) ["ack_request" "signature"]))
+                         (string? (get-in (hub-common/fx-reply poll-sig) ["ack_request" "signature"])))))))
+
+(defspec ^{:fast true
+           :doc "BIP-080A0: step-light-state! rejects bare map replacement loudly (counted :fx/diagnose) and preserves concurrent state updates when pure reducer functions / merge-state-delta are applied."}
+  prop-bip080a0-step-light-state-concurrent-preservation 30
+  (prop/for-all [ep1 (gen/choose 1 500)
+                 ep2 (gen/choose 501 1000)
+                 extra-v (gen/choose 1 1000)]
+                (let [base {:epoch ep1 :diagnostics {:d1 1}}
+                      sa (atom base)
+                      diags (atom [])
+                      ;; Simulate concurrent update to unrelated key + diagnostic counter
+                      _ (ln-shared/step-light-state! sa #(-> % (assoc :concurrent-k extra-v) (core-infra/bump-diagnostic-counter :d-conc)))
+                      ;; Bare map replacement MUST be rejected loudly without clobbering :concurrent-k
+                      _ (ln-shared/step-light-state! sa {:epoch ep2} nil {:on-diagnose! #(swap! diags conj %)})
+                      after-bad @sa
+                      ;; Pure delta reducer from stale base -> target preserves concurrent updates
+                      target (-> base (assoc :epoch ep2) (core-infra/bump-diagnostic-counter :d1))
+                      after-good (ln-shared/step-light-state! sa #(ln-shared/merge-state-delta % base target))]
+                  (and (= ep1 (:epoch after-bad))
+                       (= extra-v (:concurrent-k after-bad))
+                       (= 1 (get-in after-bad [:diagnostics :invalid-light-state-commit]))
+                       (= :invalid-light-state-commit (:code (first @diags)))
+                       (= ep2 (:epoch after-good))
+                       (= extra-v (:concurrent-k after-good))
+                       (= 2 (get-in after-good [:diagnostics :d1]))
+                       (= 1 (get-in after-good [:diagnostics :d-conc]))))))
+
+(defspec ^{:fast true
+           :doc "BIP-080A0: hub-pers/encode-light-state -> decode-light-state ALWAYS strips :connected?, :connection-error, and :kernel so persisted state.fressian never contains runtime liveness or kernel roots."}
+  prop-bip080a0-encode-light-state-disk-hygiene 30
+  (prop/for-all [ep (gen/choose 1 10000)
+                 conn? gen/boolean
+                 err-s (gen/elements [nil "send-failed" "connection-closed"])]
+                (let [polluted {:epoch ep
+                                :connected? conn?
+                                :connection-error err-s
+                                :kernel {:generation 3 :durable {:epoch ep}}}
+                      decoded (hub-pers/decode-light-state (hub-pers/encode-light-state polluted))]
+                  (and (= ep (:epoch decoded))
+                       (not (contains? decoded :connected?))
+                       (not (contains? decoded :connection-error))
+                       (not (contains? decoded :kernel))))))
 
 (defspec ^{:fast true
            :doc "BIP-079B: sign-or-defer-envelope and hub ack/governance builders emit canonical :fx/crypto :sign-and-emit on :defer-crypto/nil and verified signatures with raw privkey."}

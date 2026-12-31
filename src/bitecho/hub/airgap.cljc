@@ -146,6 +146,22 @@
                (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))]
     (common/sign-or-defer-envelope base privkey-bytes pk (canonical-relay-poll-string pk seq-num ts nonce) "signature")))
 
+(defn- chunk-mismatch-res
+  [state r]
+  (common/hub-ok (common/bump-diag state :chunk-checksum-mismatch)
+                 {"ok" false "error" (:error r) "expected" (:expected r) "actual" (:actual r) "line" (:line r)}
+                 [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error r) "expected" (:expected r) "actual" (:actual r)})]))
+
+(defn- resolve-ack-request
+  [state privkey-bytes ack-seq ack-bseq now-ms]
+  (if (nil? privkey-bytes)
+    {:state (common/bump-diag state :keystore-locked-ack-skipped)
+     :fx [{:fx/type :fx/diagnose :code :keystore-locked-ack-skipped :reason :keystore-locked-ack-skipped :max-relay-seq ack-seq}]}
+    (let [raw (build-ack-request-map (:pubkey state) privkey-bytes ack-seq ack-bseq now-ms)]
+      (if-let [ce (:crypto-effect raw)]
+        {:state state :deferred? true :fx [ce]}
+        {:state state :ack-req raw :fx []}))))
+
 (defn exec-import-poll
   "Pure reducer for import-poll. Ingests raw poll JSON, chunked lines, or hex envelopes.
    Passes each envelope through handle-wire-payload, updates :last-relay-seq and :last-broadcast-seq,
@@ -154,16 +170,11 @@
    (exec-import-poll state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
    (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
-         raw-data (or (get cmd-map "file_content") (get cmd-map "file-content")
-                      (get cmd-map "json") (:json cmd-map)
-                      (get cmd-map "text") (:text cmd-map)
-                      (get cmd-map "payload") (:payload cmd-map))
+         raw-data (some #(get cmd-map %) ["file_content" "file-content" "json" :json "text" :text "payload" :payload])
          payloads (parse-poll-payloads raw-data)]
      (cond
        (and (map? payloads) (false? (:ok? payloads)))
-       (common/hub-ok (common/bump-diag state :chunk-checksum-mismatch)
-                      {"ok" false "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads) "line" (:line payloads)}
-                      [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads)})])
+       (chunk-mismatch-res state payloads)
 
        (empty? payloads)
        (common/hub-ok state {"ok" false "error" "empty-or-invalid-poll-data"})
@@ -194,27 +205,18 @@
                              init-res
                              payloads)
              max-relay-seq (:max-relay-seq reduced)
-             ack-skipped? (and (pos? max-relay-seq) (nil? privkey-bytes))
-             new-st (cond-> (assoc (:state reduced)
-                                   :last-relay-seq max-relay-seq
-                                   :last-broadcast-seq (:max-bseq reduced))
-                      ack-skipped?
-                      (common/bump-diag :keystore-locked-ack-skipped))
-             ack-req (when (and (pos? max-relay-seq) (some? privkey-bytes))
-                       (build-ack-request-map (:pubkey state) privkey-bytes
-                                              max-relay-seq
-                                              (:max-bseq reduced)
-                                              nil))
+             base-st (assoc (:state reduced)
+                            :last-relay-seq max-relay-seq
+                            :last-broadcast-seq (:max-bseq reduced))
+             ack-res (if (pos? max-relay-seq)
+                       (resolve-ack-request base-st privkey-bytes max-relay-seq (:max-bseq reduced) nil)
+                       {:state base-st :fx []})
+             ack-req (:ack-req ack-res)
              extra-fx (cond-> (into (mapv common/send-fx (:envelopes reduced))
                                     (map common/stdout-fx (:events reduced)))
-                        ack-skipped?
-                        (conj {:fx/type :fx/diagnose
-                               :code :keystore-locked-ack-skipped
-                               :reason :keystore-locked-ack-skipped
-                               :max-relay-seq max-relay-seq})
-                        (seq (:dials reduced))
-                        (into (map common/stream-dial-fx (:dials reduced))))]
-         (common/hub-ok new-st
+                        (seq (:fx ack-res)) (into (:fx ack-res))
+                        (seq (:dials reduced)) (into (map common/stream-dial-fx (:dials reduced))))]
+         (common/hub-ok (:state ack-res)
                         (cond-> {"ok" true
                                  "imported_count" (:count reduced)
                                  "last_relay_seq" max-relay-seq
@@ -230,14 +232,10 @@
    (exec-import state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
    (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
-         raw-hex (or (get cmd-map "hex") (:hex cmd-map)
-                     (get cmd-map "file_content") (get cmd-map "file-content")
-                     (get cmd-map "text") (:text cmd-map))
+         raw-hex (some #(get cmd-map %) ["hex" :hex "file_content" "file-content" "text" :text])
          v-res (verify-and-strip-chunk-prefixes raw-hex)]
      (if-not (:ok? v-res)
-       (common/hub-ok (common/bump-diag state :chunk-checksum-mismatch)
-                      {"ok" false "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res) "line" (:line v-res)}
-                      [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res)})])
+       (chunk-mismatch-res state v-res)
        (let [clean-hex (:hex v-res)
              bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
@@ -263,15 +261,9 @@
   ([state cmd-map privkey-bytes opts]
    (let [subs-fn (or (:effective-subscribed-subnets opts) common/effective-subscribed-subnets)
          pk (common/normalize-pubkey-hex (:pubkey state))
-         since-seq (long (or (get cmd-map "since_seq") (get cmd-map "since-seq")
-                             (:since_seq cmd-map) (:since-seq cmd-map)
-                             (:last-relay-seq state) 0))
-         since-bseq (long (or (get cmd-map "since_broadcast_seq") (get cmd-map "since-broadcast-seq")
-                              (:since_broadcast_seq cmd-map) (:since-broadcast-seq cmd-map)
-                              (:last-broadcast-seq state) 0))
-         ts (long (or (get cmd-map "now_ms") (:now-ms cmd-map)
-                      (get cmd-map "timestamp_ms") (get cmd-map "timestamp-ms")
-                      (:epoch state 0)))
+         since-seq (long (or (some #(get cmd-map %) ["since_seq" "since-seq" :since_seq :since-seq]) (:last-relay-seq state) 0))
+         since-bseq (long (or (some #(get cmd-map %) ["since_broadcast_seq" "since-broadcast-seq" :since_broadcast_seq :since-broadcast-seq]) (:last-broadcast-seq state) 0))
+         ts (long (or (some #(get cmd-map %) ["now_ms" :now-ms "timestamp_ms" "timestamp-ms"]) (:epoch state 0)))
          nonce (str "poll-" since-seq "-" (subs pk 0 (min 8 (count pk))) "-" ts)
          signing-str (canonical-relay-poll-string pk since-seq ts nonce)
          sig-hex (:sig (principal/prove privkey-bytes signing-str))
@@ -286,6 +278,9 @@
               "signature" sig-hex}]
      (common/hub-ok state {"ok" true "poll_request" req}))))
 
+(def ^:private ack-target-keys
+  ["session_id" "session-id" "session" :session_id :session-id :session "to" :to "peer" :peer "callee" :callee])
+
 (defn exec-ack
   "Pure helper for ack. If session target is provided, emits a session-ack envelope for that session.
    Otherwise emits a relay ack_request."
@@ -294,11 +289,7 @@
   ([state cmd-map privkey-bytes opts]
    (let [resolve-fn (or (:resolve-session-id opts) hub-msg/resolve-session-id)
          ack-env-fn (or (:build-session-ack-envelope opts) hub-msg/build-session-ack-envelope)
-         target (or (get cmd-map "session_id") (get cmd-map "session-id") (get cmd-map "session")
-                    (:session_id cmd-map) (:session-id cmd-map) (:session cmd-map)
-                    (get cmd-map "to") (:to cmd-map)
-                    (get cmd-map "peer") (:peer cmd-map)
-                    (get cmd-map "callee") (:callee cmd-map))]
+         target (some #(get cmd-map %) ack-target-keys)]
      (if target
        (let [resolved-sid (when (fn? resolve-fn) (resolve-fn state cmd-map :open))]
          (cond
@@ -320,17 +311,17 @@
                  (common/hub-ok state
                                 {"ok" true "session_id" sid "ack_seq" contig "acked_seq" msg-seq}
                                 (when env [(common/send-fx env)])))))))
-       (let [up-to-seq (long (or (get cmd-map "up_to_seq") (get cmd-map "up-to-seq")
-                                 (get cmd-map "seq") (:seq cmd-map)
-                                 (:up_to_seq cmd-map) (:up-to-seq cmd-map) 0))
-             up-to-bseq (when-let [b (or (get cmd-map "up_to_broadcast_seq") (get cmd-map "up-to-broadcast-seq")
-                                         (:up_to_broadcast_seq cmd-map) (:up-to-broadcast-seq cmd-map))]
+       (let [up-to-seq (long (or (some #(get cmd-map %) ["up_to_seq" "up-to-seq" "seq" :seq :up_to_seq :up-to-seq]) 0))
+             up-to-bseq (when-let [b (some #(get cmd-map %) ["up_to_broadcast_seq" "up-to-broadcast-seq" :up_to_broadcast_seq :up-to-broadcast-seq])]
                           (long b))
-             now-ms (long (or (get cmd-map "now_ms") (:now-ms cmd-map)
-                              (get cmd-map "timestamp_ms") (get cmd-map "timestamp-ms")
-                              (:epoch state 0)))
-             ack-req (build-ack-request-map (:pubkey state) privkey-bytes up-to-seq up-to-bseq now-ms)]
-         (common/hub-ok state {"ok" true "ack_request" ack-req}))))))
+             now-ms (long (or (some #(get cmd-map %) ["now_ms" :now-ms "timestamp_ms" "timestamp-ms"]) (:epoch state 0)))
+             ack-res (resolve-ack-request state privkey-bytes up-to-seq up-to-bseq now-ms)]
+         (common/hub-ok (:state ack-res)
+                        (cond
+                          (:ack-req ack-res) {"ok" true "ack_request" (:ack-req ack-res)}
+                          (:deferred? ack-res) {"ok" true "deferred" true}
+                          :else {"ok" false "error" "keystore-locked-ack-skipped"})
+                        (:fx ack-res)))))))
 
 (defn- attach-env-hex
   [[st fx] pick-fn include-all?]
@@ -363,8 +354,7 @@
    Otherwise emits a signed Proof-of-Possession ack request map."
   ([state cmd-map privkey-bytes] (exec-export-ack state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [target (some #(get cmd-map %) ["session_id" "session-id" "session" :session_id :session-id :session
-                                        "to" :to "peer" :peer "callee" :callee])
+   (let [target (some #(get cmd-map %) ack-target-keys)
          res (exec-ack state cmd-map privkey-bytes opts)]
      (if target (attach-env-hex res first false) res))))
 
@@ -401,27 +391,9 @@
    (delegate-export state cmd-map privkey-bytes opts :exec-p2p-answer hub-session/exec-p2p-answer "missing-p2p-answer-fn" last false)))
 
 (defn derive-parent-subnet-id
-  "BIP-026 S4.1: Derives parent subnet ID from:
-   1. explicit parent-sid,
-   2. parent prefix of hierarchical sub-id (stripping final /segment),
-   3. (:subnet-id state) when distinct from sub-id,
-   4. fallback \"global\"."
+  "BIP-026 S4.1: Delegates to `bitecho.hub.common/derive-parent-subnet-id`."
   [state sub-id explicit-parent]
-  (cond
-    (and (string? explicit-parent) (not (str/blank? explicit-parent)))
-    explicit-parent
-
-    (and (string? sub-id) (str/includes? sub-id "/"))
-    (let [idx (.lastIndexOf ^String sub-id "/")]
-      (if (pos? idx) (subs sub-id 0 idx) (or (:subnet-id state) "global")))
-
-    (and (string? (:subnet-id state))
-         (not (str/blank? (:subnet-id state)))
-         (not= (:subnet-id state) sub-id))
-    (:subnet-id state)
-
-    :else
-    "global"))
+  (common/derive-parent-subnet-id state sub-id explicit-parent))
 
 (defn ensure-light-node-subnet-mux
   "Ensures local parent/child subnet mux instances exist for `sub-id`."
