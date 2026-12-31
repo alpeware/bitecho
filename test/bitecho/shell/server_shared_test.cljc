@@ -54,7 +54,7 @@
             #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.identity :as shell-identity])
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.infra :as shell-infra])

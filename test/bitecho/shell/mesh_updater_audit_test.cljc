@@ -19,7 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as cc]
             [clojure.string :as str]

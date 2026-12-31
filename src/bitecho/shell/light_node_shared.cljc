@@ -38,7 +38,7 @@
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]

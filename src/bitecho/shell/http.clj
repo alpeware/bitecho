@@ -57,7 +57,7 @@
            [java.security.cert CertificateFactory X509Certificate]
            [java.text SimpleDateFormat]
            [java.time Duration]
-           [java.util Arrays Base64 Date]
+           [java.util Arrays Date]
            [java.util.concurrent Executors ExecutorService]
            [java.util.concurrent.atomic AtomicInteger]
            [java.util.zip GZIPOutputStream]
@@ -78,9 +78,6 @@
 ;; =============================================================================
 ;; 1. X.509 Certificate Generation, PEM Codec, & Dynamic mTLS SSLContext
 ;; =============================================================================
-
-(def ^:private mime-encoder
-  (Base64/getMimeEncoder 64 (.getBytes "\n" StandardCharsets/US_ASCII)))
 
 (defn- try-nil [f] (try (f) (catch Exception _ nil)))
 
@@ -140,16 +137,12 @@
 (defn encode-cert-pem
   "Serializes an `X509Certificate` to PEM."
   [^X509Certificate cert]
-  (str "-----BEGIN CERTIFICATE-----\n"
-       (.encodeToString mime-encoder (.getEncoded cert))
-       "\n-----END CERTIFICATE-----\n"))
+  (identity/encode-cert-pem cert))
 
 (defn encode-private-key-pem
   "Serializes a PKCS#8 `PrivateKey` to PEM."
   [^PrivateKey k]
-  (str "-----BEGIN PRIVATE KEY-----\n"
-       (.encodeToString mime-encoder (.getEncoded k))
-       "\n-----END PRIVATE KEY-----\n"))
+  (identity/encode-private-key-pem k))
 
 (defn parse-cert-chain-pem
   "Parses one or more X.509 certificates from a PEM string."

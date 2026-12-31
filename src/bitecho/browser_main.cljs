@@ -47,7 +47,7 @@
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.browser-shell :as browser-shell]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]

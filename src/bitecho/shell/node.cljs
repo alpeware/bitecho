@@ -10,9 +10,9 @@
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
@@ -188,84 +188,44 @@
         (:durable san)
         (throw (ex-info "Forbidden keys found in durable state on disk" san))))))
 
+(defn- node-persist!
+  [node-atom fx enqueue-events! barrier?]
+  (driver/shell-persist-durable!
+   node-atom fx enqueue-events! barrier?
+   (fn [state-file encoded]
+     (if (and (not barrier?) node-fsp)
+       (do (atomic-write-file-async! state-file (js/Buffer.from encoded) 0600) {:ok? true})
+       (write-atomic-fsync! state-file encoded (:tmp-seq (swap! node-atom update :tmp-seq (fnil inc 0))))))))
+
 (defn- execute-node-effect!
   [node-atom fx enqueue-events!]
   (case (:fx/type fx)
-    :fx/stream
-    (do
-      (when-let [f (:on-stream-send @node-atom)]
-        (f fx))
-      (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
-
-    :fx/cas
-    (if-let [f (:on-cas @node-atom)]
-      (f fx)
-      (do
-        (swap! node-atom
-               (fn [st]
-                 (case (:op fx)
-                   :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
-                   :delete-chunk (update st :cas dissoc (:cid fx))
-                   (update st :cas-ops schema/conj-bounded fx))))
-        nil))
-
-    :fx/persist
-    (let [st @node-atom
-          state-file (:state-file st)
-          allow-mem? (boolean (:allow-memory-only? st))
-          has-path? (schema/non-blank-str? state-file)
-          san (runtime/sanitize-persist-durable (:durable fx))
-          fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
-      (cond
-        (not (:ok? san)) (fail! (:code san))
-        (and (not has-path?) (not allow-mem?)) (fail! :missing-state-file)
-        :else
-        (try
-          (let [encoded (fressian/encode-canonical (:durable san))
-                tmp-seq (:tmp-seq (swap! node-atom update :tmp-seq (fnil inc 0)))
-                dir-res (when has-path? (write-atomic-fsync! state-file encoded tmp-seq))
-                dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))]
-            (when dir-failed?
-              (let [diag-fx {:fx/type :fx/diagnose
-                             :code :parent-dir-fsync-failed :detail (:detail dir-res)}]
-                (when-let [f (:on-telemetry @node-atom)] (f diag-fx))
-                (swap! node-atom update :telemetry schema/conj-bounded diag-fx)))
-            (if (and dir-failed? (boolean (:strict-dir-fsync? @node-atom)))
-              (fail! :parent-dir-fsync-failed)
-              (do
-                (when-let [f (:on-persist @node-atom)] (f fx))
-                (swap! node-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
-                (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}]))))
-          (catch :default _ (fail! :persist-io-failed)))))
-
-    :fx/crypto
-    (do
-      (swap! node-atom update :crypto-requests schema/conj-bounded fx)
-      (let [st @node-atom
-            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
-        (when (fn? enqueue-events!)
-          (enqueue-events! [ev]))))
-
-    :fx/timer
-    (do
-      (when-let [f (:on-timer @node-atom)]
-        (f fx))
-      (swap! node-atom update :timers schema/conj-bounded fx))
-
-    (:fx/emit :fx/diagnose)
-    (do
-      (when-let [f (:on-telemetry @node-atom)]
-        (f fx))
-      (swap! node-atom update :telemetry schema/conj-bounded fx))
-
+    (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @node-atom)] (f fx))
+                              (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
+    :fx/cas (driver/shell-cas-op! node-atom fx)
+    :fx/persist (node-persist! node-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
+    :fx/crypto (driver/shell-crypto-op! node-atom fx enqueue-events!)
+    :fx/timer (do (when-let [f (:on-timer @node-atom)] (f fx))
+                  (swap! node-atom update :timers schema/conj-bounded fx))
+    (:fx/host :fx/exec) (driver/shell-host-control! node-atom fx enqueue-events!)
+    (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @node-atom)] (f fx))
+                                (swap! node-atom update :telemetry schema/conj-bounded fx))
     nil))
 
 (defrecord ^{:doc "Node.js `IShell` implementation with exclusive `wx` + write-loop + `fs.fsyncSync` + `fs.renameSync` + parent-dir fsync persistence."}
  NodeShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects]
-      (execute-node-effect! state-atom fx enqueue-events!))))
+    (doseq [fx effects] (execute-node-effect! state-atom fx enqueue-events!)))
+  (write-barrier-fsync! [_ req enqueue-events!]
+    (node-persist! state-atom req enqueue-events! true))
+  (write-async-atomic! [_ req enqueue-events!]
+    (node-persist! state-atom req enqueue-events! false))
+  (http-request! [_ req enqueue-events!]
+    (driver/shell-http-request! state-atom req enqueue-events! 16))
+  (host-control! [_ fx enqueue-events!]
+    (driver/shell-host-control! state-atom fx enqueue-events!))
+  (shell-capabilities [_] (driver/shell-caps true 16)))
 
 (defn create-node-shell
   "Creates a `NodeShell` instance with a single root atom (`SC-1`).
@@ -477,3 +437,41 @@
                                     (.then (fn [_] (when on-applied! (on-applied! cid)) (.exit ^js js/process 0)))
                                     (.catch (fn [e] (when on-swap-fail! (on-swap-fail! e)) (fail-hc!)))))))))))
           (.catch (fn [_] (fail-hc!)))))))
+
+(defn start-node-updater-loop!
+  "Shared Node.js light/full auto-updater loop backed by `driver/dispatch-updater-effect!`."
+  [{:keys [updater-atom stage-atom policy-path bundle-path stage-prefix initial-delay-ms poll-ms
+           base-io on-persist-err! on-stage-err! on-restore-lkg! swap-opts-fn]}]
+  (let [upd-io (merge base-io
+                      {:persist-policy! #(when policy-path
+                                           (try (atomic-write-file! policy-path (pr-str %) 0600)
+                                                (catch :default e (when on-persist-err! (on-persist-err! e)))))
+                       :schedule-retry! (fn [delay-ms f]
+                                          (when-let [prev (:retry-timer @stage-atom)] (js/clearTimeout prev))
+                                          (swap! stage-atom assoc :retry-timer (js/setTimeout f delay-ms)))
+                       :set-staged-bytes! #(swap! stage-atom assoc :bytes %)
+                       :stage-bundle! (fn [eff]
+                                        (when-let [bs (and bundle-path (or (:bytes eff) (:bytes @stage-atom)))]
+                                          (let [[tmp-p wp] (stage-node-update-bundle! bundle-path stage-prefix (:cid eff) bs on-stage-err!)]
+                                            (swap! stage-atom assoc :bytes bs :path tmp-p :write-promise wp))))
+                       :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
+                                       (let [{:keys [path write-promise]} @stage-atom]
+                                         (execute-node-update-swap!
+                                          (merge {:bundle-path bundle-path :tmp-p path :write-p write-promise
+                                                  :gen generation :cid cid :dispatch! dispatch!}
+                                                 (swap-opts-fn)))))
+                       :restore-lkg! (fn [eff]
+                                       (when-let [tmp-p (:path @stage-atom)]
+                                         (-> (.unlink ^js node-fsp tmp-p) (.catch (fn [_] nil))))
+                                       (when on-restore-lkg! (on-restore-lkg! eff)))})
+        dispatch! (fn dispatch! [ev]
+                    (doseq [eff (driver/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
+                      (driver/dispatch-updater-effect! eff upd-io dispatch!)))
+        t0 (js/setTimeout #(dispatch! {:type :poll-tick}) (long (or initial-delay-ms 15000)))
+        iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
+    (fn []
+      (js/clearTimeout t0)
+      (js/clearInterval iv)
+      (when-let [rt (:retry-timer @stage-atom)]
+        (js/clearTimeout rt)
+        (swap! stage-atom assoc :retry-timer nil)))))

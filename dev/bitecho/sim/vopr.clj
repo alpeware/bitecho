@@ -37,7 +37,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.sim :as sim-shell]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]

@@ -60,7 +60,7 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.node :as node-shell]
             [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
@@ -5049,10 +5049,9 @@
                       :persisted-policy persisted-pol})
            updater-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater] (deploy/init-light-updater-state init-cfg))
            stage-atom (init-cursor! runtime-metrics-atom [:subsystems :auto-updater-stage] {:bytes nil :path nil :write-promise nil :retry-timer nil})
-           fsp (.-promises node-fs)
            peer-conns (:peer-conns mesh-ctx)
            rt (:rt mesh-ctx)
-           updater-io
+           base-io
            {:pointer-url pointer-url
             :trusted-deploy-authorities trusted-auths
             :read-epoch read-cur-epoch
@@ -5067,12 +5066,6 @@
                              (if (= :malformed-crl-edn reason)
                                (log-diag! :full-update-malformed-crl :node-id nid :url url)
                                (log-diag! :full-update-fetch-crl-failed :node-id nid :url url :error error)))
-            :persist-policy! (fn [pol]
-                               (when policy-path
-                                 (try
-                                   (node-shell/atomic-write-file! policy-path (pr-str pol) 0600)
-                                   (catch :default e
-                                     (log-diag! :full-update-persist-policy-failed :node-id nid :error (str e))))))
             :fetch-mesh-chunks! (fn [eff dispatch!]
                                   (let [gen (:generation eff)
                                         cid (:cid eff)
@@ -5083,15 +5076,13 @@
                                            peer-conns cid eff
                                            (fn [mres]
                                              (if (and (:ok? mres) (fressian/bytes? (:bytes mres)))
-                                               (do
-                                                 (swap! stage-atom assoc :bytes (:bytes mres))
-                                                 (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes mres) :source :mesh :generation gen}))
+                                               (do (swap! stage-atom assoc :bytes (:bytes mres))
+                                                   (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes mres) :source :mesh :generation gen}))
                                                (dispatch! {:type :mesh-fetch-failed :cid cid :reason (or (:reason mres) :not-found) :generation gen})))))]
                                     (cond
                                       (fressian/bytes? hot-bs)
-                                      (do
-                                        (swap! stage-atom assoc :bytes hot-bs)
-                                        (dispatch! {:type :blob-fetched :cid cid :bytes hot-bs :source :local-cas :generation gen}))
+                                      (do (swap! stage-atom assoc :bytes hot-bs)
+                                          (dispatch! {:type :blob-fetched :cid cid :bytes hot-bs :source :local-cas :generation gen}))
 
                                       rt
                                       (resolve-cid-blob-async!
@@ -5104,48 +5095,26 @@
                                            (query-peers!))))
 
                                       :else (query-peers!))))
-            :schedule-retry! (fn [delay-ms f]
-                               (when-let [prev (:retry-timer @stage-atom)] (js/clearTimeout prev))
-                               (swap! stage-atom assoc :retry-timer (js/setTimeout f delay-ms)))
-            :set-staged-bytes! #(swap! stage-atom assoc :bytes %)
             :on-blob-error! (fn [{:keys [cid url status error]}]
                               (log-diag! :full-update-fetch-blob-failed :node-id nid :cid cid :url url :status status :error error))
-            :stage-bundle! (fn [eff]
-                             (when-let [bs (and bundle-path (or (:bytes eff) (:bytes @stage-atom)))]
-                               (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
-                                                 bundle-path ".bitecho-full-update-" (:cid eff) bs
-                                                 #(log-diag! :full-update-stage-failed :node-id nid :detail (.-message %)))]
-                                 (swap! stage-atom assoc :bytes bs :path tmp-p :write-promise wp))))
-            :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
-                            (let [{:keys [path write-promise]} @stage-atom]
-                              (node-shell/execute-node-update-swap!
-                               {:bundle-path bundle-path :tmp-p path :write-p write-promise
-                                :gen generation :cid cid
-                                :active-tr (or (:manifest (verify-full-node-boot-trusted-root! config)) state-root/bundled-trusted-root-manifest)
-                                :check-args ["--self-test"] :check-timeout-ms 15000
-                                :check-ok-fn (fn [err stdout _]
-                                               (and (nil? err) (try (true? (aget (js/JSON.parse (str stdout)) "ok")) (catch :default _ false))))
-                                :on-trust-fail! #(do (inc-diag! %) (log-diag! % :node-id nid :preserve_active true :preserve_lkg true))
-                                :on-applied! (fn [cid]
-                                               (log-diagnostic! {:fx/type :fx/emit :op :auto-update-applied :node-id nid :cid cid :restarting true})
-                                               (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
-                                :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))
-                                :dispatch! dispatch!})))
-            :restore-lkg! (fn [eff]
-                            (when-let [tmp-p (:path @stage-atom)] (-> (.unlink fsp tmp-p) (.catch (fn [_] nil))))
-                            (log-diag! :full-update-rolled-back :node-id nid :lkg-version (:lkg-version eff)))
-            :on-diagnose! #(log-diagnostic! (assoc % :node-id nid))}
-           dispatch! (fn dispatch! [ev]
-                       (doseq [eff (kernel-exec/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
-                         (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
-           t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 20000)
-           iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
-       (fn []
-         (js/clearTimeout t0)
-         (js/clearInterval iv)
-         (let [prev (swap-prev! stage-atom assoc :retry-timer nil)]
-           (when-let [rt-t (:retry-timer prev)]
-             (js/clearTimeout rt-t))))))))
+            :on-diagnose! #(log-diagnostic! (assoc % :node-id nid))}]
+       (node-shell/start-node-updater-loop!
+        {:updater-atom updater-atom :stage-atom stage-atom :policy-path policy-path
+         :bundle-path bundle-path :stage-prefix ".bitecho-full-update-" :initial-delay-ms 20000 :poll-ms poll-ms
+         :base-io base-io
+         :on-persist-err! #(log-diag! :full-update-persist-policy-failed :node-id nid :error (str %))
+         :on-stage-err! #(log-diag! :full-update-stage-failed :node-id nid :detail (.-message %))
+         :on-restore-lkg! #(log-diag! :full-update-rolled-back :node-id nid :lkg-version (:lkg-version %))
+         :swap-opts-fn (fn []
+                         {:active-tr (or (:manifest (verify-full-node-boot-trusted-root! config)) state-root/bundled-trusted-root-manifest)
+                          :check-args ["--self-test"] :check-timeout-ms 15000
+                          :check-ok-fn (fn [err stdout _]
+                                         (and (nil? err) (try (true? (aget (js/JSON.parse (str stdout)) "ok")) (catch :default _ false))))
+                          :on-trust-fail! #(do (inc-diag! %) (log-diag! % :node-id nid :preserve_active true :preserve_lkg true))
+                          :on-applied! (fn [cid]
+                                         (log-diagnostic! {:fx/type :fx/emit :op :auto-update-applied :node-id nid :cid cid :restarting true})
+                                         (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
+                          :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))})})))))
 
 (defn start-validator-mesh-node!
   "Starts a full Bitecho validator & mesh node on Node.js (`:5000..5005` DataChannel peer mesh,

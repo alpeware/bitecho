@@ -82,7 +82,7 @@
    :max-wal-replay-implementations 1
    :max-gateway-reducers 0
    :max-payment-hwm-writers 1
-   :max-unhandled-emitted-fx-ops 55
+   :max-unhandled-emitted-fx-ops 0
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
    :max-core-shell-requires 2
@@ -236,7 +236,7 @@
    :principal/prove {:ns 'bitecho.crypto.principal :names #{"prove"}}
    :grant/issue-grant {:ns 'bitecho.core.grant :names #{"issue-grant"}}
    :create-runtime {:ns 'bitecho.runtime :names #{"create-runtime"}}
-   :step-and-exec! {:ns 'bitecho.shell.kernel-exec :names #{"step-and-exec!"}}
+   :step-and-exec! {:ns 'bitecho.shell.driver :names #{"step-and-exec!"}}
    :transition-persist {:ns 'bitecho.kernel :names #{"transition-persist"}}})
 
 (def ^:private dup-allowlist
@@ -1154,12 +1154,65 @@
            (vswap! pairs conj [(:fx/type x) (when (keyword? (:op x)) (:op x))])))))
     @pairs))
 
+(defn- handler-binding-val?
+  "Returns true iff AST form `v` represents a real handler binding (fn, symbol, call, or nested map)
+   rather than a bare scalar/keyword data literal."
+  [v]
+  (and (some? v)
+       (not (keyword? v))
+       (not (string? v))
+       (not (number? v))
+       (not (boolean? v))))
+
+(defn- add-dispatch-key!
+  [kws k]
+  (cond
+    (keyword? k) (vswap! kws conj k)
+    (and (vector? k) (= 2 (count k)) (keyword? (second k))) (vswap! kws conj (second k))))
+
 (defn extract-handled-fx-keywords
-  "Extracts the set of keyword tokens referenced in shell dispatcher `forms`."
+  "BIP-080A1: Extracts effect `:op` keywords from REAL dispatch bindings in shell dispatcher
+   `forms` (`case`, `condp`, `defmethod`, handler-table maps, and `assoc` handler-table builders),
+   ignoring bare keyword mentions in comments, strings, vectors, or data/effect literals."
   [forms]
   (let [kws (volatile! #{})]
     (doseq [form forms]
-      (walk-code form (fn [x] (when (keyword? x) (vswap! kws conj x)))))
+      (walk-code
+       form
+       (fn [x]
+         (cond
+           (map? x)
+           (doseq [[k v] x]
+             (when (handler-binding-val? v)
+               (add-dispatch-key! kws k)))
+
+           (seq? x)
+           (let [hd (first x)]
+             (cond
+               (= 'case hd)
+               (doseq [[test-const _] (partition 2 (drop 2 x))]
+                 (cond
+                   (keyword? test-const) (vswap! kws conj test-const)
+                   (seq? test-const) (doseq [el test-const :when (keyword? el)] (vswap! kws conj el))))
+
+               (= 'condp hd)
+               (doseq [[test-expr _] (partition 2 (drop 3 x))]
+                 (cond
+                   (keyword? test-expr) (vswap! kws conj test-expr)
+                   (set? test-expr) (doseq [el test-expr :when (keyword? el)] (vswap! kws conj el))))
+
+               (= 'defmethod hd)
+               (let [dv (nth x 2 nil)]
+                 (cond
+                   (keyword? dv) (vswap! kws conj dv)
+                   (vector? dv) (doseq [el dv :when (keyword? el)] (vswap! kws conj el))))
+
+               (= 'assoc hd)
+               (let [args (rest x)
+                     pairs (if (odd? (count args)) (partition 2 (rest args)) (partition 2 args))]
+                 (doseq [[k v] pairs]
+                   (when (handler-binding-val? v)
+                     (add-dispatch-key! kws k))))))))))
     @kws))
 
 (defn extract-handled-snapshot-ops
@@ -1173,12 +1226,12 @@
 
 (defn compute-snapshot-effect-coverage
   "Computes Core-to-Shell coverage for `snapshot/core.cljc` vs JVM (`shell/mesh.clj`)
-   and Node.js (`shell/kernel_exec.cljc` + `full_node_main.cljs`)."
+   and Node.js (`shell/driver.cljc` + `full_node_main.cljs`)."
   ([]
    (compute-snapshot-effect-coverage
     (ratchet/read-parsed-forms "src/bitecho/snapshot/core.cljc")
     (ratchet/read-parsed-forms "src/bitecho/shell/mesh.clj")
-    (concat (ratchet/read-parsed-forms "src/bitecho/shell/kernel_exec.cljc")
+    (concat (ratchet/read-parsed-forms "src/bitecho/shell/driver.cljc")
             (ratchet/read-parsed-forms "src/bitecho/full_node_main.cljs"))))
   ([core-forms jvm-forms node-forms]
    (let [emitted (extract-emitted-fx-pairs core-forms)
@@ -1195,7 +1248,7 @@
 ;; =============================================================================
 
 (def ^:private fx-shell-dispatcher-paths
-  #{"src/bitecho/shell/kernel_exec.cljc"
+  #{"src/bitecho/shell/driver.cljc"
     "src/bitecho/shell/jvm.clj"
     "src/bitecho/shell/node.cljs"
     "src/bitecho/shell/browser_shell.cljs"
@@ -1606,18 +1659,25 @@
                        (empty? pipeline-hits)))))
 
 (defspec ^{:fast true
-           :doc "BIP-067 Wave 1 (Vector 2356): Full emitter-vs-consumer completeness gate catches synthetic unhandled (:fx/type, :op) pairs and unregistered :fx/* families."}
+           :doc "BIP-067 / BIP-080A1: Full emitter-vs-consumer completeness gate requires real handler-table/case/condp/defmethod bindings and rejects bare keyword mentions."}
   prop-fx-emitter-consumer-gate-catches-unhandled-op 40
   (prop/for-all [fx-family (gen/elements [:fx/stream :fx/emit :fx/persist :fx/cas :fx/send :fx/timer :fx/crypto])
                  op-suffix (gen/not-empty gen/string-alphanumeric)]
                 (let [synth-op (keyword (str "unhandled-op-" op-suffix))
                       emitted-src (str "(defn step [] [{:fx/type " fx-family " :op " synth-op "} {:fx/type :fx/bogus :op :noop}])")
-                      shell-src "(defn dispatch [fx] (case (:op fx) :known-op :ok nil))"
+                      shell-src (str "(defn dispatch [fx] ;; " synth-op "\n"
+                                     "  (let [s \"" synth-op "\" v [" synth-op "] m {:fx/type :fx/emit :op " synth-op "}]\n"
+                                     "    (case (:op fx) :known-op :ok nil)))\n"
+                                     "(def tbl {:tbl-op identity})\n"
+                                     "(defn c [fx] (condp = (:op fx) :condp-op :ok nil))\n"
+                                     "(defmethod dm :dm-op [fx] fx)")
                       emitted-pairs (extract-emitted-fx-pairs (e/parse-string-all emitted-src ratchet/parse-opts))
                       shell-kws (extract-handled-fx-keywords (e/parse-string-all shell-src ratchet/parse-opts))
                       cov (compute-full-fx-emitter-consumer-coverage emitted-pairs shell-kws)]
                   (and (contains? (:unhandled-ops cov) [fx-family synth-op])
-                       (contains? (:unregistered-types cov) :fx/bogus)))))
+                       (contains? (:unregistered-types cov) :fx/bogus)
+                       (every? shell-kws [:known-op :tbl-op :condp-op :dm-op])
+                       (not (contains? shell-kws synth-op))))))
 
 (defspec ^{:fast true :doc "BIP-067 Wave 1: Peer-mesh raw wire send scanner catches non-v2 sends while allowing v2 and agent-node sends."}
   prop-raw-peer-mesh-send-scanner-catches-non-v2-send 40

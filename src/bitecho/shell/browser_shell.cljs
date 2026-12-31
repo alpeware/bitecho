@@ -13,30 +13,20 @@
      isolated and recorded as counted `:diagnose` telemetry entries (Zero Silent Failures)."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
+            [bitecho.shell.driver :as driver]
             [clojure.string :as str]))
 
 (def ^:private max-cas-entries 256)
-(def ^:private max-voted-epochs-floor 1024)
 
-(defn- thenable?
-  [v]
-  (and (some? v)
-       (or (instance? js/Promise v)
-           (fn? (.-then ^js v)))))
+(defn- thenable? [v]
+  (and (some? v) (or (instance? js/Promise v) (fn? (.-then ^js v)))))
 
-(defn- merge-and-prune-voted-epochs
-  "Monotonically unions `floor-set` and `incoming-set` (integers only) and caps at
-   the newest `max-voted-epochs-floor` epochs so the `SC-4` floor never regresses
-   and never grows unbounded."
-  [floor-set incoming-set]
-  (let [merged (into (set (filter integer? floor-set))
-                     (filter integer? incoming-set))]
-    (if (> (count merged) max-voted-epochs-floor)
-      (set (take max-voted-epochs-floor (sort > merged)))
-      merged)))
+(defn- merge-voted-epochs
+  [a b]
+  (let [m (into (set (filter integer? a)) (filter integer? b))]
+    (if (> (count m) 1024) (set (take 1024 (sort > m))) m)))
 
 (defn principal-storage-key
   "Derives a per-principal namespaced browser storage key for durable `SC-4` state.
@@ -112,8 +102,7 @@
             (if (:ok? san)
               (let [durable (:durable san)]
                 (when (seq (:voted-epochs durable))
-                  (swap! browser-atom update :voted-epochs-floor
-                         merge-and-prune-voted-epochs (:voted-epochs durable)))
+                  (swap! browser-atom update :voted-epochs-floor merge-voted-epochs (:voted-epochs durable)))
                 durable)
               (throw (ex-info "Forbidden keys found in durable browser state"
                               (assoc san :browser-shell-forbidden-keys? true))))))
@@ -125,46 +114,26 @@
             (record-diagnose! browser-atom :browser-shell-load-durable-failed detail))
           (throw ex))))))
 
-(defn- execute-browser-effect!
+(defn- refuse-browser-barrier!
+  [browser-atom req enqueue-events!]
+  (record-diagnose! browser-atom :durable-barrier-unsupported
+                    {:reason :durable-barrier-unsupported :gen (:gen req) :seq (:seq req)})
+  (when (fn? enqueue-events!)
+    (enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen req) :seq (:seq req)
+                       :error :durable-barrier-unsupported}])))
+
+(defn- browser-persist!
   [browser-atom fx enqueue-events!]
-  (case (:fx/type fx)
-    :fx/stream
-    (do
-      (when-let [f (:on-stream-send @browser-atom)]
-        (try
-          (f fx)
-          (catch :default ex
-            (record-diagnose! browser-atom :on-stream-send-hook-failed (ex-message ex)))))
-      (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
-
-    :fx/cas
-    (if-let [f (:on-cas @browser-atom)]
-      (try
-        (f fx)
-        (catch :default ex
-          (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex))
-          nil))
-      (do
-        (case (:op fx)
-          :put-chunk
-          (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
-          :delete-chunk
-          (swap! browser-atom
-                 (fn [st]
-                   (-> st
-                       (update :cas dissoc (:cid fx))
-                       (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
-          (swap! browser-atom update :cas-ops schema/conj-bounded fx))
-        nil))
-
-    :fx/persist
+  (if (:barrier? fx)
+    (refuse-browser-barrier! browser-atom fx enqueue-events!)
     (let [st @browser-atom
           storage-key (:storage-key st)
           allow-mem? (boolean (:allow-memory-only? st))
           has-key? (schema/non-blank-str? storage-key)
           adapter (or (:persist-adapter st) (default-browser-storage-adapter))
           san (runtime/sanitize-persist-durable (:durable fx))
-          fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
+          fail! #(when (fn? enqueue-events!)
+                   (enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}]))]
       (cond
         (not (:ok? san)) (fail! (:code san))
         (and (not has-key?) (not allow-mem?)) (fail! :missing-storage-key)
@@ -172,7 +141,7 @@
         :else
         (try
           (let [d (:durable san)
-                merged-floor (merge-and-prune-voted-epochs (:voted-epochs-floor st) (:voted-epochs d))
+                merged-floor (merge-voted-epochs (:voted-epochs-floor st) (:voted-epochs d))
                 durable-to-save (if (or (contains? d :voted-epochs) (seq merged-floor))
                                   (assoc d :voted-epochs merged-floor)
                                   d)
@@ -180,8 +149,7 @@
                 save-ret (when has-key? ((:save! adapter) storage-key encoded))]
             (if (thenable? save-ret)
               (do
-                (record-diagnose! browser-atom
-                                  :browser-shell-async-adapter-rejected
+                (record-diagnose! browser-atom :browser-shell-async-adapter-rejected
                                   "BrowserShell :save! must be synchronous; Promise/thenable rejected fail-closed")
                 (fail! :async-adapter-unsupported))
               (do
@@ -191,38 +159,51 @@
                 (swap! browser-atom assoc
                        :voted-epochs-floor merged-floor
                        :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
-                (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}]))))
-          (catch :default _ (fail! :persist-io-failed)))))
+                (when (fn? enqueue-events!)
+                  (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}])))))
+          (catch :default _ (fail! :persist-io-failed)))))))
 
-    :fx/crypto
+(defn- execute-browser-effect!
+  [browser-atom fx enqueue-events!]
+  (case (:fx/type fx)
+    (:fx/stream :fx/send)
     (do
-      (swap! browser-atom update :crypto-requests schema/conj-bounded fx)
-      (let [st @browser-atom
-            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
-        (when (fn? enqueue-events!)
-          (enqueue-events! [ev]))))
+      (when-let [f (:on-stream-send @browser-atom)]
+        (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-stream-send-hook-failed (ex-message ex)))))
+      (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
+
+    :fx/cas
+    (if-let [f (:on-cas @browser-atom)]
+      (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex)) nil))
+      (do
+        (case (:op fx)
+          :put-chunk (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
+          :delete-chunk (swap! browser-atom
+                               #(-> %
+                                    (update :cas dissoc (:cid fx))
+                                    (update :cas-order (fn [ord] (vec (remove #{(:cid fx)} (or ord [])))))))
+          (swap! browser-atom update :cas-ops schema/conj-bounded fx))
+        nil))
+
+    :fx/persist (browser-persist! browser-atom fx enqueue-events!)
+    :fx/crypto (driver/shell-crypto-op! browser-atom fx enqueue-events!)
 
     :fx/timer
     (do
       (when-let [f (:on-timer @browser-atom)]
-        (try
-          (f fx)
-          (catch :default ex
-            (record-diagnose! browser-atom :on-timer-hook-failed (ex-message ex)))))
+        (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-timer-hook-failed (ex-message ex)))))
       (swap! browser-atom update :timers schema/conj-bounded fx))
+
+    (:fx/host :fx/exec) (driver/shell-host-control! browser-atom fx enqueue-events!)
 
     (:fx/emit :fx/diagnose)
     (do
       (swap! browser-atom update :telemetry schema/conj-bounded fx)
       (when-let [f (:on-telemetry @browser-atom)]
-        (try
-          (f fx)
-          (catch :default ex
-            (swap! browser-atom update :telemetry schema/conj-bounded
-                   {:fx/type :fx/diagnose
-                    :level :diagnose
-                    :cause :on-telemetry-hook-failed
-                    :detail (ex-message ex)})))))
+        (try (f fx)
+             (catch :default ex
+               (swap! browser-atom update :telemetry schema/conj-bounded
+                      {:fx/type :fx/diagnose :level :diagnose :cause :on-telemetry-hook-failed :detail (ex-message ex)})))))
 
     (record-diagnose! browser-atom :unknown-fx-type (pr-str (:fx/type fx)))))
 
@@ -230,8 +211,16 @@
  BrowserShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects]
-      (execute-browser-effect! state-atom fx enqueue-events!))))
+    (doseq [fx effects] (execute-browser-effect! state-atom fx enqueue-events!)))
+  (write-barrier-fsync! [_ req enqueue-events!]
+    (refuse-browser-barrier! state-atom req enqueue-events!))
+  (write-async-atomic! [_ req enqueue-events!]
+    (browser-persist! state-atom (assoc req :barrier? false) enqueue-events!))
+  (http-request! [_ req enqueue-events!]
+    (driver/shell-http-request! state-atom req enqueue-events! 6))
+  (host-control! [_ fx enqueue-events!]
+    (driver/shell-host-control! state-atom fx enqueue-events!))
+  (shell-capabilities [_] (driver/shell-caps false 6 {:idb-durability "strict"})))
 
 (defn create-browser-shell
   "Creates a `BrowserShell` instance with a single root atom (`SC-1`).
@@ -250,31 +239,15 @@
   ([]
    (create-browser-shell {}))
   ([opts]
-   (let [explicit-key (when (schema/non-blank-str? (:storage-key opts))
-                        (str/trim (:storage-key opts)))
-         resolved-key (or explicit-key
-                          (principal-storage-key (:principal-id opts)))
-         init-floor (merge-and-prune-voted-epochs #{} (:initial-voted-epochs opts))]
-     (->BrowserShell
-      (atom {:storage-key resolved-key
-             :persist-adapter (:persist-adapter opts)
-             :allow-memory-only? (boolean (:allow-memory-only? opts))
-             :key-provider (:key-provider opts)
-             :dsa-provider (:dsa-provider opts)
-             :voted-epochs-floor init-floor
-             :on-cas (:on-cas opts)
-             :on-persist (:on-persist opts)
-             :on-timer (:on-timer opts)
-             :on-stream-send (:on-stream-send opts)
-             :on-telemetry (:on-telemetry opts)
-             :last-persist-meta nil
-             :sent-stream-frames []
-             :cas {}
-             :cas-order []
-             :cas-ops []
-             :crypto-requests []
-             :timers []
-             :telemetry []})))))
+   (->BrowserShell
+    (atom (merge {:last-persist-meta nil :sent-stream-frames [] :cas {} :cas-order []
+                  :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
+                 (select-keys opts [:persist-adapter :key-provider :dsa-provider
+                                    :on-cas :on-persist :on-timer :on-stream-send :on-telemetry])
+                 {:storage-key (or (when (schema/non-blank-str? (:storage-key opts)) (str/trim (:storage-key opts)))
+                                   (principal-storage-key (:principal-id opts)))
+                  :allow-memory-only? (boolean (:allow-memory-only? opts))
+                  :voted-epochs-floor (merge-voted-epochs #{} (:initial-voted-epochs opts))})))))
 
 (defn exec-browser-cas!
   "BIP-061 Wave 4C: Executes a single `:fx/cas` effect through `browser-shell`

@@ -8,8 +8,8 @@
      and failure-injection testing."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.runtime :as runtime]))
+            [bitecho.runtime :as runtime]
+            [bitecho.shell.driver :as driver]))
 
 (defn- try-encode-durable
   "SC-4a + L2: Enforces `runtime/sanitize-persist-durable` and catches Fressian
@@ -23,82 +23,82 @@
         (catch #?(:clj Throwable :cljs :default) _
           {:ok? false :error :persist-encode-failed})))))
 
+(defn- sim-persist!
+  [sim-atom fx enqueue-events! barrier?]
+  (let [st @sim-atom
+        durable-ok? (if (contains? st :durable-barrier?) (:durable-barrier? st) true)]
+    (cond
+      (and barrier? (not durable-ok?))
+      (let [diag {:fx/type :fx/diagnose :code :durable-barrier-unsupported :reason :durable-barrier-unsupported
+                  :phase :persist :generation (:gen fx) :seq (:seq fx)}]
+        (swap! sim-atom update :telemetry conj diag)
+        (when (fn? enqueue-events!)
+          (enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx)
+                             :error :durable-barrier-unsupported}])))
+
+      (= :auto (:persist-mode st))
+      (let [enc (try-encode-durable (:durable fx))]
+        (if (:ok? enc)
+          (do
+            (swap! sim-atom (fn [s]
+                              (cond-> (assoc s :disk-bytes (:bytes enc)
+                                             :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :barrier? (boolean barrier?)})
+                                barrier? (assoc :last-fsync-seq (:seq fx))
+                                (not barrier?) (update :async-writes conj fx))))
+            (when (fn? enqueue-events!)
+              (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}])))
+          (when (fn? enqueue-events!)
+            (enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error (:error enc)}]))))
+
+      :else
+      (swap! sim-atom update :pending-persists conj (assoc fx :barrier? (boolean barrier?))))))
+
 (defn- execute-single-effect!
   [sim-atom fx enqueue-events!]
   (case (:fx/type fx)
-    :fx/stream
-    (swap! sim-atom update :sent-stream-frames conj fx)
-
-    :fx/cas
-    (case (:op fx)
-      :put-chunk
-      (swap! sim-atom assoc-in [:cas (:cid fx)] (:bytes fx))
-      :delete-chunk
-      (swap! sim-atom update :cas dissoc (:cid fx))
-      (swap! sim-atom update :cas-ops conj fx))
-
-    :fx/persist
-    (let [mode (:persist-mode @sim-atom)]
-      (if (= :auto mode)
-        (let [enc (try-encode-durable (:durable fx))]
-          (if (:ok? enc)
-            (do
-              (swap! sim-atom assoc :disk-bytes (:bytes enc) :last-persist-meta {:gen (:gen fx) :seq (:seq fx)})
-              (enqueue-events! [{:op :persist/saved
-                                 :ingress :shell
-                                 :generation (:gen fx)
-                                 :seq (:seq fx)}]))
-            (enqueue-events! [{:op :persist/failed
-                               :ingress :shell
-                               :generation (:gen fx)
-                               :seq (:seq fx)
-                               :error (:error enc)}])))
-        (swap! sim-atom update :pending-persists conj fx)))
-
-    :fx/crypto
-    (do
-      (swap! sim-atom update :crypto-requests conj fx)
-      (let [st @sim-atom
-            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
-        (when (fn? enqueue-events!)
-          (enqueue-events! [ev]))))
-
-    :fx/timer
-    (swap! sim-atom update :timers conj fx)
-
-    (:fx/emit :fx/diagnose)
-    (swap! sim-atom update :telemetry conj fx)
-
+    (:fx/stream :fx/send) (swap! sim-atom update :sent-stream-frames conj fx)
+    :fx/cas (driver/shell-cas-op! sim-atom fx)
+    :fx/persist (sim-persist! sim-atom fx enqueue-events! (boolean (:barrier? fx)))
+    :fx/crypto (driver/shell-crypto-op! sim-atom fx enqueue-events!)
+    :fx/timer (swap! sim-atom update :timers conj fx)
+    (:fx/host :fx/exec) (driver/shell-host-control! sim-atom fx enqueue-events!)
+    (:fx/emit :fx/diagnose) (swap! sim-atom update :telemetry conj fx)
     nil))
 
 (defrecord ^{:doc "Deterministic `IShell` implementation for VOPR/Hive and SC-4 fault injection."}
  SimShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects]
-      (execute-single-effect! state-atom fx enqueue-events!))))
+    (doseq [fx effects] (execute-single-effect! state-atom fx enqueue-events!)))
+  (write-barrier-fsync! [_ req enqueue-events!]
+    (sim-persist! state-atom req enqueue-events! true))
+  (write-async-atomic! [_ req enqueue-events!]
+    (sim-persist! state-atom req enqueue-events! false))
+  (http-request! [_ req enqueue-events!]
+    (driver/shell-http-request! state-atom req enqueue-events! 16))
+  (host-control! [_ fx enqueue-events!]
+    (driver/shell-host-control! state-atom fx enqueue-events!))
+  (shell-capabilities [_]
+    (let [st @state-atom]
+      (driver/shell-caps (if (contains? st :durable-barrier?) (:durable-barrier? st) true) 16))))
 
 (defn create-sim-shell
   "Creates a deterministic `SimShell` instance with a single root state atom.
    Options:
    - `:persist-mode` — `:auto` (default) or `:manual` (queues `:fx/persist` for
-     explicit `complete-next-persist!` or `clear-pending-persists!` crash injection)."
-  ([]
-   (create-sim-shell {}))
+     explicit `complete-next-persist!` or `clear-pending-persists!` crash injection)
+   - `:profile` — `:node`/`:jvm` (default) or `:browser` (refuses `:barrier? true` loudly)
+   - `:durable-barrier?` — explicit boolean override for barrier durability support."
+  ([] (create-sim-shell {}))
   ([opts]
    (->SimShell
-    (atom {:persist-mode (or (:persist-mode opts) :auto)
-           :key-provider (:key-provider opts)
-           :dsa-provider (:dsa-provider opts)
-           :disk-bytes nil
-           :last-persist-meta nil
-           :pending-persists []
-           :sent-stream-frames []
-           :cas {}
-           :cas-ops []
-           :crypto-requests []
-           :timers []
-           :telemetry []}))))
+    (atom (merge {:persist-mode :auto :disk-bytes nil :last-fsync-seq 0 :last-persist-meta nil
+                  :pending-persists [] :async-writes [] :http-requests [] :host-ops []
+                  :sent-stream-frames [] :cas {} :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
+                 (select-keys opts [:persist-mode :key-provider :dsa-provider :on-http-request :on-host-control])
+                 {:durable-barrier? (if (contains? opts :durable-barrier?)
+                                      (boolean (:durable-barrier? opts))
+                                      (not= :browser (:profile opts)))})))))
 
 (defn last-persisted-bytes
   "Returns the last durably written `state.fressian` byte buffer on simulated disk (or nil)."
@@ -140,9 +140,10 @@
           (if (:ok? enc)
             (do
               (swap! (:state-atom sim-shell)
-                     assoc
-                     :disk-bytes (:bytes enc)
-                     :last-persist-meta {:gen (:gen p) :seq (:seq p)})
+                     (fn [s]
+                       (cond-> (assoc s :disk-bytes (:bytes enc)
+                                      :last-persist-meta {:gen (:gen p) :seq (:seq p) :barrier? (boolean (:barrier? p))})
+                         (:barrier? p) (assoc :last-fsync-seq (max (long (or (:last-fsync-seq s) 0)) (long (or (:seq p) 0)))))))
               (enqueue-events! [{:op :persist/saved
                                  :ingress :shell
                                  :generation (:gen p)

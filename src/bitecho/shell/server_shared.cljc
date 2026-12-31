@@ -34,7 +34,7 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]

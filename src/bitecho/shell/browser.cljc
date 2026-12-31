@@ -40,7 +40,7 @@
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -183,432 +183,139 @@
   (let [event-gen (:generation event)
         curr-gen (:generation conn 0)
         ts-ms (:timestamp-ms event)
-        with-ts (fn [m] (if ts-ms (assoc m :timestamp-ms ts-ms) m))
+        with-ts #(if ts-ms (assoc % :timestamp-ms ts-ms) %)
         peer-id (or (:peer-id event) (:peer-id conn))
-        is-stale? (and (some? event-gen) (< (long event-gen) (long curr-gen)))]
+        is-stale? (and (some? event-gen) (< (long event-gen) (long curr-gen)))
+        diag-fx #(with-ts (merge {:fx/type :fx/diagnose :kind %1 :peer-id peer-id :generation curr-gen} %2))
+        rec-diag (fn [c kind phase reason extra]
+                   (record-conn-diagnostic-event
+                    c (merge {:fx/type :fx/diagnose :kind kind :peer-id peer-id
+                              :generation curr-gen :phase phase :reason reason}
+                             extra)
+                    ts-ms))
+        with-close #(if %1 [%1 %2] [%2])
+        superseded-close (fn [tp ch why]
+                           (close-transport-effect
+                            (when (and (some? (:transport conn)) (not= (:transport conn) tp)) (:transport conn))
+                            (when (and (some? (:channel conn)) (not= (:channel conn) ch)) (:channel conn))
+                            why))
+        drop-step (fn [c diag-k kind reason fx-extra]
+                    [(-> c (fx/record-diag diag-k) (assoc-in [:diagnostics :last-error] reason)
+                         (rec-diag kind (:phase c) reason nil))
+                     [(diag-fx kind (assoc fx-extra :reason reason))]])]
     (if is-stale?
-      ;; Rule 4 & 5: Stale callback ignored. Increment :ignored-stale, emit counted :diagnose.
-      ;; Wave 13A: if a stale :attach-transport / :open carries handles, close them immediately!
-      (let [stale-close (when (contains? #{:attach-transport :open} (:type event))
-                          (close-transport-effect (:transport event) (:channel event) "stale-generation-handle"))
-            diag-effect (with-ts {:fx/type :fx/diagnose
-                                  :kind :ignored-stale
-                                  :peer-id peer-id
-                                  :event event
-                                  :current-gen curr-gen
-                                  :event-gen event-gen})
-            new-conn (cond-> (-> conn
-                                 (fx/record-diag :ignored-stale)
-                                 (record-conn-diagnostic-event
-                                  {:fx/type :fx/diagnose
-                                   :kind :ignored-stale
-                                   :peer-id peer-id
-                                   :generation curr-gen
-                                   :event-gen event-gen
-                                   :phase (:phase conn)
-                                   :reason "stale-generation-event"}
-                                  ts-ms))
-                       (not= :open (:phase conn))
-                       (assoc-in [:diagnostics :last-error] "stale-generation-event"))]
-        [new-conn (cond-> []
-                    stale-close (conj stale-close)
-                    true (conj diag-effect))])
+      (let [stale-close (when (#{:attach-transport :open} (:type event))
+                          (close-transport-effect (:transport event) (:channel event) "stale-generation-handle"))]
+        [(cond-> (-> conn (fx/record-diag :ignored-stale)
+                     (rec-diag :ignored-stale (:phase conn) "stale-generation-event" {:event-gen event-gen}))
+           (not= :open (:phase conn)) (assoc-in [:diagnostics :last-error] "stale-generation-event"))
+         (with-close stale-close (with-ts {:fx/type :fx/diagnose :kind :ignored-stale :peer-id peer-id
+                                           :event event :current-gen curr-gen :event-gen event-gen}))])
 
-      ;; Current or new generation
       (case (:type event)
         :dial
-        (let [next-gen (if (and (some? event-gen) (>= (long event-gen) (long curr-gen)))
-                         (long event-gen)
-                         (inc (long curr-gen)))
-              pid (or (:peer-id event) (:peer-id conn))
+        (let [next-gen (if (and (some? event-gen) (>= (long event-gen) (long curr-gen))) (long event-gen) (inc (long curr-gen)))
               sid (or (:subnet-id event) (:subnet-id conn) "global")
-              prev-close (close-transport-effect (:transport conn) (:channel conn) "superseded-by-dial")
-              new-conn (assoc conn
-                              :phase :dialing
-                              :generation next-gen
-                              :peer-id pid
-                              :subnet-id sid
-                              :channel nil
-                              :transport nil
-                              :diagnostics (assoc (:diagnostics conn)
-                                                  :phase :dialing
-                                                  :generation next-gen
-                                                  :last-error nil))
-              effects (cond-> []
-                        prev-close (conj prev-close)
-                        true (conj {:type :dial
-                                    :generation next-gen
-                                    :peer-id pid
-                                    :subnet-id sid
-                                    :target-url (:target-url event)}))]
-          [new-conn effects])
+              prev-close (close-transport-effect (:transport conn) (:channel conn) "superseded-by-dial")]
+          [(assoc conn :phase :dialing :generation next-gen :peer-id peer-id :subnet-id sid :channel nil :transport nil
+                  :diagnostics (assoc (:diagnostics conn) :phase :dialing :generation next-gen :last-error nil))
+           (with-close prev-close {:type :dial :generation next-gen :peer-id peer-id :subnet-id sid :target-url (:target-url event)})])
 
         :attach-transport
-        (let [ch (:channel event)
-              tp (:transport event)]
-          (if (contains? #{:closed :idle} (:phase conn))
-            (let [reject-close (close-transport-effect tp ch "attach-while-closed")
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :ignored-stale
-                                        :peer-id peer-id
-                                        :current-gen curr-gen
-                                        :event-gen (or event-gen curr-gen)
-                                        :reason "attach-while-closed"})]
-              [(bump-conn-diag conn :ignored-stale)
-               (cond-> []
-                 reject-close (conj reject-close)
-                 true (conj diag-effect))])
-            (let [prev-tp (:transport conn)
-                  prev-ch (:channel conn)
-                  superseded-tp (when (and (some? prev-tp) (not= prev-tp tp)) prev-tp)
-                  superseded-ch (when (and (some? prev-ch) (not= prev-ch ch)) prev-ch)
-                  prev-close (close-transport-effect superseded-tp superseded-ch "superseded-transport")
-                  new-conn (assoc conn :transport tp :channel ch)]
-              [new-conn (if prev-close [prev-close] [])])))
+        (let [ch (:channel event) tp (:transport event)]
+          (if (#{:closed :idle} (:phase conn))
+            [(bump-conn-diag conn :ignored-stale)
+             (with-close (close-transport-effect tp ch "attach-while-closed")
+               (with-ts {:fx/type :fx/diagnose :kind :ignored-stale :peer-id peer-id
+                         :current-gen curr-gen :event-gen (or event-gen curr-gen) :reason "attach-while-closed"}))]
+            (let [pc (superseded-close tp ch "superseded-transport")]
+              [(assoc conn :transport tp :channel ch) (if pc [pc] [])])))
 
         :dial-failed
-        (let [err (or (:error event) "dial-failed")
-              prev-close (close-transport-effect (:transport conn) (:channel conn) err)
-              new-conn (-> conn
-                           (assoc :phase :closed
-                                  :channel nil
-                                  :transport nil)
-                           (update :diagnostics
-                                   (fn [d]
-                                     (-> d
-                                         (assoc :phase :closed
-                                                :last-error err)
-                                         (update :dial-failures inc0))))
-                           (record-conn-diagnostic-event
-                            {:fx/type :fx/diagnose
-                             :kind :dial-failed
-                             :peer-id peer-id
-                             :generation curr-gen
-                             :phase :closed
-                             :reason err}
-                            ts-ms))
-              diag-effect (with-ts {:fx/type :fx/diagnose
-                                    :kind :dial-failed
-                                    :peer-id peer-id
-                                    :error err
-                                    :generation curr-gen})]
-          [new-conn (cond-> []
-                      prev-close (conj prev-close)
-                      true (conj diag-effect))])
+        (let [err (or (:error event) "dial-failed")]
+          [(-> conn (assoc :phase :closed :channel nil :transport nil)
+               (update :diagnostics #(-> % (assoc :phase :closed :last-error err) (update :dial-failures inc0)))
+               (rec-diag :dial-failed :closed err nil))
+           (with-close (close-transport-effect (:transport conn) (:channel conn) err)
+             (diag-fx :dial-failed {:error err}))])
 
         :open
-        (let [pid (or (:peer-id event) (:peer-id conn))
-              ch (:channel event)
-              tp (:transport event)
-              prev-tp (:transport conn)
-              prev-ch (:channel conn)
-              superseded-tp (when (and (some? prev-tp) (not= prev-tp tp)) prev-tp)
-              superseded-ch (when (and (some? prev-ch) (not= prev-ch ch)) prev-ch)
-              prev-close (close-transport-effect superseded-tp superseded-ch "superseded-on-open")
-              new-conn (assoc conn
-                              :phase :open
-                              :peer-id pid
-                              :channel ch
-                              :transport tp
-                              :diagnostics (assoc (:diagnostics conn)
-                                                  :phase :open
-                                                  :last-error nil))
-              effects (cond-> []
-                        prev-close (conj prev-close)
-                        true (conj {:type :open
-                                    :generation curr-gen
-                                    :peer-id pid}))]
-          [new-conn effects])
+        (let [ch (:channel event) tp (:transport event)]
+          [(assoc conn :phase :open :peer-id peer-id :channel ch :transport tp
+                  :diagnostics (assoc (:diagnostics conn) :phase :open :last-error nil))
+           (with-close (superseded-close tp ch "superseded-on-open")
+             {:type :open :generation curr-gen :peer-id peer-id})])
 
         :close
         (let [cause (or (:cause event) "closed")
-              next-gen (if (and (some? event-gen) (> (long event-gen) (long curr-gen)))
-                         (long event-gen)
-                         (long curr-gen))
-              new-conn (-> conn
-                           (assoc :phase :closed
-                                  :generation next-gen
-                                  :channel nil
-                                  :transport nil)
-                           (update :diagnostics
-                                   (fn [d]
-                                     (-> d
-                                         (assoc :phase :closed
-                                                :generation next-gen
-                                                :last-error cause)
-                                         (update :close-count inc0))))
-                           (record-conn-diagnostic-event
-                            {:fx/type :fx/diagnose
-                             :kind :closed
-                             :peer-id peer-id
-                             :generation next-gen
-                             :phase :closed
-                             :reason cause}
-                            ts-ms))
-              effects [(cond-> {:type :close-transport
-                                :transport (:transport conn)
-                                :cause cause}
-                         (some? (:channel conn)) (assoc :channel (:channel conn)))
-                       (with-ts {:fx/type :fx/diagnose
-                                 :kind :closed
-                                 :peer-id peer-id
-                                 :cause cause
-                                 :generation curr-gen})]]
-          [new-conn effects])
+              next-gen (if (and (some? event-gen) (> (long event-gen) (long curr-gen))) (long event-gen) (long curr-gen))]
+          [(-> conn (assoc :phase :closed :generation next-gen :channel nil :transport nil)
+               (update :diagnostics #(-> % (assoc :phase :closed :generation next-gen :last-error cause) (update :close-count inc0)))
+               (rec-diag :closed :closed cause {:generation next-gen}))
+           [(cond-> {:type :close-transport :transport (:transport conn) :cause cause}
+              (some? (:channel conn)) (assoc :channel (:channel conn)))
+            (diag-fx :closed {:cause cause})]])
 
         :send
         (let [env (:envelope event)]
           (if-not (= (:phase conn) :open)
-            ;; Rule 5: Dropped send when connection is not open
-            (let [new-conn (-> conn
-                               (fx/record-diag :dropped)
-                               (assoc-in [:diagnostics :last-error] "connection-not-open")
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind :dropped
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase (:phase conn)
-                                 :reason "connection-not-open"}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :dropped
-                                        :peer-id peer-id
-                                        :reason "connection-not-open"
-                                        :envelope env
-                                        :phase (:phase conn)
-                                        :generation curr-gen})]
-              [new-conn [diag-effect]])
-            ;; Open: emit wire envelope
-            [conn [{:type :emit
-                    :channel (:channel conn)
-                    :generation curr-gen
-                    :envelope env}]]))
+            (drop-step conn :dropped :dropped "connection-not-open" {:envelope env :phase (:phase conn)})
+            [conn [{:type :emit :channel (:channel conn) :generation curr-gen :envelope env}]]))
 
         :message
         (let [env (:envelope event)
-              wire-fmt (or (:wire-format env) (when (map? env) "fressian-v1"))
-              fmt-supported? (contains? #{"fressian-v1" "fressian-v2"} wire-fmt)]
+              wire-fmt (or (:wire-format env) (when (map? env) "fressian-v1"))]
           (cond
             (not= (:phase conn) :open)
-            ;; Dropped: message received while not open
-            (let [new-conn (-> conn
-                               (fx/record-diag :dropped)
-                               (assoc-in [:diagnostics :last-error] "message-received-when-not-open")
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind :dropped
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase (:phase conn)
-                                 :reason "message-received-when-not-open"}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :dropped
-                                        :peer-id peer-id
-                                        :reason "message-received-when-not-open"
-                                        :generation curr-gen})]
-              [new-conn [diag-effect]])
+            (drop-step conn :dropped :dropped "message-received-when-not-open" {})
 
-            (not fmt-supported?)
-            ;; Rule 5: Unsupported wire format dropped with counted diagnostic
-            (let [new-conn (-> conn
-                               (fx/record-diag :unsupported-format-dropped)
-                               (assoc-in [:diagnostics :last-error] "unsupported-wire-format")
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind :unsupported-format
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase (:phase conn)
-                                 :reason "unsupported-wire-format"}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :unsupported-format
-                                        :peer-id peer-id
-                                        :wire-format wire-fmt
-                                        :reason "unsupported-wire-format"
-                                        :generation curr-gen})]
-              [new-conn [diag-effect]])
+            (not (#{"fressian-v1" "fressian-v2"} wire-fmt))
+            (drop-step conn :unsupported-format-dropped :unsupported-format "unsupported-wire-format" {:wire-format wire-fmt})
 
             :else
-            ;; Valid incoming message. Record background throttle if hidden.
-            (let [hidden? (= (:visibility-state conn) "hidden")
-                  new-conn (if hidden?
-                             (fx/record-diag conn :background-throttled-events)
-                             conn)
-                  effects [{:type :deliver-message
-                            :generation curr-gen
-                            :envelope env}]]
-              [new-conn effects])))
+            [(if (= (:visibility-state conn) "hidden") (fx/record-diag conn :background-throttled-events) conn)
+             [{:type :deliver-message :generation curr-gen :envelope env}]]))
 
         :visibility-change
-        (let [new-state (if (= (:state event) "hidden") "hidden" "visible")
-              new-conn (assoc conn :visibility-state new-state)]
-          [new-conn [{:type :visibility-changed :state new-state}]])
+        (let [ns (if (= (:state event) "hidden") "hidden" "visible")]
+          [(assoc conn :visibility-state ns) [{:type :visibility-changed :state ns}]])
 
-        :ice-state-change
-        (let [prev-ice (get-in conn [:diagnostics :last-ice-state])
-              norm-state (normalize-rtc-state (:ice-state event))
-              kind (classify-ice-transition prev-ice norm-state)
-              base-conn (assoc-in conn [:diagnostics :last-ice-state] norm-state)]
-          (case kind
-            (:ice-disconnected :ice-failed :ice-closed)
-            (let [terminal? (contains? #{:ice-failed :ice-closed} kind)
-                  next-phase (cond
-                               terminal? :closed
-                               (= :open (:phase base-conn)) :degraded
-                               :else (:phase base-conn))
-                  term-close (when terminal?
-                               (close-transport-effect (:transport base-conn) (:channel base-conn) (name kind)))
-                  new-conn (-> base-conn
-                               (assoc :phase next-phase)
-                               (cond-> terminal? (assoc :channel nil :transport nil))
-                               (assoc-in [:diagnostics :phase] next-phase)
-                               (fx/record-diag :ice-disconnects)
-                               (assoc-in [:diagnostics :last-error] (name kind))
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind kind
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase next-phase
-                                 :ice-state norm-state
-                                 :prev-ice-state prev-ice
-                                 :reason (name kind)}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind kind
-                                        :peer-id peer-id
-                                        :ice-state norm-state
-                                        :prev-ice-state prev-ice
-                                        :phase next-phase
-                                        :generation curr-gen})]
-              [new-conn (cond-> []
-                          term-close (conj term-close)
-                          true (conj diag-effect))])
-
-            :ice-reconnected
-            (let [restored-phase (if (and (= :degraded (:phase base-conn))
-                                          (some? (:channel base-conn)))
-                                   :open
-                                   (:phase base-conn))
-                  new-conn (-> base-conn
-                               (assoc :phase restored-phase)
-                               (assoc-in [:diagnostics :phase] restored-phase)
-                               (fx/record-diag :ice-reconnects)
-                               (assoc-in [:diagnostics :last-error] nil)
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind :ice-reconnected
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase restored-phase
-                                 :ice-state norm-state
-                                 :prev-ice-state prev-ice
-                                 :reason "ice-reconnected"}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :ice-reconnected
-                                        :peer-id peer-id
-                                        :ice-state norm-state
-                                        :prev-ice-state prev-ice
-                                        :phase restored-phase
-                                        :generation curr-gen})]
-              [new-conn [diag-effect]])
-
-            [base-conn []]))
-
-        :connection-state-change
-        (let [prev-cs (get-in conn [:diagnostics :last-connection-state])
-              norm-state (normalize-rtc-state (:connection-state event))
-              base-conn (assoc-in conn [:diagnostics :last-connection-state] norm-state)]
+        (:ice-state-change :connection-state-change)
+        (let [ice? (= :ice-state-change (:type event))
+              st-k (if ice? :last-ice-state :last-connection-state)
+              prev-s (get-in conn [:diagnostics st-k])
+              norm-s (normalize-rtc-state (get event (if ice? :ice-state :connection-state)))
+              base (assoc-in conn [:diagnostics st-k] norm-s)
+              extra (if ice? {:ice-state norm-s :prev-ice-state prev-s} {:connection-state norm-s :prev-connection-state prev-s})
+              kind (if ice?
+                     (classify-ice-transition prev-s norm-s)
+                     (cond
+                       (#{"disconnected" "failed" "closed"} norm-s)
+                       (case norm-s "failed" :connection-failed "closed" :connection-closed :connection-disconnected)
+                       (and (= "connected" norm-s) (= :degraded (:phase base)) (some? (:channel base)))
+                       :connection-reconnected))]
           (cond
-            (contains? #{"disconnected" "failed" "closed"} norm-state)
-            (let [kind (case norm-state
-                         "failed" :connection-failed
-                         "closed" :connection-closed
-                         :connection-disconnected)
-                  terminal? (contains? #{"failed" "closed"} norm-state)
-                  next-phase (cond
-                               terminal? :closed
-                               (= :open (:phase base-conn)) :degraded
-                               :else (:phase base-conn))
-                  term-close (when terminal?
-                               (close-transport-effect (:transport base-conn) (:channel base-conn) (name kind)))
-                  new-conn (-> base-conn
-                               (assoc :phase next-phase)
-                               (cond-> terminal? (assoc :channel nil :transport nil))
-                               (assoc-in [:diagnostics :phase] next-phase)
-                               (assoc-in [:diagnostics :last-error] (name kind))
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind kind
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase next-phase
-                                 :connection-state norm-state
-                                 :prev-connection-state prev-cs
-                                 :reason (name kind)}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind kind
-                                        :peer-id peer-id
-                                        :connection-state norm-state
-                                        :prev-connection-state prev-cs
-                                        :phase next-phase
-                                        :generation curr-gen})]
-              [new-conn (cond-> []
-                          term-close (conj term-close)
-                          true (conj diag-effect))])
+            (#{:ice-disconnected :ice-failed :ice-closed :connection-disconnected :connection-failed :connection-closed} kind)
+            (let [term? (#{:ice-failed :ice-closed :connection-failed :connection-closed} kind)
+                  np (cond term? :closed (= :open (:phase base)) :degraded :else (:phase base))
+                  tc (when term? (close-transport-effect (:transport base) (:channel base) (name kind)))]
+              [(-> base (assoc :phase np) (cond-> term? (assoc :channel nil :transport nil) ice? (fx/record-diag :ice-disconnects))
+                   (assoc-in [:diagnostics :phase] np) (assoc-in [:diagnostics :last-error] (name kind))
+                   (rec-diag kind np (name kind) extra))
+               (with-close tc (diag-fx kind (assoc extra :phase np)))])
 
-            (and (= "connected" norm-state)
-                 (= :degraded (:phase base-conn))
-                 (some? (:channel base-conn)))
-            (let [new-conn (-> base-conn
-                               (assoc :phase :open)
-                               (assoc-in [:diagnostics :phase] :open)
-                               (assoc-in [:diagnostics :last-error] nil)
-                               (record-conn-diagnostic-event
-                                {:fx/type :fx/diagnose
-                                 :kind :connection-reconnected
-                                 :peer-id peer-id
-                                 :generation curr-gen
-                                 :phase :open
-                                 :connection-state norm-state
-                                 :prev-connection-state prev-cs
-                                 :reason "connection-reconnected"}
-                                ts-ms))
-                  diag-effect (with-ts {:fx/type :fx/diagnose
-                                        :kind :connection-reconnected
-                                        :peer-id peer-id
-                                        :connection-state norm-state
-                                        :prev-connection-state prev-cs
-                                        :phase :open
-                                        :generation curr-gen})]
-              [new-conn [diag-effect]])
+            (#{:ice-reconnected :connection-reconnected} kind)
+            (let [rp (if (and (= :degraded (:phase base)) (some? (:channel base))) :open (:phase base))]
+              [(-> base (assoc :phase rp) (assoc-in [:diagnostics :phase] rp) (assoc-in [:diagnostics :last-error] nil)
+                   (cond-> ice? (fx/record-diag :ice-reconnects))
+                   (rec-diag kind rp (name kind) extra))
+               [(diag-fx kind (assoc extra :phase rp))]])
 
-            :else
-            [base-conn []]))
+            :else [base []]))
 
-        ;; Fallback for unhandled events: count drop, emit diagnose
-        (let [new-conn (-> conn
-                           (fx/record-diag :dropped)
-                           (assoc-in [:diagnostics :last-error] "unknown-event")
-                           (record-conn-diagnostic-event
-                            {:fx/type :fx/diagnose
-                             :kind :unknown-event
-                             :peer-id peer-id
-                             :generation curr-gen
-                             :phase (:phase conn)
-                             :reason "unknown-event"}
-                            ts-ms))
-              diag-effect (with-ts {:fx/type :fx/diagnose
-                                    :kind :unknown-event
-                                    :peer-id peer-id
-                                    :event event
-                                    :generation curr-gen})]
-          [new-conn [diag-effect]])))))
+        [(-> conn (fx/record-diag :dropped) (assoc-in [:diagnostics :last-error] "unknown-event")
+             (rec-diag :unknown-event (:phase conn) "unknown-event" nil))
+         [(diag-fx :unknown-event {:event event})]]))))
 
 ;; =============================================================================
 ;; Single-Authority Multi-Peer Mesh Connection Registry (Rules 4 & 5)
@@ -635,34 +342,23 @@
   [mesh-conns peer-id event]
   (let [mesh0 (or mesh-conns (initial-mesh-conns-state))
         pid (if (or (keyword? peer-id) (symbol? peer-id)) (name peer-id) (str peer-id))
-        vis (or (:visibility-state mesh0) "visible")
-        prev-conn (or (get-in mesh0 [:peers pid])
-                      (initial-conn-state {:peer-id pid :visibility-state vis}))
-        ev (assoc event :peer-id pid)
-        [next-conn raw-effects] (transition-conn prev-conn ev)
-        tagged-effects (mapv #(assoc % :peer-id pid) raw-effects)
-        diag-effects (filter #(or (= :fx/diagnose (:fx/type %)) (= :diagnose (:type %))) tagged-effects)
-        max-ev (or (:max-events mesh0) max-diagnostic-events)
-        mesh1 (assoc-in mesh0 [:peers pid] next-conn)
-        mesh2 (reduce
-               (fn [m de]
-                 (let [next-seq (inc (schema/long0 (:event-seq m)))
-                       entry (cond-> {:seq next-seq
-                                      :peer-id pid
-                                      :kind (:kind de)
-                                      :generation (long (or (:generation de) (:generation next-conn) 0))
-                                      :phase (:phase next-conn)
-                                      :reason (or (schema/kget de :reason :error :cause) (when (:kind de) (name (:kind de))))}
-                               (:ice-state de) (assoc :ice-state (:ice-state de))
-                               (:connection-state de) (assoc :connection-state (:connection-state de))
-                               (:event-gen de) (assoc :event-gen (:event-gen de))
-                               (:timestamp-ms de) (assoc :timestamp-ms (:timestamp-ms de)))]
-                   (-> m
-                       (assoc :event-seq next-seq)
-                       (update :recent-events append-ring-event entry max-ev))))
-               mesh1
-               diag-effects)]
-    [mesh2 tagged-effects]))
+        prev (or (get-in mesh0 [:peers pid])
+                 (initial-conn-state {:peer-id pid :visibility-state (or (:visibility-state mesh0) "visible")}))
+        [next-conn raw-fx] (transition-conn prev (assoc event :peer-id pid))
+        tagged (mapv #(assoc % :peer-id pid) raw-fx)
+        max-ev (or (:max-events mesh0) max-diagnostic-events)]
+    [(reduce
+      (fn [m de]
+        (let [ns (inc (schema/long0 (:event-seq m)))
+              entry (merge {:seq ns :peer-id pid :kind (:kind de)
+                            :generation (long (or (:generation de) (:generation next-conn) 0))
+                            :phase (:phase next-conn)
+                            :reason (or (schema/kget de :reason :error :cause) (when (:kind de) (name (:kind de))))}
+                           (select-keys de [:ice-state :connection-state :event-gen :timestamp-ms]))]
+          (-> m (assoc :event-seq ns) (update :recent-events append-ring-event entry max-ev))))
+      (assoc-in mesh0 [:peers pid] next-conn)
+      (filter #(or (= :fx/diagnose (:fx/type %)) (= :diagnose (:type %))) tagged))
+     tagged]))
 
 (defn transition-mesh-visibility
   "Propagates a document visibility change across all tracked peers in `mesh-conns`."
@@ -686,84 +382,42 @@
   (let [mesh (or mesh-conns (initial-mesh-conns-state))
         peers-map (or (:peers mesh) {})
         sorted-pids (vec (sort (keys peers-map)))
+        ctr-ks [:dropped :ignored-stale :unsupported-format-dropped :background-throttled-events
+                :ice-disconnects :ice-reconnects :close-count :dial-failures]
         peer-summaries
         (into {}
               (map (fn [pid]
-                     (let [c (get peers-map pid)
-                           d (:diagnostics c)]
-                       [pid {:peer-id pid
-                             :phase (or (:phase c) :idle)
-                             :generation (schema/long0 (:generation c))
-                             :last-error (:last-error d)
-                             :dropped (schema/long0 (:dropped d))
-                             :ignored-stale (schema/long0 (:ignored-stale d))
-                             :unsupported-format-dropped (schema/long0 (:unsupported-format-dropped d))
-                             :background-throttled-events (schema/long0 (:background-throttled-events d))
-                             :ice-disconnects (schema/long0 (:ice-disconnects d))
-                             :ice-reconnects (schema/long0 (:ice-reconnects d))
-                             :close-count (schema/long0 (:close-count d))
-                             :dial-failures (schema/long0 (:dial-failures d))
-                             :last-ice-state (:last-ice-state d)
-                             :last-connection-state (:last-connection-state d)
-                             :recent-events (vec (or (:recent-events d) []))}])))
+                     (let [c (get peers-map pid) d (:diagnostics c)]
+                       [pid (into {:peer-id pid :phase (or (:phase c) :idle) :generation (schema/long0 (:generation c))
+                                   :last-error (:last-error d) :last-ice-state (:last-ice-state d)
+                                   :last-connection-state (:last-connection-state d) :recent-events (vec (:recent-events d))}
+                                  (map (fn [k] [k (schema/long0 (get d k))]) ctr-ks))])))
               sorted-pids)
-        open-peers (filterv #(= :open (get-in peer-summaries [% :phase])) sorted-pids)
-        dialing-peers (filterv #(= :dialing (get-in peer-summaries [% :phase])) sorted-pids)
-        closed-peers (filterv #(contains? #{:closed :degraded} (get-in peer-summaries [% :phase])) sorted-pids)
-        sum-field (fn [k] (reduce + 0 (map #(schema/long0 (get-in peer-summaries [% k])) sorted-pids)))
-        ice-disc (sum-field :ice-disconnects)
-        ice-reconn (sum-field :ice-reconnects)
-        close-cnt (sum-field :close-count)
-        dial-fail (sum-field :dial-failures)
-        recent-evs (vec (or (:recent-events mesh) []))
-        all-open? (boolean (and (seq open-peers)
-                                (= (count open-peers) (count sorted-pids))))
-        active-peer-err (some #(get-in peer-summaries [% :last-error]) sorted-pids)
-        latest-err (if (and all-open? (nil? active-peer-err))
-                     nil
-                     (or active-peer-err
-                         (some (fn [e]
-                                 (when (and (:reason e)
-                                            (not (#{:ice-reconnected :connection-reconnected} (:kind e))))
-                                   (:reason e)))
-                               (rseq recent-evs))))
-        agg-phase (cond
-                    (seq open-peers) :open
-                    (seq dialing-peers) :dialing
-                    (seq closed-peers) :closed
-                    :else :idle)
-        primary-peer (or (get peer-summaries "node1")
-                         (when (seq sorted-pids) (get peer-summaries (first sorted-pids))))
-        max-gen (if (seq sorted-pids)
-                  (apply max (map #(schema/long0 (get-in peer-summaries [% :generation])) sorted-pids))
-                  0)
-        degraded? (if (and all-open? (nil? active-peer-err))
-                    false
-                    (boolean (or (seq closed-peers)
-                                 (pos? dial-fail)
-                                 (> ice-disc ice-reconn)
-                                 (some? active-peer-err))))]
-    {:phase agg-phase
-     :generation max-gen
-     :visibility-state (or (:visibility-state mesh) "visible")
-     :total-peers (count sorted-pids)
-     :open-peers open-peers
-     :dialing-peers dialing-peers
-     :closed-peers closed-peers
-     :degraded? degraded?
-     :last-error latest-err
-     :dropped (sum-field :dropped)
-     :ignored-stale (sum-field :ignored-stale)
-     :unsupported-format-dropped (sum-field :unsupported-format-dropped)
-     :background-throttled-events (sum-field :background-throttled-events)
-     :ice-disconnects ice-disc
-     :ice-reconnects ice-reconn
-     :close-count close-cnt
-     :dial-failures dial-fail
-     :last-ice-state (:last-ice-state primary-peer)
-     :last-connection-state (:last-connection-state primary-peer)
-     :peers peer-summaries
-     :recent-events recent-evs}))
+        by-phase #(filterv (fn [p] (% (get-in peer-summaries [p :phase]))) sorted-pids)
+        open-peers (by-phase #{:open})
+        dialing-peers (by-phase #{:dialing})
+        closed-peers (by-phase #{:closed :degraded})
+        sums (into {} (map (fn [k] [k (reduce + 0 (map #(schema/long0 (get-in peer-summaries [% k])) sorted-pids))]) ctr-ks))
+        recent-evs (vec (:recent-events mesh))
+        all-open? (boolean (and (seq open-peers) (= (count open-peers) (count sorted-pids))))
+        active-err (some #(get-in peer-summaries [% :last-error]) sorted-pids)
+        primary (or (get peer-summaries "node1") (when (seq sorted-pids) (get peer-summaries (first sorted-pids))))]
+    (merge sums
+           {:phase (cond (seq open-peers) :open (seq dialing-peers) :dialing (seq closed-peers) :closed :else :idle)
+            :generation (if (seq sorted-pids) (apply max (map #(schema/long0 (get-in peer-summaries [% :generation])) sorted-pids)) 0)
+            :visibility-state (or (:visibility-state mesh) "visible")
+            :total-peers (count sorted-pids)
+            :open-peers open-peers :dialing-peers dialing-peers :closed-peers closed-peers
+            :degraded? (if (and all-open? (nil? active-err))
+                         false
+                         (boolean (or (seq closed-peers) (pos? (:dial-failures sums))
+                                      (> (:ice-disconnects sums) (:ice-reconnects sums)) (some? active-err))))
+            :last-error (when-not (and all-open? (nil? active-err))
+                          (or active-err (some #(when (and (:reason %) (not (#{:ice-reconnected :connection-reconnected} (:kind %)))) (:reason %)) (rseq recent-evs))))
+            :last-ice-state (:last-ice-state primary)
+            :last-connection-state (:last-connection-state primary)
+            :peers peer-summaries
+            :recent-events recent-evs})))
 
 ;; =============================================================================
 ;; Bounded Generation-Tagged Auto-Redial Reducer (BIP-020 Catch 2 & 3, Rules 4/5)
@@ -1007,378 +661,201 @@
    - `{:type :visibility-change :state \"visible\"|\"hidden\" :now-ms ms}`"
   [state event]
   (let [st0 (or state (initial-redial-state))
-        ev-type (:type event)
-        now-ms (safe-clamped-long (:now-ms event) 0)
+        scl safe-clamped-long
+        now-ms (scl (:now-ms event) 0)
         raw-pid (:peer-id event)
         pid (when (and raw-pid (not= raw-pid :all))
               (if (or (keyword? raw-pid) (symbol? raw-pid)) (name raw-pid) (str raw-pid)))
-        base-bo (safe-clamped-long (:base-backoff-ms st0) default-redial-base-backoff-ms 100 max-safe-redial-long)
-        max-bo (safe-clamped-long (:max-backoff-ms st0) default-redial-max-backoff-ms base-bo max-safe-redial-long)
-        max-att (safe-clamped-long (:max-attempts st0) default-redial-max-attempts 1 1000)
-        max-conc (safe-clamped-long (:max-concurrent st0) default-redial-max-concurrent 1 64)
-        sustain-ms (safe-clamped-long (:sustained-open-ms st0) default-redial-sustained-open-ms 1000 max-safe-redial-long)
-        dial-to-ms (when (some? (:dial-timeout-ms st0)) (safe-clamped-long (:dial-timeout-ms st0) default-redial-dial-timeout-ms 1000 max-safe-redial-long))
-        cur-tgen (safe-clamped-long (:timer-generation st0) 1 1 max-safe-redial-long)
-        bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k inc0)))
-        diag-eff sanitize-redial-diag-map
-        default-peer (fn [p-id init-status]
-                       {:peer-id p-id
-                        :status init-status
-                        :generation 0
-                        :attempts 0
-                        :backoff-ms base-bo
-                        :next-retry-ms 0
-                        :cooldown-until-ms 0
-                        :opened-at-ms nil
-                        :dial-started-at-ms nil})]
-    (case ev-type
+        base-bo (scl (:base-backoff-ms st0) default-redial-base-backoff-ms 100 max-safe-redial-long)
+        max-bo (scl (:max-backoff-ms st0) default-redial-max-backoff-ms base-bo max-safe-redial-long)
+        max-att (scl (:max-attempts st0) default-redial-max-attempts 1 1000)
+        max-conc (scl (:max-concurrent st0) default-redial-max-concurrent 1 64)
+        sustain-ms (scl (:sustained-open-ms st0) default-redial-sustained-open-ms 1000 max-safe-redial-long)
+        dial-to-ms (when (some? (:dial-timeout-ms st0)) (scl (:dial-timeout-ms st0) default-redial-dial-timeout-ms 1000 max-safe-redial-long))
+        cur-tgen (scl (:timer-generation st0) 1 1 max-safe-redial-long)
+        bump #(update %1 :diagnostics (fn [d] (update (or d {}) %2 inc0)))
+        dfx #(sanitize-redial-diag-map (merge {:fx/type :fx/diagnose :kind %1} %2))
+        mk-peer #(hash-map :peer-id %1 :status %2 :generation 0 :attempts 0 :backoff-ms base-bo
+                           :next-retry-ms 0 :cooldown-until-ms 0 :opened-at-ms nil :dial-started-at-ms nil)
+        get-peer #(or (get-in %1 [:peers %2]) (mk-peer %2 %3))
+        stale-step (fn [ev-g cur-g]
+                     [(bump st0 :ignored-stale) [(dfx :ignored-stale {:peer-id pid :event-gen ev-g :current-gen cur-g})]])]
+    (case (:type event)
       :dial-started
-      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
-            cur-gen (safe-clamped-long (:generation prev) 0)
-            cd-until (safe-clamped-long (:cooldown-until-ms prev) 0)]
+      (let [prev (get-peer st0 pid :down)
+            cur-gen (scl (:generation prev) 0)
+            cd-until (scl (:cooldown-until-ms prev) 0)]
         (cond
-          (:disconnected? st0)
-          [(bump-rd-diag st0 :duplicate-suppressed)
-           [(diag-eff {:fx/type :fx/diagnose :kind :redial-suppressed-disconnected :peer-id pid :generation cur-gen})]]
-
-          (contains? (:in-flight st0) pid)
-          [(bump-rd-diag st0 :duplicate-suppressed)
-           [(diag-eff {:fx/type :fx/diagnose :kind :redial-duplicate-suppressed :peer-id pid :generation cur-gen})]]
-
-          (> cd-until now-ms)
-          [(bump-rd-diag st0 :cooldown-honored)
-           [(diag-eff {:fx/type :fx/diagnose :kind :redial-cooldown-active :peer-id pid :generation cur-gen :retry-after-ms (- cd-until now-ms)})]]
-
+          (:disconnected? st0) [(bump st0 :duplicate-suppressed) [(dfx :redial-suppressed-disconnected {:peer-id pid :generation cur-gen})]]
+          (contains? (:in-flight st0) pid) [(bump st0 :duplicate-suppressed) [(dfx :redial-duplicate-suppressed {:peer-id pid :generation cur-gen})]]
+          (> cd-until now-ms) [(bump st0 :cooldown-honored) [(dfx :redial-cooldown-active {:peer-id pid :generation cur-gen :retry-after-ms (- cd-until now-ms)})]]
           :else
-          (let [next-gen (inc cur-gen)
-                updated-p (assoc prev
-                                 :status :dialing
-                                 :generation next-gen
-                                 :dial-started-at-ms now-ms)]
-            [(-> st0
-                 (assoc-in [:peers pid] updated-p)
+          (let [ng (inc cur-gen)]
+            [(-> st0 (assoc-in [:peers pid] (assoc prev :status :dialing :generation ng :dial-started-at-ms now-ms))
                  (update :in-flight conj pid))
-             [{:type :start-dial
-               :peer-id pid
-               :generation next-gen
-               :attempt (safe-clamped-long (:attempts prev) 0)}]])))
+             [{:type :start-dial :peer-id pid :generation ng :attempt (scl (:attempts prev) 0)}]])))
 
       :disconnect-all
-      (let [bumped-peers (reduce-kv
-                          (fn [m k p]
-                            (assoc m k (assoc p
-                                              :status :disconnected
-                                              :generation (inc (safe-clamped-long (:generation p) 0))
-                                              :attempts 0
-                                              :backoff-ms base-bo
-                                              :next-retry-ms 0
-                                              :opened-at-ms nil
-                                              :dial-started-at-ms nil)))
-                          {}
-                          (:peers st0))]
-        [(assoc st0
-                :disconnected? true
-                :timer-generation (inc cur-tgen)
-                :in-flight #{}
-                :peers bumped-peers)
-         []])
+      [(assoc st0 :disconnected? true :timer-generation (inc cur-tgen) :in-flight #{}
+              :peers (reduce-kv #(assoc %1 %2 (assoc %3 :status :disconnected :generation (inc (scl (:generation %3) 0))
+                                                     :attempts 0 :backoff-ms base-bo :next-retry-ms 0 :opened-at-ms nil :dial-started-at-ms nil))
+                                {} (:peers st0)))
+       []]
 
       :peer-cooldown
       (if (:disconnected? st0)
         [st0 []]
-        (let [raw-cd (safe-clamped-long (:cooldown-ms event) default-redial-ban-cooldown-ms default-redial-cooldown-min-ms default-redial-cooldown-max-ms)
-              cd-ms (min default-redial-cooldown-max-ms (max default-redial-cooldown-min-ms raw-cd))
+        (let [cd-ms (min default-redial-cooldown-max-ms (max default-redial-cooldown-min-ms
+                                                             (scl (:cooldown-ms event) default-redial-ban-cooldown-ms default-redial-cooldown-min-ms default-redial-cooldown-max-ms)))
               cd-until (+ now-ms cd-ms)
-              targets (if (or (= raw-pid :all) (nil? pid))
-                        (vec (sort (keys (:peers st0))))
-                        [pid])
-              reason-str (or (:reason event) "rate-limited")
-              status-code (:status event)]
+              targets (if (or (= raw-pid :all) (nil? pid)) (vec (sort (keys (:peers st0)))) [pid])]
           (reduce
            (fn [[s effs] p-id]
-             (let [prev (or (get-in s [:peers p-id]) (default-peer p-id :down))
-                   cur-gen (safe-clamped-long (:generation prev) 0)
-                   att (safe-clamped-long (:attempts prev) 0)
-                   prev-cd (safe-clamped-long (:cooldown-until-ms prev) 0)
-                   eff-cd (max prev-cd cd-until)
-                   next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo p-id (inc att) (:jitter-ms event))
-                   next-status (if (= :exhausted (:status prev)) :exhausted :down)
-                   updated-p (assoc prev
-                                    :status next-status
-                                    :backoff-ms next-bo
-                                    :cooldown-until-ms eff-cd
-                                    :next-retry-ms (max (safe-clamped-long (:next-retry-ms prev) 0) eff-cd)
-                                    :opened-at-ms nil
-                                    :dial-started-at-ms nil)]
-               [(-> s
-                    (assoc-in [:peers p-id] updated-p)
-                    (update :in-flight disj p-id)
-                    (bump-rd-diag :cooldown-honored))
-                (conj effs (diag-eff {:fx/type :fx/diagnose
-                                      :kind :redial-cooldown-honored
-                                      :peer-id p-id
-                                      :generation cur-gen
-                                      :status status-code
-                                      :cooldown-ms cd-ms
-                                      :reason reason-str}))]))
-           [st0 []]
-           targets)))
+             (let [prev (get-peer s p-id :down)
+                   eff-cd (max (scl (:cooldown-until-ms prev) 0) cd-until)
+                   next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo p-id (inc (scl (:attempts prev) 0)) (:jitter-ms event))]
+               [(-> s (assoc-in [:peers p-id] (assoc prev :status (if (= :exhausted (:status prev)) :exhausted :down)
+                                                     :backoff-ms next-bo :cooldown-until-ms eff-cd
+                                                     :next-retry-ms (max (scl (:next-retry-ms prev) 0) eff-cd)
+                                                     :opened-at-ms nil :dial-started-at-ms nil))
+                    (update :in-flight disj p-id) (bump :cooldown-honored))
+                (conj effs (dfx :redial-cooldown-honored {:peer-id p-id :generation (scl (:generation prev) 0)
+                                                          :status (:status event) :cooldown-ms cd-ms
+                                                          :reason (or (:reason event) "rate-limited")}))]))
+           [st0 []] targets)))
 
       :peer-down
       (if (:disconnected? st0)
         [st0 []]
-        (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :open))
-              ev-gen (:generation event)
-              cur-gen (safe-clamped-long (:generation prev) 0)]
-          (if (and (some? ev-gen) (< (safe-clamped-long ev-gen 0) cur-gen))
-            [(bump-rd-diag st0 :ignored-stale)
-             [(diag-eff {:fx/type :fx/diagnose :kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
-            (let [prev-status (:status prev)
-                  opened-at (:opened-at-ms prev)
-                  sustained-open? (and (= :open prev-status)
-                                       (or (nil? opened-at)
-                                           (>= (- now-ms (safe-clamped-long opened-at now-ms)) sustain-ms)))
-                  short-flap? (and (= :open prev-status)
-                                   (some? opened-at)
-                                   (< (- now-ms (safe-clamped-long opened-at now-ms)) sustain-ms))
-                  cd-until (safe-clamped-long (:cooldown-until-ms prev) 0)]
-              (if sustained-open?
-                ;; Clean drop from a healthy sustained-open peer -> start fresh at base backoff
-                (let [jitter (if (some? (:jitter-ms event))
-                               (safe-clamped-long (:jitter-ms event) 0 0 max-bo)
-                               (deterministic-redial-jitter-ms pid 0 base-bo))
-                      next-peer (assoc prev
-                                       :status :down
-                                       :attempts 0
-                                       :backoff-ms base-bo
-                                       :next-retry-ms (max cd-until (+ now-ms base-bo jitter))
-                                       :opened-at-ms nil
-                                       :dial-started-at-ms nil)]
-                  [(-> st0
-                       (assoc-in [:peers pid] next-peer)
+        (let [prev (get-peer st0 pid :open)
+              ev-gen (:generation event) cur-gen (scl (:generation prev) 0)]
+          (if (and (some? ev-gen) (< (scl ev-gen 0) cur-gen))
+            (stale-step ev-gen cur-gen)
+            (let [opened-at (:opened-at-ms prev)
+                  open? (= :open (:status prev))
+                  cd-until (scl (:cooldown-until-ms prev) 0)]
+              (if (and open? (or (nil? opened-at) (>= (- now-ms (scl opened-at now-ms)) sustain-ms)))
+                (let [jitter (if (some? (:jitter-ms event)) (scl (:jitter-ms event) 0 0 max-bo) (deterministic-redial-jitter-ms pid 0 base-bo))]
+                  [(-> st0 (assoc-in [:peers pid] (assoc prev :status :down :attempts 0 :backoff-ms base-bo
+                                                         :next-retry-ms (max cd-until (+ now-ms base-bo jitter))
+                                                         :opened-at-ms nil :dial-started-at-ms nil))
                        (update :in-flight disj pid))
                    []])
-                ;; Drop while :dialing, already :down/:exhausted, or short-lived flap (< 15s):
-                ;; MUST exponentially double backoff and advance attempts so ICE/DTLS storms cannot loop at 2s!
-                (let [prev-att (safe-clamped-long (:attempts prev) 0)
-                      next-att (min max-att (inc prev-att))
+                (let [short-flap? (and open? (some? opened-at) (< (- now-ms (scl opened-at now-ms)) sustain-ms))
+                      next-att (min max-att (inc (scl (:attempts prev) 0)))
                       next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo pid next-att (:jitter-ms event))
-                      exhausted? (>= next-att max-att)
-                      next-retry (max cd-until (+ now-ms next-bo))
-                      next-peer (assoc prev
-                                       :status (if exhausted? :exhausted :down)
-                                       :attempts next-att
-                                       :backoff-ms next-bo
-                                       :next-retry-ms next-retry
-                                       :opened-at-ms nil
-                                       :dial-started-at-ms nil)
-                      st1 (-> st0
-                              (assoc-in [:peers pid] next-peer)
-                              (update :in-flight disj pid)
-                              (cond-> short-flap? (bump-rd-diag :flap-backoff-preserved))
-                              (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
-                      effs (cond-> [(diag-eff {:fx/type :fx/diagnose
-                                               :kind (if short-flap?
-                                                       :redial-flap-backoff-preserved
-                                                       :redial-backoff-scheduled)
-                                               :peer-id pid
-                                               :generation cur-gen
-                                               :attempts next-att
-                                               :backoff-ms next-bo})]
-                             exhausted?
-                             (conj (diag-eff {:fx/type :fx/diagnose
-                                              :kind :redial-exhausted
-                                              :peer-id pid
-                                              :attempts next-att
-                                              :generation cur-gen})))]
-                  [st1 effs]))))))
+                      exh? (>= next-att max-att)]
+                  [(-> st0 (assoc-in [:peers pid] (assoc prev :status (if exh? :exhausted :down) :attempts next-att
+                                                         :backoff-ms next-bo :next-retry-ms (max cd-until (+ now-ms next-bo))
+                                                         :opened-at-ms nil :dial-started-at-ms nil))
+                       (update :in-flight disj pid)
+                       (cond-> short-flap? (bump :flap-backoff-preserved) exh? (bump :redials-exhausted)))
+                   (cond-> [(dfx (if short-flap? :redial-flap-backoff-preserved :redial-backoff-scheduled)
+                                 {:peer-id pid :generation cur-gen :attempts next-att :backoff-ms next-bo})]
+                     exh? (conj (dfx :redial-exhausted {:peer-id pid :attempts next-att :generation cur-gen})))]))))))
 
       :peer-open
-      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
-            ev-gen (:generation event)
-            cur-gen (safe-clamped-long (:generation prev) 0)]
-        (if (or (:disconnected? st0)
-                (and (some? ev-gen) (< (safe-clamped-long ev-gen 0) cur-gen)))
-          [(bump-rd-diag st0 :ignored-stale)
-           [(diag-eff {:fx/type :fx/diagnose :kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
-          ;; Preserve :attempts and :backoff-ms until sustained-open-ms elapses on :tick (Wave 15A)
-          [(-> st0
-               (assoc-in [:peers pid] (assoc prev
-                                             :peer-id pid
-                                             :status :open
-                                             :generation (max cur-gen (safe-clamped-long ev-gen cur-gen))
-                                             :next-retry-ms 0
-                                             :opened-at-ms now-ms
-                                             :dial-started-at-ms nil))
+      (let [prev (get-peer st0 pid :down)
+            ev-gen (:generation event) cur-gen (scl (:generation prev) 0)]
+        (if (or (:disconnected? st0) (and (some? ev-gen) (< (scl ev-gen 0) cur-gen)))
+          (stale-step ev-gen cur-gen)
+          [(-> st0 (assoc-in [:peers pid] (assoc prev :peer-id pid :status :open :generation (max cur-gen (scl ev-gen cur-gen))
+                                                 :next-retry-ms 0 :opened-at-ms now-ms :dial-started-at-ms nil))
                (update :in-flight disj pid))
            []]))
 
       :dial-failed
-      (let [prev (or (get-in st0 [:peers pid]) (default-peer pid :down))
-            ev-gen (:generation event)
-            cur-gen (safe-clamped-long (:generation prev) 0)]
-        (if (or (:disconnected? st0)
-                (and (some? ev-gen) (< (safe-clamped-long ev-gen 0) cur-gen)))
-          [(bump-rd-diag st0 :ignored-stale)
-           [(diag-eff {:fx/type :fx/diagnose :kind :ignored-stale :peer-id pid :event-gen ev-gen :current-gen cur-gen})]]
-          (let [att (safe-clamped-long (:attempts prev) 0)
+      (let [prev (get-peer st0 pid :down)
+            ev-gen (:generation event) cur-gen (scl (:generation prev) 0)]
+        (if (or (:disconnected? st0) (and (some? ev-gen) (< (scl ev-gen 0) cur-gen)))
+          (stale-step ev-gen cur-gen)
+          (let [att (scl (:attempts prev) 0)
                 next-bo (compute-redial-backoff-ms (:backoff-ms prev) base-bo max-bo pid (inc att) (:jitter-ms event))
-                cd-until (safe-clamped-long (:cooldown-until-ms prev) 0)
-                exhausted? (>= att max-att)
-                next-peer (assoc prev
-                                 :status (if exhausted? :exhausted :down)
-                                 :backoff-ms next-bo
-                                 :next-retry-ms (max cd-until (+ now-ms next-bo))
-                                 :opened-at-ms nil
-                                 :dial-started-at-ms nil)
-                st1 (-> st0
-                        (assoc-in [:peers pid] next-peer)
-                        (update :in-flight disj pid)
-                        (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
-                effs (if exhausted?
-                       [(diag-eff {:fx/type :fx/diagnose :kind :redial-exhausted :peer-id pid :attempts att :generation cur-gen})]
-                       [])]
-            [st1 effs])))
+                exh? (>= att max-att)]
+            [(-> st0 (assoc-in [:peers pid] (assoc prev :status (if exh? :exhausted :down) :backoff-ms next-bo
+                                                   :next-retry-ms (max (scl (:cooldown-until-ms prev) 0) (+ now-ms next-bo))
+                                                   :opened-at-ms nil :dial-started-at-ms nil))
+                 (update :in-flight disj pid) (cond-> exh? (bump :redials-exhausted)))
+             (if exh? [(dfx :redial-exhausted {:peer-id pid :attempts att :generation cur-gen})] [])])))
 
       :visibility-change
-      (let [new-vis (if (= (str (:state event)) "hidden") "hidden" "visible")
-            prev-vis (:visibility-state st0)
-            st1 (assoc st0 :visibility-state new-vis)]
+      (let [nv (if (= (str (:state event)) "hidden") "hidden" "visible")
+            st1 (assoc st0 :visibility-state nv)]
         (cond
-          (and (= new-vis "hidden") (not= prev-vis "hidden"))
-          [st1 [(diag-eff {:fx/type :fx/diagnose :kind :redial-paused-hidden :state "hidden"})]]
+          (and (= nv "hidden") (not= (:visibility-state st0) "hidden"))
+          [st1 [(dfx :redial-paused-hidden {:state "hidden"})]]
 
-          (and (= new-vis "visible") (not (:disconnected? st1)))
-          ;; Never wipe active backoff or cooldown on tab focus! Only gently re-arm
-          ;; :exhausted peers whose cooldown has expired for 1 staggered probe.
-          (let [rearmed-peers (reduce-kv
-                               (fn [m k p]
-                                 (let [cd-until (safe-clamped-long (:cooldown-until-ms p) 0)
-                                       jitter (deterministic-redial-jitter-ms k (safe-clamped-long (:attempts p) 0) base-bo)
-                                       stagger (+ now-ms (max default-redial-focus-stagger-ms jitter))]
-                                   (cond
-                                     (and (= :exhausted (:status p)) (>= now-ms cd-until))
-                                     (assoc m k (assoc p
-                                                       :status :down
-                                                       :attempts (max 0 (dec max-att))
-                                                       :next-retry-ms (max (safe-clamped-long (:next-retry-ms p) 0) stagger)))
+          (and (= nv "visible") (not (:disconnected? st1)))
+          [(assoc st1 :peers
+                  (reduce-kv
+                   (fn [m k p]
+                     (let [cd (scl (:cooldown-until-ms p) 0)
+                           stagger (+ now-ms (max default-redial-focus-stagger-ms (deterministic-redial-jitter-ms k (scl (:attempts p) 0) base-bo)))]
+                       (assoc m k (cond
+                                    (and (= :exhausted (:status p)) (>= now-ms cd))
+                                    (assoc p :status :down :attempts (max 0 (dec max-att)) :next-retry-ms (max (scl (:next-retry-ms p) 0) stagger))
+                                    (= :down (:status p))
+                                    (assoc p :next-retry-ms (max (scl (:next-retry-ms p) 0) cd stagger))
+                                    :else p))))
+                   {} (:peers st1)))
+           []]
 
-                                     (= :down (:status p))
-                                     (assoc m k (assoc p
-                                                       :next-retry-ms (max (safe-clamped-long (:next-retry-ms p) 0)
-                                                                           cd-until
-                                                                           stagger)))
-
-                                     :else
-                                     (assoc m k p))))
-                               {}
-                               (:peers st1))]
-            [(assoc st1 :peers rearmed-peers) []])
-
-          :else
-          [st1 []]))
+          :else [st1 []]))
 
       :tick
       (let [ev-tgen (:timer-gen event)]
         (cond
-          (and (some? ev-tgen) (< (safe-clamped-long ev-tgen 0) cur-tgen))
-          [(bump-rd-diag st0 :stale-timer-ignored)
-           [(diag-eff {:fx/type :fx/diagnose :kind :redial-stale-timer-ignored :event-timer-gen ev-tgen :current-timer-gen cur-tgen})]]
+          (and (some? ev-tgen) (< (scl ev-tgen 0) cur-tgen))
+          [(bump st0 :stale-timer-ignored) [(dfx :redial-stale-timer-ignored {:event-timer-gen ev-tgen :current-timer-gen cur-tgen})]]
 
-          (:disconnected? st0)
-          [st0 []]
+          (:disconnected? st0) [st0 []]
 
           :else
-          ;; Step 1: Promote sustained-open peers (>= sustained-open-ms) -> cleanly reset backoff/attempts.
-          ;; Step 2: Sweep stuck in-flight dials (>= dial-timeout-ms) -> emit :close-peer-transport & escalate backoff.
           (let [[st-swept sweep-effs]
                 (reduce
                  (fn [[s effs] p-id]
                    (let [p (get-in s [:peers p-id])]
                      (cond
-                       (and (= :open (:status p))
-                            (some? (:opened-at-ms p))
-                            (>= (- now-ms (safe-clamped-long (:opened-at-ms p) now-ms)) sustain-ms)
-                            (or (pos? (safe-clamped-long (:attempts p) 0))
-                                (> (safe-clamped-long (:backoff-ms p) base-bo) base-bo)
-                                (pos? (safe-clamped-long (:cooldown-until-ms p) 0))))
-                       [(assoc-in s [:peers p-id] (assoc p :attempts 0 :backoff-ms base-bo :cooldown-until-ms 0))
-                        effs]
+                       (and (= :open (:status p)) (some? (:opened-at-ms p))
+                            (>= (- now-ms (scl (:opened-at-ms p) now-ms)) sustain-ms)
+                            (or (pos? (scl (:attempts p) 0)) (> (scl (:backoff-ms p) base-bo) base-bo) (pos? (scl (:cooldown-until-ms p) 0))))
+                       [(assoc-in s [:peers p-id] (assoc p :attempts 0 :backoff-ms base-bo :cooldown-until-ms 0)) effs]
 
-                       (and (some? dial-to-ms)
-                            (= :dialing (:status p))
-                            (some? (:dial-started-at-ms p))
-                            (>= (- now-ms (safe-clamped-long (:dial-started-at-ms p) now-ms)) dial-to-ms))
-                       (let [next-gen (inc (safe-clamped-long (:generation p) 0))
-                             next-att (min max-att (inc (safe-clamped-long (:attempts p) 0)))
-                             next-bo (compute-redial-backoff-ms (:backoff-ms p) base-bo max-bo p-id next-att nil)
-                             cd-until (safe-clamped-long (:cooldown-until-ms p) 0)
-                             exhausted? (>= next-att max-att)
-                             updated-p (assoc p
-                                              :status (if exhausted? :exhausted :down)
-                                              :generation next-gen
-                                              :attempts next-att
-                                              :backoff-ms next-bo
-                                              :next-retry-ms (max cd-until (+ now-ms next-bo))
-                                              :dial-started-at-ms nil)]
-                         [(-> s
-                              (assoc-in [:peers p-id] updated-p)
-                              (update :in-flight disj p-id)
-                              (bump-rd-diag :dial-timeouts)
-                              (cond-> exhausted? (bump-rd-diag :redials-exhausted)))
-                          (-> effs
-                              (conj {:type :close-peer-transport
-                                     :peer-id p-id
-                                     :generation next-gen
-                                     :cause "redial-dial-timeout"})
-                              (conj (diag-eff {:fx/type :fx/diagnose
-                                               :kind :redial-dial-timeout
-                                               :peer-id p-id
-                                               :generation next-gen
-                                               :attempts next-att
-                                               :backoff-ms next-bo})))])
+                       (and (some? dial-to-ms) (= :dialing (:status p)) (some? (:dial-started-at-ms p))
+                            (>= (- now-ms (scl (:dial-started-at-ms p) now-ms)) dial-to-ms))
+                       (let [ng (inc (scl (:generation p) 0))
+                             na (min max-att (inc (scl (:attempts p) 0)))
+                             nb (compute-redial-backoff-ms (:backoff-ms p) base-bo max-bo p-id na nil)
+                             exh? (>= na max-att)]
+                         [(-> s (assoc-in [:peers p-id] (assoc p :status (if exh? :exhausted :down) :generation ng :attempts na
+                                                               :backoff-ms nb :next-retry-ms (max (scl (:cooldown-until-ms p) 0) (+ now-ms nb))
+                                                               :dial-started-at-ms nil))
+                              (update :in-flight disj p-id) (bump :dial-timeouts) (cond-> exh? (bump :redials-exhausted)))
+                          (conj effs
+                                {:type :close-peer-transport :peer-id p-id :generation ng :cause "redial-dial-timeout"}
+                                (dfx :redial-dial-timeout {:peer-id p-id :generation ng :attempts na :backoff-ms nb}))])
 
-                       :else
-                       [s effs])))
-                 [st0 []]
-                 (sort (keys (:peers st0))))]
+                       :else [s effs])))
+                 [st0 []] (sort (keys (:peers st0))))]
             (if (= "hidden" (:visibility-state st-swept))
-              [(bump-rd-diag st-swept :hidden-throttled) sweep-effs]
-              (let [in-flight (or (:in-flight st-swept) #{})
-                    avail-slots (max 0 (- max-conc (count in-flight)))]
-                (if (zero? avail-slots)
+              [(bump st-swept :hidden-throttled) sweep-effs]
+              (let [inflight (or (:in-flight st-swept) #{})
+                    avail (max 0 (- max-conc (count inflight)))]
+                (if (zero? avail)
                   [st-swept sweep-effs]
-                  (let [eligible (->> (sort (keys (:peers st-swept)))
-                                      (map #(get-in st-swept [:peers %]))
-                                      (filter (fn [p]
-                                                (let [cd-until (safe-clamped-long (:cooldown-until-ms p) 0)
-                                                      ready-at (max (safe-clamped-long (:next-retry-ms p) 0) cd-until)]
-                                                  (and (= :down (:status p))
-                                                       (not (contains? in-flight (:peer-id p)))
-                                                       (< (safe-clamped-long (:attempts p) 0) max-att)
-                                                       (>= now-ms ready-at)))))
-                                      (take avail-slots)
-                                      vec)]
-                    (reduce
-                     (fn [[s effs] p]
-                       (let [p-id (:peer-id p)
-                             next-gen (inc (safe-clamped-long (:generation p) 0))
-                             next-att (inc (safe-clamped-long (:attempts p) 0))
-                             updated-p (assoc p
-                                              :status :dialing
-                                              :generation next-gen
-                                              :attempts next-att
-                                              :dial-started-at-ms now-ms)]
-                         [(-> s
-                              (assoc-in [:peers p-id] updated-p)
-                              (update :in-flight conj p-id)
-                              (bump-rd-diag :redials-started))
-                          (conj effs {:type :start-dial
-                                      :peer-id p-id
-                                      :generation next-gen
-                                      :attempt next-att})]))
-                     [st-swept sweep-effs]
-                     eligible))))))))
+                  (reduce
+                   (fn [[s effs] p]
+                     (let [p-id (:peer-id p) ng (inc (scl (:generation p) 0)) na (inc (scl (:attempts p) 0))]
+                       [(-> s (assoc-in [:peers p-id] (assoc p :status :dialing :generation ng :attempts na :dial-started-at-ms now-ms))
+                            (update :in-flight conj p-id) (bump :redials-started))
+                        (conj effs {:type :start-dial :peer-id p-id :generation ng :attempt na})]))
+                   [st-swept sweep-effs]
+                   (->> (sort (keys (:peers st-swept)))
+                        (map #(get-in st-swept [:peers %]))
+                        (filter #(and (= :down (:status %)) (not (contains? inflight (:peer-id %)))
+                                      (< (scl (:attempts %) 0) max-att)
+                                      (>= now-ms (max (scl (:next-retry-ms %) 0) (scl (:cooldown-until-ms %) 0)))))
+                        (take avail)))))))))
 
       [st0 []])))
 
@@ -2279,82 +1756,38 @@
    `:dial-failed`, `:ice-state-change`, `:connection-state-change`, `:close`), immediately
    attaches `[pc dc]` while `:dialing`, and suppresses `on-open`/`on-close` for stale gens."
   [conn-atom {:keys [peer-id target-url dispatch!] :as opts}]
-  (let [dispatch-ev! (or dispatch!
-                         (fn [event effect-handler]
-                           (dispatch-conn-event! conn-atom event effect-handler)))
-        now-ms (fn [] #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)))
+  (let [dispatch-ev! (or dispatch! #(dispatch-conn-event! conn-atom %1 %2))
+        now-ms #(#?(:cljs .now :clj System/currentTimeMillis) #?@(:cljs [js/Date]))
         on-diagnose (:on-diagnose opts)
         exec-eff! (fn [eff]
                     (case (or (:fx/type eff) (:type eff))
                       :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
                       (:fx/diagnose :diagnose) (when on-diagnose (on-diagnose eff))
                       nil))
-        dial-effects (dispatch-ev!
-                      {:type :dial
-                       :peer-id peer-id
-                       :target-url (or target-url "rtc://validator")
-                       :timestamp-ms (now-ms)}
-                      exec-eff!)
-        gen (:generation (some #(when (= :dial (:type %)) %) dial-effects))]
+        dial-effects (dispatch-ev! {:type :dial :peer-id peer-id :target-url (or target-url "rtc://validator") :timestamp-ms (now-ms)} exec-eff!)
+        gen (:generation (some #(when (= :dial (:type %)) %) dial-effects))
+        emit-ev! (fn ([m] (dispatch-ev! (assoc m :generation gen :timestamp-ms (now-ms)) exec-eff!))
+                   ([m h] (dispatch-ev! (assoc m :generation gen :timestamp-ms (now-ms)) h)))
+        fail-dial! (fn [err] (emit-ev! {:type :dial-failed :error err}) {:ok? false :error err :generation gen})]
     #?(:cljs
        (let [{:keys [answer-sdp ice-servers channel-label on-deliver-message on-open on-close]} opts]
          (if-not (webrtc-available?)
-           (do
-             (dispatch-ev!
-              {:type :dial-failed
-               :generation gen
-               :error "webrtc-unavailable"
-               :timestamp-ms (now-ms)}
-              exec-eff!)
-             {:ok? false :error "webrtc-unavailable" :generation gen})
+           (fail-dial! "webrtc-unavailable")
            (try
-             (let [rtc-cfg (clj->js {:iceServers (or ice-servers default-ice-servers)})
-                   pc (js/RTCPeerConnection. rtc-cfg)
+             (let [pc (js/RTCPeerConnection. (clj->js {:iceServers (or ice-servers default-ice-servers)}))
                    dc (.createDataChannel pc (or channel-label "bitecho"))
-                   attach-effects (dispatch-ev!
-                                   {:type :attach-transport
-                                    :generation gen
-                                    :peer-id peer-id
-                                    :transport pc
-                                    :channel dc
-                                    :timestamp-ms (now-ms)}
-                                   exec-eff!)
-                   attach-rejected? (boolean (some #(= :ignored-stale (:kind %)) attach-effects))]
-               (if attach-rejected?
+                   attach-effs (emit-ev! {:type :attach-transport :peer-id peer-id :transport pc :channel dc})]
+               (if (some #(= :ignored-stale (:kind %)) attach-effs)
+                 (do (close-webrtc-handles! dc pc) {:ok? false :error "stale-dial" :generation gen})
                  (do
-                   (close-webrtc-handles! dc pc)
-                   {:ok? false :error "stale-dial" :generation gen})
-                 (do
-                   (set! (.-oniceconnectionstatechange pc)
-                         (fn [_]
-                           (dispatch-ev!
-                            {:type :ice-state-change
-                             :generation gen
-                             :ice-state (.-iceConnectionState pc)
-                             :timestamp-ms (now-ms)}
-                            exec-eff!)))
-                   (set! (.-onconnectionstatechange pc)
-                         (fn [_]
-                           (dispatch-ev!
-                            {:type :connection-state-change
-                             :generation gen
-                             :connection-state (.-connectionState pc)
-                             :timestamp-ms (now-ms)}
-                            exec-eff!)))
+                   (set! (.-oniceconnectionstatechange pc) (fn [_] (emit-ev! {:type :ice-state-change :ice-state (.-iceConnectionState pc)})))
+                   (set! (.-onconnectionstatechange pc) (fn [_] (emit-ev! {:type :connection-state-change :connection-state (.-connectionState pc)})))
                    (set! (.-binaryType dc) "arraybuffer")
                    (set! (.-onopen dc)
                          (fn [ev]
-                           (let [open-effs (dispatch-ev!
-                                            {:type :open
-                                             :generation gen
-                                             :peer-id peer-id
-                                             :channel dc
-                                             :transport pc
-                                             :timestamp-ms (now-ms)}
-                                            exec-eff!)]
-                             (if (some #(= :open (:type %)) open-effs)
-                               (when on-open (on-open {:type :open :generation gen :channel dc :transport pc :event ev}))
-                               (close-webrtc-handles! dc pc)))))
+                           (if (some #(= :open (:type %)) (emit-ev! {:type :open :peer-id peer-id :channel dc :transport pc}))
+                             (when on-open (on-open {:type :open :generation gen :channel dc :transport pc :event ev}))
+                             (close-webrtc-handles! dc pc))))
                    (set! (.-onmessage dc)
                          (fn [ev]
                            (let [raw (.-data ev)
@@ -2362,82 +1795,39 @@
                                            (string? raw) {:ok? true :value {:type :raw-string :wire-format "fressian-v1" :text raw}}
                                            (instance? js/ArrayBuffer raw) (decode-browser-wire-bounded (js/Uint8Array. raw))
                                            (fressian/bytes? raw) (decode-browser-wire-bounded raw)
-                                           (map? raw) {:ok? true :value raw}
-                                           :else nil)
-                                 _ (cond
-                                     (and (map? dec-res) (false? (:ok? dec-res)))
-                                     (when on-diagnose (on-diagnose (assoc (:diagnose dec-res) :error (:error dec-res))))
+                                           (map? raw) {:ok? true :value raw})]
+                             (cond
+                               (and (map? dec-res) (false? (:ok? dec-res)))
+                               (when on-diagnose (on-diagnose (assoc (:diagnose dec-res) :error (:error dec-res))))
 
-                                     (nil? dec-res)
-                                     (when on-diagnose
-                                       (on-diagnose {:fx/type :fx/diagnose
-                                                     :type "diagnose"
-                                                     :kind :browser-wire-decode-rejected
-                                                     :reason "unsupported-raw-payload-type"})))]
+                               (nil? dec-res)
+                               (when on-diagnose
+                                 (on-diagnose {:fx/type :fx/diagnose :type "diagnose" :kind :browser-wire-decode-rejected :reason "unsupported-raw-payload-type"})))
                              (when (true? (:ok? dec-res))
-                               (dispatch-ev!
-                                {:type :message
-                                 :generation gen
-                                 :envelope (:value dec-res)
-                                 :timestamp-ms (now-ms)}
-                                (fn [eff]
-                                  (case (or (:fx/type eff) (:type eff))
-                                    :deliver-message (when on-deliver-message (on-deliver-message (:envelope eff)))
-                                    :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
-                                    (:fx/diagnose :diagnose) (when on-diagnose (on-diagnose eff))
-                                    nil)))))))
+                               (emit-ev! {:type :message :envelope (:value dec-res)}
+                                         #(if (= :deliver-message (or (:fx/type %) (:type %)))
+                                            (when on-deliver-message (on-deliver-message (:envelope %)))
+                                            (exec-eff! %)))))))
                    (set! (.-onerror dc)
                          (fn [err]
-                           (let [err-msg (or (when (and err (.-error err)) (str (.-message (.-error err))))
-                                             (when (and err (.-message err)) (str (.-message err)))
-                                             (str err))]
-                             (dispatch-ev!
-                              {:type :dial-failed
-                               :generation gen
-                               :error (str "datachannel-error:" err-msg)
-                               :timestamp-ms (now-ms)}
-                              exec-eff!))))
+                           (let [m (or (when (and err (.-error err)) (str (.-message (.-error err))))
+                                       (when (and err (.-message err)) (str (.-message err)))
+                                       (str err))]
+                             (emit-ev! {:type :dial-failed :error (str "datachannel-error:" m)}))))
                    (set! (.-onclose dc)
                          (fn [_]
-                           (let [close-effs (dispatch-ev!
-                                             {:type :close
-                                              :generation gen
-                                              :cause "datachannel-closed"
-                                              :timestamp-ms (now-ms)}
-                                             exec-eff!)]
+                           (let [close-effs (emit-ev! {:type :close :cause "datachannel-closed"})]
                              (close-webrtc-handles! dc pc)
                              (when (and on-close (not (some #(= :ignored-stale (:kind %)) close-effs)))
                                (on-close {:type :close :generation gen :peer-id peer-id :cause "datachannel-closed"})))))
                    (when (string? answer-sdp)
                      (-> (.createOffer pc)
-                         (.then (fn [offer] (.setLocalDescription pc offer)))
+                         (.then #(.setLocalDescription pc %))
                          (.then (fn [_] (.setRemoteDescription pc (clj->js {:type "answer" :sdp answer-sdp}))))
-                         (.catch (fn [err]
-                                   (dispatch-ev!
-                                    {:type :dial-failed
-                                     :generation gen
-                                     :error (str "sdp-error:" err)
-                                     :timestamp-ms (now-ms)}
-                                    exec-eff!)))))
+                         (.catch #(emit-ev! {:type :dial-failed :error (str "sdp-error:" %)}))))
                    {:ok? true :generation gen :peer-connection pc :data-channel dc})))
-             (catch :default err
-               (dispatch-ev!
-                {:type :dial-failed
-                 :generation gen
-                 :error (str err)
-                 :timestamp-ms (now-ms)}
-                exec-eff!)
-               {:ok? false :error (str err) :generation gen}))))
-       :clj
-       (do
-         (let [_ opts]
-           (dispatch-ev!
-            {:type :dial-failed
-             :generation gen
-             :error "webrtc-unavailable-on-jvm"
-             :timestamp-ms (now-ms)}
-            exec-eff!)
-           {:ok? false :error "webrtc-unavailable-on-jvm" :generation gen})))))
+             (catch :default err (fail-dial! (str err))))))
+       :clj (fail-dial! "webrtc-unavailable-on-jvm"))))
 
 ;; =============================================================================
 ;; Browser-Only Subnet Demo (Step 10C)
@@ -2484,106 +1874,60 @@
 
    Returns a structured summary map asserting all invariants."
   []
-  (let [alice-id "browser-alice"
-        bob-id "browser-bob"
-        carol-id "browser-carol"
-        alice-kp (crypto/generate-keypair)
-        bob-kp (crypto/generate-keypair)
-        carol-kp (crypto/generate-keypair)
-        alice-pub (basalt/bytes->hex (:public alice-kp))
-        bob-pub (basalt/bytes->hex (:public bob-kp))
-        carol-pub (basalt/bytes->hex (:public carol-kp))
-
-        ;; 1. Initialize 3 browser light-node states (Autonomous OFF by default per Standing Constraint 2)
-        alice-st0 (hub-pers/init-light-state {:pubkey-hex alice-pub} {:autonomous? false})
-        bob-st0 (hub-pers/init-light-state {:pubkey-hex bob-pub} {:autonomous? false})
-        carol-st0 (hub-pers/init-light-state {:pubkey-hex carol-pub} {:autonomous? false})
-
-        ;; 2. Initialize Rule 4 single-authority connection states & open channels
+  (let [mk-node (fn []
+                  (let [kp (crypto/generate-keypair)
+                        pub (basalt/bytes->hex (:public kp))]
+                    [kp pub (hub-pers/init-light-state {:pubkey-hex pub} {:autonomous? false})]))
+        [alice-kp _ alice-st0] (mk-node)
+        [bob-kp bob-pub bob-st0] (mk-node)
+        [carol-kp _ carol-st0] (mk-node)
         open-demo (fn [pid url ch]
                     (let [[d fx1] (transition-conn (initial-conn-state {:peer-id pid :subnet-id "browser-subnet-v1"}) {:type :dial :target-url url})
                           [c fx2] (transition-conn d {:type :open :generation (:generation d) :channel ch})]
                       [c (into fx1 fx2)]))
-        [alice-conn dial-effects] (open-demo bob-id "rtc://bob" :alice-dc)
-        [bob-conn bob-fx] (open-demo alice-id "rtc://alice" :bob-dc)
-        [carol-conn carol-fx] (open-demo bob-id "rtc://bob" :carol-dc)
-
-        ;; 3. Alice offers a channel to Bob (500 ECH burn); Bob holds it pending (autonomous OFF) then explicitly accepts
-        alice-offer-res (hub-dispatch/handle-command alice-st0
-                                                     {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
-                                                     (:private alice-kp))
-        sid-ab (get (hub-common/fx-reply alice-offer-res) "session_id")
-        [alice-conn1 bob-conn1 bob-st1] (route-net-envelopes alice-conn bob-conn bob-st0 (:private bob-kp)
-                                                             (hub-common/fx-envelopes alice-offer-res))
-        held-pending? (contains? (:pending-offers bob-st1) sid-ab)
-        bob-accept-res (hub-dispatch/handle-command bob-st1
-                                                    {"cmd" "accept" "session_id" sid-ab}
-                                                    (:private bob-kp))
-        [bob-conn2 alice-conn2 alice-st2] (route-net-envelopes bob-conn1 alice-conn1 (:state alice-offer-res) (:private alice-kp)
-                                                               (hub-common/fx-envelopes bob-accept-res))
-
-        ;; 4. Alice sends E2E AES-256-GCM sealed message #1 to Bob; Bob decrypts & emits SACK back to Alice
-        msg1-text "Browser node Alice greeting to Bob over suite-v1-aes256gcm."
-        alice-send1 (hub-dispatch/handle-command alice-st2
-                                                 {"cmd" "send" "session_id" sid-ab "text" msg1-text "burn" 500}
-                                                 (:private alice-kp))
-        [alice-conn3 bob-conn3 bob-st3] (route-net-envelopes alice-conn2 bob-conn2 (:state bob-accept-res) (:private bob-kp)
-                                                             (hub-common/fx-envelopes alice-send1))
-
-        ;; 5. Bob becomes backgrounded (:visibility-change "hidden") and Carol opens & sends message #2 to Bob
-        [bob-hidden bob-hidden-fx] (transition-conn bob-conn3 {:type :visibility-change :state "hidden"})
-        carol-offer-res (hub-dispatch/handle-command carol-st0
-                                                     {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
-                                                     (:private carol-kp))
-        sid-cb (get (hub-common/fx-reply carol-offer-res) "session_id")
-        [carol-conn1 bob-conn4 bob-st4] (route-net-envelopes carol-conn bob-hidden bob-st3 (:private bob-kp)
-                                                             (hub-common/fx-envelopes carol-offer-res))
-        bob-accept2-res (hub-dispatch/handle-command bob-st4
-                                                     {"cmd" "accept" "session_id" sid-cb}
-                                                     (:private bob-kp))
-        [bob-conn5 carol-conn2 carol-st2] (route-net-envelopes bob-conn4 carol-conn1 (:state carol-offer-res) (:private carol-kp)
-                                                               (hub-common/fx-envelopes bob-accept2-res))
-        msg2-text "Browser node Carol message to backgrounded Bob."
-        carol-send2 (hub-dispatch/handle-command carol-st2
-                                                 {"cmd" "send" "session_id" sid-cb "text" msg2-text "burn" 500}
-                                                 (:private carol-kp))
-        [_carol-conn3 bob-conn6 bob-st5] (route-net-envelopes carol-conn2 bob-conn5 (:state bob-accept2-res) (:private bob-kp)
-                                                              (hub-common/fx-envelopes carol-send2))
-
-        ;; 6. Stale-generation callback injection (gen 0 < bob-gen)
-        [bob-final stale-effects] (transition-conn bob-conn6 {:type :message :generation 0 :envelope {:type :stale}})
-
-        selected-suite (get-in bob-st5 [:sessions sid-ab :suite])
-        bob-inbox (:inbox bob-st5)
-        alice-burned (get-in (:state alice-send1) [:local-accounting :burned-ech] 0)
-        bob-burned (get-in bob-st5 [:local-accounting :burned-ech] 0)
-        carol-burned (get-in (:state carol-send2) [:local-accounting :burned-ech] 0)
-        total-burned (+ alice-burned bob-burned carol-burned)]
-
-    {:ok? (and held-pending?
-               (= selected-suite "suite-v2-x25519-mlkem768-aes256gcm")
-               (= 2 (count bob-inbox))
-               (= msg1-text (:text (first bob-inbox)))
-               (= msg2-text (:text (second bob-inbox)))
+        [alice-conn dial-effects] (open-demo "browser-bob" "rtc://bob" :alice-dc)
+        [bob-conn bob-fx] (open-demo "browser-alice" "rtc://alice" :bob-dc)
+        [carol-conn carol-fx] (open-demo "browser-bob" "rtc://bob" :carol-dc)
+        cmd #(hub-dispatch/handle-command %1 %2 (:private %3))
+        route #(route-net-envelopes %1 %2 %3 (:private %4) (hub-common/fx-envelopes %5))
+        alice-offer (cmd alice-st0 {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500} alice-kp)
+        sid-ab (get (hub-common/fx-reply alice-offer) "session_id")
+        [ac1 bc1 bs1] (route alice-conn bob-conn bob-st0 bob-kp alice-offer)
+        held-pending? (contains? (:pending-offers bs1) sid-ab)
+        bob-accept (cmd bs1 {"cmd" "accept" "session_id" sid-ab} bob-kp)
+        [bc2 ac2 as2] (route bc1 ac1 (:state alice-offer) alice-kp bob-accept)
+        msg1 "Browser node Alice greeting to Bob over suite-v1-aes256gcm."
+        alice-send1 (cmd as2 {"cmd" "send" "session_id" sid-ab "text" msg1 "burn" 500} alice-kp)
+        [ac3 bc3 bs3] (route ac2 bc2 (:state bob-accept) bob-kp alice-send1)
+        [bob-hidden bh-fx] (transition-conn bc3 {:type :visibility-change :state "hidden"})
+        carol-offer (cmd carol-st0 {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500} carol-kp)
+        sid-cb (get (hub-common/fx-reply carol-offer) "session_id")
+        [cc1 bc4 bs4] (route carol-conn bob-hidden bs3 bob-kp carol-offer)
+        bob-accept2 (cmd bs4 {"cmd" "accept" "session_id" sid-cb} bob-kp)
+        [bc5 cc2 cs2] (route bc4 cc1 (:state carol-offer) carol-kp bob-accept2)
+        msg2 "Browser node Carol message to backgrounded Bob."
+        carol-send2 (cmd cs2 {"cmd" "send" "session_id" sid-cb "text" msg2 "burn" 500} carol-kp)
+        [_ bc6 bs5] (route cc2 bc5 (:state bob-accept2) bob-kp carol-send2)
+        [bob-final stale-fx] (transition-conn bc6 {:type :message :generation 0 :envelope {:type :stale}})
+        suite (get-in bs5 [:sessions sid-ab :suite])
+        inbox (:inbox bs5)
+        burned #(+ (get-in (:state alice-send1) [:local-accounting :burned-ech] 0)
+                   (get-in bs5 [:local-accounting :burned-ech] 0)
+                   (get-in (:state carol-send2) [:local-accounting :burned-ech] 0))]
+    {:ok? (and held-pending? (= suite "suite-v2-x25519-mlkem768-aes256gcm") (= 2 (count inbox))
+               (= msg1 (:text (first inbox))) (= msg2 (:text (second inbox)))
                (pos? (get-in bob-final [:diagnostics :background-throttled-events]))
                (= 1 (get-in bob-final [:diagnostics :ignored-stale]))
-               (= :ignored-stale (:kind (first stale-effects))))
-     :demo "browser-subnet-v1"
-     :nodes-count 3
-     :nodes [alice-id bob-id carol-id]
-     :keys-verified? (and (some? dial-effects) (= (:phase alice-conn3) :open) held-pending?)
-     :wire-format "fressian-v1"
-     :crypto-suite selected-suite
-     :autonomous-off? (and (false? (:autonomous? alice-st0))
-                           (false? (:autonomous? bob-st0))
-                           (false? (:autonomous? carol-st0))
-                           held-pending?)
-     :messages-exchanged (count bob-inbox)
-     :total-burned-ech total-burned
+               (= :ignored-stale (:kind (first stale-fx))))
+     :demo "browser-subnet-v1" :nodes-count 3 :nodes ["browser-alice" "browser-bob" "browser-carol"]
+     :keys-verified? (and (some? dial-effects) (= (:phase ac3) :open) held-pending?)
+     :wire-format "fressian-v1" :crypto-suite suite
+     :autonomous-off? (and (false? (:autonomous? alice-st0)) (false? (:autonomous? bob-st0)) (false? (:autonomous? carol-st0)) held-pending?)
+     :messages-exchanged (count inbox) :total-burned-ech (burned)
      :visibility-state (:visibility-state bob-final)
      :background-throttled-events (get-in bob-final [:diagnostics :background-throttled-events])
      :stale-generation-ignored (get-in bob-final [:diagnostics :ignored-stale])
-     :demo-effects-count (count (concat dial-effects bob-fx carol-fx bob-hidden-fx stale-effects))
+     :demo-effects-count (count (concat dial-effects bob-fx carol-fx bh-fx stale-fx))
      :diagnostics (:diagnostics bob-final)}))
 
 ;; =============================================================================
@@ -3007,41 +2351,23 @@
   [offer-or-id pending-offers]
   (let [pending (or pending-offers {})]
     (cond
-      (nil? offer-or-id)
-      {:mode :invalid :error "invalid-offer"}
-
       (string? offer-or-id)
       (let [sid (str/trim offer-or-id)]
         (cond
-          (str/blank? sid)
-          {:mode :invalid :error "invalid-offer"}
-
-          (contains? pending sid)
-          {:mode :mesh-channel :session-id sid}
-
-          :else
-          {:mode :invalid :error "missing-x25519-key" :session-id sid}))
+          (str/blank? sid) {:mode :invalid :error "invalid-offer"}
+          (contains? pending sid) {:mode :mesh-channel :session-id sid}
+          :else {:mode :invalid :error "missing-x25519-key" :session-id sid}))
 
       (map? offer-or-id)
       (let [raw-sid (schema/kget offer-or-id :session-id :sessionId :session_id :offer-id :offerId :id "session_id" "sessionId" "offer_id" "offerId" "id")
             sid (when (some? raw-sid) (str/trim (str raw-sid)))
-            raw-x (schema/kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")
-            has-x? (schema/non-blank-str? raw-x)]
+            raw-x (schema/kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")]
         (cond
-          (and (schema/non-blank-str? sid) (contains? pending sid))
-          {:mode :mesh-channel :session-id sid}
+          (and (schema/non-blank-str? sid) (contains? pending sid)) {:mode :mesh-channel :session-id sid}
+          (schema/non-blank-str? raw-x) {:mode :p2p-direct :offer offer-or-id :caller-x25519 raw-x}
+          :else (cond-> {:mode :invalid :error "missing-x25519-key"} (schema/non-blank-str? sid) (assoc :session-id sid))))
 
-          has-x?
-          {:mode :p2p-direct :offer offer-or-id :caller-x25519 raw-x}
-
-          (schema/non-blank-str? sid)
-          {:mode :invalid :error "missing-x25519-key" :session-id sid}
-
-          :else
-          {:mode :invalid :error "missing-x25519-key"}))
-
-      :else
-      {:mode :invalid :error "invalid-offer"})))
+      :else {:mode :invalid :error "invalid-offer"})))
 
 (defn normalize-restored-light-state
   "Pure restore normalizer for browser IndexedDB state (Rule 2).
@@ -3052,31 +2378,17 @@
       so restored browser nodes never stamp outbound offers with stale epochs.
    2. Preserves persisted `:subscribed-subnets` and merges `default-subnets` so restored nodes
       never drop circle broadcasts as `subnet-mismatch-dropped`."
-  ([light-st default-subnets]
-   (normalize-restored-light-state light-st default-subnets nil))
+  ([light-st default-subnets] (normalize-restored-light-state light-st default-subnets nil))
   ([light-st default-subnets observed-genesis-cid]
    (let [raw-st (or light-st {})
-         st (:state (hub-pers/reconcile-network-genesis-cid
-                     raw-st
-                     (or observed-genesis-cid (get-in raw-st [:bootstrap :network-genesis-cid]))))
-         curr-ep (schema/long0 (:epoch st))
-         acc-ep (long (or (get-in st [:account :finalized-epoch])
-                          (get-in st [:account :finalized_epoch])
-                          0))
-         snap-eps (keep (fn [[_ s]]
-                          (when (map? s)
-                            (schema/kget s :finalized-epoch :finalized_epoch "finalized-epoch" "finalized_epoch")))
-                        (or (:chain-state-snapshots st) {}))
-         max-snap-ep (reduce max 0 (map long snap-eps))
-         best-ep (max curr-ep acc-ep max-snap-ep)
-         existing-subs (into #{}
-                             (keep (fn [x]
-                                     (when (not (str/blank? (str x)))
-                                       (str/trim (str x)))))
-                             (or (schema/kget st :subscribed-subnets :subnets) []))
-         merged-subs (into existing-subs (map str (or default-subnets #{})))]
-     (cond-> (assoc st :subscribed-subnets merged-subs)
-       (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true)))))
+         st (:state (hub-pers/reconcile-network-genesis-cid raw-st (or observed-genesis-cid (get-in raw-st [:bootstrap :network-genesis-cid]))))
+         acc (:account st)
+         snap-eps (keep #(when (map? (val %)) (schema/kget (val %) :finalized-epoch :finalized_epoch "finalized-epoch" "finalized_epoch"))
+                        (:chain-state-snapshots st))
+         best-ep (reduce max (max (schema/long0 (:epoch st)) (long (or (:finalized-epoch acc) (:finalized_epoch acc) 0))) (map long snap-eps))
+         subs (into (into #{} (keep #(when-not (str/blank? (str %)) (str/trim (str %)))) (schema/kget st :subscribed-subnets :subnets))
+                    (map str default-subnets))]
+     (cond-> (assoc st :subscribed-subnets subs) (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true)))))
 
 (def default-browser-relay-urls
   "Default devnet HTTP relay pool used when a browser light-node has no explicit `:relay-url`
@@ -3491,109 +2803,60 @@
    ignores stale-generation callbacks with counted `:diagnose`, and tears down all open P2P peers on `:reconnect-teardown`."
   [state event]
   (let [st0 (or state (initial-p2p-liveness-state))
-        ev-type (:type event)
         now-ms (schema/long0 (:now-ms event))
         pid (:peer-pk event)
         sid (:session-id event)
         ev-gen (:generation event)
-        stale-drop (fn [prev]
-                     [(fx/record-diag st0 :ignored-stale)
-                      [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]])]
-    (case ev-type
+        prev (get-in st0 [:peers pid])
+        stale-drop #(vector (fx/record-diag st0 :ignored-stale)
+                            [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation %)}])
+        failover-fx (fn [pk s-id gen down-r diag-r extra]
+                      [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id s-id :generation gen}
+                       {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id s-id :reason down-r}
+                       (merge {:fx/type :fx/diagnose :reason diag-r :peer-pk pk :session-id s-id} extra)])]
+    (case (:type event)
       :p2p-open
-      (let [prev (get-in st0 [:peers pid])]
-        (if (p2p-stale-event? prev ev-gen)
-          (stale-drop prev)
-          (let [next-gen (max (long (or ev-gen 1)) (schema/long0 (:generation prev)))]
-            [(assoc-in st0 [:peers pid]
-                       {:peer-pk pid
-                        :session-id (or sid (:session-id prev))
-                        :generation next-gen
-                        :phase :open
-                        :ice-state "connected"
-                        :last-rx-ms now-ms
-                        :last-tx-ms nil
-                        :unacked-count 0
-                        :unacked-since-ms nil
-                        :ice-disconnected-since-ms nil})
-             []])))
+      (if (p2p-stale-event? prev ev-gen)
+        (stale-drop prev)
+        [(assoc-in st0 [:peers pid]
+                   {:peer-pk pid :session-id (or sid (:session-id prev))
+                    :generation (max (long (or ev-gen 1)) (schema/long0 (:generation prev)))
+                    :phase :open :ice-state "connected" :last-rx-ms now-ms :last-tx-ms nil
+                    :unacked-count 0 :unacked-since-ms nil :ice-disconnected-since-ms nil})
+         []])
 
       :p2p-tx
-      (let [prev (get-in st0 [:peers pid])
-            expects-ack? (not (false? (:expects-ack? event)))]
-        (cond
-          (p2p-stale-event? prev ev-gen)
-          (stale-drop prev)
-
-          (not= :open (:phase prev))
-          [st0 []]
-
-          (not expects-ack?)
-          [(assoc-in st0 [:peers pid] (assoc prev :last-tx-ms now-ms))
-           []]
-
-          :else
-          [(assoc-in st0 [:peers pid]
-                     (assoc prev
-                            :last-tx-ms now-ms
-                            :unacked-count (inc (schema/long0 (:unacked-count prev)))
-                            :unacked-since-ms (or (:unacked-since-ms prev) now-ms)))
-           []]))
+      (cond
+        (p2p-stale-event? prev ev-gen) (stale-drop prev)
+        (not= :open (:phase prev)) [st0 []]
+        (false? (:expects-ack? event)) [(assoc-in st0 [:peers pid] (assoc prev :last-tx-ms now-ms)) []]
+        :else [(assoc-in st0 [:peers pid]
+                         (assoc prev :last-tx-ms now-ms :unacked-count (inc (schema/long0 (:unacked-count prev)))
+                                :unacked-since-ms (or (:unacked-since-ms prev) now-ms)))
+               []])
 
       :p2p-rx
-      (let [prev (get-in st0 [:peers pid])]
-        (cond
-          (p2p-stale-event? prev ev-gen)
-          (stale-drop prev)
-
-          (nil? prev)
-          [st0 []]
-
-          :else
-          [(assoc-in st0 [:peers pid]
-                     (assoc prev
-                            :last-rx-ms now-ms
-                            :unacked-count 0
-                            :unacked-since-ms nil))
-           []]))
+      (cond
+        (p2p-stale-event? prev ev-gen) (stale-drop prev)
+        (nil? prev) [st0 []]
+        :else [(assoc-in st0 [:peers pid] (assoc prev :last-rx-ms now-ms :unacked-count 0 :unacked-since-ms nil)) []])
 
       :p2p-ice-state
-      (let [prev (get-in st0 [:peers pid])
-            ice-s (str/lower-case (str (or (:state event) "")))]
+      (let [ice-s (str/lower-case (str (or (:state event) "")))]
         (cond
-          (p2p-stale-event? prev ev-gen)
-          (stale-drop prev)
-
-          (nil? prev)
-          [st0 []]
-
-          (contains? #{"failed" "closed"} ice-s)
+          (p2p-stale-event? prev ev-gen) (stale-drop prev)
+          (nil? prev) [st0 []]
+          (#{"failed" "closed"} ice-s)
           (if (= :closed (:phase prev))
             [st0 []]
-            (let [eff-sid (or sid (:session-id prev))]
-              [(-> st0
-                   (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
-                   (fx/record-diag :ice-failovers))
-               [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
-                {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
-                {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
-
+            [(-> st0 (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
+                 (fx/record-diag :ice-failovers))
+             (failover-fx pid (or sid (:session-id prev)) (:generation prev) (str "p2p-ice-" ice-s) :p2p-ice-failover {:ice-state ice-s})])
           (= "disconnected" ice-s)
-          [(assoc-in st0 [:peers pid]
-                     (assoc prev
-                            :ice-state "disconnected"
-                            :ice-disconnected-since-ms (or (:ice-disconnected-since-ms prev) now-ms)))
-           []]
-
-          (contains? #{"connected" "completed"} ice-s)
-          [(assoc-in st0 [:peers pid]
-                     (assoc prev
-                            :ice-state ice-s
-                            :ice-disconnected-since-ms nil))
-           []]
-
-          :else
-          [st0 []]))
+          [(assoc-in st0 [:peers pid] (assoc prev :ice-state "disconnected" :ice-disconnected-since-ms (or (:ice-disconnected-since-ms prev) now-ms))) []]
+          (#{"connected" "completed"} ice-s)
+          [(assoc-in st0 [:peers pid] (assoc prev :ice-state ice-s :ice-disconnected-since-ms nil)) []]
+          :else [st0 []]))
 
       :tick
       (let [stall-ms (long (or (:stall-timeout-ms event) default-p2p-stall-timeout-ms))
@@ -3602,59 +2865,33 @@
          (fn [[acc-st acc-effs] pk p]
            (if-not (= :open (:phase p))
              [acc-st acc-effs]
-             (let [unacked? (and (pos? (schema/long0 (:unacked-count p)))
-                                 (some? (:unacked-since-ms p))
-                                 (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
-                   ice-timed-out? (and (= "disconnected" (:ice-state p))
-                                       (some? (:ice-disconnected-since-ms p))
-                                       (>= (- now-ms (long (:ice-disconnected-since-ms p))) grace-ms))]
-               (cond
-                 unacked?
-                 [(-> acc-st
-                      (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
-                      (fx/record-diag :asymmetric-stall-failovers))
-                  (into acc-effs
-                        [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
-                         {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
-                         {:fx/type :fx/diagnose :reason :p2p-asymmetric-stall-failover :peer-pk pk :session-id (:session-id p)}])]
+             (cond
+               (and (pos? (schema/long0 (:unacked-count p))) (some? (:unacked-since-ms p))
+                    (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
+               [(-> acc-st (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
+                    (fx/record-diag :asymmetric-stall-failovers))
+                (into acc-effs (failover-fx pk (:session-id p) (:generation p) "p2p-asymmetric-stall" :p2p-asymmetric-stall-failover nil))]
 
-                 ice-timed-out?
-                 [(-> acc-st
-                      (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
-                      (fx/record-diag :ice-failovers))
-                  (into acc-effs
-                        [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
-                         {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
-                         {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pk :session-id (:session-id p) :ice-state "disconnected"}])]
+               (and (= "disconnected" (:ice-state p)) (some? (:ice-disconnected-since-ms p))
+                    (>= (- now-ms (long (:ice-disconnected-since-ms p))) grace-ms))
+               [(-> acc-st (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
+                    (fx/record-diag :ice-failovers))
+                (into acc-effs (failover-fx pk (:session-id p) (:generation p) "p2p-ice-disconnect-timeout" :p2p-ice-failover {:ice-state "disconnected"}))]
 
-                 :else
-                 [acc-st acc-effs]))))
-         [st0 []]
-         (:peers st0)))
+               :else [acc-st acc-effs])))
+         [st0 []] (:peers st0)))
 
       :reconnect-teardown
       (reduce-kv
        (fn [[acc-st acc-effs] pk p]
-         (let [next-gen (inc (schema/long0 (:generation p)))
-               was-open? (= :open (:phase p))
-               p' (assoc p
-                         :generation next-gen
-                         :phase :closed
-                         :ice-state "closed"
-                         :unacked-count 0
-                         :unacked-since-ms nil
-                         :ice-disconnected-since-ms nil)]
-           (if was-open?
-             [(-> acc-st
-                  (assoc-in [:peers pk] p')
-                  (fx/record-diag :reconnect-teardowns))
-              (into acc-effs
-                    [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
-                     {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
-                     {:fx/type :fx/diagnose :reason :p2p-reconnect-teardown :peer-pk pk :session-id (:session-id p)}])]
+         (let [ng (inc (schema/long0 (:generation p)))
+               p' (assoc p :generation ng :phase :closed :ice-state "closed"
+                         :unacked-count 0 :unacked-since-ms nil :ice-disconnected-since-ms nil)]
+           (if (= :open (:phase p))
+             [(-> acc-st (assoc-in [:peers pk] p') (fx/record-diag :reconnect-teardowns))
+              (into acc-effs (failover-fx pk (:session-id p) ng "reconnect-teardown" :p2p-reconnect-teardown nil))]
              [(assoc-in acc-st [:peers pk] p') acc-effs])))
-       [st0 []]
-       (:peers st0))
+       [st0 []] (:peers st0))
 
       [st0 []])))
 
@@ -4773,29 +4010,19 @@
                                          {:cache-budget-bytes cache/default-browser-max-cache-bytes}))}
         canonical (status-core/render-status st-for-render runtime-ctx)
         canon-diags (get canonical "diagnostics")
-        merged-diags (merge
-                      core-diags
-                      canon-diags
-                      env2-counters
-                      {"lastError" eff-last-err
-                       "ignoredStale" eff-stale
-                       "unsupportedFormatDropped" (g0 :unsupported-format-dropped)
-                       "backgroundThrottledEvents" (g0 :background-throttled-events)
-                       "iceDisconnects" (g0 :ice-disconnects)
-                       "iceReconnects" (g0 :ice-reconnects)
-                       "closeCount" (g0 :close-count)
-                       "dialFailures" (g0 :dial-failures)
-                       "eventListenerErrors" (schema/long0 (:event-listener-errors diag))
-                       "cidMismatch" (schema/long0 (:cid-mismatch diag))
-                       "lastIceState" (:last-ice-state src)
-                       "lastConnectionState" (:last-connection-state src)
-                       "totalPeers" (schema/long0 (:total-peers mesh-summary))
-                       "openPeers" connected-nodes
-                       "dialingPeers" dialing-nodes
-                       "closedPeers" closed-nodes
-                       "degraded" degraded?
-                       "peers" eff-peers
-                       "recentEvents" eff-recent})
+        merged-diags (into (merge core-diags canon-diags env2-counters
+                                  {"lastError" eff-last-err "ignoredStale" eff-stale
+                                   "eventListenerErrors" (schema/long0 (:event-listener-errors diag))
+                                   "cidMismatch" (schema/long0 (:cid-mismatch diag))
+                                   "lastIceState" (:last-ice-state src) "lastConnectionState" (:last-connection-state src)
+                                   "totalPeers" (schema/long0 (:total-peers mesh-summary))
+                                   "openPeers" connected-nodes "dialingPeers" dialing-nodes "closedPeers" closed-nodes
+                                   "degraded" degraded? "peers" eff-peers "recentEvents" eff-recent})
+                           (map (fn [[s k]] [s (g0 k)]))
+                           [["unsupportedFormatDropped" :unsupported-format-dropped]
+                            ["backgroundThrottledEvents" :background-throttled-events]
+                            ["iceDisconnects" :ice-disconnects] ["iceReconnects" :ice-reconnects]
+                            ["closeCount" :close-count] ["dialFailures" :dial-failures]])
         redact (or redact-fn identity)
         canonical-with-diags (assoc canonical
                                     "diagnostics" merged-diags

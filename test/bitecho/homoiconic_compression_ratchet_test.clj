@@ -64,8 +64,9 @@
    :min-cljc-share 0.7865
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-075B; zero slack)
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080A1; zero relocation)
    :max-shell-total-sexprs 103044
+   :max-non-shell-sexprs 224307
    :max-shell-browser-sexprs 23174
    :max-shell-node-light-sexprs 26325
    :max-shell-jvm-light-sexprs 7932
@@ -178,6 +179,7 @@
 (def ^:private light-forbidden-nses
   "B2: Server/consensus/economy namespaces forbidden in `browser-main` and `node-main`."
   #{'bitecho.shell.server-shared
+    'bitecho.core.server-router
     'bitecho.state-machine
     'bitecho.economy.cell-shadow
     'bitecho.economy.treasury
@@ -786,6 +788,7 @@
       :under-referenced-capabilities under-referenced
       :resurrected-dead-defs (vec (sort (filter all-defined deleted-zero-caller-defs)))
       :shell-total-sexprs shell-total-e
+      :non-shell-sexprs (- total-e shell-total-e)
       :shell-by-target shell-by-target
       :shell-other-sexprs shell-other-e
       :legacy-effect-maps legacy-effect-maps
@@ -1038,6 +1041,7 @@
             (str metric " (" current ") violated ceiling (" ceiling ")")))
       (doseq [[k dir cur ck] [[:capability-count :>= (:capability-count m) :min-live-capabilities]
                               [:sexprs-per-cap :<= (:sexprs-per-cap m) :max-sexprs-per-cap]
+                              [:non-shell-sexprs :<= (:non-shell-sexprs m) :max-non-shell-sexprs]
                               [:total-atoms :<= (:total-atoms m) :max-total-atoms]
                               [:crypto-atoms :<= (:crypto-atoms m) :max-crypto-atoms]
                               [:silent-diagnose-sinks :<= (count (:silent-diagnose-sinks m)) :max-silent-diagnose-sinks]
@@ -1046,6 +1050,8 @@
               :let [ceil (get ratchets ck)]]
         (is (if (= dir :<=) (<= cur ceil) (>= cur ceil))
             (str k " (" cur ") violated " ck " (" ceil ")")))
+      (is (true? (shell-file? "src/bitecho/shell/driver.cljc"))
+          "src/bitecho/shell/driver.cljc MUST be counted inside shell-file?")
       (is (empty? (:under-referenced-capabilities m)) (pr-str (:under-referenced-capabilities m)))
       (is (empty? (:resurrected-dead-defs m)) (pr-str (:resurrected-dead-defs m)))
       (is (empty? (:untested-capabilities m)) (pr-str (:untested-capabilities m))))))

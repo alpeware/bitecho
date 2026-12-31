@@ -41,7 +41,7 @@
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as boot-codec]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
             [bitecho.shell.runtime-adapter :as rt-adapter]
@@ -3773,16 +3773,10 @@
                        (assoc :prefer-manifest-first? true)))
            _ (swap! process-runtime-atom assoc :updater
                     {:state (state-root/init-light-updater-state init-cfg)
-                     :staged-bytes nil
-                     :staged-path nil
-                     :stage-write-promise nil
-                     :retry-timer nil})
+                     :stage {:bytes nil :path nil :write-promise nil :retry-timer nil}})
            updater-atom (cursor process-runtime-atom [:updater :state])
-           staged-bytes-atom (cursor process-runtime-atom [:updater :staged-bytes])
-           staged-path-atom (cursor process-runtime-atom [:updater :staged-path])
-           stage-write-promise-atom (cursor process-runtime-atom [:updater :stage-write-promise])
-           retry-timer-atom (cursor process-runtime-atom [:updater :retry-timer])
-           updater-io
+           stage-atom (cursor process-runtime-atom [:updater :stage])
+           base-io
            {:pointer-url pointer-url
             :trusted-deploy-authorities trusted-auths
             :read-epoch read-cur-epoch
@@ -3818,15 +3812,6 @@
                                 {"event" "auto-update-diagnose" "reason" "malformed-crl-edn" "url" url}
                                 {"event" "auto-update-diagnose" "reason" "fetch-crl-failed" "url" url "status" status "error" error})
                               events-out))
-            :persist-policy! (fn [pol]
-                               (when policy-path
-                                 (try
-                                   (node-shell/atomic-write-file! policy-path (pr-str pol) 0600)
-                                   (catch :default e
-                                     (emit-json-line! {"event" "auto-update-diagnose"
-                                                       "reason" "persist-updater-policy-failed"
-                                                       "error" (str e)}
-                                                      events-out)))))
             :fetch-mesh-chunks! (fn [eff dispatch!]
                                   (let [gen (:generation eff)
                                         cid (:cid eff)
@@ -3877,7 +3862,7 @@
                                                                  (:done? step)
                                                                  (when (claim!)
                                                                    (cleanup!)
-                                                                   (reset! staged-bytes-atom (:bytes step))
+                                                                   (swap! stage-atom assoc :bytes (:bytes step))
                                                                    (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes step) :source :mesh :generation gen}))
                                                                  :else
                                                                  (do
@@ -3888,48 +3873,25 @@
                                         (swap! mesh-chunk-handlers-atom assoc req-id on-chunk-res)
                                         (swap! mesh-st assoc :total-timer (js/setTimeout #(fail! :mesh-total-timeout) total-ms))
                                         (send-chunk! 0 chunk-bytes probe-ms false)))))
-            :schedule-retry! (fn [delay-ms f]
-                               (when-let [prev @retry-timer-atom] (js/clearTimeout prev))
-                               (reset! retry-timer-atom (js/setTimeout f delay-ms)))
-            :set-staged-bytes! #(reset! staged-bytes-atom %)
             :on-blob-error! (fn [{:keys [cid url status error]}]
                               (emit-json-line! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed"
                                                 "cid" cid "url" url "status" status "error" error} events-out))
-            :stage-bundle! (fn [eff]
-                             (when-let [bs (and bundle-path (or (:bytes eff) @staged-bytes-atom))]
-                               (reset! staged-bytes-atom bs)
-                               (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
-                                                 bundle-path ".bitecho-update-" (:cid eff) bs
-                                                 #(emit-json-line! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.-message %)} events-out))]
-                                 (reset! staged-path-atom tmp-p)
-                                 (reset! stage-write-promise-atom wp))))
-            :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
-                            (node-shell/execute-node-update-swap!
-                             {:bundle-path bundle-path :tmp-p @staged-path-atom :write-p @stage-write-promise-atom
-                              :gen generation :cid cid
-                              :active-tr (or (:manifest (verify-node-boot-trusted-root! opts)) state-root/bundled-trusted-root-manifest)
-                              :check-args ["--help"] :check-timeout-ms 10000
-                              :check-ok-fn (fn [err _ _] (nil? err))
-                              :on-trust-fail! #(do (inc-diag! %) (emit-json-line! {"event" "auto-update-diagnose" "reason" (name %) "preserve_active" true "preserve_lkg" true} events-out))
-                              :on-applied! #(do (when save-state-fn! (save-state-fn!)) (when stop-all! (stop-all!)) (emit-json-line! {"event" "auto-update-applied" "cid" % "restarting" true} events-out))
-                              :on-swap-fail! #(emit-json-line! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.-message %)} events-out)
-                              :dispatch! dispatch!}))
-            :restore-lkg! (fn [eff]
-                            (when-let [tmp-p @staged-path-atom] (-> (.unlink node-fsp tmp-p) (.catch (fn [_] nil))))
-                            (emit-json-line! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)} events-out))
             :on-diagnose! #(emit-json-line! {"event" "auto-update-diagnose" "reason" (name (or (:reason %) :unknown)) "cause" (when (:cause %) (name (:cause %)))} events-out)
-            :on-obs-record! #(emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))} events-out)}
-           dispatch! (fn dispatch! [ev]
-                       (doseq [eff (kernel-exec/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
-                         (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
-           t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 15000)
-           iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
-       (fn []
-         (js/clearTimeout t0)
-         (js/clearInterval iv)
-         (when-let [rt @retry-timer-atom]
-           (js/clearTimeout rt)
-           (reset! retry-timer-atom nil)))))))
+            :on-obs-record! #(emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))} events-out)}]
+       (node-shell/start-node-updater-loop!
+        {:updater-atom updater-atom :stage-atom stage-atom :policy-path policy-path
+         :bundle-path bundle-path :stage-prefix ".bitecho-update-" :initial-delay-ms 15000 :poll-ms poll-ms
+         :base-io base-io
+         :on-persist-err! #(emit-json-line! {"event" "auto-update-diagnose" "reason" "persist-updater-policy-failed" "error" (str %)} events-out)
+         :on-stage-err! #(emit-json-line! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.-message %)} events-out)
+         :on-restore-lkg! #(emit-json-line! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version %) "lkg_cid" (:lkg-cid %)} events-out)
+         :swap-opts-fn (fn []
+                         {:active-tr (or (:manifest (verify-node-boot-trusted-root! opts)) state-root/bundled-trusted-root-manifest)
+                          :check-args ["--help"] :check-timeout-ms 10000
+                          :check-ok-fn (fn [err _ _] (nil? err))
+                          :on-trust-fail! #(do (inc-diag! %) (emit-json-line! {"event" "auto-update-diagnose" "reason" (name %) "preserve_active" true "preserve_lkg" true} events-out))
+                          :on-applied! #(do (when save-state-fn! (save-state-fn!)) (when stop-all! (stop-all!)) (emit-json-line! {"event" "auto-update-applied" "cid" % "restarting" true} events-out))
+                          :on-swap-fail! #(emit-json-line! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.-message %)} events-out)})})))))
 
 (defn- node-read-existing-lock-holder
   [lock-path ctrl-path]

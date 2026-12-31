@@ -24,7 +24,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.infra :as infra-shell])
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.status.core :as status-core]

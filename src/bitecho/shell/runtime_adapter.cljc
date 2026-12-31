@@ -11,7 +11,7 @@
             [bitecho.fx :as fx]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.driver :as kernel-exec]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj]))
   #?(:clj (:import [java.util.concurrent.atomic AtomicReference])))
@@ -72,114 +72,60 @@
   [state event]
   (let [st (if (map? state) state (init-shell-lifecycle))
         op (:op event)
-        cur-gen (long (or (:generation st) 0))]
+        cur-gen (long (or (:generation st) 0))
+        pid (:peer-id st)
+        with-gen (fn [f]
+                   (if-let [ec (classify-generation-error st event)]
+                     (reject-stale-generation st cur-gen op event ec)
+                     (f)))]
     (case op
       :dial-start
-      (let [next-gen (inc cur-gen)]
-        [(assoc st :phase :dialing :generation next-gen :last-error nil)
-         [{:fx/type :fx/stream
-           :op :dial
-           :peer-id (:peer-id st)
-           :generation next-gen}]])
+      (let [ng (inc cur-gen)]
+        [(assoc st :phase :dialing :generation ng :last-error nil)
+         [{:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
 
       :reconnect
-      (let [next-gen (inc cur-gen)]
-        [(-> st
-             (assoc :phase :dialing :generation next-gen :last-error nil)
-             (update :close-count inc0))
-         [{:fx/type :fx/stream
-           :op :close-node
-           :peer-id (:peer-id st)
-           :generation cur-gen}
-          {:fx/type :fx/stream
-           :op :dial
-           :peer-id (:peer-id st)
-           :generation next-gen}]])
+      (let [ng (inc cur-gen)]
+        [(-> st (assoc :phase :dialing :generation ng :last-error nil) (update :close-count inc0))
+         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
+          {:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
 
       :dial-open
-      (if-let [err-code (classify-generation-error st event)]
-        (reject-stale-generation st cur-gen :dial-open event err-code)
-        [(assoc st :phase :open :last-error nil)
-         [{:fx/type :fx/emit
-           :op :lifecycle-phase
-           :peer-id (:peer-id st)
-           :phase :open
-           :generation cur-gen}]])
+      (with-gen #(vector (assoc st :phase :open :last-error nil)
+                         [{:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :open :generation cur-gen}]))
 
       :dial-fail
-      (if-let [err-code (classify-generation-error st event)]
-        (reject-stale-generation st cur-gen :dial-fail event err-code)
-        (let [err (or (:error event) :dial-failed)]
-          [(-> st
-               (assoc :phase :degraded :last-error err)
-               (update :dial-failures inc0)
-               (update :dropped inc0))
-           [{:fx/type :fx/diagnose
-             :code :shell-dial-failed
-             :error err
-             :peer-id (:peer-id st)
-             :generation cur-gen}]]))
+      (with-gen #(let [err (or (:error event) :dial-failed)]
+                   [(-> st (assoc :phase :degraded :last-error err) (update :dial-failures inc0) (update :dropped inc0))
+                    [{:fx/type :fx/diagnose :code :shell-dial-failed :error err :peer-id pid :generation cur-gen}]]))
 
       :close
-      (if-let [err-code (classify-generation-error st event)]
-        (reject-stale-generation st cur-gen :close event err-code)
-        [(-> st
-             (assoc :phase :closed :last-error (:reason event))
-             (update :close-count inc0))
-         [{:fx/type :fx/stream
-           :op :close-node
-           :peer-id (:peer-id st)
-           :generation cur-gen}
-          {:fx/type :fx/emit
-           :op :lifecycle-phase
-           :peer-id (:peer-id st)
-           :phase :closed
-           :generation cur-gen}]])
+      (with-gen #(vector (-> st (assoc :phase :closed :last-error (:reason event)) (update :close-count inc0))
+                         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
+                          {:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :closed :generation cur-gen}]))
 
       :persist-start
-      (let [req-id (:req-id event)]
-        [(assoc st :pending-persist {:req-id req-id :generation cur-gen})
-         [{:fx/type :fx/persist
-           :op :save
-           :req-id req-id
-           :generation cur-gen}]])
+      (let [rid (:req-id event)]
+        [(assoc st :pending-persist {:req-id rid :generation cur-gen})
+         [{:fx/type :fx/persist :op :save :req-id rid :generation cur-gen}]])
 
       :persist-ack
-      (if-let [err-code (classify-generation-error st event)]
-        (reject-stale-generation st cur-gen :persist-ack event err-code)
-        (let [expected-req-id (get-in st [:pending-persist :req-id])
-              actual-req-id (:req-id event)]
-          (if (and (some? (:pending-persist st))
-                   (= actual-req-id expected-req-id))
-            [(assoc st :pending-persist nil :last-error nil)
-             [{:fx/type :fx/emit
-               :op :persist-committed
-               :req-id actual-req-id
-               :generation cur-gen}]]
-            [(update st :dropped inc0)
-             [{:fx/type :fx/diagnose
-               :code :persist-ack-req-id-mismatch
-               :expected-req-id expected-req-id
-               :actual-req-id actual-req-id
-               :generation cur-gen}]])))
+      (with-gen #(let [exp (get-in st [:pending-persist :req-id])
+                       act (:req-id event)]
+                   (if (and (some? (:pending-persist st)) (= act exp))
+                     [(assoc st :pending-persist nil :last-error nil)
+                      [{:fx/type :fx/emit :op :persist-committed :req-id act :generation cur-gen}]]
+                     [(update st :dropped inc0)
+                      [{:fx/type :fx/diagnose :code :persist-ack-req-id-mismatch
+                        :expected-req-id exp :actual-req-id act :generation cur-gen}]])))
 
       :persist-fail
-      (if-let [err-code (classify-generation-error st event)]
-        (reject-stale-generation st cur-gen :persist-fail event err-code)
-        (let [err (or (:error event) :persist-failed)]
-          [(-> st
-               (assoc :pending-persist nil :last-error err)
-               (update :dropped inc0))
-           [{:fx/type :fx/diagnose
-             :code :shell-persist-failed
-             :error err
-             :req-id (:req-id event)
-             :generation cur-gen}]]))
+      (with-gen #(let [err (or (:error event) :persist-failed)]
+                   [(-> st (assoc :pending-persist nil :last-error err) (update :dropped inc0))
+                    [{:fx/type :fx/diagnose :code :shell-persist-failed :error err
+                      :req-id (:req-id event) :generation cur-gen}]]))
 
-      [(update st :dropped inc0)
-       [{:fx/type :fx/diagnose
-         :code :unknown-shell-lifecycle-op
-         :op op}]])))
+      [(update st :dropped inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :op op}]])))
 
 (defn dial-shell-lifecycle!
   "Advances `:shell-lifecycle` on `node-atom` with `:dial-start` and routes any
@@ -319,65 +265,56 @@
   [state-dir opts io]
   (let [dir (or state-dir ".")
         _ ((:ensure-dir! io) dir)
-        lock-path ((:lock-path io) dir)
-        ctrl-path (when-let [f (:ctrl-path io)] (f dir))
+        lp ((:lock-path io) dir)
+        cp (when-let [f (:ctrl-path io)] (f dir))
         my-pid (long (:current-pid opts))
         my-tok (:token opts)
-        alive-fn (:pid-alive-fn opts)
+        alive? #(boolean (and % (not= % my-pid) ((:pid-alive-fn opts) %)))
         now-ms (schema/long0 (:timestamp-ms opts))
-        dup-err (or (:duplicate-error opts) "duplicate-instance")
-        ctrl-holder (when (and ctrl-path (not ((:exists? io) lock-path)) ((:exists? io) ctrl-path))
-                      ((:read-lock-holder io) lock-path ctrl-path))
-        init-st (lock-core/init-lock-state {:mode :pid-file :lock-id lock-path :self-id my-pid
-                                            :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
-        [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
-    (loop [cur-st st0 effs effs0 all-diags []]
-      (let [next-diags (into all-diags (filter fx/diagnose? effs))
-            action-eff (first (remove fx/diagnose? effs))
-            step (fn [ev] (lock-core/transition-lock cur-st (assoc ev :generation (:generation action-eff) :now-ms now-ms)))]
-        (case (:op action-eff)
+        ctrl-h (when (and cp (not ((:exists? io) lp)) ((:exists? io) cp)) ((:read-lock-holder io) lp cp))
+        [st0 effs0] (lock-core/transition-lock
+                     (lock-core/init-lock-state {:mode :pid-file :lock-id lp :self-id my-pid
+                                                 :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
+                     {:type :acquire-requested :now-ms now-ms})]
+    (loop [st st0 effs effs0 diags []]
+      (let [diags' (into diags (filter fx/diagnose? effs))
+            act (first (remove fx/diagnose? effs))
+            step #(lock-core/transition-lock st (assoc % :generation (:generation act) :now-ms now-ms))]
+        (case (:op act)
           :fs-create-exclusive
-          (let [live-ctrl? (boolean (and ctrl-holder (some? (:pid ctrl-holder))
-                                         (not= (:pid ctrl-holder) my-pid) (alive-fn (:pid ctrl-holder))))
-                create-res (if live-ctrl? :exists ((:write-exclusive! io) lock-path (:payload action-eff)))]
-            (if (= :created create-res)
-              (let [[st' effs'] (step {:type :create-exclusive-ok})] (recur st' effs' next-diags))
-              (let [holder (or ((:read-lock-holder io) lock-path ctrl-path) ctrl-holder)
-                    h-pid (:pid holder)
-                    alive? (boolean (and h-pid (not= h-pid my-pid) (alive-fn h-pid)))
-                    [st' effs'] (step {:type :create-exclusive-exists :existing-holder holder :holder-alive? alive?})]
-                (recur st' effs' next-diags))))
+          (if (= :created (if (alive? (:pid ctrl-h)) :exists ((:write-exclusive! io) lp (:payload act))))
+            (let [[s' e'] (step {:type :create-exclusive-ok})] (recur s' e' diags'))
+            (let [h (or ((:read-lock-holder io) lp cp) ctrl-h)
+                  [s' e'] (step {:type :create-exclusive-exists :existing-holder h :holder-alive? (alive? (:pid h))})]
+              (recur s' e' diags')))
 
           :fs-reclaim-stale
-          (do
-            (when ((:exists? io) lock-path)
-              (try ((:delete-file! io) lock-path) (catch #?(:clj Exception :cljs :default) _ nil)))
-            (let [[st' effs'] (if (= :created ((:write-exclusive! io) lock-path (:payload action-eff)))
-                                (step {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid action-eff)})
-                                (step {:type :stale-reclaim-race}))]
-              (recur st' effs' next-diags)))
+          (do (when ((:exists? io) lp) (try ((:delete-file! io) lp) (catch #?(:clj Exception :cljs :default) _ nil)))
+              (let [[s' e'] (step (if (= :created ((:write-exclusive! io) lp (:payload act)))
+                                    {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid act)}
+                                    {:type :stale-reclaim-race}))]
+                (recur s' e' diags')))
 
           :activate-leader
-          (let [reclaimed? (boolean (:reclaimed-stale-lock? cur-st))]
-            (cond-> {:ok? true :locked-pid my-pid :token my-tok :lock-file lock-path
-                     :reclaimed-stale-lock? reclaimed? :lock-state cur-st :effects next-diags}
-              reclaimed? (assoc :stale-pid (:stale-pid cur-st))))
+          (let [rec? (boolean (:reclaimed-stale-lock? st))]
+            (cond-> {:ok? true :locked-pid my-pid :token my-tok :lock-file lp
+                     :reclaimed-stale-lock? rec? :lock-state st :effects diags'}
+              rec? (assoc :stale-pid (:stale-pid st))))
 
           :reject-duplicate
-          (let [locked-pid (:holder-pid cur-st)
-                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
+          (let [lpid (:holder-pid st)
+                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) diags'))
                          (when (:include-fallback-diag? opts)
                            {:fx/type :fx/diagnose :reason :duplicate-serve-instance-rejected
-                            :locked-pid locked-pid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
+                            :locked-pid lpid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
                 st' (when (:track-state-diags? opts)
-                      (update (or (:state opts) {}) :diagnostics
-                              #(update (or % {}) :duplicate-serve-instance-rejected inc0)))]
-            (cond-> {:ok? false :error dup-err :canonical-error (:error action-eff)
-                     :locked-pid locked-pid :attempted-pid my-pid :lock-state cur-st
-                     :diagnose diag :effects next-diags}
+                      (update (or (:state opts) {}) :diagnostics #(update (or % {}) :duplicate-serve-instance-rejected inc0)))]
+            (cond-> {:ok? false :error (or (:duplicate-error opts) "duplicate-instance")
+                     :canonical-error (:error act) :locked-pid lpid :attempted-pid my-pid
+                     :lock-state st :diagnose diag :effects diags'}
               st' (assoc :diagnostics (:diagnostics st') :state st')))
 
-          {:ok? false :error "lock-acquisition-failed" :lock-state cur-st :effects next-diags})))))
+          {:ok? false :error "lock-acquisition-failed" :lock-state st :effects diags'})))))
 
 (defn release-serve-lock!
   "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
@@ -405,53 +342,40 @@
       and `http-get-bytes!` (`node_main.cljs`). Detects `response-too-large`, `aborted`, `premature-close`,
       `truncated-body`, and stream `error` with partial byte retention for `206 Range` resume."
      [^js res {:keys [settled?-fn done! compact-chunks-fn max-bytes on-too-large! include-headers?]}]
-     (let [status-code (.-statusCode res)
-           res-hdrs (.-headers res)
-           cl-raw (gobj/get res-hdrs "content-length")
-           expected-len (when (and cl-raw (not (str/blank? (str cl-raw))))
-                          (let [n (js/parseInt (str cl-raw) 10)]
-                            (when (and (not (js/isNaN n)) (>= n 0)) n)))
-           etag (gobj/get res-hdrs "etag")
-           content-range (gobj/get res-hdrs "content-range")
+     (let [st (.-statusCode res)
+           hdrs (.-headers res)
+           cl (gobj/get hdrs "content-length")
+           exp-len (when (and cl (not (str/blank? (str cl))))
+                     (let [n (js/parseInt (str cl) 10)] (when (and (not (js/isNaN n)) (>= n 0)) n)))
+           etag (gobj/get hdrs "etag")
            chunks #js []
-           received-len (volatile! 0)
-           partial-u8 #(when (pos? @received-len) (compact-chunks-fn chunks))
-           fail-mid! (fn [err-str aborted-override]
-                       (let [n @received-len]
-                         (done! {:ok? false :status status-code
-                                 :aborted-mid-body? (if (some? aborted-override) aborted-override (pos? n))
-                                 :received-bytes n :total-bytes expected-len
-                                 :partial-bytes (partial-u8) :etag etag :error err-str})))
-           too-large! (fn [aborted? n]
-                        (when on-too-large! (on-too-large!))
-                        (done! {:ok? false :status status-code :aborted-mid-body? aborted? :received-bytes n
-                                :total-bytes expected-len :bytes-limit (long max-bytes) :etag etag :error "response-too-large"}))]
-       (if (and max-bytes (number? expected-len) (> (long expected-len) (long max-bytes)))
-         (too-large! false 0)
+           rx (volatile! 0)
+           fail! (fn [err ab?]
+                   (let [n @rx]
+                     (done! {:ok? false :status st :aborted-mid-body? (if (some? ab?) ab? (pos? n))
+                             :received-bytes n :total-bytes exp-len
+                             :partial-bytes (when (pos? n) (compact-chunks-fn chunks)) :etag etag :error err})))
+           too-big! (fn [ab? n]
+                      (when on-too-large! (on-too-large!))
+                      (done! {:ok? false :status st :aborted-mid-body? ab? :received-bytes n
+                              :total-bytes exp-len :bytes-limit (long max-bytes) :etag etag :error "response-too-large"}))]
+       (if (and max-bytes (number? exp-len) (> (long exp-len) (long max-bytes)))
+         (too-big! false 0)
          (do
-           (.on res "data"
-                (fn [^js c]
-                  (when-not (settled?-fn)
-                    (let [next-len (+ @received-len (.-length c))]
-                      (if (and max-bytes (> next-len (long max-bytes)))
-                        (too-large! true next-len)
-                        (do (.push chunks c) (vreset! received-len next-len)))))))
-           (.on res "aborted" #(fail-mid! "aborted" nil))
+           (.on res "data" #(when-not (settled?-fn)
+                              (let [nl (+ @rx (.-length ^js %))]
+                                (if (and max-bytes (> nl (long max-bytes)))
+                                  (too-big! true nl)
+                                  (do (.push chunks %) (vreset! rx nl))))))
+           (.on res "aborted" #(fail! "aborted" nil))
            (.on res "close" #(when (and (not (settled?-fn)) (not (boolean (gobj/get res "complete"))))
-                               (fail-mid! "premature-close" nil)))
-           (.on res "end"
-                (fn []
-                  (if (and (>= status-code 200) (< status-code 300)
-                           (number? expected-len) (< (long @received-len) (long expected-len)))
-                    (fail-mid! "truncated-body" true)
-                    (done! (cond-> {:ok? (and (>= status-code 200) (< status-code 300))
-                                    :status status-code
-                                    :bytes (compact-chunks-fn chunks)
-                                    :content-range content-range
-                                    :etag etag
-                                    :total-bytes expected-len}
-                             include-headers? (assoc :headers (js->clj res-hdrs)))))))
-           (.on res "error" #(fail-mid! (str %) nil)))))))
+                               (fail! "premature-close" nil)))
+           (.on res "end" #(if (and (<= 200 st 299) (number? exp-len) (< (long @rx) (long exp-len)))
+                             (fail! "truncated-body" true)
+                             (done! (cond-> {:ok? (<= 200 st 299) :status st :bytes (compact-chunks-fn chunks)
+                                             :content-range (gobj/get hdrs "content-range") :etag etag :total-bytes exp-len}
+                                      include-headers? (assoc :headers (js->clj hdrs))))))
+           (.on res "error" #(fail! (str %) nil)))))))
 
 #?(:cljs
    (defn sample-v8-heap-spaces
@@ -494,36 +418,27 @@
      ([^js seen-bufs roots max-nodes]
       (let [total (volatile! 0)
             visited (volatile! 0)
-            ^js visited-objs (js/Set.)
-            add-ab! (fn [^js ab]
-                      (when (and ab (not (.has ^js seen-bufs ab)))
-                        (.add ^js seen-bufs ab)
-                        (vswap! total + (schema/long0 (.-byteLength ^js ab)))))
-            visit! (fn [x f]
-                     (when-not (.has visited-objs x)
-                       (.add visited-objs x)
-                       (f)))]
-        (letfn [(walk! [x depth]
-                  (when (and (some? x) (< depth 20) (< @visited max-nodes))
+            ^js seen-o (js/Set.)
+            add-ab! #(when (and % (not (.has ^js seen-bufs %)))
+                       (.add ^js seen-bufs %)
+                       (vswap! total + (schema/long0 (.-byteLength ^js %))))
+            visit! #(when-not (.has seen-o %1) (.add seen-o %1) (%2))]
+        (letfn [(walk! [x d]
+                  (when (and (some? x) (< d 20) (< @visited max-nodes))
                     (vswap! visited inc)
-                    (let [d' (inc depth)]
+                    (let [d' (inc d)]
                       (cond
                         (instance? js/ArrayBuffer x) (add-ab! x)
                         (js/ArrayBuffer.isView x) (add-ab! (.-buffer ^js x))
                         (satisfies? IDeref x) (visit! x #(walk! @x d'))
-                        (map? x)
-                        (visit! x #(doseq [[k v] x]
-                                     (when (< @visited max-nodes) (walk! k d') (walk! v d'))))
-                        (coll? x)
-                        (visit! x #(doseq [item x] (when (< @visited max-nodes) (walk! item d'))))
-                        (js/Array.isArray x)
-                        (visit! x #(dotimes [i (min 256 (.-length ^js x))]
-                                     (when (< @visited max-nodes) (walk! (aget x i) d'))))
+                        (map? x) (visit! x #(doseq [[k v] x :while (< @visited max-nodes)] (walk! k d') (walk! v d')))
+                        (coll? x) (visit! x #(doseq [i x :while (< @visited max-nodes)] (walk! i d')))
+                        (js/Array.isArray x) (visit! x #(dotimes [i (min 256 (.-length ^js x))]
+                                                          (when (< @visited max-nodes) (walk! (aget x i) d'))))
                         (and (object? x) (not (or (string? x) (keyword? x) (symbol? x))))
                         (visit! x #(let [^js ks (try (js/Object.keys x) (catch :default _ #js []))]
                                      (dotimes [i (min 64 (.-length ks))]
-                                       (when (< @visited max-nodes) (walk! (gobj/get x (aget ks i)) d')))))
-                        :else nil))))]
+                                       (when (< @visited max-nodes) (walk! (gobj/get x (aget ks i)) d')))))))))]
           (doseq [r roots] (walk! r 0))
           @total)))))
 
@@ -537,69 +452,41 @@
    Returns `{:ok? true :key-provider ... :keystore-security-tier :encrypted-keystore-0600 ...}`
    or `{:ok? false :error ... :detail ... :diagnostics [...]}`."
   [ks-map passphrase]
-  (if (str/blank? (str passphrase))
-    {:ok? false
-     :error :keystore-unlock-failed
-     :detail :missing-passphrase
-     :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail :missing-passphrase}]}
-    (let [opened (kp/open-keystore-edn ks-map passphrase)]
-      (if-not (:ok? opened)
-        (let [det (or (:error opened) :invalid-passphrase-or-corrupt)]
-          {:ok? false
-           :error :keystore-unlock-failed
-           :detail det
-           :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail det}]})
-        (let [mldsa-res (kp/open-keystore-mldsa65 opened)]
-          (if-not (:ok? mldsa-res)
-            (let [det (or (:error mldsa-res) :invalid-mldsa65)]
-              {:ok? false
-               :error :mldsa65-keystore-corrupt
-               :detail det
-               :diagnostics [{:fx/type :fx/diagnose :reason :mldsa65-keystore-corrupt :detail det}]})
-            (let [kem-res (kp/open-keystore-kem-keys opened)]
-              (if-not (:ok? kem-res)
-                (let [det (or (:error kem-res) :invalid-kem-seeds)]
-                  {:ok? false
-                   :error :keystore-unlock-failed
-                   :detail det
-                   :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail det}]})
-                (let [seed (:seed-bytes opened)
-                      provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                      kp-map (crypto/pure-ed25519-keypair seed)
-                      pub-hex (str/lower-case (basalt/bytes->hex (:public kp-map)))
-                      priv-hex (str/lower-case (basalt/bytes->hex (:private kp-map)))
-                      arch-kboxes (kp/load-archival-keyboxes opened)]
-                  (cond-> {:ok? true
-                           :opened opened
-                           :seed-bytes seed
-                           :key-provider provider
-                           :keystore-security-tier :encrypted-keystore-0600
-                           :raw-pubkey-hex (kp/public-key provider)
-                           :pubkey-hex pub-hex
-                           :privkey-hex priv-hex
-                           :pubkey-bytes (:public kp-map)
-                           :privkey-bytes (:private kp-map)
-                           :keypair kp-map
-                           :metadata (:metadata opened)
-                           :mldsa65-res mldsa-res
-                           :kem-res kem-res
-                           :sig-alg (if (:present? mldsa-res) "mldsa65" "ed25519")}
-                    (:present? mldsa-res)
-                    (assoc :principal-id (:principal-id mldsa-res)
-                           :mldsa65-pk-hex (:pk-hex mldsa-res)
-                           :mldsa65-privkey-bytes (:private-key mldsa-res)
-                           :mldsa65-keypair {:public-key (:public-key mldsa-res)
-                                             :private-key (:private-key mldsa-res)
-                                             :pk-hex (:pk-hex mldsa-res)
-                                             :principal-id (:principal-id mldsa-res)
-                                             :kdesc (:kdesc mldsa-res)})
-
-                    (:present? kem-res)
-                    (assoc :kem-keys (:kem-keys kem-res)
-                           :kem-member-keys (:member-keys kem-res))
-
-                    (seq arch-kboxes)
-                    (assoc :archival-keyboxes arch-kboxes)))))))))))
+  (let [fail (fn [err det] {:ok? false :error err :detail det
+                            :diagnostics [{:fx/type :fx/diagnose :reason err :detail det}]})]
+    (if (str/blank? (str passphrase))
+      (fail :keystore-unlock-failed :missing-passphrase)
+      (let [opened (kp/open-keystore-edn ks-map passphrase)]
+        (if-not (:ok? opened)
+          (fail :keystore-unlock-failed (or (:error opened) :invalid-passphrase-or-corrupt))
+          (let [mldsa-res (kp/open-keystore-mldsa65 opened)
+                kem-res (when (:ok? mldsa-res) (kp/open-keystore-kem-keys opened))]
+            (cond
+              (not (:ok? mldsa-res)) (fail :mldsa65-keystore-corrupt (or (:error mldsa-res) :invalid-mldsa65))
+              (not (:ok? kem-res)) (fail :keystore-unlock-failed (or (:error kem-res) :invalid-kem-seeds))
+              :else
+              (let [seed (:seed-bytes opened)
+                    provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                    kp-map (crypto/pure-ed25519-keypair seed)
+                    arch-kboxes (kp/load-archival-keyboxes opened)]
+                (cond-> {:ok? true :opened opened :seed-bytes seed :key-provider provider
+                         :keystore-security-tier :encrypted-keystore-0600
+                         :raw-pubkey-hex (kp/public-key provider)
+                         :pubkey-hex (str/lower-case (basalt/bytes->hex (:public kp-map)))
+                         :privkey-hex (str/lower-case (basalt/bytes->hex (:private kp-map)))
+                         :pubkey-bytes (:public kp-map) :privkey-bytes (:private kp-map)
+                         :keypair kp-map :metadata (:metadata opened)
+                         :mldsa65-res mldsa-res :kem-res kem-res
+                         :sig-alg (if (:present? mldsa-res) "mldsa65" "ed25519")}
+                  (:present? mldsa-res)
+                  (assoc :principal-id (:principal-id mldsa-res)
+                         :mldsa65-pk-hex (:pk-hex mldsa-res)
+                         :mldsa65-privkey-bytes (:private-key mldsa-res)
+                         :mldsa65-keypair (select-keys mldsa-res [:public-key :private-key :pk-hex :principal-id :kdesc]))
+                  (:present? kem-res)
+                  (assoc :kem-keys (:kem-keys kem-res) :kem-member-keys (:member-keys kem-res))
+                  (seq arch-kboxes)
+                  (assoc :archival-keyboxes arch-kboxes))))))))))
 
 (defn generate-ephemeral-pqc-and-kem
   "Pure Sans-IO helper (`L-GB-1`) generating fresh in-memory ML-DSA-65 + hybrid KEM keys
@@ -628,38 +515,24 @@
 (defn valid-ice-creds?
   "True iff `ice` is a map with non-blank `:ufrag` and `:pwd` strings."
   [ice]
-  (boolean (and (map? ice)
-                (string? (:ufrag ice))
-                (string? (:pwd ice))
-                (not (str/blank? (:ufrag ice)))
-                (not (str/blank? (:pwd ice))))))
+  (boolean (and (map? ice) (schema/non-blank-str? (:ufrag ice)) (schema/non-blank-str? (:pwd ice)))))
 
 (defn resolve-persisted-ice-creds
   "Extracts valid ICE credentials from a combined identity/metadata map, or nil."
   [m]
-  (let [cand (or (:ice-creds m)
-                 (when (and (:ice-ufrag m) (:ice-pwd m))
-                   {:ufrag (:ice-ufrag m) :pwd (:ice-pwd m)}))]
-    (when (valid-ice-creds? cand) cand)))
+  (let [c (or (:ice-creds m) (when (and (:ice-ufrag m) (:ice-pwd m)) {:ufrag (:ice-ufrag m) :pwd (:ice-pwd m)}))]
+    (when (valid-ice-creds? c) c)))
 
 (defn resolve-dtls-and-ice
   "Resolves DTLS cert/key/fingerprint and ICE credentials from `persisted-map`,
    generating fresh values via injected `generate-cert!` / `generate-ice-creds!` when missing."
   [persisted-map {:keys [normalize-fingerprint generate-cert! generate-ice-creds!]}]
-  (let [has-dtls? (and (string? (:cert-pem persisted-map))
-                       (string? (:key-pem persisted-map))
-                       (string? (:fingerprint persisted-map)))
-        gen-cert (when-not has-dtls? (generate-cert!))
-        cert-pem (if has-dtls? (:cert-pem persisted-map) (:cert-pem gen-cert))
-        key-pem (if has-dtls? (:key-pem persisted-map) (:key-pem gen-cert))
-        fp (normalize-fingerprint (if has-dtls? (:fingerprint persisted-map) (:fingerprint gen-cert)))
-        ice-creds (or (resolve-persisted-ice-creds persisted-map)
-                      (generate-ice-creds! fp))]
-    {:cert-pem cert-pem
-     :key-pem key-pem
-     :fingerprint fp
-     :ice-creds ice-creds
-     :cert-data {:cert cert-pem :key key-pem :fingerprint fp}}))
+  (let [src (if (every? #(string? (get persisted-map %)) [:cert-pem :key-pem :fingerprint])
+              persisted-map (generate-cert!))
+        fp (normalize-fingerprint (:fingerprint src))]
+    {:cert-pem (:cert-pem src) :key-pem (:key-pem src) :fingerprint fp
+     :ice-creds (or (resolve-persisted-ice-creds persisted-map) (generate-ice-creds! fp))
+     :cert-data {:cert (:cert-pem src) :key (:key-pem src) :fingerprint fp}}))
 
 (defn load-or-create-keystore-identity!
   "Shared cross-platform `.cljc` keystore identity loader/creator implementing all 4
@@ -670,175 +543,98 @@
            kdf-iterations initial-diagnostics enc-file-path legacy-file-path
            legacy-map require-legacy-dtls-ice? generate-pqc-on-create?
            preserve-legacy-meta-on-ephemeral? now-ms]}
-   {:keys [ensure-dir! read-encrypted-keystore! write-encrypted-keystore!
-           on-diag!] :as io}]
+   {:keys [ensure-dir! read-encrypted-keystore! write-encrypted-keystore! on-diag!] :as io}]
   (let [plan (kp/resolve-keystore-load-mode {:has-encrypted? (boolean has-encrypted?)
                                              :has-legacy-plaintext? (boolean has-legacy-plaintext?)
                                              :passphrase passphrase
                                              :ephemeral-keystore? (boolean ephemeral-keystore?)})
         base-diags (vec initial-diagnostics)
         kdf-iters (when kdf-iterations (long kdf-iterations))
-        emit! (fn [d] (when on-diag! (on-diag! d)))
-        seal-opts (fn [pk-hex seed meta-m]
-                    (cond-> {:pubkey pk-hex
-                             :seed-bytes seed
-                             :passphrase passphrase
-                             :created-ms (long (or now-ms 0))
-                             :metadata meta-m}
-                      kdf-iters (assoc :iterations kdf-iters)))
+        emit! #(when on-diag! (on-diag! %))
+        fail! (fn [msg err ds extra]
+                (doseq [d ds] (emit! d))
+                (throw (ex-info msg (merge {:error err :diagnostics (into base-diags ds)} extra))))
+        seal-opts #(cond-> {:pubkey %1 :seed-bytes %2 :passphrase passphrase :created-ms (long (or now-ms 0)) :metadata %3}
+                     kdf-iters (assoc :iterations kdf-iters))
         mk-ed (fn [tier]
-                (let [kp-map (crypto/generate-keypair)
-                      pub-b (:public kp-map)
-                      priv-b (:private kp-map)
-                      seed (kp/extract-ed25519-seed priv-b)
-                      provider (kp/make-memory-key-provider seed tier)]
-                  {:key-provider provider
-                   :tier tier
-                   :raw-pubkey-hex (kp/public-key provider)
-                   :pubkey-hex (str/lower-case (basalt/bytes->hex pub-b))
-                   :privkey-hex (str/lower-case (basalt/bytes->hex priv-b))
-                   :pubkey-bytes pub-b
-                   :privkey-bytes priv-b
-                   :keypair kp-map
-                   :seed seed}))]
-    (cond
-      (not (:ok? plan))
-      (do
-        (doseq [d (:diagnostics plan)] (emit! d))
-        (throw (ex-info (str "Keystore load failed: " (name (:error plan))
-                             (when (:hint plan) (str " — " (:hint plan))))
-                        {:error (:error plan)
-                         :detail (:detail plan)
-                         :hint (:hint plan)
-                         :diagnostics (into base-diags (:diagnostics plan))})))
+                (let [{:keys [public private] :as km} (crypto/generate-keypair)
+                      seed (kp/extract-ed25519-seed private)
+                      prov (kp/make-memory-key-provider seed tier)]
+                  {:key-provider prov :tier tier :raw-pubkey-hex (kp/public-key prov)
+                   :pubkey-hex (str/lower-case (basalt/bytes->hex public))
+                   :privkey-hex (str/lower-case (basalt/bytes->hex private))
+                   :pubkey-bytes public :privkey-bytes private :keypair km :seed seed}))]
+    (when-not (:ok? plan)
+      (fail! (str "Keystore load failed: " (name (:error plan)) (when (:hint plan) (str " — " (:hint plan))))
+             (:error plan) (:diagnostics plan) (select-keys plan [:detail :hint])))
+    (case (:mode plan)
+      :ephemeral-memory
+      (let [eph (generate-ephemeral-pqc-and-kem)]
+        (when-not (:ok? eph)
+          (let [e (or (:error eph) :mldsa65-keygen-failed)]
+            (fail! (str "Ephemeral PQC/KEM keygen failed: " (name e)) e (:diagnostics eph) nil)))
+        (merge (dissoc (mk-ed :ephemeral-memory) :seed)
+               (resolve-dtls-and-ice (when preserve-legacy-meta-on-ephemeral? legacy-map) io)
+               (select-keys eph [:mldsa65-keypair :pqc-live :kem-live])
+               {:mode :ephemeral-memory :ephemeral-keystore? true :diagnostics base-diags}))
 
-      (= :ephemeral-memory (:mode plan))
-      (let [eph-pqc (generate-ephemeral-pqc-and-kem)]
-        (when-not (:ok? eph-pqc)
-          (doseq [d (:diagnostics eph-pqc)] (emit! d))
-          (throw (ex-info (str "Ephemeral PQC/KEM keygen failed: "
-                               (name (or (:error eph-pqc) :mldsa65-keygen-failed)))
-                          {:error (or (:error eph-pqc) :mldsa65-keygen-failed)
-                           :diagnostics (into base-diags (:diagnostics eph-pqc))})))
-        (let [ed (mk-ed :ephemeral-memory)
-              dtls-ice (resolve-dtls-and-ice (when preserve-legacy-meta-on-ephemeral? legacy-map) io)]
-          (merge (dissoc ed :seed)
-                 dtls-ice
-                 {:mode :ephemeral-memory
-                  :ephemeral-keystore? true
-                  :mldsa65-keypair (:mldsa65-keypair eph-pqc)
-                  :pqc-live (:pqc-live eph-pqc)
-                  :kem-live (:kem-live eph-pqc)
-                  :diagnostics base-diags})))
-
-      (= :unlock-encrypted (:mode plan))
+      :unlock-encrypted
       (do
         (when ensure-dir! (ensure-dir!))
-        (let [ks-map (read-encrypted-keystore!)
-              res (unlock-encrypted-keystore-map ks-map passphrase)]
+        (let [res (unlock-encrypted-keystore-map (read-encrypted-keystore!) passphrase)]
           (when-not (:ok? res)
             (let [err (or (:error res) :keystore-unlock-failed)
                   det (or (:detail res) :invalid-passphrase-or-corrupt)]
               (emit! {:fx/type :fx/diagnose :reason err :detail (name det)})
-              (throw (ex-info (if (= err :mldsa65-keystore-corrupt)
-                                "ML-DSA-65 keystore material corrupt"
-                                (str "Keystore unlock failed: " (name det)))
-                              {:error err
-                               :detail det
-                               :diagnostics (into base-diags (:diagnostics res))}))))
-          (let [dtls-ice (resolve-dtls-and-ice (merge legacy-map (:metadata res)) io)
-                mldsa-res (:mldsa65-res res)
-                kem-res (:kem-res res)
-                pqc-live (when (:present? mldsa-res)
-                           {:principal-id (:principal-id mldsa-res)
-                            :sig-alg (:sig-alg mldsa-res)
-                            :mldsa65-pk-hex (:pk-hex mldsa-res)
-                            :mldsa65-privkey-bytes (:private-key mldsa-res)})
-                kem-live (when (:present? kem-res)
-                           {:kem-keys (:kem-keys kem-res)
-                            :kem-member-keys (:member-keys kem-res)})]
-            (merge {:mode :unlock-encrypted
-                    :key-provider (:key-provider res)
-                    :tier :encrypted-keystore-0600
-                    :raw-pubkey-hex (:raw-pubkey-hex res)
-                    :pubkey-hex (:pubkey-hex res)
-                    :privkey-hex (:privkey-hex res)
-                    :pubkey-bytes (:pubkey-bytes res)
-                    :privkey-bytes (:privkey-bytes res)
-                    :keypair (:keypair res)
-                    :metadata (:metadata res)
-                    :mldsa65-keypair (:mldsa65-keypair res)
-                    :principal-id (:principal-id res)
-                    :sig-alg (:sig-alg res)
-                    :pqc-live pqc-live
-                    :kem-live kem-live
-                    :archival-keyboxes (:archival-keyboxes res)
-                    :diagnostics base-diags}
-                   dtls-ice))))
+              (throw (ex-info (if (= err :mldsa65-keystore-corrupt) "ML-DSA-65 keystore material corrupt" (str "Keystore unlock failed: " (name det)))
+                              {:error err :detail det :diagnostics (into base-diags (:diagnostics res))}))))
+          (let [mr (:mldsa65-res res) kr (:kem-res res)]
+            (merge (select-keys res [:key-provider :raw-pubkey-hex :pubkey-hex :privkey-hex
+                                     :pubkey-bytes :privkey-bytes :keypair :metadata
+                                     :mldsa65-keypair :principal-id :sig-alg :archival-keyboxes])
+                   {:mode :unlock-encrypted :tier :encrypted-keystore-0600 :diagnostics base-diags
+                    :pqc-live (when (:present? mr)
+                                {:principal-id (:principal-id mr) :sig-alg (:sig-alg mr)
+                                 :mldsa65-pk-hex (:pk-hex mr) :mldsa65-privkey-bytes (:private-key mr)})
+                    :kem-live (when (:present? kr) {:kem-keys (:kem-keys kr) :kem-member-keys (:member-keys kr)})}
+                   (resolve-dtls-and-ice (merge legacy-map (:metadata res)) io)))))
 
-      (= :migrate-legacy-to-encrypted (:mode plan))
+      :migrate-legacy-to-encrypted
       (do
         (when ensure-dir! (ensure-dir!))
         (when (and require-legacy-dtls-ice?
-                   (not (and (map? legacy-map)
-                             (:pubkey-hex legacy-map)
-                             (:privkey-hex legacy-map)
-                             (:cert-pem legacy-map)
-                             (:key-pem legacy-map)
-                             (:fingerprint legacy-map)
-                             (:ice-creds legacy-map))))
-          (throw (ex-info "Corrupt node-identity.edn file: missing required fields"
-                          {:file legacy-file-path})))
+                   (not (and (map? legacy-map) (every? #(get legacy-map %) [:pubkey-hex :privkey-hex :cert-pem :key-pem :fingerprint :ice-creds]))))
+          (throw (ex-info "Corrupt node-identity.edn file: missing required fields" {:file legacy-file-path})))
         (let [pk-hex (str/lower-case (str/trim (:pubkey-hex legacy-map)))
               sk-hex (str/lower-case (str/trim (:privkey-hex legacy-map)))
-              pub-b (basalt/hex->bytes pk-hex)
-              priv-b (basalt/hex->bytes sk-hex)
+              pub-b (basalt/hex->bytes pk-hex) priv-b (basalt/hex->bytes sk-hex)
               seed (kp/extract-ed25519-seed priv-b)
               dtls-ice (resolve-dtls-and-ice legacy-map io)
-              meta-m (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds])
-              sealed-ks (kp/seal-keystore-edn (seal-opts pk-hex seed meta-m))
-              _ (write-encrypted-keystore! sealed-ks)
-              verify-open (kp/open-keystore-edn (read-encrypted-keystore!) passphrase)]
-          (when-not (:ok? verify-open)
-            (throw (ex-info "Keystore migration verification failed"
-                            {:error :keystore-unlock-failed})))
+              _ (write-encrypted-keystore! (kp/seal-keystore-edn (seal-opts pk-hex seed (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds]))))]
+          (when-not (:ok? (kp/open-keystore-edn (read-encrypted-keystore!) passphrase))
+            (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
           (let [mig-diag {:fx/type :fx/diagnose :reason :keystore-migrated-to-encrypted :path enc-file-path}
-                _ (emit! mig-diag)
-                provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-            (merge {:mode :migrate-legacy-to-encrypted
-                    :key-provider provider
-                    :tier :encrypted-keystore-0600
-                    :raw-pubkey-hex (kp/public-key provider)
-                    :pubkey-hex pk-hex
-                    :privkey-hex sk-hex
-                    :pubkey-bytes pub-b
-                    :privkey-bytes priv-b
-                    :keypair {:public pub-b :private priv-b}
+                prov (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
+            (emit! mig-diag)
+            (merge {:mode :migrate-legacy-to-encrypted :key-provider prov :tier :encrypted-keystore-0600
+                    :raw-pubkey-hex (kp/public-key prov) :pubkey-hex pk-hex :privkey-hex sk-hex
+                    :pubkey-bytes pub-b :privkey-bytes priv-b :keypair {:public pub-b :private priv-b}
                     :diagnostics (conj base-diags mig-diag)}
                    dtls-ice))))
 
-      :else
       (do
         (when ensure-dir! (ensure-dir!))
         (let [fresh (when generate-pqc-on-create? (generate-ephemeral-pqc-and-kem))]
           (when (and generate-pqc-on-create? (not (:ok? fresh)))
-            (doseq [d (:diagnostics fresh)] (emit! d))
-            (throw (ex-info "ML-DSA-65/KEM key generation failed during fresh encrypted keystore birth"
-                            {:error (:error fresh)
-                             :diagnostics (into base-diags (:diagnostics fresh))})))
+            (fail! "ML-DSA-65/KEM key generation failed during fresh encrypted keystore birth"
+                   (:error fresh) (:diagnostics fresh) nil))
           (let [ed (mk-ed :encrypted-keystore-0600)
                 dtls-ice (resolve-dtls-and-ice (when-not generate-pqc-on-create? legacy-map) io)
-                meta-m (merge (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds])
-                              (:metadata-patch fresh))]
-            (when (not (str/blank? (str passphrase)))
+                meta-m (merge (select-keys dtls-ice [:cert-pem :key-pem :fingerprint :ice-creds]) (:metadata-patch fresh))]
+            (when-not (str/blank? (str passphrase))
               (write-encrypted-keystore! (kp/seal-keystore-edn (seal-opts (:pubkey-hex ed) (:seed ed) meta-m))))
-            (merge (dissoc ed :seed)
-                   dtls-ice
-                   {:mode :create-encrypted
-                    :mldsa65-keypair (:mldsa65-keypair fresh)
-                    :pqc-live (:pqc-live fresh)
-                    :kem-live (:kem-live fresh)
-                    :diagnostics base-diags})))))))
+            (merge (dissoc ed :seed) dtls-ice (select-keys fresh [:mldsa65-keypair :pqc-live :kem-live])
+                   {:mode :create-encrypted :diagnostics base-diags})))))))
 
 (defn identity->server-mldsa65-signer
   "Extracts `{:signer-alg :mldsa65 :signer-pk ... :signer-sk ... :principal-id ...}`

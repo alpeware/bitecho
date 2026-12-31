@@ -10,9 +10,9 @@
      directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
+            [bitecho.shell.driver :as driver]
             [clojure.java.io :as io])
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
@@ -88,83 +88,44 @@
             (:durable san)
             (throw (ex-info "Forbidden keys found in durable state on disk" san))))))))
 
+(defn- jvm-persist!
+  [jvm-atom fx enqueue-events! barrier?]
+  (driver/shell-persist-durable!
+   jvm-atom fx enqueue-events! barrier?
+   (fn [state-file ^bytes encoded]
+     (if-let [f (and (not barrier?) (:on-async-persist @jvm-atom))]
+       (f state-file encoded fx)
+       (write-atomic-fsync! state-file encoded)))))
+
 (defn- execute-jvm-effect!
   [jvm-atom fx enqueue-events!]
   (case (:fx/type fx)
-    :fx/stream
-    (do
-      (when-let [f (:on-stream-send @jvm-atom)]
-        (f fx))
-      (swap! jvm-atom update :sent-stream-frames schema/conj-bounded fx))
-
-    :fx/cas
-    (if-let [f (:on-cas @jvm-atom)]
-      (f fx)
-      (do
-        (swap! jvm-atom
-               (fn [st]
-                 (case (:op fx)
-                   :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
-                   :delete-chunk (update st :cas dissoc (:cid fx))
-                   (update st :cas-ops schema/conj-bounded fx))))
-        nil))
-
-    :fx/persist
-    (let [st @jvm-atom
-          state-file (:state-file st)
-          allow-mem? (boolean (:allow-memory-only? st))
-          has-path? (schema/non-blank-str? state-file)
-          san (runtime/sanitize-persist-durable (:durable fx))
-          fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
-      (cond
-        (not (:ok? san)) (fail! (:code san))
-        (and (not has-path?) (not allow-mem?)) (fail! :missing-state-file)
-        :else
-        (try
-          (let [^bytes encoded (fressian/encode-canonical (:durable san))
-                dir-res (when has-path? (write-atomic-fsync! state-file encoded))
-                dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))]
-            (when dir-failed?
-              (let [diag-fx {:fx/type :fx/diagnose
-                             :code :parent-dir-fsync-failed :detail (:detail dir-res)}]
-                (when-let [f (:on-telemetry @jvm-atom)] (f diag-fx))
-                (swap! jvm-atom update :telemetry schema/conj-bounded diag-fx)))
-            (if (and dir-failed? (boolean (:strict-dir-fsync? @jvm-atom)))
-              (fail! :parent-dir-fsync-failed)
-              (do
-                (when-let [f (:on-persist @jvm-atom)] (f fx))
-                (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
-                (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}]))))
-          (catch Throwable _ (fail! :persist-io-failed)))))
-
-    :fx/crypto
-    (do
-      (swap! jvm-atom update :crypto-requests schema/conj-bounded fx)
-      (let [st @jvm-atom
-            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
-        (when (fn? enqueue-events!)
-          (enqueue-events! [ev]))))
-
-    :fx/timer
-    (do
-      (when-let [f (:on-timer @jvm-atom)]
-        (f fx))
-      (swap! jvm-atom update :timers schema/conj-bounded fx))
-
-    (:fx/emit :fx/diagnose)
-    (do
-      (when-let [f (:on-telemetry @jvm-atom)]
-        (f fx))
-      (swap! jvm-atom update :telemetry schema/conj-bounded fx))
-
+    (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @jvm-atom)] (f fx))
+                              (swap! jvm-atom update :sent-stream-frames schema/conj-bounded fx))
+    :fx/cas (driver/shell-cas-op! jvm-atom fx)
+    :fx/persist (jvm-persist! jvm-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
+    :fx/crypto (driver/shell-crypto-op! jvm-atom fx enqueue-events!)
+    :fx/timer (do (when-let [f (:on-timer @jvm-atom)] (f fx))
+                  (swap! jvm-atom update :timers schema/conj-bounded fx))
+    (:fx/host :fx/exec) (driver/shell-host-control! jvm-atom fx enqueue-events!)
+    (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @jvm-atom)] (f fx))
+                                (swap! jvm-atom update :telemetry schema/conj-bounded fx))
     nil))
 
 (defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` + parent-dir fsync persistence."}
  JvmShell [state-atom]
   fx/IShell
   (exec-effects! [_ effects enqueue-events!]
-    (doseq [fx effects]
-      (execute-jvm-effect! state-atom fx enqueue-events!))))
+    (doseq [fx effects] (execute-jvm-effect! state-atom fx enqueue-events!)))
+  (write-barrier-fsync! [_ req enqueue-events!]
+    (jvm-persist! state-atom req enqueue-events! true))
+  (write-async-atomic! [_ req enqueue-events!]
+    (jvm-persist! state-atom req enqueue-events! false))
+  (http-request! [_ req enqueue-events!]
+    (driver/shell-http-request! state-atom req enqueue-events! 16))
+  (host-control! [_ fx enqueue-events!]
+    (driver/shell-host-control! state-atom fx enqueue-events!))
+  (shell-capabilities [_] (driver/shell-caps true 16)))
 
 (defn create-jvm-shell
   "Creates a `JvmShell` instance with a single root atom (`SC-1`).
@@ -181,25 +142,13 @@
    (create-jvm-shell {}))
   ([opts]
    (->JvmShell
-    (atom {:state-file (:state-file opts)
-           :allow-memory-only? (boolean (:allow-memory-only? opts))
-           :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
-           :key-provider (:key-provider opts)
-           :dsa-provider (:dsa-provider opts)
-           :on-cas (:on-cas opts)
-           :on-persist (:on-persist opts)
-           :on-timer (:on-timer opts)
-           :on-stream-send (:on-stream-send opts)
-           :on-telemetry (:on-telemetry opts)
-           :voted-epochs-floor #{}
-           :barrier-seq 0
-           :last-persist-meta nil
-           :sent-stream-frames []
-           :cas {}
-           :cas-ops []
-           :crypto-requests []
-           :timers []
-           :telemetry []}))))
+    (atom (merge {:voted-epochs-floor #{} :barrier-seq 0 :last-persist-meta nil
+                  :sent-stream-frames [] :cas {} :cas-ops [] :crypto-requests [] :timers [] :telemetry []}
+                 (select-keys opts [:state-file :key-provider :dsa-provider :on-cas :on-persist
+                                    :on-async-persist :on-http-request :on-host-control
+                                    :on-timer :on-stream-send :on-telemetry])
+                 {:allow-memory-only? (boolean (:allow-memory-only? opts))
+                  :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))})))))
 
 (defn sent-stream-frames
   "Returns the vector of outbound `:fx/stream` effects emitted through `JvmShell`."
