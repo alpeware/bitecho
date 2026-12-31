@@ -69,7 +69,7 @@
    :max-cell-legacy-branches 151
    :max-v2-projection-sites 1
    :max-v1-fallback-decodes 1
-   :max-unbounded-wire-decodes 108
+   :max-unbounded-wire-decodes 0
    :max-raw-signing-calls 0
    :max-pipe-signing-strings 45
    :max-legacy-adapter-bypass 6

@@ -46,8 +46,6 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
 
 (declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry!)
@@ -69,7 +67,7 @@
   (try-nil parse-json body))
 
 (defn- safe-read-edn [body]
-  (try-nil edn/read-string body))
+  (try-nil fressian/read-edn-bounded body))
 
 (defn- resp-ok? [resp]
   (if (map? resp)
@@ -4227,7 +4225,7 @@
         floor-path (when (and state-dir floor-file-path)
                      (floor-file-path state-dir))
         snap (when (and floor-path file-exists? read-utf8! (file-exists? floor-path))
-               (try (edn/read-string (read-utf8! floor-path))
+               (try (fressian/read-edn-bounded (read-utf8! floor-path))
                     (catch #?(:clj Exception :cljs :default) _ {:corrupt true})))]
     (apply-conn-event! conn-atom
                        (if (some? snap)
@@ -5916,7 +5914,7 @@
            (fn [{:keys [status bytes error]}]
              (if (or error (not= 200 status) (nil? bytes))
                (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed") (or error (str "http-" status)))
-               (let [parsed (try-nil #(edn/read-string ((:bytes->utf8 io) bytes)))]
+               (let [parsed (try-nil #(fressian/read-edn-bounded ((:bytes->utf8 io) bytes)))]
                  (on-target! (or (:cid parsed) (get-in parsed [:pointer :pointer/target])))))))))
       :else (fail! (or (:missing-target-err io) "missing-cid-or-path") (or (:missing-target-detail io) "provide --cid or --path")))))
 
@@ -6229,7 +6227,7 @@
       (let [enc-file (ensure-enc-file!)
             enc-exists? (file-exists? enc-file)
             existing-open (when enc-exists?
-                            (try-nil #(kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase)))
+                            (try-nil #(kp/open-keystore-edn (fressian/read-edn-bounded (read-utf8! enc-file)) passphrase)))
             existing-meta (when (:ok? existing-open) (:metadata existing-open))
             existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))
             ed-pub (or (:pubkey-hex id-map) (when-let [p (:key-provider id-map)] (kp/public-key p)))
@@ -6374,7 +6372,7 @@
               "detail" "missing-passphrase"})
 
       :else
-      (let [existing-ks (try-nil #(edn/read-string (read-utf8! enc-file)))
+      (let [existing-ks (try-nil #(fressian/read-edn-bounded (read-utf8! enc-file)))
             kem-seq-num (parse-positive-kem-seq (schema/kget cmd-map "kem_seq" "kem-seq" :kem-seq :kem_seq))
             prov (cond
                    (= kem-seq-num :invalid) {:ok? false :error :invalid-kem-seq}
@@ -6391,7 +6389,7 @@
                   true
                   (do
                     (write-utf8-atomic! enc-file (pr-str (:keystore-map prov)))
-                    (let [reopen (try-nil #(kp/open-keystore-edn (edn/read-string (read-utf8! enc-file)) passphrase))
+                    (let [reopen (try-nil #(kp/open-keystore-edn (fressian/read-edn-bounded (read-utf8! enc-file)) passphrase))
                           rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
                       (boolean (and (:ok? reopen) (:ok? rekem) (:present? rekem)
                                     (= (:kem-keys prov) (:kem-keys rekem)))))))]

@@ -41,7 +41,6 @@
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api])
@@ -270,7 +269,7 @@
     (let [bundle-file (io/file state-dir "certs" "bundle.edn")]
       (when (.exists bundle-file)
         (try
-          (let [{:keys [cert-pem key-pem]} (edn/read-string (slurp bundle-file))
+          (let [{:keys [cert-pem key-pem]} (fressian/read-edn-bounded (slurp bundle-file))
                 certs (parse-cert-chain-pem cert-pem)
                 priv (identity/parse-private-key-pem key-pem)]
             (validate-tls-bundle! certs priv domain)

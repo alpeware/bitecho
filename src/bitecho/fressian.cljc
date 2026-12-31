@@ -7,7 +7,8 @@
    - Canonical signing-byte construction and legacy v1 `pr-str` fallback helpers.
    - Legacy Nippy payload detection and transparent JVM rolling-upgrade decoding."
   (:refer-clojure :exclude [bytes?])
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [fressian.core :as fcore]
             [fressian.lz4 :as flz4]))
 
@@ -431,7 +432,7 @@
           sentinel
           (strip-untrusted-crypto-tags (normalize-decoded-wire raw)))))))
 
-(declare prescan-fressian-bounds default-bounded-decode-opts)
+(declare prescan-fressian-bounds large-wire-bounded-decode-opts)
 
 (defn decode-wire-strict
   "Strictly decodes wire bytes, running iterative zero-backref bounded pre-scanning
@@ -439,18 +440,8 @@
    bounds violations, or returning nil if Fressian decode fails."
   [ba]
   (when (and (bytes? ba) (pos? (count-bytes ba)))
-    (let [payload-bytes (if (btec-compressed-frame? ba)
-                          (flz4/unwrap-btec-frame ba)
-                          ba)
-          scan (prescan-fressian-bounds
-                payload-bytes
-                (merge default-bounded-decode-opts
-                       {:max-depth 64
-                        :max-nodes 131072
-                        :max-collection-len 65536
-                        :forbidden-tags #{fcore/tag-regex
-                                          fcore/tag-bigdec
-                                          fcore/tag-structtype}}))]
+    (let [payload-bytes (if (btec-compressed-frame? ba) (flz4/unwrap-btec-frame ba) ba)
+          scan (prescan-fressian-bounds payload-bytes large-wire-bounded-decode-opts)]
       (when-not (:ok? scan)
         (throw (ex-info (str "Wire bounds/tag violation: " (:error scan))
                         {:reason (:error scan) :effects (:effects scan)})))
@@ -579,23 +570,6 @@
       (when (not= tag flz4/btec-tag-lz4)
         (throw (ex-info "Unknown BTEC compression tag" {:reason :unknown-compression-tag :tag tag})))
       (lz4-decompress-block-bounded ba 9 n orig-len max-bytes))))
-
-(defn decode-local-persistence-wire
-  "Decodes local-persistence Fressian bytes (`state.fressian`), accepting both uncompressed legacy
-   files and BTEC+LZ4 compressed frames up to `max-local-persistence-decompressed-bytes` (32 MiB).
-   Untrusted network `decode-wire` / `decode-wire-strict` remains single-arity and capped at 1 MiB."
-  ([ba] (decode-local-persistence-wire ba max-local-persistence-decompressed-bytes))
-  ([ba max-bytes]
-   (try
-     (when (and (bytes? ba) (pos? (count-bytes ba)))
-       (let [payload-bytes (if (btec-compressed-frame? ba)
-                             (unwrap-local-btec-frame ba max-bytes)
-                             ba)
-             decoded (decode-fressian-or-nippy-bytes payload-bytes)]
-         (when-not (identical? decoded decode-error-sentinel)
-           (compact-decoded-bytes decoded))))
-     (catch #?(:clj Exception :cljs :default) _
-       nil))))
 
 (defn decode-wire
   "Decodes wire bytes into Clojure persistent data structures."
@@ -1195,6 +1169,42 @@
   "Decodes local persistence wire bytes using `local-persistence-bounded-decode-opts`, returning `:value`."
   [ba]
   (:value (decode-wire-bounded ba :local-persistence)))
+
+(defn decode-local-persistence-wire
+  "Decodes local-persistence Fressian bytes via `decode-wire-bounded` (default 32 MiB)."
+  ([ba] (decode-local-bounded ba))
+  ([ba max-bytes]
+   (:value (decode-wire-bounded ba (assoc local-persistence-bounded-decode-opts
+                                          :max-raw-bytes max-bytes :max-decompressed-bytes max-bytes)))))
+
+(defn read-edn-bounded
+  "BIP-077B: Bounded fail-closed EDN reader enforcing `:max-chars` (default 4 MiB),
+   `:max-depth` (default 64, pre-scanned iteratively ignoring strings/comments/char-literals),
+   and closed `:readers` (default `{}`)."
+  ([s] (read-edn-bounded nil s))
+  ([opts s]
+   (when (some? s)
+     (let [fail (fn [r d] (throw (ex-info (name r) (assoc d :reason r))))
+           _ (when-not (string? s) (fail :edn-invalid-input {}))
+           mc (long (or (:max-chars opts) 4194304))
+           md (long (or (:max-depth opts) 64))
+           n (long (count s))]
+       (when (> n mc) (fail :edn-size-exceeded {:chars n :max-chars mc}))
+       (loop [i 0 d 0 mode nil]
+         (when (< i n)
+           (let [c #?(:clj (.charAt ^String s (int i)) :cljs (.charAt s i))]
+             (case mode
+               :cmt (recur (inc i) d (when-not (= c \newline) :cmt))
+               :esc (recur (inc i) d :str)
+               :str (recur (inc i) d (case c \\ :esc \" nil :str))
+               (case c
+                 \; (recur (inc i) d :cmt)
+                 \" (recur (inc i) d :str)
+                 \\ (recur (+ i 2) d nil)
+                 (\( \[ \{) (let [d' (inc d)] (when (> d' md) (fail :edn-depth-exceeded {:depth d' :max-depth md})) (recur (inc i) d' nil))
+                 (\) \] \}) (recur (inc i) (max 0 (dec d)) nil)
+                 (recur (inc i) d nil))))))
+       (edn/read-string (merge {:readers {}} (dissoc opts :max-chars :max-depth)) s)))))
 
 (def default-chunked-encode-max-items
   "Default number of data items encoded per cooperative `encode-step` slice."

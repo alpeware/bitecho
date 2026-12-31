@@ -23,7 +23,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (defn- sync-read-index-subnets
@@ -640,7 +639,7 @@
                 parsed))
             (catch #?(:clj Exception :cljs :default) _ nil))
           (try
-            (let [parsed (edn/read-string candidate)]
+            (let [parsed (fressian/read-edn-bounded candidate)]
               (when (and (map? parsed)
                          (or (:nickname parsed) (:pubkey parsed) (= (:bitecho/type parsed) :directory-descriptor)))
                 parsed))

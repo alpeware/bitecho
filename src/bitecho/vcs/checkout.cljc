@@ -6,8 +6,6 @@
   (:require [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.vcs.patch :as vcs-patch]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
 
 (def max-safe-integer
@@ -293,7 +291,7 @@
    (if-not raw-bytes
      {:ok? false :error :vcs-invalid-tree-blob}
      (let [tree (or (try
-                      (let [m (edn/read-string (fressian/bytes->utf8 raw-bytes))]
+                      (let [m (fressian/read-edn-bounded (fressian/bytes->utf8 raw-bytes))]
                         (when (map? m) m))
                       (catch #?(:clj Exception :cljs :default) _ nil))
                     (let [m (:value (fressian/decode-wire-bounded raw-bytes :large))]

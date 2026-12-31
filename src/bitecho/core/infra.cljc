@@ -19,7 +19,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
-            [clojure.edn :as edn]
             [clojure.set :as set]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
@@ -2423,7 +2422,7 @@
                          (try
                            (let [raw (read-blob-utf8-fn cfg-cid)]
                              (when (schema/non-blank-str? raw)
-                               (let [m (edn/read-string raw)]
+                               (let [m (fressian/read-edn-bounded raw)]
                                  (when (map? m)
                                    {:cids (extract-config-pointer-public-cids m)
                                     :manifest-cids (extract-cids-for-keys m chunk-const/manifest-cid-keys)}))))

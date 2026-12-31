@@ -326,16 +326,18 @@
                      :chain-bytes full-bytes}))))))))))
 
 (defn- canonical-fressian-decode-exact
-  "Decodes `pt` with `fressian/decode-canonical` and verifies exact canonical
+  "Decodes `pt` with `fressian/decode-wire-bounded` and verifies exact canonical
    re-encoding parity (`encode-canonical(decoded) == pt`). Required on CLJS where
    `clj-fressian` may return partial/tagged garbage on corrupted trailing bytes
    instead of throwing."
   [pt]
   (try
-    (let [decoded (fressian/decode-canonical pt)
-          re-encoded (fressian/encode-canonical decoded)]
-      (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
-        {:ok? true :decoded decoded}))
+    (let [res (fressian/decode-wire-bounded pt :large)]
+      (when (:ok? res)
+        (let [decoded (:value res)
+              re-encoded (fressian/encode-canonical decoded)]
+          (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
+            {:ok? true :decoded decoded}))))
     (catch #?(:clj Throwable :cljs :default) _
       nil)))
 
@@ -718,7 +720,7 @@
             {:seq (:pointer/seq pointer) :expected-cid (:cid hwm-entry) :incoming-cid (:blob/cid blob)})
 
       :else
-      (let [decoded (fressian/decode-canonical (:blob/bytes blob))
+      (let [decoded (:value (fressian/decode-wire-bounded (:blob/bytes blob) :large))
             cap-type (:capability/type decoded)
             ptr-path (:pointer/path pointer)
             path-pk (extract-capability-path-pk (or expected-path ptr-path))

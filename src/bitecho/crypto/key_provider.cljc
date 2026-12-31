@@ -253,7 +253,7 @@
 (defn- decode-and-verify-keystore-pt
   [pt expected-pub]
   (try
-    (let [decoded (fressian/decode-canonical pt)
+    (let [decoded (:value (fressian/decode-wire-bounded pt))
           seed (extract-ed25519-seed (:ed25519-seed decoded))]
       (if-not seed
         {:ok? false :error :invalid-passphrase-or-corrupt}

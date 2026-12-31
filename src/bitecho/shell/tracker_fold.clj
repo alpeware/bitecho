@@ -13,13 +13,13 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.fressian :as fressian]
             [bitecho.index.entity-envelope :as entity-env]
             [bitecho.index.tracker :as tracker]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.pprint :as pprint]
@@ -67,7 +67,7 @@
                      (str/trim (slurp passphrase-file)))
                    (some-> (System/getenv "BITECHO_KEYSTORE_PASSPHRASE") str/trim))]
       (when (and ks-file (schema/non-blank-str? pass))
-        (let [ks-edn (edn/read-string (slurp ks-file))
+        (let [ks-edn (fressian/read-edn-bounded (slurp ks-file))
               opened (kp/open-keystore-edn ks-edn pass)]
           (when-not (:ok? opened)
             (throw (ex-info (str "Failed to open keystore for tracker-fold read-auth: " (:error opened))
@@ -298,7 +298,7 @@
                    (catch java.io.FileNotFoundException _ nil))]
          (if-not art
            {}
-           (or (:actor-log-cids (edn/read-string (String. ^bytes (:bytes art) "UTF-8"))) {})))
+           (or (:actor-log-cids (fressian/read-edn-bounded (String. ^bytes (:bytes art) "UTF-8"))) {})))
        (let [get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
              base (str/replace (str relay-url) #"/+$" "")
              ptr-url (str base "/artifact/v1/pointer?subnet="
@@ -310,13 +310,13 @@
                          (catch java.io.FileNotFoundException _ nil))]
          (if-not ptr-bytes
            {}
-           (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+           (let [ptr-edn (fressian/read-edn-bounded (String. ^bytes ptr-bytes "UTF-8"))
                  cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
              (when-not (and (string? cid) (= 64 (count cid)))
                (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
                                {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
              (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn "canonical tracker snapshot")]
-               (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))))))
+               (or (:actor-log-cids (fressian/read-edn-bounded (String. ^bytes bs "UTF-8"))) {})))))))))
 
 (defn fetch-actor-log!
   "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`.
@@ -350,7 +350,7 @@
            {:actor (keyword actor-str)
             :cid (:cid art)
             :seq (:seq art)
-            :log (edn/read-string (String. ^bytes (:bytes art) "UTF-8"))}))
+            :log (fressian/read-edn-bounded (String. ^bytes (:bytes art) "UTF-8"))}))
        (let [get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
              base (str/replace (str relay-url) #"/+$" "")
              ptr-url (str base "/artifact/v1/pointer?subnet="
@@ -365,7 +365,7 @@
                              (throw e))))]
          (if-not ptr-bytes
            {:actor (keyword actor-str) :optional-absent? true}
-           (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+           (let [ptr-edn (fressian/read-edn-bounded (String. ^bytes ptr-bytes "UTF-8"))
                  cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
              (when-not (and (string? cid) (= 64 (count cid)))
                (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
@@ -374,7 +374,7 @@
                {:actor (keyword actor-str)
                 :cid cid
                 :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
-                :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))))
+                :log (fressian/read-edn-bounded (String. ^bytes bs "UTF-8"))}))))))))
 
 (defn- parse-nat-long-flag
   [flag v]
@@ -396,7 +396,7 @@
     (throw (ex-info "Missing value for flag --prev-marker-epochs"
                     {:flag "--prev-marker-epochs" :reason :missing-flag-value})))
   (let [parsed (try
-                 (edn/read-string v)
+                 (fressian/read-edn-bounded v)
                  (catch Throwable t
                    (throw (ex-info (str "Malformed EDN for --prev-marker-epochs: " (.getMessage t))
                                    {:flag "--prev-marker-epochs" :value v :reason :invalid-flag-value}))))]
@@ -559,7 +559,7 @@
                       :pointer-envelope-count (count pointer-envelopes)
                       :actor-log-cids actor-cids}))
     (when-let [q-str (:query opts)]
-      (let [q-vec (edn/read-string q-str)
+      (let [q-vec (fressian/read-edn-bounded q-str)
             qres (tracker/query-tracker snap q-vec)]
         (println "DATALOG_QUERY_RESULT:" (pr-str qres))))
     (when (:publish? opts)

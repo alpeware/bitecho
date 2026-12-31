@@ -20,7 +20,6 @@
             [bitecho.hub.common :as common]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.schema :as schema]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (defn- resolve-now-ms
@@ -788,7 +787,7 @@
   (cond
     (map? v) v
     (schema/non-blank-str? v)
-    (try (edn/read-string v) (catch #?(:clj Exception :cljs :default) _ nil))
+    (try (fressian/read-edn-bounded v) (catch #?(:clj Exception :cljs :default) _ nil))
     :else nil))
 
 (defn exec-bip-submit

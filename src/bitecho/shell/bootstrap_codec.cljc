@@ -8,7 +8,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (defn- normalize-relay-base-url
@@ -118,7 +117,7 @@
    (let [data (if (map? edn-or-map)
                 edn-or-map
                 (try
-                  (edn/read-string edn-or-map)
+                  (fressian/read-edn-bounded edn-or-map)
                   (catch #?(:clj Exception :cljs :default) e
                     (throw (ex-info (str "Invalid EDN descriptor: " (ex-message e))
                                     {:error :invalid-descriptor :cause e})))))

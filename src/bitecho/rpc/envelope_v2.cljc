@@ -2128,9 +2128,8 @@
     (when (and (map? msg) (= :rpc-res (schema/kget msg :type :bitecho/type))) msg)))
 
 (defn extract-wire-typed-reply
-  "Projects a decoded `:v 2` `:rpc/reply` with `:op expected-op` (or legacy v1 map) into its canonical payload."
+  "Projects a decoded `:v 2` `:rpc/reply` with `:op expected-op` into its canonical payload."
   [msg expected-op]
-  (let [b (v2-rpc-reply-body msg)]
-    (cond
-      (and b (= expected-op (:op b)) (map? (:data b))) (assoc (:data b) :envelope-version 2)
-      (and (map? msg) (= expected-op (schema/kget msg :bitecho/type :type))) msg)))
+  (when-let [b (v2-rpc-reply-body msg)]
+    (when (and (= expected-op (:op b)) (map? (:data b)))
+      (assoc (:data b) :envelope-version 2))))

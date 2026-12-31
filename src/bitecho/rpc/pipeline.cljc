@@ -29,7 +29,6 @@
             [bitecho.schema :as schema]
             [bitecho.util.bucket :as bucket]
             [bitecho.util.window :as window]
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.walk :as walk]))
 
@@ -1587,7 +1586,7 @@
               {:state st2 :diagnostics d2})))
         (let [line (nth non-blank idx)
               last-line? (= idx (dec total))
-              parsed (try {:ok? true :val (edn/read-string {:readers {}} line)}
+              parsed (try {:ok? true :val (fressian/read-edn-bounded {:readers {}} line)}
                           (catch #?(:clj Throwable :cljs :default) e
                             {:ok? false :err (str e)}))]
           (if-not (:ok? parsed)

@@ -380,21 +380,19 @@
         (sm/stamp-legacy-receipt-epochs)))))
 
 (defn encode-snapshot-bytes
-  "Pure helper: strips unserializable state, normalizes for wire, and encodes into Fressian bytes."
+  "Pure helper: strips unserializable state, normalizes for wire, and encodes into zero-backref Fressian bytes."
   [state]
-  (let [safe-state (strip-unserializable-state state)]
-    (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state))))
+  (fressian/encode (strip-unserializable-state state)))
 
 (defn decode-snapshot-bytes
-  "Pure helper: decodes Fressian snapshot bytes (standard or canonical/wire), rejecting Nippy fail-closed,
+  "Pure helper: decodes Fressian snapshot bytes via `fressian/decode-local-bounded`, rejecting Nippy fail-closed,
    and restores records, sets, and queues."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes)
              (pos? (fressian/count-bytes raw-bytes))
              (not (fressian/nippy-payload? raw-bytes)))
-    (let [try-m (fn [f] (try (let [d (f raw-bytes)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
-      (when-let [raw-state (or (try-m fressian/decode) (try-m fressian/decode-local-bounded))]
-        (restore-unserializable-state raw-state)))))
+    (when-let [raw-state (let [d (fressian/decode-local-bounded raw-bytes)] (when (map? d) d))]
+      (restore-unserializable-state raw-state))))
 
 ;; =============================================================================
 ;; 3. Pure Network Command Translation & Agent Ingress Authentication

@@ -72,7 +72,6 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
-            [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
             [datachannel.dtls :as dtls]
@@ -754,7 +753,7 @@
                          (fail-cb! cb :blob-cid-mismatch))
                        (-> (if mpath
                              (-> (.readFile node-fsp mpath "utf8")
-                                 (.then (fn [s] (try (edn/read-string s) (catch :default _ nil))))
+                                 (.then (fn [s] (try (fressian/read-edn-bounded s) (catch :default _ nil))))
                                  (.catch (fn [_] nil)))
                              (js/Promise.resolve nil))
                            (.then (fn [meta-map]
@@ -788,7 +787,7 @@
               (apply-shell-event! shell-atom (fx/typed-diag-fx :blob-fs-corrupt {:expected ncid :actual actual}))
               {:ok? false :error :blob-cid-mismatch})
             (let [meta-map (when (and mpath (.existsSync node-fs mpath))
-                             (try (edn/read-string (.readFileSync node-fs mpath "utf8"))
+                             (try (fressian/read-edn-bounded (.readFileSync node-fs mpath "utf8"))
                                   (catch :default _ nil)))]
               {:ok? true
                :path fpath
@@ -947,7 +946,7 @@
          read-ed-map (fn [f]
                        (when (.existsSync node-fs f)
                          (try
-                           (let [m (edn/read-string (.readFileSync node-fs f "utf8"))]
+                           (let [m (fressian/read-edn-bounded (.readFileSync node-fs f "utf8"))]
                              (when (map? m) m))
                            (catch :default e
                              (emit-diag! (fx/typed-diag-fx :identity-read-failed {:file f :detail (.-message e)}))
@@ -1076,7 +1075,7 @@
         from-bundle
         (when (and (nil? from-subnet) (.existsSync node-fs bundle-edn))
           (try
-            (let [m (edn/read-string (.readFileSync node-fs bundle-edn "utf8"))]
+            (let [m (fressian/read-edn-bounded (.readFileSync node-fs bundle-edn "utf8"))]
               (when (and (:cert-pem m) (:key-pem m))
                 {:cert-pem (:cert-pem m) :key-pem (:key-pem m) :source :bundle-edn}))
             (catch :default e
@@ -2298,7 +2297,7 @@
                                                      (let [total-size (long (gobj/get st "size"))]
                                                        (-> (if mpath
                                                              (-> (.readFile node-fsp mpath "utf8")
-                                                                 (.then (fn [s] (try (edn/read-string s) (catch :default _ nil))))
+                                                                 (.then (fn [s] (try (fressian/read-edn-bounded s) (catch :default _ nil))))
                                                                  (.catch (fn [_] nil)))
                                                              (js/Promise.resolve nil))
                                                            (.then (fn [meta-map]
@@ -2846,7 +2845,7 @@
             norm-expected (schema/normalize-cid req-cid)
             read-meta-then! (fn [dp u8]
                               (-> (.readFile node-fsp (str dp ".meta.edn") "utf8")
-                                  (.then (fn [s] (try (edn/read-string {:readers {}} s) (catch :default _ nil))))
+                                  (.then (fn [s] (try (fressian/read-edn-bounded {:readers {}} s) (catch :default _ nil))))
                                   (.catch (fn [_] nil))
                                   (.then (fn [meta-map]
                                            (cb {:ok? true
@@ -2864,7 +2863,7 @@
                       (let [p (.apply (.-join node-path) node-path (clj->js (nth cands idx)))]
                         (-> (.readFile node-fsp (str p ".meta.edn") "utf8")
                             (.then (fn [s]
-                                     (let [mm (try (edn/read-string {:readers {}} s) (catch :default _ nil))]
+                                     (let [mm (try (fressian/read-edn-bounded {:readers {}} s) (catch :default _ nil))]
                                        (cb {:ok? true :cid req-cid :bytes hot-bytes
                                             :media-type (transport-rpc/normalize-blob-media-type mm) :blob hot-entry}))))
                             (.catch (fn [_] (find-meta! (inc idx))))))))]
@@ -4688,7 +4687,7 @@
   (let [p (telemetry-lifecycle-path state-dir nid)
         prev (when (and p (.existsSync node-fs p))
                (try
-                 (edn/read-string (.readFileSync node-fs p "utf8"))
+                 (fressian/read-edn-bounded (.readFileSync node-fs p "utf8"))
                  (catch :default _ nil)))
         next-ledger (obs/record-startup-event prev {:node-id nid :now-ms now-ms})]
     (when p
@@ -5519,7 +5518,7 @@
                                 (get-in r [:blob :bytes]))))))]
            (if bs
              (let [parsed (try
-                            (edn/read-string (fressian/bytes->utf8 bs))
+                            (fressian/read-edn-bounded (fressian/bytes->utf8 bs))
                             (catch :default _ nil))]
                (if (map? parsed) (conj acc parsed) acc))
              acc))
@@ -5823,7 +5822,7 @@
             seed-pol (or (:seed-genesis-policy config)
                          (when-let [p (:seed-genesis-policy-path config)]
                            (when (.existsSync node-fs p)
-                             (edn/read-string (.readFileSync node-fs p "utf8")))))
+                             (fressian/read-edn-bounded (.readFileSync node-fs p "utf8")))))
             gw-ctx (when-not (:service-gateway-atom config)
                      (server-shared/maybe-init-native-datalog-service-gateway!
                       {:cfg (assoc config :state-dir state-dir)
@@ -6291,7 +6290,7 @@
     (.write (.-stderr js/process) (str "Error: config file not found: " config-file "\n"))
     (.exit js/process 1))
   (try
-    (edn/read-string (.readFileSync node-fs config-file "utf8"))
+    (fressian/read-edn-bounded (.readFileSync node-fs config-file "utf8"))
     (catch :default e
       (.write (.-stderr js/process) (str "Error: failed to parse EDN in " config-file ": " (.-message e) "\n"))
       (.exit js/process 1))))
@@ -6409,7 +6408,7 @@
         (fail! :keystore-not-found (str "Missing encrypted keystore: " enc-file)))
       (when (str/blank? (str passphrase))
         (fail! :keystore-unlock-failed "Missing passphrase (pass --keystore-passphrase-file or set BITECHO_KEYSTORE_PASSPHRASE)"))
-      (let [ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+      (let [ks-map (try (fressian/read-edn-bounded (.readFileSync node-fs enc-file "utf8"))
                         (catch :default e
                           (fail! :invalid-keystore-format (.-message e))))
             res (kp/provision-keystore-mldsa65 {:keystore-map ks-map
@@ -6420,7 +6419,7 @@
         (when (:modified? res)
           (node-shell/atomic-write-file! enc-file (pr-str (:keystore-map res)) 0600)
           ;; Re-read from disk to confirm atomic write integrity fail-closed
-          (let [disk-ks (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+          (let [disk-ks (try (fressian/read-edn-bounded (.readFileSync node-fs enc-file "utf8"))
                              (catch :default _ nil))
                 disk-open (when (map? disk-ks) (kp/open-keystore-edn disk-ks passphrase))
                 disk-dsa (when (:ok? disk-open) (kp/open-keystore-mldsa65 disk-open))]
@@ -6441,7 +6440,7 @@
   [argv]
   (let [second-arg (second argv)
         base-cfg (if (and second-arg (not (str/starts-with? second-arg "--")) (.existsSync node-fs second-arg))
-                   (edn/read-string (.readFileSync node-fs second-arg "utf8"))
+                   (fressian/read-edn-bounded (.readFileSync node-fs second-arg "utf8"))
                    {:http {:enabled? true :bind-ip "127.0.0.1" :http-port 18080 :redirect-http-to-https? false}})
         flag-val (fn [flag]
                    (let [idx (.indexOf argv flag)]
@@ -6502,7 +6501,7 @@
   [manifest-file]
   (let [manifest (if (and manifest-file (.existsSync node-fs manifest-file))
                    (try
-                     (edn/read-string (.readFileSync node-fs manifest-file "utf8"))
+                     (fressian/read-edn-bounded (.readFileSync node-fs manifest-file "utf8"))
                      (catch :default _ nil))
                    (host/build-system-merkle-manifest
                     {:arch (case (.-arch js/process)

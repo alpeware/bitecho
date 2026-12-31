@@ -5,7 +5,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.net URI]
@@ -93,7 +92,7 @@
                   (if (or (str/starts-with? trimmed-input "{")
                           (str/starts-with? trimmed-input ";;"))
                     ;; EDN string diagnostics
-                    (let [data (try (edn/read-string trimmed-input) (catch Exception _ {}))
+                    (let [data (try (fressian/read-edn-bounded trimmed-input) (catch Exception _ {}))
                           known-keys #{:network :domain :authority-pubkey :issued-epoch :expires-epoch
                                        :signature :principal-proof :treasury-pubkey :custody-pubkey :directory-pubkey
                                        :economy-enabled? :burn-floor :min-signaling-burn :relay-url

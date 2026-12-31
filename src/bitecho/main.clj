@@ -4,6 +4,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.fressian :as fressian]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.acme :as acme-shell]
@@ -20,7 +21,6 @@
             [bitecho.shell.upnp :as upnp]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]))
 
@@ -319,7 +319,7 @@
        (binding [*out* *err*]
          (println (str "Error: config file not found: " config-file)))
        (System/exit 1))
-     (let [cfg (merge (edn/read-string (slurp f)) extra-opts)
+     (let [cfg (merge (fressian/read-edn-bounded (slurp f)) extra-opts)
            tr-boot (updater/verify-boot-trusted-root! cfg)
            _ (when-not (:ok? tr-boot)
                (binding [*out* *err*]
@@ -387,7 +387,7 @@
       (binding [*out* *err*]
         (println (str "Error: config file not found: " config-file)))
       (System/exit 1))
-    (let [cfg (edn/read-string (slurp f))
+    (let [cfg (fressian/read-edn-bounded (slurp f))
           node-id (or (:node/id cfg) (:node-id cfg) :node-1)
           state-dir (or (:state-dir cfg) "data")
           id-data (if (.exists (io/file state-dir "cluster" "node-identity.edn"))
@@ -422,7 +422,7 @@
         (println (str "Error: config file not found: " config-file)))
       (System/exit 1))
     (let [cfg (try
-                (edn/read-string (slurp f))
+                (fressian/read-edn-bounded (slurp f))
                 (catch Exception e
                   (binding [*out* *err*]
                     (println (str "Error: failed to parse EDN in " config-file ": " (.getMessage e))))
@@ -483,7 +483,7 @@
                         (.exists (io/file f "node-identity.edn")) (io/file f "node-identity.edn")
                         :else nil)
               ident (if id-file
-                      (let [edn-data (edn/read-string (slurp id-file))
+                      (let [edn-data (fressian/read-edn-bounded (slurp id-file))
                             pub-hex (:pubkey-hex edn-data)
                             priv-hex (:privkey-hex edn-data)
                             pub-bytes (basalt/hex->bytes pub-hex)
@@ -540,7 +540,7 @@
          (println (str "Error: config file not found: " config-file)))
        (System/exit 1))
      (let [cfg (try
-                 (let [merged (merge (edn/read-string (slurp f))
+                 (let [merged (merge (fressian/read-edn-bounded (slurp f))
                                      (transport-rpc/parse-storage-rpc-cli-flags extra-args)
                                      (service-gw/parse-service-gateway-cli-flags extra-args)
                                      (into {} (for [[fl k] [["--enable-vault-dac-issuance" :enable-vault-dac-issuance?]
@@ -577,7 +577,7 @@
       (binding [*out* *err*]
         (println (str "Error: config file not found: " config-file)))
       (System/exit 1))
-    (edn/read-string (slurp f))))
+    (fressian/read-edn-bounded (slurp f))))
 
 (defn- cmd-migrate-infra
   "Migrates pre-cutover `clj-web` disk state into `bitecho.org/infra` Blobs + Pointers."

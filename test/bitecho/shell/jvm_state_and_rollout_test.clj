@@ -1322,7 +1322,7 @@
                                    :config cfg
                                    :known-receipt-order legacy-rids
                                    :executed-receipt-order legacy-rids}
-                      encoded (fressian/write-standard-fressian legacy-snap)
+                      encoded (fressian/encode legacy-snap)
                       hydrated (core-mesh/decode-snapshot-bytes encoded)
                       stamped-epochs (:receipt-epochs hydrated)
                       ;; Immediately pruning at fin-epoch must keep all legacy receipts

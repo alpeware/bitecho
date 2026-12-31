@@ -14,7 +14,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
 
@@ -2412,10 +2411,10 @@
                    raw-mkeys)
            raw-bundle (or (:bundle outcome)
                           (when-let [bs (:body-bytes outcome)]
-                            (try (let [s (fressian/bytes->utf8 bs)] (edn/read-string s))
+                            (try (let [s (fressian/bytes->utf8 bs)] (fressian/read-edn-bounded s))
                                  (catch #?(:clj Exception :cljs :default) _ nil)))
                           (when-let [s (:body-str outcome)]
-                            (try (edn/read-string s)
+                            (try (fressian/read-edn-bounded s)
                                  (catch #?(:clj Exception :cljs :default) _ nil))))
            derived-stewards (resolve-keybox-trusted-stewards state eff-sub)
            caller-vopts (let [vo (or (:verify-opts outcome) {})]

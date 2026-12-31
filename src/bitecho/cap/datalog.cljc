@@ -13,7 +13,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.state.root :as sroot]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def default-datalog-limits
@@ -524,9 +523,8 @@
                                        blob-sha (when (schema/byte-buffer-like? blob)
                                                   (str/lower-case (crypto/sha256-hex blob)))
                                        blob-decoded (when (schema/byte-buffer-like? blob)
-                                                      (try
-                                                        (fressian/decode-canonical blob)
-                                                        (catch #?(:clj Throwable :cljs :default) _ ::decode-failed)))
+                                                      (let [r (fressian/decode-wire-bounded blob :large)]
+                                                        (if (:ok? r) (:value r) ::decode-failed)))
                                        ptr-target (schema/normalize-hex (:pointer/target ptr))
                                        ptr-path (str (:pointer/path ptr))
                                        ptr-key [subnet-id ptr-path]
@@ -1268,7 +1266,7 @@
 
     (string? raw-q)
     (try
-      (let [forms (edn/read-string (str "[" raw-q "\n]"))]
+      (let [forms (fressian/read-edn-bounded (str "[" raw-q "\n]"))]
         (if (and (vector? forms) (= 1 (count forms)))
           (let [q (first forms)]
             (if (or (map? q) (vector? q))

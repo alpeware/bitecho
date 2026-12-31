@@ -29,7 +29,6 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -713,7 +712,7 @@
                        [{:fx/type :fx/diagnose :code :missing-datalog-query :reason :missing-datalog-query}])
         (let [parsed (if (string? raw-q)
                        (try
-                         {:ok? true :q (edn/read-string raw-q)}
+                         {:ok? true :q (fressian/read-edn-bounded raw-q)}
                          (catch #?(:clj Exception :cljs :default) e
                            {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
                        {:ok? true :q raw-q})]
@@ -1454,7 +1453,7 @@
          payload (cond
                    (map? raw-payload) raw-payload
                    (schema/non-blank-str? raw-payload)
-                   (try (edn/read-string {:readers {}} raw-payload)
+                   (try (fressian/read-edn-bounded {:readers {}} raw-payload)
                         (catch #?(:clj Exception :cljs :default) _ {:raw raw-payload}))
                    :else nil)
          now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)

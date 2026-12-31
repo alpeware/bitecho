@@ -2,7 +2,7 @@
   "Compile-time macro carrier encoding `resources/trusted-root-anchors.edn` into a deterministic
    ASCII hex EDN envelope so standalone ClojureScript (`:advanced` Node/Browser) and JVM binaries
    always embed and verify the release-pinned `:trusted-root-anchors`."
-  (:require [clojure.edn :as edn]
+  (:require [bitecho.fressian :as fressian]
             [clojure.java.io :as io])
   (:import [java.nio.charset StandardCharsets]
            [java.util HexFormat]))
@@ -51,11 +51,11 @@
         raw (or disk-raw cp-raw)]
     (when-not raw
       (throw (ex-info "Missing resources/trusted-root-anchors.edn during compile-time embedding" {})))
-    (let [parsed (edn/read-string raw)]
+    (let [parsed (fressian/read-edn-bounded raw)]
       (when-not (map? parsed)
         (throw (ex-info "resources/trusted-root-anchors.edn must evaluate to an EDN map" {})))
       (when (and disk-raw cp-raw)
-        (let [cp-parsed (edn/read-string cp-raw)]
+        (let [cp-parsed (fressian/read-edn-bounded cp-raw)]
           (when-not (= (canonical-edn-pr-str parsed) (canonical-edn-pr-str cp-parsed))
             (throw (ex-info "Divergent resources/trusted-root-anchors.edn between disk tree and classpath"
                             {:error :divergent-trusted-root-anchors})))))

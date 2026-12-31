@@ -56,7 +56,6 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.webauthn :as webauthn]
-            [cljs.reader :as edn]
             [clojure.string :as str]
             [goog.object :as gobj]))
 
@@ -196,7 +195,7 @@
 (defn- parse-pointer-text [ptxt]
   (or (try (let [j (.parse js/JSON ptxt)] (when (and (object? j) (not (array? j))) (js->clj j :keywordize-keys true)))
            (catch :default _ nil))
-      (try (let [e (edn/read-string ptxt)] (when (map? e) e))
+      (try (let [e (fressian/read-edn-bounded ptxt)] (when (map? e) e))
            (catch :default _ nil))))
 (defn- attach-read-auth-headers! [base signer pk m-str path subnet ep nonce]
   (let [hdrs (core-infra/sign-http-read-auth
@@ -4607,7 +4606,7 @@
         policy-storage-key "bitecho:updater-policy:v1"
         persisted-pol (when-let [raw (safe-local-storage-get policy-storage-key)]
                         (try
-                          (or (state-root/parse-persisted-updater-policy (edn/read-string raw))
+                          (or (state-root/parse-persisted-updater-policy (fressian/read-edn-bounded raw))
                               {:corrupt-fields [:unparseable]})
                           (catch :default _ {:corrupt-fields [:read-error]})))
         get-epoch-fn (when (and js-opts (fn? (.-getCurrentEpoch js-opts))) (.-getCurrentEpoch js-opts))
@@ -6058,7 +6057,7 @@
    + per-actor freshness."
   [node-atom cmd-map resolve]
   (let [sub "bitecho.org/dev"
-        parsed-q (browser/parse-tracker-live-fold-query cmd-map edn/read-string)
+        parsed-q (browser/parse-tracker-live-fold-query cmd-map fressian/read-edn-bounded)
         now-ms (.now js/Date)
         prev-seqs (get-in @node-atom [:light-state :tracker-actor-high-water-seqs] {})
         fetch-one
@@ -6073,7 +6072,7 @@
                     (res (if (and (true? (get m "ok")) (string? (get m "text")))
                            {:actor (keyword actor-str) :optional? optional?
                             :authority (get m "authority") :seq (get m "seq") :cid (get m "cid")
-                            :log (try (edn/read-string (get m "text")) (catch :default _ nil))}
+                            :log (try (fressian/read-edn-bounded (get m "text")) (catch :default _ nil))}
                            {:actor (keyword actor-str) :optional? optional?
                             :missing? (and optional? (true? (get m "not_found")))
                             :authority nil :seq nil :cid nil :log nil})))))))))]

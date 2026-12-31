@@ -15,8 +15,6 @@
             [bitecho.schema :as schema]
             #?(:clj [bitecho.state.root-manifest :as rm])
             [bitecho.storage.chunk-constants :as chunk-const]
-            #?(:clj [clojure.edn :as edn]
-               :cljs [cljs.reader :as edn])
             [clojure.string :as str])
   #?(:cljs (:require-macros [bitecho.state.root-manifest :as rm])))
 
@@ -1044,7 +1042,7 @@
                (even? (count hex-str))
                (re-matches #"^[0-9a-fA-F]+$" hex-str))
       (let [txt (fressian/bytes->utf8 (fressian/hex->bytes (str/lower-case hex-str)))
-            parsed (edn/read-string txt)]
+            parsed (fressian/read-edn-bounded txt)]
         (when (map? parsed) parsed)))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
@@ -3331,7 +3329,7 @@
   [raw-str]
   (when (some? raw-str)
     (try
-      (let [raw (edn/read-string raw-str)]
+      (let [raw (fressian/read-edn-bounded raw-str)]
         (or (parse-persisted-updater-policy raw)
             {:corrupt-fields [:unparseable]}))
       (catch #?(:clj Exception :cljs :default) _
@@ -3392,7 +3390,7 @@
   "Pure classifier for `:fetch-pointer` HTTP responses shared across Node light/full and JVM shells."
   [{:keys [res pointer-url trusted-deploy-authorities mesh-connected? epoch generation]}]
   (if (and (:ok? res) (fressian/bytes? (:bytes res)))
-    (let [ptr (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
+    (let [ptr (try (fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res)))
                    (catch #?(:clj Exception :cljs :default) _ nil))]
       (if (map? ptr)
         {:ok? true
@@ -3423,7 +3421,7 @@
   (let [fp? (boolean from-poll?)
         with-ep (fn [ev] (cond-> ev (some? epoch) (assoc :epoch epoch)))]
     (if (and (:ok? res) (fressian/bytes? (:bytes res)))
-      (let [crl (try (edn/read-string (fressian/bytes->utf8 (:bytes res)))
+      (let [crl (try (fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res)))
                      (catch #?(:clj Exception :cljs :default) _ nil))]
         (if (map? crl)
           {:ok? true

@@ -21,100 +21,33 @@
 
 (def ^{:doc "Fixed golden vectors for Canonical Fressian binary encoding."}
   canonical-fressian-golden-vectors
-  [;; Primitives
-   {:label "nil"
-    :val nil
-    :hex "f7"}
-   {:label "true"
-    :val true
-    :hex "f5"}
-   {:label "false"
-    :val false
-    :hex "f6"}
-
-   ;; Integers across width tiers
-   {:label "int-0"
-    :val 0
-    :hex "00"}
-   {:label "int-1"
-    :val 1
-    :hex "01"}
-   {:label "int-42"
-    :val 42
-    :hex "2a"}
-   {:label "int-minus-1"
-    :val -1
-    :hex "ff"}
-   {:label "int-100"
-    :val 100
-    :hex "5064"}
-   {:label "int-minus-100"
-    :val -100
-    :hex "4f9c"}
-   {:label "int-1000"
-    :val 1000
-    :hex "53e8"}
-   {:label "int-100000"
-    :val 100000
-    :hex "6986a0"}
-   {:label "int-10000000000"
-    :val 10000000000
-    :hex "7a02540be400"}
-
-   ;; Strings
-   {:label "str-empty"
-    :val ""
-    :hex "da"}
-   {:label "str-hello"
-    :val "hello"
-    :hex "df68656c6c6f"}
-   {:label "str-emoji-grinning"
-    :val "😀"
-    :hex "e0eda0bdedb880"}
-   {:label "str-astral-mixed"
-    :val "hi 🌍🚀!"
-    :hex "e310686920eda0bcedbc8deda0bdedba8021"}
-
-   ;; Keywords & Symbols
-   {:label "kw-foo"
-    :val :foo
-    :hex "caf7dd666f6f"}
-   {:label "kw-foo-bar"
-    :val :foo/bar
-    :hex "cadd666f6fdd626172"}
-   {:label "sym-bar"
-    :val (symbol "bar")
-    :hex "c9f7dd626172"}
-   {:label "sym-foo-bar"
-    :val (symbol "foo" "bar")
-    :hex "c9dd666f6fdd626172"}
-
-   ;; Vectors & Raw Bytes
-   {:label "vec-1-2-3"
-    :val [1 2 3]
-    :hex "e7010203"}
-   {:label "bytes-1-2-3"
-    :val (fressian/hex->bytes "010203")
-    :hex "d3010203"}
-
-   ;; Sets & Maps
-   {:label "set-1-2"
-    :val #{1 2}
-    :hex "c1e60102"}
-   {:label "map-a-b"
-    :val {:a 1 :b 2}
-    :hex "c0e8caf7db6101caf7db6202"}
-   {:label "map-b-a-unordered"
-    :val (into (sorted-map-by #(compare %2 %1)) {:a 1 :b 2})
-    :hex "c0e8caf7db6101caf7db6202"}
-
-   ;; Complex Nested Payload
-   {:label "nested"
-    :val {:epoch 42
-          :from "alice"
-          :tags #{:y :x}
-          :payload [1 "data" true nil {:inner 99}]}
-    :hex "c0ec08caf7df65706f63682acaf7de66726f6ddf616c696365caf7e17061796c6f6164e901de64617461f5f7c0e6caf7df696e6e65725063caf7de74616773c1e6caf7db78caf7db79"}])
+  [["nil" nil "f7"]
+   ["true" true "f5"]
+   ["false" false "f6"]
+   ["int-0" 0 "00"]
+   ["int-1" 1 "01"]
+   ["int-42" 42 "2a"]
+   ["int-minus-1" -1 "ff"]
+   ["int-100" 100 "5064"]
+   ["int-minus-100" -100 "4f9c"]
+   ["int-1000" 1000 "53e8"]
+   ["int-100000" 100000 "6986a0"]
+   ["int-10000000000" 10000000000 "7a02540be400"]
+   ["str-empty" "" "da"]
+   ["str-hello" "hello" "df68656c6c6f"]
+   ["str-emoji-grinning" "😀" "e0eda0bdedb880"]
+   ["str-astral-mixed" "hi 🌍🚀!" "e310686920eda0bcedbc8deda0bdedba8021"]
+   ["kw-foo" :foo "caf7dd666f6f"]
+   ["kw-foo-bar" :foo/bar "cadd666f6fdd626172"]
+   ["sym-bar" (symbol "bar") "c9f7dd626172"]
+   ["sym-foo-bar" (symbol "foo" "bar") "c9dd666f6fdd626172"]
+   ["vec-1-2-3" [1 2 3] "e7010203"]
+   ["bytes-1-2-3" (fressian/hex->bytes "010203") "d3010203"]
+   ["set-1-2" #{1 2} "c1e60102"]
+   ["map-a-b" {:a 1 :b 2} "c0e8caf7db6101caf7db6202"]
+   ["map-b-a-unordered" (into (sorted-map-by #(compare %2 %1)) {:a 1 :b 2}) "c0e8caf7db6101caf7db6202"]
+   ["nested" {:epoch 42 :from "alice" :tags #{:y :x} :payload [1 "data" true nil {:inner 99}]}
+    "c0ec08caf7df65706f63682acaf7de66726f6ddf616c696365caf7e17061796c6f6164e901de64617461f5f7c0e6caf7df696e6e65725063caf7de74616773c1e6caf7db78caf7db79"]])
 
 (def ^{:doc "Fixed NIST golden vectors for pure synchronous SHA-256."}
   sha256-golden-vectors
@@ -139,7 +72,7 @@
 
 (deftest test-canonical-fressian-golden-vectors
   (testing "Exact byte-identical hex output for Canonical Fressian golden vectors"
-    (doseq [{:keys [label val hex]} canonical-fressian-golden-vectors]
+    (doseq [[label val hex] canonical-fressian-golden-vectors]
       (let [encoded (fressian/encode-canonical val)
             actual-hex (fressian/bytes->hex encoded)]
         (is (= hex actual-hex)
@@ -210,7 +143,7 @@
 #?(:clj
    (deftest test-data-fressian-reader-compatibility
      (testing "Standard org.clojure/data.fressian reads canonical Fressian encoded bytes"
-       (doseq [{:keys [label val]} canonical-fressian-golden-vectors]
+       (doseq [[label val] canonical-fressian-golden-vectors]
          (let [encoded (fressian/encode-canonical val)
                std-read (data-fressian/read (java.nio.ByteBuffer/wrap encoded))]
            (if (fressian/bytes? val)
@@ -557,5 +490,21 @@
           "Chunked 512-item encode MUST be byte-for-byte identical to synchronous encode-with-writer!")
       (is (= 245000 (:epoch (fressian/decode b-chunked))))
       (is (= 1200 (count (:ledger (fressian/decode b-chunked))))))))
+
+(defspec ^{:doc "BIP-077B: read-edn-bounded roundtrips valid EDN, ignores brackets inside strings, and fails closed on size/depth/tag violations."}
+  prop-bip077b-read-edn-bounded-roundtrip-and-bounds 40
+  (for-all [m (gen/map gen/keyword (gen/one-of [gen/small-integer gen/string-alphanumeric gen/boolean]) {:max-elements 6})
+            pad (gen/choose 1 16)]
+           (let [s (pr-str m)
+                 err-of (fn [f] (try (f) :no-err (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (:reason (ex-data e))) (catch #?(:clj Throwable :cljs :default) _ :other-err)))
+                 deep (str (apply str (repeat 12 "[")) "1" (apply str (repeat 12 "]")))
+                 quoted-deep (pr-str {:s deep})]
+             (and (= m (fressian/read-edn-bounded s))
+                  (nil? (fressian/read-edn-bounded nil))
+                  (= {:s deep} (fressian/read-edn-bounded {:max-depth 4} quoted-deep))
+                  (= :edn-size-exceeded (err-of #(fressian/read-edn-bounded {:max-chars (max 1 (- (count s) pad))} (str s (apply str (repeat pad " "))))))
+                  (= :edn-depth-exceeded (err-of #(fressian/read-edn-bounded {:max-depth 6} deep)))
+                  (not= :no-err (err-of #(fressian/read-edn-bounded "#unknown/tag 1")))))))
+
 
 

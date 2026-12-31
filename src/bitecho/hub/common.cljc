@@ -18,7 +18,6 @@
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             #?(:clj [clojure.data.json :as json])
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def current-wire-version
@@ -140,10 +139,10 @@
           (let [parsed (parse-json-str trimmed true)]
             (if (or (map? parsed) (vector? parsed))
               parsed
-              (edn/read-string trimmed)))
+              (fressian/read-edn-bounded trimmed)))
           (catch #?(:clj Exception :cljs :default) _
             (try
-              (edn/read-string trimmed)
+              (fressian/read-edn-bounded trimmed)
               (catch #?(:clj Exception :cljs :default) _ val))))
         val))
     (keywordize-structured-arg val)))

@@ -58,7 +58,6 @@
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
-            [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
             [datachannel.dtls :as dtls]
@@ -1624,7 +1623,7 @@
   (let [sealed-ks (kp/seal-keystore-edn ks-opts)]
     (node-shell/atomic-write-file! (str enc-file) (pr-str sealed-ks) 0600)
     (when verify?
-      (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+      (kp/open-keystore-edn (fressian/read-edn-bounded (.readFileSync node-fs enc-file "utf8"))
                             (:passphrase ks-opts)))))
 
 (defn- build-node-light-identity-map
@@ -1661,7 +1660,7 @@
            {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! norm-opts)
            has-enc? (.existsSync node-fs enc-file)
            has-leg? (.existsSync node-fs identity-file)
-           read-edn (fn [p] (try (edn/read-string (.readFileSync node-fs p "utf8")) (catch :default _ nil)))
+           read-edn (fn [p] (try (fressian/read-edn-bounded (.readFileSync node-fs p "utf8")) (catch :default _ nil)))
            res (rt-adapter/load-or-create-keystore-identity!
                 {:has-encrypted? has-enc?
                  :has-legacy-plaintext? has-leg?
@@ -1976,7 +1975,7 @@
            ptr-url 1500
            (fn [body-str]
              (when (string? body-str)
-               (let [parsed (try (edn/read-string body-str) (catch :default _ nil))
+               (let [parsed (try (fressian/read-edn-bounded body-str) (catch :default _ nil))
                      ptr (:pointer parsed)
                      cid (or (:cid parsed) (:pointer/target ptr))]
                  (when (and (map? ptr) (string? cid))
@@ -2224,7 +2223,7 @@
                                      url (merge opts' ropts)
                                      (fn [resp]
                                        (let [raw-snaps (vec (or (get resp "snapshots") (get resp :snapshots)))
-                                             parsed (mapv #(if (string? %) (try (edn/read-string %) (catch :default _ %)) %) raw-snaps)]
+                                             parsed (mapv #(if (string? %) (try (fressian/read-edn-bounded %) (catch :default _ %)) %) raw-snaps)]
                                          (on-res (assoc (or resp {}) "snapshots" parsed))))))
         :fetch-inband-quorum! fetch-inband-chain-state-quorum!}
        cb))))
@@ -4110,7 +4109,7 @@
     (if-not (and pfile (.existsSync ^js node-fs pfile))
       {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}}
       (try
-        (let [pins (edn/read-string {:readers {}} (.readFileSync ^js node-fs pfile "utf8"))
+        (let [pins (fressian/read-edn-bounded {:readers {}} (.readFileSync ^js node-fs pfile "utf8"))
               pdir (.join ^js node-path state-dir "plugins")
               lookup (fn [cid]
                        (let [bf (.join ^js node-path pdir (str cid ".blob"))]
@@ -4329,7 +4328,7 @@
                       (err-done (name (:error vptr)) {"detail" (:detail vptr)})
                       (let [blob-bs #(get-in core-st [:artifact-blobs % :blob/bytes] (get-in core-st [:blobs % :blob/bytes]))
                             mbytes (blob-bs mcid)
-                            scid (:source-cid (when mbytes (try (edn/read-string {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil))))
+                            scid (:source-cid (when mbytes (try (fressian/read-edn-bounded {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil))))
                             sbytes (when scid (blob-bs scid))]
                         (if-not (and mbytes sbytes)
                           (err-done "plugin-artifact-blobs-not-hydrated" {"manifest_cid" mcid "source_cid" scid})
@@ -5284,7 +5283,7 @@
          {:pk id-pk :sk id-sk :method "GET" :path "/artifact/v1/pointer" :subnet sub}
          (fn [body]
            (let [parsed (when (schema/non-blank-str? body)
-                          (or (ln-shared/try-nil edn/read-string body) (parse-json-safe body)))
+                          (or (ln-shared/try-nil fressian/read-edn-bounded body) (parse-json-safe body)))
                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
                  v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
              (if-not (:ok? v)

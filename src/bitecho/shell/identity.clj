@@ -5,11 +5,11 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.fressian :as fressian]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.runtime-adapter :as id-shared]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.dtls :as dtls])
@@ -141,7 +141,7 @@
   "Reads and validates an existing node-identity.edn file.
    Automatically rotates legacy deterministic ICE passwords to random SecureRandom credentials."
   [node-id identity-file]
-  (let [edn-data (edn/read-string (slurp identity-file))]
+  (let [edn-data (fressian/read-edn-bounded (slurp identity-file))]
     (when-not (and (map? edn-data)
                    (:pubkey-hex edn-data)
                    (:privkey-hex edn-data)
@@ -371,7 +371,7 @@
        ;; Case 1: Encrypted keystore exists -> MUST unlock (fail-closed)
        (= :unlock-encrypted (:mode plan))
        (let [_ (.mkdirs identity-dir)
-             ks-map (try (edn/read-string (slurp enc-file)) (catch Exception _ nil))
+             ks-map (try (fressian/read-edn-bounded (slurp enc-file)) (catch Exception _ nil))
              opened (kp/open-keystore-edn ks-map passphrase)]
          (if-not (:ok? opened)
            {:ok? false
@@ -446,7 +446,7 @@
                                               :created-ms (System/currentTimeMillis)
                                               :metadata meta-m})
              _ (write-atomic-0600-edn! identity-dir enc-file sealed-ks)
-             verify-open (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)]
+             verify-open (kp/open-keystore-edn (fressian/read-edn-bounded (slurp enc-file)) passphrase)]
          (if-not (:ok? verify-open)
            {:ok? false
             :error :keystore-unlock-failed
@@ -522,7 +522,7 @@
       {:ok? false :error :keystore-passphrase-required}
 
       :else
-      (let [cur-ks (edn/read-string (slurp enc-file))
+      (let [cur-ks (fressian/read-edn-bounded (slurp enc-file))
             store-res (kp/store-archival-keybox
                        cur-ks passphrase
                        {:subnet-id subnet-id

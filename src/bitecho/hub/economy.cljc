@@ -25,7 +25,6 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (defn- norm-kw
@@ -1369,7 +1368,7 @@
     (let [s (str/trim raw)
           try-p #(try (let [p (% s)] (when (map? p) p)) (catch #?(:clj Exception :cljs :default) _ nil))]
       (or (try-p #?(:clj json/read-str :cljs #(js->clj (js/JSON.parse %))))
-          (try-p edn/read-string)))
+          (try-p fressian/read-edn-bounded)))
     :else nil))
 
 (defn exec-dac-attach

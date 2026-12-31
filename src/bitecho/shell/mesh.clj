@@ -28,7 +28,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
             [clojure.core.async :as async]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -118,7 +117,7 @@
         (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] inc0)
         (do
           (jvm-shell/write-atomic-fsync! (.getAbsolutePath file)
-                                         (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state)))
+                                         (fressian/encode safe-state))
           (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key]
                  #(-> % (assoc :state safe-state) (update :saved-count inc0)))))
       true)))
@@ -132,8 +131,7 @@
     (when-let [raw-bytes (when (.exists file) (Files/readAllBytes (.toPath file)))]
       (when (and (pos? (alength raw-bytes))
                  (not (fressian/nippy-payload? raw-bytes)))
-        (when-let [raw-state (some #(try (% raw-bytes) (catch Exception _ nil))
-                                   [fressian/decode fressian/decode-local-bounded])]
+        (when-let [raw-state (fressian/decode-local-bounded raw-bytes)]
           (restore-unserializable-state raw-state))))))
 
 (defn prune-epoch-snapshots!
@@ -542,7 +540,7 @@
                                 (keep (fn [[nid snap]]
                                         (let [raw-ac (:accountz snap)
                                               ac-map (cond
-                                                       (string? raw-ac) (try (edn/read-string raw-ac) (catch Exception _ nil))
+                                                       (string? raw-ac) (try (fressian/read-edn-bounded raw-ac) (catch Exception _ nil))
                                                        (map? raw-ac) raw-ac)
                                               accounts (when (map? ac-map) (or (:accounts ac-map) ac-map))]
                                           (when (map? accounts)

@@ -46,7 +46,6 @@
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -1198,7 +1197,7 @@
                  :ensure-enc-file! (fn [] (.mkdirs (io/file state-dir "identity")) (.getAbsolutePath (io/file ks-path)))
                  :write-sealed-and-reopen! (fn [enc-path ks-opts]
                                              (jvm-shell/write-atomic-fsync! enc-path (.getBytes (pr-str (kp/seal-keystore-edn ks-opts)) "UTF-8"))
-                                             (try (kp/open-keystore-edn (edn/read-string (slurp (io/file enc-path))) (:passphrase ks-opts))
+                                             (try (kp/open-keystore-edn (fressian/read-edn-bounded (slurp (io/file enc-path))) (:passphrase ks-opts))
                                                   (catch Exception _ nil)))
                  :submit-envelope! (fn [rurl env done-sub]
                                      (let [r (try (submit-relay-envelope! rurl env {:timeout-ms 5000}) (catch Exception _ nil))]
@@ -1535,7 +1534,7 @@
                  (try
                    (let [resp (http-send! {:client @shared-http11-client :url ptr-url :timeout-ms t-ms})]
                      (when (= 200 (.statusCode resp))
-                       (let [parsed (edn/read-string (.body resp))
+                       (let [parsed (fressian/read-edn-bounded (.body resp))
                              ptr (:pointer parsed)
                              cid (or (:cid parsed) (:pointer/target ptr))]
                          (when (and (map? ptr) (string? cid))
@@ -2886,7 +2885,7 @@
   (let [lf (io/file lock-path)
         cf (io/file ctrl-path)]
     (ln-shared/read-existing-lock-holder
-     (when (.exists lf) (try (edn/read-string (slurp lf)) (catch Exception _ nil)))
+     (when (.exists lf) (try (fressian/read-edn-bounded (slurp lf)) (catch Exception _ nil)))
      (when (.exists cf) (slurp-json-safe cf)))))
 
 (def ^:private jvm-serve-lock-io
@@ -2895,7 +2894,7 @@
    :ctrl-path (fn [d] (.getAbsolutePath (io/file d "control.json")))
    :exists? (fn [p] (.exists (io/file p)))
    :read-lock-holder read-existing-lock-holder
-   :read-edn (fn [p] (try (edn/read-string (slurp (io/file p))) (catch Exception _ nil)))
+   :read-edn (fn [p] (try (fressian/read-edn-bounded (slurp (io/file p))) (catch Exception _ nil)))
    :write-exclusive! (fn [p payload] (write-lock-exclusive! (io/file p) payload))
    :delete-file! (fn [p] (.delete (io/file p)))})
 

@@ -35,7 +35,6 @@
             [bitecho.snapshot.core :as snap]
             [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api])
@@ -107,7 +106,7 @@
                   (finally
                     (when (.exists tmp) (.delete tmp))))))
             (let [existing-meta (when (.exists mdest)
-                                  (try (edn/read-string (slurp mdest)) (catch Exception _ nil)))
+                                  (try (fressian/read-edn-bounded (slurp mdest)) (catch Exception _ nil)))
                   existing-mt (when (map? existing-meta) (:media-type existing-meta))
                   should-write-meta? (or (not (.exists mdest))
                                          (not (map? existing-meta))
@@ -130,7 +129,7 @@
         ^File mf (meta-file store-dir cid)]
     (when (and f (.exists f))
       (let [meta-map (when (and mf (.exists mf))
-                       (try (edn/read-string (slurp mf)) (catch Exception _ nil)))]
+                       (try (fressian/read-edn-bounded (slurp mf)) (catch Exception _ nil)))]
         {:cid (schema/normalize-cid cid)
          :file f
          :size (.length f)
@@ -336,7 +335,7 @@
             (try (server-shared/extract-first-verified-snapshot (get (json/read-str body) "snapshots" [])) (catch Exception _ nil))))
         (when (and ip accountz-port target-pubkey)
           (when-let [body (http-get-200 (str "http://" ip ":" accountz-port "/accountz?pubkey=" (enc target-pubkey) "&nonce=" (enc (or nonce ""))) 1000)]
-            (try (relay/normalize-verified-chain-state-snapshot (:snapshot (edn/read-string body))) (catch Exception _ nil)))))))
+            (try (relay/normalize-verified-chain-state-snapshot (:snapshot (fressian/read-edn-bounded body))) (catch Exception _ nil)))))))
 
 (defn fetch-validator-chain-state-snapshots!
   "Queries validator nodes in parallel for chain-state snapshots for target-pubkey.
@@ -884,7 +883,7 @@
                          (when-let [p (:seed-genesis-policy-path opts)]
                            (let [f (File. (str p))]
                              (when (.exists f)
-                               (edn/read-string (slurp f))))))
+                               (fressian/read-edn-bounded (slurp f))))))
             policy-boot (wave-c/evaluate-policy-boot
                          {:infra-enabled? (boolean (:strict-policy-boot? opts))
                           :persisted-policy persisted-pol-ptr
@@ -1059,7 +1058,7 @@
                               (or (get-in base-id [:keypair :private]) (basalt/hex->bytes (:privkey-hex base-id))))))]
     (if-not (.exists legacy-file)
       (load-base!)
-      (let [d (edn/read-string (slurp legacy-file))
+      (let [d (fressian/read-edn-bounded (slurp legacy-file))
             cert (identity/parse-cert-pem (:cert-pem d))
             k (identity/parse-private-key-pem (:key-pem d))
             fp (env2/normalize-fingerprint (:fingerprint d))
@@ -1355,7 +1354,7 @@
                 privkey (io/file state-dir "certs" "privkey.pem")
                 {:keys [cert-pem key-pem]}
                 (cond
-                  (.exists bundle-edn) (try (edn/read-string (slurp bundle-edn)) (catch Exception _ nil))
+                  (.exists bundle-edn) (try (fressian/read-edn-bounded (slurp bundle-edn)) (catch Exception _ nil))
                   (and (.exists fullchain) (.exists privkey)) {:cert-pem (slurp fullchain) :key-pem (slurp privkey)}
                   :else nil)]
             (when (and cert-pem key-pem tls-secret)
@@ -1436,7 +1435,7 @@
          (when (and bips-dir (.exists bips-dir) (.isDirectory bips-dir))
            (doseq [^File f (.listFiles bips-dir) :when (and (.isFile f) (str/ends-with? (.getName f) ".edn"))]
              (let [raw (slurp f)
-                   parsed (try (edn/read-string raw) (catch Exception _ nil))
+                   parsed (try (fressian/read-edn-bounded raw) (catch Exception _ nil))
                    bip-id (or (:bip-id parsed) (when-let [[_ num] (re-find #"bip-(\d+)" (.getName f))] (str "BIP-" num)))
                    b (data/make-blob (fressian/utf8->bytes raw) "application/edn")]
                (when bip-id

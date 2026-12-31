@@ -43,7 +43,6 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.data.json :as json])
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.api :as api])
   #?(:clj (:import [java.nio.charset StandardCharsets]
@@ -442,7 +441,7 @@
         parsed (or (try #?(:clj (json/read-str s)
                            :cljs (js->clj (js/JSON.parse s)))
                         (catch #?(:clj Exception :cljs :default) _ nil))
-                   (try (edn/read-string s)
+                   (try (fressian/read-edn-bounded s)
                         (catch #?(:clj Exception :cljs :default) _ nil)))]
     (when (map? parsed)
       (let [rel (map-get parsed "release" :release)
@@ -1618,7 +1617,7 @@
   [{:keys [body-bytes body-str parse-json-fn]}]
   (let [try-or (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
         parsed (or (when (and body-str parse-json-fn) (try-or #(parse-json-fn body-str)))
-                   (when body-str (try-or #(edn/read-string body-str)))
+                   (when body-str (try-or #(fressian/read-edn-bounded body-str)))
                    (when (and body-bytes (pos? (fressian/count-bytes body-bytes)))
                      (:value (fressian/decode-wire-bounded body-bytes))))
         raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))]
@@ -2245,8 +2244,8 @@
         fail! #(do (emit! (fmt %)) (exit! 1))
         dec-f (fn [p]
                 (let [[u8 s] (read-file! p)
-                      tm (fn [f] (try (let [d (f u8)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
-                  [u8 (or (tm fressian/decode) (tm fressian/decode-local-bounded) (edn/read-string s))]))]
+                      d (fressian/decode-local-bounded u8)]
+                  [u8 (if (map? d) d (fressian/read-edn-bounded s))]))]
     (try
       (let [[in-s ptr-p acct-p out-s] (mapv arg ["--in-snapshot" "--reset-pointer" "--preserved-accounts" "--out-snapshot"])]
         (if-not (and in-s ptr-p acct-p out-s)
@@ -2291,7 +2290,7 @@
     (let [trimmed (str/trim (str (or raw-str "")))]
       (when-not (str/blank? trimmed)
         (if (str/starts-with? trimmed "{:")
-          (edn/read-string {:readers {}} trimmed)
+          (fressian/read-edn-bounded trimmed)
           (when parse-json-fn
             (let [parsed (parse-json-fn trimmed)]
               (if (map? (:pointer parsed)) (:pointer parsed) parsed))))))

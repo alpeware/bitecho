@@ -17,7 +17,6 @@
             [bitecho.shell.light-node :as ln-jvm]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.data.json :as json]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str])
@@ -242,7 +241,7 @@
                 bs (http-get-bytes url timeout-ms)]
             (when bs
               (let [s (String. ^bytes bs StandardCharsets/UTF_8)
-                    parsed (or (try (edn/read-string s) (catch Exception _ nil))
+                    parsed (or (try (fressian/read-edn-bounded s) (catch Exception _ nil))
                                (try (json/read-str s :key-fn keyword) (catch Exception _ nil)))]
                 (or (:cid parsed)
                     (:target parsed)
@@ -335,7 +334,7 @@
   [cid fetch-opts]
   (when-let [bs (fetch-blob-bytes! (assoc fetch-opts :cid cid))]
     (try
-      (let [m (edn/read-string (String. ^bytes bs StandardCharsets/UTF_8))]
+      (let [m (fressian/read-edn-bounded (String. ^bytes bs StandardCharsets/UTF_8))]
         (when (map? m) m))
       (catch Exception _
         nil))))
@@ -541,7 +540,7 @@
 (defn- read-signers-edn
   [path]
   (try
-    (let [entries (edn/read-string (slurp path))]
+    (let [entries (fressian/read-edn-bounded (slurp path))]
       (if (and (sequential? entries)
                (every? (fn [e]
                          (and (map? e)

@@ -10,7 +10,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.sieve.core :as sieve]
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.api :as api])
   (:import [java.nio.charset StandardCharsets]
@@ -171,7 +170,7 @@
                 (recur (nnext remaining) (assoc opts :seq s)))
 
               ("--deps" "-d")
-              (let [d (try (let [parsed (edn/read-string val-str)]
+              (let [d (try (let [parsed (fressian/read-edn-bounded val-str)]
                              (if (coll? parsed) (vec parsed) [parsed]))
                            (catch Exception _
                              (throw (ex-info (str "Invalid EDN vector for flag " flag ": " val-str)
@@ -280,10 +279,10 @@
    (run-agent-simulation! bootstrap-file keypair-file {}))
   ([bootstrap-file keypair-file opts]
    (let [bootstrap-cfg (if (string? bootstrap-file)
-                         (edn/read-string (slurp bootstrap-file))
+                         (fressian/read-edn-bounded (slurp bootstrap-file))
                          bootstrap-file)
          keypair-map (if (string? keypair-file)
-                       (edn/read-string (slurp keypair-file))
+                       (fressian/read-edn-bounded (slurp keypair-file))
                        keypair-file)
          target-agents (int (or (:agents opts) 10))
          message-count (int (or (:messages opts) 30))
@@ -326,10 +325,10 @@
    (run-fund-agent! bootstrap-file keypair-file recipient amount {}))
   ([bootstrap-file keypair-file recipient amount opts]
    (let [bootstrap-cfg (if (string? bootstrap-file)
-                         (edn/read-string (slurp bootstrap-file))
+                         (fressian/read-edn-bounded (slurp bootstrap-file))
                          bootstrap-file)
          keypair-map (if (string? keypair-file)
-                       (edn/read-string (slurp keypair-file))
+                       (fressian/read-edn-bounded (slurp keypair-file))
                        keypair-file)
          val-map (or (:nodes bootstrap-cfg) {})
          val-nodes (vec (sort-by :ip (vals val-map)))]

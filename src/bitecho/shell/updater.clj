@@ -6,11 +6,11 @@
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
   (:require [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
-            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io ByteArrayOutputStream InputStream]
@@ -96,7 +96,7 @@
         lkg-cand (or (:lkg-path opts) (some-> (:jar-path opts) (str ".lkg"))
                      (some-> (:state-dir opts) (io/file "bitecho.jar.lkg") str))
         has-lkg? (boolean (and lkg-cand (.exists (io/file (str lkg-cand)))))
-        read-edn #(try-or (fn [] (edn/read-string (slurp %))) nil)]
+        read-edn #(try-or (fn [] (fressian/read-edn-bounded (slurp %))) nil)]
     (cond
       (contains? opts :trusted-root-manifest)
       {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
@@ -143,7 +143,7 @@
         (when-let [entry (or (.getJarEntry jf "trusted-root-anchors.edn")
                              (.getJarEntry jf "resources/trusted-root-anchors.edn"))]
           (with-open [is (.getInputStream jf entry)]
-            (let [parsed (edn/read-string (slurp is :encoding "UTF-8"))]
+            (let [parsed (fressian/read-edn-bounded (slurp is :encoding "UTF-8"))]
               (when (map? parsed) parsed)))))
      nil)))
 

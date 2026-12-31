@@ -2,7 +2,7 @@
   "Canonical CLI/Config Flag Inventory, Startup Security-Flag Echo, `--trusted-dac-anchors`
    Explicit Flag-Clearance Semantics, and `artifact-get --out <file>` Receipt Formatter
    (BIP-022 Stage A, Row 3; Rules 2, 5, 6)."
-  (:require [clojure.edn :as edn]
+  (:require [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
 (def all-shells
@@ -116,7 +116,7 @@
         (let [items (if (or (str/starts-with? trimmed "[")
                             (str/starts-with? trimmed "#{"))
                       (try
-                        (let [parsed (edn/read-string trimmed)]
+                        (let [parsed (fressian/read-edn-bounded trimmed)]
                           (if (coll? parsed) parsed (str/split trimmed #",")))
                         (catch #?(:clj Exception :cljs :default) _
                           (str/split trimmed #",")))

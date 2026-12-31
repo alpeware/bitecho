@@ -13,7 +13,6 @@
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.shell.bootstrap-codec :as boot-codec]
-            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 ;; -----------------------------------------------------------------------------
@@ -256,7 +255,7 @@
           (let [trimmed (str/trim str-or-map)]
             (if (or (str/starts-with? trimmed "{") (str/starts-with? trimmed ";;"))
               (try
-                (edn/read-string trimmed)
+                (fressian/read-edn-bounded trimmed)
                 (catch #?(:clj Exception :cljs :default) _ nil))
               (let [lines (str/split-lines trimmed)
                     node-blocks (rest (str/split trimmed #"(?im)(?=^Node:\s*)"))
