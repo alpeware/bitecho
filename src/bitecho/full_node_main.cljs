@@ -72,6 +72,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
+            [bitecho.util.registry :as ureg]
             [clojure.string :as str]
             [datachannel.api :as api]
             [datachannel.dtls :as dtls]
@@ -2389,7 +2390,7 @@
    waiter-map snapshot in the caller's lexical `let` Context (M1)."
   [waiters-atom norm-pk wake-fn]
   (let [[_ admitted? w-effs]
-        (state-root/admit-bounded-waiter
+        (ureg/put-grouped
          (reduce-kv (fn [acc k s]
                       (if (= k :broadcast) acc (assoc acc k (into {} (map-indexed vector s)))))
                     {}

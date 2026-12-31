@@ -6,6 +6,7 @@
    - Rule 5: Zero silent failures on unroutable or mismatched subnets."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -17,7 +18,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]

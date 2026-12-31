@@ -41,6 +41,7 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.bucket :as bucket]
+            [bitecho.util.registry :as ureg]
             [bitecho.util.window :as window]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -203,12 +204,12 @@
                              (loop [w (window/init-window {:gap-window gap :max-streams max-streams})
                                     rem-cmds cmds]
                                (if (empty? rem-cmds)
-                                 (<= (count (:streams w)) max-streams)
+                                 (<= (ureg/entry-count (:streams w)) max-streams)
                                  (let [[sk sq] (first rem-cmds)
-                                       prev-hwm (long (get-in w [:streams sk :hwm] 0))
+                                       prev-hwm (long (get-in w [:streams :entries sk :hwm] 0))
                                        r (window/check-and-record-seq w sk sq)
                                        w' (:window r)
-                                       next-hwm (long (get-in w' [:streams sk :hwm] 0))
+                                       next-hwm (long (get-in w' [:streams :entries sk :hwm] 0))
                                        expected-ok? (and (pos? sq)
                                                          (> sq prev-hwm)
                                                          (<= (- sq prev-hwm) gap))]
@@ -217,7 +218,7 @@
                                               (= sq next-hwm)
                                               (and (= prev-hwm next-hwm)
                                                    (some fx/diagnose? (:effects r))))
-                                            (<= (count (:streams w')) max-streams))
+                                            (<= (ureg/entry-count (:streams w')) max-streams))
                                      (recur w' (rest rem-cmds))
                                      false)))))
                :seed 20261224)]
@@ -248,15 +249,15 @@
                                     now-ms 1000
                                     rem-steps steps]
                                (if (empty? rem-steps)
-                                 (and (<= (count (:seen-map w)) max-seen)
-                                      (= (count (:seen-map w)) (count (:seen-order w))))
+                                 (and (<= (ureg/entry-count (:seen w)) max-seen)
+                                      (= (ureg/entry-count (:seen w)) (count (get-in w [:seen :order]))))
                                  (let [[id-n dt] (first rem-steps)
                                        t (+ now-ms dt)
                                        id (str "m-" id-n)
                                        r (window/check-and-record-id w id t)
                                        w' (:window r)]
-                                   (if (and (<= (count (:seen-map w')) max-seen)
-                                            (= (count (:seen-map w')) (count (:seen-order w')))
+                                   (if (and (<= (ureg/entry-count (:seen w')) max-seen)
+                                            (= (ureg/entry-count (:seen w')) (count (get-in w' [:seen :order])))
                                             (or (:ok? r)
                                                 (some #(= :window-duplicate-id (:code %)) (:effects r))))
                                      (recur w' t (rest rem-steps))
@@ -280,14 +281,14 @@
                                     now-ms 10000
                                     rem-ops ops]
                                (if (empty? rem-ops)
-                                 (<= (count (:tokens b)) max-keys)
+                                 (<= (ureg/entry-count (:tokens b)) max-keys)
                                  (let [[k dt cost] (first rem-ops)
                                        t (+ now-ms dt)
                                        r (bucket/consume-token b k t cost)
                                        b' (:buckets r)
                                        rem-tok (long (:remaining-tokens r))]
                                    (if (and (<= 0 rem-tok cap)
-                                            (<= (count (:tokens b')) max-keys)
+                                            (<= (ureg/entry-count (:tokens b')) max-keys)
                                             (or (:ok? r)
                                                 (some #(= :bucket-rate-limited (:code %)) (:effects r))))
                                      (recur b' (max now-ms t) (rest rem-ops))
@@ -328,13 +329,13 @@
                              (loop [b (bucket/init-buckets {:max-keys max-k :max-concurrency max-c})
                                     rem-ops ops]
                                (if (empty? rem-ops)
-                                 (<= (count (:leases b)) max-k)
+                                 (<= (ureg/entry-count (:leases b)) max-k)
                                  (let [[k action lid] (first rem-ops)
                                        r (if (= action :acq)
                                            (bucket/acquire-lease b k lid)
                                            (bucket/release-lease b k lid))
                                        b' (:buckets r)]
-                                   (if (and (<= (count (:leases b')) max-k)
+                                   (if (and (<= (ureg/entry-count (:leases b')) max-k)
                                             (or (:ok? r)
                                                 (some fx/diagnose? (:effects r))))
                                      (recur b' (rest rem-ops))
@@ -352,7 +353,7 @@
       (is (false? (:ok? r-max)))
       (is (= :bucket-max-keys-exceeded (:error r-max)))
       (is (some #(= :bucket-max-keys-exceeded (:code %)) (:effects r-max)))
-      (is (= 2 (count (get-in r-max [:buckets :leases]))))))
+      (is (= 2 (ureg/entry-count (get-in r-max [:buckets :leases]))))))
 
   (testing "S1 r2 (Nexus L1): consume-token clamps huge elapsed-ms without overflow on JVM/CLJS"
     (let [b0 (bucket/init-buckets {:capacity 10 :refill-per-sec 100000})
@@ -362,6 +363,98 @@
       (is (= 0 (:remaining-tokens r1)))
       (is (true? (:ok? r2)))
       (is (= 5 (:remaining-tokens r2))))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W1 CC-4.1: util/registry enforces :max-entries under :fifo and :lru, maintains order/entries bijection, emits counted :fx/diagnose on every eviction, and is deterministic."}
+  prop-bip081-w1-registry-max-entries-fifo-lru-and-diagnose 50
+  (prop/for-all [max-e (gen/choose 1 6)
+                 policy (gen/elements [:fifo :lru])
+                 ops (gen/vector
+                      (gen/one-of
+                       [(gen/tuple (gen/return :put) (gen/elements [:a :b :c :d :e :f :g :h]) gen/small-integer)
+                        (gen/tuple (gen/return :touch) (gen/elements [:a :b :c :d :e :f :g :h]))
+                        (gen/tuple (gen/return :remove) (gen/elements [:a :b :c :d :e :f :g :h]))])
+                      1 30)]
+                (let [run (fn []
+                            (reduce
+                             (fn [{:keys [reg ok?]} [op k v]]
+                               (if-not ok?
+                                 {:reg reg :ok? false}
+                                 (case op
+                                   :put (let [had? (ureg/contains-key? reg k)
+                                              n0 (ureg/entry-count reg)
+                                              [r' fx] (ureg/put reg k v 1000)
+                                              n1 (ureg/entry-count r')
+                                              ev-diags (filterv #(= :registry-evicted (:code %)) fx)]
+                                          {:reg r'
+                                           :ok? (and (<= n1 max-e)
+                                                     (= n1 (count (:order r')))
+                                                     (= (set (:order r')) (set (keys (:entries r'))))
+                                                     (or had? (< n0 max-e) (pos? (count ev-diags))))})
+                                   :touch (let [[r' _ _] (ureg/touch reg k 1000)]
+                                            {:reg r'
+                                             :ok? (and (= (ureg/entry-count r') (count (:order r')))
+                                                       (= (set (:order r')) (set (keys (:entries r')))))})
+                                   :remove (let [[r' _] (ureg/remove-entry reg k)]
+                                             {:reg r'
+                                              :ok? (and (= (ureg/entry-count r') (count (:order r')))
+                                                        (= (set (:order r')) (set (keys (:entries r')))))}))))
+                             {:reg (ureg/create-registry {:max-entries max-e :policy policy :name :test/reg}) :ok? true}
+                             ops))
+                      r1 (run)
+                      r2 (run)]
+                  (and (:ok? r1) (= (:reg r1) (:reg r2))))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W1 CC-4.1: util/registry enforces :max-bytes and :ttl-ms with exact total-bytes accounting, fail-closed oversized rejection, and counted :fx/diagnose on every eviction."}
+  prop-bip081-w1-registry-max-bytes-and-ttl-eviction 50
+  (prop/for-all [max-b (gen/choose 10 50)
+                 ttl (gen/choose 5 50)
+                 steps (gen/vector
+                        (gen/tuple (gen/elements [:k1 :k2 :k3 :k4 :k5 :k6])
+                                   (gen/choose 1 60)
+                                   (gen/choose 0 30))
+                        1 25)]
+                (let [res (reduce
+                           (fn [{:keys [reg now ok?]} [k sz dt]]
+                             (if-not ok?
+                               {:reg reg :now now :ok? false}
+                               (let [t (+ now dt)
+                                     [r' fx] (ureg/put reg k {:sz sz} t {:bytes sz})
+                                     sum-b (reduce + 0 (vals (:sizes r')))]
+                                 {:reg r'
+                                  :now t
+                                  :ok? (and (<= (:total-bytes r') max-b)
+                                            (= (:total-bytes r') sum-b)
+                                            (if (> sz max-b)
+                                              (boolean (some #(= :registry-entry-too-large (:code %)) fx))
+                                              (ureg/contains-key? r' k))
+                                            (every? fx/diagnose? fx))})))
+                           {:reg (ureg/create-registry {:max-entries 16 :max-bytes max-b :ttl-ms ttl :policy :lru :name :test/bytes})
+                            :now 0 :ok? true}
+                           steps)]
+                  (:ok? res))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W1 CC-4.1: util/registry :on-full :reject and admit-grouped enforce global and per-group caps fail-closed with counted :fx/diagnose."}
+  prop-bip081-w1-registry-reject-and-grouped-caps 40
+  (prop/for-all [max-g (gen/choose 1 6)
+                 max-p (gen/choose 1 3)
+                 reqs (gen/vector (gen/tuple (gen/elements ["pk1" "pk2" "pk3"]) gen/small-integer) 1 18)]
+                (let [res (reduce
+                           (fn [{:keys [m ok?]} [pk wid]]
+                             (if-not ok?
+                               {:m m :ok? false}
+                               (let [[m' adm? fx] (ureg/put-grouped m pk wid {:w wid} {:max-entries max-g :max-per-group max-p})
+                                     tot (reduce + 0 (map count (vals m')))
+                                     pk-cnt (count (get m' pk))]
+                                 {:m m'
+                                  :ok? (and (<= tot max-g)
+                                            (<= pk-cnt max-p)
+                                            (or adm? (boolean (some fx/diagnose? fx))))})))
+                           {:m {} :ok? true}
+                           reqs)]
+                  (:ok? res))))
 
 (defspec ^{:doc "BIP-065 Wave 1: canonical :fx/emit, :fx/diagnose, :fx/persist (:release-sends), and :fx/exec (:cancel-datalog-session) conform to schema/effect-registry and round-trip through IShell; unregistered :fx/telemetry fails closed."}
   prop-bip065-w1-canonical-fx-roundtrip-and-telemetry-rejected 50
@@ -634,7 +727,7 @@
       (let [[st-rf fx-rf] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? false :error :disk-full})]
         (is (empty? (:active-leases st-rf)))
         (is (empty? (:active-by-idemp st-rf)))
-        (is (empty? (get-in st-rf [:buckets :leases])))
+        (is (zero? (ureg/entry-count (get-in st-rf [:buckets :leases]))))
         (is (some #(= :wal-write-failed (:code %)) fx-rf)))
 
       ;; Now succeed reserve WAL fsync -> transitions to :executing & emits :fx/exec!

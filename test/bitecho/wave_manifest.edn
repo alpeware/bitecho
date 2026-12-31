@@ -1,0 +1,16 @@
+;; BIP-081 §4.1 Wave Deletion Manifest.
+;; Every listed ns and defn MUST be absent from `src/` and is folded into
+;; `deleted-zero-caller-defs` so deleted strata can never return.
+;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
+{:wave "BIP-081-W1"
+ :deleted-nses [bitecho.shell.bootstrap-codec]
+ :deleted-defns ["admit-bounded-peer"
+                 "admit-bounded-waiter"
+                 "admit-bounded-peer-entry!"
+                 "init-bounded-peer-registry"
+                 "remove-bounded-peer"
+                 "touch-stream-order"
+                 "prune-expired-ids"
+                 "put-token-entry"]
+ :min-delta-total-sexprs 178
+ :note "W1 adds util/registry (LeaseMap) + moves shell/bootstrap-codec -> core/bootstrap-codec while deleting duplicate eviction code in window/bucket and admit-bounded-* in state/root & light_node_shared."}

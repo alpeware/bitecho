@@ -8,6 +8,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
+            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
@@ -40,7 +41,6 @@
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
-            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
@@ -1945,7 +1945,8 @@
                                                       {:type :send-req :req-id (:req-id req) :op (:op req)
                                                        :route route :now-ms (.now js/Date) :timeout-ms (or (:timeout-ms opts) 15000)})]
                                      [(assoc rt :rpc rpc') effs])))
-                                nil {:on-diagnose! emit-stderr-diagnose!}))
+                                {:transmit-rpc (fn [_] nil)}
+                                {:on-diagnose! emit-stderr-diagnose!}))
                              sent-gen))]
         (case (:route route-info)
           :none
@@ -2369,7 +2370,7 @@
                 :api-send! api/send!
                 :api-close! api/close!
                 :api-set-callbacks! api/set-callbacks!
-                :admit-bounded-peer! ln-shared/admit-bounded-peer-entry!
+                :admit-bounded-peer! ln-shared/put-peer-entry!
                 :verify-p2p-link-bind hub-msg/verify-p2p-link-bind
                 :node-transport-ip ln-shared/node-transport-ip
                 :execute-cache-effects! run-cache-effects-node!

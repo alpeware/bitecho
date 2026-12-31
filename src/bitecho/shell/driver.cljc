@@ -380,11 +380,14 @@
           extra)))
 
 (defn shell-http-request!
-  "Shared partitioned-pool (`:control` vs `:bulk-replication`, `maxSockets: 2`) HTTP helper."
+  "Shared partitioned-pool (`:control` vs `:bulk-replication`, `maxSockets: 2`) HTTP helper.
+   Strips `:body` buffers and callback closures (`:on-response`, `:on-error`, any `fn?` values)
+   from the retained `[:http-requests]` log entry while passing the full request to `:on-http-request`."
   [state-atom req enqueue-events! ctrl-max]
   (let [pool (if (= :bulk-replication (:pool req)) :bulk-replication :control)
-        entry (assoc req :pool pool :max-sockets (if (= :bulk-replication pool) 2 ctrl-max))]
-    (swap! state-atom update :http-requests schema/conj-bounded entry)
+        entry (assoc req :pool pool :max-sockets (if (= :bulk-replication pool) 2 ctrl-max))
+        log-entry (into {} (remove (fn [[k v]] (or (#{:body :on-response :on-error} k) (fn? v)))) entry)]
+    (swap! state-atom update :http-requests schema/conj-bounded log-entry)
     (when-let [f (:on-http-request @state-atom)] (f entry enqueue-events!))))
 
 (defn shell-host-control!

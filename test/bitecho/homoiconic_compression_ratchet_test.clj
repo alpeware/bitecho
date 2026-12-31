@@ -41,6 +41,7 @@
   (:require [bitecho.kernel :as kernel]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -58,19 +59,19 @@
    jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 166
-   :max-total-sexprs 325752
-   :max-sexprs-per-cap 6930.9
-   :min-cljc-share 0.7902
+   :max-namespaces 167
+   :max-total-sexprs 325930
+   :max-sexprs-per-cap 6934.7
+   :min-cljc-share 0.7903
    :max-ns-sexprs 14352
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-080D1; zero relocation)
-   :max-shell-total-sexprs 101738
-   :max-non-shell-sexprs 224014
-   :max-shell-browser-sexprs 22644
-   :max-shell-node-light-sexprs 25571
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W1)
+   :max-shell-total-sexprs 100677
+   :max-non-shell-sexprs 225253
+   :max-shell-browser-sexprs 22632
+   :max-shell-node-light-sexprs 25557
    :max-shell-jvm-light-sexprs 7667
-   :max-shell-node-full-sexprs 21104
+   :max-shell-node-full-sexprs 21105
    :max-shell-jvm-full-sexprs 11272
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
@@ -87,24 +88,24 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 100
-   :max-reachable-node-light 98
-   :max-reachable-node-full 113
-   :max-reachable-jvm-light 96
+   :max-reachable-browser 101
+   :max-reachable-node-light 99
+   :max-reachable-node-full 114
+   :max-reachable-jvm-light 97
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-080D1)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W1)
    :max-test-files 154
-   :max-test-sexprs 336850
-   :max-test-prod-sexpr-ratio 1.03400
+   :max-test-sexprs 338150
+   :max-test-prod-sexpr-ratio 1.03750
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.42290})
+   :min-defspec-share 0.42470})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -197,6 +198,15 @@
 
 (def ^:private historical-test-file-re
   #"(?i)(?:wave|bip|p\d|d\d|s\d|gap|gate|window|hotfix|bug|followup|option_b|v\d)")
+
+(defn load-wave-manifest
+  "BIP-081 §4.1: Reads `test/bitecho/wave_manifest.edn` without `slurp`."
+  []
+  (let [f (io/file "test/bitecho/wave_manifest.edn")]
+    (if (.exists f)
+      (with-open [r (java.io.PushbackReader. (io/reader f))]
+        (edn/read r))
+      {:deleted-nses [] :deleted-defns [] :min-delta-total-sexprs 0})))
 
 (def ^:private deleted-zero-caller-defs
   "Confirmed 0-prod-caller, 0-test-caller definitions removed in Waves 38-40."
@@ -786,7 +796,12 @@
       :sexprs-per-cap (/ (double total-e) (max 1 cap-cnt))
       :heaviest (select-keys heaviest [:path :sexprs :cljc? :ns?])
       :under-referenced-capabilities under-referenced
-      :resurrected-dead-defs (vec (sort (filter all-defined deleted-zero-caller-defs)))
+      :resurrected-dead-defs (let [m-defs (set (:deleted-defns (load-wave-manifest)))]
+                               (vec (sort (filter all-defined (into deleted-zero-caller-defs m-defs)))))
+      :resurrected-dead-nses (let [m-nses (set (:deleted-nses (load-wave-manifest)))]
+                               (vec (sort (filter known-nses m-nses))))
+      :ns-graph ns-graph
+      :src-ns-files (mapv #(select-keys % [:path :ns-sym :sexprs]) src-ns-files)
       :shell-total-sexprs shell-total-e
       :non-shell-sexprs (- total-e shell-total-e)
       :shell-by-target shell-by-target
@@ -1054,6 +1069,7 @@
           "src/bitecho/shell/driver.cljc MUST be counted inside shell-file?")
       (is (empty? (:under-referenced-capabilities m)) (pr-str (:under-referenced-capabilities m)))
       (is (empty? (:resurrected-dead-defs m)) (pr-str (:resurrected-dead-defs m)))
+      (is (empty? (:resurrected-dead-nses m)) (pr-str (:resurrected-dead-nses m)))
       (is (empty? (:untested-capabilities m)) (pr-str (:untested-capabilities m))))))
 
 (deftest ^:aspirational homoiconic-compression-aspirational-target-report-test

@@ -1847,7 +1847,7 @@
                 :close-peer-extra! (fn [pn]
                                      (when-let [ch @(:channel pn)]
                                        (when (instance? java.io.Closeable ch) (.close ^java.io.Closeable ch))))
-                :admit-bounded-peer! ln-shared/admit-bounded-peer-entry!
+                :admit-bounded-peer! ln-shared/put-peer-entry!
                 :verify-p2p-link-bind hub-msg/verify-p2p-link-bind
                 :node-transport-ip ln-shared/node-transport-ip
                 :execute-cache-effects! run-cache-effects-for-file!

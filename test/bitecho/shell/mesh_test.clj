@@ -3399,7 +3399,7 @@
           st (atom {:diagnostics {}})
           closed (atom [])]
       (dotimes [i 4]
-        (ln-shared/admit-bounded-peer-entry!
+        (ln-shared/put-peer-entry!
          ingress (str "ing-" i)
          {:send-fn (fn [_] true)
           :close-fn (fn [] (swap! closed conj (str "ing-" i)))}

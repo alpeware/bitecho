@@ -14,6 +14,7 @@
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
@@ -63,7 +64,6 @@
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
-            [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.browser :as browser]
             #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
             #?(:clj [bitecho.shell.http :as http-shell])
@@ -2877,8 +2877,8 @@
                        (= :peer-rpc-rate-limited (:reason (first fx-rl)))
                        (= :execute-peer-rpc (:op (first fx-after)))
                        (nil? (get-in st-refill [:diagnostics :peer-rpc-wallclock-fallback]))
-                       (<= (count (get-in st-refill [:seen-window :seen-map])) 64)
-                       (<= (count (get-in st-refill [:rate-bucket :tokens])) 16)))))
+                       (<= (count (get-in st-refill [:seen-window :seen :entries])) 64)
+                       (<= (count (get-in st-refill [:rate-bucket :tokens :entries])) 16)))))
 
 (deftest p7a-unified-payment-ledger-cross-stack-seq-replay-test
   (testing "Storage commit advances shared :seq-window HWM and blocks subsequent gateway seq replay"
@@ -10254,6 +10254,40 @@
                     (and (boolean (some #(= :durable-barrier-unsupported (or (:code %) (:cause %))) (:telemetry st)))
                          (= [false :persist/failed :durable-barrier-unsupported pool (if (= :bulk-replication pool) 2 #?(:clj 16 :cljs 6))]
                             [(:durable-barrier? (fx/shell-capabilities sh)) (:op ev0) (:error ev0) (:pool req0) (:max-sockets req0)]))))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W1 (Lumen 1162): driver/shell-http-request! strips :body Buffer and :on-response/:on-error callback closures from [:http-requests] log entries while passing the full entry to :on-http-request."}
+  prop-bip081-w1-shell-http-request-strips-body-and-callbacks 30
+  (prop/for-all [pool (gen/elements [:control :bulk-replication])
+                 body-str (gen/not-empty gen/string-alphanumeric)
+                 url-seg (gen/not-empty gen/string-alphanumeric)]
+                (let [seen (atom nil)
+                      sa (atom {:http-requests []
+                                :on-http-request (fn [entry _] (reset! seen entry))})
+                      body-buf #?(:clj (.getBytes ^String body-str "UTF-8")
+                                  :cljs (if (exists? js/Buffer) (.from js/Buffer body-str "utf8") body-str))
+                      on-resp (fn [_] :ok)
+                      on-err (fn [_] :err)]
+                  (kernel-exec/shell-http-request!
+                   sa
+                   {:url (str "https://ns1.bitecho.org/" url-seg)
+                    :pool pool
+                    :body body-buf
+                    :on-response on-resp
+                    :on-error on-err}
+                   (fn [_] nil)
+                   16)
+                  (let [logged (first (:http-requests @sa))]
+                    (and (map? logged)
+                         (not (contains? logged :body))
+                         (not (contains? logged :on-response))
+                         (not (contains? logged :on-error))
+                         (not (some fn? (vals logged)))
+                         (= (str "https://ns1.bitecho.org/" url-seg) (:url logged))
+                         (= pool (:pool logged))
+                         (identical? body-buf (:body @seen))
+                         (identical? on-resp (:on-response @seen))
+                         (identical? on-err (:on-error @seen)))))))
 
 (defspec ^{:fast true
            :doc "BIP-080A1 Rule 1: Every op in driver/canonical-op-handlers dispatches observably on SimShell with zero throws."}

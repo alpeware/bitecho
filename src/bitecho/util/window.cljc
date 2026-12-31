@@ -1,11 +1,12 @@
 (ns bitecho.util.window
-  "BIP-059 Phase A Wave S1: Pure Sans-IO shared `Window` utility.
+  "BIP-059 Phase A Wave S1 / BIP-081 CC-4.1: Pure Sans-IO shared `Window` utility.
    Consolidates monotonic per-stream HWM + gap-window sequence checking and
-   bounded FIFO/TTL seen-set deduplication into one deterministic data structure.
+   bounded FIFO/TTL seen-set deduplication on top of `bitecho.util.registry`.
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Strictly bounded memory: `<= max-streams` and `<= max-seen`.
-   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5)."
-  (:require [bitecho.fx :as fx]))
+   - Zero silent drops: every rejection and eviction emits a counted `:fx/diagnose` (Rule 5)."
+  (:require [bitecho.fx :as fx]
+            [bitecho.util.registry :as reg]))
 
 (def ^:const default-max-seen
   "Default FIFO ceiling on tracked seen IDs."
@@ -20,7 +21,7 @@
   4096)
 
 (defn init-window
-  "Initializes a pure `Window` state map.
+  "Initializes a pure `Window` state map backed by `bitecho.util.registry`.
    Options:
    - `:gap-window` (default 64): maximum allowed forward jump `seq - hwm` (and lookback width
      when `:accept-out-of-order?` is true).
@@ -31,34 +32,16 @@
    - `:ttl-ms` (default nil): optional TTL expiry window for seen IDs."
   ([] (init-window {}))
   ([{:keys [gap-window accept-out-of-order? max-streams max-seen ttl-ms]}]
-   {:gap-window (long (max 1 (long (or gap-window default-gap-window))))
-    :accept-out-of-order? (boolean accept-out-of-order?)
-    :max-streams (long (max 1 (long (or max-streams default-max-streams))))
-    :max-seen (long (max 1 (long (or max-seen default-max-seen))))
-    :ttl-ms (when (some? ttl-ms) (long (max 0 (long ttl-ms))))
-    :streams {}
-    :stream-order []
-    :seen-map {}
-    :seen-order []}))
-
-(defn- touch-stream-order
-  "Appends `stream-key` if new and enforces `<= max-streams` via FIFO eviction."
-  [win stream-key entry]
-  (let [streams (:streams win)
-        exists? (contains? streams stream-key)
-        order (if exists?
-                (:stream-order win)
-                (conj (:stream-order win) stream-key))
-        streams1 (assoc streams stream-key entry)
-        max-s (long (:max-streams win))]
-    (if (<= (count streams1) max-s)
-      (assoc win :streams streams1 :stream-order order)
-      (let [drop-n (- (count order) max-s)
-            evict-ks (subvec order 0 drop-n)
-            keep-order (subvec order drop-n)]
-        (assoc win
-               :streams (apply dissoc streams1 evict-ks)
-               :stream-order keep-order)))))
+   (let [ms (long (max 1 (long (or max-streams default-max-streams))))
+         mse (long (max 1 (long (or max-seen default-max-seen))))
+         ttl (when (some? ttl-ms) (long (max 0 (long ttl-ms))))]
+     {:gap-window (long (max 1 (long (or gap-window default-gap-window))))
+      :accept-out-of-order? (boolean accept-out-of-order?)
+      :max-streams ms
+      :max-seen mse
+      :ttl-ms ttl
+      :streams (reg/create-registry {:max-entries ms :policy :fifo :name :window/streams})
+      :seen (reg/create-registry {:max-entries mse :ttl-ms ttl :policy :fifo :name :window/seen})})))
 
 (defn- prune-seen-window
   [seen-set floor]
@@ -70,7 +53,7 @@
   [win stream-key seq-n]
   (let [gap (long (:gap-window win))
         ooo? (boolean (:accept-out-of-order? win))
-        cur (get-in win [:streams stream-key])
+        cur (reg/get-entry (:streams win) stream-key)
         prev-hwm (long (or (:hwm cur) 0))
         prev-seen (or (:seen cur) #{})]
     (cond
@@ -98,12 +81,11 @@
                   next-seen (if ooo?
                               (conj (prune-seen-window prev-seen floor) sq)
                               #{})
-                  entry {:hwm sq :seen next-seen}
-                  win' (touch-stream-order win stream-key entry)]
+                  [streams' ev-fx] (reg/put (:streams win) stream-key {:hwm sq :seen next-seen} 0)]
               {:ok? true
-               :window win'
+               :window (assoc win :streams streams')
                :hwm sq
-               :effects []}))
+               :effects ev-fx}))
 
           (not ooo?)
           {:ok? false
@@ -112,7 +94,6 @@
            :error :window-seq-replay
            :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
-          ;; Out-of-order mode: sq <= prev-hwm
           (<= sq (- prev-hwm gap))
           {:ok? false
            :window win
@@ -131,54 +112,26 @@
            :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
           :else
-          (let [entry {:hwm prev-hwm :seen (conj prev-seen sq)}
-                win' (touch-stream-order win stream-key entry)]
+          (let [[streams' ev-fx] (reg/put (:streams win) stream-key {:hwm prev-hwm :seen (conj prev-seen sq)} 0)]
             {:ok? true
-             :window win'
+             :window (assoc win :streams streams')
              :hwm prev-hwm
-             :effects []}))))))
-
-(defn- prune-expired-ids
-  [win now-ms]
-  (let [ttl (:ttl-ms win)]
-    (if (nil? ttl)
-      [win 0]
-      (let [cutoff (- (long now-ms) (long ttl))
-            smap (:seen-map win)
-            sord (:seen-order win)
-            kept-order (filterv (fn [id]
-                                  (let [ts (get smap id)]
-                                    (and (some? ts) (>= (long ts) cutoff))))
-                                sord)
-            evicted (- (count sord) (count kept-order))]
-        (if (zero? evicted)
-          [win 0]
-          (let [kept-map (select-keys smap kept-order)]
-            [(assoc win :seen-map kept-map :seen-order kept-order) evicted]))))))
+             :effects ev-fx}))))))
 
 (defn check-and-record-id
-  "Checks and records `id` at explicit `now-ms` in `win`'s bounded FIFO/TTL seen-set.
-   Never exceeds `(:max-seen win)`. Rejects duplicates with `:window-duplicate-id`."
+  "Checks and records `id` at explicit `now-ms` in `win`'s bounded FIFO/TTL seen-set
+   backed by `bitecho.util.registry`. Rejects duplicates with `:window-duplicate-id`."
   [win id now-ms]
   (let [t (long (or now-ms 0))
-        [w1 ttl-evicted] (prune-expired-ids win t)
-        smap (:seen-map w1)]
-    (if (contains? smap id)
+        [s1 ttl-fx] (reg/prune-expired (:seen win) t)]
+    (if (reg/contains-key? s1 id)
       {:ok? false
-       :window w1
-       :evicted-count ttl-evicted
+       :window (assoc win :seen s1)
+       :evicted-count (count ttl-fx)
        :error :window-duplicate-id
-       :effects [(fx/diag-fx :window-duplicate-id {:id id})]}
-      (let [max-s (long (:max-seen w1))
-            sord (:seen-order w1)
-            need-evict (max 0 (- (inc (count sord)) max-s))
-            evict-ids (if (pos? need-evict) (subvec sord 0 need-evict) [])
-            base-order (if (pos? need-evict) (subvec sord need-evict) sord)
-            base-map (if (seq evict-ids) (apply dissoc smap evict-ids) smap)
-            w2 (assoc w1
-                      :seen-map (assoc base-map id t)
-                      :seen-order (conj base-order id))]
+       :effects (conj ttl-fx (fx/diag-fx :window-duplicate-id {:id id}))}
+      (let [[s2 put-fx] (reg/put s1 id t t)]
         {:ok? true
-         :window w2
-         :evicted-count (+ ttl-evicted need-evict)
-         :effects []}))))
+         :window (assoc win :seen s2)
+         :evicted-count (+ (count ttl-fx) (count put-fx))
+         :effects (into ttl-fx put-fx)}))))

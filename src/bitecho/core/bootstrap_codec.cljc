@@ -1,4 +1,4 @@
-(ns bitecho.shell.bootstrap-codec
+(ns bitecho.core.bootstrap-codec
   "BIP-059-S6-4: Leaf pure `.cljc` bootstrap descriptor parser (`bootstrap.txt` & `bootstrap.edn`)
    shared identically across JVM (`bitecho.shell.discovery`) and Node.js (`bitecho.node-main`).
    - §5.7 Acyclicity invariant: ZERO requires of `bitecho.rpc.*`, `bitecho.hub.*`,

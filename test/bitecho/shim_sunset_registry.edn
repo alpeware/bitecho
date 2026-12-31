@@ -1,0 +1,30 @@
+;; BIP-081 §4.8 Shim Sunset Registry.
+;; Every `legacy-*`, `*-compat*`, `*-dual-*`, or `v1-*` def/defn in `src/` MUST be
+;; registered here with `{:fn "ns/name" :introduced "BIP-NNN" :sunset-by "BIP-NNN"}`.
+;; Count only goes down; any unregistered or overdue shim fails CI.
+[{:fn "bitecho.config/rolling-upgrade-compatible?" :introduced "BIP-018" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.config/legacy-unbound-offer-hash-sunset" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.core.grant/legacy-grant" :introduced "BIP-059" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.core.grant/legacy-relaxation-key?" :introduced "BIP-059" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.crypto.principal/check-dual-identity-write" :introduced "BIP-061" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.crypto.principal/verify-dual-wire" :introduced "BIP-061" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.economy.cell-shadow/legacy-default-puzzle-cids" :introduced "BIP-059" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.governance.integrity/legacy-deprecated-channel" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.hub.dispatch/prepare-send-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
+ {:fn "bitecho.hub.dispatch/prepare-broadcast-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
+ {:fn "bitecho.hub.dispatch/commit-storage-put-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
+ {:fn "bitecho.hub.dispatch/commit-artifact-put-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
+ {:fn "bitecho.hub.dispatch/commit-pointer-replication-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
+ {:fn "bitecho.hub.identity/check-directory-suite-compatibility" :introduced "BIP-061" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.hub.persistence/legacy-v0238-state?" :introduced "BIP-040" :sunset-by "BIP-081-W5"}
+ {:fn "bitecho.hub.persistence/check-wire-format-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.hub.persistence/check-wire-version-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.kernel/legacy-sync-privkey-ops" :introduced "BIP-061" :sunset-by "BIP-081-W3"}
+ {:fn "bitecho.light-node.cli/legacy-verb-desugar-table" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.light-node.cli/legacy-verb-diagnostics" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.schema/legacy-cli-aliases" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.shell.http/dist-dual-response" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.shell.light-node-shared/legacy-http-upload-artifact!" :introduced "BIP-039" :sunset-by "BIP-081-W6"}
+ {:fn "bitecho.transport.rpc/legacy-http-sunset-releases" :introduced "BIP-039" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.transport.rpc/legacy-http-protocol-prefixes" :introduced "BIP-039" :sunset-by "BIP-081-W8"}
+ {:fn "bitecho.transport.rpc/legacy-http-route-allowed?" :introduced "BIP-039" :sunset-by "BIP-081-W8"}]

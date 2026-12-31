@@ -7,12 +7,12 @@
      `:handle-wire-payload`, `:init-light-state-fn`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
-            [bitecho.shell.bootstrap-codec :as boot-codec]
             [clojure.string :as str]))
 
 ;; -----------------------------------------------------------------------------

@@ -29,7 +29,10 @@
             [bitecho.homoiconic-compression-ratchet-test :as ratchet]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
+            [bitecho.shell.driver :as driver]
             [bitecho.shell.jvm :as jvm-shell]
+            [bitecho.shell.sim :as sim]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -57,12 +60,12 @@
    :max-mutable-cells 155
    :max-effect-executors-broad 7
    :max-legacy-effect-shapes 18
-   :max-fx-op-pairs 131
+   :max-fx-op-pairs 130
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 239
    :max-re-export-aliases 26
-   :max-diag-writes 512
+   :max-diag-writes 503
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -85,17 +88,33 @@
    :max-unhandled-emitted-fx-ops 0
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
-   :max-core-shell-requires 1
+   :max-core-shell-requires 0
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
-   :max-core-io-calls 744
+   :max-core-io-calls 747
    :min-type-table-field-readers 6
-   :max-admission-stacks 7
+   :max-admission-stacks 4
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 5
    :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
-   :max-unregistered-verb-calls 0})
+   :max-unregistered-verb-calls 0
+   ;; BIP-081 W1 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 265271
+   :max-fx-host-families 9
+   :max-fx-ops-per-family 29
+   :max-registered-topics 10
+   :max-host-control-non-host-ops 10
+   :max-shim-registry-count 26
+   :max-unregistered-shims 0
+   :max-overdue-shims 0
+   :max-bespoke-admission-impls 5
+   :min-reachable-callers-admit 16
+   :min-reachable-callers-authorized 2
+   :min-reachable-callers-verify-threshold 22
+   :min-reachable-callers-prove 96
+   :min-reachable-callers-correlate 3
+   :min-reachable-callers-registry 25})
 
 (def ^:private v3-metric-specs
   "Flat 4-tuples `[metric-key ceil-key op target-val]` driving targets, CI assertions & distance-to-target."
@@ -138,7 +157,23 @@
    :record-table-instances-count :max-record-table-instances :<= 1
    :unverified-order-calls-count :max-unverified-order-calls :<= 0
    :distinct-domain-tags-count :max-distinct-domain-tags :<= 60
-   :unregistered-verb-calls-count :max-unregistered-verb-calls :<= 0])
+   :unregistered-verb-calls-count :max-unregistered-verb-calls :<= 0
+   ;; BIP-081 W1 Ratchet v3.2 (§4.2, §4.4, §4.6, §4.7, §4.8, §4.9)
+   :relocation-neutral-p4-sexprs :max-relocation-neutral-p4-sexprs :<= 35000
+   :fx-host-family-count :max-fx-host-families :<= 9
+   :fx-max-ops-per-family :max-fx-ops-per-family :<= 5
+   :registered-topics-count :max-registered-topics :<= 30
+   :host-control-non-host-ops-count :max-host-control-non-host-ops :<= 0
+   :shim-registry-count :max-shim-registry-count :<= 0
+   :unregistered-shims-count :max-unregistered-shims :<= 0
+   :overdue-shims-count :max-overdue-shims :<= 0
+   :bespoke-admission-impls-count :max-bespoke-admission-impls :<= 0
+   :reachable-callers-admit :min-reachable-callers-admit :>= 1
+   :reachable-callers-authorized :min-reachable-callers-authorized :>= 1
+   :reachable-callers-verify-threshold :min-reachable-callers-verify-threshold :>= 1
+   :reachable-callers-prove :min-reachable-callers-prove :>= 1
+   :reachable-callers-correlate :min-reachable-callers-correlate :>= 1
+   :reachable-callers-registry :min-reachable-callers-registry :>= 1])
 
 (def ratchets-v3-targets
   "BIP-073 explicit target trajectory for every Ratchet v3 / v3.1 metric."
@@ -161,41 +196,87 @@
      :remaining-count (- (count rows) at-cnt)
      :gaps (vec (remove :at-target? rows))}))
 
-(def ^:private bip-or-inc-re #"(?:BIP-\d+|INC-\d{4}-\d{2}-\d{2})")
+(def ^:private bip-or-inc-re #"(?:BIP-\d+(?:-W\d+)?|INC-\d{4}-\d{2}-\d{2})")
+
+(def ^:const current-bip-wave
+  "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
+  "BIP-081-W1")
+
+(defn parse-bip-wave
+  "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
+  [s]
+  (when (string? s)
+    (when-let [[_ b w] (re-find #"BIP-(\d+)(?:-W(\d+))?" s)]
+      [(Long/parseLong b) (if w (Long/parseLong w) 0)])))
+
+(defn bip-expired?
+  "Returns true iff `expires-bip` is at or before `curr-bip` (or unparseable)."
+  [expires-bip curr-bip]
+  (let [e (parse-bip-wave expires-bip)
+        c (parse-bip-wave curr-bip)]
+    (if (and e c)
+      (<= (compare e c) 0)
+      true)))
 
 (defn- valid-exception-entry?
-  [ex prev-v curr-v]
-  (and (map? ex)
-       (number? (:from ex)) (number? (:to ex))
-       (== prev-v (:from ex)) (== curr-v (:to ex))
-       (string? (:reason ex))
-       (not (str/blank? (:reason ex)))
-       (boolean (or (and (string? (:bip ex)) (re-find bip-or-inc-re (:bip ex)))
-                    (re-find bip-or-inc-re (:reason ex))))))
+  ([ex prev-v curr-v]
+   (valid-exception-entry? ex prev-v curr-v current-bip-wave))
+  ([ex prev-v curr-v curr-bip]
+   (and (map? ex)
+        (number? (:from ex)) (number? (:to ex))
+        (== prev-v (:from ex)) (== curr-v (:to ex))
+        (string? (:reason ex))
+        (not (str/blank? (:reason ex)))
+        (boolean (or (and (string? (:bip ex)) (re-find bip-or-inc-re (:bip ex)))
+                     (re-find bip-or-inc-re (:reason ex))))
+        (string? (:expires-bip ex))
+        (boolean (re-find bip-or-inc-re (:expires-bip ex)))
+        (not (bip-expired? (:expires-bip ex) curr-bip)))))
+
+(defn find-expired-exceptions
+  "BIP-081 §4.3: Returns all entries in `exceptions` (across `:v2` and `:v3`) whose
+   `:expires-bip` is missing, malformed, or expired relative to `curr-bip`."
+  ([exceptions] (find-expired-exceptions exceptions current-bip-wave))
+  ([exceptions curr-bip]
+   (vec
+    (for [bucket [:v2 :v3]
+          [k ex] (sort-by key (get exceptions bucket))
+          :when (or (not (map? ex))
+                    (not (string? (:expires-bip ex)))
+                    (bip-expired? (:expires-bip ex) curr-bip))]
+      {:bucket bucket :metric k :expires-bip (:expires-bip ex)}))))
 
 (defn verify-ceiling-monotonicity
-  "BIP-073/076: Pure monotonicity verifier comparing `prev-ceilings` vs `curr-ceilings`.
+  "BIP-073/076/081 §4.3: Pure monotonicity verifier comparing `prev-ceilings` vs `curr-ceilings`.
    Returns a vector of violation maps for any `:max-*` increase or `:min-*` decrease
-   lacking an exact `:from`->`:to` pinned, BIP/INC-cited justification in `exceptions`."
-  [prev-ceilings curr-ceilings exceptions]
-  (let [ex-map (if (map? exceptions) exceptions {})]
-    (vec
-     (for [[k prev-v] (sort-by key prev-ceilings)
-           :let [curr-v (get curr-ceilings k)
-                 kn (name k)]
-           :when (and (number? prev-v) (number? curr-v)
-                      (or (and (str/starts-with? kn "max-") (> curr-v prev-v))
-                          (and (str/starts-with? kn "min-") (< curr-v prev-v))))
-           :let [ex (get ex-map k)]
-           :when (not (valid-exception-entry? ex prev-v curr-v))]
-       {:metric k :prev prev-v :curr curr-v :exception ex}))))
+   lacking an exact `:from`->`:to` pinned, non-expired, BIP/INC-cited justification in `exceptions`."
+  ([prev-ceilings curr-ceilings exceptions]
+   (verify-ceiling-monotonicity prev-ceilings curr-ceilings exceptions current-bip-wave))
+  ([prev-ceilings curr-ceilings exceptions curr-bip]
+   (let [ex-map (if (map? exceptions) exceptions {})]
+     (vec
+      (for [[k prev-v] (sort-by key prev-ceilings)
+            :let [curr-v (get curr-ceilings k)
+                  kn (name k)]
+            :when (and (number? prev-v) (number? curr-v)
+                       (or (and (str/starts-with? kn "max-") (> curr-v prev-v))
+                           (and (str/starts-with? kn "min-") (< curr-v prev-v))))
+            :let [ex (get ex-map k)]
+            :when (not (valid-exception-entry? ex prev-v curr-v curr-bip))]
+        {:metric k :prev prev-v :curr curr-v :exception ex})))))
 
 (defn- resolve-monotonicity-base-ref
   []
   (try
-    (let [mb (str/trim (:out (sh/sh "git" "merge-base" "HEAD" "main")))
-          hd (str/trim (:out (sh/sh "git" "rev-parse" "HEAD")))]
-      (if (and (not (str/blank? mb)) (not= mb hd)) mb "HEAD~1"))
+    (let [hd (str/trim (:out (sh/sh "git" "rev-parse" "HEAD")))
+          dirty? (not (str/blank? (:out (sh/sh "git" "status" "--porcelain"))))
+          mb-origin (let [{:keys [exit out]} (sh/sh "git" "merge-base" "HEAD" "origin/main")]
+                      (when (zero? exit) (str/trim out)))
+          mb-main (let [{:keys [exit out]} (sh/sh "git" "merge-base" "HEAD" "main")]
+                    (when (zero? exit) (str/trim out)))
+          mb (or (when (and (not (str/blank? mb-origin)) (or dirty? (not= mb-origin hd))) mb-origin)
+                 (when (and (not (str/blank? mb-main)) (or dirty? (not= mb-main hd))) mb-main))]
+      (or mb "HEAD~1"))
     (catch Throwable _ "HEAD~1")))
 
 (defn load-ratchet-exceptions
@@ -1363,10 +1444,9 @@
       (vec (sort @hits)))))
 
 (def ^:private pre-existing-core-shell-requires
-  "Audited pre-existing non-shell -> bitecho.shell.* requires on main (BIP-080C1 burned
-   browser_cli.cljc -> shell.browser, leaving only hub/federation.cljc -> shell.bootstrap-codec).
-   Zero NEW core->shell requires are permitted."
-  #{["src/bitecho/hub/federation.cljc" 'bitecho.shell.bootstrap-codec]})
+  "BIP-081 W1 CC-5.3: Moved shell/bootstrap-codec -> core/bootstrap-codec, driving
+   core->shell requires to 0 (AT TARGET). Zero core->shell requires are permitted."
+  #{})
 
 (defn collect-core-shell-requires
   "BIP-069 Wave 2B: Pure static AST/require scanner flagging any `bitecho.shell.*`
@@ -1377,6 +1457,185 @@
     (vec (sort (for [sym (second (ratchet/extract-ns-requires forms))
                      :when (str/starts-with? (name sym) "bitecho.shell.")]
                  [path sym])))))
+
+;; =============================================================================
+;; BIP-081 §4 Ratchet v3.2 Pure Scanners
+;; =============================================================================
+
+(def ^:private shim-name-re #"^(?:legacy-|.*-compat.*|.*-dual-.*|v1-)")
+(def ^:private bespoke-admit-re #"(?:^|-)admit(?:-|$)")
+
+(def ^:private v32-target-entrypoints
+  {:browser ['bitecho.browser-main]
+   :node-light ['bitecho.node-main]
+   :jvm-light ['bitecho.shell.light-node]
+   :node-full ['bitecho.full-node-main]
+   :jvm-full ['bitecho.shell.infra 'bitecho.shell.http 'bitecho.shell.mesh]})
+
+(def ^:private v32-all-prod-entrypoints
+  ['bitecho.browser-main 'bitecho.node-main 'bitecho.full-node-main
+   'bitecho.shell.light-node 'bitecho.shell.infra 'bitecho.shell.http
+   'bitecho.shell.mesh 'bitecho.main])
+
+(def ^:private v32-tracked-primitives
+  {:admit {:ns-set #{'bitecho.rpc.pipeline 'bitecho.rpc.envelope-v2 'bitecho.cap.witness 'bitecho.crypto.subnet-broadcast}
+           :names #{"admit" "admit-call" "admit-wire-frame" "admit-witness-pointer" "admit-keybox-fetch"}}
+   :authorized? {:ns-set #{'bitecho.core.grant} :names #{"authorized?"}}
+   :verify-threshold {:ns-set #{'bitecho.crypto.principal} :names #{"verify-threshold"}}
+   :prove {:ns-set #{'bitecho.crypto.principal} :names #{"prove"}}
+   :correlate {:ns-set #{'bitecho.rpc.correlate} :names :any}
+   :registry {:ns-set #{'bitecho.util.registry} :names :any}})
+
+(defn file-has-host-interop-or-handles?
+  "BIP-081 §4.2: True iff `forms` contains host interop or host-handle/cell construction."
+  [forms]
+  (let [found (volatile! false)]
+    (walk-code
+     forms
+     (fn [f]
+       (when-not @found
+         (cond
+           (symbol? f)
+           (let [ns-s (namespace f) nm (name f)]
+             (when (or (= ns-s "js")
+                       (and ns-s (or (str/starts-with? ns-s "java.")
+                                     (str/starts-with? ns-s "javax.")
+                                     (= ns-s "System") (= ns-s "Thread") (= ns-s "Files")))
+                       (str/starts-with? nm ".")
+                       (str/ends-with? nm ".")
+                       (#{"atom" "volatile!" "make-io-cell" "make-atom-cursor" "root-path-cursor"} nm))
+               (vreset! found true)))
+
+           (and (seq? f) (= 'new (first f)))
+           (vreset! found true)))))
+    @found))
+
+(defn scan-shim-defs
+  "BIP-081 §4.8: Returns sorted vector of `\"ns/name\"` strings for every def/defn/defn-
+   matching `legacy-*`, `*-compat*`, `*-dual-*`, or `v1-*`."
+  [ns-sym forms]
+  (if-not ns-sym
+    []
+    (->> forms
+         (keep (fn [f]
+                 (when (and (seq? f) (#{'def 'defn 'defn-} (first f)) (symbol? (second f)))
+                   (let [nm (name (second f))]
+                     (when (re-find shim-name-re nm)
+                       (str (name ns-sym) "/" nm))))))
+         sort vec)))
+
+(defn load-shim-sunset-registry
+  "Reads `test/bitecho/shim_sunset_registry.edn` without `slurp`."
+  []
+  (let [f (io/file "test/bitecho/shim_sunset_registry.edn")]
+    (if (.exists f)
+      (with-open [r (java.io.PushbackReader. (io/reader f))]
+        (edn/read r))
+      [])))
+
+(defn audit-shim-sunset-registry
+  "BIP-081 §4.8: Pure verifier returning `{:registered-count :unregistered :overdue}`."
+  ([actual-shims registry] (audit-shim-sunset-registry actual-shims registry current-bip-wave))
+  ([actual-shims registry curr-bip]
+   (let [by-fn (into {} (map (fn [e] [(:fn e) e])) registry)
+         actual-set (set actual-shims)
+         unregistered (vec (sort (remove #(contains? by-fn %) actual-set)))
+         overdue (vec (sort (for [fn-id actual-set
+                                  :let [e (get by-fn fn-id)]
+                                  :when (and e (bip-expired? (:sunset-by e) curr-bip))]
+                              fn-id)))]
+     {:registered-count (count actual-set)
+      :unregistered unregistered
+      :overdue overdue})))
+
+(defn scan-bespoke-admission-impls
+  "BIP-081 §4.9: Returns sorted vector of `\"ns/name\"` for bespoke admission defn/defn-s
+   outside a canonical `admit` combinator namespace."
+  [ns-sym forms]
+  (if (or (nil? ns-sym) (= 'bitecho.core.admit ns-sym))
+    []
+    (->> forms
+         (keep (fn [f]
+                 (when (and (seq? f) (#{'defn 'defn-} (first f)) (symbol? (second f)))
+                   (let [nm (name (second f))]
+                     (when (re-find bespoke-admit-re nm)
+                       (str (name ns-sym) "/" nm))))))
+         sort vec)))
+
+(defn scan-registered-topics
+  "BIP-081 §4.6: Collects distinct keyword values used under `:topic` or `:channel` in `forms`."
+  [forms]
+  (let [topics (volatile! #{})]
+    (walk-code
+     forms
+     (fn [f]
+       (when (map? f)
+         (doseq [k [:topic :channel]
+                 :let [v (get f k)]
+                 :when (keyword? v)]
+           (vswap! topics conj v)))))
+    @topics))
+
+(defn scan-host-control-non-host-ops
+  "BIP-081 §4.7: Counts `ishell-host!` dispatch entries in `driver.cljc` whose op is not
+   exclusively a `:fx/host` op in `fx-op-pairs`."
+  [driver-forms fx-op-pairs]
+  (let [host-ops (set (for [[ft op] fx-op-pairs :when (= :fx/host ft)] op))
+        bound-ops (volatile! #{})]
+    (walk-code
+     driver-forms
+     (fn [f]
+       (when (and (seq? f) (= 'def (first f)) (= 'canonical-op-handlers (second f)))
+         (let [m (last f)]
+           (when (map? m)
+             (doseq [[op h] m
+                     :when (and (keyword? op) (= 'ishell-host! h))]
+               (vswap! bound-ops conj op)))))))
+    (vec (sort (remove host-ops @bound-ops)))))
+
+(defn scan-reachable-primitive-callers
+  "BIP-081 §4.4: Counts consumed call sites of `v32-tracked-primitives` inside
+   production namespaces reachable from entrypoints along non-flag-gated paths."
+  [parsed-files reachable-nses]
+  (let [init (into {} (map (fn [k] [k 0])) (keys v32-tracked-primitives))]
+    (reduce
+     (fn [acc [_path forms]]
+       (let [[ns-sym aliases] (extract-ns-aliases forms)]
+         (if-not (contains? reachable-nses ns-sym)
+           acc
+           (let [counts (volatile! acc)]
+             (letfn [(walk-consumed [f discarded?]
+                       (cond
+                         (and (seq? f) (= 'when (first f)) (false? (second f))) nil
+                         (and (seq? f) (#{'do 'when 'when-not 'when-let 'if-let} (first f)))
+                         (let [body (rest f) n (count body)]
+                           (doseq [[i sub] (map-indexed vector body)]
+                             (walk-consumed sub (or discarded? (< i (dec n))))))
+                         (and (seq? f) (= 'let (first f)) (vector? (second f)))
+                         (do
+                           (doseq [sub (second f)] (walk-consumed sub false))
+                           (let [body (drop 2 f) n (count body)]
+                             (doseq [[i sub] (map-indexed vector body)]
+                               (walk-consumed sub (or discarded? (< i (dec n)))))))
+                         (seq? f)
+                         (let [hd (first f)]
+                           (when (and (not discarded?) (symbol? hd) (namespace hd))
+                             (let [al-ns (get aliases (namespace hd))
+                                   nm (name hd)]
+                               (doseq [[pk {:keys [ns-set names]}] v32-tracked-primitives
+                                       :when (and (contains? ns-set al-ns)
+                                                  (not (contains? ns-set ns-sym))
+                                                  (or (= :any names) (contains? names nm)))]
+                                 (vswap! counts update pk inc))))
+                           (doseq [sub (rest f)] (walk-consumed sub false)))
+                         (vector? f) (doseq [sub f] (walk-consumed sub false))
+                         (map? f) (doseq [[k v] f] (walk-consumed k false) (walk-consumed v false))
+                         (set? f) (doseq [sub f] (walk-consumed sub false))
+                         (reader-conditional? f) (doseq [sub (:form f)] (walk-consumed sub discarded?))))]
+               (doseq [top forms] (walk-consumed top false)))
+             @counts))))
+     init
+     parsed-files)))
 
 ;; =============================================================================
 ;; Full Ratchet v3 Snapshot Aggregator
@@ -1473,6 +1732,51 @@
          unver-orders (cat-sort :unverified-order-calls)
          domain-tags (reduce into #{} (map :distinct-domain-tags file-metrics))
          unreg-verbs (cat-sort :unregistered-verb-calls)
+         ;; BIP-081 §4.2, §4.4, §4.6, §4.7, §4.8, §4.9 Ratchet v3.2 metrics
+         src-parsed (filter (fn [[p _]] (str/starts-with? p "src/")) parsed-files)
+         ns-meta (mapv (fn [[p fs]]
+                         (let [[ns-sym reqs] (ratchet/extract-ns-requires fs)]
+                           {:path p :ns-sym ns-sym :requires reqs
+                            :sexprs (reduce + 0 (map ratchet/count-compound fs))
+                            :host-interop? (file-has-host-interop-or-handles? fs)}))
+                       src-parsed)
+         known-nses (set (keep :ns-sym ns-meta))
+         ns-graph (into {} (keep (fn [{:keys [ns-sym requires]}]
+                                   (when ns-sym [ns-sym (set (filter known-nses requires))])))
+                        ns-meta)
+         ns->info (into {} (keep (fn [m] (when (:ns-sym m) [(:ns-sym m) m]))) ns-meta)
+         p4-by-target (into {}
+                            (map (fn [[tk eps]]
+                                   (let [rset (reduce into #{} (map #(ratchet/reachable-namespaces ns-graph %) eps))
+                                         shell-nses (filter #(and (contains? rset %) (:host-interop? (get ns->info %))) rset)]
+                                     [tk (reduce + 0 (map #(:sexprs (get ns->info %)) shell-nses))])))
+                            v32-target-entrypoints)
+         p4-union-nses (reduce into #{}
+                               (for [[_ eps] v32-target-entrypoints
+                                     ep eps
+                                     ns-s (ratchet/reachable-namespaces ns-graph ep)
+                                     :when (:host-interop? (get ns->info ns-s))]
+                                 [ns-s]))
+         p4-union-sexprs (reduce + 0 (map #(:sexprs (get ns->info %)) p4-union-nses))
+         all-reach-prod (reduce into #{} (map #(ratchet/reachable-namespaces ns-graph %) v32-all-prod-entrypoints))
+         reach-prim-callers (scan-reachable-primitive-callers src-parsed all-reach-prod)
+         fx-host-fams (count (disj (set (keys schema/effect-registry)) :fx/diagnose))
+         fx-ops-by-fam (reduce (fn [m [ft op]]
+                                 (if (and ft (not= :fx/diagnose ft) (some? op))
+                                   (update m ft (fnil conj #{}) op)
+                                   m))
+                               {} fx-op-pairs)
+         fx-max-ops (if (seq fx-ops-by-fam) (apply max (map count (vals fx-ops-by-fam))) 0)
+         reg-topics (reduce into #{} (map (fn [[_ fs]] (scan-registered-topics fs)) src-parsed))
+         driver-forms (some (fn [[p fs]] (when (= p "src/bitecho/shell/driver.cljc") fs)) src-parsed)
+         hc-non-host (if driver-forms (scan-host-control-non-host-ops driver-forms fx-op-pairs) [])
+         actual-shims (->> src-parsed
+                           (mapcat (fn [[_ fs]] (scan-shim-defs (first (ratchet/extract-ns-requires fs)) fs)))
+                           sort vec)
+         shim-audit (audit-shim-sunset-registry actual-shims (load-shim-sunset-registry))
+         bespoke-admits (->> src-parsed
+                             (mapcat (fn [[_ fs]] (scan-bespoke-admission-impls (first (ratchet/extract-ns-requires fs)) fs)))
+                             sort vec)
          base {:primitive-prod-callers prim-callers
                :zero-caller-primitives zero-prims
                :mutable-cells (:total mut-breakdown 0)
@@ -1522,7 +1826,30 @@
                :record-table-instances rt-insts
                :unverified-order-calls unver-orders
                :distinct-domain-tags (vec (sort domain-tags))
-               :unregistered-verb-calls unreg-verbs}]
+               :unregistered-verb-calls unreg-verbs
+               ;; BIP-081 §4 Ratchet v3.2
+               :relocation-neutral-p4-sexprs p4-union-sexprs
+               :relocation-neutral-p4-by-target p4-by-target
+               :fx-host-family-count fx-host-fams
+               :fx-max-ops-per-family fx-max-ops
+               :registered-topics (vec (sort reg-topics))
+               :registered-topics-count (count reg-topics)
+               :host-control-non-host-ops hc-non-host
+               :host-control-non-host-ops-count (count hc-non-host)
+               :shim-registry-count (:registered-count shim-audit)
+               :unregistered-shims (:unregistered shim-audit)
+               :unregistered-shims-count (count (:unregistered shim-audit))
+               :overdue-shims (:overdue shim-audit)
+               :overdue-shims-count (count (:overdue shim-audit))
+               :bespoke-admission-impls bespoke-admits
+               :bespoke-admission-impls-count (count bespoke-admits)
+               :reachable-primitive-callers reach-prim-callers
+               :reachable-callers-admit (:admit reach-prim-callers 0)
+               :reachable-callers-authorized (:authorized? reach-prim-callers 0)
+               :reachable-callers-verify-threshold (:verify-threshold reach-prim-callers 0)
+               :reachable-callers-prove (:prove reach-prim-callers 0)
+               :reachable-callers-correlate (:correlate reach-prim-callers 0)
+               :reachable-callers-registry (:registry reach-prim-callers 0)}]
      (into base
            (map (fn [k] [(keyword (str (name k) "-count")) (count (get base k))]))
            [:zero-caller-primitives :effect-executors-broad :kernel-clock-rng :dup-names-ge2
@@ -1747,23 +2074,25 @@
                        (empty? (scan core-path "(ns bitecho.demo (:require [bitecho.schema :as schema]))"))
                        (every? #(empty? (scan shell-path %)) (take 3 srcs))))))
 
-(defspec ^{:fast true :doc "BIP-073/076: Ceiling monotonicity guard rejects un-cited bumps, blank reasons, missing BIP/INC IDs, and reused/mismatched :from/:to exceptions."}
+(defspec ^{:fast true :doc "BIP-073/076/081 §4.3: Ceiling monotonicity guard rejects un-cited bumps, blank reasons, missing/expired :expires-bip, and reused/mismatched :from/:to exceptions."}
   prop-ceiling-monotonicity-rejects-uncited-bumps 40
   (prop/for-all [k (gen/elements [:max-mutable-cells :max-core-io-calls :max-dup-names-ge2])
                  base (gen/choose 1 100)
                  bump (gen/choose 1 20)]
                 (let [prev {k base :min-type-table-field-readers 3}
                       bumped {k (+ base bump) :min-type-table-field-readers 3}
-                      cnt #(count (verify-ceiling-monotonicity prev %1 %2))]
-                  (= [1 1 1 1 1 1 1 0 0]
+                      cnt #(count (verify-ceiling-monotonicity prev %1 %2 "BIP-081-W1"))]
+                  (= [1 1 1 1 1 1 1 1 1 0 0]
                      [(cnt bumped {})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-073" :reason "   "}})
-                      (cnt bumped {k {:from base :to (+ base bump) :reason "no ticket id"}})
-                      (cnt bumped {k {:bip "BIP-073" :reason "missing from/to"}})
-                      (cnt bumped {k {:from (dec base) :to (+ base bump) :bip "BIP-073" :reason "reused wrong from"}})
-                      (cnt bumped {k {:from base :to (+ base bump 1) :bip "BIP-073" :reason "reused wrong to"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "   "}})
+                      (cnt bumped {k {:from base :to (+ base bump) :expires-bip "BIP-081-W2" :reason "no ticket id"}})
+                      (cnt bumped {k {:bip "BIP-081" :expires-bip "BIP-081-W2" :reason "missing from/to"}})
+                      (cnt bumped {k {:from (dec base) :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong from"}})
+                      (cnt bumped {k {:from base :to (+ base bump 1) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "reused wrong to"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :reason "missing expires-bip"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W1" :reason "expired entry"}})
                       (cnt {k base :min-type-table-field-readers 2} {})
-                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-073" :reason "Truthful re-baseline"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-081" :expires-bip "BIP-081-W2" :reason "Truthful re-baseline"}})
                       (cnt {k (dec base) :min-type-table-field-readers 4} {})]))))
 
 (defspec ^{:fast true :doc "BIP-073: Behavioral reachability rejects discarded (env2/advance-hop ...) calls and surfaces duplicate create-runtime roots."}
@@ -1841,6 +2170,56 @@
                   (or (not= before @(:state-atom sh))
                       (seq @enq)))))
 
+(defspec ^{:fast true
+           :doc "BIP-081 §4.5: Execution-level effect coverage — every registered (:fx/type, :op) in schema/effect-registry & driver/canonical-op-handlers either executes observably or emits a counted :fx/diagnose across JvmShell and SimShell (:jvm/:node/:browser profiles), and transport-rpc :transmit-rpc produces 0 :unknown-effect-type diagnostics (Prism 417)."}
+  prop-bip081-w1-execution-level-effect-coverage 60
+  (prop/for-all [op (gen/elements (vec (sort (keys driver/canonical-op-handlers))))
+                 ft (gen/elements (vec (sort (keys schema/effect-registry))))
+                 profile (gen/elements [:jvm-real :jvm :node :browser])]
+                (let [sh (if (= :jvm-real profile)
+                           (jvm-shell/create-jvm-shell {:allow-memory-only? true})
+                           (sim/create-sim-shell {:profile profile :allow-memory-only? true}))
+                      before @(:state-atom sh)
+                      enq (atom [])
+                      eff {:fx/type ft :op op :gen 1 :seq 1 :durable {:epoch 1}
+                           :cid "c1" :url "https://ns1.bitecho.org/statusz"
+                           :peer "p1" :bytes (byte-array [1]) :id "t1" :ms 10 :req-id "r1" :code :cov-test}
+                      _ (driver/dispatch-canonical-op! sh eff #(swap! enq into %))
+                      ;; Prism 417 regression guard: reduce-rpc-client :send-req -> :transmit-rpc
+                      [_ rpc-fx] (transport-rpc/reduce-rpc-client
+                                  nil {:type :send-req :req-id "r-prism-417" :op :ping :route :http :now-ms 1000 :timeout-ms 5000})
+                      rpc-diags (atom [])
+                      rpc-res (driver/exec-effects! rpc-fx {:transmit-rpc (fn [_] nil)}
+                                                    {:on-diagnose! #(swap! rpc-diags conj %)})]
+                  (and (or (not= before @(:state-atom sh))
+                           (seq @enq))
+                       (zero? (:unknown rpc-res))
+                       (not (some #(= :unknown-effect-type (:reason %)) @rpc-diags))))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 §4.2/§4.8/§4.9: Relocation-neutral P4 host-interop scanner, shim sunset registry audit, and bespoke-admission scanner trip on seeded violations."}
+  prop-bip081-w1-ratchet-v32-scanners-anti-gaming 40
+  (prop/for-all [nm (gen/elements ["foo" "bar" "baz"])]
+                (let [p #(e/parse-string-all % ratchet/parse-opts)
+                      shim-fn (str "legacy-" nm)
+                      admit-fn (str "admit-" nm)
+                      shim-forms (p (str "(ns bitecho.demo)\n(defn " shim-fn " [x] x)"))
+                      admit-forms (p (str "(ns bitecho.demo)\n(defn " admit-fn " [s r] [s true []])"))
+                      sh-hits (scan-shim-defs 'bitecho.demo shim-forms)
+                      ad-hits (scan-bespoke-admission-impls 'bitecho.demo admit-forms)
+                      unreg (audit-shim-sunset-registry sh-hits [] "BIP-081-W1")
+                      overdue (audit-shim-sunset-registry sh-hits [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W1"}] "BIP-081-W1")
+                      ok-reg (audit-shim-sunset-registry sh-hits [{:fn (first sh-hits) :introduced "BIP-060" :sunset-by "BIP-081-W4"}] "BIP-081-W1")]
+                  (and (true? (file-has-host-interop-or-handles? (p "(defn f [] (js/Date.now))")))
+                       (true? (file-has-host-interop-or-handles? (p "(defn f [] (atom {}))")))
+                       (false? (file-has-host-interop-or-handles? (p "(defn f [x] (+ x 1))")))
+                       (= [(str "bitecho.demo/" shim-fn)] sh-hits)
+                       (= [(str "bitecho.demo/" admit-fn)] ad-hits)
+                       (= 1 (count (:unregistered unreg)))
+                       (= 1 (count (:overdue overdue)))
+                       (empty? (:unregistered ok-reg))
+                       (empty? (:overdue ok-reg))))))
+
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 / v3.1 Architectural Invariants)
 ;; =============================================================================
@@ -1867,14 +2246,29 @@
                     ok? (if (= op :>=) (>= v ceil) (<= v ceil))]]
         (is ok? (str mk " (" v ") violated " ck " (" ceil ")"))))
 
-    (testing "BIP-073/076 Ceiling monotonicity guard against merge-base/HEAD~1 (v2 & v3)"
+    (testing "BIP-073/076/081 §4.3 Ceiling monotonicity & expiring exceptions guard against merge-base (v2 & v3)"
       (let [exs (load-ratchet-exceptions)
             base-ref (resolve-monotonicity-base-ref)]
+        (is (empty? (find-expired-exceptions exs))
+            (str "Expired/malformed entries in ratchet_exceptions.edn: " (pr-str (find-expired-exceptions exs))))
         (doseq [[p s cur ex] [["test/bitecho/homoiconic_compression_ratchet_test.clj" 'ratchets ratchet/ratchets (:v2 exs)]
                               ["test/bitecho/architecture_invariants_test.clj" 'ratchets-v3 ratchets-v3 (:v3 exs)]]
                 :let [prev (extract-def-map-from-git base-ref p s)]
                 :when prev]
-          (is (empty? (verify-ceiling-monotonicity prev cur ex)) (str "Uncited bump vs " base-ref ": " s)))))
+          (is (empty? (verify-ceiling-monotonicity prev cur ex)) (str "Uncited bump vs " base-ref ": " s)))
+        ;; BIP-081 §4.1: Wave deletion manifest Δtotal-sexprs floor vs merge-base
+        (let [manifest (ratchet/load-wave-manifest)
+              prev-v2 (extract-def-map-from-git base-ref "test/bitecho/homoiconic_compression_ratchet_test.clj" 'ratchets)
+              base-sexprs (:max-total-sexprs prev-v2)
+              curr-sexprs (:total-sexprs (ratchet/compute-ratchet-metrics))]
+          (when (and (number? base-sexprs) (number? (:min-delta-total-sexprs manifest)))
+            (let [delta (- curr-sexprs base-sexprs)]
+              (println "BIP-081 WAVE MANIFEST DELTA:"
+                       (pr-str {:wave (:wave manifest) :base-ref base-ref
+                                :base-total-sexprs base-sexprs :curr-total-sexprs curr-sexprs
+                                :delta-total-sexprs delta :floor (:min-delta-total-sexprs manifest)}))
+              (is (<= delta (:min-delta-total-sexprs manifest))
+                  (str "Δtotal-sexprs (" delta ") exceeded manifest floor (" (:min-delta-total-sexprs manifest) ")")))))))
 
     (testing "BIP-076 §5 Primitive caller floors, C1 runner inclusion & IShell family coverage"
       ;; Exact current floors: advance-hop=1, envelope-v2-msg-id=1, tree-v1-adapter=1, record->entity-envelope=1, transition-persist=2

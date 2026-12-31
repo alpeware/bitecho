@@ -2,6 +2,7 @@
   "Canonical domain test suite: JVM remediation, publishing, autosync/p2p ack, and artifact publishing integration scenarios."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.bootstrap-codec :as bootstrap-codec]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -22,7 +23,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
-            [bitecho.shell.bootstrap-codec :as bootstrap-codec]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]

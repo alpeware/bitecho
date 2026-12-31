@@ -1,12 +1,13 @@
 (ns bitecho.util.bucket
-  "BIP-059 Phase A Wave S1: Pure Sans-IO shared `Bucket` utility.
+  "BIP-059 Phase A Wave S1 / BIP-081 CC-4.1: Pure Sans-IO shared `Bucket` utility.
    Consolidates deterministic exact-integer token-bucket rate limiting (JVM/CLJS
    bit-identical via scaled milli-tokens, zero float drift) and concurrency-cap
-   lease tracking keyed by arbitrary tuples.
+   lease tracking on top of `bitecho.util.registry`.
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Strictly bounded memory: `<= max-keys`.
-   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5)."
-  (:require [bitecho.fx :as fx]))
+   - Zero silent drops: every rejection and eviction emits a counted `:fx/diagnose` (Rule 5)."
+  (:require [bitecho.fx :as fx]
+            [bitecho.util.registry :as reg]))
 
 (def ^:const max-safe-milli-tokens
   "Maximum safe integer token burst/cost so `tokens * 1000 <= Number.MAX_SAFE_INTEGER` (Axiom 2846 L1)."
@@ -29,43 +30,22 @@
   4)
 
 (defn init-buckets
-  "Initializes a pure `Bucket` rate-limit and concurrency-cap table.
+  "Initializes a pure `Bucket` rate-limit and concurrency-cap table backed by `bitecho.util.registry`.
    Memory bounds (Axiom 2846 L2): `:tokens` and `:leases` enforce separate `<= :max-keys`
-   ceilings (`<= max-keys` token keys and `<= max-keys` active lease keys).
-   Options:
-   - `:capacity` (default 60, clamped to `[1, max-safe-milli-tokens]`): maximum integer token burst per key.
-   - `:refill-per-sec` (default 1, clamped to `[0, max-safe-milli-tokens]`): integer tokens replenished per 1000ms.
-   - `:max-keys` (default 4096): hard cap on tracked rate-limit keys and distinct active lease keys.
-   - `:max-concurrency` (default 4): maximum active leases per key."
+   ceilings (`<= max-keys` token keys and `<= max-keys` active lease keys)."
   ([] (init-buckets {}))
   ([{:keys [capacity refill-per-sec max-keys max-concurrency]}]
    (let [cap-in (if (and (integer? capacity) (not (boolean? capacity))) capacity default-capacity)
          rate-in (if (and (integer? refill-per-sec) (not (boolean? refill-per-sec))) refill-per-sec default-refill-per-sec)
          mk-in (if (and (integer? max-keys) (not (boolean? max-keys))) max-keys default-max-keys)
-         mc-in (if (and (integer? max-concurrency) (not (boolean? max-concurrency))) max-concurrency default-max-concurrency)]
+         mc-in (if (and (integer? max-concurrency) (not (boolean? max-concurrency))) max-concurrency default-max-concurrency)
+         max-k (long (min max-safe-milli-tokens (max 1 mk-in)))]
      {:capacity (long (min max-safe-milli-tokens (max 1 cap-in)))
       :refill-per-sec (long (min max-safe-milli-tokens (max 0 rate-in)))
-      :max-keys (long (min max-safe-milli-tokens (max 1 mk-in)))
+      :max-keys max-k
       :max-concurrency (long (min max-safe-milli-tokens (max 1 mc-in)))
-      :tokens {}
-      :token-order []
-      :leases {}})))
-
-(defn- put-token-entry
-  [buckets k entry]
-  (let [toks (:tokens buckets)
-        exists? (contains? toks k)
-        order (if exists? (:token-order buckets) (conj (:token-order buckets) k))
-        toks1 (assoc toks k entry)
-        max-k (long (:max-keys buckets))]
-    (if (<= (count toks1) max-k)
-      (assoc buckets :tokens toks1 :token-order order)
-      (let [drop-n (- (count order) max-k)
-            evict-ks (subvec order 0 drop-n)
-            keep-order (subvec order drop-n)]
-        (assoc buckets
-               :tokens (apply dissoc toks1 evict-ks)
-               :token-order keep-order)))))
+      :tokens (reg/create-registry {:max-entries max-k :policy :fifo :name :bucket/tokens})
+      :leases (reg/create-registry {:max-entries max-k :policy :fifo :on-full :reject :name :bucket/leases})})))
 
 (defn consume-token
   "Attempts to consume integer `cost` tokens (default 1) for `bucket-key` at explicit `now-ms`.
@@ -79,7 +59,7 @@
          cap-milli (* cap 1000)
          rate (long (:refill-per-sec buckets))
          t (long (or now-ms 0))
-         cur (get-in buckets [:tokens bucket-key])
+         cur (reg/get-entry (:tokens buckets) bucket-key)
          last-ms (long (or (:last-ms cur) t))
          elapsed-ms (max 0 (- t last-ms))
          base-milli (long (if cur (:milli-tokens cur) cap-milli))
@@ -109,31 +89,31 @@
        :else
        (let [cost-milli (* (long cost) 1000)]
          (if (< refilled-milli cost-milli)
-           (let [b' (put-token-entry buckets bucket-key {:milli-tokens refilled-milli :last-ms next-ms})]
+           (let [[toks' ev-fx] (reg/put (:tokens buckets) bucket-key {:milli-tokens refilled-milli :last-ms next-ms} t)]
              {:ok? false
-              :buckets b'
+              :buckets (assoc buckets :tokens toks')
               :remaining-tokens (quot refilled-milli 1000)
               :error :bucket-rate-limited
-              :effects [(fx/diag-fx :bucket-rate-limited {:key bucket-key
-                                                          :cost (long cost)
-                                                          :remaining-tokens (quot refilled-milli 1000)})]})
+              :effects (conj ev-fx (fx/diag-fx :bucket-rate-limited {:key bucket-key
+                                                                     :cost (long cost)
+                                                                     :remaining-tokens (quot refilled-milli 1000)}))})
            (let [after-milli (- refilled-milli cost-milli)
-                 b' (put-token-entry buckets bucket-key {:milli-tokens after-milli :last-ms next-ms})]
+                 [toks' ev-fx] (reg/put (:tokens buckets) bucket-key {:milli-tokens after-milli :last-ms next-ms} t)]
              {:ok? true
-              :buckets b'
+              :buckets (assoc buckets :tokens toks')
               :remaining-tokens (quot after-milli 1000)
-              :effects []})))))))
+              :effects ev-fx})))))))
 
 (defn acquire-lease
   "Acquires a concurrency-cap lease `lease-id` under `bucket-key`, enforcing
-   `<= (:max-keys buckets)` distinct active lease keys and `active-count < (:max-concurrency buckets)`
-   while rejecting duplicate lease IDs."
+   `<= (:max-keys buckets)` distinct active lease keys via `bitecho.util.registry`
+   and `active-count < (:max-concurrency buckets)` while rejecting duplicate lease IDs."
   [buckets bucket-key lease-id]
   (let [max-c (long (:max-concurrency buckets))
         max-k (long (:max-keys buckets))
         leases (:leases buckets)
-        key-present? (contains? leases bucket-key)
-        active (or (get leases bucket-key) #{})]
+        key-present? (reg/contains-key? leases bucket-key)
+        active (or (reg/get-entry leases bucket-key) #{})]
     (cond
       (nil? lease-id)
       {:ok? false
@@ -142,14 +122,14 @@
        :error :bucket-invalid-lease-id
        :effects [(fx/diag-fx :bucket-invalid-lease-id {:key bucket-key})]}
 
-      (and (not key-present?) (>= (count leases) max-k))
+      (and (not key-present?) (>= (reg/entry-count leases) max-k))
       {:ok? false
        :buckets buckets
        :active-count 0
        :error :bucket-max-keys-exceeded
        :effects [(fx/diag-fx :bucket-max-keys-exceeded {:key bucket-key
                                                         :lease-id lease-id
-                                                        :active-keys (count leases)
+                                                        :active-keys (reg/entry-count leases)
                                                         :max-keys max-k})]}
 
       (contains? active lease-id)
@@ -170,17 +150,19 @@
                                                            :max-concurrency max-c})]}
 
       :else
-      (let [next-active (conj active lease-id)]
+      (let [next-active (conj active lease-id)
+            [leases' ev-fx] (reg/put leases bucket-key next-active 0)]
         {:ok? true
-         :buckets (assoc-in buckets [:leases bucket-key] next-active)
+         :buckets (assoc buckets :leases leases')
          :active-count (count next-active)
-         :effects []}))))
+         :effects ev-fx}))))
 
 (defn release-lease
   "Releases an active concurrency lease `lease-id` under `bucket-key`.
    Unknown releases fail visibly with `:bucket-unknown-lease` (Rule 5)."
   [buckets bucket-key lease-id]
-  (let [active (or (get-in buckets [:leases bucket-key]) #{})]
+  (let [leases (:leases buckets)
+        active (or (reg/get-entry leases bucket-key) #{})]
     (if-not (contains? active lease-id)
       {:ok? false
        :buckets buckets
@@ -188,10 +170,10 @@
        :error :bucket-unknown-lease
        :effects [(fx/diag-fx :bucket-unknown-lease {:key bucket-key :lease-id lease-id})]}
       (let [next-active (disj active lease-id)
-            b' (if (empty? next-active)
-                 (update buckets :leases dissoc bucket-key)
-                 (assoc-in buckets [:leases bucket-key] next-active))]
+            [leases' _] (if (empty? next-active)
+                          (reg/remove-entry leases bucket-key)
+                          (reg/put leases bucket-key next-active 0))]
         {:ok? true
-         :buckets b'
+         :buckets (assoc buckets :leases leases')
          :active-count (count next-active)
          :effects []}))))

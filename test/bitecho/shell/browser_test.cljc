@@ -10,6 +10,7 @@
                [bitecho.browser-cli :as browser-cli]
                #?(:cljs [bitecho.browser-main :as browser-main])
                [bitecho.config :as config]
+               [bitecho.core.bootstrap-codec :as bc]
                [bitecho.core.data :as data]
                [bitecho.core.mesh :as core-mesh]
                [bitecho.core.protocol.relay :as relay]
@@ -29,7 +30,6 @@
                [bitecho.light-node.mcp-bridge :as mcp-bridge]
                [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.schema :as schema]
-               [bitecho.shell.bootstrap-codec :as bc]
                [bitecho.shell.browser :as browser]
                #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
                #?(:cljs [bitecho.shell.driver :as driver])

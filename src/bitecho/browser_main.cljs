@@ -55,6 +55,7 @@
             [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.util.registry :as ureg]
             [bitecho.webauthn :as webauthn]
             [clojure.string :as str]
             [goog.object :as gobj]))
@@ -1761,17 +1762,15 @@
                                 effs (kernel-exec/swap-transition!
                                       node-atom
                                       (fn [st]
-                                        (let [cur (or (:p2p-channels st) {})
-                                              [reg' fx] (state-root/admit-bounded-peer
-                                                         {:entries cur :order (or (::p2p-order (meta cur)) (vec (keys cur)))}
-                                                         peer-pk new-entry
-                                                         {:max-peers state-root/default-max-p2p-peers :registry-name :shell/p2p-channels})]
-                                          [(assoc st :p2p-channels (with-meta (:entries reg') {::p2p-order (:order reg')})) fx])))]
+                                        (let [[m' fx] (ureg/put-meta-entry (:p2p-channels st) ::p2p-order peer-pk new-entry
+                                                                           {:max-entries state-root/default-max-p2p-peers :name :shell/p2p-channels})]
+                                          [(assoc st :p2p-channels m') fx])))]
                             (kernel-exec/exec-effects!
                              effs
-                             {:close-peer #(when (:error (browser/close-p2p-channel-and-transport! (:entry %)))
-                                             (inc-ls-diag! node-atom :p2p-transport-close-failed))
-                              :diagnose #(inc-ls-diag! node-atom (:reason %))})
+                             {:diagnose #(do (when-let [old (:evicted-entry %)]
+                                               (when (:error (browser/close-p2p-channel-and-transport! old))
+                                                 (inc-ls-diag! node-atom :p2p-transport-close-failed)))
+                                             (inc-ls-diag! node-atom (if (= :registry-overwritten (:code %)) :peer-registry-overwritten :peer-registry-cap-evicted)))})
                             (try
                               (.addEventListener
                                channel "close"

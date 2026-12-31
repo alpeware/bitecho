@@ -51,7 +51,7 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.schema :as schema]
-            #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
+            #?(:cljs [bitecho.core.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.identity :as shell-identity])
             [bitecho.shell.driver :as kernel-exec]
@@ -70,6 +70,7 @@
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
+            [bitecho.util.registry :as ureg]
             #?(:clj [clojure.data.json :as json])
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -2408,9 +2409,9 @@
                           (let [pid (str "peer-" i)
                                 entry {:close-fn #(swap! closed conj pid)}]
                             (if (even? i)
-                              (ln-shared/admit-bounded-peer-entry!
+                              (ln-shared/put-peer-entry!
                                peers-atom pid entry max-peers :shell/p2p-peers st-atom)
-                              (ln-shared/admit-bounded-peer-entry!
+                              (ln-shared/put-peer-entry!
                                peers-atom pid entry {:max-peers max-peers
                                                      :registry-name :shell/p2p-peers
                                                      :state-atom st-atom}))))
@@ -3997,7 +3998,7 @@
                  max-per-pk (gen/choose 1 5)]
                 (let [res (reduce (fn [{:keys [waiters rejected]} i]
                                     (let [pk (str "pk-" (mod i 4))
-                                          [w' ok? effs] (state-root/admit-bounded-waiter
+                                          [w' ok? effs] (ureg/put-grouped
                                                          waiters pk (str "w-" i) {:req i}
                                                          {:max-waiters max-global
                                                           :max-per-pubkey max-per-pk})]
@@ -4021,7 +4022,7 @@
                     (and (true? (:ok? res))
                          (empty? (:effects res)))))))
 
-(defspec ^{:doc "BIP-028 Phase 2: admit-bounded-peer enforces max-peers cap and emits :close-peer + :diagnose on every overwrite or eviction."}
+(defspec ^{:doc "BIP-028 Phase 2 / BIP-081 W1: util/registry enforces max-entries cap and emits counted :fx/diagnose with :evicted-entry on every overwrite or eviction."}
   prop-admit-bounded-peer-enforces-cap-and-close-on-overwrite 60
   (prop/for-all [ops (gen/vector
                       (gen/tuple
@@ -4035,38 +4036,37 @@
                        (fn [{:keys [reg ok?]} [idx [op pid gen-id]]]
                          (case op
                            :admit
-                           (let [existed? (contains? (:entries reg) pid)
+                           (let [existed? (ureg/contains-key? reg pid)
                                  was-full? (and (not existed?)
-                                                (>= (count (:entries reg)) max-peers))
+                                                (>= (ureg/entry-count reg) max-peers))
                                  entry {:peer-id pid :generation gen-id :ts idx}
-                                 [reg' effs] (state-root/admit-bounded-peer
-                                              reg pid entry {:max-peers max-peers
-                                                             :registry-name :test/peers})
-                                 close-effs (filter #(= :close-peer (:op %)) effs)
+                                 [reg' effs] (ureg/put reg pid entry idx
+                                                       {:refresh-order-on-overwrite? true
+                                                        :emit-overwrite-diag? true})
                                  diag-effs (filter #(= :fx/diagnose (:fx/type %)) effs)
-                                 step-ok? (and (<= (count (:entries reg')) max-peers)
-                                               (= (count (:order reg')) (count (:entries reg')))
-                                               (= entry (get-in reg' [:entries pid]))
+                                 step-ok? (and (<= (ureg/entry-count reg') max-peers)
+                                               (= (count (:order reg')) (ureg/entry-count reg'))
+                                               (= entry (ureg/get-entry reg' pid))
                                                (if existed?
-                                                 (and (= 1 (count close-effs))
-                                                      (= :peer-overwritten (:reason (first close-effs)))
-                                                      (= pid (:peer-id (first close-effs)))
-                                                      (pos? (count diag-effs)))
+                                                 (and (= 1 (count diag-effs))
+                                                      (= :registry-overwritten (:code (first diag-effs)))
+                                                      (= pid (:key (first diag-effs)))
+                                                      (some? (:evicted-entry (first diag-effs))))
                                                  true)
                                                (if was-full?
-                                                 (and (= 1 (count close-effs))
-                                                      (= :peer-cap-evicted (:reason (first close-effs)))
-                                                      (pos? (count diag-effs)))
+                                                 (and (= 1 (count diag-effs))
+                                                      (= :registry-evicted (:code (first diag-effs)))
+                                                      (some? (:evicted-entry (first diag-effs))))
                                                  true))]
                              {:reg reg' :ok? (and ok? step-ok?)})
 
                            :remove
-                           (let [[reg' _] (state-root/remove-bounded-peer reg pid)]
+                           (let [[reg' _] (ureg/remove-entry reg pid)]
                              {:reg reg'
                               :ok? (and ok?
-                                        (not (contains? (:entries reg') pid))
-                                        (= (count (:order reg')) (count (:entries reg'))))})))
-                       {:reg (state-root/init-bounded-peer-registry) :ok? true}
+                                        (not (ureg/contains-key? reg' pid))
+                                        (= (count (:order reg')) (ureg/entry-count reg')))})))
+                       {:reg (ureg/create-registry {:max-entries max-peers :policy :fifo :name :test/peers}) :ok? true}
                        (map-indexed vector ops))]
                   (:ok? final))))
 
@@ -4393,16 +4393,17 @@
       (is (nil? (:unattributed-rss-bytes-heuristic res)))
       (is (seq (:missing-sources res)))))
 
-  (testing "external dissoc leaving stale IDs at front of :order still evicts a live peer and enforces max-peers"
-    (let [reg {:entries {"p2" {:close-fn :c2} "p3" {:close-fn :c3}}
-               :order ["p1-dead" "p2" "p3"]}
-          [reg' effs] (state-root/admit-bounded-peer reg "p4" {:close-fn :c4} {:max-peers 2})
-          close-eff (first (filter #(= :close-peer (:op %)) effs))]
-      (is (= 2 (count (:entries reg'))))
+  (testing "external dissoc leaving stale IDs at front of :order still evicts a live peer and enforces max-entries"
+    (let [reg (assoc (ureg/create-registry {:max-entries 2 :policy :fifo :name :test/peers})
+                     :entries {"p2" {:close-fn :c2} "p3" {:close-fn :c3}}
+                     :order ["p1-dead" "p2" "p3"])
+          [reg' effs] (ureg/put reg "p4" {:close-fn :c4} 0)
+          ev-eff (first (filter #(= :registry-evicted (:code %)) effs))]
+      (is (= 2 (ureg/entry-count reg')))
       (is (= #{"p3" "p4"} (set (keys (:entries reg')))))
       (is (= ["p3" "p4"] (:order reg')))
-      (is (= "p2" (:peer-id close-eff)))
-      (is (= {:close-fn :c2} (:entry close-eff)))))
+      (is (= "p2" (:key ev-eff)))
+      (is (= {:close-fn :c2} (:evicted-entry ev-eff)))))
 
   (testing "utf8-byte-length counts true UTF-8 bytes rather than UTF-16 code units"
     (is (= 0 (state-root/utf8-byte-length "")))

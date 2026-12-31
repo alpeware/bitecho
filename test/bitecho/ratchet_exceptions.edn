@@ -1,45 +1,48 @@
-;; BIP-073 / BIP-076 Ratchet v3.1 Ceiling Monotonicity Exceptions Registry.
+;; BIP-073 / BIP-076 / BIP-081 §4.3 Ratchet v3.2 Expiring Ceiling Monotonicity Exceptions Registry.
 ;;
 ;; Schema:
-;;   {:v2 {<metric-kw> {:from N :to M :bip "BIP-NNN" :reason "Non-blank justification"}}
-;;    :v3 {<metric-kw> {:from N :to M :bip "BIP-NNN" :reason "Non-blank justification"}}}
+;;   {:v2 {<metric-kw> {:from N :to M :bip "BIP-NNN" :expires-bip "BIP-NNN-WN" :reason "Non-blank justification"}}
+;;    :v3 {<metric-kw> {:from N :to M :bip "BIP-NNN" :expires-bip "BIP-NNN-WN" :reason "Non-blank justification"}}}
 ;;
-;; Rules enforced by `bitecho.architecture-invariants-test/verify-ceiling-monotonicity`:
+;; Rules enforced by `bitecho.architecture-invariants-test`:
 ;;   1. Any `:max-*` ceiling increase (or `:min-*` floor decrease) relative to
-;;      `git merge-base HEAD main` (or `HEAD~1` on `main`) MUST have an entry here.
-;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`
-;;      so a previously granted exception can NEVER be reused for a future bump.
-;;   3. Each entry MUST have a non-blank `:reason` and cite `BIP-NNN` or `INC-YYYY-MM-DD`.
-{:v2 {:max-test-sexprs
-      {:from 336800 :to 336850 :bip "BIP-080"
-       :reason "Added +1 new Rule-1 contiguous-barrier defspec in BIP-080D1 (+30 test s-exprs, still below pre-BIP-080 337319)."}
+;;      `git merge-base HEAD origin/main` MUST have an entry here.
+;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`.
+;;   3. Each entry MUST carry a non-expired `:expires-bip` (`> current-bip-wave`);
+;;      any expired or malformed entry fails CI unconditionally.
+{:v2 {:max-namespaces
+      {:from 166 :to 167 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 introduces bitecho.util.registry (LeaseMap); W2 deletes 4 namespaces."}
+      :max-total-sexprs
+      {:from 325752 :to 325930 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 introduces bitecho.util.registry (+178 net s-exprs after deleting window/bucket/admit-bounded-* duplicates); repaid in W2 (<= -2500)."}
+      :max-sexprs-per-cap
+      {:from 6930.9 :to 6934.7 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 numerator +178 from bitecho.util.registry; repaid in W2."}
+      :max-non-shell-sexprs
+      {:from 224014 :to 225253 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 moves bootstrap_codec.cljc from shell/ -> core/ (-1061 shell-total-sexprs) and introduces util/registry.cljc."}
+      :max-shell-node-full-sexprs
+      {:from 21104 :to 21105 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 adds [bitecho.util.registry :as ureg] require in full_node_main.cljs (+1 s-expr)."}
+      :max-reachable-browser
+      {:from 100 :to 101 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 adds bitecho.util.registry to browser reachable graph; repaid in W2."}
+      :max-reachable-node-light
+      {:from 98 :to 99 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 adds bitecho.util.registry to node-light reachable graph; repaid in W2."}
+      :max-reachable-node-full
+      {:from 113 :to 114 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 adds bitecho.util.registry to node-full reachable graph; repaid in W2."}
+      :max-reachable-jvm-light
+      {:from 96 :to 97 :bip "BIP-081" :expires-bip "BIP-081-W2"
+       :reason "BIP-081 W1 adds bitecho.util.registry to jvm-light reachable graph; repaid in W2."}
+      :max-test-sexprs
+      {:from 336850 :to 338150 :bip "BIP-081" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W1 lands Ratchet v3.2 (§4.1-§4.9) scanners and Rule-1 defspecs for util/registry, driver/shell-http-request!, and IShell execution-level effect coverage."}
       :max-test-prod-sexpr-ratio
-      {:from 1.03340 :to 1.03400 :bip "BIP-080"
-       :reason "Denominator shrink from -178 net prod shell deletion + 1 new Rule-1 defspec in BIP-080D1."}}
- :v3 {:max-mutable-cells
-      {:from 167 :to 179 :bip "BIP-073"
-       :reason "Hardened mutable-cells scanner to include AtomicLong (7) and AtomicBoolean (5) (167 -> 179)."}
-      :max-dropped-effect-calls
-      {:from 0 :to 52 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now catches (first (transition-* ...)), [st _] destructures, and let-bound (:state r) without (:effects r) (0 -> 52)."}
-      :max-underscore-state-keys
-      {:from 0 :to 7 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now catches update/update-in/assoc-in/dissoc on :_* state keys (0 -> 7)."}
-      :max-pointer-table-writers
-      {:from 0 :to 29 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now watches all record/extract-legacy-state-pointers keys (:capabilities, :artifact-tombstones, :record-table, :read-index) across assoc/update/merge/into/swap! (0 -> 29)."}
-      :max-cell-legacy-branches
-      {:from 0 :to 151 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now matches resolve-cell-mode comparisons and legacy ledger keys (:escrows, :bounty-escrows, :vaults, :htlcs) in consensus namespaces (0 -> 151)."}
-      :max-v2-projection-sites
-      {:from 0 :to 8 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now catches :bitecho/type :rpc-req/:peer-rpc-req construction and (case (:t ...) ...) outside envelope_v2.cljc (0 -> 8)."}
-      :max-v1-fallback-decodes
-      {:from 0 :to 10 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now catches direct and higher-order fressian/decode-local-persistence-wire outside fressian.cljc and persistence boot (0 -> 10)."}
-      :max-unbounded-wire-decodes
-      {:from 0 :to 108 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now deny-lists direct and higher-order fressian/decode, decode-canonical, and edn/read-string outside fressian.cljc and persistence boot (0 -> 108)."}
-      :max-legacy-adapter-bypass
-      {:from 0 :to 6 :bip "BIP-073"
-       :reason "Closed false-zero blind spot: now catches :legacy-adapter?, :allow-issuer-equals-subject?, :ignore-not-before?, and :allow-missing-clock? (0 -> 6)."}}}
+      {:from 1.03400 :to 1.03750 :bip "BIP-081" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W1 Ratchet v3.2 scanners and Rule-1 defspecs; repaid by W7 test diet."}}
+ :v3 {:max-core-io-calls
+      {:from 744 :to 747 :bip "BIP-081" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W1 CC-5.3 moves bootstrap_codec.cljc from shell/ -> core/ (driving core-shell-requires 1->0), moving 3 existing interop calls into core until W7 util/platform."}}}

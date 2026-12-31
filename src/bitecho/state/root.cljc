@@ -56,77 +56,6 @@
                (.-length (.encode (js/TextEncoder.) s-str))
                (.-byteLength (.from js/Buffer s-str "utf8"))))))
 
-(defn init-bounded-peer-registry
-  "Creates an empty pure bounded peer registry `{:entries {} :order []}`."
-  []
-  {:entries {}
-   :order []})
-
-(defn admit-bounded-peer
-  "BIP-028 Phase 2: Purely admits `peer-id` -> `entry` into bounded peer registry `reg`
-   enforcing `:max-peers`.
-   - If `peer-id` already exists, replaces it and emits `:close-peer` (`:peer-overwritten`)
-     + counted `:diagnose` (`:peer-registry-overwritten`) so old handles are never leaked.
-   - If `reg` is at `:max-peers`, evicts the oldest peer and emits `:close-peer`
-     (`:peer-cap-evicted`) + counted `:diagnose` (`:peer-registry-cap-evicted`).
-   Returns `[new-reg effects]`."
-  ([reg peer-id entry]
-   (admit-bounded-peer reg peer-id entry nil))
-  ([reg peer-id entry opts]
-   (let [max-peers (max 1 (long (or (:max-peers opts) default-max-p2p-peers)))
-         reg-name (or (:registry-name opts) :shell/peers)
-         entries (or (:entries reg) {})
-         ;; Filter stale IDs left behind by external `dissoc` (Lumen/Axiom L1) and append any
-         ;; untracked live keys so `order` is always a bijection with `(keys entries)`.
-         live-order (filterv #(contains? entries %) (or (:order reg) []))
-         tracked-set (set live-order)
-         order (into live-order (remove tracked-set (keys entries)))]
-     (if (contains? entries peer-id)
-       (let [old-entry (get entries peer-id)
-             order' (conj (filterv #(not= % peer-id) order) peer-id)]
-         [{:entries (assoc entries peer-id entry)
-           :order order'}
-          [{:fx/type :fx/stream :op :close-peer
-            :peer-id peer-id
-            :entry old-entry
-            :reason :peer-overwritten}
-           {:fx/type :fx/diagnose
-            :reason :peer-registry-overwritten
-            :registry-name reg-name
-            :peer-id peer-id}]])
-       (if (>= (count entries) max-peers)
-         (let [evicted-id (first order)
-               evicted-entry (get entries evicted-id)
-               entries' (-> entries
-                            (dissoc evicted-id)
-                            (assoc peer-id entry))
-               order' (conj (vec (rest order)) peer-id)]
-           [{:entries entries'
-             :order order'}
-            [{:fx/type :fx/stream :op :close-peer
-              :peer-id evicted-id
-              :entry evicted-entry
-              :reason :peer-cap-evicted}
-             {:fx/type :fx/diagnose
-              :reason :peer-registry-cap-evicted
-              :registry-name reg-name
-              :peer-id evicted-id
-              :cap max-peers}]])
-         [{:entries (assoc entries peer-id entry)
-           :order (conj order peer-id)}
-          []])))))
-
-(defn remove-bounded-peer
-  "Purely removes `peer-id` from bounded peer registry `reg`.
-   Returns `[new-reg removed-entry]`."
-  [reg peer-id]
-  (let [entries (or (:entries reg) {})
-        order (vec (or (:order reg) []))
-        old-entry (get entries peer-id)]
-    [{:entries (dissoc entries peer-id)
-      :order (filterv #(not= % peer-id) order)}
-     old-entry]))
-
 (def forbidden-persistence-keys
   "Keys that MUST NEVER survive persistence sanitization (runtime liveness, sockets, secrets)."
   #{:connected?
@@ -487,34 +416,6 @@
      :unattributed-rss-bytes-heuristic unattr-rss
      :missing-sources missing
      :effects effects}))
-
-(defn admit-bounded-waiter
-  "BIP-028 Phase 1: Purely admits an HTTP long-poll waiter into `waiters-by-pk`
-   enforcing both `:max-waiters` (global) and `:max-per-pubkey` caps.
-   Returns `[new-waiters admitted? effects]`."
-  ([waiters-by-pk pk waiter-id entry]
-   (admit-bounded-waiter waiters-by-pk pk waiter-id entry nil))
-  ([waiters-by-pk pk waiter-id entry opts]
-   (let [max-global (max 1 (long (or (:max-waiters opts) default-max-waiters)))
-         max-pk (max 1 (long (or (:max-per-pubkey opts) default-max-waiters-per-pubkey)))
-         cur-map (or waiters-by-pk {})
-         pk-map (or (get cur-map pk) {})
-         total-cnt (reduce + 0 (map count (vals cur-map)))]
-     (cond
-       (>= (count pk-map) max-pk)
-       [cur-map false [{:fx/type :fx/diagnose
-                        :reason :http-waiter-per-pubkey-cap-exceeded
-                        :pubkey pk
-                        :cap max-pk}]]
-
-       (>= total-cnt max-global)
-       [cur-map false [{:fx/type :fx/diagnose
-                        :reason :http-waiter-global-cap-exceeded
-                        :total total-cnt
-                        :cap max-global}]]
-
-       :else
-       [(assoc-in cur-map [pk waiter-id] entry) true []]))))
 
 (defn check-smtp-line-buffer-bound
   "BIP-028 Phase 1: Pure guard enforcing hard byte cap on per-socket SMTP line accumulation.

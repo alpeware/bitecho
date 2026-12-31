@@ -5,6 +5,7 @@
                [bitecho.circles.vault :as vault]
                [bitecho.config :as config]
                [bitecho.config.flags :as flags]
+               [bitecho.core.bootstrap-codec :as bootstrap-codec]
                [bitecho.core.circle :as circle]
                [bitecho.core.data :as data]
                [bitecho.core.mesh :as core-mesh]
@@ -29,7 +30,6 @@
                [bitecho.light-node.args :as light-args]
                [bitecho.light-node.cli :as cli]
                [bitecho.light-node.runtime :as light-rt]
-               [bitecho.shell.bootstrap-codec :as bootstrap-codec]
                [bitecho.shell.browser :as browser]
                #?(:clj [bitecho.shell.discovery :as discovery])
                #?(:cljs [bitecho.shell.server-shared :as server-shared])

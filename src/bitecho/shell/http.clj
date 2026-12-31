@@ -38,6 +38,7 @@
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.util.registry :as ureg]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -1418,12 +1419,12 @@
                                                (if (= k :broadcast) acc
                                                    (assoc acc k (into {} (map (fn [wp] [(System/identityHashCode wp) wp]) v)))))
                                              {} @relay-waiters-atom)
-                            [_ admitted? effs] (state-root/admit-bounded-waiter
+                            [_ admitted? effs] (ureg/put-grouped
                                                 by-pk norm-pk (System/identityHashCode p) p
                                                 {:max-waiters (long (or (:max-relay-waiters config) 256))
                                                  :max-per-pubkey (long (or (:max-relay-waiters-per-pubkey config) 4))})]
                         (cond
-                          (and (not admitted?) (= :http-waiter-global-cap-exceeded (:reason (first effs))))
+                          (and (not admitted?) (= :http-waiter-global-cap-exceeded (:code (first effs))))
                           (send-http-err! exchange 429 "too-many-waiters" "status" "rejected")
                           (not admitted?)
                           (send-http-err! exchange 429 "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters")

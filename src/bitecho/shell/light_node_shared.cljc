@@ -46,6 +46,7 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
+            [bitecho.util.registry :as ureg]
             [clojure.string :as str]))
 
 (declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry!)
@@ -4252,32 +4253,25 @@
      :p2p-peers-targeted (transduce (map #(schema/long0 (:p2p-peers-targeted %))) + 0 outs)
      :error (when-not ok? (or (some :error outs) "send-routed-failed"))}))
 
-(defn admit-bounded-peer-entry!
-  "Canonical bounded peer-registry admission (`kernel-exec/swap-transition!` +
-   `state-root/admit-bounded-peer`), executing `:close-peer` outside the `swap!`
-   and counting `:diagnose` effects in `state-atom`. Supports both 4-arity opts map
-   and 6-arity positional call sites across Node.js & JVM."
+(defn put-peer-entry!
+  "Canonical bounded peer-registry insertion (`kernel-exec/swap-transition!` +
+   `bitecho.util.registry/put`), closing any evicted/overwritten handle outside `swap!`
+   and counting `:diagnose` effects in `state-atom`."
   ([peers-atom peer-id entry {:keys [max-peers registry-name state-atom]}]
-   (admit-bounded-peer-entry! peers-atom peer-id entry max-peers registry-name state-atom))
+   (put-peer-entry! peers-atom peer-id entry max-peers registry-name state-atom))
   ([peers-atom peer-id entry max-peers registry-name state-atom]
    (when peers-atom
      (let [effs (kernel-exec/swap-transition!
                  peers-atom
-                 (fn [cur]
-                   (let [cur-map (or cur {})
-                         order (or (::order (meta cur-map)) (vec (keys cur-map)))
-                         [reg' effs] (state-root/admit-bounded-peer
-                                      {:entries cur-map :order order}
-                                      peer-id entry
-                                      {:max-peers max-peers
-                                       :registry-name registry-name})]
-                     [(with-meta (:entries reg') {::order (:order reg')}) effs])))]
+                 #(ureg/put-meta-entry % ::order peer-id entry
+                                       {:max-entries (or max-peers state-root/default-max-p2p-peers)
+                                        :name (or registry-name :shell/peers)}))]
        (kernel-exec/exec-effects!
         effs
-        {:close-peer #(when-let [f (when (map? (:entry %)) (:close-fn (:entry %)))]
-                        (when (fn? f) (f)))
-         :diagnose #(when (and state-atom (:reason %))
-                      (inc-diag! state-atom (:reason %)))})))))
+        {:diagnose #(do (when-let [f (when (map? (:evicted-entry %)) (:close-fn (:evicted-entry %)))]
+                          (when (fn? f) (f)))
+                        (when state-atom
+                          (inc-diag! state-atom (if (= :registry-overwritten (:code %)) :peer-registry-overwritten :peer-registry-cap-evicted))))})))))
 
 (defn record-conn-diagnostic!
   "Records a connection-level diagnostic failure into `state-atom` under `:diagnostics`."
