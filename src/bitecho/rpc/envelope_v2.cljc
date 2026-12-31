@@ -152,8 +152,7 @@
 
 (defn- dtls-attestation-key?
   [k]
-  (let [nm (cond (keyword? k) (name k) (string? k) k :else nil)]
-    (or (= nm "dtls-attestation") (= nm "dtls_attestation"))))
+  (boolean (#{"dtls-attestation" "dtls_attestation"} (cond (keyword? k) (name k) (string? k) k))))
 
 (defn- forbidden-wire-key?
   [k]
@@ -256,11 +255,8 @@
 
 (defn- valid-to-target?
   [to]
-  (and (map? to)
-       (= #{:kind :id} (set (keys to)))
-       (contains? valid-to-kinds (:kind to))
-       (schema/non-blank-str? (:id to))
-       (<= (count (:id to)) 256)))
+  (and (map? to) (= 2 (count to)) (contains? valid-to-kinds (:kind to))
+       (schema/non-blank-str? (:id to)) (<= (count (:id to)) 256)))
 
 (defn- value-depth
   [x ^long cur ^long limit]
@@ -1141,49 +1137,20 @@
          hello-hex "68656c6c6f"
          hello-cid "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
          gossip-body {:text "hello"}
-         gossip-cid (canonical-gossip-content-id gossip-body)]
+         gossip-cid (canonical-gossip-content-id gossip-body)
+         mk (fn [t id tk tid body] {:v 2 :t t :id id :net "devnet.bitecho.org" :to {:kind tk :id tid} :body body})]
      (case family
-       :rpc/call
-       {:v 2 :t :rpc/call :id "call-001" :net "devnet.bitecho.org"
-        :to {:kind :validator :id "ns1"}
-        :body {:id "call-001" :op :chain-state :payload {:local-only? true} :ts-ms 1797900000000}}
-
-       :rpc/reply
-       {:v 2 :t :rpc/reply :id "reply-001" :net "devnet.bitecho.org"
-        :to {:kind :peer :id "echp1caller"}
-        :body {:in-reply-to "call-001" :op :chain-state :ok? true :data {:epoch ep}}}
-
-       :tx/intent
-       {:v 2 :t :tx/intent :id cid0 :net "devnet.bitecho.org"
-        :to {:kind :validator :id "node1"}
-        :body {:tx-id cid0 :sender "echp1sender" :ops [{:op :transfer :amount 10}] :nonce 1}}
-
-       :record/put
-       {:v 2 :t :record/put :id "rec-001" :net "devnet.bitecho.org"
-        :to {:kind :subnet :id "bitecho.org/dev"}
-        :body {:subnet "bitecho.org/dev" :path "plans/test.edn" :seq 1
-               :target-cid cid0 :mode :full :leader-term 1 :retention-policy :retention/archive}}
-
-       :gossip/msg
-       {:v 2 :t :gossip/msg :id gossip-cid :net "devnet.bitecho.org"
-        :to {:kind :broadcast :id "chat/simon-nexus-axiom"}
-        :body {:subnet "chat/simon-nexus-axiom" :msg-id gossip-cid :seq 1 :body gossip-body}}
-
-       :session/msg
-       {:v 2 :t :session/msg :id "sess-01-1" :net "devnet.bitecho.org"
-        :to {:kind :peer :id "echp1peer"}
-        :body {:session-id "sess-01" :counter 1 :ciphertext "01020304" :kind :data}}
-
-       :chain/consensus
-       {:v 2 :t :chain/consensus :id "cons-001" :net "devnet.bitecho.org"
-        :to {:kind :validator :id "node1"}
-        :body {:epoch ep :view 1 :kind :vote :block-cid cid1}}
-
-       :cas/chunk
-       {:v 2 :t :cas/chunk :id "chunk-001" :net "devnet.bitecho.org"
-        :to {:kind :validator :id "ns1"}
-        :body {:cid hello-cid :offset 0 :bytes hello-hex :total-bytes 5}}
-
+       :rpc/call (mk :rpc/call "call-001" :validator "ns1" {:id "call-001" :op :chain-state :payload {:local-only? true} :ts-ms 1797900000000})
+       :rpc/reply (mk :rpc/reply "reply-001" :peer "echp1caller" {:in-reply-to "call-001" :op :chain-state :ok? true :data {:epoch ep}})
+       :tx/intent (mk :tx/intent cid0 :validator "node1" {:tx-id cid0 :sender "echp1sender" :ops [{:op :transfer :amount 10}] :nonce 1})
+       :record/put (mk :record/put "rec-001" :subnet "bitecho.org/dev"
+                       {:subnet "bitecho.org/dev" :path "plans/test.edn" :seq 1
+                        :target-cid cid0 :mode :full :leader-term 1 :retention-policy :retention/archive})
+       :gossip/msg (mk :gossip/msg gossip-cid :broadcast "chat/simon-nexus-axiom"
+                       {:subnet "chat/simon-nexus-axiom" :msg-id gossip-cid :seq 1 :body gossip-body})
+       :session/msg (mk :session/msg "sess-01-1" :peer "echp1peer" {:session-id "sess-01" :counter 1 :ciphertext "01020304" :kind :data})
+       :chain/consensus (mk :chain/consensus "cons-001" :validator "node1" {:epoch ep :view 1 :kind :vote :block-cid cid1})
+       :cas/chunk (mk :cas/chunk "chunk-001" :validator "ns1" {:cid hello-cid :offset 0 :bytes hello-hex :total-bytes 5})
        nil))))
 
 (def golden-vectors
@@ -1286,15 +1253,10 @@
        :id id})
 
     :env2-negative
-    (let [rp (sample-envelope-v2 :record/put {:epoch 331000})
-          r-v3 (validate-envelope-v2 (assoc rp :v 3) {:from-wire? true})
-          r-mode (validate-envelope-v2 (assoc-in rp [:body :mode] :put) {:from-wire? true})
-          r-path (validate-envelope-v2 (assoc-in rp [:body :path] "../escape") {:from-wire? true})
-          r-extra (validate-envelope-v2 (assoc rp :rogue 1) {:from-wire? true})]
-      {:ok? (boolean (and (not (:ok? r-v3))
-                          (not (:ok? r-mode))
-                          (not (:ok? r-path))
-                          (not (:ok? r-extra))))
+    (let [rp (sample-envelope-v2 :record/put {:epoch 331000})]
+      {:ok? (every? #(not (:ok? (validate-envelope-v2 % {:from-wire? true})))
+                    [(assoc rp :v 3) (assoc-in rp [:body :mode] :put)
+                     (assoc-in rp [:body :path] "../escape") (assoc rp :rogue 1)])
        :id id})
 
     {:ok? false :id id :error :unknown-s5-golden-vector-kind}))
@@ -1327,13 +1289,10 @@
   "Verifies actual DTLS peer fingerprint against expected fingerprint.
    Strictly fail-closed: returns false if either is nil, blank, or invalid."
   [expected actual]
-  (if (or (nil? expected) (nil? actual)
-          (str/blank? (str expected)) (str/blank? (str actual)))
-    false
-    (try
-      (= (normalize-fingerprint expected) (normalize-fingerprint actual))
-      (catch #?(:clj Exception :cljs :default) _
-        false))))
+  (boolean
+   (when (and expected actual)
+     (try (= (normalize-fingerprint expected) (normalize-fingerprint actual))
+          (catch #?(:clj Exception :cljs :default) _ false)))))
 
 (def allowed-agent-events
   "Set of event types permitted from external agent connections on the agent ingress port."
@@ -1528,10 +1487,9 @@
   (and (string? s) (str/starts-with? (str/lower-case s) "echp1")))
 
 (defn- valid-optional-bounty-id?
-  [ev]
+  [{:keys [bounty-id] :as ev}]
   (or (not (contains? ev :bounty-id))
-      (let [bid (:bounty-id ev)]
-        (and (string? bid) (not (str/blank? bid)) (not (re-find #"[\|\r\n]" bid))))))
+      (and (schema/non-blank-str? bounty-id) (not (re-find #"[\|\r\n]" bounty-id)))))
 
 (defn- validate-v2-agent-event
   "Enforces per-event semantic, DAC, & PQC `:principal-proof` invariants on a verified `:v 2`
@@ -1564,41 +1522,27 @@
     (when dac-ok?
       (case ev-type
         :settle-intent
-        (let [payer (:payer base-event)
-              eff-payer (or payer verified-sender)
-              receiver (:receiver base-event)
-              amount (:amount base-event)]
+        (let [{:keys [payer receiver amount]} base-event
+              eff-payer (or payer verified-sender)]
           (when (and (or (not (echp1-str? payer)) (verify-v2-event-principal-proof? base-event payer opts))
-                     (string? receiver)
-                     (not (str/blank? receiver))
-                     (not= eff-payer receiver)
-                     (integer? amount)
-                     (pos? amount))
+                     (schema/non-blank-str? receiver) (not= eff-payer receiver)
+                     (integer? amount) (pos? amount))
             (finalize (assoc base-event :payer eff-payer) verified-sender)))
 
         :lock-intent
-        (let [payer (:payer base-event)
+        (let [{:keys [payer receiver amount expires-epoch]} base-event
               echp1-payer? (echp1-str? payer)
               eff-payer (or payer verified-sender)
-              receiver (:receiver base-event)
-              amount (:amount base-event)
               deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
-              expires-epoch (:expires-epoch base-event)
               created-epoch (or (:created-epoch base-event) (:epoch base-event))
-              take-bps-ok? (or (not (contains? base-event :take-bps))
-                               (let [tb (:take-bps base-event)]
-                                 (and (integer? tb)
-                                      (<= 1 (long tb) burn/max-settlement-take-bps))))]
+              tb (:take-bps base-event)]
           (when (and (or (not echp1-payer?) (verify-v2-event-principal-proof? base-event payer opts))
                      (valid-optional-bounty-id? base-event)
-                     take-bps-ok?
-                     (string? receiver)
-                     (not (str/blank? receiver))
-                     (not= eff-payer receiver)
-                     (integer? amount)
-                     (pos? amount)
-                     (string? deliverable-hash)
-                     (escrow/valid-deliverable-hash? deliverable-hash)
+                     (or (not (contains? base-event :take-bps))
+                         (and (integer? tb) (<= 1 (long tb) burn/max-settlement-take-bps)))
+                     (schema/non-blank-str? receiver) (not= eff-payer receiver)
+                     (integer? amount) (pos? amount)
+                     (string? deliverable-hash) (escrow/valid-deliverable-hash? deliverable-hash)
                      (integer? expires-epoch)
                      (or (not echp1-payer?) (integer? (:created-epoch base-event)))
                      (if (some? created-epoch)
@@ -1609,29 +1553,23 @@
               (assoc :created-epoch created-epoch))))
 
         :release-intent
-        (let [escrow-id (:escrow-id base-event)
-              preimage (:preimage base-event)
-              payer-sig (:payer-signature base-event)]
-          (when (and (string? escrow-id)
-                     (not (str/blank? escrow-id))
+        (let [{:keys [escrow-id preimage payer-signature]} base-event]
+          (when (and (schema/non-blank-str? escrow-id)
                      (valid-optional-bounty-id? base-event)
                      (or (nil? preimage) (string? preimage))
-                     (or (nil? payer-sig) (string? payer-sig)))
+                     (or (nil? payer-signature) (string? payer-signature)))
             (finalize base-event verified-sender)))
 
         :refund-intent
-        (let [escrow-id (:escrow-id base-event)]
-          (when (schema/non-blank-str? escrow-id)
-            (finalize base-event verified-sender)))
+        (when (schema/non-blank-str? (:escrow-id base-event)) (finalize base-event verified-sender))
 
         :bounty-create
-        (let [bounty-id (:bounty-id base-event)
-              m-pub (or (:maintainer-pubkey base-event) (:payer base-event) verified-sender)
-              m-canon (canon-agent-principal-id m-pub)
-              gross (long (or (:gross-amount base-event) (:amount base-event) 0))]
-          (when (and (some? m-canon)
+        (let [m-pub (or (:maintainer-pubkey base-event) (:payer base-event) verified-sender)
+              m-canon (canon-agent-principal-id m-pub)]
+          (when (and m-canon
                      (or (not (echp1-str? m-canon)) (verify-v2-event-principal-proof? base-event m-canon opts))
-                     (schema/non-blank-str? bounty-id) (pos? gross))
+                     (schema/non-blank-str? (:bounty-id base-event))
+                     (pos? (long (or (:gross-amount base-event) (:amount base-event) 0))))
             (finalize (assoc base-event :maintainer-pubkey m-pub) verified-sender)))
 
         :bounty-settle
@@ -1665,17 +1603,14 @@
                       verified-sender)))
 
         :query-chain-state
-        (let [q-pk (or (:pubkey base-event) verified-sender)
-              trimmed (when (string? q-pk) (str/trim q-pk))
-              norm (when (schema/non-blank-str? trimmed)
-                     (principal/normalize-principal trimmed {:allow-v0? true}))]
+        (let [trimmed (when-let [q-pk (or (:pubkey base-event) verified-sender)] (when (string? q-pk) (str/trim q-pk)))
+              norm (when (schema/non-blank-str? trimmed) (principal/normalize-principal trimmed {:allow-v0? true}))]
           (when (and (:ok? norm) (not= :bech32m-v0 (:format norm)))
             (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
 
         :signaling-burn
         (let [amt (or (:burn base-event) (:burn-amount base-event))]
-          (when (or (nil? amt) (and (integer? amt) (pos? amt)))
-            (finalize base-event verified-sender)))
+          (when (or (nil? amt) (and (integer? amt) (pos? amt))) (finalize base-event verified-sender)))
 
         :reconfigure-membership
         (let [raw-rcpt (or (:receipt base-event) base-event)]
@@ -1684,9 +1619,8 @@
             (finalize base-event verified-sender)))
 
         :principal-rotate
-        (let [rec (:record base-event)]
-          (when (and (map? rec) (string? (:prev-principal-id rec)) (string? (:new-principal-id rec))
-                     (map? (:prev-proof rec)) (map? (:new-proof rec)))
+        (let [{:keys [prev-principal-id new-principal-id prev-proof new-proof]} (:record base-event)]
+          (when (and (string? prev-principal-id) (string? new-principal-id) (map? prev-proof) (map? new-proof))
             (finalize base-event verified-sender)))
 
         :artifact-blob-chunk-req
@@ -2087,37 +2021,27 @@
            (let [bs (crypto-payload->bytes (:payload fx))]
              (cond
                (not bs) (fail-ev :invalid-signing-payload)
-               (not (satisfies? kp/IKeyProvider key-provider)) (fail-ev :keystore-locked)
-               (= :webauthn-locked (kp/security-tier key-provider)) (fail-ev :keystore-locked)
+               (or (not (satisfies? kp/IKeyProvider key-provider))
+                   (= :webauthn-locked (kp/security-tier key-provider))) (fail-ev :keystore-locked)
                :else
                (let [sig (kp/sign key-provider bs)]
                  (if (fressian/bytes? sig)
-                   (assoc base
-                          :op :crypto/done
-                          :signature sig
+                   (assoc base :op :crypto/done :signature sig
                           :result {:ok? true :alg :ed25519 :signature sig :sig-hex (bytes->lc-hex sig)})
                    (fail-ev (if (= :hardware-unlock-required (:error sig)) :keystore-locked (or (:error sig) :crypto-sign-failed)))))))
 
            :sign-mldsa65
-           (let [bs (crypto-payload->bytes (:payload fx))]
+           (let [bs (crypto-payload->bytes (:payload fx))
+                 done-mldsa (fn [sig] (assoc base :op :crypto/done :signature sig
+                                             :result {:ok? true :alg :mldsa65 :signature sig :sig-hex (bytes->lc-hex sig)}))]
              (cond
                (not bs) (fail-ev :invalid-signing-payload)
                (and (map? key-provider) (fressian/bytes? (or (:signer-sk key-provider) (:mldsa65-sk key-provider))))
                (let [sres (pqc/mldsa65-sign dsa-prov (or (:signer-sk key-provider) (:mldsa65-sk key-provider)) bs)]
-                 (if (:ok? sres)
-                   (assoc base
-                          :op :crypto/done
-                          :signature (:signature sres)
-                          :result {:ok? true :alg :mldsa65 :signature (:signature sres) :sig-hex (bytes->lc-hex (:signature sres))})
-                   (fail-ev (or (:error sres) :crypto-sign-failed))))
+                 (if (:ok? sres) (done-mldsa (:signature sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
                (satisfies? kp/IHybridKeyProvider key-provider)
                (let [sres (kp/sign-hybrid key-provider bs)]
-                 (if (:ok? sres)
-                   (assoc base
-                          :op :crypto/done
-                          :signature (:mldsa65-sig sres)
-                          :result {:ok? true :alg :mldsa65 :signature (:mldsa65-sig sres) :sig-hex (bytes->lc-hex (:mldsa65-sig sres))})
-                   (fail-ev (or (:error sres) :crypto-sign-failed))))
+                 (if (:ok? sres) (done-mldsa (:mldsa65-sig sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
                :else (fail-ev :keystore-locked)))
 
            (fail-ev :crypto-unsupported-op (str (:op fx))))
@@ -2187,3 +2111,40 @@
                 (integer? (:ts-ms env)) (assoc :ts-ms (long (:ts-ms env))))
               nil)]
     (cond-> res (and res (integer? ep)) (assoc :epoch (long ep)))))
+
+(defn encode-wire-rpc-reply
+  "Wraps a canonical `:rpc-res` map into a `:v 2` `:rpc/reply` envelope (optionally signed
+   when `:mldsa65-signer`/`:signer` is provided) and encodes to Fressian wire bytes."
+  ([rpc-res] (encode-wire-rpc-reply rpc-res nil))
+  ([rpc-res opts]
+   (fressian/encode-wire
+    (if (and (map? rpc-res) (= 2 (:v rpc-res)) (= :rpc/reply (:t rpc-res)))
+      rpc-res
+      (let [{:keys [net-uri to op mldsa65-signer signer]} opts
+            req-id (let [s (str (:req-id rpc-res))] (if (str/blank? s) "rpc-reply" s))
+            base {:v 2 :t :rpc/reply :id (subs req-id 0 (min 128 (count req-id)))
+                  :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
+                  :wire-format "fressian-v2"
+                  :to {:kind :peer :id (if (schema/non-blank-str? to) (subs to 0 (min 256 (count to))) "client")}
+                  :body (into {:in-reply-to req-id
+                               :op (first (filter keyword? [op (:op rpc-res) :rpc]))
+                               :ok? (boolean (:ok? rpc-res))}
+                              (keep (fn [k] (when (or (= k :data) (some? (get rpc-res k)))
+                                              (when (contains? rpc-res k) [k (get rpc-res k)]))))
+                              [:data :error :settlement-receipt :diagnose])}
+            sgn (or mldsa65-signer signer)
+            sres (when (:signer-sk sgn) (sign-envelope-v2 base sgn opts))]
+        (if (:ok? sres) (:envelope sres) base))))))
+
+(defn extract-wire-rpc-res
+  "Projects a decoded `:v 2` `:rpc/reply` envelope (or legacy `:rpc-res` map) into a canonical `:rpc-res` map."
+  [msg]
+  (when (map? msg)
+    (cond
+      (and (= 2 (:v msg)) (= :rpc/reply (:t msg)) (map? (:body msg)))
+      (let [b (:body msg)]
+        (merge (select-keys b [:data :error :settlement-receipt :diagnose])
+               (when (keyword? (:op b)) {:op (:op b)})
+               {:bitecho/type :rpc-res :type :rpc-res :req-id (str (:in-reply-to b))
+                :ok? (boolean (:ok? b)) :envelope-version 2}))
+      (= :rpc-res (schema/kget msg :type :bitecho/type)) msg)))

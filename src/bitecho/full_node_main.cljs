@@ -4489,16 +4489,18 @@
       (fn [agent-node unwrapped sender cid conn-key node-gen]
         (let [effective-rt (or (when-let [ra (:rt-atom ctx)] @ra) ctx)
               effective-relay (or (:relay-atom effective-rt) (:relay-atom ctx))
+              {:keys [req-id op payload]} unwrapped
               send-rpc-res! (fn [rpc-res]
-                              (try (api/send! agent-node (fressian/encode-wire rpc-res) cid)
+                              (try (api/send! agent-node
+                                              (env2/encode-wire-rpc-reply rpc-res {:op op :net-uri (get-in ctx [:config :network-uri]) :to sender})
+                                              cid)
                                    (catch :default e
-                                     (log-diag! :wire-rpc-send-failed :req-id (:req-id unwrapped) :op (:op unwrapped) :detail (.-message e))))
+                                     (log-diag! :wire-rpc-send-failed :req-id req-id :op op :detail (.-message e))))
                               (schedule-ephemeral-anon-close! agent-node conn-key node-gen))]
-          (if (and (= (:op unwrapped) :chain-state)
-                   (or (get-in unwrapped [:payload :pubkey]) (get-in unwrapped [:payload :nonce]))
+          (if (and (= op :chain-state)
+                   (or (:pubkey payload) (:nonce payload))
                    (:validator-node effective-rt))
-            (let [payload (or (:payload unwrapped) {})
-                  effective-pk (or (:pubkey payload) (:default-sender effective-rt))
+            (let [effective-pk (or (:pubkey payload) (:default-sender effective-rt))
                   eff-nonce (or (:nonce payload) (str (.now js/Date)))
                   local-only? (boolean (or (:local-only? payload) (:local_only payload)))]
               (fetch-node-validator-chain-state-snapshots!
@@ -4507,22 +4509,21 @@
                  (let [fin-ep (long (or (:last-executed-finalized-epoch @state-atom) (current-finalized-epoch effective-rt) 1))]
                    (send-rpc-res!
                     (transport-rpc/make-rpc-res
-                     (:req-id unwrapped) true
+                     req-id true
                      {:ok true :pubkey effective-pk :snapshots (vec (or snapshots []))
                       :epoch fin-ep :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
             (let [dispatch-wire!
                   (fn [pre-resolved]
                     (try
-                      (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom pre-resolved)
-                                        (assoc :verified-sender sender :require-verified-sender? true))]
+                      (let [rpc-ctx (assoc (build-full-node-rpc-ctx effective-rt effective-relay state-atom pre-resolved)
+                                           :verified-sender sender :require-verified-sender? true)]
                         (send-rpc-res! (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)))
                       (catch :default e
                         (let [detail (or (when e (.-message e)) (str e))]
-                          (log-diag! :wire-rpc-dispatch-failed :req-id (:req-id unwrapped) :op (:op unwrapped) :detail detail)
-                          (send-rpc-res! (transport-rpc/make-rpc-res (:req-id unwrapped) false {:error :wire-rpc-dispatch-failed :detail detail}))))))]
-              (if (= :blob-get-chunk (:op unwrapped))
-                (let [raw-cid (or (get-in unwrapped [:payload :cid]) (get-in unwrapped [:payload "cid"]))]
-                  (resolve-rpc-cid-blob-async! effective-rt state-atom raw-cid dispatch-wire!))
+                          (log-diag! :wire-rpc-dispatch-failed :req-id req-id :op op :detail detail)
+                          (send-rpc-res! (transport-rpc/make-rpc-res req-id false {:error :wire-rpc-dispatch-failed :detail detail}))))))]
+              (if (= :blob-get-chunk op)
+                (resolve-rpc-cid-blob-async! effective-rt state-atom (or (:cid payload) (get payload "cid")) dispatch-wire!)
                 (dispatch-wire! nil))))))
       :handle-chunk-req!
       (fn [agent-node unwrapped cid conn-key node-gen]

@@ -270,10 +270,19 @@ if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ];
 fi
 
 echo "Running Node.js + pure-Browser (no node:crypto) smoke assertions on :advanced bundle..."
+# Pre-encode real Fressian wire frames (v2 :rpc/reply + legacy v1 :rpc-res) for headless WebRTC DataChannel smoke test
+SMOKE_V2_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
+(require (quote [bitecho.rpc.envelope-v2 :as env2]))
+(let [bs (env2/encode-wire-rpc-reply {:type :rpc-res :req-id "stz-1700000000000-2" :ok? true :data {:epoch 98765 :node_id "ns1"}} {:op :statusz :to "client"})]
+  (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
+SMOKE_V1_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
+(require (quote [bitecho.fressian :as fressian]))
+(let [bs (fressian/encode-wire {:type :rpc-res :req-id "stz-1700000000000-2" :ok? true :data {:epoch 11111}})]
+  (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
 # Use stdin script (`node - <<'EOF'`) instead of `node -e` so Node.js does NOT pollute
 # `globalThis` with lazy builtin module getters (`v8`, `fs`, `os`, `vm`, ...) that can
 # collide with Closure `:advanced` 2-char minified globals (e.g. `var v8` in `bitecho-sci.js`).
-node - <<'BITECHO_BROWSER_SMOKE_EOF'
+SMOKE_V2_REPLY_B64="${SMOKE_V2_REPLY_B64}" SMOKE_V1_REPLY_B64="${SMOKE_V1_REPLY_B64}" node - <<'BITECHO_BROWSER_SMOKE_EOF'
 const _nodeFs = require('fs');
 globalThis.window = globalThis;
 // Delete require so the bundle executes the pure-browser WebCrypto / RFC 8032 Ed25519 path!
@@ -398,6 +407,69 @@ async function test() {
     console.log('BitechoLightNode.queryStatusz + execCommand(statusz) facade verified on :advanced bundle (fallback_cause=target-peer-not-open)');
   } finally {
     globalThis.fetch = origFetch;
+  }
+
+  // BIP-076-HOTFIX: Headless WebRTC DataChannel :v 2 :rpc/reply round-trip + raw v1 :rpc-res rejection
+  const _origRtc = globalThis.RTCPeerConnection;
+  const _origDateNow = Date.now;
+  try {
+    const v2ReplyBytes = Uint8Array.from(Buffer.from(process.env.SMOKE_V2_REPLY_B64, 'base64'));
+    const v1ReplyBytes = Uint8Array.from(Buffer.from(process.env.SMOKE_V1_REPLY_B64, 'base64'));
+    let ns1Dc = null;
+    let onNs1Send = null;
+    globalThis.RTCPeerConnection = class MockRTCPeerConnection {
+      constructor() { this.iceConnectionState = 'connected'; this.connectionState = 'connected'; this._dc = null; }
+      createDataChannel(label) {
+        const dc = {
+          label, readyState: 'connecting', binaryType: 'arraybuffer',
+          send(data) { if (onNs1Send && dc === ns1Dc) onNs1Send(data); },
+          close() { this.readyState = 'closed'; }
+        };
+        this._dc = dc;
+        return dc;
+      }
+      async createOffer() { return { type: 'offer', sdp: 'v=0\r\n' }; }
+      async setLocalDescription() {}
+      async setRemoteDescription(desc) {
+        if (desc && typeof desc.sdp === 'string' && desc.sdp.includes('78bed216') && this._dc) {
+          ns1Dc = this._dc;
+          ns1Dc.readyState = 'open';
+          if (typeof ns1Dc.onopen === 'function') ns1Dc.onopen({});
+        }
+      }
+      close() {}
+    };
+    globalThis.fetch = async () => { throw new Error('unexpected HTTP fallback during WebRTC wire RPC test'); };
+    B.connectMesh();
+    await new Promise(r => setTimeout(r, 25));
+    if (!ns1Dc || typeof ns1Dc.onmessage !== 'function') {
+      throw new Error('Mock WebRTC DataChannel for ns1 did not open');
+    }
+    // 1. Raw unwrapped v1 :rpc-res MUST be rejected fail-closed with counted diagnostics
+    ns1Dc.onmessage({ data: v1ReplyBytes.buffer.slice(v1ReplyBytes.byteOffset, v1ReplyBytes.byteOffset + v1ReplyBytes.byteLength) });
+    const stAfterV1 = B.getStatus();
+    if (!stAfterV1 || stAfterV1.env2_rejected_count < 1 || stAfterV1.env2_v1_wire_retired_count < 1) {
+      throw new Error('Expected raw v1 :rpc-res to bump env2_rejected_count & env2_v1_wire_retired_count: ' + JSON.stringify(stAfterV1));
+    }
+    // 2. Real :v 2 :rpc/reply MUST decode via decode-browser-wire-bounded and resolve queryStatusz over wire (zero HTTP!)
+    Date.now = () => 1700000000000;
+    let sentWireBytes = null;
+    onNs1Send = (bytes) => {
+      sentWireBytes = bytes;
+      setTimeout(() => {
+        ns1Dc.onmessage({ data: v2ReplyBytes.buffer.slice(v2ReplyBytes.byteOffset, v2ReplyBytes.byteOffset + v2ReplyBytes.byteLength) });
+      }, 5);
+    };
+    const wireStz = await LN.queryStatusz('https://ns1.bitecho.org', { timeoutMs: 2000 });
+    if (!sentWireBytes || !wireStz || wireStz.ok !== true || wireStz.transport !== 'wire' || wireStz.fallback !== false || wireStz.epoch !== 98765) {
+      throw new Error('BIP-076-HOTFIX wire :v 2 :rpc/reply smoke check failed: ' + JSON.stringify(wireStz));
+    }
+    console.log('BIP-076-HOTFIX headless WebRTC DataChannel :v 2 :rpc/reply + v1 rejection verified on :advanced bundle!');
+  } finally {
+    Date.now = _origDateNow;
+    globalThis.RTCPeerConnection = _origRtc;
+    globalThis.fetch = origFetch;
+    if (typeof B.disconnectMesh === 'function') B.disconnectMesh();
   }
   const pendList = await LN.listPendingOffers();
   if (!pendList || !pendList.ok || !Array.isArray(pendList.pendingOffers)) {

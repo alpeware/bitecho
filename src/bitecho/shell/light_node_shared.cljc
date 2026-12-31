@@ -3730,9 +3730,9 @@
                decoded (if ((:bytes-pred io) payload)
                          (:value (fressian/decode-wire-bounded payload))
                          (fressian/strip-untrusted-crypto-tags payload))
-               inner (or (:payload decoded) decoded)]
+               inner (or (env2/extract-wire-rpc-res decoded)
+                         (env2/extract-wire-rpc-res (:payload decoded)))]
            (when (and (map? inner)
-                      (= :rpc-res (:type inner))
                       (= req-id (:req-id inner))
                       (:ok? (rpc/validate-rpc-res inner)))
              (settle! inner)))))

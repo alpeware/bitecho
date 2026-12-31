@@ -2008,15 +2008,16 @@
    (let [has-chunk? (boolean (seq @mesh-chunk-handlers-atom))
          has-rpc? (boolean (seq (get @process-runtime-atom :rpc-wire-callbacks)))]
      (when (or has-chunk? has-rpc?)
-       (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))]
+       (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))
+             rpc-res (when has-rpc? (env2/extract-wire-rpc-res decoded))]
          (cond
-           (and has-rpc? (map? decoded) (= :rpc-res (:type decoded)))
-           (let [req-id (str (:req-id decoded))
+           rpc-res
+           (let [req-id (str (:req-id rpc-res))
                  handler (get-in @process-runtime-atom [:rpc-wire-callbacks req-id])]
              (when (fn? handler)
                (swap! process-runtime-atom update :rpc-wire-callbacks dissoc req-id)
                (try
-                 (handler decoded)
+                 (handler rpc-res)
                  (catch :default e
                    (let [msg (or (ex-message e) (str e))]
                      (when state-atom

@@ -3422,180 +3422,135 @@
       (is (true? (:granted? (ab/check-app-grant st1 origin cid :sensitive-read 2000))))
       (is (false? (:granted? (ab/check-app-grant st1 origin cid :mutation 2000))))))
 
-  (testing "SCI REPL Studio: read-only peer-RPC diagnostic ops classify as :sensitive-read"
-    (doseq [op ["status" "peers" "diagnostics" "epoch" "subnets"]]
-      (is (= :sensitive-read
-             (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
-                                        {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))
-          (str "Expected :sensitive-read for peer-RPC op " op))))
-
-  (testing "SCI REPL Studio: privileged/unknown peer-RPC ops remain strictly :forbidden"
-    (doseq [op ["devops-admin" "host-metrics" "service-status" "log-tail" "unknown-op" ""]]
-      (is (= :forbidden
-             (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
-                                        {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))
-          (str "Expected :forbidden for peer-RPC op " op)))))
+  (testing "SCI REPL Studio: read-only peer-RPC diagnostic ops -> :sensitive-read; privileged/unknown -> :forbidden"
+    (doseq [[expected ops] [[:sensitive-read ["status" "peers" "diagnostics" "epoch" "subnets"]]
+                            [:forbidden ["devops-admin" "host-metrics" "service-status" "log-tail" "unknown-op" ""]]]
+            op ops]
+      (is (= expected (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
+                                                 {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))))))
 
 (deftest test-axiom-m2-independent-key-holder-pointer-verification
   (let [auth "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
         path "plans/mealy-studio.html"
         cid  "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
-        origin (str "bitecho-app://" auth "/" path)]
+        origin (str "bitecho-app://" auth "/" path)
+        base {:app-origin origin :app-cid cid :pointer-authority auth
+              :pointer-path path :pointer-target-cid cid :pointer-sig-ok? true}]
     (testing "Valid independently verified pointer passes"
-      (let [res (ab/verify-app-grant-identity
-                 {:app-origin origin
-                  :app-cid cid
-                  :pointer-authority auth
-                  :pointer-path path
-                  :pointer-target-cid cid
-                  :pointer-sig-ok? true})]
+      (let [res (ab/verify-app-grant-identity base)]
         (is (true? (:ok? res)))
         (is (= [origin cid] (:grant-key res)))))
 
     (testing "Forged app_origin, CID mismatch, or unverified pointer fails closed"
-      (is (= :app-origin-pointer-unverified
-             (:error (ab/verify-app-grant-identity
-                      {:app-origin origin
-                       :app-cid cid
-                       :pointer-authority auth
-                       :pointer-path path
-                       :pointer-target-cid cid
-                       :pointer-sig-ok? false}))))
-      (is (= :app-origin-authority-mismatch
-             (:error (ab/verify-app-grant-identity
-                      {:app-origin origin
-                       :app-cid cid
-                       :pointer-authority "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                       :pointer-path path
-                       :pointer-target-cid cid
-                       :pointer-sig-ok? true}))))
-      (is (= :app-origin-cid-mismatch
-             (:error (ab/verify-app-grant-identity
-                      {:app-origin origin
-                       :app-cid cid
-                       :pointer-authority auth
-                       :pointer-path path
-                       :pointer-target-cid "0000000000000000000000000000000000000000000000000000000000000000"
-                       :pointer-sig-ok? true})))))))
+      (doseq [[k v err] [[:pointer-sig-ok? false :app-origin-pointer-unverified]
+                         [:pointer-authority "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :app-origin-authority-mismatch]
+                         [:pointer-target-cid "0000000000000000000000000000000000000000000000000000000000000000" :app-origin-cid-mismatch]]]
+        (is (= err (:error (ab/verify-app-grant-identity (assoc base k v)))))))))
 
 (deftest test-lumen-h2-h3-smuggle-stripping-and-bc-shape-validation
   (testing "Lumen H2: canonical sessionId/session_id/to smuggling detection & deep caller-field stripping"
-    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "sessionId" "victim-session-123"})))
-    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"session_id" "victim-1"}})))
-    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"to" "victim-peer"}})))
+    (doseq [m [{"cmd" "rpc" "sessionId" "victim-session-123"}
+               {"cmd" "rpc" "args" {"session_id" "victim-1"}}
+               {"cmd" "rpc" "args" {"to" "victim-peer"}}]]
+      (is (true? (ab/contains-smuggled-session-key? m))))
     (is (false? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}})))
     (let [stripped (ab/strip-caller-app-fields
                     {"name" "bitecho_ctl"
-                     "arguments" {"cmd" "rpc"
-                                  "capability_scope" "elevated"
+                     "arguments" {"cmd" "rpc" "capability_scope" "elevated"
                                   "app_origin" "bitecho-app://evil/x.html"
                                   "args" {"peer" "pk" "op" "mealy/launch" "appCid" "deadbeef"}}})]
       (is (true? (:ok? stripped)))
-      (is (nil? (get-in stripped [:value "arguments" "capability_scope"])))
-      (is (nil? (get-in stripped [:value "arguments" "app_origin"])))
-      (is (nil? (get-in stripped [:value "arguments" "args" "appCid"])))
+      (doseq [p [[:value "arguments" "capability_scope"] [:value "arguments" "app_origin"] [:value "arguments" "args" "appCid"]]]
+        (is (nil? (get-in stripped p))))
       (is (= "mealy/launch" (get-in stripped [:value "arguments" "args" "op"]))))
-    (let [deep-obj (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18))]
-      (is (= {:ok? false :error :relay-params-depth-exceeded}
-             (ab/strip-caller-app-fields deep-obj)))))
+    (is (= {:ok? false :error :relay-params-depth-exceeded}
+           (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18))))))
 
   (testing "Lumen H3: reply_channel reflection rejected, responses ignored, non-map args -> -32602"
-    (is (false? (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")))
-    (is (true? (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")))
-    (is (= :ignore (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))))
+    (is (= [false true :ignore]
+           [(mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")
+            (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
+            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))]))
     (let [bad (ab/validate-attributed-bc-request
                {"jsonrpc" "2.0" "id" 303 "method" "tools/call"
                 "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}})]
-      (is (= :reject (:action bad)))
-      (is (= -32602 (:code bad))))))
+      (is (= [:reject -32602] [(:action bad) (:code bad)])))))
 
 (deftest test-datalog-query-browser-rpc-scope-classification
   (testing "FIX-BROWSER-DATALOG-QUERY-ALLOWLIST: unpaid datalog-query -> :sensitive-read, paid -> :paid-mutation, unknown/plugin -> :forbidden"
     (let [peer "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          payment {"max_price_ech" 25 "settlement_mode" "escrow"}]
+          payment {"max_price_ech" 25 "settlement_mode" "escrow"}
+          cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" %)]
       (doseq [op ["datalog-query" ":datalog-query" :datalog-query]]
-        (is (= :sensitive-read
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "args" {"peer" peer "op" op}}))
-            (str "Expected unpaid " op " to classify as :sensitive-read"))
-        (is (= :paid-mutation
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))
-            (str "Expected nested-payment " op " to classify as :paid-mutation"))
-        (is (= :paid-mutation
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "payment" payment "args" {"peer" peer "op" op}}))
-            (str "Expected top-level-payment " op " to classify as :paid-mutation"))
-        (is (= :paid-mutation
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "args" {"peer" peer "op" op "payload" {"query" "[:find ?e]" "payment" payment}}}))
-            (str "Lumen M1: Expected args.payload.payment " op " to classify as :paid-mutation"))
-        (is (= :paid-mutation
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "payload" {:payment payment} "args" {"peer" peer "op" op}}))
-            (str "Lumen M1: Expected top-level payload.:payment " op " to classify as :paid-mutation")))
+        (is (= :sensitive-read (cls {"cmd" "rpc" "args" {"peer" peer "op" op}})))
+        (doseq [args [{"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}
+                      {"cmd" "rpc" "payment" payment "args" {"peer" peer "op" op}}
+                      {"cmd" "rpc" "args" {"peer" peer "op" op "payload" {"query" "[:find ?e]" "payment" payment}}}
+                      {"cmd" "rpc" "payload" {:payment payment} "args" {"peer" peer "op" op}}]]
+          (is (= :paid-mutation (cls args)))))
       ;; Lumen M1: strip-payment-fields strips payment inside payload (top-level & under args)
       (let [stripped (ab/strip-payment-fields
                       {"cmd" "rpc"
                        "payload" {"query" "[:find ?e]" "payment" payment :payment payment}
                        "args" {"op" "datalog-query"
                                "payload" {"query" "[:find ?e]" "payment" payment :payment payment}}})]
-        (is (nil? (get-in stripped ["payload" "payment"])))
-        (is (nil? (get-in stripped ["payload" :payment])))
-        (is (nil? (get-in stripped ["args" "payload" "payment"])))
-        (is (nil? (get-in stripped ["args" "payload" :payment])))
+        (doseq [p [["payload" "payment"] ["payload" :payment] ["args" "payload" "payment"] ["args" "payload" :payment]]]
+          (is (nil? (get-in stripped p))))
         (is (= "[:find ?e]" (get-in stripped ["args" "payload" "query"]))))
       (doseq [op ["plugin.echo-calc/eval" ":plugin.echo-calc/eval" "plugin.foo/bar" "unknown-op" "admin/wipe"]]
-        (is (= :forbidden
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "args" {"peer" peer "op" op}}))
-            (str "Expected unpaid " op " to remain :forbidden"))
-        (is (= :forbidden
-               (ab/classify-app-rpc-scope
-                "tools/call" "bitecho_ctl"
-                {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))
-            (str "Expected paid " op " to remain :forbidden")))
+        (is (= :forbidden (cls {"cmd" "rpc" "args" {"peer" peer "op" op}})))
+        (is (= :forbidden (cls {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))))
       ;; Paid datalog-query NEVER reuses cached 30-min :mutation or :sensitive-read grant
       (let [origin "bitecho-app://302a300506032b6570032100abcd/plans/datalog-demo.html"
             cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-            [st1 _] (ab/transition-app-grants (ab/init-app-grant-state)
-                                              {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms 1000})
-            [st2 _] (ab/transition-app-grants st1
-                                              {:type :grant :app-origin origin :cid cid :scope :sensitive-read :now-ms 1001})]
-        (is (true? (:granted? (ab/check-app-grant st2 origin cid :sensitive-read 2000))))
-        (is (false? (:granted? (ab/check-app-grant st2 origin cid :paid-mutation 2000))))
-        (is (= :paid-mutation-per-call-required (:reason (ab/check-app-grant st2 origin cid :paid-mutation 2000)))))))
+            st2 (reduce #(first (ab/transition-app-grants %1 (assoc %2 :type :grant :app-origin origin :cid cid)))
+                        (ab/init-app-grant-state)
+                        [{:scope :mutation :now-ms 1000} {:scope :sensitive-read :now-ms 1001}])
+            pm (ab/check-app-grant st2 origin cid :paid-mutation 2000)]
+        (is (= [true false :paid-mutation-per-call-required]
+               [(:granted? (ab/check-app-grant st2 origin cid :sensitive-read 2000)) (:granted? pm) (:reason pm)])))))
 
   (testing "Generative check: datalog-query scope depends strictly on payment presence (incl. payload); unknown/plugin ops stay :forbidden"
-    (let [res (tc/quick-check
+    (let [cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" %)
+          res (tc/quick-check
                50
                (prop/for-all [dl-op (gen/elements ["datalog-query" ":datalog-query" :datalog-query])
                               bad-op (gen/elements ["plugin.calc/run" ":plugin.calc/run" "plugin.x/y" "evil-op" "exec"])
                               pay-loc (gen/elements [:none :top :nested-args :top-payload :nested-payload])
                               price (gen/choose 1 1000)]
                              (let [pay {"max_price_ech" price}
-                                   has-pay? (not= :none pay-loc)
                                    dl-args (case pay-loc
                                              :none {"cmd" "rpc" "args" {"op" dl-op}}
                                              :top {"cmd" "rpc" "payment" pay "args" {"op" dl-op}}
                                              :nested-args {"cmd" "rpc" "args" {"op" dl-op "payment" pay}}
                                              :top-payload {"cmd" "rpc" "payload" {"payment" pay} "args" {"op" dl-op}}
-                                             :nested-payload {"cmd" "rpc" "args" {"op" dl-op "payload" {"payment" pay}}})
-                                   stripped (ab/strip-payment-fields dl-args)
-                                   bad-args (if has-pay?
-                                              {"cmd" "rpc" "args" {"op" bad-op "payment" pay}}
-                                              {"cmd" "rpc" "args" {"op" bad-op}})]
-                               (and (= (if has-pay? :paid-mutation :sensitive-read)
-                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" dl-args))
-                                    (= :sensitive-read
-                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" stripped))
-                                    (= :forbidden
-                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" bad-args))))))]
+                                             :nested-payload {"cmd" "rpc" "args" {"op" dl-op "payload" {"payment" pay}}})]
+                               (and (= (if (= :none pay-loc) :sensitive-read :paid-mutation) (cls dl-args))
+                                    (= :sensitive-read (cls (ab/strip-payment-fields dl-args)))
+                                    (= :forbidden (cls {"cmd" "rpc" "args" (cond-> {"op" bad-op} (not= :none pay-loc) (assoc "payment" pay))}))))))]
       (is (true? (:result res)) (pr-str res)))))
+
+(defspec ^{:doc "BIP-076-HOTFIX: Full browser WebRTC wire RPC round-trip over Envelope v2 :rpc/reply and v1 rejection."}
+  prop-browser-wire-rpc-v2-reply-roundtrip 15
+  (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
+                 op (gen/elements [:statusz :chain-state :pointer-get])
+                 ok? gen/boolean
+                 epoch (gen/choose 1 100000)]
+                (let [kp (crypto/generate-keypair)
+                      req-id (str "rpc-" req-suffix)
+                      signed (browser/sign-wire-rpc-envelope
+                              {:type :rpc-req :req-id req-id :op op :payload {:epoch epoch}}
+                              (basalt/bytes->hex (:public-key kp)) (:private-key kp))
+                      unwrapped (:unwrapped (server-shared/unwrap-server-agent-event-and-track (fressian/encode-wire signed) {}))
+                      data {:epoch epoch :op (name op)}
+                      rpc-res (transport-rpc/make-rpc-res (:req-id unwrapped) ok? data (when-not ok? :rpc-failed))
+                      dec-v2 (browser/decode-browser-wire-bounded
+                              (env2/encode-wire-rpc-reply rpc-res {:op (:op unwrapped) :to (:sender unwrapped)}))
+                      extracted (env2/extract-wire-rpc-res (:value dec-v2))
+                      dec-v1 (browser/decode-browser-wire-bounded (fressian/encode-wire rpc-res))]
+                  (and (= [req-id true :v2 :rpc/reply]
+                          [(:req-id unwrapped) (:ok? dec-v2) (:env2-kind dec-v2) (get-in dec-v2 [:value :t])])
+                       (= [req-id ok? data true false :env2-v1-wire-retired]
+                          [(:req-id extracted) (:ok? extracted) (:data extracted)
+                           (:ok? (transport-rpc/validate-rpc-res extracted)) (:ok? dec-v1) (:error dec-v1)])))))
 
