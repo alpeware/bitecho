@@ -2009,7 +2009,8 @@
          has-rpc? (boolean (seq (get @process-runtime-atom :rpc-wire-callbacks)))]
      (when (or has-chunk? has-rpc?)
        (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))
-             rpc-res (when has-rpc? (env2/extract-wire-rpc-res decoded))]
+             rpc-res (when has-rpc? (env2/extract-wire-rpc-res decoded))
+             chunk-res (when (and has-chunk? (not rpc-res)) (env2/extract-wire-typed-reply decoded :artifact-blob-chunk-res))]
          (cond
            rpc-res
            (let [req-id (str (:req-id rpc-res))
@@ -2029,13 +2030,13 @@
                                    "detail" msg})))))
                true))
 
-           (and has-chunk? (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
-           (let [req-id (:req-id decoded)
-                 cid (str (:cid decoded))
+           chunk-res
+           (let [req-id (:req-id chunk-res)
+                 cid (str (:cid chunk-res))
                  handler (when req-id (get @mesh-chunk-handlers-atom req-id))]
              (when (fn? handler)
                (try
-                 (handler decoded)
+                 (handler chunk-res)
                  (catch :default e
                    (let [msg (or (ex-message e) (str e))]
                      (when state-atom

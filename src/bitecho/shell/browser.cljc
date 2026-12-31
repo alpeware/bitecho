@@ -4308,44 +4308,26 @@
 (defn decode-browser-wire-bounded
   "BIP-060 Wave 3A strict v2 bounded browser wire decoder:
    - Enforces strict v2 bounds (`default-bounded-decode-opts`, `:class :cas-chunk`,
-     `:allow-backrefs? false`) in a single bounded pass.
+     `:max-nodes 16384`, `:max-collection-len 4096`, `:allow-backrefs? false`) in a single bounded pass.
    - Unconditionally rejects non-v2 wire frames fail-closed with `:env2-v1-wire-retired`
      and a Rule 5 `:fx/diagnose` map (zero silent drops)."
   ([raw-or-bytes] (decode-browser-wire-bounded raw-or-bytes nil))
   ([raw-or-bytes opts]
-   (let [v1-retired {:ok? false
-                     :error :env2-v1-wire-retired
-                     :env2-kind :rejected
-                     :diagnose {:fx/type :fx/diagnose
-                                :type "diagnose"
-                                :kind :browser-wire-decode-rejected
-                                :reason "env2-v1-wire-retired"}}]
+   (let [rej (fn [err] {:ok? false :error err :env2-kind :rejected
+                        :diagnose {:fx/type :fx/diagnose :type "diagnose" :kind :browser-wire-decode-rejected :reason (name err)}})
+         v1-retired (rej :env2-v1-wire-retired)]
      (if (map? raw-or-bytes)
-       (if (= 2 (get raw-or-bytes :v))
-         {:ok? true
-          :value raw-or-bytes
-          :env2-kind :v2}
-         v1-retired)
-       (let [strict-merged (merge (dissoc opts :strict-v2?)
-                                  (assoc fressian/default-bounded-decode-opts
-                                         :class :cas-chunk
-                                         :allow-backrefs? false))
-             dr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
+       (if (= 2 (:v raw-or-bytes)) {:ok? true :value raw-or-bytes :env2-kind :v2} v1-retired)
+       (let [dr (fressian/decode-wire-bounded
+                 raw-or-bytes
+                 (merge (dissoc opts :strict-v2?)
+                        (assoc fressian/default-bounded-decode-opts
+                               :class :cas-chunk :max-nodes 16384 :max-collection-len 4096 :allow-backrefs? false)))]
          (if-not (true? (:ok? dr))
-           (let [err-kw (or (:error dr) :wire-decode-failed)]
-             {:ok? false
-              :error err-kw
-              :env2-kind :rejected
-              :diagnose {:fx/type :fx/diagnose
-                         :type "diagnose"
-                         :kind :browser-wire-decode-rejected
-                         :reason (name err-kw)}})
+           (rej (or (:error dr) :wire-decode-failed))
            (let [v (:value dr)]
-             (if (and (map? v) (= 2 (get v :v)))
-               {:ok? true
-                :value v
-                :env2-kind :v2
-                :stats (:stats dr)}
+             (if (and (map? v) (= 2 (:v v)))
+               {:ok? true :value v :env2-kind :v2 :stats (:stats dr)}
                v1-retired))))))))
 
 ;; =============================================================================
@@ -4372,37 +4354,27 @@
   [statusz]
   (when (map? statusz)
     (let [sf (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags")]
-      (boolean
-       (and (map? sf)
-            (or (true? (:env2_read sf))
-                (true? (get sf "env2_read"))
-                (true? (:envelope-v2-read? sf))))))))
+      (boolean (and (map? sf) (true? (schema/kget sf :env2_read "env2_read" :envelope-v2-read?)))))))
 
 (defn record-browser-peer-env2-cap-from-statusz
   "Pure Wave 40 D2 reducer: updates `[:light-state :env2-state :peer-caps peer-key]`
    when `/statusz` advertises `env2_read == true`. Leaves unknown/v1-only peers absent."
   [node peer-id statusz]
-  (if-not (and (map? node) (statusz-supports-env2-read? statusz))
-    node
-    (if-let [nk (normalize-browser-env2-peer-key peer-id)]
-      (assoc-in node [:light-state :env2-state :peer-caps nk] {:min-v 1 :max-v 2})
-      node)))
+  (if-let [nk (when (and (map? node) (statusz-supports-env2-read? statusz)) (normalize-browser-env2-peer-key peer-id))]
+    (assoc-in node [:light-state :env2-state :peer-caps nk] {:min-v 1 :max-v 2})
+    node))
 
 (defn select-open-storage-rpc-peer
   "Pure Wave 40 D1 helper: chooses an open relay peer (`ns1..ns3`) for WebRTC-first
    Storage RPC, preferring the peer derived from `:relay-url` if open, else deterministic
    order `ns1 -> ns2 -> ns3`. Returns `nil` when `:relay-only?` is true or none are open."
   [open-peers opts]
-  (when-not (boolean (schema/kget opts :relay-only? :relayOnly))
+  (when-not (schema/kget opts :relay-only? :relayOnly)
     (let [open-set (set (map #(if (keyword? %) (name %) (str %)) open-peers))
-          pref (when-let [ru (schema/kget opts :relay-url :relay_url :relayUrl)]
-                 (relay-url->peer-id ru))]
-      (cond
-        (and pref (contains? open-set pref) (some #{pref} storage-rpc-relay-peer-order))
+          pref (some-> (schema/kget opts :relay-url :relay_url :relayUrl) relay-url->peer-id)]
+      (if (and pref (open-set pref) (some #{pref} storage-rpc-relay-peer-order))
         pref
-
-        :else
-        (some #(when (contains? open-set %) %) storage-rpc-relay-peer-order)))))
+        (some open-set storage-rpc-relay-peer-order)))))
 
 (defn browser-artifact-base-url
   "Normalizes a browser relay URL to its artifact/storage root origin."

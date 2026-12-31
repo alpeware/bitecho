@@ -1355,87 +1355,52 @@
                        (false? (:valid-cid? bad-r))))))
 
 (deftest test-g-d2-lifted-browser-wire-http-backup-and-tracker-helpers
-  (testing "keybox URL/pointer/commit and inbound wire event/decode projection"
-    (is (= "https://bitecho.org"
-           (browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil
-                                                     #(str/replace (str %) #"/relay/v1$" ""))))
-    (is (false? (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))))
-    (let [bcast (browser/build-broadcast-received-event {"from" "pk1" "text" "hi" "encrypted" true} "s1" 1000)]
-      (is (= "broadcast-received" (:type bcast)))
-      (is (= "s1" (:subnet-id bcast)))
-      (is (true? (:encrypted bcast))))
-    (let [n1 (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid})]
-      (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rejected-count]))))
-    (let [ev (browser/project-inbound-wire-events
-              {:prev-st {:pending-offers {} :sessions {} :inbox [] :broadcast-inbox []}
-               :new-st {:pending-offers {"o1" {:caller "bob" :price 5 :burn 50 :epoch 2}}
-                        :sessions {"s1" {:peer "bob" :state :open}}
-                        :inbox [{:session-id "s1" :sender "bob" :seq 1 :text "hello"}]
-                        :broadcast-inbox [{:from "bob" :text "bcast"}]}
-               :stdout-events [{"event" "peer-rpc-exec-request" "op" "sci-eval"}]
-               :now-ms 42})]
-      (is (= 2 (count (:new-msgs ev))))
-      (is (= 1 (count (:new-offers ev))))
-      (is (= 2 (count (:pre-routing-events ev))))
-      (is (= 1 (count (:sci-eval-requests ev))))))
-
-  (testing "chain-state verification fail-closed, statusz base URL, chunked manifest/emit formatters"
-    (let [r (browser/verify-and-apply-chain-state-response {:node {} :pk "aa" :nonce "n" :resp {:snapshots []} :transport-kw :http})]
-      (is (false? (:updated? r)))
-      (is (= "no-verified-relay-snapshots" (get-in r [:result :error]))))
-    (is (= "https://ns2.bitecho.org" (browser/resolve-statusz-base-url nil "ns2")))
-    (is (false? (:ok? (browser/validate-chunked-artifact-manifest
-                       {:raw-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))))
-    (is (true? (get (browser/format-chunked-artifact-emit-result
-                     {:event :chunked-artifact-complete}
-                     {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []}
-                     {:diagnostics {}} nil)
-                    "ok")))
-    (is (false? (get (browser/format-chunked-artifact-emit-result
-                      {:event :chunked-artifact-failed :reason :timeout}
-                      {:manifest-cid "m1" :diagnostics []}
-                      {:diagnostics {}} nil)
-                     "ok"))))
-
-  (testing "backup validation, upload headers, payment error, restore planner"
-    (is (false? (:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))))
-    (is (true? (:ok? (browser/validate-backup-blob-sig (fressian/utf8->bytes "sig")))))
-    (let [hdrs (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil (fressian/utf8->bytes "sig"))]
-      (is (= "cid1" (get hdrs "X-Bitecho-Blob-Cid"))))
-    (let [pe (browser/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402)]
-      (is (= "insufficient-balance" (get-in pe [:wire "rpc_error"]))))
-    (is (= :inline (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))))
-    (is (= :hardware-unlock-required (:mode (browser/plan-backup-restore-request {} {} nil))))
-    (is (= :remote (:mode (browser/plan-backup-restore-request {} {} "pk1")))))
-
-  (testing "artifact RPC context, remote fallback planner/formatter, hardware faucet planner, tracker live-fold"
-    (let [node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
-          plan {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :urls ["https://bitecho.org/artifact/v1/blob/a"]}
-          ctx (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan)
-          ctx-disabled (browser/resolve-artifact-rpc-context
-                        node
-                        {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}}
-                        plan)
-          ctx-sorted-disabled (browser/resolve-artifact-rpc-context
-                               (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")})
-                               (sorted-map "preferStorageRpc" false)
-                               plan)]
-      (is (true? (:prefer-rpc? ctx)))
-      (is (false? (:prefer-rpc? ctx-disabled)))
-      (is (false? (:prefer-rpc? ctx-sorted-disabled))))
-    (is (= :conflict (:action (browser/plan-remote-artifact-fallback {} {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "path" "x"} "https://bitecho.org"))))
-    (is (= :untrusted-base (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))))
-    (is (= :by-cid (:action (browser/plan-remote-artifact-fallback {} {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} "https://bitecho.org"))))
-    (is (= :by-pointer (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))))
-    (let [fmt (browser/format-remote-artifact-fallback-response
-               {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
-      (is (true? (get-in fmt [:response "ok"])))
-      (is (false? (:sig-verified? fmt))))
-    (is (false? (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))))
-    (is (true? (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))))
-    (is (= :invalid-query (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)))
-    (let [tf (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})]
-      (is (map? (:response tf))))))
+  (let [cid64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        bcast (browser/build-broadcast-received-event {"from" "pk1" "text" "hi" "encrypted" true} "s1" 1000)
+        ev (browser/project-inbound-wire-events
+            {:prev-st {:pending-offers {} :sessions {} :inbox [] :broadcast-inbox []}
+             :new-st {:pending-offers {"o1" {:caller "bob" :price 5 :burn 50 :epoch 2}}
+                      :sessions {"s1" {:peer "bob" :state :open}}
+                      :inbox [{:session-id "s1" :sender "bob" :seq 1 :text "hello"}]
+                      :broadcast-inbox [{:from "bob" :text "bcast"}]}
+             :stdout-events [{"event" "peer-rpc-exec-request" "op" "sci-eval"}] :now-ms 42})
+        cs (browser/verify-and-apply-chain-state-response {:node {} :pk "aa" :nonce "n" :resp {:snapshots []} :transport-kw :http})
+        sig (fressian/utf8->bytes "sig")
+        node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
+        plan {:cid cid64 :urls ["https://bitecho.org/artifact/v1/blob/a"]}
+        fmt (browser/format-remote-artifact-fallback-response {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
+    (is (= ["https://bitecho.org" false "broadcast-received" "s1" true 1 2 1 2 1]
+           [(browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil #(str/replace (str %) #"/relay/v1$" ""))
+            (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))
+            (:type bcast) (:subnet-id bcast) (:encrypted bcast)
+            (get-in (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid}) [:light-state :diagnostics :env2-rejected-count])
+            (count (:new-msgs ev)) (count (:new-offers ev)) (count (:pre-routing-events ev)) (count (:sci-eval-requests ev))]))
+    (is (= [false "no-verified-relay-snapshots" "https://ns2.bitecho.org" false true false]
+           [(:updated? cs) (get-in cs [:result :error]) (browser/resolve-statusz-base-url nil "ns2")
+            (:ok? (browser/validate-chunked-artifact-manifest {:raw-cid cid64 :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))
+            (get (browser/format-chunked-artifact-emit-result {:event :chunked-artifact-complete} {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []} {:diagnostics {}} nil) "ok")
+            (get (browser/format-chunked-artifact-emit-result {:event :chunked-artifact-failed :reason :timeout} {:manifest-cid "m1" :diagnostics []} {:diagnostics {}} nil) "ok")]))
+    (is (= [false true "cid1" "insufficient-balance" :inline :hardware-unlock-required :remote]
+           [(:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))
+            (:ok? (browser/validate-backup-blob-sig sig))
+            (get (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil sig) "X-Bitecho-Blob-Cid")
+            (get-in (browser/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402) [:wire "rpc_error"])
+            (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))
+            (:mode (browser/plan-backup-restore-request {} {} nil))
+            (:mode (browser/plan-backup-restore-request {} {} "pk1"))]))
+    (is (= [true false false :conflict :untrusted-base :by-cid :by-pointer true false false true :invalid-query true]
+           [(:prefer-rpc? (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan))
+            (:prefer-rpc? (browser/resolve-artifact-rpc-context node {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}} plan))
+            (:prefer-rpc? (browser/resolve-artifact-rpc-context (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")}) (sorted-map "preferStorageRpc" false) plan))
+            (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64 "path" "x"} "https://bitecho.org"))
+            (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))
+            (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64} "https://bitecho.org"))
+            (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))
+            (get-in fmt [:response "ok"]) (:sig-verified? fmt)
+            (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))
+            (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))
+            (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)
+            (map? (:response (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})))]))))
 
 (deftest default-bootstrap-descriptor-verifies-under-pqc-gen2-test
   (testing "Browser fallback default-bootstrap-descriptor and repo devnet/bootstrap.{edn,txt} verify under 2-of-3 W4_MS PQC at Gen-2 epochs"
@@ -1489,110 +1454,56 @@
 (defspec ^{:doc "Generative proof that map ICE candidates enforce key-len, string-value-len, key-count, and scalar-only bounds."}
   prop-map-candidate-bounds-enforced 80
   (prop/for-all [cands (gen/vector gen-map-candidate 0 45)]
-                (let [norm (browser-cli/normalize-browser-event
-                            {}
-                            {"type" "p2p-offer-received"
-                             "sessionId" "sess-w15c"
-                             "candidates" cands})
-                      out (:candidates norm)]
+                (let [out (:candidates (browser-cli/normalize-browser-event {} {"type" "p2p-offer-received" "sessionId" "sess-w15c" "candidates" cands}))]
                   (and (<= (count out) browser-cli/max-browser-event-candidates)
                        (every? (fn [m]
-                                 (and (map? m)
-                                      (<= (count m) browser-cli/max-browser-event-candidate-map-keys)
+                                 (and (map? m) (<= (count m) browser-cli/max-browser-event-candidate-map-keys)
                                       (every? (fn [[k v]]
-                                                (and (cond
-                                                       (string? k) (and (pos? (count k))
-                                                                        (<= (count k) browser-cli/max-browser-event-candidate-key-len))
-                                                       (keyword? k) (<= (count (name k)) browser-cli/max-browser-event-candidate-key-len)
-                                                       :else false)
-                                                     (cond
-                                                       (nil? v) true
-                                                       (boolean? v) true
-                                                       (number? v) true
-                                                       (string? v) (<= (count v) browser-cli/max-browser-event-candidate-str-len)
-                                                       (keyword? v) (<= (count (name v)) browser-cli/max-browser-event-candidate-key-len)
-                                                       :else false)))
+                                                (and (cond (string? k) (<= 1 (count k) browser-cli/max-browser-event-candidate-key-len)
+                                                           (keyword? k) (<= (count (name k)) browser-cli/max-browser-event-candidate-key-len)
+                                                           :else false)
+                                                     (or (nil? v) (boolean? v) (number? v)
+                                                         (and (string? v) (<= (count v) browser-cli/max-browser-event-candidate-str-len))
+                                                         (and (keyword? v) (<= (count (name v)) browser-cli/max-browser-event-candidate-key-len)))))
                                               m)))
                                out)))))
 
 (deftest test-map-candidate-oversized-values-and-nested-blobs-dropped
-  (testing "Drops oversized string values, oversized keys, nested maps/vectors, while keeping valid scalar maps"
-    (let [good {"candidate" "candidate:1 1 udp 1 192.0.2.1 5015 typ host" "sdpMid" "0" "sdpMLineIndex" 0}
-          huge-val {"candidate" (apply str (repeat 600 "x"))}
-          huge-key {"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" "ok"}
-          nested {"nested" {"inner" "x"}}
-          norm (browser-cli/normalize-browser-event
-                {}
-                {"type" "p2p-offer-received"
-                 "sessionId" "sess-w15c-unit"
-                 "candidates" [good huge-val huge-key nested]})]
-      (is (= [good] (:candidates norm))))))
+  (let [good {"candidate" "candidate:1 1 udp 1 192.0.2.1 5015 typ host" "sdpMid" "0" "sdpMLineIndex" 0}]
+    (is (= [good] (:candidates (browser-cli/normalize-browser-event
+                                {} {"type" "p2p-offer-received" "sessionId" "sess-w15c-unit"
+                                    "candidates" [good {"candidate" (apply str (repeat 600 "x"))}
+                                                  {(apply str (repeat 80 "k")) "ok"} {"nested" {"inner" "x"}}]}))))))
 
 (deftest test-status-core-honors-user-disconnected
-  (testing "user-disconnected? forces closed/disconnected even with open p2p session & relay-fallback"
-    (let [st {:pubkey "pk-self"
-              :subnet-id "devnet.bitecho.org"
-              :sessions {"sid-1" {:peer "pk-peer"
-                                  :state "open"
-                                  :p2p {:connected? true :phase :open :transport :webrtc}}}}
-          rctx {:runtime :browser
-                :user-disconnected? true
-                :connected? true
-                :relay-fallback-active? true
-                :mesh-summary {:user-disconnected? true
-                               :phase :open
-                               :open-peers ["node1" "ns1"]
-                               :dialing-peers ["ns2"]
-                               :relay-fallback-active? true
-                               :degraded? true}}
-          rendered (status-core/render-status st rctx)]
-      (is (false? (get rendered "connected")))
-      (is (= "closed" (get rendered "phase")))
-      (is (= 0 (get rendered "mesh_open_peers")))
-      (is (false? (get rendered "relay_fallback_active")))
-      (is (empty? (get rendered "open_peers"))))))
+  (let [r (status-core/render-status
+           {:pubkey "pk-self" :subnet-id "devnet.bitecho.org"
+            :sessions {"sid-1" {:peer "pk-peer" :state "open" :p2p {:connected? true :phase :open :transport :webrtc}}}}
+           {:runtime :browser :user-disconnected? true :connected? true :relay-fallback-active? true
+            :mesh-summary {:user-disconnected? true :phase :open :open-peers ["node1" "ns1"]
+                           :dialing-peers ["ns2"] :relay-fallback-active? true :degraded? true}})]
+    (is (= [false "closed" 0 false true]
+           [(get r "connected") (get r "phase") (get r "mesh_open_peers") (get r "relay_fallback_active") (empty? (get r "open_peers"))]))))
 
 (deftest test-select-effective-browser-transport-disconnected
-  (testing "user-disconnected? returns disconnected even when relay-url is configured"
-    (is (= "disconnected"
-           (browser/select-effective-browser-transport
-            {:open-peer-count 0
-             :relay-fallback-active? true
-             :conn-transport "webrtc"
-             :relay-url "https://ns1.bitecho.org/relay/v1"
-             :user-disconnected? true})))
-    (is (= "webrtc"
-           (browser/select-effective-browser-transport
-            {:open-peer-count 2
-             :relay-fallback-active? false
-             :conn-transport "webrtc"
-             :relay-url "https://ns1.bitecho.org/relay/v1"
-             :user-disconnected? false})))))
+  (let [base {:conn-transport "webrtc" :relay-url "https://ns1.bitecho.org/relay/v1"}]
+    (is (= ["disconnected" "webrtc"]
+           [(browser/select-effective-browser-transport (assoc base :open-peer-count 0 :relay-fallback-active? true :user-disconnected? true))
+            (browser/select-effective-browser-transport (assoc base :open-peer-count 2 :relay-fallback-active? false :user-disconnected? false))]))))
 
 (deftest test-disconnect-sessions-p2p
-  (testing "Clears :p2p :connected? and :phase :closed while leaving non-p2p sessions intact"
-    (let [out (browser/disconnect-sessions-p2p
-               {"s1" {:peer "a" :state "open" :p2p {:connected? true :phase :open :transport :webrtc}}
-                "s2" {:peer "b" :state "open"}})]
-      (is (false? (get-in out ["s1" :p2p :connected?])))
-      (is (= :closed (get-in out ["s1" :p2p :phase])))
-      (is (= "open" (get-in out ["s1" :state])))
-      (is (= {:peer "b" :state "open"} (get out "s2"))))))
+  (let [out (browser/disconnect-sessions-p2p {"s1" {:peer "a" :state "open" :p2p {:connected? true :phase :open :transport :webrtc}}
+                                              "s2" {:peer "b" :state "open"}})]
+    (is (= [false :closed "open" {:peer "b" :state "open"}]
+           [(get-in out ["s1" :p2p :connected?]) (get-in out ["s1" :p2p :phase]) (get-in out ["s1" :state]) (get out "s2")]))))
 
 (deftest test-consecutive-rpc-timeout-tracker
-  (testing "Triggers redial on 3rd consecutive timeout and resets cleanly on response"
-    (let [r1 (browser/record-peer-rpc-timeout {} "ns1")
-          r2 (browser/record-peer-rpc-timeout (:counts r1) "ns1")
-          r2-reset (browser/reset-peer-rpc-timeouts (:counts r2) "ns1")
-          r1-again (browser/record-peer-rpc-timeout r2-reset "ns1")
-          r2-again (browser/record-peer-rpc-timeout (:counts r1-again) "ns1")
-          r3 (browser/record-peer-rpc-timeout (:counts r2-again) "ns1")]
-      (is (false? (:redial? r1)))
-      (is (false? (:redial? r2)))
-      (is (false? (:redial? r1-again)))
-      (is (false? (:redial? r2-again)))
-      (is (true? (:redial? r3)))
-      (is (= 0 (get (:counts r3) "ns1"))))))
+  (let [rec #(browser/record-peer-rpc-timeout % "ns1")
+        r1 (rec {}) r2 (rec (:counts r1))
+        r1b (rec (browser/reset-peer-rpc-timeouts (:counts r2) "ns1"))
+        r2b (rec (:counts r1b)) r3 (rec (:counts r2b))]
+    (is (= [false false false false true 0]
+           [(:redial? r1) (:redial? r2) (:redial? r1b) (:redial? r2b) (:redial? r3) (get (:counts r3) "ns1")]))))
 
 (defspec ^{:doc "Generative proof that peer timeout redial fires iff consecutive streak hits threshold without contaminating other peers."}
   prop-peer-rpc-timeout-threshold-and-isolation 40
@@ -1687,41 +1598,25 @@
          (is (= :rpc/call (:type d2)))))))
 
 (deftest post-dissoc-ignored-stale-counted-exactly-once-test
-  (testing "dispatch-p2p-dial-conn-event! nil-entry branch emits :counted? true and increments :ignored-stale exactly once"
-    (let [node-atom (atom {:subnet-id "global"
-                           :p2p-dial-conns {}
-                           :p2p-dial-gen-seq 2
-                           :light-state {:diagnostics {}}})
-          closed (atom [])
-          exec-eff! (fn [eff]
-                      (case (:type eff)
-                        :close-transport (swap! closed conj [(:transport eff) (:channel eff)])
-                        :diagnose (when (and (= :ignored-stale (:kind eff))
-                                             (not (:counted? eff)))
-                                    (swap! node-atom update-in [:light-state :diagnostics :ignored-stale] (fnil inc 0)))
-                        nil))
-          effs (browser/dispatch-p2p-dial-conn-event!
-                node-atom
-                "peer-dead"
-                {:type :attach-transport :generation 1 :transport :tp-x :channel :dc-x}
-                exec-eff!)]
-      (is (some #(and (= :ignored-stale (:kind %)) (true? (:counted? %))) effs))
-      (is (= 1 (get-in @node-atom [:light-state :diagnostics :ignored-stale])))
-      (is (= [[:tp-x :dc-x]] @closed))
-      (is (nil? (get-in @node-atom [:p2p-dial-conns "peer-dead"]))))))
+  (let [na (atom {:subnet-id "global" :p2p-dial-conns {} :p2p-dial-gen-seq 2 :light-state {:diagnostics {}}})
+        closed (atom [])
+        effs (browser/dispatch-p2p-dial-conn-event!
+              na "peer-dead" {:type :attach-transport :generation 1 :transport :tp-x :channel :dc-x}
+              #(case (:type %)
+                 :close-transport (swap! closed conj [(:transport %) (:channel %)])
+                 :diagnose (when (and (= :ignored-stale (:kind %)) (not (:counted? %)))
+                             (swap! na update-in [:light-state :diagnostics :ignored-stale] (fnil inc 0)))
+                 nil))]
+    (is (= [true 1 [[:tp-x :dc-x]] nil]
+           [(boolean (some #(and (= :ignored-stale (:kind %)) (true? (:counted? %))) effs))
+            (get-in @na [:light-state :diagnostics :ignored-stale]) @closed (get-in @na [:p2p-dial-conns "peer-dead"])]))))
 
 (deftest canonical-prune-ghost-sessions-test
-  (testing "browser/prune-ghost-sessions preserves keyed open/offered sessions, drops ghosts, and strips :p2p"
-    (let [sessions {"open-ok" {:state "open" :tx-key "k" :p2p {:live true}}
-                    "open-ghost" {:state "open"}
-                    "offered-ok" {:status :offered :ephemeral-priv "e" :p2p {:live true}}
-                    "offered-ghost" {:status :offered}
-                    "other" {:state "closed"}}
-          pruned (browser/prune-ghost-sessions sessions)]
-      (is (= #{"open-ok" "offered-ok"} (set (keys pruned))))
-      (is (nil? (:p2p (get pruned "open-ok"))))
-      (is (nil? (:p2p (get pruned "offered-ok"))))
-      (is (= {} (browser/prune-ghost-sessions nil))))))
+  (let [pruned (browser/prune-ghost-sessions {"open-ok" {:state "open" :tx-key "k" :p2p {:live true}} "open-ghost" {:state "open"}
+                                              "offered-ok" {:status :offered :ephemeral-priv "e" :p2p {:live true}}
+                                              "offered-ghost" {:status :offered} "other" {:state "closed"}})]
+    (is (= [#{"open-ok" "offered-ok"} nil nil {}]
+           [(set (keys pruned)) (:p2p (get pruned "open-ok")) (:p2p (get pruned "offered-ok")) (browser/prune-ghost-sessions nil)]))))
 
 (defn- make-test-bytes
   [n b]
@@ -1729,53 +1624,30 @@
      :cljs (let [u (js/Uint8Array. n)] (.fill u b) u)))
 
 (deftest bounded-browser-decode-and-strict-v2-bounds-test
-  (testing "Valid encoded :v 2 map preserves :v and classifies :env2-kind :v2"
-    (let [wire-bytes (fressian/encode-canonical {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true})
-          res (browser/decode-browser-wire-bounded wire-bytes)]
-      (is (true? (:ok? res)))
-      (is (= 2 (get-in res [:value :v])))
-      (is (= :v2 (:env2-kind res)))
-      (is (= :rpc-res (get-in res [:value :type]))))
-    (let [res (browser/decode-browser-wire-bounded {:v 2 :type :dm})]
-      (is (true? (:ok? res)))
-      (is (= :v2 (:env2-kind res)))))
-
-  (testing "Oversized, empty, corrupted, large-collection, symbol, and backref frames fail closed with counted :diagnose"
-    (let [oversized (make-test-bytes (+ 262144 64) 1)
-          res (browser/decode-browser-wire-bounded oversized)]
-      (is (false? (:ok? res)))
-      (is (= :rejected (:env2-kind res)))
-      (is (= :wire-size-exceeded (:error res)))
-      (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter (:error res))))
-      (is (map? (:diagnose res))))
-    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 0 0))]
-      (is (false? (:ok? res)))
-      (is (= :wire-empty (:error res)))
-      (is (map? (:diagnose res))))
-    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 16 (unchecked-byte 0xFF)))]
-      (is (false? (:ok? res)))
-      (is (some? (:error res)))
-      (is (map? (:diagnose res))))
-    (let [wire-large (fressian/encode-wire {:v 2 :type :env2-frame :entries (vec (range 1200))})
-          res-large (browser/decode-browser-wire-bounded wire-large)
-          res-override (browser/decode-browser-wire-bounded
-                        wire-large
-                        {:strict-v2? true :allow-backrefs? true :max-collection-len 65536 :max-nodes 131072})]
-      (is (false? (:ok? res-large)))
-      (is (= :rejected (:env2-kind res-large)))
-      (is (false? (:ok? res-override)))
-      (is (= :rejected (:env2-kind res-override))))
-    (let [wire-sym (fressian/encode-wire {:v 2 :type :env2-frame :sym 'bitecho/alpha})
-          res-sym (browser/decode-browser-wire-bounded wire-sym {:strict-v2? true :forbidden-tags #{}})]
-      (is (false? (:ok? res-sym)))
-      (is (= :rejected (:env2-kind res-sym))))
-    (let [wire-small (fressian/encode-canonical {:v 2 :t :ping :id "small-1"})
-          res-small (browser/decode-browser-wire-bounded wire-small)]
-      (is (true? (:ok? res-small)))
-      (is (= :v2 (:env2-kind res-small))))
-    (is (= :env2-forbidden-wire-backref (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)))
-    (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter :wire-depth-exceeded)))
-    (is (nil? (browser/env2-rejection-detail-counter :wire-empty)))))
+  (let [dec browser/decode-browser-wire-bounded
+        r1 (dec (fressian/encode-canonical {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true}))
+        r2 (dec {:v 2 :type :dm})
+        ro (dec (make-test-bytes (+ 262144 64) 1))
+        re (dec (make-test-bytes 0 0))
+        rc (dec (make-test-bytes 16 (unchecked-byte 0xFF)))
+        wl (fressian/encode-wire {:v 2 :type :env2-frame :entries (vec (range 4200))})
+        rl (dec wl)
+        rv (dec wl {:strict-v2? true :allow-backrefs? true :max-collection-len 65536 :max-nodes 131072})
+        rs (dec (fressian/encode-wire {:v 2 :type :env2-frame :sym 'bitecho/alpha}) {:strict-v2? true :forbidden-tags #{}})
+        rsm (dec (fressian/encode-canonical {:v 2 :t :ping :id "small-1"}))]
+    (is (= [true 2 :v2 :rpc-res true :v2 true :v2]
+           [(:ok? r1) (get-in r1 [:value :v]) (:env2-kind r1) (get-in r1 [:value :type])
+            (:ok? r2) (:env2-kind r2) (:ok? rsm) (:env2-kind rsm)]))
+    (is (= [false :rejected :wire-size-exceeded :wire-bounds-exceeded true
+            false :wire-empty true false true true]
+           [(:ok? ro) (:env2-kind ro) (:error ro) (browser/env2-rejection-detail-counter (:error ro)) (map? (:diagnose ro))
+            (:ok? re) (:error re) (map? (:diagnose re)) (:ok? rc) (some? (:error rc)) (map? (:diagnose rc))]))
+    (is (= [false :rejected false :rejected false :rejected
+            :env2-forbidden-wire-backref :wire-bounds-exceeded nil]
+           [(:ok? rl) (:env2-kind rl) (:ok? rv) (:env2-kind rv) (:ok? rs) (:env2-kind rs)
+            (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)
+            (browser/env2-rejection-detail-counter :wire-depth-exceeded)
+            (browser/env2-rejection-detail-counter :wire-empty)]))))
 
 (defspec ^{:doc "apply-browser-env2-opts handles camelCase/kebab-case and defaults unconditionally to enforcing at t=0."}
   prop-browser-env2-boot-opts-roundtrip 50
@@ -3396,139 +3268,108 @@
                        (= :app-grant-revoked (:reason (first eff2)))))))
 
 (deftest test-axiom-m1-sensitive-reads-require-grant-and-never-ambient
-  (testing "Axiom M1: stranger-signed pointer app calling inbox_list / chat history / artifact_get / rpc-responses requires :sensitive-read"
-    (is (= :public-read (ab/classify-app-rpc-scope "ping" nil nil)))
-    (is (= :public-read (ab/classify-app-rpc-scope "tools/list" nil nil)))
-    (is (= :public-read (ab/classify-app-rpc-scope "tools/call" "bitecho_node" {"op" "status"})))
-    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_node" {"op" "inbox_list"})))
-    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_chat" {"op" "history"})))
-    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_storage" {"op" "artifact_get"})))
-    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc-responses"})))
-    (is (= :mutation (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc" "args" {"op" "mealy/launch"}})))
-    (is (= :mutation (ab/classify-app-rpc-scope "tools/call" "bitecho_send" {"text" "hi"})))
-    (is (= :forbidden (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "export-keys"})))))
+  (doseq [[exp m t a] [[:public-read "ping" nil nil] [:public-read "tools/list" nil nil]
+                       [:public-read "tools/call" "bitecho_node" {"op" "status"}]
+                       [:sensitive-read "tools/call" "bitecho_node" {"op" "inbox_list"}]
+                       [:sensitive-read "tools/call" "bitecho_chat" {"op" "history"}]
+                       [:sensitive-read "tools/call" "bitecho_storage" {"op" "artifact_get"}]
+                       [:sensitive-read "tools/call" "bitecho_ctl" {"cmd" "rpc-responses"}]
+                       [:mutation "tools/call" "bitecho_ctl" {"cmd" "rpc" "args" {"op" "mealy/launch"}}]
+                       [:mutation "tools/call" "bitecho_send" {"text" "hi"}]
+                       [:forbidden "tools/call" "bitecho_ctl" {"cmd" "export-keys"}]]]
+    (is (= exp (ab/classify-app-rpc-scope m t a)))))
 
 (deftest test-sci-repl-studio-rpc-scope-classification-and-grant-isolation
-  (testing "SCI REPL Studio: sci-eval classifies as :mutation and is never auto-allowed by :sensitive-read grant"
-    (is (= :mutation
-           (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
-                                      {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd"
-                                                           "op" "sci-eval"
-                                                           "expr" "(bitecho.repl/status)"}})))
-    (let [origin "bitecho-app://302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62/plans/sci-repl-studio.html"
-          cid    "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
-          st0    (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
-          [st1 _] (ab/transition-app-grants st0 {:type :grant :app-origin origin :cid cid :scope :sensitive-read :now-ms 1000})]
-      (is (true? (:granted? (ab/check-app-grant st1 origin cid :sensitive-read 2000))))
-      (is (false? (:granted? (ab/check-app-grant st1 origin cid :mutation 2000))))))
-
-  (testing "SCI REPL Studio: read-only peer-RPC diagnostic ops -> :sensitive-read; privileged/unknown -> :forbidden"
+  (let [cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc" "args" (merge {"peer" "302a300506032b6570032100abcd"} %)})
+        origin "bitecho-app://302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62/plans/sci-repl-studio.html"
+        cid "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
+        [st1 _] (ab/transition-app-grants (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
+                                          {:type :grant :app-origin origin :cid cid :scope :sensitive-read :now-ms 1000})]
+    (is (= [:mutation true false]
+           [(cls {"op" "sci-eval" "expr" "(bitecho.repl/status)"})
+            (:granted? (ab/check-app-grant st1 origin cid :sensitive-read 2000))
+            (:granted? (ab/check-app-grant st1 origin cid :mutation 2000))]))
     (doseq [[expected ops] [[:sensitive-read ["status" "peers" "diagnostics" "epoch" "subnets"]]
                             [:forbidden ["devops-admin" "host-metrics" "service-status" "log-tail" "unknown-op" ""]]]
             op ops]
-      (is (= expected (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
-                                                 {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))))))
+      (is (= expected (cls {"op" op}))))))
 
 (deftest test-axiom-m2-independent-key-holder-pointer-verification
   (let [auth "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
         path "plans/mealy-studio.html"
-        cid  "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
+        cid "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
         origin (str "bitecho-app://" auth "/" path)
-        base {:app-origin origin :app-cid cid :pointer-authority auth
-              :pointer-path path :pointer-target-cid cid :pointer-sig-ok? true}]
-    (testing "Valid independently verified pointer passes"
-      (let [res (ab/verify-app-grant-identity base)]
-        (is (true? (:ok? res)))
-        (is (= [origin cid] (:grant-key res)))))
-
-    (testing "Forged app_origin, CID mismatch, or unverified pointer fails closed"
-      (doseq [[k v err] [[:pointer-sig-ok? false :app-origin-pointer-unverified]
-                         [:pointer-authority "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :app-origin-authority-mismatch]
-                         [:pointer-target-cid "0000000000000000000000000000000000000000000000000000000000000000" :app-origin-cid-mismatch]]]
-        (is (= err (:error (ab/verify-app-grant-identity (assoc base k v)))))))))
+        base {:app-origin origin :app-cid cid :pointer-authority auth :pointer-path path :pointer-target-cid cid :pointer-sig-ok? true}
+        res (ab/verify-app-grant-identity base)]
+    (is (= [true [origin cid]] [(:ok? res) (:grant-key res)]))
+    (doseq [[k v err] [[:pointer-sig-ok? false :app-origin-pointer-unverified]
+                       [:pointer-authority "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :app-origin-authority-mismatch]
+                       [:pointer-target-cid "0000000000000000000000000000000000000000000000000000000000000000" :app-origin-cid-mismatch]]]
+      (is (= err (:error (ab/verify-app-grant-identity (assoc base k v))))))))
 
 (deftest test-lumen-h2-h3-smuggle-stripping-and-bc-shape-validation
-  (testing "Lumen H2: canonical sessionId/session_id/to smuggling detection & deep caller-field stripping"
-    (doseq [m [{"cmd" "rpc" "sessionId" "victim-session-123"}
-               {"cmd" "rpc" "args" {"session_id" "victim-1"}}
-               {"cmd" "rpc" "args" {"to" "victim-peer"}}]]
-      (is (true? (ab/contains-smuggled-session-key? m))))
-    (is (false? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}})))
-    (let [stripped (ab/strip-caller-app-fields
-                    {"name" "bitecho_ctl"
-                     "arguments" {"cmd" "rpc" "capability_scope" "elevated"
-                                  "app_origin" "bitecho-app://evil/x.html"
-                                  "args" {"peer" "pk" "op" "mealy/launch" "appCid" "deadbeef"}}})]
-      (is (true? (:ok? stripped)))
-      (doseq [p [[:value "arguments" "capability_scope"] [:value "arguments" "app_origin"] [:value "arguments" "args" "appCid"]]]
-        (is (nil? (get-in stripped p))))
-      (is (= "mealy/launch" (get-in stripped [:value "arguments" "args" "op"]))))
-    (is (= {:ok? false :error :relay-params-depth-exceeded}
-           (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18))))))
-
-  (testing "Lumen H3: reply_channel reflection rejected, responses ignored, non-map args -> -32602"
-    (is (= [false true :ignore]
+  (let [stripped (ab/strip-caller-app-fields
+                  {"name" "bitecho_ctl"
+                   "arguments" {"cmd" "rpc" "capability_scope" "elevated" "app_origin" "bitecho-app://evil/x.html"
+                                "args" {"peer" "pk" "op" "mealy/launch" "appCid" "deadbeef"}}})]
+    (is (= [true true true false]
+           (mapv ab/contains-smuggled-session-key?
+                 [{"cmd" "rpc" "sessionId" "victim-session-123"} {"cmd" "rpc" "args" {"session_id" "victim-1"}}
+                  {"cmd" "rpc" "args" {"to" "victim-peer"}} {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}}])))
+    (is (= [true nil nil nil "mealy/launch" {:ok? false :error :relay-params-depth-exceeded}]
+           [(:ok? stripped) (get-in stripped [:value "arguments" "capability_scope"])
+            (get-in stripped [:value "arguments" "app_origin"]) (get-in stripped [:value "arguments" "args" "appCid"])
+            (get-in stripped [:value "arguments" "args" "op"])
+            (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18)))]))
+    (is (= [false true :ignore :reject -32602]
            [(mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")
             (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
-            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))]))
-    (let [bad (ab/validate-attributed-bc-request
-               {"jsonrpc" "2.0" "id" 303 "method" "tools/call"
-                "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}})]
-      (is (= [:reject -32602] [(:action bad) (:code bad)])))))
+            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))
+            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))
+            (:code (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))]))))
 
 (deftest test-datalog-query-browser-rpc-scope-classification
-  (testing "FIX-BROWSER-DATALOG-QUERY-ALLOWLIST: unpaid datalog-query -> :sensitive-read, paid -> :paid-mutation, unknown/plugin -> :forbidden"
-    (let [peer "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          payment {"max_price_ech" 25 "settlement_mode" "escrow"}
-          cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" %)]
-      (doseq [op ["datalog-query" ":datalog-query" :datalog-query]]
-        (is (= :sensitive-read (cls {"cmd" "rpc" "args" {"peer" peer "op" op}})))
-        (doseq [args [{"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}
-                      {"cmd" "rpc" "payment" payment "args" {"peer" peer "op" op}}
-                      {"cmd" "rpc" "args" {"peer" peer "op" op "payload" {"query" "[:find ?e]" "payment" payment}}}
-                      {"cmd" "rpc" "payload" {:payment payment} "args" {"peer" peer "op" op}}]]
-          (is (= :paid-mutation (cls args)))))
-      ;; Lumen M1: strip-payment-fields strips payment inside payload (top-level & under args)
-      (let [stripped (ab/strip-payment-fields
-                      {"cmd" "rpc"
-                       "payload" {"query" "[:find ?e]" "payment" payment :payment payment}
-                       "args" {"op" "datalog-query"
-                               "payload" {"query" "[:find ?e]" "payment" payment :payment payment}}})]
-        (doseq [p [["payload" "payment"] ["payload" :payment] ["args" "payload" "payment"] ["args" "payload" :payment]]]
-          (is (nil? (get-in stripped p))))
-        (is (= "[:find ?e]" (get-in stripped ["args" "payload" "query"]))))
-      (doseq [op ["plugin.echo-calc/eval" ":plugin.echo-calc/eval" "plugin.foo/bar" "unknown-op" "admin/wipe"]]
-        (is (= :forbidden (cls {"cmd" "rpc" "args" {"peer" peer "op" op}})))
-        (is (= :forbidden (cls {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))))
-      ;; Paid datalog-query NEVER reuses cached 30-min :mutation or :sensitive-read grant
-      (let [origin "bitecho-app://302a300506032b6570032100abcd/plans/datalog-demo.html"
-            cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-            st2 (reduce #(first (ab/transition-app-grants %1 (assoc %2 :type :grant :app-origin origin :cid cid)))
-                        (ab/init-app-grant-state)
-                        [{:scope :mutation :now-ms 1000} {:scope :sensitive-read :now-ms 1001}])
-            pm (ab/check-app-grant st2 origin cid :paid-mutation 2000)]
-        (is (= [true false :paid-mutation-per-call-required]
-               [(:granted? (ab/check-app-grant st2 origin cid :sensitive-read 2000)) (:granted? pm) (:reason pm)])))))
-
-  (testing "Generative check: datalog-query scope depends strictly on payment presence (incl. payload); unknown/plugin ops stay :forbidden"
-    (let [cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" %)
-          res (tc/quick-check
-               50
-               (prop/for-all [dl-op (gen/elements ["datalog-query" ":datalog-query" :datalog-query])
-                              bad-op (gen/elements ["plugin.calc/run" ":plugin.calc/run" "plugin.x/y" "evil-op" "exec"])
-                              pay-loc (gen/elements [:none :top :nested-args :top-payload :nested-payload])
-                              price (gen/choose 1 1000)]
-                             (let [pay {"max_price_ech" price}
-                                   dl-args (case pay-loc
-                                             :none {"cmd" "rpc" "args" {"op" dl-op}}
-                                             :top {"cmd" "rpc" "payment" pay "args" {"op" dl-op}}
-                                             :nested-args {"cmd" "rpc" "args" {"op" dl-op "payment" pay}}
-                                             :top-payload {"cmd" "rpc" "payload" {"payment" pay} "args" {"op" dl-op}}
-                                             :nested-payload {"cmd" "rpc" "args" {"op" dl-op "payload" {"payment" pay}}})]
-                               (and (= (if (= :none pay-loc) :sensitive-read :paid-mutation) (cls dl-args))
-                                    (= :sensitive-read (cls (ab/strip-payment-fields dl-args)))
-                                    (= :forbidden (cls {"cmd" "rpc" "args" (cond-> {"op" bad-op} (not= :none pay-loc) (assoc "payment" pay))}))))))]
-      (is (true? (:result res)) (pr-str res)))))
+  (let [peer "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        pay {"max_price_ech" 25 "settlement_mode" "escrow"}
+        cls #(ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" %)
+        stripped (ab/strip-payment-fields
+                  {"cmd" "rpc" "payload" {"query" "[:find ?e]" "payment" pay :payment pay}
+                   "args" {"op" "datalog-query" "payload" {"query" "[:find ?e]" "payment" pay :payment pay}}})
+        origin "bitecho-app://302a300506032b6570032100abcd/plans/datalog-demo.html"
+        cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        st2 (reduce #(first (ab/transition-app-grants %1 (assoc %2 :type :grant :app-origin origin :cid cid)))
+                    (ab/init-app-grant-state) [{:scope :mutation :now-ms 1000} {:scope :sensitive-read :now-ms 1001}])
+        pm (ab/check-app-grant st2 origin cid :paid-mutation 2000)]
+    (doseq [op ["datalog-query" ":datalog-query" :datalog-query]]
+      (is (= [:sensitive-read :paid-mutation :paid-mutation :paid-mutation :paid-mutation]
+             (mapv cls [{"cmd" "rpc" "args" {"peer" peer "op" op}}
+                        {"cmd" "rpc" "args" {"peer" peer "op" op "payment" pay}}
+                        {"cmd" "rpc" "payment" pay "args" {"peer" peer "op" op}}
+                        {"cmd" "rpc" "args" {"peer" peer "op" op "payload" {"query" "[:find ?e]" "payment" pay}}}
+                        {"cmd" "rpc" "payload" {:payment pay} "args" {"peer" peer "op" op}}]))))
+    (is (= [nil nil nil nil "[:find ?e]" true false :paid-mutation-per-call-required]
+           (conj (mapv #(get-in stripped %) [["payload" "payment"] ["payload" :payment] ["args" "payload" "payment"] ["args" "payload" :payment]])
+                 (get-in stripped ["args" "payload" "query"])
+                 (:granted? (ab/check-app-grant st2 origin cid :sensitive-read 2000)) (:granted? pm) (:reason pm))))
+    (doseq [op ["plugin.echo-calc/eval" ":plugin.echo-calc/eval" "plugin.foo/bar" "unknown-op" "admin/wipe"]]
+      (is (= [:forbidden :forbidden] [(cls {"cmd" "rpc" "args" {"peer" peer "op" op}})
+                                      (cls {"cmd" "rpc" "args" {"peer" peer "op" op "payment" pay}})])))
+    (is (true? (:result (tc/quick-check
+                         50
+                         (prop/for-all [dl-op (gen/elements ["datalog-query" ":datalog-query" :datalog-query])
+                                        bad-op (gen/elements ["plugin.calc/run" ":plugin.calc/run" "plugin.x/y" "evil-op" "exec"])
+                                        pay-loc (gen/elements [:none :top :nested-args :top-payload :nested-payload])
+                                        price (gen/choose 1 1000)]
+                                       (let [p {"max_price_ech" price}
+                                             a (case pay-loc
+                                                 :none {"cmd" "rpc" "args" {"op" dl-op}}
+                                                 :top {"cmd" "rpc" "payment" p "args" {"op" dl-op}}
+                                                 :nested-args {"cmd" "rpc" "args" {"op" dl-op "payment" p}}
+                                                 :top-payload {"cmd" "rpc" "payload" {"payment" p} "args" {"op" dl-op}}
+                                                 :nested-payload {"cmd" "rpc" "args" {"op" dl-op "payload" {"payment" p}}})]
+                                         (= [(if (= :none pay-loc) :sensitive-read :paid-mutation) :sensitive-read :forbidden]
+                                            [(cls a) (cls (ab/strip-payment-fields a))
+                                             (cls {"cmd" "rpc" "args" (cond-> {"op" bad-op} (not= :none pay-loc) (assoc "payment" p))})])))))))))
 
 (defspec ^{:doc "BIP-076-HOTFIX: Full browser WebRTC wire RPC round-trip over Envelope v2 :rpc/reply and v1 rejection."}
   prop-browser-wire-rpc-v2-reply-roundtrip 15
@@ -3553,4 +3394,31 @@
                        (= [req-id ok? data true false :env2-v1-wire-retired]
                           [(:req-id extracted) (:ok? extracted) (:data extracted)
                            (:ok? (transport-rpc/validate-rpc-res extracted)) (:ok? dec-v1) (:error dec-v1)])))))
+
+(defspec ^{:doc "BIP-076: :v 2 :chain-state-snapshot & :artifact-blob-chunk-res round-trips + large >4096-node :pointer-list bounded decode."}
+  prop-browser-wire-v2-typed-replies-and-large-bounds 10
+  (prop/for-all [sfx (gen/not-empty gen/string-alphanumeric)
+                 ep (gen/choose 1 100000)
+                 n-ptrs (gen/choose 280 340)]
+                (let [dec browser/decode-browser-wire-bounded
+                      enc env2/encode-wire-rpc-reply
+                      req-id (str "chk-" sfx)
+                      nonce (str "n-" sfx)
+                      snap {:bitecho/type :chain-state-snapshot :type :chain-state-snapshot :finalized-epoch ep :nonce nonce :balance 42 :signature "sig"}
+                      chunk {:type :artifact-blob-chunk-res :ok? true :req-id req-id :cid (str "cid-" sfx) :offset 0 :eof? true :bytes (fressian/encode-wire "ok")}
+                      ptrs (mapv #(hash-map :path (str "/p/" %) :cid (str "c" %) :seq % :ep ep :a 1 :b 2 :c 3) (range n-ptrs))
+                      ds (dec (enc {:req-id nonce :ok? true :data snap} {:op :chain-state-snapshot :to "client"}))
+                      dc (dec (enc {:req-id req-id :ok? true :data chunk} {:op :artifact-blob-chunk-res :to "client"}))
+                      dp (dec (enc (transport-rpc/make-rpc-res (str "pl-" sfx) true {:pointers ptrs :count n-ptrs}) {:op :pointer-list :to "client"}))
+                      v1s (dec (fressian/encode-wire snap))
+                      v1c (dec (fressian/encode-wire chunk))
+                      ec (env2/extract-wire-typed-reply (:value dc) :artifact-blob-chunk-res)]
+                  (and (= [true :v2 nil (assoc snap :envelope-version 2) false :env2-v1-wire-retired]
+                          [(:ok? ds) (:env2-kind ds) (env2/extract-wire-rpc-res (:value ds))
+                           (env2/extract-wire-typed-reply (:value ds) :chain-state-snapshot) (:ok? v1s) (:error v1s)])
+                       (= [true :v2 nil req-id 2 false :env2-v1-wire-retired]
+                          [(:ok? dc) (:env2-kind dc) (env2/extract-wire-rpc-res (:value dc)) (:req-id ec) (:envelope-version ec) (:ok? v1c) (:error v1c)])
+                       (= [true :v2 n-ptrs]
+                          [(:ok? dp) (:env2-kind dp) (count (get-in (env2/extract-wire-rpc-res (:value dp)) [:data :pointers]))])
+                       (> (long (get-in dp [:stats :nodes] 0)) 4096)))))
 

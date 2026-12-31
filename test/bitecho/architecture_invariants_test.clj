@@ -164,17 +164,19 @@
 (def ^:private bip-or-inc-re #"(?:BIP-\d+|INC-\d{4}-\d{2}-\d{2})")
 
 (defn- valid-exception-entry?
-  [ex]
+  [ex prev-v curr-v]
   (and (map? ex)
+       (number? (:from ex)) (number? (:to ex))
+       (== prev-v (:from ex)) (== curr-v (:to ex))
        (string? (:reason ex))
        (not (str/blank? (:reason ex)))
        (boolean (or (and (string? (:bip ex)) (re-find bip-or-inc-re (:bip ex)))
                     (re-find bip-or-inc-re (:reason ex))))))
 
 (defn verify-ceiling-monotonicity
-  "BIP-073: Pure monotonicity verifier comparing `prev-ceilings` vs `curr-ceilings`.
+  "BIP-073/076: Pure monotonicity verifier comparing `prev-ceilings` vs `curr-ceilings`.
    Returns a vector of violation maps for any `:max-*` increase or `:min-*` decrease
-   lacking a valid non-blank BIP/INC-cited justification in `exceptions`."
+   lacking an exact `:from`->`:to` pinned, BIP/INC-cited justification in `exceptions`."
   [prev-ceilings curr-ceilings exceptions]
   (let [ex-map (if (map? exceptions) exceptions {})]
     (vec
@@ -185,8 +187,16 @@
                       (or (and (str/starts-with? kn "max-") (> curr-v prev-v))
                           (and (str/starts-with? kn "min-") (< curr-v prev-v))))
            :let [ex (get ex-map k)]
-           :when (not (valid-exception-entry? ex))]
+           :when (not (valid-exception-entry? ex prev-v curr-v))]
        {:metric k :prev prev-v :curr curr-v :exception ex}))))
+
+(defn- resolve-monotonicity-base-ref
+  []
+  (try
+    (let [mb (str/trim (:out (sh/sh "git" "merge-base" "HEAD" "main")))
+          hd (str/trim (:out (sh/sh "git" "rev-parse" "HEAD")))]
+      (if (and (not (str/blank? mb)) (not= mb hd)) mb "HEAD~1"))
+    (catch Throwable _ "HEAD~1")))
 
 (defn load-ratchet-exceptions
   "Reads `test/bitecho/ratchet_exceptions.edn` without `slurp`."
@@ -1679,7 +1689,7 @@
                        (empty? (scan core-path "(ns bitecho.demo (:require [bitecho.schema :as schema]))"))
                        (every? #(empty? (scan shell-path %)) (take 3 srcs))))))
 
-(defspec ^{:fast true :doc "BIP-073: Ceiling monotonicity guard rejects un-cited bumps, blank reasons, and missing BIP/INC IDs."}
+(defspec ^{:fast true :doc "BIP-073/076: Ceiling monotonicity guard rejects un-cited bumps, blank reasons, missing BIP/INC IDs, and reused/mismatched :from/:to exceptions."}
   prop-ceiling-monotonicity-rejects-uncited-bumps 40
   (prop/for-all [k (gen/elements [:max-mutable-cells :max-core-io-calls :max-dup-names-ge2])
                  base (gen/choose 1 100)
@@ -1687,12 +1697,15 @@
                 (let [prev {k base :min-type-table-field-readers 3}
                       bumped {k (+ base bump) :min-type-table-field-readers 3}
                       cnt #(count (verify-ceiling-monotonicity prev %1 %2))]
-                  (= [1 1 1 1 0 0]
+                  (= [1 1 1 1 1 1 1 0 0]
                      [(cnt bumped {})
-                      (cnt bumped {k {:bip "BIP-073" :reason "   "}})
-                      (cnt bumped {k {:reason "no ticket id"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-073" :reason "   "}})
+                      (cnt bumped {k {:from base :to (+ base bump) :reason "no ticket id"}})
+                      (cnt bumped {k {:bip "BIP-073" :reason "missing from/to"}})
+                      (cnt bumped {k {:from (dec base) :to (+ base bump) :bip "BIP-073" :reason "reused wrong from"}})
+                      (cnt bumped {k {:from base :to (+ base bump 1) :bip "BIP-073" :reason "reused wrong to"}})
                       (cnt {k base :min-type-table-field-readers 2} {})
-                      (cnt bumped {k {:bip "BIP-073" :reason "Truthful re-baseline"}})
+                      (cnt bumped {k {:from base :to (+ base bump) :bip "BIP-073" :reason "Truthful re-baseline"}})
                       (cnt {k (dec base) :min-type-table-field-readers 4} {})]))))
 
 (defspec ^{:fast true :doc "BIP-073: Behavioral reachability rejects discarded (env2/advance-hop ...) calls and surfaces duplicate create-runtime roots."}
@@ -1796,14 +1809,21 @@
                     ok? (if (= op :>=) (>= v ceil) (<= v ceil))]]
         (is ok? (str mk " (" v ") violated " ck " (" ceil ")"))))
 
-    (testing "BIP-073 Ceiling monotonicity guard against HEAD~1 (v2 & v3)"
-      (let [exs (load-ratchet-exceptions)]
-        (when-let [prev-v2 (extract-def-map-from-git "HEAD~1" "test/bitecho/homoiconic_compression_ratchet_test.clj" 'ratchets)]
-          (is (empty? (verify-ceiling-monotonicity prev-v2 ratchet/ratchets (:v2 exs)))
-              (str "Uncited Ratchet v2 ceiling bump: " (pr-str (verify-ceiling-monotonicity prev-v2 ratchet/ratchets (:v2 exs))))))
-        (when-let [prev-v3 (extract-def-map-from-git "HEAD~1" "test/bitecho/architecture_invariants_test.clj" 'ratchets-v3)]
-          (is (empty? (verify-ceiling-monotonicity prev-v3 ratchets-v3 (:v3 exs)))
-              (str "Uncited Ratchet v3 ceiling bump: " (pr-str (verify-ceiling-monotonicity prev-v3 ratchets-v3 (:v3 exs))))))))
+    (testing "BIP-073/076 Ceiling monotonicity guard against merge-base/HEAD~1 (v2 & v3)"
+      (let [exs (load-ratchet-exceptions)
+            base-ref (resolve-monotonicity-base-ref)]
+        (doseq [[p s cur ex] [["test/bitecho/homoiconic_compression_ratchet_test.clj" 'ratchets ratchet/ratchets (:v2 exs)]
+                              ["test/bitecho/architecture_invariants_test.clj" 'ratchets-v3 ratchets-v3 (:v3 exs)]]
+                :let [prev (extract-def-map-from-git base-ref p s)]
+                :when prev]
+          (is (empty? (verify-ceiling-monotonicity prev cur ex)) (str "Uncited bump vs " base-ref ": " s)))))
+
+    (testing "BIP-076 §5 Primitive caller floors, C1 runner inclusion & IShell family coverage"
+      ;; Exact current floors: advance-hop=1, envelope-v2-msg-id=1, tree-v1-adapter=1, record->entity-envelope=1, transition-persist=2
+      (doseq [[k fl] {:advance-hop 1 :envelope-v2-msg-id 1 :tree-v1-adapter 1 :record->entity-envelope 1 :transition-persist 2}]
+        (is (>= (get-in m [:primitive-prod-callers k] 0) fl) (str k " caller floor < " fl)))
+      (is (str/includes? (with-open [r (io/reader "test/bitecho/test_runner.clj")] (str/join "\n" (line-seq r))) "bitecho.shell.mesh-test"))
+      (is (= 7 (count fx/canonical-effect-families))))
 
     (testing "Permanent zero-regression guards, snapshot coverage & core->shell allowlist"
       (doseq [k [:effect-destructures :effect-maps-and-assocs :legacy-type-diagnose :legacy-kind-maps]]

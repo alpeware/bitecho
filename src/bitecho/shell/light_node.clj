@@ -102,12 +102,10 @@
   [payload]
   (let [handlers (:mesh-chunk-handlers @jvm-light-runtime-atom)]
     (when (seq handlers)
-      (let [decoded (ln-shared/try-nil hub-pers/thaw-payload payload)]
-        (when (and (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
-          (when-let [req-id (:req-id decoded)]
-            (when-let [^LinkedBlockingQueue q (get handlers req-id)]
-              (.offer q decoded)
-              true)))))))
+      (when-let [chunk (env2/extract-wire-typed-reply (ln-shared/try-nil hub-pers/thaw-payload payload) :artifact-blob-chunk-res)]
+        (when-let [^LinkedBlockingQueue q (some->> (:req-id chunk) (get handlers))]
+          (.offer q chunk)
+          true)))))
 
 (defn- fetch-mesh-chunks-jvm!
   "Executes the bounded synchronous BIP-017a mesh chunk pull over the active JVM DataChannel."

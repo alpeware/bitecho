@@ -279,10 +279,20 @@ SMOKE_V1_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [bitecho.fressian :as fressian]))
 (let [bs (fressian/encode-wire {:type :rpc-res :req-id "stz-1700000000000-2" :ok? true :data {:epoch 11111}})]
   (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
+SMOKE_V2_SNAP_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
+(require (quote [bitecho.rpc.envelope-v2 :as env2]))
+(let [snap {:bitecho/type :chain-state-snapshot :type :chain-state-snapshot :validator-pubkey "aa" :pubkey "bb" :finalized-epoch 98765 :balance 0 :spendable 0 :seq 0 :deps [] :escrows [] :nonce "snap-1" :signature "00"}
+      bs (env2/encode-wire-rpc-reply {:req-id "snap-1" :ok? true :data snap} {:op :chain-state-snapshot :to "client"})]
+  (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
+SMOKE_V2_CHUNK_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
+(require (quote [bitecho.rpc.envelope-v2 :as env2]) (quote [bitecho.fressian :as fressian]))
+(let [chk {:type :artifact-blob-chunk-res :ok? true :req-id "chk-1" :cid "cid-smoke" :offset 0 :eof? true :bytes (fressian/encode-wire "ok")}
+      bs (env2/encode-wire-rpc-reply {:req-id "chk-1" :ok? true :data chk} {:op :artifact-blob-chunk-res :to "client"})]
+  (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
 # Use stdin script (`node - <<'EOF'`) instead of `node -e` so Node.js does NOT pollute
 # `globalThis` with lazy builtin module getters (`v8`, `fs`, `os`, `vm`, ...) that can
 # collide with Closure `:advanced` 2-char minified globals (e.g. `var v8` in `bitecho-sci.js`).
-SMOKE_V2_REPLY_B64="${SMOKE_V2_REPLY_B64}" SMOKE_V1_REPLY_B64="${SMOKE_V1_REPLY_B64}" node - <<'BITECHO_BROWSER_SMOKE_EOF'
+SMOKE_V2_REPLY_B64="${SMOKE_V2_REPLY_B64}" SMOKE_V1_REPLY_B64="${SMOKE_V1_REPLY_B64}" SMOKE_V2_SNAP_B64="${SMOKE_V2_SNAP_B64}" SMOKE_V2_CHUNK_B64="${SMOKE_V2_CHUNK_B64}" node - <<'BITECHO_BROWSER_SMOKE_EOF'
 const _nodeFs = require('fs');
 globalThis.window = globalThis;
 // Delete require so the bundle executes the pure-browser WebCrypto / RFC 8032 Ed25519 path!
@@ -464,7 +474,20 @@ async function test() {
     if (!sentWireBytes || !wireStz || wireStz.ok !== true || wireStz.transport !== 'wire' || wireStz.fallback !== false || wireStz.epoch !== 98765) {
       throw new Error('BIP-076-HOTFIX wire :v 2 :rpc/reply smoke check failed: ' + JSON.stringify(wireStz));
     }
-    console.log('BIP-076-HOTFIX headless WebRTC DataChannel :v 2 :rpc/reply + v1 rejection verified on :advanced bundle!');
+    // 3. BIP-076: :v 2 :chain-state-snapshot & :artifact-blob-chunk-res DataChannel replies decode & unwrap cleanly (zero rejections!)
+    const v2SnapBytes = Uint8Array.from(Buffer.from(process.env.SMOKE_V2_SNAP_B64, 'base64'));
+    const v2ChunkBytes = Uint8Array.from(Buffer.from(process.env.SMOKE_V2_CHUNK_B64, 'base64'));
+    const stBeforeTyped = B.getStatus();
+    ns1Dc.onmessage({ data: v2SnapBytes.buffer.slice(v2SnapBytes.byteOffset, v2SnapBytes.byteOffset + v2SnapBytes.byteLength) });
+    ns1Dc.onmessage({ data: v2ChunkBytes.buffer.slice(v2ChunkBytes.byteOffset, v2ChunkBytes.byteOffset + v2ChunkBytes.byteLength) });
+    const stAfterTyped = B.getStatus();
+    if (!stAfterTyped ||
+        stAfterTyped.env2_rx_count < (stBeforeTyped.env2_rx_count + 2) ||
+        stAfterTyped.env2_rejected_count !== stBeforeTyped.env2_rejected_count) {
+      throw new Error('BIP-076 :v 2 :chain-state-snapshot/:artifact-blob-chunk-res smoke check failed: before=' +
+        JSON.stringify(stBeforeTyped) + ' after=' + JSON.stringify(stAfterTyped));
+    }
+    console.log('BIP-076 headless WebRTC DataChannel :v 2 :rpc/reply + :chain-state-snapshot + :artifact-blob-chunk-res + v1 rejection verified on :advanced bundle!');
   } finally {
     Date.now = _origDateNow;
     globalThis.RTCPeerConnection = _origRtc;

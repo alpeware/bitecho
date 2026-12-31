@@ -1,40 +1,40 @@
-;; BIP-073 Ratchet v3.1 Ceiling Monotonicity Exceptions Registry.
+;; BIP-073 / BIP-076 Ratchet v3.1 Ceiling Monotonicity Exceptions Registry.
 ;;
 ;; Schema:
-;;   {:v2 {<metric-kw> {:bip "BIP-NNN" :reason "Non-blank justification"}}
-;;    :v3 {<metric-kw> {:bip "BIP-NNN" :reason "Non-blank justification"}}}
+;;   {:v2 {<metric-kw> {:from N :to M :bip "BIP-NNN" :reason "Non-blank justification"}}
+;;    :v3 {<metric-kw> {:from N :to M :bip "BIP-NNN" :reason "Non-blank justification"}}}
 ;;
 ;; Rules enforced by `bitecho.architecture-invariants-test/verify-ceiling-monotonicity`:
 ;;   1. Any `:max-*` ceiling increase (or `:min-*` floor decrease) relative to
-;;      the previous locked baseline MUST have an entry here.
-;;   2. Each entry MUST be a map with a non-blank `:reason` string and cite a
-;;      valid BIP/incident ID (`BIP-NNN` or `INC-YYYY-MM-DD`) in `:bip` or `:reason`.
-;;   3. Empty justifications or missing reasons fail CI loudly.
+;;      `git merge-base HEAD main` (or `HEAD~1` on `main`) MUST have an entry here.
+;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`
+;;      so a previously granted exception can NEVER be reused for a future bump.
+;;   3. Each entry MUST have a non-blank `:reason` and cite `BIP-NNN` or `INC-YYYY-MM-DD`.
 {:v2 {}
  :v3 {:max-mutable-cells
-      {:bip "BIP-073"
+      {:from 167 :to 179 :bip "BIP-073"
        :reason "Hardened mutable-cells scanner to include AtomicLong (7) and AtomicBoolean (5) (167 -> 179)."}
       :max-dropped-effect-calls
-      {:bip "BIP-073"
+      {:from 0 :to 52 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now catches (first (transition-* ...)), [st _] destructures, and let-bound (:state r) without (:effects r) (0 -> 52)."}
       :max-underscore-state-keys
-      {:bip "BIP-073"
+      {:from 0 :to 7 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now catches update/update-in/assoc-in/dissoc on :_* state keys (0 -> 7)."}
       :max-pointer-table-writers
-      {:bip "BIP-073"
+      {:from 0 :to 29 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now watches all record/extract-legacy-state-pointers keys (:capabilities, :artifact-tombstones, :record-table, :read-index) across assoc/update/merge/into/swap! (0 -> 29)."}
       :max-cell-legacy-branches
-      {:bip "BIP-073"
+      {:from 0 :to 151 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now matches resolve-cell-mode comparisons and legacy ledger keys (:escrows, :bounty-escrows, :vaults, :htlcs) in consensus namespaces (0 -> 151)."}
       :max-v2-projection-sites
-      {:bip "BIP-073"
+      {:from 0 :to 8 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now catches :bitecho/type :rpc-req/:peer-rpc-req construction and (case (:t ...) ...) outside envelope_v2.cljc (0 -> 8)."}
       :max-v1-fallback-decodes
-      {:bip "BIP-073"
+      {:from 0 :to 10 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now catches direct and higher-order fressian/decode-local-persistence-wire outside fressian.cljc and persistence boot (0 -> 10)."}
       :max-unbounded-wire-decodes
-      {:bip "BIP-073"
+      {:from 0 :to 108 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now deny-lists direct and higher-order fressian/decode, decode-canonical, and edn/read-string outside fressian.cljc and persistence boot (0 -> 108)."}
       :max-legacy-adapter-bypass
-      {:bip "BIP-073"
+      {:from 0 :to 6 :bip "BIP-073"
        :reason "Closed false-zero blind spot: now catches :legacy-adapter?, :allow-issuer-equals-subject?, :ignore-not-before?, and :allow-missing-clock? (0 -> 6)."}}}

@@ -157,19 +157,10 @@
 (defn- forbidden-wire-key?
   [k]
   (cond
-    (keyword? k)
-    (let [ns-s (namespace k)
-          nm (name k)]
-      (or (= ns-s "crypto")
-          (= ns-s "bitecho.shell")
-          (contains? reserved-wire-metadata-names nm)))
-
-    (string? k)
-    (let [sl (str/lower-case (str/trim k))]
-      (or (str/starts-with? sl "crypto/")
-          (str/starts-with? sl "bitecho.shell/")
-          (contains? reserved-wire-metadata-names sl)))
-
+    (keyword? k) (boolean (or (#{"crypto" "bitecho.shell"} (namespace k)) (reserved-wire-metadata-names (name k))))
+    (string? k) (let [sl (str/lower-case (str/trim k))]
+                  (boolean (or (str/starts-with? sl "crypto/") (str/starts-with? sl "bitecho.shell/")
+                               (reserved-wire-metadata-names sl))))
     :else false))
 
 (defn find-forbidden-wire-metadata
@@ -182,36 +173,22 @@
        (map? x)
        (reduce-kv
         (fn [_ k v]
-          (cond
-            (forbidden-wire-key? k)
+          (if (forbidden-wire-key? k)
             (reduced {:key k :dtls? (dtls-attestation-key? k)})
-
-            :else
-            (when-let [hit (find-forbidden-wire-metadata v (inc depth))]
-              (reduced hit))))
-        nil
-        x)
-
-       (or (vector? x) (list? x) (set? x) (seq? x))
-       (reduce
-        (fn [_ item]
-          (when-let [hit (find-forbidden-wire-metadata item (inc depth))]
-            (reduced hit)))
-        nil
-        x)
-
-       :else nil))))
+            (some-> (find-forbidden-wire-metadata v (inc depth)) reduced)))
+        nil x)
+       (coll? x)
+       (reduce (fn [_ item] (some-> (find-forbidden-wire-metadata item (inc depth)) reduced)) nil x)))))
 
 (defn strip-wire-only-fields
   "Removes shell-local non-wire fields (such as `:dtls-attestation`, `:ingress`,
    `:generation`, `:network-generation`) before canonical Fressian encoding or
    signing so wire bytes and digests are strictly invariant."
   [env]
-  (if-not (map? env)
-    env
-    (let [spec (get envelope-v2-type-table (:t env))
-          strip-ks (or (:wire-strip-keys spec) #{:dtls-attestation})]
-      (apply dissoc env (into strip-ks [:dtls-attestation :ingress :generation :network-generation])))))
+  (if (map? env)
+    (apply dissoc env (into (or (get-in envelope-v2-type-table [(:t env) :wire-strip-keys]) #{})
+                            [:dtls-attestation :ingress :generation :network-generation]))
+    env))
 
 (defn canonical-net-uri?
   "Validates a canonical config-derived network URI (`Axiom L2`): non-blank DNS/URI token,
@@ -2112,39 +2089,48 @@
               nil)]
     (cond-> res (and res (integer? ep)) (assoc :epoch (long ep)))))
 
+(def ^:private typed-wire-reply-ops #{:chain-state-snapshot :artifact-blob-chunk-res})
+
+(defn- v2-rpc-reply-body
+  [msg]
+  (when (and (map? msg) (= 2 (:v msg)) (= :rpc/reply (:t msg)) (map? (:body msg)))
+    (:body msg)))
+
 (defn encode-wire-rpc-reply
   "Wraps a canonical `:rpc-res` map into a `:v 2` `:rpc/reply` envelope (optionally signed
    when `:mldsa65-signer`/`:signer` is provided) and encodes to Fressian wire bytes."
   ([rpc-res] (encode-wire-rpc-reply rpc-res nil))
-  ([rpc-res opts]
+  ([rpc-res {:keys [net-uri to op mldsa65-signer signer] :as opts}]
    (fressian/encode-wire
-    (if (and (map? rpc-res) (= 2 (:v rpc-res)) (= :rpc/reply (:t rpc-res)))
+    (if (v2-rpc-reply-body rpc-res)
       rpc-res
-      (let [{:keys [net-uri to op mldsa65-signer signer]} opts
-            req-id (let [s (str (:req-id rpc-res))] (if (str/blank? s) "rpc-reply" s))
+      (let [req-id (let [s (str (:req-id rpc-res))] (if (str/blank? s) "rpc-reply" s))
             base {:v 2 :t :rpc/reply :id (subs req-id 0 (min 128 (count req-id)))
                   :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
                   :wire-format "fressian-v2"
                   :to {:kind :peer :id (if (schema/non-blank-str? to) (subs to 0 (min 256 (count to))) "client")}
-                  :body (into {:in-reply-to req-id
-                               :op (first (filter keyword? [op (:op rpc-res) :rpc]))
-                               :ok? (boolean (:ok? rpc-res))}
-                              (keep (fn [k] (when (or (= k :data) (some? (get rpc-res k)))
-                                              (when (contains? rpc-res k) [k (get rpc-res k)]))))
-                              [:data :error :settlement-receipt :diagnose])}
-            sgn (or mldsa65-signer signer)
-            sres (when (:signer-sk sgn) (sign-envelope-v2 base sgn opts))]
-        (if (:ok? sres) (:envelope sres) base))))))
+                  :body (merge {:in-reply-to req-id :op (or (when (keyword? op) op) (when (keyword? (:op rpc-res)) (:op rpc-res)) :rpc)
+                                :ok? (boolean (:ok? rpc-res))}
+                               (select-keys rpc-res [:data])
+                               (into {} (filter (comp some? val)) (select-keys rpc-res [:error :settlement-receipt :diagnose])))}
+            sgn (or mldsa65-signer signer)]
+        (or (when (:signer-sk sgn) (:envelope (let [r (sign-envelope-v2 base sgn opts)] (when (:ok? r) r))))
+            base))))))
 
 (defn extract-wire-rpc-res
   "Projects a decoded `:v 2` `:rpc/reply` envelope (or legacy `:rpc-res` map) into a canonical `:rpc-res` map."
   [msg]
-  (when (map? msg)
+  (if-let [b (some-> (v2-rpc-reply-body msg) (#(when-not (typed-wire-reply-ops (:op %)) %)))]
+    (merge (select-keys b [:data :error :settlement-receipt :diagnose])
+           (when (keyword? (:op b)) {:op (:op b)})
+           {:bitecho/type :rpc-res :type :rpc-res :req-id (str (:in-reply-to b))
+            :ok? (boolean (:ok? b)) :envelope-version 2})
+    (when (and (map? msg) (= :rpc-res (schema/kget msg :type :bitecho/type))) msg)))
+
+(defn extract-wire-typed-reply
+  "Projects a decoded `:v 2` `:rpc/reply` with `:op expected-op` (or legacy v1 map) into its canonical payload."
+  [msg expected-op]
+  (let [b (v2-rpc-reply-body msg)]
     (cond
-      (and (= 2 (:v msg)) (= :rpc/reply (:t msg)) (map? (:body msg)))
-      (let [b (:body msg)]
-        (merge (select-keys b [:data :error :settlement-receipt :diagnose])
-               (when (keyword? (:op b)) {:op (:op b)})
-               {:bitecho/type :rpc-res :type :rpc-res :req-id (str (:in-reply-to b))
-                :ok? (boolean (:ok? b)) :envelope-version 2}))
-      (= :rpc-res (schema/kget msg :type :bitecho/type)) msg)))
+      (and b (= expected-op (:op b)) (map? (:data b))) (assoc (:data b) :envelope-version 2)
+      (and (map? msg) (= expected-op (schema/kget msg :bitecho/type :type))) msg)))

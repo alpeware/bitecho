@@ -3700,8 +3700,8 @@
              msg (if ((:bytes-pred io) payload)
                    (:value (fressian/decode-wire-bounded payload :large))
                    (fressian/strip-untrusted-crypto-tags payload))]
-         (when (and (map? msg) (= :chain-state-snapshot (schema/kget msg :bitecho/type :type)))
-           (settle! msg)))))
+         (when-let [snap (env2/extract-wire-typed-reply msg :chain-state-snapshot)]
+           (settle! snap)))))
    :on-error (fn [_] (settle! nil))
    :on-close (fn [_] (settle! nil))})
 

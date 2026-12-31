@@ -2210,19 +2210,18 @@
   (when (and node-atom env)
     (let [decode-res (if (and (not (map? env)) (fressian/bytes? env))
                        (browser/decode-browser-wire-bounded env)
-                       {:ok? true
-                        :value env
-                        :env2-kind (browser/classify-inbound-env2-event env)})
-          env-val (:value decode-res)]
+                       {:ok? true :value env :env2-kind (browser/classify-inbound-env2-event env)})]
       (if-not (true? (:ok? decode-res))
-        (do
-          (swap! node-atom browser/record-inbound-wire-decode-failure decode-res)
-          (emit-browser-event! node-atom (assoc (:diagnose decode-res) :timestamp-ms (.now js/Date)))
-          nil)
-        (let [env env-val
-              env2-kind (:env2-kind decode-res)
+        (do (swap! node-atom browser/record-inbound-wire-decode-failure decode-res)
+            (emit-browser-event! node-atom (assoc (:diagnose decode-res) :timestamp-ms (.now js/Date))))
+        (let [{env :value env2-kind :env2-kind} decode-res
               rpc-res (env2/extract-wire-rpc-res env)
-              bind-info (when-not rpc-res (hub-dispatch/unwrap-p2p-link-bind-frame env))]
+              typed (when-not rpc-res
+                      (or (env2/extract-wire-typed-reply env :chain-state-snapshot)
+                          (env2/extract-wire-typed-reply env :artifact-blob-chunk-res)))
+              _ (when typed (swap! node-atom browser/record-browser-inbound-env2-event env env2-kind nil {:authenticated? (= :v2 env2-kind)}))
+              env (or typed env)
+              bind-info (when-not (or rpc-res typed) (hub-dispatch/unwrap-p2p-link-bind-frame env))]
           (cond
             rpc-res
             (do (swap! node-atom browser/record-browser-inbound-env2-event env env2-kind nil {:authenticated? (= :v2 env2-kind)})
@@ -2231,12 +2230,10 @@
             bind-info
             (let [{:keys [v2? valid-v2?] bind-ev :event} bind-info
                   sender-pk (when (map? bind-ev) (hub-common/normalize-pubkey-hex (:sender bind-ev)))
-                  from-ok? (browser/p2p-link-bind-outer-from-matches? v2? (:from env) sender-pk (ls-get node-atom :rotation-registry))
                   sid (:session-id bind-ev)
-                  sess (when sid (ls-get node-atom :sessions sid))
                   verified? (boolean (and valid-v2? (map? bind-ev) (hub-msg/verify-p2p-link-bind bind-ev)))
                   emit-diag! #(emit-browser-event! node-atom {:fx/type :fx/diagnose :reason % :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})]
-              (if-not (and v2? valid-v2? from-ok?)
+              (if-not (and v2? valid-v2? (browser/p2p-link-bind-outer-from-matches? v2? (:from env) sender-pk (ls-get node-atom :rotation-registry)))
                 (do (swap! node-atom #(cond-> (browser/bump-browser-env2-counter % :env2-rejected-count)
                                         (not v2?) (browser/bump-browser-env2-counter :env2-v1-wire-retired)))
                     (inc-ls-diag! node-atom :p2p-signaling-rejected)
@@ -2245,52 +2242,43 @@
                                      (assoc bind-ev :from (or sender-pk (:from env))) env2-kind nil {:authenticated? verified?})]
                   (cond
                     (:last-env2-downgrade-rejected? updated) (emit-diag! (or (:last-env2-downgrade-reason updated) :env2-v1-wire-retired))
-                    (browser/p2p-link-bind-admissible? sess sender-pk verified?)
+                    (browser/p2p-link-bind-admissible? (when sid (ls-get node-atom :sessions sid)) sender-pk verified?)
                     (do (apply-p2p-liveness-event! node-atom {:type :p2p-open :session-id sid :peer sender-pk :now-ms (.now js/Date)})
                         (set-p2p-channel-state node-atom sid true nil))
                     :else (inc-ls-diag! node-atom :p2p-signaling-rejected)))))
 
             :else
             (let [node @node-atom
-                  privkey (node-privkey node)
                   st (:light-state node)
                   now-ms (.now js/Date)
                   iso-ts (.toISOString (js/Date.))
-                  locked? (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
-                  res (hub-dispatch/handle-wire-payload st env privkey
-                                                        {:now-ms now-ms
-                                                         :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
+                  res (hub-dispatch/handle-wire-payload
+                       st env (node-privkey node)
+                       {:now-ms now-ms
+                        :skip-keybox-fetch? (and (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
+                                                 (not (map? (:kem-member-keys node))))})
                   _ (exec-browser-cache! (:cache-effects res) node-atom)
                   new-st (:state res)
-                  proj (browser/project-inbound-wire-events
-                        {:prev-st st :new-st new-st :events (:stdout-events res) :now-ms now-ms})]
-              (swap! node-atom (fn [curr]
-                                 (let [pnames (or (:petnames curr) (:petnames new-st) browser/default-petnames)]
-                                   (-> curr
-                                       (assoc :light-state (update new-st :inbox #(vec (or % []))))
-                                       (assoc :sessions (:sessions new-st))
-                                       (update :chat-history browser/project-inbound-wire-chat-history
-                                               (:new-msgs proj) pnames iso-ts)))))
+                  proj (browser/project-inbound-wire-events {:prev-st st :new-st new-st :events (:stdout-events res) :now-ms now-ms})]
+              (swap! node-atom
+                     (fn [curr]
+                       (-> curr
+                           (assoc :light-state (update new-st :inbox #(vec (or % [])))
+                                  :sessions (:sessions new-st))
+                           (update :chat-history browser/project-inbound-wire-chat-history
+                                   (:new-msgs proj) (or (:petnames curr) (:petnames new-st) browser/default-petnames) iso-ts))))
               (doseq [[sid offer] (:new-offers proj)]
-                (when-not @anchor-state-atom
-                  (init-anchor nil))
-                (swap! anchor-state-atom hub-fed/queue-incoming-offer
-                       (pending-offer-entry sid offer)))
-              (doseq [ev (:pre-routing-events proj)]
-                (emit-browser-event! node-atom ev))
-              (doseq [reply-env (:net-envelopes res)]
-                (route-browser-envelope! node-atom reply-env))
-              (when-let [dial-info (:p2p-dial res)]
-                (dial-browser-p2p-peer! node-atom dial-info))
-              (when (seq (:effects res))
-                (execute-browser-wire-keybox-effects! node-atom (:effects res)))
-              (doseq [ev (:post-routing-events proj)]
-                (emit-browser-event! node-atom ev))
-              (doseq [ev (:sci-eval-requests proj)]
-                (handle-peer-rpc-sci-request! ev))
+                (when-not @anchor-state-atom (init-anchor nil))
+                (swap! anchor-state-atom hub-fed/queue-incoming-offer (pending-offer-entry sid offer)))
+              (doseq [ev (:pre-routing-events proj)] (emit-browser-event! node-atom ev))
+              (doseq [reply-env (:net-envelopes res)] (route-browser-envelope! node-atom reply-env))
+              (when-let [dial-info (:p2p-dial res)] (dial-browser-p2p-peer! node-atom dial-info))
+              (when (seq (:effects res)) (execute-browser-wire-keybox-effects! node-atom (:effects res)))
+              (doseq [ev (:post-routing-events proj)] (emit-browser-event! node-atom ev))
+              (doseq [ev (:sci-eval-requests proj)] (handle-peer-rpc-sci-request! ev))
               (browser/persist-state!
-               (-> (browser/sanitize-state-for-persistence @node-atom)
-                   (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate)))
+               (dissoc (browser/sanitize-state-for-persistence @node-atom)
+                       :peer-rpc-state :peer-rpc-pending :peer-rpc-responses :peer-rpc-correlate))
               (notify-ui-listeners!))))))))
 
 (defn- send-chain-state-query!
@@ -2301,20 +2289,18 @@
           pubkey (get-in node [:light-state :pubkey])
           privkey (node-privkey node)]
       (when (and pubkey privkey)
-        (when-not (:live-mldsa65 @node-atom)
-          (hydrate-browser-live-mldsa65! node-atom))
-        (let [nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))
-              env2-opts (browser/build-browser-env2-opts @node-atom nil)
-              q-env (hub-sync/build-chain-state-query-envelope pubkey privkey (assoc env2-opts :nonce nonce))]
-          (when q-env
-            (when-let [wire-bytes (encode-browser-wire-envelope! node-atom q-env nil)]
-              (try (.send dc wire-bytes) (catch :default _ nil)))))))))
+        (when-not (:live-mldsa65 node) (hydrate-browser-live-mldsa65! node-atom))
+        (when-let [q-env (hub-sync/build-chain-state-query-envelope
+                          pubkey privkey
+                          (assoc (browser/build-browser-env2-opts @node-atom nil)
+                                 :nonce (str "csq-" (fressian/bytes->hex (crypto/random-bytes 4)))))]
+          (when-let [wb (encode-browser-wire-envelope! node-atom q-env nil)]
+            (try (.send dc wb) (catch :default _ nil))))))))
 
 (defn- default-relay-origin
   []
-  (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
-        (let [o (str (.-origin (.-location js/window)))]
-          (when (str/starts-with? o "http") o)))
+  (or (when-let [o (some-> (when (exists? js/window) (.-location js/window)) .-origin str)]
+        (when (str/starts-with? o "http") o))
       "https://ns1.bitecho.org"))
 
 (defn- clear-interval! [t] (when t (try (js/clearInterval t) (catch :default _ nil))))
