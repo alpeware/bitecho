@@ -643,19 +643,19 @@
   [rt event]
   (let [rt-ep (current-runtime-epoch rt)
         rot-reg (server-shared/resolve-rotation-registry
-                 (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
-                 (when-let [ra (:relay-atom rt)] @ra)
-                 (when-let [sa (:subnet-atom rt)] @sa)
+                 (some-> rt :validator-node :state-atom deref)
+                 (some-> rt :relay-atom deref)
+                 (some-> rt :subnet-atom deref)
                  (:config rt))
         ev (cond-> (dissoc event :rotation-registry)
              (and (nil? (:epoch event)) rt-ep) (assoc :epoch rt-ep))
         res (server-shared/step-atom-pair!
              (:subnet-atom rt)
              #(let [r (subnet/reduce-subnet (cond-> % (map? rot-reg) (assoc :rotation-registry rot-reg)) ev)]
-                [(:state r) r]))
+                [(:state r) (assoc r :effects (:effects r))]))
         diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))]
-    (when (and (= :put-blob (:type ev)) (:blob ev))
-      (write-disk-blob-async! rt (:blob ev) diag!))
+    (when-let [b (and (= :put-blob (:type ev)) (:blob ev))]
+      (write-disk-blob-async! rt b diag!))
     (kernel-exec/exec-effects! (:effects res) (subnet-effect-handlers rt ev) {:on-diagnose! diag!})
     res))
 

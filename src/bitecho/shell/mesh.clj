@@ -129,13 +129,12 @@
    Returns the reconstituted state map, or nil if the file does not exist or fails decoding."
   [filepath]
   (let [file (io/file filepath)]
-    (when (.exists file)
-      (let [raw-bytes (Files/readAllBytes (.toPath file))]
-        (when (and (pos? (alength raw-bytes))
-                   (not (fressian/nippy-payload? raw-bytes)))
-          (when-let [raw-state (some #(try (% raw-bytes) (catch Exception _ nil))
-                                     [fressian/decode fressian/decode-local-persistence-wire])]
-            (restore-unserializable-state raw-state)))))))
+    (when-let [raw-bytes (when (.exists file) (Files/readAllBytes (.toPath file)))]
+      (when (and (pos? (alength raw-bytes))
+                 (not (fressian/nippy-payload? raw-bytes)))
+        (when-let [raw-state (some #(try (% raw-bytes) (catch Exception _ nil))
+                                   [fressian/decode fressian/decode-local-bounded])]
+          (restore-unserializable-state raw-state))))))
 
 (defn prune-epoch-snapshots!
   "Prunes old immutable epoch snapshots in `state-dir` for `node-id` according to
@@ -247,14 +246,15 @@
                         (let [remaining (- deadline-ms (System/currentTimeMillis))]
                           (if (<= remaining 0)
                             (fail :mesh-total-timeout)
-                            (if-not (try (api/send! (:node conn) (server-shared/encode-peer-mesh-frame (state-root/build-mesh-chunk-request cid offset length req-id)) (or (:channel-id conn) 0)) true (catch Exception _ false))
+                            (if-not (try (api/send! (:node conn) (server-shared/encode-peer-mesh-frame (state-root/build-mesh-chunk-request cid offset length req-id)) (:channel-id conn 0)) true (catch Exception _ false))
                               (fail :mesh-send-failed)
                               (if-let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
-                                (let [step (state-root/reduce-mesh-chunk-response asm resp)]
+                                (let [step (state-root/reduce-mesh-chunk-response asm resp)
+                                      {:keys [offset length]} (:next-req step)]
                                   (cond
-                                    (not (:ok? step)) (fail (or (:error step) :mesh-chunk-error))
+                                    (not (:ok? step)) (assoc (fail (or (:error step) :mesh-chunk-error)) :effects (:effects step))
                                     (:done? step) {:ok? true :bytes (:bytes step) :source :mesh :peer peer-hex}
-                                    :else (recur (:state step) (long (get-in step [:next-req :offset])) (long (get-in step [:next-req :length])) chunk-ms false)))
+                                    :else (recur (:state step) (long offset) (long length) chunk-ms false)))
                                 (if-not retried?
                                   (recur asm offset length chunk-ms true)
                                   (fail :mesh-chunk-timeout)))))))

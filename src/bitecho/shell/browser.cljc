@@ -2005,7 +2005,7 @@
   [cb]
   (let [mem-load! (fn [_]
                     (let [bytes (get @*in-memory-idb-store* "light-node-state")
-                          decoded (when bytes (sanitize-state-for-persistence (fressian/decode-local-persistence-wire bytes)))]
+                          decoded (when bytes (sanitize-state-for-persistence (fressian/decode-local-bounded bytes)))]
                       (cb nil decoded)))]
     #?(:cljs
        (with-idb-store!
@@ -2015,7 +2015,7 @@
              (gobj/set get-req "onsuccess"
                        (fn [ev]
                          (if-let [bytes (gobj/get (gobj/get ev "target") "result")]
-                           (let [raw-decoded (fressian/decode-local-persistence-wire bytes)
+                           (let [raw-decoded (fressian/decode-local-bounded bytes)
                                  extracted (hub-pers/extract-legacy-inline-blobs raw-decoded)]
                              (when (:had-inline-blobs? extracted)
                                (doseq [[cid info] (:unique-blobs extracted)]
@@ -2466,7 +2466,7 @@
            (if-not deliver-eff
              [s-conn-next r-conn-next r-state]
              (let [res (hub-dispatch/handle-wire-payload r-state (:envelope deliver-eff) receiver-priv)]
-               [s-conn-next r-conn-next (:state res)]))))))
+               [s-conn-next r-conn-next (fx/fold-state-fx (:state res) (:effects res) :wire-diagnose)]))))))
    [sender-conn receiver-conn receiver-state]
    envelopes))
 
@@ -2500,20 +2500,13 @@
         carol-st0 (hub-pers/init-light-state {:pubkey-hex carol-pub} {:autonomous? false})
 
         ;; 2. Initialize Rule 4 single-authority connection states & open channels
-        [alice-dial dial-effects] (transition-conn (initial-conn-state {:peer-id bob-id :subnet-id "browser-subnet-v1"})
-                                                   {:type :dial :target-url "rtc://bob"})
-        alice-gen (:generation alice-dial)
-        [alice-conn _] (transition-conn alice-dial {:type :open :generation alice-gen :channel :alice-dc})
-
-        [bob-dial _] (transition-conn (initial-conn-state {:peer-id alice-id :subnet-id "browser-subnet-v1"})
-                                      {:type :dial :target-url "rtc://alice"})
-        bob-gen (:generation bob-dial)
-        [bob-conn _] (transition-conn bob-dial {:type :open :generation bob-gen :channel :bob-dc})
-
-        [carol-dial _] (transition-conn (initial-conn-state {:peer-id bob-id :subnet-id "browser-subnet-v1"})
-                                        {:type :dial :target-url "rtc://bob"})
-        carol-gen (:generation carol-dial)
-        [carol-conn _] (transition-conn carol-dial {:type :open :generation carol-gen :channel :carol-dc})
+        open-demo (fn [pid url ch]
+                    (let [[d fx1] (transition-conn (initial-conn-state {:peer-id pid :subnet-id "browser-subnet-v1"}) {:type :dial :target-url url})
+                          [c fx2] (transition-conn d {:type :open :generation (:generation d) :channel ch})]
+                      [c (into fx1 fx2)]))
+        [alice-conn dial-effects] (open-demo bob-id "rtc://bob" :alice-dc)
+        [bob-conn bob-fx] (open-demo alice-id "rtc://alice" :bob-dc)
+        [carol-conn carol-fx] (open-demo bob-id "rtc://bob" :carol-dc)
 
         ;; 3. Alice offers a channel to Bob (500 ECH burn); Bob holds it pending (autonomous OFF) then explicitly accepts
         alice-offer-res (hub-dispatch/handle-command alice-st0
@@ -2538,7 +2531,7 @@
                                                              (:net-envelopes alice-send1))
 
         ;; 5. Bob becomes backgrounded (:visibility-change "hidden") and Carol opens & sends message #2 to Bob
-        [bob-hidden _] (transition-conn bob-conn3 {:type :visibility-change :state "hidden"})
+        [bob-hidden bob-hidden-fx] (transition-conn bob-conn3 {:type :visibility-change :state "hidden"})
         carol-offer-res (hub-dispatch/handle-command carol-st0
                                                      {"cmd" "offer" "callee" bob-pub "price" 10 "burn" 500}
                                                      (:private carol-kp))
@@ -2590,6 +2583,7 @@
      :visibility-state (:visibility-state bob-final)
      :background-throttled-events (get-in bob-final [:diagnostics :background-throttled-events])
      :stale-generation-ignored (get-in bob-final [:diagnostics :ignored-stale])
+     :demo-effects-count (count (concat dial-effects bob-fx carol-fx bob-hidden-fx stale-effects))
      :diagnostics (:diagnostics bob-final)}))
 
 ;; =============================================================================
@@ -3832,13 +3826,13 @@
               (mk true (:state v-res)
                   (cond-> (assoc (:response v-res) "remote" true "verified" true)
                     (:url outcome) (assoc "source_url" (:url outcome)))
-                  [])
+                  (vec (:effects v-res)))
               (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
                   (assoc (or (:response v-res) {})
                          "ok" false
                          "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
                          "failure_type" "protocol-mismatch")
-                  [{:fx/type :fx/diagnose :reason :directory-lookup-verify-failed}]))))))))
+                  (conj (vec (:effects v-res)) {:fx/type :fx/diagnose :reason :directory-lookup-verify-failed})))))))))
 
 ;; =============================================================================
 ;; 12. PQC Live ML-DSA-65 Divergence Guard (FOLLOWUP-LUMEN0174-LIVE-KEY-DIVERGENCE-GUARD)

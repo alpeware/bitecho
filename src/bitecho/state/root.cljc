@@ -2570,8 +2570,9 @@
                                   :revoked-count (count (:revoked-deploy-authorities (:state res)))})
                   persist-eff {:fx/type :fx/persist :op :persist-updater-policy
                                :policy (extract-persisted-updater-policy st1)}]
-              [st1 (cond-> [persist-eff obs-eff]
-                     next-ptr-eff (conj next-ptr-eff))])
+              [st1 (into (vec (:effects res))
+                         (cond-> [persist-eff obs-eff]
+                           next-ptr-eff (conj next-ptr-eff)))])
             (let [diag {:fx/type :fx/diagnose
                         :reason :light-update-crl-rejected
                         :cause (:error res)}
@@ -2579,8 +2580,9 @@
                           (assoc :last-error (:error res))
                           (record-light-diag :light-update-crl-rejected))
                   [st2 obs-eff] (light-update-obs-record st1 ep :refused {:cause (:error res)})]
-              [st2 (cond-> [diag obs-eff]
-                     next-ptr-eff (conj next-ptr-eff))])))
+              [st2 (into (vec (:effects res))
+                         (cond-> [diag obs-eff]
+                           next-ptr-eff (conj next-ptr-eff)))])))
 
         :crl-fetch-failed
         (let [cause (or (:reason event) :fetch-crl-failed)

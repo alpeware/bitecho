@@ -553,7 +553,7 @@
                                                   (light-rt/build-p2p-channel-state-cmd
                                                    p2p-sid false {:error err-str})
                                                   privkey-bytes)]
-                                     (reset! state-atom (:state cmd-res)))))]
+                                     (reset! state-atom (fx/fold-state-fx (:state cmd-res) (:effects cmd-res))))))]
         (if direct-send
           (let [direct-ok? (try
                              (let [r (direct-send env)]
@@ -1128,9 +1128,9 @@
                                           cmd-res (hub-dispatch/handle-command
                                                    st-eff effective-map-with-now (:privkey-bytes identity)
                                                    (build-cmd-opts st-eff identity conn-opts relay-url))]
-                                      (after-cmd! (if hydrated-from-cache?
-                                                    (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
-                                                    cmd-res))))]
+                                      (after-cmd! (cond-> (assoc cmd-res :effects (:effects cmd-res))
+                                                    hydrated-from-cache?
+                                                    (update :state cache/prune-inline-hot-blobs 0)))))]
                               (cond
                                 (= eff-domain-verb "status")
                                 (run-handle! (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) ((:build-runtime-ctx io)))))
@@ -1264,7 +1264,7 @@
       (when (and state-file save-state!)
         (try-nil #(save-state! state-file (:state cmd-res))))
       (when emit-event!
-        (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))
+        (doseq [ev (concat (:stdout-events cmd-res) (filter fx/diagnose? (:effects cmd-res)))] (emit-event! ev)))
       cmd-res)))
 
 (defn ingest-p2p-wire-payload!
@@ -1280,7 +1280,7 @@
               {:transport-ip transport-ip :now-ms (now-ms)})]
        (reset! state-atom (:state r))
        (when emit-event!
-         (doseq [ev (:stdout-events r)] (emit-event! ev)))
+         (doseq [ev (concat (:stdout-events r) (filter fx/diagnose? (:effects r)))] (emit-event! ev)))
        (when (and send-routed! (seq (:net-envelopes r)))
          (let [envs (if (map? (:identity env2-ctx))
                       (upgrade-reactive-envelopes!
@@ -2006,7 +2006,7 @@
                                                 (some? generation) (assoc :generation generation))
                                               cb-opts)
                                              (sync-conn-diag! io state-atom conn-atom)))))
-                                  (assoc r :state next-st)))))]
+                                  (assoc r :state next-st :effects (:effects r))))))]
                    (when (and event-out (seq (:stdout-events res)))
                      (doseq [ev (:stdout-events res)] (event-out ev)))
                    (when-let [dial-info (:p2p-dial res)]
@@ -2428,7 +2428,7 @@
                                 "deps" (vec (get-in resp [:account :deps] []))
                                 "finalized_epoch" (:finalized-epoch resp 0)}
                            res (handle-cmd-now @state-atom cmd privkey-bytes)]
-                       (reset! state-atom (:state res))
+                       (reset! state-atom (fx/fold-state-fx (:state res) (:effects res)))
                        (on-done {:ok? true :state @state-atom :accountz resp}))
                      (on-done {:ok? false :error "no-account-in-accountz"}))
                    (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
@@ -5811,7 +5811,8 @@
                                             on-ptr-done!
                                             (fn [{:keys [ok? transport status detail]}]
                                               (if ok?
-                                                (let [st' (swap! state-atom #(let [r (core-record/apply-pointer-record % ptr)] (:state r)))]
+                                                (let [st' (swap! state-atom #(let [r (core-record/apply-pointer-record % ptr)]
+                                                                               (fx/fold-state-fx (:state r) (:effects r))))]
                                                   (when-not (core-record/state-resolve-pointer st' sub-str clean-path)
                                                     (diag! :chunked-put-pointer-not-applied {:cid blob-cid :path clean-path :seq seq-num}))
                                                   (diag! :chunked-put-ok {:cid blob-cid :manifest-cid mcid :path clean-path :seq seq-num :transport transport})

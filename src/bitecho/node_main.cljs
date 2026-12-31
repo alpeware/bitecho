@@ -1044,9 +1044,11 @@
                            released? (rt-adapter/make-io-cell false)
                            release-scratch! (fn []
                                               (when (and use-scratch? (cas! released? false true))
-                                                (swap! light-snapshot-scratch-guard-atom
-                                                       #(first (state-root/transition-scratch-buffer-guard
-                                                                % {:type :release-scratch :generation scratch-gen})))))
+                                                (kernel-exec/exec-effects!
+                                                 (kernel-exec/swap-transition!
+                                                  light-snapshot-scratch-guard-atom
+                                                  #(state-root/transition-scratch-buffer-guard % {:type :release-scratch :generation scratch-gen}))
+                                                 nil {:on-diagnose! emit-stderr-diagnose!})))
                            fail! (fn [e]
                                    (release-scratch!)
                                    (run-writer! (step-writer! {:type :write-failed :generation generation :epoch epoch :error (schema/err-msg e)})))]
@@ -2337,27 +2339,28 @@
       (let [route-info (transport-rpc/select-transport-route
                         {:wire-open? (boolean (:wire-open? opts))
                          :http-url (:http-url opts)
-                         :relay-only? (boolean (:relay-only? opts))})]
+                         :relay-only? (boolean (:relay-only? opts))})
+            record-send! (fn [route]
+                           (let [sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)]
+                             (when runtime-atom
+                               (kernel-exec/exec-effects!
+                                (kernel-exec/swap-transition!
+                                 runtime-atom
+                                 (fn [rt]
+                                   (let [[rpc' effs] (transport-rpc/reduce-rpc-client
+                                                      (:rpc rt)
+                                                      {:type :send-req :req-id (:req-id req) :op (:op req)
+                                                       :route route :now-ms (.now js/Date) :timeout-ms (or (:timeout-ms opts) 15000)})]
+                                     [(assoc rt :rpc rpc') effs])))
+                                nil {:on-diagnose! emit-stderr-diagnose!}))
+                             sent-gen))]
         (case (:route route-info)
           :none
           (cb (assoc (transport-rpc/make-rpc-res (:req-id req) false {} (:error route-info))
                      :diagnose (:diagnose route-info)))
 
           :wire
-          (let [now-ms (.now js/Date)
-                sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)
-                _ (when runtime-atom
-                    (swap! runtime-atom
-                           (fn [rt]
-                             (let [[rpc' _] (transport-rpc/reduce-rpc-client
-                                             (:rpc rt)
-                                             {:type :send-req
-                                              :req-id (:req-id req)
-                                              :op (:op req)
-                                              :route :wire
-                                              :now-ms now-ms
-                                              :timeout-ms (or (:timeout-ms opts) 15000)})]
-                               (assoc rt :rpc rpc')))))
+          (let [sent-gen (record-send! :wire)
                 wire-fn (:wire-send! opts)
                 done! (fn [res-map]
                         (let [final-res (if (:ok? (transport-rpc/validate-rpc-res res-map))
@@ -2370,20 +2373,7 @@
               (done! (transport-rpc/make-rpc-res (:req-id req) false {} :wire-adapter-not-configured))))
 
           :http
-          (let [now-ms (.now js/Date)
-                sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)
-                _ (when runtime-atom
-                    (swap! runtime-atom
-                           (fn [rt]
-                             (let [[rpc' _] (transport-rpc/reduce-rpc-client
-                                             (:rpc rt)
-                                             {:type :send-req
-                                              :req-id (:req-id req)
-                                              :op (:op req)
-                                              :route :http
-                                              :now-ms now-ms
-                                              :timeout-ms (or (:timeout-ms opts) 15000)})]
-                               (assoc rt :rpc rpc')))))
+          (let [sent-gen (record-send! :http)
                 endpoint (:endpoint route-info)
                 pub-hex (or (:pubkey opts)
                             (when runtime-atom (get-in @runtime-atom [:core :pubkey])))
@@ -3884,6 +3874,7 @@
                                             on-chunk-res (fn [res]
                                                            (when (and (not (:settled? @mesh-st)) (= req-id (:req-id res)))
                                                              (let [step (state-root/reduce-mesh-chunk-response (:asm @mesh-st) res)]
+                                                               (kernel-exec/exec-effects! (:effects step) nil {:on-diagnose! emit-stderr-diagnose!})
                                                                (cond
                                                                  (not (:ok? step)) (fail! (or (:error step) :mesh-chunk-error))
                                                                  (:done? step)

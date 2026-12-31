@@ -174,3 +174,9 @@
                                  fx))
                              raw-fx)]
          [(assoc-in root-state path-v slice') tagged-fx])))))
+
+(defn fold-state-fx
+  "Folds any `:fx/diagnose` effects in `effs` into `state` via `record-diag`."
+  ([state effs] (fold-state-fx state effs :diagnose))
+  ([state effs default-reason]
+   (reduce #(if (diagnose? %2) (record-diag %1 (or (:reason %2) (:code %2) default-reason)) %1) state effs)))

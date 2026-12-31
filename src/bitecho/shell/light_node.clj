@@ -159,7 +159,7 @@
                             (let [step (state-root/reduce-mesh-chunk-response asm resp)]
                               (cond
                                 (not (:ok? step))
-                                {:ok? false :reason (or (:error step) :mesh-chunk-error)}
+                                {:ok? false :reason (or (:error step) :mesh-chunk-error) :effects (vec (:effects step))}
 
                                 (:done? step)
                                 {:ok? true :bytes (:bytes step)}
@@ -923,7 +923,7 @@
          loaded (when (.exists idx-f)
                   (try
                     (let [raw (Files/readAllBytes (.toPath idx-f))
-                          dec-idx (when (pos? (alength raw)) (fressian/decode-local-persistence-wire raw))]
+                          dec-idx (when (pos? (alength raw)) (fressian/decode-local-bounded raw))]
                       (when (and (map? dec-idx)
                                  (= cache/cache-index-schema-version (:schema dec-idx))
                                  (map? (:entries dec-idx)))

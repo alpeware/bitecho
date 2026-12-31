@@ -1413,9 +1413,10 @@
              state-atom
              (fn [st]
                (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
-                 [(:state res) res])))]
+                 [(:state res) (assoc res :effects (vec (:effects res)))])))]
       (when r
-        (when-let [envs (seq (:net-envelopes r))]
+        (when-let [envs (seq (concat (:net-envelopes r)
+                                     (keep #(when (= :fx/send (:fx/type %)) (:envelope %)) (:effects r))))]
           (send-routed! envs (:send-fn @conn-atom) p2p-peers-atom ingress-peers-atom state-atom skey))
         (when state-file
           (try (save-state-async! state-file @state-atom)

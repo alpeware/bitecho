@@ -39,12 +39,9 @@
 (defn- cap-ring-entry
   "Ensures a Pillar 1 ring-buffer entry serializes to <= 1024 UTF-8 bytes."
   [entry]
-  (let [base (reduce-kv
-              (fn [m k v]
-                (assoc m k (if (string? v) (truncate-utf8-str v 200) v)))
-              {}
-              (select-keys (or entry {}) [:msg-id :kind :state :route :reason :session-id
-                                          :subnet-id :seq :peers-targeted :error :ts-ms]))]
+  (let [base (update-vals (select-keys (or entry {}) [:msg-id :kind :state :route :reason :session-id
+                                                      :subnet-id :seq :peers-targeted :error :ts-ms])
+                          #(if (string? %) (truncate-utf8-str % 200) %))]
     (if (<= (fressian/count-bytes (fressian/utf8->bytes (pr-str base))) delivery-ring-max-entry-bytes)
       base
       (let [trimmed (cond-> (dissoc base :error)
@@ -2482,7 +2479,7 @@
                              :delivered (if (and ok-del? (not (get res-resp "duplicate")))
                                           (inc delivered)
                                           delivered)}))
-                        {:st st2 :evts [] :effs [] :delivered 0}
+                        {:st st2 :evts [] :effs (vec (:effects apply-res)) :delivered 0}
                         pending)
                enqueue-fn (or (:enqueue-events-fn opts) (fn [s _] s))
                st-final (enqueue-fn (:st reduced) (:evts reduced))]

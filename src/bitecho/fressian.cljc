@@ -394,7 +394,7 @@
    (`make-reusable-writer`) to avoid per-save slab ArrayBuffer churn (BIP-033 M1)."
   [val & {:keys [compress? reusable-writer] :or {compress? true}}]
   (let [raw-bytes (if reusable-writer
-                    (encode-with-writer! reusable-writer (normalize-for-wire val))
+                    (encode-with-writer! reusable-writer (normalize-for-wire val) {:no-backrefs? true})
                     (encode-wire-uncompressed val))
         raw-len (count-bytes raw-bytes)]
     (if (and compress? (> raw-len flz4/wire-compression-threshold-bytes))
@@ -651,6 +651,18 @@
    :forbidden-tags #{fcore/tag-regex
                      fcore/tag-bigdec
                      fcore/tag-structtype}})
+
+(def local-persistence-bounded-decode-opts
+  "Bounded decode-time limits for local persistence files up to 32 MiB.
+   Allows priority-cache backrefs ONLY on trusted local-disk reads for seamless restart
+   upgrades of pre-BIP-077A `:reusable-writer` files while keeping all untrusted wire
+   profiles `:allow-backrefs? false` and all new local writes zero-backref."
+  (assoc large-wire-bounded-decode-opts
+         :max-raw-bytes max-local-persistence-decompressed-bytes
+         :max-decompressed-bytes max-local-persistence-decompressed-bytes
+         :max-nodes 1048576
+         :max-collection-len 262144
+         :allow-backrefs? true))
 
 (defn- bounded-diag-fail
   [code detail]
@@ -1132,6 +1144,7 @@
   ([ba opts]
    (let [opts-map (cond
                     (= :large opts) large-wire-bounded-decode-opts
+                    (= :local-persistence opts) local-persistence-bounded-decode-opts
                     (keyword? opts) {:class opts}
                     (map? opts) opts
                     :else {})
@@ -1177,6 +1190,11 @@
 ;; =============================================================================
 ;; Cooperative Chunked Standard Fressian Encoder (BIP-027 S2, Pure Sans-IO)
 ;; =============================================================================
+
+(defn decode-local-bounded
+  "Decodes local persistence wire bytes using `local-persistence-bounded-decode-opts`, returning `:value`."
+  [ba]
+  (:value (decode-wire-bounded ba :local-persistence)))
 
 (def default-chunked-encode-max-items
   "Default number of data items encoded per cooperative `encode-step` slice."
@@ -1296,6 +1314,9 @@
 
     (and (string? s) (zero? (count s)))
     (fcore/write-raw-byte w fcore/tag-string-packed-length-start)
+
+    (nil? pcache)
+    (write-string-direct! w s)
 
     :else
     (let [idx #?(:clj (.get ^java.util.HashMap pcache s)
@@ -1476,7 +1497,7 @@
      (when rw
        (reset-writer! rw))
      {:stack [(ValCursor. val)]
-      :priority-cache (make-priority-cache)
+      :priority-cache (when-not (:no-backrefs? opts) (make-priority-cache))
       :chunks []
       :reusable-writer rw
       :items-encoded 0
@@ -1552,12 +1573,12 @@
 (defn encode-with-writer!
   "BIP-028 Phase 4: Synchronously encodes `val` into reusable `writer` (`make-reusable-writer`)
    via the chunked standard Fressian encoder, returning a zero-copy view on CLJS (or `byte[]` on JVM)."
-  [writer val]
-  (loop [st (init-chunked-encode val {:max-items-per-step 1000000
-                                      :reusable-writer writer})]
-    (if (:done? st)
-      (finalize-chunked-encode st)
-      (recur (encode-step st)))))
+  ([writer val] (encode-with-writer! writer val nil))
+  ([writer val opts]
+   (loop [st (init-chunked-encode val (assoc opts :max-items-per-step 1000000 :reusable-writer writer))]
+     (if (:done? st)
+       (finalize-chunked-encode st)
+       (recur (encode-step st))))))
 
 (def ^:private b64-decode-table
   (into {}

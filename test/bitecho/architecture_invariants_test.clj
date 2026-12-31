@@ -63,12 +63,12 @@
    :max-dup-names-ge2 239
    :max-re-export-aliases 26
    :max-diag-writes 512
-   :max-dropped-effect-calls 52
+   :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 29
    :max-cell-legacy-branches 151
    :max-v2-projection-sites 1
-   :max-v1-fallback-decodes 10
+   :max-v1-fallback-decodes 1
    :max-unbounded-wire-decodes 108
    :max-raw-signing-calls 0
    :max-pipe-signing-strings 45

@@ -311,11 +311,11 @@
 
 (defn decode-light-state
   "Deserializes light-node state from Fressian bytes (`state.fressian`) across JVM and Node.js,
-   accepting both uncompressed legacy files and BTEC+LZ4 compressed frames up to 32 MiB via
-   `fressian/decode-local-persistence-wire` (BIP-033 Items 2–3)."
+   accepting canonical uncompressed and BTEC+LZ4 compressed frames up to 32 MiB via
+   `fressian/decode-wire-bounded` (`:local-persistence`)."
   [state-bytes]
   (when (and state-bytes (pos? (fressian/count-bytes state-bytes)))
-    (when-let [decoded (fressian/decode-local-persistence-wire state-bytes)]
+    (when-let [decoded (fressian/decode-local-bounded state-bytes)]
       (hydrate-light-state-after-decode decoded))))
 
 ;; -----------------------------------------------------------------------------

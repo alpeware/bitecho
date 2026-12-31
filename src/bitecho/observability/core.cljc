@@ -168,8 +168,11 @@
                             (and (vector? result) (seq result)) (first result)
                             (map? result) result
                             :else state)
+              eff-count (count (when (map? result) (or (:effects result) (:fx result))))
               timing-ms (long (or (:duration-ms cfg) 0))
-              rec (decide-log-record state state-after timing-ms (assoc cfg :seq base-seq))
+              rec (decide-log-record state state-after timing-ms
+                                     (cond-> (assoc cfg :seq base-seq)
+                                       (pos? eff-count) (assoc-in [:data :effects-count] eff-count)))
               extra (vec (or (:extra-records cfg) []))
               max-recs (max 1 (long (or (:max-records-per-step cfg) 8)))
               all-recs (cond-> []

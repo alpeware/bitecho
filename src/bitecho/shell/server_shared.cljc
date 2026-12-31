@@ -620,7 +620,7 @@
   "Cross-platform loader for `subnet-pointers.fressian`; returns decoded map or `nil` on missing/corrupt."
   [state-dir {:keys [read-bytes! on-error!]}]
   (when state-dir
-    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-local-persistence-wire bs))
+    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-local-bounded bs))
          (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e)) nil))))
 
 (defn maybe-hot-reload-tls!
@@ -2246,7 +2246,7 @@
         dec-f (fn [p]
                 (let [[u8 s] (read-file! p)
                       tm (fn [f] (try (let [d (f u8)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
-                  [u8 (or (tm fressian/decode) (tm fressian/decode-local-persistence-wire) (edn/read-string s))]))]
+                  [u8 (or (tm fressian/decode) (tm fressian/decode-local-bounded) (edn/read-string s))]))]
     (try
       (let [[in-s ptr-p acct-p out-s] (mapv arg ["--in-snapshot" "--reset-pointer" "--preserved-accounts" "--out-snapshot"])]
         (if-not (and in-s ptr-p acct-p out-s)
@@ -2260,6 +2260,7 @@
             (if-not (:ok? res)
               (fail! res)
               (let [st (:state res)
+                    _ (run! #(when (fx/diagnose? %) (emit! (fmt %))) (:effects res))
                     out-bytes (core-mesh/encode-snapshot-bytes (sanitize-fn st))
                     rt (core-mesh/decode-snapshot-bytes out-bytes)]
                 (if (and (map? rt) (= (count (:cells st)) (count (:cells rt))))

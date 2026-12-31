@@ -1883,11 +1883,11 @@
                                                                  {"req_id" req-id "pending_generation" pend-gen "current_generation" cur-gen}))})
 
                :else
-               (let [[corr' _] (transition-fn
-                                corr {:type :call/reply :peer-key session-id :req-id req-id
-                                      :generation [cur-gen cur-sess-gen] :ok? (boolean (:ok? frame))
-                                      :result (:result frame) :error (:error frame)
-                                      :settlement-receipt (:settlement-receipt frame)})
+               (let [[corr' corr-fx] (transition-fn
+                                      corr {:type :call/reply :peer-key session-id :req-id req-id
+                                            :generation [cur-gen cur-sess-gen] :ok? (boolean (:ok? frame))
+                                            :result (:result frame) :error (:error frame)
+                                            :settlement-receipt (:settlement-receipt frame)})
                      st' (-> (sync-fn st-swept corr')
                              (update :peer-rpc-responses append-bounded-rpc-map req-id frame 256))
                      res-evt (cond-> {"event" "peer-rpc-response"
@@ -1906,7 +1906,8 @@
                                (map? (:settlement-receipt frame)) (assoc "settlement_receipt" (:settlement-receipt frame)))]
                  (common/hub-fx st'
                                 {:envelopes ack-v
-                                 :stdout (conj swept-evts res-evt)}))))))
+                                 :stdout (conj swept-evts res-evt)
+                                 :extra (vec corr-fx)}))))))
 
        :else
        (common/hub-fx state {:envelopes (if ack-env [ack-env] [])})))))

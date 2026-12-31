@@ -354,6 +354,9 @@
   ([node-atom diag ts-ms]
    (emit-browser-event! node-atom (assoc diag :type "diagnose" :timestamp-ms ts-ms))))
 
+(defn- flush-fx! [na effs]
+  (kernel-exec/exec-effects! effs nil {:on-diagnose! #(emit-diagnose-event! na %)}))
+
 (defn- notify-ui-listeners! []
   (when-let [na @active-node-atom]
     (let [st (get-status na)]
@@ -436,6 +439,7 @@
               (when (seq open-dcs)
                 (let [reg-res (handle-cmd (ls-of na) default-home-set-cmd eff-priv)]
                   (swap! na assoc :light-state (:state reg-res))
+                  (flush-fx! na (:effects reg-res))
                   (doseq [env (:net-envelopes reg-res)]
                     (send-to-all-channels! na env)))
                 (doseq [dc open-dcs]
@@ -2343,8 +2347,9 @@
     (let [now-ms (.now js/Date)]
       (clear-interval! (:relay-poll-timer @na))
       (when (:redial-state @na)
-        (swap! na update :redial-state
-               #(first (browser/transition-redial % {:type :disconnect-all :now-ms now-ms}))))
+        (flush-fx! na (kernel-exec/swap-transition!
+                       na #(let [[r1 effs] (browser/transition-redial (:redial-state %) {:type :disconnect-all :now-ms now-ms})]
+                             [(assoc % :redial-state r1) effs]))))
       (apply-p2p-liveness-event! na {:type :reconnect-teardown :now-ms now-ms})
       (close-all-mesh-peer-transports! na cause))))
 
@@ -2409,6 +2414,7 @@
       (let [reg-res (handle-cmd (ls-of node-atom) default-home-set-cmd privkey)
             envs (:net-envelopes reg-res)]
         (swap! node-atom assoc :light-state (:state reg-res))
+        (flush-fx! node-atom (:effects reg-res))
         (if (seq envs)
           (doseq [env envs]
             (try (.send dc (encode-browser-wire-envelope! node-atom env nid))
@@ -2850,8 +2856,9 @@
         (try (.call rem-fn js/document "visibilitychange" vis-fn) (catch :default _ nil))))
     (swap! browser-runtime-atom assoc :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil})
     (when (deref-safe node-atom)
-      (let [[st' _] (sync-core/step-auto-sync (:auto-sync @node-atom) {:type :stop})]
-        (swap! node-atom assoc :auto-sync st')))))
+      (let [[st' effs] (sync-core/step-auto-sync (:auto-sync @node-atom) {:type :stop})]
+        (swap! node-atom assoc :auto-sync st')
+        (flush-fx! node-atom effs)))))
 
 (defn- apply-browser-sync-state!
   [node-atom sync-st']
@@ -3080,8 +3087,9 @@
                                               :self-id tab-id
                                               :runtime "browser"
                                               :generation 1})
-          [st0 _] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms (.now js/Date)})
+          [st0 effs] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms (.now js/Date)})
           _ (swap! node-atom assoc :instance-lock st0)
+          _ (flush-fx! node-atom effs)
           bc (when-let [bc-ctor (when (exists? js/globalThis) (aget js/globalThis "BroadcastChannel"))]
                (when (fn? bc-ctor)
                  (try
@@ -7135,11 +7143,12 @@
                                    true
                                    (-> (prompt-app-grant-modal! modal-opts)
                                        (.then (fn [approved?]
-                                                (let [[st' _] (artifact-browser/transition-app-grants
-                                                               (app-grants-state)
-                                                               {:type (if approved? :grant :deny) :app-origin app-origin
-                                                                :cid cid :scope scope :now-ms (.now js/Date)})]
+                                                (let [[st' effs] (artifact-browser/transition-app-grants
+                                                                  (app-grants-state)
+                                                                  {:type (if approved? :grant :deny) :app-origin app-origin
+                                                                   :cid cid :scope scope :now-ms (.now js/Date)})]
                                                   (swap! browser-runtime-atom assoc :app-grants st')
+                                                  (when-let [na @active-node-atom] (flush-fx! na effs))
                                                   (boolean approved?))))))))]
              (swap! browser-runtime-atom assoc :grant-modal-tail (.catch next-p (fn [_] nil)))
              next-p))

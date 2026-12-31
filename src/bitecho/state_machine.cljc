@@ -1845,7 +1845,7 @@
                                                      :payload (:payload event)
                                                      :message-id message-id})]
         {:state (:state delivery-result)
-         :commands (into commands (:commands delivery-result))})
+         :commands (into (into commands (:commands delivery-result)) (:effects delivery-result))})
       {:state state :commands []})))
 
 (defn- handle-receive-push-view
@@ -2680,6 +2680,10 @@
   ([s] (update s :failed-receipts-count (fnil inc 0)))
   ([s dk] (-> s (update :failed-receipts-count (fnil inc 0)) (fx/record-diag dk))))
 
+(defn- apply-rcpt-res
+  [res]
+  (if (:ok? res) (:state res) (fail-rcpt (:state res))))
+
 (defn- stage-and-gossip
   [state rcpt]
   (let [staged (stage-receipt state rcpt)]
@@ -2897,9 +2901,7 @@
                                              (> (- (long closing-ep) (long r-ep)) max-receipt-age-epochs))]
                              (cond
                                stale?
-                               (-> s
-                                   (update :failed-receipts-count (fnil inc 0))
-                                   (fx/record-diag :stale-receipt-epoch-rejected))
+                               (fail-rcpt s :stale-receipt-epoch-rejected)
 
                                (or (contains? (or (:executed-receipt-ids s) #{}) rid)
                                    (some (fn [[_ rids]] (contains? rids rid)) (:executed-receipts-by-epoch s)))
@@ -2917,22 +2919,21 @@
                                                (assoc :ledger (:ledger res))
                                                (update :total-burned (fnil + 0) (:burn-amount res))
                                                (update-in [:epoch-burns closing-ep] (fnil + 0) (:burn-amount res)))
-                                           (update s :failed-receipts-count (fnil inc 0))))
+                                           (fail-rcpt s)))
 
                                        :transfer
-                                       (if-let [pb (:payload-bytes r)]
-                                         (if-let [new-ledger (apply-transfer-payload-to-ledger (:ledger s) (fressian/to-byte-array pb) (transfer-validation-opts s))]
-                                           (assoc s :ledger new-ledger)
-                                           (update s :failed-receipts-count (fnil inc 0)))
-                                         (update s :failed-receipts-count (fnil inc 0)))
+                                       (if-let [new-ledger (when-let [pb (:payload-bytes r)]
+                                                             (apply-transfer-payload-to-ledger (:ledger s) (fressian/to-byte-array pb) (transfer-validation-opts s)))]
+                                         (assoc s :ledger new-ledger)
+                                         (fail-rcpt s))
 
                                        :bounty-create
                                        (let [br (apply-bounty-create-state s r closing-ep)]
-                                         (if (:ok? br) (:state br) (fail-rcpt s :invalid-bounty-create)))
+                                         (fx/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s :invalid-bounty-create)) (:effects br)))
 
                                        :bounty-settle
                                        (let [br (apply-bounty-settle-state s r closing-ep true)]
-                                         (if (:ok? br) (:state br) (fail-rcpt s)))
+                                         (fx/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s)) (:effects br)))
 
                                        :settle-intent
                                        (let [payer (:payer r)
@@ -2979,9 +2980,7 @@
                                            (let [lr (apply-escrow-lock-state s escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
                                              (if (:ok? lr)
                                                (:state lr)
-                                               (-> s
-                                                   (update :failed-receipts-count (fnil inc 0))
-                                                   (fx/record-diag :cell-cutover-receipt-rejected)
+                                               (-> (fail-rcpt s :cell-cutover-receipt-rejected)
                                                    (update :_cell-cutover-receipt-fx (fnil into []) (:effects lr)))))
                                            (fail-rcpt s)))
 
@@ -2993,7 +2992,7 @@
                                                  (eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
                                              (if (or payer-auth? preimage-auth? puzzle-auth?)
                                                (let [rel (apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res)]
-                                                 (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))))
+                                                 (fx/fold-state-fx (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))) (:effects rel)))
                                                (cond-> (fail-rcpt s)
                                                  (and puzzle-res (not (:valid? puzzle-res)))
                                                  (update-in [:diagnostics (or (:error puzzle-res) :invalid-puzzle-conditions)] (fnil inc 0)))))
@@ -3024,7 +3023,7 @@
                                                    receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id))]
                                                (if (or timeout? receiver-voluntary?)
                                                  (let [rr (apply-escrow-refund-state s escrow-id payer amount closing-ep max-tracked)]
-                                                   (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))))
+                                                   (fx/fold-state-fx (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))) (:effects rr)))
                                                  (fail-rcpt s)))
                                              (fail-rcpt s))))
 
@@ -3055,63 +3054,45 @@
                                              tx (if (record? raw-tx)
                                                   raw-tx
                                                   (try (attestation/map->EpochTranscript raw-tx) (catch #?(:clj Exception :cljs :default) _ nil)))
-                                             ep (long (or (when tx (:epoch tx)) (:epoch r) 0))
-                                             pa (when tx (:peer-a tx))
-                                             pb (when tx (:peer-b tx))
+                                             ep (long (or (:epoch tx) (:epoch r) 0))
+                                             pa (:peer-a tx)
+                                             pb (:peer-b tx)
                                              valid-shape? (and (string? pa)
                                                                (string? pb)
                                                                (not= pa pb)
                                                                (seq (:message-roles tx)))
-                                             p1 (when (and pa pb) (first (sort [pa pb])))
-                                             p2 (when (and pa pb) (second (sort [pa pb])))
-                                             pair-tuple (when (and p1 p2) [ep p1 p2])]
+                                             [p1 p2] (when (and pa pb) (sort [pa pb]))
+                                             pair-tuple (when p1 [ep p1 p2])]
                                          (cond
-                                           (or (nil? tx) (not valid-shape?))
-                                           (update s :failed-receipts-count (fnil inc 0))
+                                           (not (and tx valid-shape?))
+                                           (fail-rcpt s)
 
                                            (contains? (or (:settled-transcript-pairs s) #{}) pair-tuple)
                                            s
 
                                            (attestation/mutually-signed? tx)
-                                           (let [credited #{pa pb}
-                                                 role-cnt (count (:message-roles tx))]
-                                             (-> s
-                                                 (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
-                                                 (update-attested-mesh-weights ep credited role-cnt)))
+                                           (-> s
+                                               (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
+                                               (update-attested-mesh-weights ep #{pa pb} (count (:message-roles tx))))
 
                                            (attestation/half-signed? tx)
                                            (let [prover-log (:prover-frozen-log r)
                                                  cp-log (:counterparty-frozen-log r)
-                                                 prover-ok? (boolean
-                                                             (and prover-log
-                                                                  (attestation/verify-frozen-log prover-log)
-                                                                  (= ep (:epoch prover-log))
-                                                                  (= pa (:peer prover-log))))
-                                                 cp-ok? (if cp-log
-                                                          (boolean
-                                                           (and (attestation/verify-frozen-log cp-log)
-                                                                (= ep (:epoch cp-log))
-                                                                (= pb (:peer cp-log))))
-                                                          true)
-                                                 valid-proofs? (and prover-ok? cp-ok?)]
-                                             (if-not valid-proofs?
-                                               (update s :failed-receipts-count (fnil inc 0))
+                                                 log-ok? (fn [lg p] (and (attestation/verify-frozen-log lg) (= ep (:epoch lg)) (= p (:peer lg))))]
+                                             (if-not (and prover-log (log-ok? prover-log pa) (or (nil? cp-log) (log-ok? cp-log pb)))
+                                               (fail-rcpt s)
                                                (let [ids-a (set (:frozen-ids prover-log))
                                                      ids-b (if cp-log (set (:frozen-ids cp-log)) ids-a)
-                                                     reconciled (attestation/reconcile-message-roles ids-a ids-b (:message-roles tx))
-                                                     tx-valid? (attestation/verify-transcript-against-log tx reconciled)]
-                                                 (if tx-valid?
-                                                   (let [credited #{pa}
-                                                         strike-peer pb
-                                                         role-cnt (count (:message-roles tx))]
-                                                     (-> s
-                                                         (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
-                                                         (update-in [:fault-strikes strike-peer] (fnil inc 0))
-                                                         (update-attested-mesh-weights ep credited role-cnt)))
-                                                   (update s :failed-receipts-count (fnil inc 0))))))
+                                                     reconciled (attestation/reconcile-message-roles ids-a ids-b (:message-roles tx))]
+                                                 (if (attestation/verify-transcript-against-log tx reconciled)
+                                                   (-> s
+                                                       (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
+                                                       (update-in [:fault-strikes pb] (fnil inc 0))
+                                                       (update-attested-mesh-weights ep #{pa} (count (:message-roles tx))))
+                                                   (fail-rcpt s)))))
 
                                            :else
-                                           (update s :failed-receipts-count (fnil inc 0))))
+                                           (fail-rcpt s)))
 
                                        (:htlc-lock :htlc-claim :htlc-refund)
                                        (let [res (htlc-apply-tx s r closing-ep)]
@@ -3121,19 +3102,16 @@
                                        (let [signed-ep (long (or (:created-epoch r) closing-ep))]
                                          (if (> (abs (- closing-ep signed-ep)) 5)
                                            (fail-rcpt s :vault-create-epoch-skew-rejected)
-                                           (let [res (vault/create-vault (with-state-network-uri s) (assoc r :created-epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
+                                           (apply-rcpt-res (vault/create-vault (with-state-network-uri s) (assoc r :created-epoch signed-ep)))))
 
                                        :vault-spend
-                                       (let [res (vault/spend-vault (with-state-network-uri s) (assoc r :epoch closing-ep))]
-                                         (if (:ok? res) (:state res) (fail-rcpt (:state res))))
+                                       (apply-rcpt-res (vault/spend-vault (with-state-network-uri s) (assoc r :epoch closing-ep)))
 
                                        :vault-spend-dac-issue
                                        (let [signed-ep (long (or (:issued-epoch r) closing-ep))]
                                          (if (> (abs (- closing-ep signed-ep)) 5)
                                            (fail-rcpt s :vault-dac-epoch-skew-rejected)
-                                           (let [res (vault/issue-vault-spend-dac (with-state-network-uri s) (assoc r :issued-epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
+                                           (apply-rcpt-res (vault/issue-vault-spend-dac (with-state-network-uri s) (assoc r :issued-epoch signed-ep)))))
 
                                        :vault-spend-dac-spend
                                        (let [signed-ep (long (or (:epoch r) closing-ep))
@@ -3141,29 +3119,20 @@
                                              expired-at-closing? (and dac (>= closing-ep (long (or (:expires-epoch dac) 0))))]
                                          (if (or (> (abs (- closing-ep signed-ep)) 5) expired-at-closing?)
                                            (fail-rcpt s (if expired-at-closing? :vault-dac-expired-at-closing :vault-dac-epoch-skew-rejected))
-                                           (let [res (vault/spend-via-vault-dac (with-state-network-uri s) (assoc r :epoch signed-ep))]
-                                             (if (:ok? res) (:state res) (fail-rcpt (:state res))))))
+                                           (apply-rcpt-res (vault/spend-via-vault-dac (with-state-network-uri s) (assoc r :epoch signed-ep)))))
 
                                        :vault-spend-dac-revoke
-                                       (let [res (vault/revoke-vault-spend-dac (with-state-network-uri s) r)]
-                                         (if (:ok? res) (:state res) (fail-rcpt (:state res))))
+                                       (apply-rcpt-res (vault/revoke-vault-spend-dac (with-state-network-uri s) r))
 
                                        :register-entity-descriptor
                                        (let [desc (:descriptor r)
-                                             c-ctx (block-circle-ctx s state)]
-                                         (if (= :directory/encrypted-entity-envelope (:bitecho/type desc))
-                                           (let [b-path (:blinded-path desc)
-                                                 v-res (circle/verify-encrypted-entity-envelope
-                                                        desc (assoc c-ctx :prev-descriptor (when b-path (get-in s [:entity-descriptors b-path]))))]
-                                             (if (:ok? v-res)
-                                               (assoc-in s [:entity-descriptors b-path] (assoc desc :cid (:cid v-res)))
-                                               (fail-rcpt s (or (:error v-res) :invalid-encrypted-entity-envelope))))
-                                           (let [path (:path desc)
-                                                 v-res (circle/verify-entity-descriptor
-                                                        desc (assoc c-ctx :prev-descriptor (when path (get-in s [:entity-descriptors path]))))]
-                                             (if (:ok? v-res)
-                                               (assoc-in s [:entity-descriptors path] (assoc desc :cid (:cid v-res)))
-                                               (fail-rcpt s (or (:error v-res) :invalid-entity-descriptor))))))
+                                             enc? (= :directory/encrypted-entity-envelope (:bitecho/type desc))
+                                             path (if enc? (:blinded-path desc) (:path desc))
+                                             v-res ((if enc? circle/verify-encrypted-entity-envelope circle/verify-entity-descriptor)
+                                                    desc (assoc (block-circle-ctx s state) :prev-descriptor (when path (get-in s [:entity-descriptors path]))))]
+                                         (if (:ok? v-res)
+                                           (assoc-in s [:entity-descriptors path] (assoc desc :cid (:cid v-res)))
+                                           (fail-rcpt s (or (:error v-res) (if enc? :invalid-encrypted-entity-envelope :invalid-entity-descriptor)))))
 
                                        :dissolve-circle
                                        (let [d-res (circle/dissolve-circle s r (select-keys (block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?]))]
@@ -3175,7 +3144,7 @@
                                              i-res (when desc
                                                      (circle/initiate-recovery desc (assoc r :current-epoch b-epoch
                                                                                            :require-pqc-identity? (:require-pqc-identity? (block-circle-ctx s state)))))]
-                                         (if (and i-res (:ok? i-res))
+                                         (if (:ok? i-res)
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery i-res))
                                            (fail-rcpt s (or (:error i-res) :initiate-recovery-rejected))))
 
@@ -3188,42 +3157,43 @@
                                                       desc pending
                                                       (assoc (select-keys (block-circle-ctx s state) [:advisory-twin-pubkeys :require-pqc-identity?])
                                                              :owner-signatures (:owner-signatures r))))]
-                                         (if (and c-res (:ok? c-res))
+                                         (if (:ok? c-res)
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery c-res))
                                            (fail-rcpt s (or (:error c-res) :unauthorized-recovery-cancel))))
 
                                        :register-advisory-twin
                                        (if-let [pk (circle/normalize-spki-pubkey (:pubkey r))]
-                                         (update s :advisory-twin-pubkeys #(circle/register-advisory-twin % pk))
+                                         (update s :advisory-twin-pubkeys circle/register-advisory-twin pk)
                                          (fail-rcpt s :invalid-advisory-twin-pubkey))
 
                                        :rotate-validator-set
-                                       (let [desc (:descriptor r)
-                                             c-ctx (block-circle-ctx s state)
+                                       (let [c-ctx (block-circle-ctx s state)
                                              net-u (or (:network-uri c-ctx) "devnet.bitecho.org")
                                              v-res (principal/verify-validator-set-descriptor
-                                                    desc (assoc c-ctx
-                                                                :network-uri net-u
-                                                                :root-owner-multisig (or (:root-owner-multisig s) (get-in s [:config :root-owner-multisig]) (get-in state [:config :root-owner-multisig]))
-                                                                :lead-epochs (long (or (get-in s [:config :validator-activation-lead-epochs]) (get-in state [:config :validator-activation-lead-epochs]) 6))))]
+                                                    (:descriptor r)
+                                                    (assoc c-ctx
+                                                           :network-uri net-u
+                                                           :root-owner-multisig (or (:root-owner-multisig s) (:root-owner-multisig (:config s)) (:root-owner-multisig (:config state)))
+                                                           :lead-epochs (long (or (:validator-activation-lead-epochs (:config s)) (:validator-activation-lead-epochs (:config state)) 6))))]
                                          (if (:ok? v-res)
-                                           (let [ep-eff (:epoch-effective v-res)
-                                                 comm (:committee v-res)
-                                                 entry {:committee comm :quorum-threshold (:quorum-threshold v-res) :descriptor-cid (:cid v-res)}
+                                           (let [{:keys [epoch-effective committee quorum-threshold cid]} v-res
                                                  ;; F11: Mirror finalized rotation to "root/validators" pointer record + epoch-anchored Merkle root
-                                                 mirror {:pointer/subnet net-u :pointer/path "root/validators" :pointer/target (:cid v-res)
-                                                         :epoch-effective ep-eff :committee comm
-                                                         :supply-merkle-root (data/compute-merkle-root s net-u {:anchor-epoch b-epoch})}
-                                                 s1 (-> s (assoc-in [:validator-set-history ep-eff] entry) (assoc :validator-set-mirror mirror))]
-                                             (if (<= ep-eff b-epoch) (:state (promote-active-validators s1 b-epoch)) s1))
+                                                 s1 (-> s
+                                                        (assoc-in [:validator-set-history epoch-effective]
+                                                                  {:committee committee :quorum-threshold quorum-threshold :descriptor-cid cid})
+                                                        (assoc :validator-set-mirror
+                                                               {:pointer/subnet net-u :pointer/path "root/validators" :pointer/target cid
+                                                                :epoch-effective epoch-effective :committee committee
+                                                                :supply-merkle-root (data/compute-merkle-root s net-u {:anchor-epoch b-epoch})}))]
+                                             (if (<= epoch-effective b-epoch) (:state (promote-active-validators s1 b-epoch)) s1))
                                            (fail-rcpt s (or (:error v-res) :invalid-validator-rotation))))
 
                                        :cold-root-recovery
                                        (let [rec-res (circle/apply-cold-root-recovery
                                                       s (:bundle r)
                                                       (assoc (block-circle-ctx s state)
-                                                             :root-owner-multisig (or (:root-owner-multisig s) (get-in s [:config :root-owner-multisig]) (get-in state [:config :root-owner-multisig]))))]
-                                         (if (:ok? rec-res) (:state rec-res) (fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))))
+                                                             :root-owner-multisig (or (:root-owner-multisig s) (:root-owner-multisig (:config s)) (:root-owner-multisig (:config state)))))]
+                                         (fx/fold-state-fx (if (:ok? rec-res) (:state rec-res) (fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))) (:effects rec-res)))
 
                                        :reconfigure-membership
                                        (if (and (verify-reconfigure-membership? s r)
@@ -3239,19 +3209,12 @@
 
                                        :principal-rotate
                                        (let [rot-res (apply-principal-rotation s (:record r))]
-                                         (if (:ok? rot-res)
-                                           (:state rot-res)
-                                           (update (:state rot-res) :failed-receipts-count (fnil inc 0))))
+                                         (fx/fold-state-fx (apply-rcpt-res rot-res) (:effects rot-res)))
 
                                        :config-pointer-stage
-                                       (let [stg-res (deploy/stage-config-pointer s (:pointer r) {:bft? true :block-epoch b-epoch})]
-                                         (if (:ok? stg-res)
-                                           (:state stg-res)
-                                           (update (:state stg-res) :failed-receipts-count (fnil inc 0))))
+                                       (apply-rcpt-res (deploy/stage-config-pointer s (:pointer r) {:bft? true :block-epoch b-epoch}))
 
-                                       (-> s
-                                           (update :failed-receipts-count (fnil inc 0))
-                                           (fx/record-diag :unknown-receipt-type)))
+                                       (fail-rcpt s :unknown-receipt-type))
                                      [next-exec next-exec-ord] (fifo-track (:executed-receipt-ids s-effect)
                                                                            (:executed-receipt-order s-effect)
                                                                            rid
@@ -3260,8 +3223,7 @@
                                                                              (:known-receipt-order s-effect)
                                                                              rid
                                                                              max-tracked)
-                                     rec-ep (long (or (when (integer? (:epoch r)) (:epoch r))
-                                                      closing-ep))]
+                                     rec-ep (long (if (integer? (:epoch r)) (:epoch r) closing-ep))]
                                  (-> s-effect
                                      (assoc :executed-receipt-ids next-exec
                                             :executed-receipt-order next-exec-ord
@@ -3270,28 +3232,19 @@
                                      (assoc-in [:receipt-epochs rid] rec-ep)
                                      (update-in [:executed-receipts-by-epoch closing-ep] (fnil conj #{}) rid))))))
                          st-skipped
-                         (let [reconfig-rcpts (filter #(= :reconfigure-membership (:type %)) receipts)
-                               lock-rcpts (filter #(= :lock-intent (:type %)) receipts)
-                               other-rcpts (remove #(contains? #{:reconfigure-membership :lock-intent} (:type %)) receipts)]
-                           (concat reconfig-rcpts lock-rcpts other-rcpts)))
+                         (sort-by #(case (:type %) :reconfigure-membership 0 :lock-intent 1 2) receipts))
              st-pruned-epochs (update st-applied :executed-receipts-by-epoch
-                                      (fn [m]
-                                        (into {} (filter (fn [[ep _]] (>= (long ep) (- closing-ep 65))) m))))
+                                      #(into {} (filter (fn [[ep]] (>= (long ep) (- closing-ep 65)))) %))
              exec-rids (or (:executed-receipt-ids st-pruned-epochs) #{})
              keep-pending-receipt? (fn [r]
-                                     (let [rid (:receipt-id r)
-                                           r-ep (:epoch r)
-                                           stale? (and (integer? r-ep)
-                                                       (> (- (long closing-ep) (long r-ep)) max-receipt-age-epochs))]
-                                       (and (not (contains? exec-rids rid))
-                                            (not stale?))))
+                                     (let [r-ep (:epoch r)]
+                                       (and (not (contains? exec-rids (:receipt-id r)))
+                                            (not (and (integer? r-ep)
+                                                      (> (- (long closing-ep) (long r-ep)) max-receipt-age-epochs))))))
              st-clean (assoc st-pruned-epochs
-                             :pending-receipts (filterv keep-pending-receipt?
-                                                        (or (:pending-receipts st-pruned-epochs) []))
-                             :mempool (filterv #(if (and (map? %) (:receipt-id %))
-                                                  (keep-pending-receipt? %)
-                                                  true)
-                                               (or (:mempool st-pruned-epochs) [])))
+                             :pending-receipts (filterv keep-pending-receipt? (:pending-receipts st-pruned-epochs))
+                             :mempool (filterv #(if (and (map? %) (:receipt-id %)) (keep-pending-receipt? %) true)
+                                               (:mempool st-pruned-epochs)))
              st-advanced (if (> b-epoch last-exec)
                            (let [st-settled (apply-epoch-voucher-settlement st-clean closing-ep)
                                  cfg-res (deploy/apply-finalized-epoch-configs st-settled b-epoch)
@@ -3704,7 +3657,7 @@
                                  :epoch ep
                                  :transcript (into {} cosigned)}]
                   {:state (:state sub-res)
-                   :commands (conj (vec (:commands sub-res)) reply-cmd)})
+                   :commands (conj (into (vec (:commands sub-res)) (:effects sub-res)) reply-cmd)})
 
                 (and (seq reconciled-roles)
                      (not (:reconciled? event))
@@ -4132,9 +4085,9 @@
             (let [max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
                   rel (apply-escrow-release-state state escrow escrow-id amount eff-take-bps current-epoch max-tracked puzzle-auth? puzzle-res)]
               (if (:ok? rel)
-                {:state (:state rel) :commands []}
+                {:state (:state rel) :commands (vec (:effects rel))}
                 {:state (fail-rcpt state (:error rel))
-                 :commands [{:fx/type :fx/diagnose :reason (:error rel) :escrow-id escrow-id}]}))))))))
+                 :commands (conj (vec (:effects rel)) {:fx/type :fx/diagnose :reason (:error rel) :escrow-id escrow-id})}))))))))
 
 (defn- handle-refund-intent
   "Handles request to refund escrowed funds on timeout or receiver voluntary refund."
@@ -4191,8 +4144,9 @@
               (let [rr (apply-escrow-refund-state state escrow-id payer amount current-epoch
                                                   (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
                 (if (:ok? rr)
-                  {:state (:state rr) :commands []}
-                  (diag-reject state (or (:diag-code rr) :cell-consume-failed) {:escrow-id escrow-id :error (:error rr)}))))))))))
+                  {:state (:state rr) :commands (vec (:effects rr))}
+                  (update (diag-reject state (or (:diag-code rr) :cell-consume-failed) {:escrow-id escrow-id :error (:error rr)})
+                          :commands into (:effects rr)))))))))))
 
 (defn handle-reconfigure-membership
   "Handles a treasury-authorized :reconfigure-membership intent.
@@ -5487,8 +5441,8 @@
       :else
       (let [br (apply-fn state rcpt (:epoch state 0))]
         (if (:ok? br)
-          {:state (:state br) :commands []}
-          {:state (fx/record-diag state diag-k) :commands []})))))
+          {:state (:state br) :commands (vec (:effects br))}
+          {:state (fx/record-diag state diag-k) :commands (vec (:effects br))})))))
 
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,
@@ -5523,12 +5477,12 @@
          :principal-rotate (let [rec (:record event)
                                  r (apply-principal-rotation state rec (or (:dsa-provider event) (pqc/default-mldsa65-provider)))]
                              (if-not (:ok? r)
-                               {:state (:state r) :commands [(:diagnose r)]}
+                               {:state (:state r) :commands (into (vec (:effects r)) [(:diagnose r)])}
                                (if (consensus-mode? state)
                                  (stage-and-gossip state {:type :principal-rotate
                                                           :receipt-id (or (:receipt-id event) (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
                                                           :record rec})
-                                 {:state (:state r) :commands []})))
+                                 {:state (:state r) :commands (vec (:effects r))})))
          :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event) {:bft? (consensus-mode? state)})]
                                  (if-not (:ok? r)
                                    {:state (:state r) :commands (:effects r)}

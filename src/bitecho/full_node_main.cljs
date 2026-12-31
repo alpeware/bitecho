@@ -1259,9 +1259,9 @@
   "Resolves the active `:rotation-registry` across validator, relay, subnet, and static config."
   [rt]
   (server-shared/resolve-rotation-registry
-   (when-let [sa (some-> rt :validator-node :state-atom)] @sa)
-   (when-let [ra (:relay-atom rt)] @ra)
-   (when-let [sa (:subnet-atom rt)] @sa)
+   (some-> rt :validator-node :state-atom deref)
+   (some-> rt :relay-atom deref)
+   (some-> rt :subnet-atom deref)
    (:config rt)))
 
 (defn- submit-subnet-event!
@@ -1270,9 +1270,8 @@
         res (kernel-exec/swap-transition!
              (:subnet-atom rt)
              #(let [r (subnet/reduce-subnet (cond-> % (map? rot-reg) (assoc :rotation-registry rot-reg)) (dissoc event :rotation-registry))]
-                [(:state r) r]))
-        skip-disk? (boolean (:skip-disk-write? event))]
-    (when-not skip-disk?
+                [(:state r) (assoc r :effects (:effects r))]))]
+    (when-not (:skip-disk-write? event)
       (doseq [b (vals (into {}
                             (map (juxt #(schema/normalize-cid (:blob/cid %)) identity))
                             (cond-> (keep #(when (= :eager-push-blob (:op %)) (:blob %)) (:effects res))
@@ -2500,7 +2499,7 @@
    relay-atom
    (fn [st]
      (let [r (relay/reduce-relay st ev)]
-       [(:state r) r]))))
+       [(:state r) (assoc r :effects (:effects r))]))))
 
 (defn- check-bounded-waiter-admission
   "Checks bounded long-poll waiter admission without binding the intermediate
@@ -3785,29 +3784,24 @@
                                       (let [{:keys [st buf]} @sess-atom
                                             idx (.indexOf buf "\n")]
                                         (when (>= idx 0)
-                                          (let [raw-line (subs buf 0 idx)
-                                                line (if (str/ends-with? raw-line "\r")
-                                                       (subs raw-line 0 (dec (count raw-line)))
-                                                       raw-line)]
+                                          (let [line (str/replace (subs buf 0 idx) #"\r$" "")]
                                             (swap! sess-atom assoc :buf (subs buf (inc idx)))
-                                            (let [res (smtp-proto/handle-smtp-line st line)
-                                                  effects (:effects res)
-                                                  want-starttls? (boolean (some #(= :starttls (:type %)) effects))
-                                                  want-close? (boolean (some #(= :close (:type %)) effects))]
-                                              (swap! sess-atom assoc :st (:state res))
-                                              (doseq [eff effects]
-                                                (when (fx/diagnose? eff)
-                                                  (apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
-                                              (doseq [resp (:responses res)]
+                                            (let [{:keys [state effects responses]} (smtp-proto/handle-smtp-line st line)
+                                                  want-starttls? (some #(= :starttls (:type %)) effects)
+                                                  want-close? (some #(= :close (:type %)) effects)]
+                                              (swap! sess-atom assoc :st state)
+                                              (doseq [eff effects :when (fx/diagnose? eff)]
+                                                (apply-shell-event! shell-atom {:type :drop :reason (:reason eff)}))
+                                              (doseq [resp responses]
                                                 (.write stream (str resp "\r\n")))
-                                              (when-let [deliv (first (filter #(= :deliver-mail (:type %)) effects))]
+                                              (when-let [deliv (some #(when (= :deliver-mail (:type %)) %) effects)]
                                                 (deliver-smtp-mail! rt domain remote-ip deliv seq-counter))
                                               (cond
                                                 want-close?
                                                 (.end stream)
 
                                                 want-starttls?
-                                                (let [cur-ctx (or (when-let [a (:tls-ctx-atom rt)] @a) tls-ctx)]
+                                                (let [cur-ctx (or (some-> (:tls-ctx-atom rt) deref) tls-ctx)]
                                                   ;; RFC 3207 §4.2: discard any buffered plaintext & detach plaintext listener before TLS handshake
                                                   (swap! sess-atom assoc :buf "")
                                                   (.removeAllListeners stream "data")
@@ -5015,6 +5009,7 @@
                                             (not (:settled? @peer-atom))
                                             (= req-id (:req-id res)))
                                    (let [step (state-root/reduce-mesh-chunk-response (:asm @peer-atom) res)]
+                                     (run! #(when (fx/diagnose? %) (log-diagnostic! %)) (:effects step))
                                      (cond
                                        (not (:ok? step))
                                        (fail-peer! (err-or step :mesh-chunk-error))

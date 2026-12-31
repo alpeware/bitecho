@@ -490,12 +490,12 @@
             (if-not (:ok? walk-res)
               walk-res
               (let [hops-seq (:hops walk-res)
-                    fold-res (reduce (fn [{:keys [state]} env]
+                    fold-res (reduce (fn [{:keys [state effects]} env]
                                        (let [applied (delta/apply-delta-envelope state env)]
                                          (if (:ok? applied)
-                                           {:ok? true :state (:state applied)}
-                                           (reduced applied))))
-                                     {:ok? true :state (:base-state walk-res)}
+                                           {:ok? true :state (:state applied) :effects (into effects (:effects applied))}
+                                           (reduced (assoc applied :effects (into effects (:effects applied)))))))
+                                     {:ok? true :state (:base-state walk-res) :effects []}
                                      hops-seq)]
                 (if-not (:ok? fold-res)
                   fold-res
@@ -506,6 +506,8 @@
                            :path path
                            :mode :delta
                            :hops (count hops-seq)}
+                    (seq (:effects fold-res))
+                    (assoc :effects (:effects fold-res))
                     (:legacy-diag walk-res)
                     (assoc :legacy-salsa20-ctr? true
                            :diagnose (:legacy-diag walk-res))))))))))))
