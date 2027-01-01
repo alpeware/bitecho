@@ -2302,30 +2302,29 @@
                   (str "Δtotal-sexprs (" delta ") exceeded manifest floor (" (:min-delta-total-sexprs manifest) ")")))))))
 
     (testing "BIP-076 §5 Primitive caller floors, C1 runner inclusion & IShell family coverage"
-      ;; Exact current floors: advance-hop=1, envelope-v2-msg-id=1, tree-v1-adapter=1, record->entity-envelope=1
-      ;; (`transition-persist` deleted in BIP-081 W2; single generic SC-4 barrier lives in `driver/fence-effects`).
       (doseq [[k fl] {:advance-hop 1 :envelope-v2-msg-id 1 :tree-v1-adapter 1 :record->entity-envelope 1}]
-        (is (>= (get-in m [:primitive-prod-callers k] 0) fl) (str k " caller floor < " fl)))
-      (is (str/includes? (with-open [r (io/reader "test/bitecho/test_runner.clj")] (str/join "\n" (line-seq r))) "bitecho.shell.mesh-test"))
-      (is (= 7 (count fx/canonical-effect-families))))
+        (is (>= (get-in m [:primitive-prod-callers k] 0) fl)))
+      (let [rd #(with-open [r (io/reader %)] (str/join "\n" (line-seq r)))
+            nm (rd "src/bitecho/node_main.cljs")]
+        (is (and (str/includes? (rd "test/bitecho/test_runner.clj") "bitecho.shell.mesh-test")
+                 (= 7 (count fx/canonical-effect-families))
+                 (str/includes? nm ":fetch-relay-chain-state!")
+                 (not (str/includes? nm ":node-fetch-chain-state!"))))))
 
     (testing "Permanent zero-regression guards, snapshot coverage & core->shell allowlist"
       (doseq [k [:effect-destructures :effect-maps-and-assocs :legacy-type-diagnose :legacy-kind-maps]]
-        (is (zero? (get-in m [:legacy-effect-shapes-breakdown k])) (str k " MUST remain 0")))
-      (is (contains? (:jvm-handled snap-cov) [:fx/persist :async]))
-      (is (contains? (:jvm-handled snap-cov) [:fx/diagnose nil]))
-      (is (contains? (:node-handled snap-cov) [:fx/persist :async]))
-      (is (contains? (:node-handled snap-cov) [:fx/persist :prune]))
-      (is (<= (count (:node-unhandled snap-cov)) (:max-node-unhandled-snapshot-ops ratchets-v3)))
-      (is (<= (count (:jvm-unhandled snap-cov)) (:max-jvm-unhandled-snapshot-ops ratchets-v3)))
-      (is (= ["src/bitecho/rpc/pipeline.cljc"] (:wal-replay-implementations m)))
-      (is (empty? (get-in m [:fx-emitter-consumer-coverage :unregistered-types])))
-      (is (every? pre-existing-core-shell-requires (:core-shell-requires m)))
-      ;; BIP-081 W4 (CC-2): Orthogonal <=30-op :fx/* catalog & :fx/exec / :light/command-result deletion
-      (is (not (contains? schema/effect-registry :fx/exec)))
-      (is (contains? schema/effect-registry :fx/http))
-      (is (<= (count driver/canonical-op-handlers) 30))
-      (is (not-any? #(contains? driver/canonical-op-handlers %) [:light/command-result :execute-peer-rpc :reconcile-ledger :run-auto-sync])))))
+        (is (zero? (get-in m [:legacy-effect-shapes-breakdown k]))))
+      (is (and (every? (:jvm-handled snap-cov) [[:fx/persist :async] [:fx/diagnose nil]])
+               (every? (:node-handled snap-cov) [[:fx/persist :async] [:fx/persist :prune]])
+               (<= (count (:node-unhandled snap-cov)) (:max-node-unhandled-snapshot-ops ratchets-v3))
+               (<= (count (:jvm-unhandled snap-cov)) (:max-jvm-unhandled-snapshot-ops ratchets-v3))
+               (= ["src/bitecho/rpc/pipeline.cljc"] (:wal-replay-implementations m))
+               (empty? (get-in m [:fx-emitter-consumer-coverage :unregistered-types]))
+               (every? pre-existing-core-shell-requires (:core-shell-requires m))
+               (not (contains? schema/effect-registry :fx/exec))
+               (contains? schema/effect-registry :fx/http)
+               (<= (count driver/canonical-op-handlers) 30)
+               (not-any? driver/canonical-op-handlers [:light/command-result :execute-peer-rpc :reconcile-ledger :run-auto-sync]))))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W4 (CC-2): :fx/exec is deleted; :fx/http is canonical; P7 Call + :fx/emit :reply preserve wire bytes & :durable state."}

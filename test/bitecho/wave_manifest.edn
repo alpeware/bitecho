@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W6"
+{:wave "BIP-081-W6.1"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -35,5 +35,5 @@
                  "admit-keybox-fetch"
                  "legacy-v0238-state?"
                  "legacy-http-upload-artifact!"]
- :min-delta-total-sexprs -2000
- :note "W6 (CC-3a): Pure kernel relay-client (:relay/{tick,poll-ok,ack-ok,failed}) and quorum chain-state (:sync/{tick,quorum-ok,failed}) reducers with deferred :fx/crypto signing, admit :wire dedup, principal/verify-threshold quorum verification, shadow-trace differential recorder (shadow_divergences exposed in /statusz & light status), sunset legacy-http-upload-artifact! (shim-registry 24->23), shell relay/status/auto-sync consolidation (:dup-names-ge2 235->147, :effect-executor-count 4->3, delta-total-sexprs <= -2000)."}
+ :min-delta-total-sexprs 0
+ :note "W6.1 Canary Hotfix (Vector 2533): Restore :fetch-relay-chain-state! IO map key in node_main/maybe-sync-account-state! (+ regression test)."}

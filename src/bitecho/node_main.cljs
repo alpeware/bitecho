@@ -1731,13 +1731,13 @@
        state-atom bootstrap pubkey privkey-bytes opts'
        {:gen-nonce! #(str (js/Date.now) "-" (.toString (.randomBytes nm-crypto 8) "hex"))
         :infer-bootstrap-relay-url (fn [bs o] (light-rt/resolve-effective-relay-url o bs nil))
-        :node-fetch-chain-state! (fn [url ropts on-res]
-                                   (node-fetch-chain-state!
-                                    url (merge opts' ropts)
-                                    (fn [resp]
-                                      (let [raw-snaps (vec (schema/kget resp "snapshots" :snapshots))
-                                            parsed (mapv #(if (string? %) (try (fressian/read-edn-bounded %) (catch :default _ %)) %) raw-snaps)]
-                                        (on-res (assoc (or resp {}) "snapshots" parsed))))))
+        :fetch-relay-chain-state! (fn [url ropts on-res]
+                                    (node-fetch-chain-state!
+                                     url (merge opts' ropts)
+                                     (fn [resp]
+                                       (let [raw-snaps (vec (schema/kget resp "snapshots" :snapshots))
+                                             parsed (mapv #(if (string? %) (try (fressian/read-edn-bounded %) (catch :default _ %)) %) raw-snaps)]
+                                         (on-res (assoc (or resp {}) "snapshots" parsed))))))
         :fetch-inband-quorum! fetch-inband-chain-state-quorum!}
        cb))))
 
