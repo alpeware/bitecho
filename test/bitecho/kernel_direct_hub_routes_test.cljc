@@ -9196,9 +9196,10 @@
                       r-snap-std (fressian/decode-wire-bounded snap-bytes fressian/default-bounded-decode-opts)
                       r-snap-lg (fressian/decode-wire-bounded snap-bytes fressian/large-wire-bounded-decode-opts)
                       r-snap-lp (fressian/decode-wire-bounded (fressian/encode-wire snap :reusable-writer (fressian/make-reusable-writer 1024)) :local-persistence)
-                      pre077a-bs (fressian/encode-with-writer! (fressian/make-reusable-writer 1024) {:a :same-kw :b :same-kw})
-                      r-pre077a-lp (fressian/decode-wire-bounded pre077a-bs :local-persistence)
-                      r-pre077a-wire (fressian/decode-wire-bounded pre077a-bs fressian/default-bounded-decode-opts)]
+                      w81-writer-bs (fressian/encode-with-writer! (fressian/make-reusable-writer 1024) {:a :same-kw :b :same-kw})
+                      backref-bs (fressian/to-byte-array [205 0])
+                      r-backref-lp (fressian/decode-wire-bounded backref-bs :local-persistence)
+                      r-backref-wire (fressian/decode-wire-bounded backref-bs fressian/default-bounded-decode-opts)]
                   (and (false? (:ok? r-deep))
                        (keyword? (:error r-deep))
                        (some fx/diagnose? (:effects r-deep))
@@ -9208,17 +9209,11 @@
                        (false? (:ok? r-big))
                        (= :wire-size-exceeded (:error r-big))
                        (some fx/diagnose? (:effects r-big))
-                       (true? (:ok? r-snap-std))
-                       (= snap (:value r-snap-std))
-                       (true? (:ok? r-snap-lg))
-                       (= snap (:value r-snap-lg))
-                       (true? (:ok? r-snap-lp))
-                       (= snap (:value r-snap-lp))
+                       (= [true snap true snap true snap]
+                          [(:ok? r-snap-std) (:value r-snap-std) (:ok? r-snap-lg) (:value r-snap-lg) (:ok? r-snap-lp) (:value r-snap-lp)])
                        (= 33554432 (:max-decompressed-bytes fressian/local-persistence-bounded-decode-opts))
-                       (false? (:ok? r-pre077a-lp))
-                       (= :env2-forbidden-wire-backref (:error r-pre077a-lp))
-                       (false? (:ok? r-pre077a-wire))
-                       (= :env2-forbidden-wire-backref (:error r-pre077a-wire))))))
+                       (:ok? (fressian/decode-wire-bounded w81-writer-bs :local-persistence))
+                       (= :env2-forbidden-wire-backref (:error r-backref-lp) (:error r-backref-wire))))))
 
 (defspec ^{:doc "BIP-062 Wave 3B: signed static bootstrap.txt Authority Principal Proof decodes cleanly in both bootstrap-codec and hub/federation."}
   prop-bip062-wave3b-bootstrap-authority-principal-proof-decode 10

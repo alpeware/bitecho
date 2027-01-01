@@ -1306,11 +1306,6 @@
      (has-more? [_]
        (or (pos? (.-length pending)) (.hasNext it)))))
 
-(defn- make-priority-cache
-  []
-  #?(:clj (java.util.HashMap.)
-     :cljs (js/Map.)))
-
 (defn- write-cached-string!
   [w pcache s]
   (cond
@@ -1502,7 +1497,9 @@
      (when rw
        (reset-writer! rw))
      {:stack [(ValCursor. val)]
-      :priority-cache (when-not (:no-backrefs? opts) (make-priority-cache))
+      ;; BIP-081-W8.1: Always zero-backref (:priority-cache nil) so all chunked
+      ;; validator/relay snapshots decode cleanly under strict :local-persistence (:allow-backrefs? false).
+      :priority-cache nil
       :chunks []
       :reusable-writer rw
       :items-encoded 0

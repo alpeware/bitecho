@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W8"
+{:wave "BIP-081-W8.1"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -72,5 +72,5 @@
                  "canonical-rendezvous-header-str"
                  "canonical-rendezvous-ack-str"
                  "canonical-rendezvous-reveal-str"]
- :min-delta-total-sexprs -500
- :note "BIP-081-W8 (CC-6b): Wire / Pipe-Sig Sunset — burn all 18 shim_sunset_registry.edn shims to 0, retire verify-dual-wire & all legacy pipe-signing builders, zero-backref local persistence, remove last v2-projection & unverified-order call, and tighten v2/v3.2 ratchets with zero ceiling bumps."}
+ :min-delta-total-sexprs 0
+ :note "BIP-081-W8.1: Make init-chunked-encode zero-backref (:priority-cache nil), route core/mesh & shell/mesh snapshot encoders through fressian/encode-wire, update devnet/bootstrap.txt to backref-free copy, and assert strict :local-persistence decode on chunked validator snapshots."}
