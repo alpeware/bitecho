@@ -1347,8 +1347,8 @@
                (= 256 (count (:event-queue roundtripped)))
                (= (set seen-ids) (:broadcast-seen roundtripped))
                (= seen-ids (:broadcast-seen-order roundtripped))
-               (= "1111111111111111111111111111111111111111111111111111111111111111" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1")))
-               (= "2222222222222222222222222222222222222222222222222222222222222222" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2")))))
+               (= "1111111111111111111111111111111111111111111111111111111111111111" (:target (record/resolve-record (record/unified-record-table roundtripped) "devnet.bitecho.org" "p/1")))
+               (= "2222222222222222222222222222222222222222222222222222222222222222" (:target (record/resolve-record (record/unified-record-table roundtripped) "devnet.bitecho.org" "p/2")))))
       ;; BIP-064 Wave 2: legacy :artifact-pointers / :pointers stripped on disk and lifted into canonical :record-table
       (is (and (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers))
                (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :pointers))

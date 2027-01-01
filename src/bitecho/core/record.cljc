@@ -636,14 +636,21 @@
 
 (defn- conj-release-cids! [acc rel] (if (map? rel) (reduce conj! acc (extract-release-asset-cids rel)) acc))
 
+(defn unified-record-table
+  "Returns the unified Record table from `state-or-table` (`[:durable :records]`, `:record-table`,
+   or bare table map), or `nil` if absent."
+  [s]
+  (when (map? s)
+    (some #(when (map? %) %) [(get-in s [:durable :records]) (:record-table s) (when (map? (:records s)) s)])))
+
 (defn matching-pointer-keys-for-target
   "BIP-066 Wave 1: O(1) reverse lookup of active pointer keys `[subnet path]` in `state` whose
-   normalized target equals `ncid`, using `[:record-table :by-target]` with legacy map fallback
+   normalized target equals `ncid`, using `[:by-target]` of the unified record table with legacy map fallback
    only when legacy maps are non-empty or `:by-target` is absent."
   [state ncid]
   (if-not (and (map? state) (some? ncid))
     #{}
-    (let [rt (:record-table state)
+    (let [rt (unified-record-table state)
           recs (:records rt)
           bt (:by-target rt)
           rt-keys (cond
@@ -679,7 +686,7 @@
   ([state external-cids]
    (let [acc (reduce #(if-let [rt %2] (reduce conj! %1 (pinned-cids rt)) %1)
                      (transient #{})
-                     [(:record-table state) (get-in state [:data :record-table]) (get-in state [:governance :record-table])])
+                     [(get-in state [:durable :records]) (:record-table state) (get-in state [:data :record-table]) (get-in state [:governance :record-table])])
          acc (reduce conj-cids! acc [(:pinned-cids state) (:pinned-checkpoint-cids state)
                                      (get-in state [:data :pinned-checkpoint-cids]) external-cids])
          acc (reduce conj-ptr-map-cids! acc [(:pointers state) (get-in state [:data :pointers])
@@ -711,13 +718,13 @@
           (some? (:chain-depth rec)) (assoc :pointer/chain-depth (:chain-depth rec))))))
 
 (defn- unwrap-cap-entry [v] (when (map? v) (if (map? (:pointer v)) (:pointer v) v)))
-(defn- records-of [state] (or (get-in state [:record-table :records]) {}))
+(defn- records-of [state] (or (:records (unified-record-table state)) {}))
 
 (defn- resolve-rec
   [state subnet path live? leg-fn]
   (when (and (map? state) subnet path)
     (let [k [(str subnet) (str path)]
-          rt (get-in state [:record-table :records])]
+          rt (:records (unified-record-table state))]
       (if (and (map? rt) (contains? rt k))
         (let [rec (get rt k)] (when (= live? (some? (:target rec))) (record->pointer rec)))
         (leg-fn k)))))
@@ -792,13 +799,14 @@
   "BIP-081 W5 (CC-5.1): Single-authority helper storing updated unified Record table `rt`
    into `state-or-table` (preferring `[:durable :records]`, or updating `:record-table`
    when mounted on a sub-domain map)."
-  [state-or-table rt]
-  (cond
-    (and (map? state-or-table) (map? (:durable state-or-table))) (assoc-in state-or-table [:durable :records] rt)
-    (and (map? state-or-table) (contains? state-or-table :record-table)) (assoc state-or-table :record-table rt)
-    (and (map? state-or-table) (map? (:records state-or-table))) rt
-    (map? state-or-table) (assoc-in state-or-table [:durable :records] rt)
-    :else rt))
+  [s rt]
+  (if-not (map? s)
+    rt
+    (cond
+      (map? (:durable s)) (assoc-in s [:durable :records] rt)
+      (contains? s :record-table) (assoc s :record-table rt)
+      (map? (:records s)) rt
+      :else (assoc-in s [:durable :records] rt))))
 
 (defn state-min-seq
   "Canonical monotonic sequence floor at `[subnet path]` from `:record-table` and legacy maps."
@@ -810,16 +818,16 @@
                 (let [v (get-in state p)]
                   (if (schema/safe-long-int? v) (max acc (long v)) acc)))
               0
-              [[:record-table :records k :seq] [:storage-min-seqs k] [:artifact-min-seqs k]
+              [[:durable :records :records k :seq] [:record-table :records k :seq] [:storage-min-seqs k] [:artifact-min-seqs k]
                [:storage-pointers k :pointer/seq] [:artifact-pointers k :pointer/seq]
                [:artifact-tombstones k :pointer/seq] [:pointers k :pointer/seq]]))))
 
 (defn state-chain-info
-  "Canonical delta-chain metadata at `[subnet path]` derived from `[:record-table :chains]`."
+  "Canonical delta-chain metadata at `[subnet path]` derived from unified record table `:chains`."
   [state subnet path]
   (when (and (map? state) subnet path)
     (let [k [(str subnet) (str path)]
-          ch (get-in state [:record-table :chains k])]
+          ch (get-in (unified-record-table state) [:chains k])]
       (if (seq ch)
         (let [cids (into [] (keep :target) ch)]
           {:anchor-cid (first cids) :chain-cids cids
@@ -855,13 +863,13 @@
                 (:artifact-tombstones state) (:artifact-pointers state) (:pointers state)])))))
 
 (defn fold-pointer-records
-  "Folds `ptrs` into `(:record-table state)` via `fold-records` (`apply-record`)."
+  "Folds `ptrs` into unified record table (`[:durable :records]` / `:record-table`) via `fold-records` (`apply-record`)."
   ([state ptrs] (fold-pointer-records state ptrs {:strict-delta? false}))
   ([state ptrs opts]
-   (let [res (fold-records (or (:record-table state) (init-record-table))
+   (let [res (fold-records (or (unified-record-table state) (init-record-table))
                            (keep #(when (map? %) (if (:raw-pointer %) % (assoc % :raw-pointer %))) ptrs)
                            opts)]
-     (assoc res :state (if (pos? (:applied-count res)) (assoc state :record-table (:table res)) state)))))
+     (assoc res :state (if (pos? (:applied-count res)) (put-unified-record-table state (:table res)) state)))))
 
 (defn fold-tombstones
   "Folds a `{[subnet path] tomb-entry}` map into `(:record-table state)` as canonical `nil`-target tombstones."
@@ -886,10 +894,10 @@
   (if (map? state) (dissoc (lift-legacy-pointers-to-record-table state) :pointers :artifact-pointers :storage-pointers) state))
 
 (defn apply-pointer-record
-  "Applies a signed `:pointer/*` map into `:record-table` strictly via `apply-record`."
+  "Applies a signed `:pointer/*` map into unified record table strictly via `apply-record`."
   ([state ptr] (apply-pointer-record state ptr {}))
   ([state ptr opts]
-   (let [rt0 (or (:record-table state) (init-record-table))
+   (let [rt0 (or (unified-record-table state) (init-record-table))
          k [(str (or (:pointer/subnet ptr) (:subnet ptr) "")) (str (or (:pointer/path ptr) (:path ptr) ""))]
          rt1 (if (contains? (:records rt0) k)
                rt0
@@ -903,20 +911,11 @@
                   (:size-bytes opts) (assoc :size-bytes (long (:size-bytes opts)))
                   (:capability? opts) (assoc :capability? true))
          res (apply-record rt1 in-rec opts)]
-     (assoc res :state (if (:applied? res) (assoc state :record-table (:table res)) state)))))
+     (assoc res :state (if (:applied? res) (put-unified-record-table state (:table res)) state)))))
 
 ;; =============================================================================
 ;; BIP-081 W5 (CC-5.1): Mounted Prefix Views, Idempotent Boot Normalizer & Rollback
 ;; =============================================================================
-
-(defn unified-record-table
-  "Returns the unified Record table from `state-or-table` (`[:durable :records]`, `:record-table`,
-   or bare table map), or `nil` if absent."
-  [s]
-  (when (map? s)
-    (or (let [r (get-in s [:durable :records])] (when (map? r) r))
-        (let [r (:record-table s)] (when (map? r) r))
-        (when (map? (:records s)) s))))
 
 (defn- filter-prefix-map
   [m pre]
@@ -965,14 +964,17 @@
                                                        (map #(get-in clean [% :record-table]) sub-table-domain-keys)))
            all-recs (->> (concat (mapcat #(vals (:records %)) all-tables) (extract-legacy-state-pointers clean))
                          (filter map?)
-                         (sort-by (fn [r] [(str (or (:subnet r) (:pointer/subnet r) ""))
-                                           (str (or (:path r) (:pointer/path r) ""))
-                                           (long (or (:leader-term r) (:pointer/leader-term r) 0))
-                                           (long (or (:seq r) (:pointer/seq r) 0))
-                                           (str (or (:target r) (:pointer/target r) ""))])))
+                         (sort-by (fn [r] [(str (schema/kget r :subnet :pointer/subnet))
+                                           (str (schema/kget r :path :pointer/path))
+                                           (schema/long0 (schema/kget r :leader-term :pointer/leader-term))
+                                           (schema/long0 (schema/kget r :seq :pointer/seq))
+                                           (str (schema/kget r :target :pointer/target))])))
+           mg #(apply merge {} (keep % all-tables))
            unified (assoc (:table (fold-records seed-rt all-recs {:strict-delta? false}))
+                          :chains (mg :chains)
+                          :archives (mg :archives)
                           :pinned-checkpoints (reduce into #{} (keep :pinned-checkpoints all-tables))
-                          :grace-queue (apply merge {} (keep :grace-queue all-tables)))
+                          :grace-queue (mg :grace-queue))
            s1 (assoc-in clean [:durable :records] unified)]
        (if prune-legacy?
          (reduce #(if (map? (get %1 %2)) (update %1 %2 dissoc :record-table) %1)

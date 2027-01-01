@@ -9394,7 +9394,8 @@
                                   {"subnet_id" sub "slot_id" slot "data" {:v v1} "local_only" true "burn" 0}
                                   :defer-crypto sub))
                       rep1 (hub-common/fx-reply fx1)
-                      rec-s1 (record/resolve-record (:record-table st1) sub storage-path)
+                      urt record/unified-record-table
+                      rec-s1 (record/resolve-record (urt st1) sub storage-path)
                       [_ fx-get1] (hub-storage/exec-storage-get st1 {"subnet_id" sub "slot_id" slot} :defer-crypto sub)
                       rep-get1 (hub-common/fx-reply fx-get1)
                       [_ fx-list1] (hub-storage/exec-storage-list st1 {"subnet_id" sub})
@@ -9407,7 +9408,7 @@
                                   {"subnet_id" sub "path" art-path "text" (str "v1:" v1) "burn" 0}
                                   :defer-crypto sub))
                       rep2 (hub-common/fx-reply fx2)
-                      rec-a1 (record/resolve-record (:record-table st2) sub art-path)
+                      rec-a1 (record/resolve-record (urt st2) sub art-path)
                       [_ fx-aget] (hub-storage/exec-artifact-get st2 {"subnet_id" sub "path" art-path} sub)
                       rep-aget (hub-common/fx-reply fx-aget)
                       [st3 _] (env2/fulfill-deferred-value
@@ -9416,14 +9417,14 @@
                                 st2
                                 {"subnet_id" sub "path" art-path "burn" 0}
                                 :defer-crypto sub))
-                      rec-a1-after-rev (record/resolve-record (:record-table st3) sub art-path)
+                      rec-a1-after-rev (record/resolve-record (urt st3) sub art-path)
                       ;; 3. hub/wire_ingress: storage-replicate & artifact-replicate into fresh peer
                       {peer0 :state} (fresh-light-state)
                       [peer1 _] (hub-wire/handle-wire-storage-replicate
                                  peer0
                                  {:subnet-id sub :path storage-path
                                   :blob (get rep1 "blob") :pointer (get rep1 "pointer")})
-                      peer-rec-s1 (record/resolve-record (:record-table peer1) sub storage-path)
+                      peer-rec-s1 (record/resolve-record (urt peer1) sub storage-path)
                       ;; Replay / downgrade on wire_ingress MUST fail closed & keep record-table unchanged
                       [st-s2 fx-s2] (env2/fulfill-deferred-value
                                      privkey
@@ -9444,30 +9445,14 @@
                                  peer2
                                  {:subnet-id sub :path art-path
                                   :blob (get rep2 "blob") :pointer (get rep2 "pointer")})
-                      peer-rec-a1 (record/resolve-record (:record-table peer3) sub art-path)]
-                  (and (true? (get rep1 "ok"))
-                       (some? rec-s1)
-                       (= (get rep1 "cid") (:target rec-s1))
-                       (= 1 (:seq rec-s1))
-                       (true? (get rep-get1 "ok"))
-                       (= {:v v1} (get rep-get1 "data"))
-                       (true? (get rep-list1 "ok"))
+                      peer-rec-a1 (record/resolve-record (urt peer3) sub art-path)]
+                  (and (= [true (get rep1 "cid") 1 true {:v v1} true true (get rep2 "cid") true (str "v1:" v1) nil 2 (get rep1 "cid") (get rep-s2 "cid") (urt peer2) (get rep2 "cid")]
+                          [(get rep1 "ok") (:target rec-s1) (:seq rec-s1) (get rep-get1 "ok") (get rep-get1 "data") (get rep-list1 "ok")
+                           (get rep2 "ok") (:target rec-a1) (get rep-aget "ok") (get rep-aget "text") rec-a1-after-rev
+                           (get-in (urt st3) [:records [sub art-path] :seq]) (:target peer-rec-s1)
+                           (:target (record/resolve-record (urt peer2) sub storage-path)) (urt peer-stale) (:target peer-rec-a1)])
                        (some #(= storage-path (get % "path")) (get rep-list1 "slots"))
-                       (true? (get rep2 "ok"))
-                       (some? rec-a1)
-                       (= (get rep2 "cid") (:target rec-a1))
-                       (true? (get rep-aget "ok"))
-                       (= (str "v1:" v1) (get rep-aget "text"))
-                       (nil? rec-a1-after-rev)
-                       (= 2 (get-in st3 [:record-table :records [sub art-path] :seq]))
-                       ;; Wire ingress writes strictly into :record-table & rejects stale downgrade
-                       (some? peer-rec-s1)
-                       (= (get rep1 "cid") (:target peer-rec-s1))
-                       (= (get rep-s2 "cid") (:target (record/resolve-record (:record-table peer2) sub storage-path)))
-                       (= (:record-table peer2) (:record-table peer-stale))
                        (pos? (long (get-in peer-stale [:diagnostics :replication-rejected] 0)))
-                       (some? peer-rec-a1)
-                       (= (get rep2 "cid") (:target peer-rec-a1))
                        ;; ZERO dual-write drift into legacy :storage-pointers / :artifact-pointers / :pointers
                        (empty? (:storage-pointers st1))
                        (empty? (:artifact-pointers st2))
@@ -9502,12 +9487,13 @@
                       legacy-disk {:pubkey pubkey
                                    :subnet-id sub
                                    :artifact-pointers {[sub art-path] ptr}}
+                      urt record/unified-record-table
                       migrated (hub-pers/migrate-light-state legacy-disk)
-                      mig-rec (record/resolve-record (:record-table migrated) sub art-path)
+                      mig-rec (record/resolve-record (urt migrated) sub art-path)
                       deduped (hub-pers/dedup-light-state-for-persistence migrated)
                       hydrated (hub-pers/hydrate-light-state-after-decode deduped)
-                      hyd-rec (record/resolve-record (:record-table hydrated) sub art-path)
-                      ;; 2. hub/identity: exec-import-state folds pointers into :record-table without writing :artifact-pointers
+                      hyd-rec (record/resolve-record (urt hydrated) sub art-path)
+                      ;; 2. hub/identity: exec-import-state folds pointers into unified record table without writing :artifact-pointers
                       [_ exp-fx] (hub-identity/exec-export-state hydrated)
                       exp-rep (hub-common/fx-reply exp-fx)
                       [imp-st imp-fx] (hub-identity/exec-import-state
@@ -9515,8 +9501,8 @@
                                        {"state_hex" (get exp-rep "state_hex")
                                         "sha256" (get exp-rep "sha256")})
                       imp-rep (hub-common/fx-reply imp-fx)
-                      imp-rec (record/resolve-record (:record-table imp-st) sub art-path)
-                      ;; 3. governance/core: create-bounty-escrow writes strictly into :record-table
+                      imp-rec (record/resolve-record (urt imp-st) sub art-path)
+                      ;; 3. governance/core: create-bounty-escrow writes strictly into unified record table
                       gov0 (gov/init-governance-state)
                       gov-res (gov/create-bounty-escrow
                                gov0
@@ -9525,8 +9511,8 @@
                                 :maintainer-pubkey pubkey}
                                privkey)
                       gov-st (:state gov-res)
-                      gov-rec (record/resolve-record (:record-table gov-st) sub (str "bounty/b-" sfx))
-                      ;; 4. hub/airgap: store-anchor-in-parent-subnet writes into [:subnets parent :data :record-table]
+                      gov-rec (record/resolve-record (urt gov-st) sub (str "bounty/b-" sfx))
+                      ;; 4. hub/airgap: store-anchor-in-parent-subnet writes into [:subnets parent :data] unified record table
                       parent-sub "bitecho.org/infra"
                       anc-path (str "anchor/" sub)
                       anc-ptr (:pointer (rc/sign-record-pointer
@@ -9540,7 +9526,7 @@
                       mux0 {:subnets {parent-sub {:subnet-id parent-sub :data {:blobs {:entries {}}}}}}
                       mux1 (hub-airgap/store-anchor-in-parent-subnet
                             mux0 nil {:pointer anc-ptr :blob blob})
-                      anc-rec (record/resolve-record (get-in mux1 [:subnets parent-sub :data :record-table])
+                      anc-rec (record/resolve-record (urt (get-in mux1 [:subnets parent-sub :data]))
                                                      parent-sub anc-path)]
                   (and (some? mig-rec)
                        (= cid (:target mig-rec))
@@ -9626,7 +9612,7 @@
                       rej-diags (filterv #(= :fx/diagnose (:fx/type %)) rej-fx)]
                   (and (true? (:ok? d-res))
                        (true? (:applied? d-res))
-                       (= cid1 (:target (record/resolve-record (:record-table d1) sub p-path)))
+                       (= cid1 (:target (record/resolve-record (record/unified-record-table d1) sub p-path)))
                        (= cid1 (:pointer/target resolved-d1))
                        (= 1 (count listed-d1))
                        (empty? (:pointers d1))
@@ -9634,7 +9620,7 @@
                        ;; Lumen 1054 L1: stale confirm-storage-publish fails closed & forwards :fx/diagnose
                        (false? (get rej-rep "ok"))
                        (seq rej-diags)
-                       (= cid1 (:target (record/resolve-record (:record-table st-rej) sub p-path)))))))
+                       (= cid1 (:target (record/resolve-record (record/unified-record-table st-rej) sub p-path)))))))
 
 (defspec ^{:doc "BIP-066 Wave 2 Target C (Lumen 1067): Pure sliding-window drop counter enforces 5-minute expiry and O(1) bounded cap (<=256), sleep-wake gap detector flags >60s wall-clock jumps, and light-node ctl status surfaces recent_kernel_dropped, sleep_wake_gap_detected, and last_sleep_wake_gap_ms alongside monotonic kernel_dropped."}
   prop-bip066-w2-windowed-drop-counter-and-sleep-wake-status 50
@@ -9694,7 +9680,7 @@
                       [ptr1 ptr2] (mapv #(data/sign-pointer privkey (assoc base :pointer/seq %)) [(dec seq-n) seq-n])
                       res (record/apply-pointer-record {:pointers {[sub p-path] ptr1}} ptr2 {:strict-delta? false})]
                   (and (true? (:ok? res))
-                       (contains? (get-in res [:state :record-table :by-target cid]) [sub p-path])))))
+                       (contains? (get-in (record/unified-record-table (:state res)) [:by-target cid]) [sub p-path])))))
 
 (defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): fx/record-diag deterministically increments [:diagnostics k] by delta, merges optional extra fields, and preserves unrelated state."}
   prop-bip068-w2b-fx-record-diag-invariants 50
@@ -9773,7 +9759,8 @@
                       rehyd (ln-shared/decode-and-migrate-light-state! "mem://s" @saved {} {:migrate-legacy! (fn [_ s _] {:ok? true :state s})})
                       ls (kernel/light-state (kernel/with-light-state (kernel/init-kernel-state {:genesis-cid p1c-genesis-cid}) rehyd))]
                   (and ok? (map? disk)
-                       (not-any? #(contains? disk %) [:kernel :durable :ephemeral])
+                       (not-any? #(contains? disk %) [:kernel :ephemeral :record-table])
+                       (map? (get-in disk [:durable :records]))
                        (not-any? #(contains? % :kernel) [rehyd ls])
                        (= [ep bal] [(:epoch disk) (get-in disk [:account :balance])]
                           [(:epoch ls) (get-in ls [:account :balance])])))))

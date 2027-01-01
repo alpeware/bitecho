@@ -133,7 +133,8 @@
                     (update :capabilities dissoc [subnet path])
                     (update :pointers dissoc [subnet path])
                     (update :artifact-pointers dissoc [subnet path])
-                    (update-in [:record-table :records] dissoc [subnet path]))
+                    (update-in [:record-table :records] dissoc [subnet path])
+                    (update-in [:durable :records :records] dissoc [subnet path]))
             ri' (ridx/revoke-capability ri subnet path)]
         [st' ri'])
 

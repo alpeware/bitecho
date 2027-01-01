@@ -495,7 +495,7 @@
                            ri))
                        ri4
                        (merge (or (get-in state [:data :record-table :records]) {})
-                              (or (get-in state [:record-table :records]) {})))
+                              (or (:records (core-record/unified-record-table state)) {})))
           ;; 5. Capabilities (verified-once on hydrate; always index pointer kind as :capability)
           ri5 (reduce (fn [ri [[sub path] ptr]]
                         (if (map? ptr)

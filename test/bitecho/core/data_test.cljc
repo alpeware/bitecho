@@ -938,13 +938,21 @@
                       r1 {:subnet sub :path (str (name dom) "/item-" s1) :target c1 :seq s1 :leader-term 0 :mode :full}
                       r2 {:subnet sub :path (str "data/extra-" s2) :target c2 :seq s2 :leader-term 1 :mode :full}
                       mk #(:table (record/apply-record (record/init-record-table) %))
-                      n1 (record/normalize-durable-records-on-boot {:record-table (mk r2) dom {:record-table (mk r1)} :connected? true :connection-error "t" :kernel {:s 1} :rt-slots {:t 1}})
-                      rb (record/denormalize-durable-records-for-rollback n1)]
-                  (and (= [n1 (get-in n1 [:durable :records]) c1 c2 c1]
+                      raw {:record-table (mk r2) dom {:record-table (mk r1)} :connected? true :connection-error "t" :kernel {:s 1} :rt-slots {:t 1}}
+                      n1 (record/normalize-durable-records-on-boot raw)
+                      dr (get-in n1 [:durable :records])
+                      np (record/normalize-durable-records-on-boot raw {:prune-legacy? true})
+                      rb (record/denormalize-durable-records-for-rollback np)]
+                  (and (= [n1 dr c1 c2 c1 c1 c2 #{[sub (:path r1)]} false false]
                           [(record/normalize-durable-records-on-boot n1)
                            (get-in (record/normalize-durable-records-on-boot rb) [:durable :records])
-                           (:target (record/resolve-record (get-in n1 [:durable :records]) sub (:path r1)))
-                           (:target (record/resolve-record (get-in n1 [:durable :records]) sub (:path r2)))
-                           (:target (record/resolve-record (:record-table rb) sub (:path r1)))])
+                           (:target (record/resolve-record dr sub (:path r1)))
+                           (:target (record/resolve-record dr sub (:path r2)))
+                           (:target (record/resolve-record (:record-table rb) sub (:path r1)))
+                           (:pointer/target (record/state-resolve-pointer np sub (:path r1)))
+                           (:pointer/target (record/state-resolve-pointer np sub (:path r2)))
+                           (record/matching-pointer-keys-for-target np c1)
+                           (contains? np :record-table)
+                           (contains? (get np dom) :record-table)])
                        (not-any? #(or (contains? n1 %) (contains? rb %)) [:connected? :connection-error :kernel :rt-slots])
-                       (contains? (:records (record/mount-prefix-view n1 (str (name dom) "/"))) [sub (:path r1)])))))
+                       (contains? (:records (record/mount-prefix-view np (str (name dom) "/"))) [sub (:path r1)])))))

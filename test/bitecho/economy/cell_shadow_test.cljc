@@ -1632,8 +1632,8 @@
                                      :pointer/anchor-cid (:blob/cid b0)
                                      :pointer/chain-depth 17})
             r-deep (wire-storage st1 {:subnet-id subnet :path path :pointer p-deep :blob b2})]
-        (is (and (= (:blob/cid b0) (:target (record/resolve-record (:record-table st0) subnet path)))
-                 (= (:blob/cid b1) (:target (record/resolve-record (:record-table st1) subnet path)))
+        (is (and (= (:blob/cid b0) (:target (record/resolve-record (record/unified-record-table st0) subnet path)))
+                 (= (:blob/cid b1) (:target (record/resolve-record (record/unified-record-table st1) subnet path)))
                  (= [(:blob/cid b0) (:blob/cid b1)] (:chain-cids (record/state-chain-info st1 subnet path)))))
         (doseq [[label res expected-kw]
                 [[:prev r-bad-prev :delta-prev-mismatch]
@@ -1643,7 +1643,7 @@
           (is (= (name expected-kw) (diag-cause res)) (str label " cause"))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])) (str label " rejected diag"))
           (is (= 1 (get-in (:state res) [:diagnostics expected-kw])) (str label " specific diag"))
-          (is (= (:record-table st1) (:record-table (:state res))) (str label " zero record-table mutation")))))
+          (is (= (record/unified-record-table st1) (record/unified-record-table (:state res))) (str label " zero record-table mutation")))))
 
     (testing "Generative parity: :idempotent / :equivocation / :stale semantics hold 100%"
       (let [prop-par
@@ -1664,7 +1664,7 @@
                        res (wire-storage st {:subnet-id subnet :path path :pointer ptr :blob b})
                        cause (diag-cause res)
                        ok? (case expected
-                             :advance (= (:blob/cid b) (:target (record/resolve-record (:record-table (:state res)) subnet path)))
+                             :advance (= (:blob/cid b) (:target (record/resolve-record (record/unified-record-table (:state res)) subnet path)))
                              :idempotent (and (empty? (hub-common/fx-stdout-events res)) (= st (:state res)))
                              :stale (= "stale-sequence" cause)
                              :equivocation (and (= "remote-pointer-equivocation" cause)

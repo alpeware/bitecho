@@ -620,7 +620,7 @@
                                            :pointer honest-bip-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (and (some? (get-in (:state res) [:governance :bips [subnet "BIP-999"]]))
-                 (some? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]]))
+                 (some? (record/state-resolve-pointer (:state res) subnet "bip/BIP-999"))
                  (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0))))))
 
     (testing ":governance-replicate :bounty-create rejects CRQC-substituted capability-pointer fail-closed"

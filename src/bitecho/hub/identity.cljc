@@ -1238,7 +1238,7 @@
          (if-not (map? decoded)
            (common/hub-ok (common/bump-diag state :state-import-rejected)
                           {"ok" false "error" "malformed-state-export"})
-           (let [imp-recs (concat (vals (get-in decoded [:record-table :records]))
+           (let [imp-recs (concat (vals (:records (record/unified-record-table decoded)))
                                   (record/extract-legacy-state-pointers decoded))
                  base-st (-> state
                              (assoc :epoch (long (or (:epoch decoded) (:epoch state) 0)))

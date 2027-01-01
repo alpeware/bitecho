@@ -192,7 +192,7 @@
                        (set? (:broadcast-seen state)) (vec (:broadcast-seen state))
                        :else nil)]
       (-> state
-          record/lift-and-strip-legacy-pointers
+          (record/normalize-durable-records-on-boot {:prune-legacy? true})
           record/strip-read-index
           (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
@@ -222,7 +222,7 @@
                      (some? seen-set) (assoc :broadcast-seen seen-set)
                      (some? sub-set) (assoc :subscribed-subnets sub-set))]
       (-> hydrated
-          record/lift-legacy-pointers-to-record-table
+          (record/normalize-durable-records-on-boot {:prune-legacy? true})
           hub-common/hydrate-read-index-into-state))))
 
 (defn should-attempt-inband-chain-state-fallback?

@@ -4492,7 +4492,7 @@
                                     :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")})))
         nil)
       (do
-        (when (and backup-v0238! (not (some decoded [:record-table :pointers]))
+        (when (and backup-v0238! (not (or (get-in decoded [:durable :records]) (some decoded [:record-table :pointers])))
                    (or (some #(seq (get decoded %)) [:artifact-pointers :storage-pointers :capabilities])
                        (seq (get-in decoded [:governance :pointers]))))
           (backup-v0238! (str sf ".v0238.bak") raw-bytes))

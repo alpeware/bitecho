@@ -311,7 +311,7 @@
                             (put-all tombs (constantly :artifact) (constantly true))
                             (put-all stors (constantly :storage) (constantly false))
                             (put-all caps (constantly :capability) (constantly false)))
-                        (or (get-in state [:record-table :records]) {}))]
+                        (or (get-in state [:durable :records :records]) (get-in state [:record-table :records]) {}))]
             (->> merged
                  (keep (fn [[[s p] {k :kind ptr :ptr t? :tomb?}]]
                          (let [a (some-> (:pointer/authority ptr) str str/lower-case)]
