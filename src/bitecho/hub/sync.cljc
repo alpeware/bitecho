@@ -6,6 +6,7 @@
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
   (:require
    [bitecho.core.data :as data]
+   [bitecho.core.grant :as grant]
    [bitecho.core.protocol.relay :as relay]
    [bitecho.core.record :as record]
    [bitecho.core.storage :as storage]
@@ -84,7 +85,7 @@
                                            (:epoch state)
                                            0)))
   ([state epoch]
-   (let [ep (long (or epoch 0))
+   (let [ep (schema/long0 epoch)
          hist (:validator-set-history state)
          hist-entry (when (and (map? hist) (seq hist))
                       (let [eligible (filter #(<= (long %) ep) (keys hist))]
@@ -93,7 +94,7 @@
          mirror (:validator-set-mirror state)
          mirror-comm (when (and (map? mirror)
                                 (seq (:committee mirror))
-                                (<= (long (or (:epoch-effective mirror) 0)) ep))
+                                (<= (schema/long0 (:epoch-effective mirror)) ep))
                        (:committee mirror))
          raw-vals (cond
                     (seq (:committee hist-entry)) (:committee hist-entry)
@@ -119,7 +120,7 @@
         (or (empty? trusted) (not (contains? (set (map common/normalize-pubkey-hex trusted)) (common/normalize-pubkey-hex val-pub)))) (err "untrusted-validator")
         (and (:expected-nonce opts) (not= (str (:expected-nonce opts)) (str (sg :nonce)))) (err "nonce-mismatch")
         (< snap-gen min-gen) (err "stale-network-generation")
-        (< (long (or (sg :finalized-epoch) 0)) (if (> snap-gen min-gen) 0 (long (or (:min-finalized-epoch opts) 0)))) (err "stale-finalized-epoch")
+        (< (long (or (sg :finalized-epoch) 0)) (if (> snap-gen min-gen) 0 (schema/long0 (:min-finalized-epoch opts)))) (err "stale-finalized-epoch")
         (or (nil? sig) (str/blank? (str sig))) (err "missing-snapshot-signature")
         (or (nil? val-pub) (str/blank? (str val-pub))) (err "missing-validator-pubkey")
         :else
@@ -201,7 +202,7 @@
           (let [vt-res (principal/verify-threshold
                         (or trusted (mapv #(get-in % [:snapshot :validator-pubkey]) verifications))
                         nil (mapv (fn [{:keys [snapshot]}] [(:validator-pubkey snapshot) snapshot]) verifications)
-                        quorum-size (assoc (select-keys eff-opts [:rotation-registry :revoked-ids :advisory-twins])
+                        quorum-size (assoc (select-keys eff-opts [:rotation-registry :revocation-ids :advisory-twins])
                                            :verify-entry-fn (fn [_ snap _ _] {:ok? true :entry snap})))
                 valid-snaps (mapv :sig (vals (:verified-entries vt-res)))]
             (if-not (:ok? vt-res)
@@ -220,7 +221,7 @@
                       (let [best-snap (apply max-key :finalized-epoch agreeing-snaps)
                             min-spendable (apply min (map #(or (:spendable %) (:balance %)) agreeing-snaps))]
                         {:ok? true
-                         :snapshot (assoc best-snap :spendable (min (long min-spendable) (long (or (:balance best-snap) 0))))
+                         :snapshot (assoc best-snap :spendable (min (long min-spendable) (schema/long0 (:balance best-snap))))
                          :quorum-count (count agreeing-snaps)
                          :validators (vec (sort (map :validator-pubkey agreeing-snaps)))})
                       (if (some (fn [[_ snaps]] (> (count (distinct (map state-sig snaps))) 1))
@@ -244,8 +245,8 @@
   ([state finalized-epoch now-ms]
    (evaluate-auto-sync-stall state finalized-epoch now-ms nil))
   ([state finalized-epoch now-ms opts]
-   (let [fin (long (or finalized-epoch 0))
-         now (max 0 (long (or now-ms 0)))
+   (let [fin (schema/long0 finalized-epoch)
+         now (max 0 (schema/long0 now-ms))
          threshold-ms (max 1 (long (or (:stall-threshold-ms opts) default-finalized-epoch-stall-threshold-ms)))
          head-ep (when (some? (:head-epoch opts)) (long (:head-epoch opts)))
          tracker (or (:auto-sync-stall-tracker state) {})
@@ -322,14 +323,14 @@
   (let [curr-gen (long (or (:network-generation state) 1))
         snap-gen (common/parse-long-safe (snap-get snapshot :network-generation "network_generation") 1)
         gen-incremented? (> snap-gen curr-gen)
-        curr-fin-ep (long (or (get-in state [:account :finalized-epoch]) 0))
+        curr-fin-ep (schema/long0 (get-in state [:account :finalized-epoch]))
         fin-epoch (common/parse-long-safe (snap-get snapshot :finalized-epoch "finalized_epoch") 0)]
     (if (or (< snap-gen curr-gen)
             (and (not gen-incremented?) (< fin-epoch curr-fin-ep)))
       state
       (let [snap-seq (long (or (snap-get snapshot :seq) 0))
-            local-pending-seq (if gen-incremented? 0 (long (or (:pending-transfer-seq state) 0)))
-            pending-ep (long (or (:pending-transfer-epoch state) 0))
+            local-pending-seq (if gen-incremented? 0 (schema/long0 (:pending-transfer-seq state)))
+            pending-ep (schema/long0 (:pending-transfer-epoch state))
             pending-ttl-epochs 5
             pending-expired? (and (not gen-incremented?)
                                   (pos? local-pending-seq)
@@ -389,9 +390,9 @@
                                                  (or (:last-transfer-hash state) (last (:deps new-account)))
                                                  (last (:deps new-account)))
                            :epoch (if (or gen-incremented?
-                                          (> (long (or (:epoch state) 0)) (+ fin-epoch 1000)))
+                                          (> (schema/long0 (:epoch state)) (+ fin-epoch 1000)))
                                     fin-epoch
-                                    (max (long (or (:epoch state) 0)) fin-epoch))
+                                    (max (schema/long0 (:epoch state)) fin-epoch))
                            :finalized-epoch fin-epoch
                            :epoch-initialized? true
                            :escrows merged-escrows)
@@ -429,7 +430,7 @@
    opts can be a map (e.g. {:nonce ... :epoch ... :target-pubkey ...}) or a string nonce."
   [pubkey-hex ^bytes crypto-mode opts]
   (let [opts-map (if (map? opts) opts {:nonce (str opts)})
-        epoch-val (long (or (:epoch opts-map) 0))
+        epoch-val (schema/long0 (:epoch opts-map))
         target-pk (or (:target-pubkey opts-map) pubkey-hex)
         default-nonce (str "qcs-" epoch-val "-" (subs (str target-pk) 0 (min 16 (count (str target-pk)))))
         payload {:type :query-chain-state
@@ -659,7 +660,7 @@
    (str subnet-id)
    (if (keyword? op) (name op) (str op))
    (str sender)
-   (long (or epoch 0))
+   (schema/long0 epoch)
    body])
 
 (defn build-governance-replicate-envelope
@@ -670,7 +671,7 @@
   ([state crypto-mode subnet-id op body burn-amt now-ms]
    (when crypto-mode
      (let [sender (common/normalize-pubkey-hex (:pubkey state))
-           ep (long (or (:epoch state) 0))
+           ep (schema/long0 (:epoch state))
            signing-payload (canonical-governance-replicate-payload subnet-id op sender ep body)
            base-rep {:protocol-version common/current-wire-version
                      :wire-format common/current-wire-format
@@ -680,7 +681,7 @@
                      :op op
                      :sender sender
                      :epoch ep
-                     :timestamp (long (or now-ms 0))
+                     :timestamp (schema/long0 now-ms)
                      :body body}
            rep-payload (common/sign-or-defer-envelope base-rep crypto-mode sender signing-payload)
            outer-sub (if (pos? burn-amt) "*" subnet-id)
@@ -1068,8 +1069,8 @@
                                "subnet_id" subnet
                                "bounty_id" bounty-id})
                (let [settled-bounty (:bounty res)
-                     b-net (long (or (:builder-net settled-bounty) 0))
-                     a-net (long (or (:auditor-net settled-bounty) 0))
+                     b-net (schema/long0 (:builder-net settled-bounty))
+                     a-net (schema/long0 (:auditor-net settled-bounty))
                      settle-rcpt {:type :bounty-settle
                                   :receipt-id (str "bounty-settle-rcpt-" bounty-id)
                                   :bounty-id bounty-id
@@ -1330,7 +1331,7 @@
                                   active-dac (when-let [d (:dac state)]
                                                (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                                :current-epoch curr-ep
-                                                                               :revoked-dac-ids (:revoked-dacs state)}))
+                                                                               :revocation-ids (grant/revocation-ids-for state :grants)}))
                                                  d))
                                   lock-env (common/wrap-agent-event lock-payload (:pubkey state) crypto-mode active-dac opts)
                                   cap-path (str "bounty/" bounty-id)
@@ -1548,7 +1549,7 @@
                       active-dac (when-let [d (:dac state)]
                                    (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                    :current-epoch curr-ep
-                                                                   :revoked-dac-ids (:revoked-dacs state)}))
+                                                                   :revocation-ids (grant/revocation-ids-for state :grants)}))
                                      d))
                       rel-env (common/wrap-agent-event rel-payload (:pubkey state) crypto-mode active-dac opts)
                       cap-path (str "bounty/" bounty-id)
@@ -1694,7 +1695,7 @@
                                         (cond-> {"bounty_id" (:bounty/id r)
                                                  "subnet_id" (:bounty/subnet r)
                                                  "status" (name (or (:bounty/status r) :open))
-                                                 "amount" (long (or (:bounty/amount r) 0))
+                                                 "amount" (schema/long0 (:bounty/amount r))
                                                  "escrowed" (boolean (:bounty/escrowed? r))
                                                  "scope" (name (or (:bounty/scope r) :subnet-only))}
                                           (:bounty/creator r) (assoc "creator" (:bounty/creator r))
@@ -1757,13 +1758,13 @@
           (common/hub-ok (cond-> (-> state
                                      (assoc :account {:balance bal :spendable spendable :seq seq-num :deps deps :finalized-epoch fin-ep}
                                             :transfer-seq seq-num :last-transfer-hash (last deps)
-                                            :epoch (max (long (or (:epoch state) 0)) fin-ep))
+                                            :epoch (max (schema/long0 (:epoch state)) fin-ep))
                                      (update :credited-tx-ids #(into (or % #{}) (map str deps))))
                            (pos? fin-ep) (assoc :epoch-initialized? true))
                          {"ok" true "pubkey" (:pubkey state) "balance" bal "spendable" spendable
                           "seq" seq-num "deps" deps "finalized_epoch" fin-ep "synced" true}))
         (let [acct (:account state)
-              bal (long (or (:balance acct) 0))]
+              bal (schema/long0 (:balance acct))]
           (common/hub-ok state
                          {"ok" true "pubkey" (:pubkey state) "balance" bal
                           "spendable" (long (or (:spendable acct) bal))

@@ -4,6 +4,7 @@
    - All diagnostic counters flow exclusively through `bitecho.hub.common/bump-diag`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto.principal :as principal]
@@ -98,7 +99,7 @@
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
          verify-v2 (fn [raw-or-map]
-                     (let [r (env2/admit-wire-frame raw-or-map (assoc eff-opts :mode :agent-event))
+                     (let [r (second (admit/admit :wire nil {:raw-bytes raw-or-map :ctx (assoc eff-opts :mode :agent-event)} env2/wire-stages))
                            u (:event r)]
                        (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]

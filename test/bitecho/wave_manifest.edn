@@ -2,13 +2,15 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W4"
+{:wave "BIP-081-W5"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
                 bitecho.light-node.runtime
                 bitecho.state.root
-                bitecho.bridge.fx]
+                bitecho.bridge.fx
+                bitecho.core.window
+                bitecho.core.lifecycle]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -25,6 +27,12 @@
                  "make-io-cell"
                  "step-atom-pair!"
                  "legacy-sync-privkey-ops"
-                 "reject-secret-keys-for-event?"]
- :min-delta-total-sexprs -50
- :note "W4 (CC-2): Orthogonalize :fx/* catalog to <=30 canonical [fx-type op] pairs (22 pairs across 9 host-mechanic families + :fx/diagnose, <=5 ops/family), delete :fx/exec and :light/command-result, enforce schema/topic-registry, and skip non-deferred :state subtrees in env2/fulfill-deferred-value."}
+                 "reject-secret-keys-for-event?"
+                 "admit-wire-frame"
+                 "admit-wire-frame*"
+                 "admit-call"
+                 "admit-witness-pointer"
+                 "admit-keybox-fetch"
+                 "legacy-v0238-state?"]
+ :min-delta-total-sexprs -150
+ :note "W5 (CC-5 + CC-4.2): Unified [:durable :records] table (:record-table-instances 5->1) with idempotent boot normalizer & rollback, Record-based revocation tombstones at grant/<issuer>/<grant-id> with fail-closed :max-revocation-staleness-epochs (:revocation-stores 19->1), canonical bitecho.core.admit combinator profiles (:bespoke-admission-impls 5->0, :admission-stacks 4->0), deleted dead bitecho.core.window/lifecycle & legacy-v0238-state? (W4 doc note corrected: 23 pairs across 9 host-mechanic families + :fx/diagnose)."}

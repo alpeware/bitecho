@@ -81,7 +81,7 @@
           state {:voted-epochs #{} :keypair keypair}
           block (core/->Block 8 "genesis" [] "proposer2")
           vote (core/cast-vote state block)]
-      (is (not (nil? vote)))
+      (is (some? vote))
       (is (= 8 (:epoch vote)))
       (is (string? (:block-hash vote)))
       (is (string? (:voter-signature vote)))
@@ -109,7 +109,7 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks {} :notarized-blocks #{}}
             block (core/->Block 1 "genesis" [] "p")
             vote (core/cast-vote state block)]
-        (is (not (nil? vote)))
+        (is (some? vote))
         (is (= 1 (:epoch vote)))
         (is (true? (core/longest-notarized-parent? state "genesis")))))
 
@@ -138,7 +138,7 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks blocks :notarized-blocks #{h1 h2}}
             block (core/->Block 3 h2 [] "p")
             vote (core/cast-vote state block)]
-        (is (not (nil? vote)))
+        (is (some? vote))
         (is (= 3 (:epoch vote)))
         (is (true? (core/longest-notarized-parent? state h2)))))
 
@@ -150,8 +150,8 @@
             vote-b (core/cast-vote state block-b)]
         (is (true? (core/longest-notarized-parent? state h1)))
         (is (true? (core/longest-notarized-parent? state h1-alt)))
-        (is (not (nil? vote-a)))
-        (is (not (nil? vote-b)))))))
+        (is (some? vote-a))
+        (is (some? vote-b))))))
 
 (deftest test-quorum-threshold
   (testing "quorum-threshold calculates 2n/3 properly"
@@ -298,7 +298,7 @@
                               shorter-block (core/->Block (+ chain-len 3) shorter-hash [] "proposer")]
                           (nil? (core/cast-vote state shorter-block)))
                         true)]
-                  (and (not (nil? valid-vote))
+                  (and (some? valid-vote)
                        (= (+ chain-len 1) (:epoch valid-vote))
                        (nil? stale-genesis-vote)
                        shorter-ancestor-ok?))))
@@ -624,8 +624,8 @@
                                                       dup-res (core/handle-streamlet-event st {:type :receive-propose :block dup-block :sender proposer-hex})]
                                                   (empty? (:commands dup-res))))
                                               final-nodes)]
-                  (and (not (nil? prop-cmd))
-                       (not (nil? proposer-vote))
+                  (and (some? prop-cmd)
+                       (some? proposer-vote)
                        (= 1 (:epoch proposed-block))
                        all-notarized?
                        single-vote?

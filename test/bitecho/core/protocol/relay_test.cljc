@@ -1021,7 +1021,7 @@
              rpc-ctx {:paid-reads-enabled? true
                       :current-epoch 50
                       :trusted-dac-anchors #{issuer-pub}
-                      :revoked-dacs #{}
+                      :revocation-ids #{}
                       :directory-lookup-fn (fn [p] {:ok? true :data {:descriptor {:uri (:name p) :pubkey (:pubkey-hex agent)}}})
                       :chain-state-fn (fn [_] {:ok? true :data {:epoch 50 :node_id "loopback-ns1"}})
                       :blob-put-fn (fn [p] {:ok? true :data {:size_bytes (alength ^bytes (:bytes p))}})

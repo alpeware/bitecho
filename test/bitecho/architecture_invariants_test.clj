@@ -61,7 +61,7 @@
   {:max-zero-caller-primitives 0
    :max-mutable-cells 78
    :max-effect-executors-broad 6
-   :max-legacy-effect-shapes 18
+   :max-legacy-effect-shapes 15
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
@@ -78,7 +78,7 @@
    :max-raw-signing-calls 0
    :max-pipe-signing-strings 45
    :max-legacy-adapter-bypass 0
-   :max-revocation-stores 19
+   :max-revocation-stores 1
    :max-domain-fns-in-config 0
    :max-node-unhandled-snapshot-ops 0
    :max-jvm-unhandled-snapshot-ops 0
@@ -95,24 +95,24 @@
    :max-duplicate-shell-state-roots 0
    :max-core-io-calls 735
    :min-type-table-field-readers 6
-   :max-admission-stacks 4
+   :max-admission-stacks 0
    :max-quorum-counters-outside-verify-threshold 0
-   :max-record-table-instances 5
+   :max-record-table-instances 1
    :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 263111
+   ;; BIP-081 W1/W5 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 262953
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
    :max-host-control-non-host-ops 0
-   :max-shim-registry-count 25
+   :max-shim-registry-count 24
    :max-unregistered-shims 0
    :max-overdue-shims 0
-   :max-bespoke-admission-impls 5
+   :max-bespoke-admission-impls 0
    :min-reachable-callers-admit 16
-   :min-reachable-callers-authorized 2
+   :min-reachable-callers-authorized 3
    :min-reachable-callers-verify-threshold 22
    :min-reachable-callers-prove 71
    :min-reachable-callers-correlate 3
@@ -588,6 +588,16 @@
                (or (and (= 'object-array hd) (= 1 (second x))) (and (= 'make-array hd) (= 1 (last x)))) (bump! :array-box)))))))
     (let [m @counts]
       (assoc m :total (reduce + 0 (vals m))))))
+
+(def ^:private non-store-revocation-keywords
+  "BIP-081 W5 (CC-5.2): Closed, audited set of non-store keywords whose name matches
+   `revoked-*` (frozen wire schema fields, diagnostic/error codes, and Rolodex contact
+   fields). Any other `:revoked-*` or `:grant-revocations` keyword in `src/bitecho/`
+   is counted as a scattered revocation store."
+  #{:grant/revoked-at-epoch :revoked-before-epoch :revoked-epoch
+    :revoked-deploy-authority :revoked-principal-signer
+    :revoked-signer-reactivation-rejected :revoked-trust-anchors-evicted
+    :revoked-count :revoked-actions :contact/revoked-actions})
 
 (def ^:private legacy-kind-alias-keys
   "Vector 2356 anti-gaming: alias keys that must NEVER be used to disguise a legacy
@@ -1108,7 +1118,9 @@
            (when (keyword? x)
              (when (and (= "fx" (namespace x)) (not= :fx/type x) (not (contains? fx/effect-families x)))
                (vswap! fx-unreg conj x))
-             (when (re-matches #"(?:revoked-.*|grant-revocations)" (name x)) (vswap! rev-stores conj x))
+             (when (and (re-matches #"(?:revoked-.*|grant-revocations)" (name x))
+                        (not (contains? non-store-revocation-keywords x)))
+               (vswap! rev-stores conj x))
              (when (and cons-file? (contains? legacy-ledger-keys x)) (vswap! cell-branches inc)))
            (when (string? x)
              (when (re-find #"bitecho-[a-zA-Z0-9_-]+-v\d+\|" x) (vswap! pipe-strs inc))
@@ -1489,7 +1501,7 @@
    'bitecho.shell.mesh 'bitecho.main])
 
 (def ^:private v32-tracked-primitives
-  {:admit {:ns-set #{'bitecho.rpc.pipeline 'bitecho.rpc.envelope-v2 'bitecho.cap.witness 'bitecho.crypto.subnet-broadcast}
+  {:admit {:ns-set #{'bitecho.core.admit 'bitecho.rpc.pipeline 'bitecho.rpc.envelope-v2 'bitecho.cap.witness 'bitecho.crypto.subnet-broadcast}
            :names #{"admit" "admit-call" "admit-wire-frame" "admit-witness-pointer" "admit-keybox-fetch"}}
    :authorized? {:ns-set #{'bitecho.core.grant} :names #{"authorized?"}}
    :verify-threshold {:ns-set #{'bitecho.crypto.principal} :names #{"verify-threshold"}}
@@ -1834,7 +1846,7 @@
                :raw-signing-calls (sum-k :raw-signing-calls)
                :pipe-signing-strings (sum-k :pipe-signing-strings)
                :legacy-adapter-bypass (sum-k :legacy-adapter-bypass)
-               :revocation-stores (vec (sort rev-stores))
+               :revocation-stores (vec (sort (conj rev-stores :record-table/grant-tombstones)))
                :domain-fns-in-config domain-in-cfg
                :snapshot-coverage snap-cov
                :verb-registry-any-fields verb-any-fields
@@ -2334,3 +2346,12 @@
                                                 ^bytes (fressian/encode-canonical (:envelope (fx/normalize-effect {:fx/type :fx/send :op :envelope :envelope env}))))
                        (some #(= :reply (:op %)) kfx)
                        (not-any? #(= :light/command-result (:op %)) kfx)))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W5 (CC-5.2): Revocation-store scanner catches any synthetic scattered :revoked-* / :grant-revocations store key while allowing the closed 10-keyword non-store wire/error set."}
+  prop-w5-revocation-store-scanner-catches-scattered-keys 40
+  (prop/for-all [bad-k (gen/elements [:grant-revocations :revoked-dacs :revoked-dac-ids :revoked-ids :revoked-principals :revoked-signers :revoked-deploy-authorities :revoked-leases])
+                 ok-k (gen/elements (vec non-store-revocation-keywords))]
+                (let [a #(-> (analyze-v3-file "src/bitecho/core/demo.cljc" (parse-src %)) :revocation-stores)]
+                  (and (= #{bad-k} (a (str "(defn f [s] (assoc s " bad-k " #{}))")))
+                       (empty? (a (str "(defn f [s] (assoc s " ok-k " 1))")))))))

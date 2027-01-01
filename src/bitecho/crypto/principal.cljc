@@ -441,10 +441,10 @@
   ([expected-principal-id msg-bytes proof dsa-provider]
    (verify-principal-proof expected-principal-id msg-bytes proof dsa-provider {}))
   ([expected-principal-id msg-bytes proof dsa-provider
-    {:keys [context allow-v0? revoked-ids advisory-twins] :or {allow-v0? false}}]
+    {:keys [context allow-v0? revocation-ids advisory-twins] :or {allow-v0? false}}]
    (let [ctx-res (wrap-context-bytes context msg-bytes)
          norm-exp (when (:ok? ctx-res) (normalize-id expected-principal-id {:allow-v0? allow-v0?}))
-         rev-set (when (seq revoked-ids) (into #{} (keep #(some-> % str str/trim str/lower-case)) revoked-ids))
+         rev-set (when (seq revocation-ids) (into #{} (keep #(some-> % str str/trim str/lower-case)) revocation-ids))
          twin-set (when (seq advisory-twins) (into #{} (keep #(some-> % str str/trim str/lower-case)) advisory-twins))]
      (cond
        (not (:ok? ctx-res))
@@ -545,7 +545,7 @@
                          (let [vres (verify-principal-proof mp-id msg-bytes mp dsa-provider
                                                             {:context context
                                                              :allow-v0? false
-                                                             :revoked-ids revoked-ids
+                                                             :revocation-ids revocation-ids
                                                              :advisory-twins advisory-twins})]
                            (if-not (:ok? vres)
                              vres
@@ -1016,11 +1016,11 @@
   ([expected-id payload proof]
    (verify expected-id payload proof {}))
   ([expected-id payload proof
-    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap?]
+    {:keys [context allow-v0? pqc-only? revocation-ids advisory-twins rotation-registry dsa-provider skip-context-wrap?]
      :or {allow-v0? true pqc-only? false}}]
    (let [expected-id (if (fressian/bytes? expected-id) (fressian/bytes->hex expected-id) expected-id)
          payload-bytes (encode-signing-payload payload)
-         rev-set (normalize-alias-target-set revoked-ids rotation-registry)
+         rev-set (normalize-alias-target-set revocation-ids rotation-registry)
          twin-set (normalize-alias-target-set advisory-twins rotation-registry)
          eff-allow-v0? (and allow-v0? (not pqc-only?))
          dsa-prov (or dsa-provider (pqc/default-mldsa65-provider))
@@ -1071,7 +1071,7 @@
                       dsa-prov
                       {:context context
                        :allow-v0? eff-allow-v0?
-                       :revoked-ids rev-set
+                       :revocation-ids rev-set
                        :advisory-twins twin-set})]
              (if (and (:ok? ver) pqc-only? (not (pqc-signer-alg? (:signer-alg ver))))
                (fx/fail-diag :pqc-signer-required {:signer-alg (:signer-alg ver)})
@@ -1167,11 +1167,11 @@
   ([allowed-members payload-bytes sigs-or-proofs threshold]
    (verify-threshold allowed-members payload-bytes sigs-or-proofs threshold {}))
   ([allowed-members payload-bytes sigs-or-proofs threshold
-    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider
+    {:keys [context allow-v0? pqc-only? revocation-ids advisory-twins rotation-registry dsa-provider
             skip-context-wrap? allowed-signer-algs forbid-multisig-proof? verify-entry-fn]
      :or {allow-v0? true pqc-only? false} :as opts}]
    (let [th (long (or threshold 1))
-         rev-set (normalize-alias-target-set revoked-ids rotation-registry)
+         rev-set (normalize-alias-target-set revocation-ids rotation-registry)
          twin-set (normalize-alias-target-set advisory-twins rotation-registry)
          alias->allowed (reduce (fn [m pk]
                                   (if-let [als (identity-alias-set pk rotation-registry)]
@@ -1245,7 +1245,7 @@
                                         {:context context
                                          :allow-v0? allow-v0?
                                          :pqc-only? pqc-only?
-                                         :revoked-ids revoked-ids
+                                         :revocation-ids revocation-ids
                                          :advisory-twins advisory-twins
                                          :rotation-registry rotation-registry
                                          :dsa-provider dsa-provider

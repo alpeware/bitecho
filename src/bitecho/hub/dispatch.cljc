@@ -4,6 +4,7 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -61,7 +62,7 @@
       (and (= 2 (:v decoded))
            (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
            (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
-      (let [u-res (env2/admit-wire-frame decoded {:mode :agent-event :envelope-v2-read? true})
+      (let [u-res (second (admit/admit :wire nil {:raw-bytes decoded :ctx {:mode :agent-event :envelope-v2-read? true}} env2/wire-stages))
             u (:event u-res)
             ok? (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))]
         (cond-> {:v2? true :valid-v2? ok? :event (when ok? u) :effects (:effects u-res)}
@@ -280,7 +281,7 @@
 (defn calculate-reconnect-backoff-ms
   "Calculates exponential backoff in milliseconds: min(30000, 1000 * 2^attempts)."
   [attempts]
-  (min 30000 (long (* 1000 (math-pow-2 (min (long (or attempts 0)) 15))))))
+  (min 30000 (long (* 1000 (math-pow-2 (min (schema/long0 attempts) 15))))))
 
 (defn should-auto-reoffer?
   "Returns true if session `sess-or-sid` in `state` is eligible for an automatic P2P re-offer.
@@ -312,7 +313,7 @@
                    (or (contains? #{:autonomous "autonomous"} mode) (true? daemon-autonomous?) (true? (:autonomous? state)))
                    (not (true? (:connected? p2p)))
                    (boolean (some seq [(:local-candidates p2p-meta) (:preferred-candidates p2p-meta) (:local-candidates p2p) (:default-p2p-candidates state)]))
-                   (>= (long (or now-ms 0)) (long (or (:next-reconnect-ms p2p-meta) 0))))))))))))
+                   (>= (schema/long0 now-ms) (schema/long0 (:next-reconnect-ms p2p-meta))))))))))))
 
 (defn record-reoffer-attempt
   "Updates session `sid` in `state` after an autonomous re-offer attempt,
@@ -328,7 +329,7 @@
          updated-sess (-> sess
                           (assoc :session-id sid :reoffer-attempts new-attempts :p2p-reoffer-exhausted exhausted?)
                           (update :p2p-meta assoc :reconnect-attempts new-attempts :p2p-reoffer-exhausted exhausted?
-                                  :next-reconnect-ms (+ (long (or now-ms 0)) (calculate-reconnect-backoff-ms attempts))))]
+                                  :next-reconnect-ms (+ (schema/long0 now-ms) (calculate-reconnect-backoff-ms attempts))))]
      (cond-> (assoc-in state [:sessions sid] updated-sess)
        exhausted? (update-in [:diagnostics :p2p-reoffer-exhausted] (fnil inc 0))))))
 
@@ -339,14 +340,14 @@
    (update-in state [:sessions sid]
               #(when %
                  (-> %
-                     (assoc :reoffer-attempts 0 :p2p-reoffer-exhausted false :last-peer-activity-ms (long (or now-ms 0)))
+                     (assoc :reoffer-attempts 0 :p2p-reoffer-exhausted false :last-peer-activity-ms (schema/long0 now-ms))
                      (update :p2p-meta assoc :reconnect-attempts 0 :p2p-reoffer-exhausted false))))))
 
 (defn check-peer-silence-alerts
   "Emits a counted :peer-silence-alert diagnostic event when an open session has > 60 min of inactivity."
   ([state] (check-peer-silence-alerts state (:epoch state 0)))
   ([state now-ms]
-   (let [now (long (or now-ms 0))]
+   (let [now (schema/long0 now-ms)]
      (reduce-kv
       (fn [st sid sess]
         (if (and (contains? #{"open" :open} (or (:state sess) (:phase sess)))
@@ -372,7 +373,7 @@
         resp (hub-common/fx-reply c)]
     (assoc c
            :gap-detected? (boolean (get resp "gap_detected"))
-           :missed-slots (long (or (get resp "missed_slots") 0)))))
+           :missed-slots (schema/long0 (get resp "missed_slots")))))
 
 (defn retransmit-unacked-outbox
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
@@ -382,7 +383,7 @@
    (let [c (hub-common/fx-res
             (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms crypto-mode))
          resp (hub-common/fx-reply c)]
-     (cond-> (assoc c :count (long (or (get resp "count") 0)))
+     (cond-> (assoc c :count (schema/long0 (get resp "count")))
        (true? (get resp "paused")) (assoc :paused? true)))))
 
 (defn- fx-ok [res]
@@ -665,7 +666,7 @@
         resp (hub-common/fx-reply c)]
     (cond-> (assoc c
                    :ok? (boolean (get resp "ok"))
-                   :delivered-count (long (or (get resp "delivered_count") 0)))
+                   :delivered-count (schema/long0 (get resp "delivered_count")))
       (contains? resp "error") (assoc :error (get resp "error"))
       (contains? resp "diagnose") (assoc :diagnose (get resp "diagnose")))))
 

@@ -256,11 +256,11 @@
           [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {})
           resp-unk (:payload (find-reply fx-unk))]
       (is (= 0 @calls) "Impure :dispatch-fn MUST NEVER be invoked")
-      (is (= (:durable k0) (:durable k-imp)))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :impure-event-fn-rejected (:code %))) fx-imp))
-      (is (= false (get resp-unk "ok")))
-      (is (= "unknown-command" (get resp-unk "error")))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx-unk))
+      (is (and (= (:durable k0) (:durable k-imp))
+               (some #(and (= :fx/diagnose (:fx/type %)) (= :impure-event-fn-rejected (:code %))) fx-imp)
+               (= false (get resp-unk "ok"))
+               (= "unknown-command" (get resp-unk "error"))
+               (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx-unk)))
       (is (= (get-in k1 [:diagnostics :dropped]) (reduce + 0 (vals (get-in k1 [:diagnostics :causes]))))))))
 
 ;; =============================================================================
@@ -402,7 +402,7 @@
                       k-diag (get-in k-res [:state :diagnostics])
                       k-stalled (get-in k-res [:state :durable :hub/sync :diagnostics :finalized-epoch-stalled] 0)]
                   (and (= hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts))
-                       (= (long (or (get-in hub-res [:state :diagnostics :finalized-epoch-stalled]) 0)) (long k-stalled))
+                       (= (schema/long0 (get-in hub-res [:state :diagnostics :finalized-epoch-stalled])) (long k-stalled))
                        (diag-conserved? k-diag)))))
 
 (deftest sync-hub-faucet-and-diag-conservation-test
@@ -479,11 +479,11 @@
                    (= op :persist-ack) (assoc :req-id "req-1"))
               [st1 fx] (kernel-exec/transition-shell-lifecycle st0 ev)
               diag (first (filter fx/diagnose? fx))]
-          (is (= (:phase st0) (:phase st1)) (str "phase must not change for " op " bad-gen=" (pr-str bad-gen)))
-          (is (= (:pending-persist st0) (:pending-persist st1)))
-          (is (= (inc (:ignored-stale st0)) (:ignored-stale st1)))
-          (is (= (inc (:dropped st0)) (:dropped st1)))
-          (is (some? diag) (str "expected :fx/diagnose for " op " bad-gen=" (pr-str bad-gen)))
+          (is (and (= (:phase st0) (:phase st1)) (str "phase must not change for " op " bad-gen=" (pr-str bad-gen))
+                   (= (:pending-persist st0) (:pending-persist st1))
+                   (= (inc (:ignored-stale st0)) (:ignored-stale st1))
+                   (= (inc (:dropped st0)) (:dropped st1))
+                   (some? diag) (str "expected :fx/diagnose for " op " bad-gen=" (pr-str bad-gen))))
           (is (= :missing-or-stale-generation (:code diag))
               (str "expected :missing-or-stale-generation for " op " bad-gen=" (pr-str bad-gen)))
           (is (not (some #(= :persist-committed (:op %)) fx))))))))
@@ -496,12 +496,12 @@
           [st-mismatch fx-mismatch] (kernel-exec/transition-shell-lifecycle
                                      st2 {:op :persist-ack :generation (:generation st2) :req-id "req-other"})
           diag (first (filter fx/diagnose? fx-mismatch))]
-      (is (= {:req-id "req-expected" :generation 1} (:pending-persist st-mismatch)))
-      (is (= (inc (:dropped st2)) (:dropped st-mismatch)))
-      (is (= :persist-ack-req-id-mismatch (:code diag)))
-      (is (= "req-expected" (:expected-req-id diag)))
-      (is (= "req-other" (:actual-req-id diag)))
-      (is (not (some #(= :persist-committed (:op %)) fx-mismatch)))
+      (is (and (= {:req-id "req-expected" :generation 1} (:pending-persist st-mismatch))
+               (= (inc (:dropped st2)) (:dropped st-mismatch))
+               (= :persist-ack-req-id-mismatch (:code diag))
+               (= "req-expected" (:expected-req-id diag))
+               (= "req-other" (:actual-req-id diag))
+               (not (some #(= :persist-committed (:op %)) fx-mismatch))))
       ;; Now matching ack commits cleanly
       (let [[st-ok fx-ok] (kernel-exec/transition-shell-lifecycle
                            st-mismatch {:op :persist-ack :generation (:generation st-mismatch) :req-id "req-expected"})]
@@ -1157,12 +1157,12 @@
                                    :prep prep-hub
                                    :outcome {:confirmed-replicas []}}])
           k-diag (get-in k-fail [:state :diagnostics])]
-      (is (true? (:ok? prep-legacy)))
-      (is (= (:cid prep-legacy) (:cid prep-hub)))
-      (is (= (:pointer prep-legacy) (:pointer prep-hub)))
-      (is (false? (hub-common/fx-reply fail-legacy "ok")))
-      (is (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-legacy "error")))
-      (is (pos? (long (get-in (:state k-fail) [:diagnostics :causes :artifact-replica-quorum-unmet] 0))))
+      (is (and (true? (:ok? prep-legacy))
+               (= (:cid prep-legacy) (:cid prep-hub))
+               (= (:pointer prep-legacy) (:pointer prep-hub))
+               (false? (hub-common/fx-reply fail-legacy "ok"))
+               (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-legacy "error"))
+               (pos? (long (get-in (:state k-fail) [:diagnostics :causes :artifact-replica-quorum-unmet] 0)))))
       (is (diag-conserved? k-diag)))))
 
 (deftest axiom-2885-l2-kernel-seed-subnet-policies-test
@@ -1402,10 +1402,10 @@
                                     :action :prepare-broadcast
                                     :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" -5}}])
           diag-burn (get-in k-bad-burn [:state :diagnostics])]
-      (is (= 1 (get-in diag-rej [:causes :encrypted-broadcast-missing-key])))
-      (is (diag-conserved? diag-rej))
-      (is (= 1 (get-in diag-burn [:causes :invalid-burn])))
-      (is (diag-conserved? diag-burn))
+      (is (and (= 1 (get-in diag-rej [:causes :encrypted-broadcast-missing-key]))
+               (diag-conserved? diag-rej)
+               (= 1 (get-in diag-burn [:causes :invalid-burn]))
+               (diag-conserved? diag-burn)))
       (is (some? b-st)))))
 
 (deftest messaging-hub-ingress-gating-and-diag-conservation-test
@@ -1481,7 +1481,7 @@
                        (true? (:ok? v-hub))
                        (true? (hub-econ/verify-dac-revocation rev-hub))
                        (nil? (get-in k1 [:state :durable :hub/economy :dac]))
-                       (contains? (get-in k1 [:state :durable :hub/economy :revoked-dacs]) (:dac-id dac-hub))
+                       (grant/revoked? (get-in k1 [:state :durable :hub/economy]) :grants (:dac-id dac-hub))
                        (diag-conserved? d)))))
 
 (defspec ^{:doc "Generative parity: exec-transfer + handle-wire-transfer + network replay rejection across legacy, hub, and kernel."}
@@ -1720,11 +1720,11 @@
                 r2 (hub-dispatch/handle-command
                     (:state r1) {"cmd" "release-intent" "escrow_id" "esc-n8-2" "preimage" "deadbeef"} sk v2-opts)]
             (is (= 0 @ed-calls) "Expected 0 Ed25519 crypto/sign calls during economy v2 commands")
-            (is (= 1 (count (hub-common/fx-envelopes r1))))
-            (is (= 1 (count (hub-common/fx-envelopes r2))))
-            (is (every? valid-v2-envelope? (hub-common/fx-envelopes r1)))
-            (is (every? valid-v2-envelope? (hub-common/fx-envelopes r2)))
-            (is (= 1 (get-in r1 [:state :diagnostics :env2-tx-count])))
+            (is (and (= 1 (count (hub-common/fx-envelopes r1)))
+                     (= 1 (count (hub-common/fx-envelopes r2)))
+                     (every? valid-v2-envelope? (hub-common/fx-envelopes r1))
+                     (every? valid-v2-envelope? (hub-common/fx-envelopes r2))
+                     (= 1 (get-in r1 [:state :diagnostics :env2-tx-count]))))
             (is (= 2 (get-in r2 [:state :diagnostics :env2-tx-count])))))))
 
     (testing "session (register-home-set): 0 Ed25519 crypto/sign calls, 2 valid :v 2 envelopes, :env2-tx-count == 2"
@@ -2295,10 +2295,10 @@
           r3 (hub-dispatch/handle-command (:state r2) {"cmd" "status"} privkey {:ingress :cli :generation 3 :kernel (:kernel r2)})
           sanitized (hub-pers/strip-sensitive-keys (:state r3))
           deduped (hub-pers/dedup-light-state-for-persistence (:state r3))]
-      (is (= 1 (get-in (:kernel r1) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
-      (is (= 1 (get-in (:kernel r-nil) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
-      (is (= 2 (get-in (:kernel r2) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
-      (is (= 3 (get-in (:kernel r3) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
+      (is (and (= 1 (get-in (:kernel r1) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]]))
+               (= 1 (get-in (:kernel r-nil) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]]))
+               (= 2 (get-in (:kernel r2) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]]))
+               (= 3 (get-in (:kernel r3) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]]))))
       (is (not (contains? (:state r3) :kernel))
           "BIP-079A: handle-command must NEVER embed :kernel inside light-state")
       (is (not (contains? sanitized :kernel))
@@ -2435,7 +2435,7 @@
                    :signing-configured? (if (some? signing-configured?) (boolean signing-configured?) true)
                    :role :relay}
         {:keys [state diagnostics]} (if (seq wal-lines)
-                                      (pipeline/replay-wal-lines init-opts wal-lines (long (or now-ms 0)))
+                                      (pipeline/replay-wal-lines init-opts wal-lines (schema/long0 now-ms))
                                       {:state (pipeline/init-pipeline-state init-opts) :diagnostics []})
         spec (gw/make-native-datalog-service-spec
               (cond-> {:advertise? (true? advertise?)}
@@ -2493,7 +2493,7 @@
                                                         :expiry-epoch 500}}}
                         v-opts {:current-epoch 10
                                 :trusted-dac-anchors #{(:pub issuer)}
-                                :revoked-dacs #{}}
+                                :revocation-ids #{}}
                         init {:ledger (server-ctx/init-payment-ledger nil gw0)
                               :pending []
                               :next-seq 1
@@ -2674,7 +2674,7 @@
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
           gw0 (make-gw-state (:pub prov))
           svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
-          v-opts {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}}
+          v-opts {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}}
           l0 (server-ctx/init-payment-ledger nil gw0)
           [l1 r1] (server-ctx/step-payment-ledger
                    l0 {:op :reserve-and-commit-storage
@@ -2755,7 +2755,7 @@
                                            (recur more s2 (inc sq) spent hwm)))))
 
                           :rpc
-                          (let [[s1 fx1] (pipeline/admit-call st (mk-rpc sq amt (str "r" sq)) {})
+                          (let [[s1 fx1] (env2-h/admit-call st (mk-rpc sq amt (str "r" sq)) {})
                                 wf (first (filter #(= :barrier (:op %)) fx1))]
                             (if-not wf
                               (and (> (+ spent amt) raw-cap) (= hb (get-in s1 [:channel-hwm ch-id])) (recur more s1 sq spent hwm))
@@ -2780,7 +2780,7 @@
 
                           :replay-rpc
                           (if (zero? hwm) (recur more st sq spent hwm)
-                              (let [[s1 fx1] (pipeline/admit-call st (mk-rpc hwm 1 (str "rr" sq)) {})]
+                              (let [[s1 fx1] (env2-h/admit-call st (mk-rpc hwm 1 (str "rr" sq)) {})]
                                 (and (some #(= :rpc-voucher-replay (:code %)) fx1) (= hb (get-in s1 [:channel-hwm ch-id]))
                                      (recur more s1 sq spent hwm)))))))))))
 
@@ -2963,7 +2963,7 @@
                     (if (empty? rem-steps)
                       (let [gw-end @pl-atom]
                         (and (empty? (:active-leases gw-end))
-                             (= expected-spent (long (or (get-in gw-end [:channel-hwm dac-id :spent]) 0)))))
+                             (= expected-spent (schema/long0 (get-in gw-end [:channel-hwm dac-id :spent])))))
                       (let [step (first rem-steps)
                             before-execs @exec-count
                             before-gw @pl-atom]
@@ -2981,7 +2981,7 @@
                                      (:ok? vrcpt)
                                      (empty? (:active-leases @pl-atom))
                                      (= (+ expected-spent price)
-                                        (long (or (get-in @pl-atom [:channel-hwm dac-id :spent]) 0))))
+                                        (schema/long0 (get-in @pl-atom [:channel-hwm dac-id :spent]))))
                               (recur (rest rem-steps) (inc next-seq) (+ expected-spent price) {:req req :rid rid :rcpt rcpt})
                               false))
 
@@ -3060,7 +3060,7 @@
                                      :grant-policy {:network-uri net-uri
                                                     :genesis-cid genesis-cid-hex
                                                     :trust-anchors #{(:pub issuer)}
-                                                    :revoked-ids revoked-set
+                                                    :revocation-ids revoked-set
                                                     :current-epoch 10}}
                             :subnet-read-fn (fn [] {:subnet-id test-subnet
                                                     :epoch 10
@@ -3136,13 +3136,13 @@
                       :load-wal-lines-fn (fn [_] @wal-lines)
                       :now-ms 3000})
           gw-restarted (:gw-st restarted)]
-      (is (map? (:registry gw0)))
-      (is (= :relay (get-in gw0 [:registry :role])))
-      (is (some? svc))
-      (is (true? (:ok? r1)))
-      (is (some? (:settlement-receipt r1)))
-      (is (= 2 (count @wal-lines)))
-      (is (= 25 (get-in gw-restarted [:channel-hwm "dac-shell-1" :spent])))
+      (is (and (map? (:registry gw0))
+               (= :relay (get-in gw0 [:registry :role]))
+               (some? svc)
+               (true? (:ok? r1))
+               (some? (:settlement-receipt r1))
+               (= 2 (count @wal-lines))
+               (= 25 (get-in gw-restarted [:channel-hwm "dac-shell-1" :spent]))))
       (is (contains? (:committed-receipts gw-restarted) [(:pub caller) "core.datalog" :datalog-query "req-shell-1"])))))
 
 ;; Graduated from test/bitecho/bip059_s3_record_internal_test.cljc (Wave 9B)
@@ -3336,17 +3336,17 @@
           ;; Downgrading :retention/archive -> :retention/latest MUST emit counted :archive-entry-evicted (never silent wipe!)
           r7 (record/apply-record (:table r6) {:subnet sub :path path :seq 7 :mode :full :target (make-cid "latest") :authority "auth1" :size-bytes 100}
                                   {:principal-type :self-path-owner :retention-policy :retention/latest})]
-      (is (= :delta-prev-mismatch (:error r-bad-prev)))
-      (is (= :delta-authority-mismatch (:error r-bad-auth)))
-      (is (= :delta-cycle-detected (:error r-cycle)))
-      (is (= :delta-depth-exceeded (:error r-depth)))
-      (is (= 1 (count (get-in (:table r5) [:chains [sub path]]))))
-      (is (= 1 (count (get-in (:table r6) [:chains [sub path]]))))
+      (is (and (= :delta-prev-mismatch (:error r-bad-prev))
+               (= :delta-authority-mismatch (:error r-bad-auth))
+               (= :delta-cycle-detected (:error r-cycle))
+               (= :delta-depth-exceeded (:error r-depth))
+               (= 1 (count (get-in (:table r5) [:chains [sub path]])))
+               (= 1 (count (get-in (:table r6) [:chains [sub path]])))))
       ;; Anchor c1 AND delta c2 evicted together — never orphan c2 without c1!
-      (is (not (contains? archived-cids5 c1)))
-      (is (not (contains? archived-cids5 c2)))
-      (is (contains? archived-cids5 c3))
-      (is (contains? archived-cids5 c4))
+      (is (and (not (contains? archived-cids5 c1))
+               (not (contains? archived-cids5 c2))
+               (contains? archived-cids5 c3)
+               (contains? archived-cids5 c4)))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :archive-entry-evicted (:code %))
                       (= [c1 c2] (:evicted-cids %)))
@@ -3403,10 +3403,10 @@
       (is (contains? (get-in (:state r2) [:blobs]) c1) "c1 preserved during min-grace-epochs (101 - 101 < 4)")
       (is (contains? (get-in (:state r3) [:blobs]) chunk0-cid) "active chunk0-cid preserved past grace")
       (is (not (contains? (get-in (:state r3) [:blobs]) c1)) "unreferenced c1 collected after grace expires")
-      (is (every? #(contains? collected %) chunk-cids))
-      (is (every? #(contains? collected %) release-assets))
-      (is (every? #(contains? collected %) lkg-assets))
-      (is (contains? collected checkpoint-cid))
+      (is (and (every? #(contains? collected %) chunk-cids)
+               (every? #(contains? collected %) release-assets)
+               (every? #(contains? collected %) lkg-assets)
+               (contains? collected checkpoint-cid)))
       (is (contains? collected cap-cid)))))
 
 (deftest prop-kernel-storage-put-s0-carryover-hardening
@@ -3479,11 +3479,11 @@
                     (and (nil? (get-in st [:durable :physics/storage]))
                          (some #(= :fx/diagnose (:fx/type %)) fx)))
                   priv-results))
-      (is (every? #(and (false? (:ok? %)) (= :invalid-pointer-path (:error %))) smug-results))
-      (is (some #(= :fx/diagnose (:fx/type %)) fx-bn1))
-      (is (some #(= :fx/diagnose (:fx/type %)) fx-bn2))
-      (is (= s-pol s-bn1))
-      (is (= s-pol s-bn2))
+      (is (and (every? #(and (false? (:ok? %)) (= :invalid-pointer-path (:error %))) smug-results)
+               (some #(= :fx/diagnose (:fx/type %)) fx-bn1)
+               (some #(= :fx/diagnose (:fx/type %)) fx-bn2)
+               (= s-pol s-bn1)
+               (= s-pol s-bn2)))
       ;; Durable :retention/archive preserved c1 even though untrusted event passed :retention/latest!
       (is (contains? (get-in s-p2 [:durable :physics/storage :pinned-cids]) cid))
       (is (contains? (get-in s-p2 [:durable :physics/storage :pinned-cids]) cid2))
@@ -3492,10 +3492,10 @@
       (is (= (get-in s-bad-chunk [:diagnostics :dropped])
              (reduce + 0 (vals (get-in s-bad-chunk [:diagnostics :causes])))))
       ;; Vector S3 M1 assertions
-      (is (some #(= :storage-put-pointer-mismatch (:code %)) fx-forged-mode))
-      (is (= (get-in s-d0 [:durable :physics/storage]) (get-in s-forged-mode [:durable :physics/storage])))
-      (is (= 2 (count (get-in s-derived-delta [:durable :physics/storage :record-table :chains [sub "plans/delta-m1"]]))))
-      (is (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid))
+      (is (and (some #(= :storage-put-pointer-mismatch (:code %)) fx-forged-mode)
+               (= (get-in s-d0 [:durable :physics/storage]) (get-in s-forged-mode [:durable :physics/storage]))
+               (= 2 (count (get-in s-derived-delta [:durable :physics/storage :record-table :chains [sub "plans/delta-m1"]])))
+               (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid)))
       (is (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid2)))))
 
 (deftest prop-tracker-mixed-era-permutation-confluence
@@ -3619,13 +3619,13 @@
           rec {:subnet "bitecho.org/dev" :path "plans/bips/s3.md" :target c1 :seq 3 :leader-term 1
                :authority "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :mode :full}
           env (entity-env/record->entity-envelope rec {:entity-type :artifact :updated-at-ms 12345})]
-      (is (= entity-env/envelope-schema (:schema env)))
-      (is (= "plans/bips/s3.md" (:entity/id env)))
-      (is (= :artifact (:entity/type env)))
-      (is (= "bitecho.org/dev" (:entity/subnet env)))
-      (is (= 3 (:entity/seq env)))
-      (is (= c1 (:entity/cid env)))
-      (is (= :active (:entity/status env)))
+      (is (and (= entity-env/envelope-schema (:schema env))
+               (= "plans/bips/s3.md" (:entity/id env))
+               (= :artifact (:entity/type env))
+               (= "bitecho.org/dev" (:entity/subnet env))
+               (= 3 (:entity/seq env))
+               (= c1 (:entity/cid env))
+               (= :active (:entity/status env))))
       ;; Tombstone projects as :tombstoned
       (let [env-t (entity-env/record->entity-envelope (assoc rec :target nil) {})]
         (is (= :tombstoned (:entity/status env-t)))))))
@@ -3891,18 +3891,18 @@
                             :payload {:service "bitecho-infra" :idempotency-key "idem-2"}
                             :now-ms 1050
                             :req-ts-ms 1050})]
-      (is (some #(= :execute-peer-rpc (:kind %)) fx1))
-      (is (empty? (:devops-admin-idempotency st1)))
-      (is (= 1 (count (:devops-inflight st1))))
-      (is (not-any? #(= :return-cached-devops-response (:kind %)) fx-inf))
-      (is (some #(= :rpc-request-in-flight (:reason %)) fx-inf))
-      (is (= (dissoc st1 :diagnostics) (dissoc st-inf :diagnostics)))
-      (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-burst-full))
-      (is (empty? (:devops-inflight st2)))
-      (is (= 1 (count (:devops-admin-idempotency st2))))
-      (is (some #(= :return-cached-devops-response (:kind %)) fx-hit))
-      (is (some #(= :rpc-idempotency-payload-mismatch (:reason %)) fx-tamp))
-      (is (not-any? #(= :return-cached-devops-response (:kind %)) fx-tamp))
+      (is (and (some #(= :execute-peer-rpc (:kind %)) fx1)
+               (empty? (:devops-admin-idempotency st1))
+               (= 1 (count (:devops-inflight st1)))
+               (not-any? #(= :return-cached-devops-response (:kind %)) fx-inf)
+               (some #(= :rpc-request-in-flight (:reason %)) fx-inf)
+               (= (dissoc st1 :diagnostics) (dissoc st-inf :diagnostics))
+               (some #(= :devops-idempotency-ring-full (:reason %)) fx-burst-full)
+               (empty? (:devops-inflight st2))
+               (= 1 (count (:devops-admin-idempotency st2)))
+               (some #(= :return-cached-devops-response (:kind %)) fx-hit)
+               (some #(= :rpc-idempotency-payload-mismatch (:reason %)) fx-tamp)
+               (not-any? #(= :return-cached-devops-response (:kind %)) fx-tamp)))
       (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-full))))
 
   (testing "Axiom 2854 L1: canonical DevOps service descriptor enforces :durable-ring and :require-grant? true"
@@ -3939,11 +3939,11 @@
           st1 (hub-common/bump-peer-rpc-generation st0 "s1")
           ;; Sweep at 7000ms -> ["s2" "shared-1"] times out via correlate!
           swept (hub-dispatch/sweep-expired-peer-rpc-pending st1 7000)]
-      (is (not (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s1" "shared-1"])))
-      (is (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s2" "shared-1"]))
-      (is (= 1 (get-in st1 [:diagnostics :peer-rpc-session-closed])))
-      (is (empty? (get-in (:state swept) [:peer-rpc-correlate :pending])))
-      (is (= ["shared-1"] (:expired-ids swept)))
+      (is (and (not (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s1" "shared-1"]))
+               (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s2" "shared-1"])
+               (= 1 (get-in st1 [:diagnostics :peer-rpc-session-closed]))
+               (empty? (get-in (:state swept) [:peer-rpc-correlate :pending]))
+               (= ["shared-1"] (:expired-ids swept))))
       (is (= 1 (get-in (:state swept) [:diagnostics :peer-rpc-timeout])))))
 
   (testing "Nexus/Axiom/Lumen/Prism M1 & L1: exec-peer-rpc-send fails closed BEFORE exec-send on duplicate req-id & table-full; evicted idle peers drop from :peer-rpc-session-generation"
@@ -3991,15 +3991,15 @@
                      (hub-common/bump-peer-rpc-generation "p1")
                      (hub-common/bump-peer-rpc-generation "p2")
                      (hub-common/bump-peer-rpc-generation "p3"))]
-      (is (false? (hub-common/fx-reply res-dup "ok")))
-      (is (= "rpc-duplicate-pending-req-id" (hub-common/fx-reply res-dup "error")))
-      (is (empty? (hub-common/fx-envelopes res-dup)))
-      (is (= 0 (get-in res-dup [:state :sessions "s1" :tx-seq])))
-      (is (false? (hub-common/fx-reply res-full "ok")))
-      (is (= "rpc-pending-table-full" (hub-common/fx-reply res-full "error")))
-      (is (empty? (hub-common/fx-envelopes res-full)))
-      (is (= 0 (get-in res-full [:state :sessions "s1" :tx-seq])))
-      (is (<= (count (:peer-rpc-session-generation st-ev3)) 2))
+      (is (and (false? (hub-common/fx-reply res-dup "ok"))
+               (= "rpc-duplicate-pending-req-id" (hub-common/fx-reply res-dup "error"))
+               (empty? (hub-common/fx-envelopes res-dup))
+               (= 0 (get-in res-dup [:state :sessions "s1" :tx-seq]))
+               (false? (hub-common/fx-reply res-full "ok"))
+               (= "rpc-pending-table-full" (hub-common/fx-reply res-full "error"))
+               (empty? (hub-common/fx-envelopes res-full))
+               (= 0 (get-in res-full [:state :sessions "s1" :tx-seq]))
+               (<= (count (:peer-rpc-session-generation st-ev3)) 2)))
       (is (not (contains? (:peer-rpc-session-generation st-ev3) "p1"))))))
 
 ;; Graduated from test/bitecho/bip059_s5b1_grant_issuance_test.cljc (Wave 9B)
@@ -4089,13 +4089,13 @@
                          :policy {:current-epoch 10
                                   :network-uri s5b1-net-uri
                                   :genesis-cid gen-cid
-                                  :revoked-ids (:revoked-ids (:state fold1))}})]
-        (is (string? (get-in rev [:grant/proof :signer-pk])))
-        (is (string? (get-in rev [:grant/proof :sig])))
-        (is (true? (:ok? v-res)))
-        (is (true? (:ok? fold1)))
-        (is (= :revoked (:status fold1)))
-        (is (false? (:ok? auth-after)))
+                                  :revocation-ids (:ids (:state fold1))}})]
+        (is (and (string? (get-in rev [:grant/proof :signer-pk]))
+                 (string? (get-in rev [:grant/proof :sig]))
+                 (true? (:ok? v-res))
+                 (true? (:ok? fold1))
+                 (= :revoked (:status fold1))
+                 (false? (:ok? auth-after))))
         (is (= :grant-revoked (:error auth-after)))))
 
     (testing "ML-DSA-65 grant & revocation hex-normalize proofs for lossless EDN roundtrip"
@@ -4126,11 +4126,11 @@
                      prov)
             _ (is (true? (:ok? rev-res)))
             rev (edn-roundtrip (:revocation rev-res))]
-        (is (string? (get-in g [:grant/proof :signer-pk])))
-        (is (string? (get-in g [:grant/proof :sig])))
-        (is (string? (get-in rev [:grant/proof :signer-pk])))
-        (is (string? (get-in rev [:grant/proof :sig])))
-        (is (true? (:ok? (grant/verify-grant-signature g {:require-pqc-identity? true}))))
+        (is (and (string? (get-in g [:grant/proof :signer-pk]))
+                 (string? (get-in g [:grant/proof :sig]))
+                 (string? (get-in rev [:grant/proof :signer-pk]))
+                 (string? (get-in rev [:grant/proof :sig]))
+                 (true? (:ok? (grant/verify-grant-signature g {:require-pqc-identity? true})))))
         (is (true? (:ok? (grant/verify-grant-revocation rev {:target-grant g
                                                              :finalized-epoch 12
                                                              :require-pqc-identity? true}))))))
@@ -4163,11 +4163,11 @@
                      prov)
             _ (is (true? (:ok? rev-res)))
             rev (edn-roundtrip (:revocation rev-res))]
-        (is (string? (get-in g [:grant/proof :signer-pk :ed25519-pk])))
-        (is (string? (get-in g [:grant/proof :signer-pk :mldsa65-pk])))
-        (is (string? (get-in rev [:grant/proof :sig :ed25519-sig])))
-        (is (string? (get-in rev [:grant/proof :sig :mldsa65-sig])))
-        (is (true? (:ok? (grant/verify-grant-signature g {:require-pqc-identity? true}))))
+        (is (and (string? (get-in g [:grant/proof :signer-pk :ed25519-pk]))
+                 (string? (get-in g [:grant/proof :signer-pk :mldsa65-pk]))
+                 (string? (get-in rev [:grant/proof :sig :ed25519-sig]))
+                 (string? (get-in rev [:grant/proof :sig :mldsa65-sig]))
+                 (true? (:ok? (grant/verify-grant-signature g {:require-pqc-identity? true})))))
         (is (true? (:ok? (grant/verify-grant-revocation rev {:target-grant g
                                                              :finalized-epoch 15
                                                              :require-pqc-identity? true}))))))))
@@ -4273,18 +4273,18 @@
                          :request {:op :speak :subnet subnet-id :actor (:pid holder)}
                          :policy {:current-epoch 100 :revocation-sync-epoch 35 :network-uri s5b1-net-uri :genesis-cid gen-cid
                                   :trust-anchors #{(:pid issuer)}}})]
-        (is (= :revoked (:status f1)))
-        (is (= :duplicate (:status fdup)))
-        (is (= (:state f1) (:state fdup)))
-        (is (= :ignored-stale (:status fstale)))
-        (is (= 20 (get-in fstale [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch])))
-        (is (= :updated (:status fupd)))
-        (is (= 25 (get-in fupd [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch])))
-        (is (= :ignored-same-epoch-conflict (:status fconf)))
-        (is (= (:state f1) (:state fconf)))
-        (is (= :grant-revocation-same-epoch-conflict (:code (first (:effects fconf)))))
-        (is (= :grant-issuer-signer-mismatch (:error raw-mismatch)))
-        (is (false? (:ok? (grant/verify-grant-signature extra-proof-key))))
+        (is (and (= :revoked (:status f1))
+                 (= :duplicate (:status fdup))
+                 (= (:state f1) (:state fdup))
+                 (= :ignored-stale (:status fstale))
+                 (= 20 (get-in fstale [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch]))
+                 (= :updated (:status fupd))
+                 (= 25 (get-in fupd [:state :by-grant-id (:grant/id g) :grant/revoked-at-epoch]))
+                 (= :ignored-same-epoch-conflict (:status fconf))
+                 (= (:state f1) (:state fconf))
+                 (= :grant-revocation-same-epoch-conflict (:code (first (:effects fconf))))
+                 (= :grant-issuer-signer-mismatch (:error raw-mismatch))
+                 (false? (:ok? (grant/verify-grant-signature extra-proof-key)))))
         (is (= :revocation-state-stale (:error stale-auth)))))))
 
 (deftest wave-a-builders-and-hard-holds-test
@@ -4610,13 +4610,13 @@
           r-missing (kp/unlock-encrypted-keystore-map sealed nil)
           r-wrong (kp/unlock-encrypted-keystore-map sealed "wrong-pass")
           r-ok (kp/unlock-encrypted-keystore-map sealed "s6-4-test-pass")]
-      (is (false? (:ok? r-missing)))
-      (is (= :keystore-unlock-failed (:error r-missing)))
-      (is (false? (:ok? r-wrong)))
-      (is (= :keystore-unlock-failed (:error r-wrong)))
-      (is (true? (:ok? r-ok)))
-      (is (= :encrypted-keystore-0600 (:keystore-security-tier r-ok)))
-      (is (= pub-hex (:pubkey-hex r-ok)))
+      (is (and (false? (:ok? r-missing))
+               (= :keystore-unlock-failed (:error r-missing))
+               (false? (:ok? r-wrong))
+               (= :keystore-unlock-failed (:error r-wrong))
+               (true? (:ok? r-ok))
+               (= :encrypted-keystore-0600 (:keystore-security-tier r-ok))
+               (= pub-hex (:pubkey-hex r-ok))))
       (is (= sample-fp (get-in r-ok [:metadata :fingerprint]))))))
 
 (deftest g-d1a-load-or-create-keystore-identity-all-4-modes-test
@@ -4645,12 +4645,12 @@
                  {:has-encrypted? false :ephemeral-keystore? true :now-ms 1000}
                  (base-io disk diags))]
         (is (nil? @disk) "Ephemeral memory must perform zero disk writes")
-        (is (= :ephemeral-memory (:mode res)))
-        (is (= :ephemeral-memory (:tier res)))
-        (is (true? (:ephemeral-keystore? res)))
-        (is (some? (:mldsa65-keypair res)))
-        (is (some? (get-in res [:pqc-live :principal-id])))
-        (is (some? (get-in res [:kem-live :kem-keys])))
+        (is (and (= :ephemeral-memory (:mode res))
+                 (= :ephemeral-memory (:tier res))
+                 (true? (:ephemeral-keystore? res))
+                 (some? (:mldsa65-keypair res))
+                 (some? (get-in res [:pqc-live :principal-id]))
+                 (some? (get-in res [:kem-live :kem-keys]))))
         (is (= "CERT-GEN" (:cert-pem res)))))
 
     (testing "Branch 2 & 4: :create-encrypted seals keystore and :unlock-encrypted unlocks or fails closed"
@@ -4668,11 +4668,11 @@
                        :passphrase "g-d1a-pass-1"
                        :now-ms 2001}
                       (base-io disk diags))]
-        (is (map? @disk))
-        (is (= :create-encrypted (:mode created)))
-        (is (= :unlock-encrypted (:mode unlocked)))
-        (is (= (:pubkey-hex created) (:pubkey-hex unlocked)))
-        (is (= (:cert-pem created) (:cert-pem unlocked)))
+        (is (and (map? @disk)
+                 (= :create-encrypted (:mode created))
+                 (= :unlock-encrypted (:mode unlocked))
+                 (= (:pubkey-hex created) (:pubkey-hex unlocked))
+                 (= (:cert-pem created) (:cert-pem unlocked))))
         (is (= (get-in created [:pqc-live :principal-id])
                (get-in unlocked [:pqc-live :principal-id])))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
@@ -4705,11 +4705,11 @@
                        :require-legacy-dtls-ice? true
                        :now-ms 3000}
                       (base-io disk diags))]
-        (is (= :migrate-legacy-to-encrypted (:mode migrated)))
-        (is (= pub-hex (:pubkey-hex migrated)))
-        (is (= "LEGACY-CERT" (:cert-pem migrated)))
-        (is (some #(= :keystore-migrated-to-encrypted (:reason %)) @diags))
-        (is (true? (:ok? (kp/open-keystore-edn @disk "g-d1a-migrate-pass"))))
+        (is (and (= :migrate-legacy-to-encrypted (:mode migrated))
+                 (= pub-hex (:pubkey-hex migrated))
+                 (= "LEGACY-CERT" (:cert-pem migrated))
+                 (some #(= :keystore-migrated-to-encrypted (:reason %)) @diags)
+                 (true? (:ok? (kp/open-keystore-edn @disk "g-d1a-migrate-pass")))))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Corrupt node-identity.edn"
                               (kernel-exec/load-or-create-keystore-identity!
@@ -4777,10 +4777,10 @@
       (is (= :unknown-cli-flag (:code diag-cli)))
       (is (some #{:unknown-test-flag} (:flags diag-cli)))
       ;; Prism seq 28: self-correcting valid-flags hints included
-      (is (seq (:valid-flags diag-cli)))
-      (is (= 1 (get-in r-cli [:state :diagnostics :dropped])))
-      (is (= :unknown-cli-flag (:code (first (:effects r-rpc)))))
-      (is (= :unknown-cli-flag (:code (first (:effects r-miss)))))
+      (is (and (seq (:valid-flags diag-cli))
+               (= 1 (get-in r-cli [:state :diagnostics :dropped]))
+               (= :unknown-cli-flag (:code (first (:effects r-rpc))))
+               (= :unknown-cli-flag (:code (first (:effects r-miss))))))
       ;; Open-world wire keeps unknown key in :excess, emits info diagnostic, does NOT drop
       (is (= :info (:severity diag-wire)))
       (is (= [:future-optional-field] (:keys diag-wire)))
@@ -4813,11 +4813,11 @@
                           :result {:ok? true}}
           r-stale (kernel/step st0 [stale-ev])
           r-miss (kernel/step st0 [missing-gen-ev])]
-      (is (= :stale-generation-ignored (:code (first (:effects r-stale)))))
-      (is (= 1 (get-in r-stale [:state :diagnostics :dropped])))
-      (is (= 1 (get-in r-stale [:state :diagnostics :causes :stale-generation-ignored])))
-      (is (= :missing-generation (:code (first (:effects r-miss)))))
-      (is (= 1 (get-in r-miss [:state :diagnostics :dropped])))
+      (is (and (= :stale-generation-ignored (:code (first (:effects r-stale))))
+               (= 1 (get-in r-stale [:state :diagnostics :dropped]))
+               (= 1 (get-in r-stale [:state :diagnostics :causes :stale-generation-ignored]))
+               (= :missing-generation (:code (first (:effects r-miss))))
+               (= 1 (get-in r-miss [:state :diagnostics :dropped]))))
       (is (= 1 (get-in r-miss [:state :diagnostics :causes :missing-generation]))))))
 
 (deftest w1-fx-persist-secret-redaction-and-crypto-event-test
@@ -4876,15 +4876,15 @@
           r-ok (kernel/step st0 [ok-persist])
           r-cok (kernel/step st0 [sign-1 crypto-ok])
           r-cfail (kernel/step st0 [sign-2 crypto-fail])]
-      (is (= :secret-persist-rejected (:code (first (:effects r-bad)))))
-      (is (= 1 (get-in r-bad [:state :diagnostics :dropped])))
-      (is (= :secret-persist-rejected (:code (first (:effects r-nested)))))
-      (is (some #(= :fx/persist (:fx/type %)) (:effects r-ok)))
-      (is (= 0 (get-in r-ok [:state :diagnostics :dropped])))
-      (is (= {:sig-hex "abcd"} (get-in r-cok [:state :ephemeral :crypto-results "req-1"])))
-      (is (nil? (get-in r-cok [:state :ephemeral :crypto-pending "req-1"])))
-      (is (= :crypto-sign-failed (:code (last (:effects r-cfail)))))
-      (is (nil? (get-in r-cfail [:state :ephemeral :crypto-pending "req-2"])))
+      (is (and (= :secret-persist-rejected (:code (first (:effects r-bad))))
+               (= 1 (get-in r-bad [:state :diagnostics :dropped]))
+               (= :secret-persist-rejected (:code (first (:effects r-nested))))
+               (some #(= :fx/persist (:fx/type %)) (:effects r-ok))
+               (= 0 (get-in r-ok [:state :diagnostics :dropped]))
+               (= {:sig-hex "abcd"} (get-in r-cok [:state :ephemeral :crypto-results "req-1"]))
+               (nil? (get-in r-cok [:state :ephemeral :crypto-pending "req-1"]))
+               (= :crypto-sign-failed (:code (last (:effects r-cfail))))
+               (nil? (get-in r-cfail [:state :ephemeral :crypto-pending "req-2"]))))
       (is (= 1 (get-in r-cfail [:state :diagnostics :dropped]))))))
 
 (deftest w1-diagnose-conservation-generative-prop-test
@@ -4905,7 +4905,7 @@
                                            (assoc-in [:ephemeral :kernel/generations [sample-genesis-cid :conn]] 5))
                                    {:keys [state]} (kernel/step st0 evs)
                                    diag (:diagnostics state)
-                                   dropped (long (or (:dropped diag) 0))
+                                   dropped (schema/long0 (:dropped diag))
                                    causes-sum (reduce + 0 (vals (:causes diag)))]
                                (= dropped causes-sum)))
                :seed 20261218)]
@@ -5013,12 +5013,12 @@
         :read-control-json (fn [_] {"port" 9999 "token" "tok"})
         :build-cmd-map (fn [_ _] {"cmd" "get"})
         :http-post-ctl! (fn [& _] (reset! http-called? true))})
-      (is (= 1 @exit-code))
-      (is (false? @http-called?))
-      (is (= 1 (count @emitted)))
-      (is (false? (get (first @emitted) "ok")))
-      (is (= "unknown-cli-flag" (get (first @emitted) "error")))
-      (is (= ["--unknown-test-flag"] (get (first @emitted) "unknown_flags")))
+      (is (and (= 1 @exit-code)
+               (false? @http-called?)
+               (= 1 (count @emitted))
+               (false? (get (first @emitted) "ok"))
+               (= "unknown-cli-flag" (get (first @emitted) "error"))
+               (= ["--unknown-test-flag"] (get (first @emitted) "unknown_flags"))))
       (is (seq (get (first @emitted) "valid_flags"))))))
 
 (deftest w2-cli-verb-op-registry-consistency-test
@@ -5144,10 +5144,10 @@
 
 (deftest w2-p7-jvm-exit1-and-bool-sentinel-test
   (testing "W2 Patch 7 (Axiom M1 + Lumen L1): args/has-bool-flag? honors '--' sentinel and --flag=true/false, empty --state-dir= falls back to default, and JVM main exits 1 on unknown-cli-flag"
-    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc"] "--require-pqc")))
-    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=true"] "--require-pqc")))
-    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=false"] "--require-pqc")))
-    (is (false? (ln-args/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc")))
+    (is (and (true? (ln-args/has-bool-flag? ["serve" "--require-pqc"] "--require-pqc"))
+             (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=true"] "--require-pqc"))
+             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=false"] "--require-pqc"))
+             (false? (ln-args/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc"))))
     (let [p-sent (ln-args/parse-light-node-args
                   ["serve" "--" "--require-pqc"]
                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})
@@ -5191,21 +5191,21 @@
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))
     ;; Last-wins duplicate precedence
-    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc"] "--require-pqc")))
-    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc=true"] "--require-pqc")))
-    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc")))
-    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc")))
+    (is (and (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc"] "--require-pqc"))
+             (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc=true"] "--require-pqc"))
+             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc"))
+             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc"))))
     ;; Value-taking flag argument does not flip boolean flag
     (is (false? (ln-args/has-bool-flag? ["send" "--message" "--require-pqc"] "--require-pqc")))
     ;; L2: empty string flags do not leak "" downstream
     (let [p-empties (ln-args/parse-light-node-args
                      ["serve" "--pin-version=" "--principal-id=" "--sig-alg=" "--deploy-crl-url=" "--transport="]
                      {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})]
-      (is (= :serve (:mode p-empties)))
-      (is (nil? (:pin-version p-empties)))
-      (is (nil? (:principal-id p-empties)))
-      (is (nil? (:sig-alg p-empties)))
-      (is (nil? (:deploy-crl-url p-empties)))
+      (is (and (= :serve (:mode p-empties))
+               (nil? (:pin-version p-empties))
+               (nil? (:principal-id p-empties))
+               (nil? (:sig-alg p-empties))
+               (nil? (:deploy-crl-url p-empties))))
       (is (= :udp (:transport p-empties))))
     ;; L1: behavioral JVM run-light-node-cli! for invalid bool & other modes + generic ok=false exit 1
     #?(:clj
@@ -5216,11 +5216,11 @@
              bool-bad (run-capture ["serve" "--require-pqc=0"])
              mcp-bad (run-capture ["mcp" "--unknown-mcp-flag"])
              wait-bad (run-capture ["wait" "--events-out" "/tmp/e.jsonl" "--unknown-wait-flag"])]
-         (is (str/includes? (:out bool-bad) "invalid-bool-flag-value"))
-         (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqc=0"] (:res bool-bad))))
-         (is (= 1 (main/light-node-result->exit-code ["mcp" "--unknown-mcp-flag"] (:res mcp-bad))))
-         (is (= 1 (main/light-node-result->exit-code ["wait" "--events-out" "/tmp/e.jsonl" "--unknown-wait-flag"] (:res wait-bad))))
-         (is (= 1 (main/light-node-result->exit-code ["get"] {"ok" false "error" "some-other-error"})))
+         (is (and (str/includes? (:out bool-bad) "invalid-bool-flag-value")
+                  (= 1 (main/light-node-result->exit-code ["serve" "--require-pqc=0"] (:res bool-bad)))
+                  (= 1 (main/light-node-result->exit-code ["mcp" "--unknown-mcp-flag"] (:res mcp-bad)))
+                  (= 1 (main/light-node-result->exit-code ["wait" "--events-out" "/tmp/e.jsonl" "--unknown-wait-flag"] (:res wait-bad)))
+                  (= 1 (main/light-node-result->exit-code ["get"] {"ok" false "error" "some-other-error"}))))
          (is (= 1 (main/light-node-result->exit-code ["get"] {:ok? false})))))))
 
 (deftest w25-sc4c-keystore-state-desync-and-tmp-guard-prop-test
@@ -6071,7 +6071,7 @@
         holder-hex (fressian/bytes->hex (:public holder-kp))
         dac (make-test-spend-dac issuer-kp holder-hex 10000 #{:datalog-query :blob-get-chunk})
         base-opts {:trusted-dac-anchors #{issuer-hex}
-                   :revoked-dacs #{}
+                   :revocation-ids #{}
                    :charge-amount 100}]
     (prop/for-all [ep-delta (gen/choose 0 15)
                    seq-a (gen/choose 1 50)]
@@ -6133,7 +6133,7 @@
                 :defer-voucher-commit? true
                 :current-epoch 1000
                 :trusted-dac-anchors #{issuer-hex}
-                :revoked-dacs #{}
+                :revocation-ids #{}
                 :verified-sender holder-hex
                 :voucher-ledger-read-fn #(deref ledger-atom)}
           vp (rpc/enforce-rpc-voucher-policy :http req opts)]
@@ -6146,7 +6146,7 @@
                        req
                        {:current-epoch 1000
                         :trusted-dac-anchors #{issuer-hex}
-                        :revoked-dacs #{}
+                        :revocation-ids #{}
                         :charge-amount 100})]
         (is (true? (:ok? res)))
         (is (= 100 (:spent res)))
@@ -6165,7 +6165,7 @@
           dac (make-test-spend-dac issuer-kp holder-spki 250 #{:datalog-query})
           base-opts {:current-epoch 1000
                      :trusted-dac-anchors #{issuer-hex}
-                     :revoked-dacs #{}
+                     :revocation-ids #{}
                      :op :datalog-query
                      :require-verified-sender? true}]
       (is (= raw64 (rpc/canonical-principal-str holder-spki)))
@@ -6199,10 +6199,10 @@
                    ptr mcid "bitecho.org/other" "plugins/echo-calc.edn")
           bad-path (prpc/verify-signed-pointer-for-plugin-install
                     ptr mcid "bitecho.org/dev" "plugins/other.edn")]
-      (is (true? (:ok? ok-res)))
-      (is (false? (:ok? bad-sub)))
-      (is (= :plugin-pointer-scope-mismatch (:error bad-sub)))
-      (is (false? (:ok? bad-path)))
+      (is (and (true? (:ok? ok-res))
+               (false? (:ok? bad-sub))
+               (= :plugin-pointer-scope-mismatch (:error bad-sub))
+               (false? (:ok? bad-path))))
       (is (= :plugin-pointer-scope-mismatch (:error bad-path))))))
 
 (deftest h1-defer-commit-rejects-replay-and-malformed-seq-at-admission-test
@@ -6218,7 +6218,7 @@
                      :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
                      :current-epoch 1000
                      :trusted-dac-anchors #{issuer-hex}
-                     :revoked-dacs #{}
+                     :revocation-ids #{}
                      :verified-sender holder-hex
                      :voucher-ledger-read-fn #(deref ledger-atom)
                      :voucher-charge-fn (fn [reduce-fn]
@@ -6280,7 +6280,7 @@
                     {:sender attacker-hex
                      :trust-anchors #{anchor-hex}
                      :current-epoch 1000
-                     :revoked-dac-ids #{}})]
+                     :revocation-ids #{}})]
       (is (nil? verified))
       (let [auth-res (prpc/authorize-plugin-caller
                       {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}
@@ -6307,7 +6307,7 @@
                 :defer-voucher-commit-ops #{:datalog-query}
                 :current-epoch 1000
                 :trusted-dac-anchors #{issuer-hex}
-                :revoked-dacs #{}
+                :revocation-ids #{}
                 :verified-sender holder-hex
                 :voucher-ledger-read-fn #(deref ledger-atom)}]
       (doseq [big-seq huge-seqs]
@@ -6316,11 +6316,11 @@
               [_ r-charge] (server-ctx/reduce-rpc-voucher-charge @ledger-atom req (assoc opts :charge-amount 10))
               r-defer (rpc/enforce-rpc-voucher-policy :http req opts)
               r-bal (rpc/verify-storage-rpc-voucher-balance bad-v (assoc opts :op :blob-put-chunk :voucher-ledger-state @ledger-atom))]
-          (is (false? (:ok? r-charge)))
-          (is (= :voucher-invalid-seq (:error r-charge)))
-          (is (false? (:ok? r-defer)))
-          (is (= :voucher-invalid-seq (:error r-defer)))
-          (is (false? (:ok? r-bal)))
+          (is (and (false? (:ok? r-charge))
+                   (= :voucher-invalid-seq (:error r-charge))
+                   (false? (:ok? r-defer))
+                   (= :voucher-invalid-seq (:error r-defer))
+                   (false? (:ok? r-bal))))
           (is (= :voucher-invalid-seq (:reason r-bal))))))))
 
 (deftest r3-h2-storage-put-replay-rejected-before-write-test
@@ -6333,7 +6333,7 @@
           v1 (assoc dac :nonce "put-n1" :seq 1)
           base-opts {:current-epoch 1000
                      :trusted-dac-anchors #{issuer-hex}
-                     :revoked-dacs #{}
+                     :revocation-ids #{}
                      :verified-sender holder-hex
                      :require-verified-sender? true}
           ;; Commit first write at 50 ECH
@@ -6413,7 +6413,7 @@
           base-opts {:sender (:principal-id caller-03)
                      :trust-anchors #{(:principal-id issuer-03) ms-pid}
                      :current-epoch 50
-                     :revoked-ids #{}
+                     :revocation-ids #{}
                      :require-pqc-identity? true
                      :network-uri net-uri
                      :genesis-cid gen-cid
@@ -6445,18 +6445,18 @@
         (is (true? (:ok? auth04)) (pr-str auth04)))
       ;; Forged / revoked / expired grant emits structured Rule 5 :diagnose
       (let [r-rev (prpc/verify-wire-dac-for-plugin-invoke
-                   g03 (assoc base-opts :revoked-ids #{(:grant/id g03)}))
+                   g03 (assoc base-opts :revocation-ids #{(:grant/id g03)}))
             r-exp (prpc/verify-wire-dac-for-plugin-invoke
                    g03 (assoc base-opts :current-epoch 250))
             diag-box (volatile! nil)
             r-cb (prpc/verify-wire-dac-for-plugin-invoke
                   (assoc g03 :grant/expires 999)
                   (-> base-opts (dissoc :return-result?) (assoc :on-diagnose #(vreset! diag-box %))))]
-        (is (false? (:ok? r-rev)))
-        (is (= :plugin-wire-grant-rejected (get-in r-rev [:diagnose :reason])))
-        (is (false? (:ok? r-exp)))
-        (is (= :plugin-wire-grant-rejected (get-in r-exp [:diagnose :reason])))
-        (is (nil? r-cb))
+        (is (and (false? (:ok? r-rev))
+                 (= :plugin-wire-grant-rejected (get-in r-rev [:diagnose :reason]))
+                 (false? (:ok? r-exp))
+                 (= :plugin-wire-grant-rejected (get-in r-exp [:diagnose :reason]))
+                 (nil? r-cb)))
         (is (= :plugin-wire-grant-rejected (:reason @diag-box))))
       ;; Legacy DAC rejected under :require-pqc-identity? true and on never-expires (expires-epoch 0)
       (let [anc-kp (crypto/generate-keypair)
@@ -6525,7 +6525,7 @@
                        {:channel-id "dac-hh3a-1" :seq 1 :max-price-ech 5 :holder c-pid
                         :settlement-mode :burn :recipient-principal (:recipient-principal svc)
                         :quote-hash quote-hash :req-id "req-hh3a-1" :payload-sha256 payload-sha})
-          [gw2a afx0] (pipeline/admit-call
+          [gw2a afx0] (env2-h/admit-call
                        gw1 {:sender c-pid :service-id "echo-calc" :op :plugin.echo-calc/eval
                             :req-id "req-hh3a-1" :payload payload :current-epoch 10 :now-ms 1000
                             :channel-id "dac-hh3a-1" :channel-cap 100 :channel-expiry-epoch 500
@@ -6684,10 +6684,10 @@
                                          :max-price-ech 100
                                          :quote-binding (:quote q)
                                          :caller-auth ca}})]
-      (is (= 100 (get-in gw0 [:registry :services gw/native-datalog-service-id :price-ech])))
-      (is (pos? (count wal-lines)))
-      (is (= 100 (get-in gw-restarted [:channel-hwm "dac-wal-1" :spent])))
-      (is (true? (:cached? retry)))
+      (is (and (= 100 (get-in gw0 [:registry :services gw/native-datalog-service-id :price-ech]))
+               (pos? (count wal-lines))
+               (= 100 (get-in gw-restarted [:channel-hwm "dac-wal-1" :spent]))
+               (true? (:cached? retry))))
       (is (= (:settlement-receipt comp) (:settlement-receipt retry))))))
 
 #?(:clj
@@ -7042,15 +7042,15 @@
                :agent-conns-cnt 0 :live-agent-conns-cnt 0 :ice-pwds-cnt 0 :hot-blob-bytes 0
                :relay-q-bytes 0 :dc-q-bytes 0 :scratch-ab-bytes 0 :st-ab-bytes 0 :dc-sess-ab-bytes 0
                :tls-ab-bytes 0 :mem-acct {} :storage-metering-state {} :voucher-ledger-state {} :now-ms 1000})]
-      (is (false? (:datalog-service-gateway-enabled echo-off)))
-      (is (= :burn (:datalog-service-settlement-mode echo-off)))
-      (is (false? (get wire-off "datalog_service_gateway_enabled")))
-      (is (= "burn" (get wire-off "datalog_service_settlement_mode")))
-      (is (true? (:datalog-service-gateway-enabled echo-on)))
-      (is (= :escrow (:datalog-service-settlement-mode echo-on)))
-      (is (true? (get wire-on "datalog_service_gateway_enabled")))
-      (is (= "escrow" (get wire-on "datalog_service_settlement_mode")))
-      (is (false? (get-in sz [:security_flags "datalog_service_gateway_enabled"])))
+      (is (and (false? (:datalog-service-gateway-enabled echo-off))
+               (= :burn (:datalog-service-settlement-mode echo-off))
+               (false? (get wire-off "datalog_service_gateway_enabled"))
+               (= "burn" (get wire-off "datalog_service_settlement_mode"))
+               (true? (:datalog-service-gateway-enabled echo-on))
+               (= :escrow (:datalog-service-settlement-mode echo-on))
+               (true? (get wire-on "datalog_service_gateway_enabled"))
+               (= "escrow" (get wire-on "datalog_service_settlement_mode"))
+               (false? (get-in sz [:security_flags "datalog_service_gateway_enabled"]))))
       (is (= "burn" (get-in sz [:security_flags "datalog_service_settlement_mode"]))))))
 
 (defn- stringify-wire-value
@@ -7206,10 +7206,10 @@
                                                "context" "tx"
                                                "multisig_descriptor" {"threshold" 2 "member_pids" [caller-pid]}
                                                "member_proofs" [{"signer_alg" "mldsa65" "context" "tx"}]}})]
-        (is (= :mldsa65 (get-in norm [:principal-proof :signer-alg])))
-        (is (= :pointer (get-in norm [:principal-proof :context])))
-        (is (= :multisig-mldsa65 (get-in norm [:provider-principal-proof :signer-alg])))
-        (is (= 2 (get-in norm [:provider-principal-proof :multisig-descriptor :threshold])))
+        (is (and (= :mldsa65 (get-in norm [:principal-proof :signer-alg]))
+                 (= :pointer (get-in norm [:principal-proof :context]))
+                 (= :multisig-mldsa65 (get-in norm [:provider-principal-proof :signer-alg]))
+                 (= 2 (get-in norm [:provider-principal-proof :multisig-descriptor :threshold]))))
         (is (= :mldsa65 (get-in norm [:provider-principal-proof :member-proofs 0 :signer-alg])))))))
 
 (defspec ^{:doc "L2 Generative check: rotated echp1... caller cannot bypass :burn per-caller concurrency cap via classical vs PQC alias"}
@@ -7607,7 +7607,7 @@
                         :quote-hash q-hash
                         :req-id req-id
                         :payload-sha256 p-sha})
-          [gw2a fx2a] (pipeline/admit-call
+          [gw2a fx2a] (env2-h/admit-call
                        gw1
                        {:sender caller-pk
                         :service-id "svc/s0"
@@ -7722,10 +7722,10 @@
                                   "req-fresh" {:session-id "s1" :peer "aa" :op :status-summary :ts-ms 5000 :timeout-ms 5000 :deadline-ms 10000 :generation 2}}
                :diagnostics {}}
           {:keys [state events expired-ids]} (hub-dispatch/sweep-expired-peer-rpc-pending st0 7000)]
-      (is (= ["req-old"] expired-ids))
-      (is (not (contains? (:peer-rpc-pending state) "req-old")))
-      (is (contains? (:peer-rpc-pending state) "req-fresh"))
-      (is (= 1 (get-in state [:diagnostics :peer-rpc-timeout])))
+      (is (and (= ["req-old"] expired-ids)
+               (not (contains? (:peer-rpc-pending state) "req-old"))
+               (contains? (:peer-rpc-pending state) "req-fresh")
+               (= 1 (get-in state [:diagnostics :peer-rpc-timeout]))))
       (is (some #(= "peer-rpc-timeout" (get % "reason")) events))))
   (testing "S0-5d (Axiom L1): bump-peer-rpc-generation advances per-session and global generation fences and evicts closed-session pending RPCs"
     (let [st0 {:peer-rpc-generation 1
@@ -7735,11 +7735,11 @@
                :diagnostics {}}
           st-s1-closed (hub-common/bump-peer-rpc-generation st0 "s1")
           st-global (hub-common/bump-peer-rpc-generation st-s1-closed)]
-      (is (= 2 (get-in st-s1-closed [:peer-rpc-session-generation "s1"])))
-      (is (= 1 (get-in st-s1-closed [:peer-rpc-session-generation "s2"])))
-      (is (not (contains? (:peer-rpc-pending st-s1-closed) "req-s1")))
-      (is (contains? (:peer-rpc-pending st-s1-closed) "req-s2"))
-      (is (= 1 (get-in st-s1-closed [:diagnostics :peer-rpc-session-closed])))
+      (is (and (= 2 (get-in st-s1-closed [:peer-rpc-session-generation "s1"]))
+               (= 1 (get-in st-s1-closed [:peer-rpc-session-generation "s2"]))
+               (not (contains? (:peer-rpc-pending st-s1-closed) "req-s1"))
+               (contains? (:peer-rpc-pending st-s1-closed) "req-s2")
+               (= 1 (get-in st-s1-closed [:diagnostics :peer-rpc-session-closed]))))
       (is (= 2 (:peer-rpc-generation st-global))))))
 
 ;; Graduated from test/bitecho/bip059_s5_envelope_v2_test.cljc (Wave 9B)
@@ -8451,7 +8451,7 @@
                       k1 (:kernel res)]
                   (and (map? (hub-common/fx-reply res))
                        (not= "impure-event-fn-rejected" (hub-common/fx-reply res "error"))
-                       (zero? (long (or (get-in k1 [:diagnostics :causes :impure-event-fn-rejected]) 0)))))))
+                       (zero? (schema/long0 (get-in k1 [:diagnostics :causes :impure-event-fn-rejected])))))))
 
 ;; =============================================================================
 ;; BIP-061 Wave 2B: :fx/crypto Shell Signing Boundary, Continuation Table & Zero Secret Keys Guard
@@ -9103,7 +9103,7 @@
                        (= :env2-v1-wire-retired (:error r-bytes))
                        (some #(= :env2-v1-wire-retired (:code %)) (:effects r-bytes))))))
 
-(defspec ^{:doc "BIP-062 Wave 2 Strict TDD (Lumen 1038 & Vector 2318): Single canonical env2/admit-wire-frame unconditionally fences forged wire :ingress and :generation/:network-generation to :wire and shell-owned cur-gen (INC-2026-12-28), fails closed on unknown/malformed frames with counted :fx/diagnose, and conserves dropped == sum(causes)."}
+(defspec ^{:doc "BIP-062 Wave 2 Strict TDD (Lumen 1038 & Vector 2318): Single canonical env2-h/admit-wire unconditionally fences forged wire :ingress and :generation/:network-generation to :wire and shell-owned cur-gen (INC-2026-12-28), fails closed on unknown/malformed frames with counted :fx/diagnose, and conserves dropped == sum(causes)."}
   prop-bip062-wave2-admit-wire-frame-fences-ingress-gen-and-conserves-drops 25
   (prop/for-all [forged-ingress (gen/elements [:local :internal :cli :shell :admin :system])
                  forged-gen (gen/choose 100 9999)
@@ -9128,17 +9128,17 @@
                                  :ingress forged-ingress :generation forged-gen :network-generation forged-net-gen}
                       wire-bytes (env2/canonical-envelope-v2-bytes
                                   (:envelope (env2/wrap-agent-event-detailed forged-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa})))
-                      r-agent (env2/admit-wire-frame {} wire-bytes
-                                                     {:mode :agent-event :cur-gen cur-gen :network-generation net-gen
-                                                      :envelope-v2-read? true :dsa-provider det-dsa})
+                      r-agent (env2-h/admit-wire {} wire-bytes
+                                                 {:mode :agent-event :cur-gen cur-gen :network-generation net-gen
+                                                  :envelope-v2-read? true :dsa-provider det-dsa})
                       dtls-att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey pk-hex :dtls-version "DTLSv1.3" :generation cur-gen :term 1})
                       cons-bytes (env2/encode-dtls-consensus-v2 {:type :keepalive :nonce nonce :ingress forged-ingress :generation forged-gen})
-                      r-cons (env2/admit-wire-frame (:ingress-state r-agent) cons-bytes
-                                                    {:mode :envelope-v2 :cur-gen cur-gen :network-generation net-gen
-                                                     :enforce-dtls-attestation? true :dtls-attestation dtls-att})
+                      r-cons (env2-h/admit-wire (:ingress-state r-agent) cons-bytes
+                                                {:mode :envelope-v2 :cur-gen cur-gen :network-generation net-gen
+                                                 :enforce-dtls-attestation? true :dtls-attestation dtls-att})
                       [final-st all-bad-closed?]
                       (reduce (fn [[st ok?] bf]
-                                (let [r (env2/admit-wire-frame st bf {:mode :agent-event :cur-gen cur-gen :network-generation net-gen :dsa-provider det-dsa})]
+                                (let [r (env2-h/admit-wire st bf {:mode :agent-event :cur-gen cur-gen :network-generation net-gen :dsa-provider det-dsa})]
                                   [(:ingress-state r)
                                    (and ok? (false? (:ok? r)) (keyword? (:error r))
                                         (some fx/diagnose? (:effects r))
@@ -9293,7 +9293,7 @@
                              (let [req-id (str "paid-" seq-n)
                                    req (make-paid-req req-id seq-n {:v (+ val-n seq-n)})
                                    hwm-before (get-in st [:channel-hwm ch-id])
-                                   [st1 fx1] (pipeline/admit-call st req)
+                                   [st1 fx1] (env2-h/admit-call st req)
                                    res-wal (first (filter #(= :barrier (:op %)) fx1))
                                    lid (:lease-id res-wal)
                                    hwm-after-admit (get-in st1 [:channel-hwm ch-id])
@@ -9312,8 +9312,8 @@
                                    wal-ok? (= :commit mode)
                                    [st4 _] (pipeline/complete-wal-write st3 {:lease-id lid :kind :commit :ok? wal-ok?})
                                    hwm-after-save (get-in st4 [:channel-hwm ch-id])
-                                   cur-seq (long (or (:seq hwm-after-save) 0))
-                                   cur-spent (long (or (:spent hwm-after-save) 0))
+                                   cur-seq (schema/long0 (:seq hwm-after-save))
+                                   cur-spent (schema/long0 (:spent hwm-after-save))
                                    step-ok? (and (some? res-wal) (some? exec-fx) (some? com-wal)
                                                  ;; HWM NEVER advances before durable WAL save!
                                                  (= hwm-before hwm-after-admit hwm-after-res hwm-before-save)
@@ -9337,27 +9337,27 @@
                           replayed-reg (:gateway (prpc/register-reloaded-plugins-in-gateway replayed r4))
                           rep-hwm (get-in replayed-reg [:channel-hwm ch-id])
                           replay-hwm-ok? (= {:seq last-seq :spent last-spent}
-                                            {:seq (long (or (:seq rep-hwm) 0))
-                                             :spent (long (or (:spent rep-hwm) 0))})
+                                            {:seq (schema/long0 (:seq rep-hwm))
+                                             :spent (schema/long0 (:spent rep-hwm))})
                           paid-dedup-ok? (if-not last-committed-req
                                            true
-                                           (let [[_ fx-rep] (pipeline/admit-call replayed-reg last-committed-req)
+                                           (let [[_ fx-rep] (env2-h/admit-call replayed-reg last-committed-req)
                                                  s-fx (first (filter #(= :fx/send (:fx/type %)) fx-rep))]
                                              (and (true? (:idempotent-replay? s-fx))
                                                   (some? (:settlement-receipt s-fx)))))
                           ;; Part 2: Free plugin idempotency via pipeline's :idempotency-ring
                           free-req {:sender caller-hex :service-id "svc-free" :op :plugin.svc-free/run
                                     :req-id "free-1" :payload {:x val-n} :now-ms 3000 :current-epoch 10}
-                          [fp1 ffx1] (pipeline/admit-call gateway free-req)
+                          [fp1 ffx1] (env2-h/admit-call gateway free-req)
                           fexec (first (filter #(= :fx/host (:fx/type %)) ffx1))
                           [fp2 _] (pipeline/complete-execution
                                    fp1 {:lease-id (:lease-id fexec)
                                         :lease-generation (:lease-generation fexec)
                                         :service-generation (:service-generation fexec)
                                         :ok? true :result {:out val-n} :now-ms 3010 :current-epoch 10})
-                          [_ ffx-dup] (pipeline/admit-call fp2 free-req)
+                          [_ ffx-dup] (env2-h/admit-call fp2 free-req)
                           fsend-dup (first (filter #(= :fx/send (:fx/type %)) ffx-dup))
-                          [_ ffx-tamper] (pipeline/admit-call fp2 (assoc free-req :payload {:x (inc val-n)}))
+                          [_ ffx-tamper] (env2-h/admit-call fp2 (assoc free-req :payload {:x (inc val-n)}))
                           fdiag-tamper (first (filter fx/diagnose? ffx-tamper))]
                       (and ok?
                            replay-hwm-ok?
@@ -9898,7 +9898,7 @@
                                 (case op
                                   :vote [st [{:fx/type :fx/persist :op :save-root :barrier? true
                                               :durable (update (:durable st) :voted-epochs (fnil conj #{}) epoch)}
-                                             {:fx/type :fx/stream :op :send :vote-seq (inc (long (or (get-in st [:ephemeral :persist :seq]) 0)))
+                                             {:fx/type :fx/stream :op :send :vote-seq (inc (schema/long0 (get-in st [:ephemeral :persist :seq])))
                                               :epoch epoch :tag [:vote epoch]}]]
                                   :send-extra [st [{:fx/type :fx/send :op :net-envelope :tag [:send tag]}]]
                                   :reply-extra [st [{:fx/type :fx/emit :op :rpc-reply :tag [:reply tag]}]]
@@ -9920,7 +9920,7 @@
                             post-st (kernel-exec/driver-state drv)
                             post-p (get-in post-st [:ephemeral :persist])
                             sent (sim/sent-stream-frames sh)]
-                        (and (<= (reduce max 0 (keep :vote-seq sent)) (long (or (:last-fsync-seq post-p) 0)))
+                        (and (<= (reduce max 0 (keep :vote-seq sent)) (schema/long0 (:last-fsync-seq post-p)))
                              (if (and (kernel-exec/barrier-pending? pre-st) (#{:send-extra :reply-extra} kind))
                                (= pre-sent (count sent))
                                true)

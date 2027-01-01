@@ -247,7 +247,7 @@
         :schema dashboard-stats-schema
         :updated-at-ms (:updated-at-ms snapshot)
         :updated-by (:updated-by snapshot)
-        :event-count (long (or (:event-count snapshot) 0))
+        :event-count (schema/long0 (:event-count snapshot))
         :actors (vec (or (:actors snapshot) []))
         :sweep-counter (:sweep-counter snapshot)
         :total-items (count items)

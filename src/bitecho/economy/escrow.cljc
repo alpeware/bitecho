@@ -189,7 +189,7 @@
   ([amount]
    (calculate-escrow-settlement-take amount burn/default-settlement-take-bps))
   ([amount configured-bps]
-   (let [amt (long (or amount 0))
+   (let [amt (schema/long0 amount)
          take-bps (max 1 (long (or configured-bps burn/default-settlement-take-bps)))
          calc-take (burn/calculate-settlement-take amt take-bps)]
      (if (pos? amt)
@@ -235,10 +235,10 @@
    (let [conds (vec (or release-conditions []))
          total-gross (reduce + 0 (map (comp long #(or (:amount %) 0)) conds))]
      (if (or (empty? conds) (<= total-gross 0))
-       (mapv (fn [c] (assoc c :take 0 :net (long (or (:amount c) 0)))) conds)
+       (mapv (fn [c] (assoc c :take 0 :net (schema/long0 (:amount c)))) conds)
        (let [total-take (calculate-escrow-settlement-take total-gross configured-bps)
              indexed (mapv (fn [idx c]
-                             (let [amt (long (or (:amount c) 0))
+                             (let [amt (schema/long0 (:amount c))
                                    [base rem-num] (mul-div-quot-rem amt total-take total-gross)]
                                {:idx idx :cond c :amount amt :base base :rem rem-num}))
                            (range (count conds))

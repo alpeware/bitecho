@@ -1,7 +1,7 @@
 (ns bitecho.ledger5-maint-hygiene-test
   "Strict-TDD (AGENTS.md Rule 1) tests for the Ledger Five + d48 maintenance hygiene sweep:
    1. MAINT-DIR-THRESHOLD-1: shell/infra dir/* ACL :threshold 1 parity with core/infra.
-   2. MAINT-REVOKED-DAC-IDS: core/subnet verify-dac-credential + verify-dac-pointer forward :revoked-dac-ids.
+   2. MAINT-REVOKED-DAC-IDS: core/subnet verify-dac-credential + verify-dac-pointer forward :revocation-ids.
    3. MAINT-VERIFY-POINTER-DIAGNOSE: explicit verify-pointer :diagnose counters in data/apply-pointer & light_node/core/exec-artifact-get.
    4. MAINT-PARSER-BIPS-INVENTORY: parser-backed docs/bips/INDEX.md row verification (catches swapped/cross-row CIDs).
    5. MAINT-CAPABILITY-LIST-TRUNCATION: capability-list read-through 32-entry cap surfaces :capability-list-readthrough-truncated."
@@ -52,7 +52,7 @@
 ;; 2. MAINT-REVOKED-DAC-IDS
 ;; =============================================================================
 
-(defspec ^{:doc "MAINT-REVOKED-DAC-IDS: check-gate-admission (:dac and :mtls-cert) and verify-dac-pointer fail closed when dac-id is in :revoked-dac-ids."}
+(defspec ^{:doc "MAINT-REVOKED-DAC-IDS: check-gate-admission (:dac and :mtls-cert) and verify-dac-pointer fail closed when dac-id is in :revocation-ids."}
   prop-subnet-gate-rejects-revoked-dac-ids 40
   (prop/for-all [iss (gen/choose 50 150)
                  admission (gen/elements [:dac :mtls-cert])]
@@ -75,8 +75,8 @@
                           :mtls-client-pubkey (:pub agent)
                           :dac dac
                           :epoch cur-ep}
-                      unrev-res (subnet/check-gate-admission policy {:revoked-dac-ids #{}} ev)
-                      rev-res (subnet/check-gate-admission policy {:revoked-dac-ids #{(:dac-id dac)}} ev)
+                      unrev-res (subnet/check-gate-admission policy {:revocation-ids #{}} ev)
+                      rev-res (subnet/check-gate-admission policy {:revocation-ids #{(:dac-id dac)}} ev)
                       dac-blob (data/make-blob (fressian/encode-canonical dac) "application/fressian")
                       dac-ptr (data/sign-pointer (:priv anchor)
                                                  {:pointer/subnet "sub/rev-test"

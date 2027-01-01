@@ -2624,7 +2624,7 @@
           (true? (get serve-res "ok"))
           (if p2p-live?
             (= 1 (count @forwarded-atom))
-            (and (zero? (count @forwarded-atom))
+            (and (empty? @forwarded-atom)
                  (= 1 (get serve-res "pending_forward_count"))
                  (pos? (long (get-in @hub-state-atom [:diagnostics :shuttle-import-forward-deferred] 0)))))))))
 

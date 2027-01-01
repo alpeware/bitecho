@@ -303,7 +303,7 @@
     (testing "OB-4 FAIL CLOSED: revoked member in W4_MS :member-proofs is rejected"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
-            st-revoked (assoc st-base :revoked-deploy-authorities #{(:principal-id fx-s2)})
+            st-revoked (assoc st-base :deploy-authority-revocations #{(:principal-id fx-s2)})
             res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
         (is (false? (:ok? res)))
         (is (= :genesis-reset-rejected (:error res)))
@@ -312,7 +312,7 @@
     (testing "OB-4 FAIL CLOSED: revoked W4_MS author principal itself is rejected"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
-            st-revoked (assoc-in st-base [:config :revoked-deploy-authorities] #{(:principal-id fx-ms-2of3)})
+            st-revoked (assoc-in st-base [:config :deploy-authority-revocations] #{(:principal-id fx-ms-2of3)})
             res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
         (is (false? (:ok? res)))
         (is (= :genesis-reset-rejected (:error res)))
@@ -2452,8 +2452,8 @@
   [id-map opts]
   (let [ts-ms (long (or (:now-ms opts) 1795000000000))
         nonce (or (:nonce opts) (str "n-" ts-ms "-" (rand-int 1000000)))
-        since-seq (long (or (:since-seq opts) 0))
-        since-bseq (long (or (:since-broadcast-seq opts) 0))
+        since-seq (schema/long0 (:since-seq opts))
+        since-bseq (schema/long0 (:since-broadcast-seq opts))
         pub-hex (:pubkey-hex id-map)
         ep (long (or (:poll-epoch opts) 100))
         sig (relay/sign-poll-request-v2 (:privkey-bytes id-map)

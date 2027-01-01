@@ -1964,11 +1964,13 @@
 
       :else nil)))
 
+(defn- req-hdr-fn [req] #(get-header req %))
+
 (defn- gate-http-read-auth-with-nonce!
   "Wave 10B / Wave 28A: Delegates epoch-aware read-auth + replay-nonce gating to `server-shared`."
   [rt req method clean-path subnet-id now-ms]
   (server-shared/verify-http-read-auth-with-nonce!
-   {:header-fn #(get-header req %)
+   {:header-fn (req-hdr-fn req)
     :method method
     :clean-path clean-path
     :subnet-id subnet-id
@@ -2045,7 +2047,7 @@
             :read-body! (fn [max-b cb]
                           (read-req-body-bounded! req max-b (fn [b exc?] (cb (when b (buf->u8 b)) exc?))))
             :send-413! #(send-err! res 413 "payload-too-large" :max_chunk_bytes %)
-            :header-fn #(get-header req %)
+            :header-fn (req-hdr-fn req)
             :parse-json-fn #(js->clj (js/JSON.parse (.toString (u8->buf %) "utf8")))
             :empty-bytes (js/Uint8Array. 0)
             :read-quota-res! (fn [blob-len]
@@ -2116,7 +2118,7 @@
                         {:req-cid cid :inst inst :q-subnet q-subnet
                          :method (keyword (str/upper-case (str method))) :clean-path clean-path
                          :now-ms now-ms :srv-ep (current-finalized-epoch rt)
-                         :header-fn #(get-header req %) :nonce-atom (:shell-atom rt)
+                         :header-fn (req-hdr-fn req) :nonce-atom (:shell-atom rt)
                          :record-nonce-diag-fn #(fx/record-diag %1 (or (get-in %2 [:diagnose :reason]) :http-read-nonce-replayed))
                          :rot-reg (live-rotation-registry rt) :relay-atom (:relay-atom rt)
                          :config (:config rt) :meter-policy meter-policy :cache-atom (:shell-atom rt)
@@ -2283,7 +2285,7 @@
                   {:plan? true
                    :plan-opts {:subnet-policies (:subnet-policies relay-st)
                                :current-epoch (current-finalized-epoch rt)
-                               :revoked-dac-ids (:revoked-dac-ids relay-st)
+                               :revocation-ids (:revocation-ids relay-st)
                                :rotation-registry (live-rotation-registry rt)}
                    :on-read-denied! (when (:shell-atom rt) #(apply-shell-event! (:shell-atom rt) %))
                    :channel-id-fn core-mesh/conn-channel-id
@@ -2462,7 +2464,7 @@
               (let [parsed (server-shared/parse-relay-poll-inputs
                             {:body-json (parse-node-json-buf body-buf)
                              :query-params (core-infra/parse-query-params query-str)
-                             :header-fn #(get-header req %)})
+                             :header-fn (req-hdr-fn req)})
                     {:keys [since-seq since-broadcast-seq sub-filter-set wait-ms-clamped]} parsed
                     now-ms (.now js/Date)
                     poll-ev (assoc (server-shared/build-relay-poll-event parsed (current-finalized-epoch rt) now-ms)
@@ -2527,7 +2529,7 @@
             (let [parsed (server-shared/parse-relay-ack-inputs
                           {:body-json (parse-node-json-buf body-buf)
                            :query-params (core-infra/parse-query-params query-str)
-                           :header-fn #(get-header req %)})
+                           :header-fn (req-hdr-fn req)})
                   ack-ev (server-shared/build-relay-ack-event parsed (current-finalized-epoch rt) (.now js/Date))
                   r (reduce-relay-atom! relay-atom ack-ev)]
               (if-not (:ok? r)
@@ -2542,7 +2544,7 @@
                   (server-shared/parse-relay-chain-state-inputs
                    {:body-json (parse-node-json-buf body-buf)
                     :query-params (core-infra/parse-query-params query-str)
-                    :header-fn #(get-header req %)})
+                    :header-fn (req-hdr-fn req)})
                   auth-ev (server-shared/evaluate-chain-state-auth!
                            {:req-map {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch epoch}
                             :def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)

@@ -781,7 +781,7 @@
                  [:never-expires-disallowed never-exp (assoc opts-base :disallow-never-expires? true) false "dac-expired"]
                  [:equal-iss-exp eq-ep opts-base true nil]
                  [:exp-lt-iss bad-order opts-base false "dac-expired"]
-                 [:revoked valid-dac (assoc opts-base :revoked-dac-ids #{(:dac-id valid-dac)}) false "dac-revoked"]
+                 [:revoked valid-dac (assoc opts-base :revocation-ids #{(:dac-id valid-dac)}) false "dac-revoked"]
                  [:untrusted-anchor valid-dac (assoc opts-base :trust-anchors #{(:spki-hex other)}) false "dac-anchor-untrusted"]
                  [:agent-mismatch valid-dac (assoc opts-base :expected-agent-pubkey (:spki-hex other)) false "dac-agent-mismatch"]
                  [:rotated-agent valid-dac (assoc opts-base :expected-agent-pubkey (:pid agent-pqc) :rotation-registry rot-reg) true nil]

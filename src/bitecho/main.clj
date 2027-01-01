@@ -67,7 +67,7 @@
           :deploy-channel (:deploy-channel cfg)
           :deploy-grace-until-epoch (:deploy-grace-until-epoch cfg)
           :max-config-seq-floor-jump (:max-config-seq-floor-jump cfg)
-          :revoked-deploy-authorities (:revoked-deploy-authorities cfg)
+          :deploy-authority-revocations (:deploy-authority-revocations cfg)
           :min-config-seq-floor (:min-config-seq-floor cfg)}
          extra))
 

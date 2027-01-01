@@ -5,7 +5,9 @@
    - Mounted into `bitecho.kernel` at `[:durable :hub/messaging]` via `bitecho.fx/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
@@ -872,7 +874,7 @@
                                        :min-key-epoch min-ep
                                        :trigger :unlock-hydration})}
               (let [kr (or (:keybox-keyring state) kr0)
-                    admit-res (sb/admit-keybox-fetch kr sub-key target-ep true eff-now)
+                    [_ admit-res _] (admit/admit :keybox-fetch kr {:subnet-id sub-key :key-epoch target-ep :outer-verified? true :now-ms eff-now} {:stages sb/keybox-fetch-stages})
                     next-kr (:state admit-res)
                     prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                     next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
@@ -913,7 +915,7 @@
        (let [sub-id (str (or (some cmd-map ["subnet_id" "subnet-id" :subnet-id]) (:subnet-id state) "global"))
              epoch (long (or (:epoch state) 0))
              dac-ctx {:expected-agent-pubkey (:pubkey state) :current-epoch epoch
-                      :revoked-dac-ids (:revoked-dacs state) :required-scope "broadcast"}
+                      :revocation-ids (grant/revocation-ids-for state :grants) :required-scope "broadcast"}
              explicit-dac (some cmd-map ["dac" :dac])
              dac (or explicit-dac (when-let [d (:dac state)] (when (:ok? (data/verify-dac d dac-ctx)) d)))
              has-valid-dac? (boolean (or (and (nil? explicit-dac) (some? dac))
@@ -1020,7 +1022,7 @@
                          target-ep (max 1 (long (or known-ep 1)))
                          min-ep (max 1 (long (or (when (map? known-map) (:min-key-epoch known-map)) 1)))
                          kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
-                         admit-res (sb/admit-keybox-fetch kr0 norm-sub target-ep true now-ms)
+                         [_ admit-res _] (admit/admit :keybox-fetch kr0 {:subnet-id norm-sub :key-epoch target-ep :outer-verified? true :now-ms now-ms} {:stages sb/keybox-fetch-stages})
                          next-kr (:state admit-res)
                          prev-rl (long (or (get-in kr0 [:diagnostics :keybox-fetch-rate-limited]) 0))
                          next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
@@ -1641,7 +1643,7 @@
                dac-check (when (and sig-valid? (map? wire-dac))
                            (data/verify-dac wire-dac {:expected-agent-pubkey norm-sender
                                                       :current-epoch (:epoch state)
-                                                      :revoked-dac-ids (:revoked-dacs state)
+                                                      :revocation-ids (grant/revocation-ids-for state :grants)
                                                       :required-scope "broadcast"}))
                dac-anchor (when (map? wire-dac)
                             (or (get-in dac-check [:dac :anchor-pubkey])
@@ -1827,7 +1829,7 @@
                dac-check (when (map? wire-dac)
                            (data/verify-dac wire-dac {:expected-agent-pubkey norm-sender
                                                       :current-epoch (:epoch state)
-                                                      :revoked-dac-ids (:revoked-dacs state)
+                                                      :revocation-ids (grant/revocation-ids-for state :grants)
                                                       :required-scope "broadcast"}))
                dac-anchor (when (map? wire-dac)
                             (or (get-in dac-check [:dac :anchor-pubkey])
@@ -1933,7 +1935,7 @@
                    now-ms (long (or (:now-ms opts) (:now-ms state) 0))
                    skip-fetch? (boolean (:skip-keybox-fetch? opts))
                    admit-res (when-not skip-fetch?
-                               (sb/admit-keybox-fetch kr eff-sub key-ep true now-ms))
+                               (second (admit/admit :keybox-fetch kr {:subnet-id eff-sub :key-epoch key-ep :outer-verified? true :now-ms now-ms} {:stages sb/keybox-fetch-stages})))
                    next-kr (if skip-fetch? kr (:state admit-res))
                    prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                    next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))

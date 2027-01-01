@@ -1005,9 +1005,9 @@
              "voiceId" (:voice-id rolodex)
              "color" (:color rolodex)
              "state" (or (:state ss) (when (:status ss) (name (:status ss))) "unknown")
-             "epoch" (long (or (:epoch ss) 0))
-             "txSeq" (long (or (:tx-seq ss) 0))
-             "rxHighSeq" (long (or (:rx-high-seq ss) 0))
+             "epoch" (schema/long0 (:epoch ss))
+             "txSeq" (schema/long0 (:tx-seq ss))
+             "rxHighSeq" (schema/long0 (:rx-high-seq ss))
              "p2p" p2p-map
              "p2pStale" stale?}
       (or conn? (not connecting-phase?)) (assoc "p2pConnected" conn?)

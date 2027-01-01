@@ -111,8 +111,8 @@
   "Builds a compact (~2 KiB) JSON-ready map for public `GET /status`."
   [{:keys [finalized-epoch release-seq relays error-budget updated-at-ms ok?]}]
   {:ok (if (some? ok?) (boolean ok?) true)
-   :finalized_epoch (long (or finalized-epoch 0))
-   :release_seq (long (or release-seq 0))
+   :finalized_epoch (schema/long0 finalized-epoch)
+   :release_seq (schema/long0 release-seq)
    :relays (mapv (fn [r]
                    {:url (str (:url r))
                     :status (if (keyword? (:status r)) (name (:status r)) (str (or (:status r) "unknown")))
@@ -123,7 +123,7 @@
                      {:consensus_finality_pct 100.0
                       :edge_fleet_pct 100.0
                       :single_relay_client_pct 100.0})
-   :updated_at_ms (long (or updated-at-ms 0))})
+   :updated_at_ms (schema/long0 updated-at-ms)})
 
 (defn init-status-rate-limiter
   "Initializes a pure sliding-window IP rate limiter for `GET /status` (default 60 req/min/IP)."
@@ -144,7 +144,7 @@
         limit (long (or (:limit st) default-status-rate-limit))
         window-ms (long (or (:window-ms st) default-status-window-ms))
         retry-sec (long (or (:retry-after-sec st) default-status-retry-after-sec))
-        now (long (or now-ms 0))
+        now (schema/long0 now-ms)
         norm-ip (if (schema/non-blank-str? ip) (str/trim ip) "unknown")
         cutoff (- now window-ms)
         prev-ts (get-in st [:buckets norm-ip] [])

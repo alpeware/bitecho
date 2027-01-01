@@ -143,7 +143,7 @@
              :pubkey norm-pk
              :node-role (or node-role :light)
              :seq (max 1 (long (or seq (inc (long (or (schema/safe-map-get clean-state :backup-seq) 0))))))
-             :created-ms (long (or now-ms 0))
+             :created-ms (schema/long0 now-ms)
              :subnet-id (str (or (schema/safe-map-get clean-state :subnet-id) "global"))
              :subscribed-subnets subs-vec
              :petnames (sanitize-petname-map (schema/safe-map-get clean-state :petnames))
@@ -298,9 +298,9 @@
           (and slot (not= ptr-path expected-path)))
       (fail-unpack :backup-path-owner-mismatch {:path ptr-path :expected-path expected-path})
 
-      (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
+      (< (long (:pointer/seq pointer 0)) (schema/long0 min-expected-seq))
       (fail-unpack :stale-pointer-rollback {:pointer-seq (:pointer/seq pointer 0)
-                                            :min-expected-seq (long (or min-expected-seq 0))})
+                                            :min-expected-seq (schema/long0 min-expected-seq)})
 
       :else
       (let [sym-key (kp/derive-domain-key key-provider backup-domain-context)]

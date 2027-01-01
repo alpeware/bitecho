@@ -164,7 +164,7 @@
    (str/lower-case (str (or network-genesis-cid "")))
    (name origin-kind)
    origin-id
-   (long (or shadow-rev 0))])
+   (schema/long0 shadow-rev)])
 
 (defn derive-cell-id
   "Computes deterministic 64-char lowercase hex Cell ID from canonical Fressian tuple."
@@ -180,7 +180,7 @@
    (str/lower-case (str (or network-genesis-cid "")))
    (str/lower-case (str cell-id))
    (name spend-kind)
-   (long (or spent-epoch 0))])
+   (schema/long0 spent-epoch)])
 
 (defn derive-nullifier
   "Computes deterministic 64-char lowercase hex nullifier for a consumed Cell."
@@ -317,7 +317,7 @@
 
 (defn- record-burn-totals
   [sh old-cell spend-kind burn-amt]
-  (let [b (long (or burn-amt 0))]
+  (let [b (schema/long0 burn-amt)]
     (if (<= b 0)
       sh
       (update-in sh [:burn-totals (cond (= :sunset-burn spend-kind) :sunset-burn
@@ -363,7 +363,7 @@
             cell (cond-> {:entity/type :economy/cell :cell-id cid :origin-kind origin-kind :origin-id origin-id
                           :owner eff-owner :amount (long amount) :asset-id eff-asset :puzzle-cid (:cid p-res)
                           :custody-bucket custody-bucket :seq (long (or seq 1)) :shadow-rev rev
-                          :epoch (long (or epoch 0)) :expires-epoch (when (some? expires-epoch) (long expires-epoch))
+                          :epoch (schema/long0 epoch) :expires-epoch (when (some? expires-epoch) (long expires-epoch))
                           :status :live :nullifier nil :spent-epoch nil :chartered? (boolean chartered?) :meta eff-meta}
                    (some? owner-multisig) (assoc :owner-multisig owner-multisig))]
         [(-> sh (assoc-in [:cells cid] cell) (assoc-in [:by-origin okey] cid)
@@ -388,7 +388,7 @@
       (let [in-amt (long (:amount old-cell)) net-amt (long net-raw) b-amt (long burn-raw)]
         (if (not= in-amt (+ net-amt b-amt))
           (latch-diag sh :cell-shadow-conservation-mismatch (assoc od :in in-amt :net net-amt :burn b-amt))
-          (let [cres (record-consumed-cell sh old-cell (or spend-kind :release) (long (or epoch 0)))]
+          (let [cres (record-consumed-cell sh old-cell (or spend-kind :release) (schema/long0 epoch))]
             (if (or (:saturated? cres) (not (:ok? cres)))
               [(:state cres) (:effects cres)]
               [(record-burn-totals (:state cres) old-cell spend-kind b-amt) (:effects cres)])))))))
@@ -425,7 +425,7 @@
       (let [in-amt (long (:amount old-cell)) out-amt (long new-amount) net-amt (long net-raw) b-amt (long burn-raw)]
         (if (not= in-amt (+ out-amt net-amt b-amt))
           (ld :cell-shadow-conservation-mismatch (assoc od :in in-amt :out out-amt :net net-amt :burn b-amt))
-          (let [cres (record-consumed-cell sh old-cell (or spend-kind :spend) (long (or epoch 0)))]
+          (let [cres (record-consumed-cell sh old-cell (or spend-kind :spend) (schema/long0 epoch))]
             (if (or (:saturated? cres) (not (:ok? cres)))
               [(:state cres) (:effects cres)]
               (let [sh1 (record-burn-totals (:state cres) old-cell spend-kind b-amt)]
@@ -481,7 +481,7 @@
   "Prunes settled cells older than `:cell-horizon-epochs` (`168`) and nullifiers older
    than `:nullifier-retain-epochs` (`>= max(72, 168)`). NEVER prunes `:live` cells."
   [sh current-epoch]
-  (let [cur-ep (long (or current-epoch 0))
+  (let [cur-ep (schema/long0 current-epoch)
         c-hor (sh-long sh :cell-horizon-epochs default-cell-horizon-epochs)
         n-ret (max default-nullifier-retain-epochs (sh-long sh :nullifier-retain-epochs default-nullifier-retain-epochs))]
     (assoc sh
@@ -649,8 +649,8 @@
      (let [mode :active-cutover
            sh0 (-> (init-shadow-state (net-opts state opts mode))
                    (dissoc :cells)
-                   (assoc :nullifiers (into {} (map (fn [[k v]] [(str k) (long (or v 0))])) (:cell-nullifiers state))
-                          :rev-by-origin (into {} (map (fn [[k v]] [k (long (or v 0))])) (:rev-by-origin state))
+                   (assoc :nullifiers (into {} (map (fn [[k v]] [(str k) (schema/long0 v)])) (:cell-nullifiers state))
+                          :rev-by-origin (into {} (map (fn [[k v]] [k (schema/long0 v)])) (:rev-by-origin state))
                           :burn-totals (or (get-in state [:cell-shadow :burn-totals])
                                            {:commercial-burn 0 :custody-burn 0 :sunset-burn 0})))
            cells-in (:cells state)
@@ -735,9 +735,9 @@
   (when (and (map? c) (= :escrow (:origin-kind c)))
     (let [m (or (:meta c) {}) p (:puzzle-cid c)]
       (assoc-some {:escrow-id (:origin-id c) :payer (:owner c) :receiver (:receiver m)
-                   :amount (long (or (:amount c) 0)) :deliverable-hash (:deliverable-hash m)
+                   :amount (schema/long0 (:amount c)) :deliverable-hash (:deliverable-hash m)
                    :puzzle-hash (when (and (string? p) (not= p (legacy-default-puzzle-cids :escrow))) p)
-                   :created-epoch (long (or (:epoch c) 0)) :expires-epoch (:expires-epoch c)
+                   :created-epoch (schema/long0 (:epoch c)) :expires-epoch (:expires-epoch c)
                    :status (if (= :live (:status c)) :locked (:status c))}
                   :bounty-id (:bounty-id m) :take-bps (:take-bps m)))))
 
@@ -761,9 +761,9 @@
                                          (and (nil? payer) (not= owner (:entity-uri m)))
                                          (and (some? payer) (not= owner payer))))
                       owner)]
-      (assoc-some {:vault-id (:origin-id c) :balance (long (or (:amount c) 0))
+      (assoc-some {:vault-id (:origin-id c) :balance (schema/long0 (:amount c))
                    :vault-seq (long (or (:seq c) 1)) :puzzle-hash (:puzzle-cid c) :puzzle-cid (:puzzle-cid c)
-                   :created-epoch (long (or (:epoch c) 0)) :status (if (= :live (:status c)) :active (:status c))}
+                   :created-epoch (schema/long0 (:epoch c)) :status (if (= :live (:status c)) :active (:status c))}
                   :custody-bucket (or (:custody-bucket c) (:custody-bucket m))
                   :entity-uri (:entity-uri m) :threshold (:threshold m) :payer payer
                   :owner-principal-id owner-pid :owner-multisig (:owner-multisig c)
@@ -782,7 +782,7 @@
       (assoc-some {:bounty-id (:origin-id c) :maintainer-pubkey (:owner c)
                    :subnet-id (or (:subnet-id m) "global") :gross-amount gross
                    :take-bps tbps :builder-bps bbps :protocol-take pt :builder-net bn
-                   :auditor-net (- gross (+ pt bn)) :created-epoch (long (or (:epoch c) 0))
+                   :auditor-net (- gross (+ pt bn)) :created-epoch (schema/long0 (:epoch c))
                    :status (if (= :live (:status c)) :locked (:status c))}
                   :target-bip-cid (:target-bip-cid m) :solver (:solver m)))))
 
@@ -792,7 +792,7 @@
   (when (and (map? c) (= :htlc (:origin-kind c)))
     (let [m (or (:meta c) {})]
       {:entity/type :bridge/htlc :htlc-id (:origin-id c) :sender (:owner c)
-       :receiver (:receiver m) :asset-id (or (:asset-id c) :ECHO) :amount (long (or (:amount c) 0))
+       :receiver (:receiver m) :asset-id (or (:asset-id c) :ECHO) :amount (schema/long0 (:amount c))
        :hashlock (:hashlock m) :timelock-epoch (:expires-epoch c)
        :pair-role (or (:pair-role m) :initiator) :status (if (= :live (:status c)) :locked (:status c))})))
 
@@ -800,7 +800,7 @@
   "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
   [c]
   (when (and (map? c) (= :voucher-channel (:origin-kind c)))
-    (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))
+    (let [m (or (:meta c) {}) rem-a (schema/long0 (:amount c)) cap (long (or (:cap m) rem-a))
           base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
                 :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
                 :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
@@ -887,7 +887,7 @@
   (let [cres (direct-consume-cell st {:origin-kind origin-kind :origin-id origin-id :spend-kind (or spend-kind :spend) :epoch epoch})]
     (if-not (:ok? cres)
       cres
-      (let [old-c (:cell cres) out-amt (long (or new-amount 0))]
+      (let [old-c (:cell cres) out-amt (schema/long0 new-amount)]
         (if (zero? out-amt)
           (assoc cres :cell nil)
           (let [lres (direct-lock-cell
@@ -925,7 +925,7 @@
 (defn prune-cell-nullifiers
   "Prunes `:cell-nullifiers` older than `default-nullifier-retain-epochs` (`168`)."
   [st current-epoch]
-  (let [cur-ep (long (or current-epoch 0))
+  (let [cur-ep (schema/long0 current-epoch)
         nfs' (into {} (filter (fn [[_ ep]] (< (- cur-ep (long ep)) default-nullifier-retain-epochs))) (:cell-nullifiers st))]
     (cond-> (assoc st :cell-nullifiers nfs')
       (map? (:cell-shadow st)) (assoc-in [:cell-shadow :nullifiers] nfs'))))

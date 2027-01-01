@@ -112,7 +112,7 @@
              :config-seq 1
              :active-signers (mapv :pk (subvec seats 0 4))
              :w4-ms-signers (mapv :pk (subvec seats 0 3))
-             :revoked-signers []
+             :signer-revocations []
              :gated-paths ["vcs/bitecho/heads/main"]
              :lkg-targets {"vcs/bitecho/heads/main" [(vcs-patch/blob-cid "lkg-anchor-0")]}}]
     (assoc cfg :config-cid (circle/vcs-gate-config-cid cfg))))
@@ -323,12 +323,12 @@
           [s-ung-fresh _] (circle/gate-step s2 {:type :gate/advance-pointer :generation 1 :repo repo :pointer-path "notes/scratch" :seq 1 :target-cid ung-cid})
           [_ fx-ung-rb] (circle/gate-step s-ung-fresh {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path "notes/scratch" :seq 2 :rollback-target-cid ung-cid :receipt (sign-rollback (subvec seats 0 2) {:repo repo :pointer-path "notes/scratch" :seq 2 :rollback-target-cid ung-cid :config-cid genesis-cid :receipt-id "rb-ungated-unratified" :simulation? false})})
           revoked-seat (nth seats 0)
-          rotated-base {:schema "bitecho.vcs.gate-config/v1" :config-seq 2 :active-signers (mapv :pk (subvec seats 1 5)) :w4-ms-signers (mapv :pk (subvec seats 1 4)) :revoked-signers [(:pk revoked-seat)] :gated-paths [main-path] :lkg-targets {main-path [lkg-anchor genesis-cid]}}
+          rotated-base {:schema "bitecho.vcs.gate-config/v1" :config-seq 2 :active-signers (mapv :pk (subvec seats 1 5)) :w4-ms-signers (mapv :pk (subvec seats 1 4)) :signer-revocations [(:pk revoked-seat)] :gated-paths [main-path] :lkg-targets {main-path [lkg-anchor genesis-cid]}}
           rotated-cfg (assoc rotated-base :config-cid (circle/vcs-gate-config-cid rotated-base))
           [s-rot fx-rot] (circle/gate-step s2 {:type :gate/apply-config-update :generation 1 :repo repo :pointer-path "vcs/gate/config" :config rotated-cfg :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path "vcs/gate/config" :seq 2 :target-cid (:config-cid rotated-cfg) :config-cid genesis-cid :receipt-id "cfg-rot-2" :simulation? false})})
           [s-forged fx-forged] (circle/gate-step s-rot {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :target-config genesis-cfg :receipt (sign-rollback (subvec seats 1 3) {:repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :config-cid (:config-cid rotated-cfg) :receipt-id "rb-forged" :simulation? false})})
           [s-react fx-react] (circle/gate-step s-rot {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path main-path :seq 2 :rollback-target-cid genesis-cid :target-config genesis-cfg :receipt (sign-rollback (subvec seats 1 3) {:repo repo :pointer-path main-path :seq 2 :rollback-target-cid genesis-cid :config-cid (:config-cid rotated-cfg) :receipt-id "rb-react" :simulation? false})})
-          tiny-base {:schema "bitecho.vcs.gate-config/v1" :config-seq 3 :active-signers (mapv :pk (subvec seats 1 3)) :w4-ms-signers (mapv :pk (subvec seats 1 3)) :revoked-signers [(:pk revoked-seat)] :gated-paths [main-path] :lkg-targets {main-path [lkg-anchor]}}
+          tiny-base {:schema "bitecho.vcs.gate-config/v1" :config-seq 3 :active-signers (mapv :pk (subvec seats 1 3)) :w4-ms-signers (mapv :pk (subvec seats 1 3)) :signer-revocations [(:pk revoked-seat)] :gated-paths [main-path] :lkg-targets {main-path [lkg-anchor]}}
           tiny-cfg (assoc tiny-base :config-cid (circle/vcs-gate-config-cid tiny-base))
           [s-tiny fx-tiny] (circle/gate-step s-rot {:type :gate/apply-config-update :generation 1 :repo repo :pointer-path "vcs/gate/config" :config tiny-cfg :receipt (sign-advance (subvec seats 1 4) {:repo repo :pointer-path "vcs/gate/config" :seq 3 :target-cid (:config-cid tiny-cfg) :config-cid (:config-cid rotated-cfg) :receipt-id "cfg-tiny" :simulation? false})})
           [s-rev-sig fx-rev-sig] (circle/gate-step s-rot {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :receipt (sign-rollback [revoked-seat (nth seats 1)] {:repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :config-cid (:config-cid rotated-cfg) :receipt-id "rb-rev" :simulation? false})})]
@@ -347,7 +347,7 @@
       (is (= [:accept-pointer-move 1 (:ratified-targets s3) :rollback-cap-exceeded :unratified-rollback-target]
              [(:kind (first fx-ung)) (:consecutive-unratified-rollbacks s-ung) (:ratified-targets s-ung) (:code (first fx-cap)) (:code (first fx-ung-rb))]))
       (is (= :accept-config-update (:kind (first fx-rot))))
-      (is (contains? (:revoked-signers s-rot) (:pk revoked-seat)))
+      (is (contains? (:signer-revocations s-rot) (:pk revoked-seat)))
       (is (= [:stage2-target-cid-mismatch :revoked-signer-reactivation-rejected :invalid-gate-config :insufficient-w4ms-quorum]
              (mapv #(:code (first %)) [fx-forged fx-react fx-tiny fx-rev-sig])))
       (is (every? diagnose-conserved? [s4 s5 s-forged s-react s-tiny s-rev-sig])))))

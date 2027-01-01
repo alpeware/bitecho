@@ -196,8 +196,6 @@
           record/strip-read-index
           (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
-                  (contains? state :grant-revocations)
-                  (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
                   true
                   (assoc :revocations (grant/hydrate-revocations state)))
           (dissoc :event-history :broadcast-seen :read-index-ops :storage-read-cache :kernel)))))
@@ -219,9 +217,7 @@
                      :else nil)
           sub-set (when (contains? state :subscribed-subnets)
                     (into #{} (remove str/blank? (map str (or (:subscribed-subnets state) #{})))))
-          hydrated (cond-> (assoc state
-                                  :revocations (grant/hydrate-revocations state)
-                                  :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
+          hydrated (cond-> (assoc state :revocations (grant/hydrate-revocations state))
                      (some? direct-inbox) (assoc :inbox direct-inbox)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
                      (some? sub-set) (assoc :subscribed-subnets sub-set))]
@@ -278,18 +274,6 @@
      (if-let [rw (:reusable-writer opts)]
        (fressian/encode-wire cleaned :reusable-writer rw)
        (fressian/encode-wire cleaned)))))
-
-(defn legacy-v0238-state?
-  "Returns true if `state` is a decoded v0.23.8 state map containing legacy split pointer/blob
-   stores without unified `:record-table` / `:pointers` projection (`BIP-005` / `F-U5`)."
-  [state]
-  (and (map? state)
-       (nil? (:record-table state))
-       (nil? (:pointers state))
-       (boolean (or (seq (:artifact-pointers state))
-                    (seq (:storage-pointers state))
-                    (seq (:capabilities state))
-                    (seq (get-in state [:governance :pointers]))))))
 
 (defn migrate-light-state
   "Idempotently migrates a light-node state map so that all legacy domain pointer/blob maps
@@ -511,8 +495,6 @@
             :dac nil
             :dac-spend nil
             :revocations (grant/init-revocation-store)
-            :revoked-dacs #{}
-            :grant-revocations {:by-grant-id {} :revoked-ids #{}}
             :directory-cache {}
             :sessions {}
             :pending-offers {}

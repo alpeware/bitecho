@@ -334,7 +334,7 @@
                                (true? (:ok? sp))
                                (empty? fx')
                                (<= live-vc-count 1)
-                               (= 0 (long (or (:validator-credit sp) 0)))
+                               (= 0 (schema/long0 (:validator-credit sp)))
                                (>= (* 10000 b-amt) (* 2500 d)))])))
                    [sh6 0 0 true]
                    (map-indexed vector vc-steps))

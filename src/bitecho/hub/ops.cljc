@@ -56,7 +56,7 @@
    (compute-unacked-aged-count state now-ms (or (:unacked-age-threshold-ms state)
                                                 default-unacked-age-threshold-ms)))
   ([state now-ms threshold-ms]
-   (let [now (long (or now-ms 0))
+   (let [now (schema/long0 now-ms)
          thresh (max 1 (long (or threshold-ms default-unacked-age-threshold-ms)))]
      (if-not (pos? now)
        0
@@ -140,7 +140,7 @@
              (or (nil? ev-bseq) (< (long ev-bseq) (long min-bseq))))
         :min-broadcast-seq-filter
 
-        (and (some? after-ts) (<= (long (or ev-ts 0)) (long after-ts)))
+        (and (some? after-ts) (<= (schema/long0 ev-ts) (long after-ts)))
         :after-ts-filter
 
         :else nil))))
@@ -153,7 +153,7 @@
 (defn- kw-map->snake-str-map
   [m]
   (reduce-kv (fn [acc k v]
-               (assoc acc (str/replace (name k) "-" "_") (long (or v 0))))
+               (assoc acc (str/replace (name k) "-" "_") (schema/long0 v)))
              {}
              (or m {})))
 
@@ -169,7 +169,7 @@
          kdiag (or (:kernel-diagnostics runtime-ctx)
                    (when root-in? (:diagnostics state))
                    {:dropped 0 :causes {} :info {}})
-         k-dropped (long (or (:dropped kdiag) 0))
+         k-dropped (schema/long0 (:dropped kdiag))
          state light-st
          inbox-items (or (:inbox state) [])
          inbox-direct (count (filter (fn [m] (= (or (:type m) (get m "type")) :direct)) inbox-items))
@@ -190,8 +190,8 @@
          ring-buf (vec (or (:ring-buffer dt) []))
          eff-now (long (or now-ms (:now-ms state) 0))
          unacked-aged (compute-unacked-aged-count state eff-now)
-         delivery-telemetry-resp {"sent" (long (or (:sent dt) 0))
-                                  "acked" (long (or (:acked dt) 0))
+         delivery-telemetry-resp {"sent" (schema/long0 (:sent dt))
+                                  "acked" (schema/long0 (:acked dt))
                                   "unacked_aged" unacked-aged
                                   "unacked_age_threshold_ms" (long (or (:unacked-age-threshold-ms state) default-unacked-age-threshold-ms))
                                   "evicted_by_reason" (m-dt :evicted-by-reason)
@@ -241,7 +241,7 @@
                               "faucet_spend_dacs" (->> (vals (:faucet-spend-dacs state {}))
                                                        (sort-by #(str (:dac-id %)))
                                                        (mapv (fn [d]
-                                                               (into {"dac_id" (:dac-id d) "drawn" (long (or (:drawn d) 0))}
+                                                               (into {"dac_id" (:dac-id d) "drawn" (schema/long0 (:drawn d))}
                                                                      (keep (fn [[k v]] (when (some? v) [k v])))
                                                                      [["vault_id" (:vault-id d)]
                                                                       ["cap" (:cap d)]
@@ -249,7 +249,7 @@
                                                                       ["network_uri" (:network-uri d)]
                                                                       ["faucet_url" (:faucet-url d)]]))))
                               "revoked_dacs_count" (count (get-in (grant/hydrate-revocations state) [:grants :ids]))
-                              "grant_revocations_count" (count (get-in state [:grant-revocations :revoked-ids]))
+                              "grant_revocations_count" (count (grant/revocation-ids-for state :grants))
                               "directory_cache_count" (count (:directory-cache state {}))
                               "escrows_count" (count (:escrows state {}))
                               "accounting" {"scope" "local-non-consensus"
@@ -259,7 +259,7 @@
                               "p2p_legs" (p2p-ring/project-p2p-legs state eff-rctx)
                               "subnet_keybox_status" (p2p-ring/project-subnet-keybox-status state eff-rctx)
                               "wire_protocol" wire-proto
-                              "envelope_v2" (let [cd #(long (or (get combined-diags %) 0))]
+                              "envelope_v2" (let [cd #(schema/long0 (get combined-diags %))]
                                               {"env2_tx_count" (cd :env2-tx-count)
                                                "env2_rx_count" (cd :env2-rx-count)
                                                "env2_rejected_count" (cd :env2-rejected-count)
@@ -326,7 +326,7 @@
                   raw-q)
           [raw-q []])
         st-counted (reduce (fn [s r] (hub-msg/record-suppression s r 1)) state drop-reasons)
-        cursor (long (or (:event-ack-cursor st-counted) 0))]
+        cursor (schema/long0 (:event-ack-cursor st-counted))]
     (if peek?
       (common/hub-ok st-counted {"ok" true "events" eligible-evs "cursor" cursor "peek" true})
       (if (seq eligible-evs)
@@ -844,7 +844,7 @@
                                   {"snapshot_cid" (:snapshot-cid s)
                                    "epoch_finalized" (:epoch-finalized s)
                                    "witness_epoch" (:witness-epoch s)
-                                   "unsealed_bytes" (long (or (:unsealed-bytes s) 0))
+                                   "unsealed_bytes" (schema/long0 (:unsealed-bytes s))
                                    "digest" (datalog-val->json (:digest s))})
                                 (:snapshots rec))]
                 (common/hub-ok (:state hydrated)
@@ -855,7 +855,7 @@
                                 "key_epoch" ep
                                 "count" (count snaps)
                                 "indexed_telemetry_count" (:indexed-count hydrated)
-                                "total_unsealed_bytes" (long (or (:total-unsealed-bytes rec) 0))
+                                "total_unsealed_bytes" (schema/long0 (:total-unsealed-bytes rec))
                                 "snapshots" snaps})))))))))
 
 ;; =============================================================================
@@ -928,7 +928,7 @@
                  files-count total-bytes min-remote-seq now-ms]}
    crypto-mode default-sub]
   (let [op-name (case op :vcs/import "import" :vcs/apply "apply" (name op))
-        burn-amt (long (max 0 (long (or (:burn parsed) 0))))
+        burn-amt (long (max 0 (schema/long0 (:burn parsed))))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (vcs-fail-response state (or (:error burn-chk) :insufficient-spendable-balance)
@@ -947,12 +947,12 @@
             base-intent {:op op :op-name op-name :subnet subnet :tree tree :tree-cid tree-cid
                          :tree-blob tree-blob :file-blobs file-blobs :upload-blobs ordered-blobs
                          :base-tree-cid base-tree-cid :files-count (long (or files-count (count (:entries tree))))
-                         :total-bytes (long (or total-bytes 0)) :burn burn-amt :local-only? local-only?
+                         :total-bytes (schema/long0 total-bytes) :burn burn-amt :local-only? local-only?
                          :envelopes []}]
         (if-not (schema/non-blank-str? ptr-path)
           {:ok? true :state state :write-intent base-intent}
           (let [local-prev-seq (core-record/state-min-seq state subnet ptr-path)
-                prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
+                prev-seq (max local-prev-seq (schema/long0 min-remote-seq))
                 seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
             (cond
               (<= seq-num prev-seq)
@@ -1028,9 +1028,9 @@
                       (core-record/apply-pointer-record next-state pointer {:strict-delta? false}))
             next-state (if ptr-res (:state ptr-res) next-state)
             next-state (cond-> next-state
-                         (and commit-ptr? (pos? (long (or burn 0))))
+                         (and commit-ptr? (pos? (schema/long0 burn)))
                          (update-in [:local-accounting :burned-ech] (fnil + 0) (long burn))
-                         (and commit-ptr? (pos? (long (or burn 0))) (some? (get-in next-state [:account :spendable])))
+                         (and commit-ptr? (pos? (schema/long0 burn)) (some? (get-in next-state [:account :spendable])))
                          (update-in [:account :spendable] #(max 0 (- (long %) (long burn)))))
             cache-effs (into (mapv (fn [b]
                                      {:fx/type :fx/cas :op :put :tier :hot
@@ -1056,7 +1056,7 @@
                    (assoc "path" path)
                    commit-ptr?
                    (assoc "seq" ptr-seq
-                          "burn" (long (or burn 0))))]
+                          "burn" (schema/long0 burn)))]
         (assoc (common/fx-res
                 next-state
                 {:reply resp
@@ -1264,7 +1264,7 @@
   (peer-rpc/sanitize-repl-snapshot
    {:status {:pubkey (:pubkey state)
              :finalized-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
-             :epoch (long (or (:epoch state) 0))
+             :epoch (schema/long0 (:epoch state))
              :sessions (count (:sessions state))
              :subnets (vec (sort (or (:subscribed-subnets state) (keys (:subnets state)) [])))}
     :peers (into {}
@@ -1305,7 +1305,7 @@
      (if-not (and (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn))
        {:state state :events [] :expired-ids []}
        (let [corr0 (ensure-fn state)
-             now-l (long (or now-ms 0))]
+             now-l (schema/long0 now-ms)]
          (if (empty? (:pending corr0))
            {:state state :events [] :expired-ids []}
            (let [[corr1 fx] (transition-fn corr0 {:type :call/tick :now-ms now-l})
@@ -1387,7 +1387,7 @@
          now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)
                           (common/parse-long-safe (:now-ms state) nil)
                           0))
-         next-seq (inc (long (or (:peer-rpc-req-seq state) 0)))
+         next-seq (inc (schema/long0 (:peer-rpc-req-seq state)))
          req-id (or (when-let [r (gv "req_id" :req-id)]
                       (when (schema/non-blank-str? r) (str/trim r)))
                     (str "rpc-" next-seq "-" now-ms))]
@@ -1684,21 +1684,19 @@
      (cond
        (= ftype :peer-rpc-req)
        (let [verified-subnets (verified-member-subnets-for-peer state sender)
-             rev-store (grant/hydrate-revocations state)
              opt-st #(or (% opts) (% state))
              [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server
                            (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
                            (merge (select-keys frame [:req-id :op :expr :payload :dac :app-origin :capability-scope])
                                   {:type :admit-req :authenticated-sender sender :inner-sender (:sender frame)
                                    :grant (or (:grant frame) (:grant-v1 frame))
-                                   :revoked-dac-ids (get-in rev-store [:grants :ids])
+                                   :revocation-ids (into (grant/revocation-ids-for state :all)
+                                                         (grant/revocation-ids-for opts :all))
                                    :member-subnets verified-subnets
                                    :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                                    :req-epoch (when (integer? (:epoch frame)) (long (:epoch frame)))
                                    :now-ms now-ms :req-ts-ms req-ts-ms
                                    :rotation-registry (opt-st :rotation-registry)
-                                   :revoked-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
-                                                                  (get-in rev-store [:principals :ids]) (get-in rev-store [:grants :ids])))
                                    :trust-anchors (or (:trust-anchors opts) (opt-st :trusted-dac-anchors))
                                    :network-uri (or (opt-st :network-uri) (get-in state [:bootstrap :network-uri]) (:subnet-id state) "devnet.bitecho.org")
                                    :genesis-cid (or (:genesis-cid opts) (:network-genesis-cid state))

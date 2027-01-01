@@ -12,6 +12,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 static SCI/Edamame/puzzle dependencies (Rule 2 & SCI-SPLIT).
    - All failures return canonical `{:fx/type :fx/diagnose :code ... :severity :error}` effects (Rule 5)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -480,7 +481,34 @@
 
 (defn- normalize-revoked-set
   [opts]
-  (into #{} (keep schema/normalize-hex) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{})))
+  (let [raw-r (:revocations opts)
+        from-store (cond
+                     (set? raw-r) raw-r
+                     (map? raw-r) (or (get-in raw-r [:grants :ids]) (:ids raw-r) #{})
+                     (coll? raw-r) raw-r
+                     :else #{})
+        explicit (into #{} (keep schema/normalize-hex) (concat (:revocation-ids opts) from-store))
+        rt (record/unified-record-table (or (:records opts) (:record-table opts) opts))]
+    (if-not rt
+      explicit
+      (reduce-kv
+       (fn [acc [_ path] rec]
+         (if (and (map? rec) (nil? (:target rec)) (str/starts-with? (str path) "grant/"))
+           (let [segs (str/split (str path) #"/")
+                 raw-ptr (:raw-pointer rec)
+                 dom (or (:revocation/domain raw-ptr)
+                         (case (second segs)
+                           "principal" :principals
+                           "deploy-authority" :deploy-authorities
+                           "lease" :leases
+                           :grants))
+                 rid (or (:revocation/id raw-ptr) (last segs))]
+             (if (and (= :grants dom) (string? rid) (not (str/blank? rid)))
+               (conj acc (or (schema/normalize-hex rid) (str/lower-case rid)))
+               acc))
+           acc))
+       explicit
+       (:records rt)))))
 
 (defn- normalize-trust-anchor-aliases
   [opts]
@@ -861,7 +889,7 @@
         sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) scopes))))]
     (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|"
          (long issued-epoch) "|" (long expires-epoch) "|"
-         (long (or max-spend-per-epoch 0)) "|" (str/join "," sorted-scopes))))
+         (schema/long0 max-spend-per-epoch) "|" (str/join "," sorted-scopes))))
 
 (defn- valid-dac-v1-hex?
   [s]
@@ -873,7 +901,7 @@
    `\"bitecho-dac-v1|...\"` SHA-256 `dac_id` + Ed25519 signature verification with
    `dac-v1->grant` + `authorized?`, preserving exact legacy error strings & return map shape."
   ([dac] (verify-dac-v1 dac {}))
-  ([dac {:keys [expected-agent-pubkey trust-anchors current-epoch revoked-dac-ids
+  ([dac {:keys [expected-agent-pubkey trust-anchors current-epoch revocation-ids revocations records record-table
                 required-scope disallow-never-expires? rotation-registry]}]
    (let [err (fn ([e] {:ok? false :valid? false :error e})
                ([e eid] {:ok? false :valid? false :error e :expected_dac_id eid}))]
@@ -932,7 +960,9 @@
                                           :ops req-ops}
                                 :policy (cond-> {:current-epoch (or current-epoch iss-ep)
                                                  :disallow-never-expires? (boolean disallow-never-expires?)
-                                                 :revoked-ids revoked-dac-ids :rotation-registry rotation-registry}
+                                                 :revocation-ids revocation-ids :revocations revocations
+                                                 :records records :record-table record-table
+                                                 :rotation-registry rotation-registry}
                                           (some? trust-anchors) (assoc :trust-anchors trust-anchors))}))]
                (cond
                  (or (neg? exp-ep) (and (pos? exp-ep) (< exp-ep iss-ep))) (err "dac-expired")
@@ -1098,7 +1128,7 @@
          (fail-grant :grant-revocation-missing-subnet)
 
          (not (nonneg-int? rev-ep))
-         (fail-grant :grant-revocation-invalid-epoch nil {:revoked-at-epoch rev-ep})
+         (fail-grant :grant-revocation-invalid-epoch nil {:grant/revoked-at-epoch rev-ep})
 
          (not (contains? valid-revocation-reasons reason))
          (fail-grant :grant-revocation-invalid-reason nil {:reason reason})
@@ -1190,7 +1220,7 @@
            (exact> rev-ep (exact+ fin-ep max-skew))
            (fail-grant :grant-revocation-future-epoch
                        nil
-                       {:revoked-at-epoch rev-ep :finalized-epoch fin-ep :max-skew max-skew})
+                       {:grant/revoked-at-epoch rev-ep :finalized-epoch fin-ep :max-skew max-skew})
 
            (or (and (string? (:network-uri opts)) (not= (:network-uri opts) (:grant/network-uri norm-rev)))
                (and (some? target) (not= (:grant/network-uri target) (:grant/network-uri norm-rev))))
@@ -1224,14 +1254,14 @@
                (fail-grant (or (:error p-res) :grant-revocation-signature-invalid) nil {:detail (:error p-res)})))))))))
 
 (defn apply-grant-revocation
-  "Monotonically folds a verified `:grant-revocation-v1` into `{:by-grant-id {} :revoked-ids #{}}`.
+  "Monotonically folds a verified `:grant-revocation-v1` into `{:by-grant-id {} :ids #{}}`.
    Exact duplicates are accepted idempotently; older epochs never overwrite newer revocations."
   ([rev-state rev] (apply-grant-revocation rev-state rev {}))
   ([rev-state rev opts]
    (let [v-res (verify-grant-revocation rev opts)]
      (if-not (:ok? v-res)
        v-res
-       (let [st (merge {:by-grant-id {} :revoked-ids #{}} rev-state)
+       (let [st (merge {:by-grant-id {} :ids #{}} rev-state)
              norm-rev (:revocation v-res)
              gid (:grant/id norm-rev)
              rid (:revocation-id v-res)
@@ -1242,7 +1272,7 @@
              diag (fn [code sev extra] [(merge {:fx/type :fx/diagnose :code code :reason code :severity sev :grant-id gid :epoch ep} extra)])]
          (cond
            (nil? existing)
-           (ok :revoked norm-rev (-> st (assoc-in [:by-grant-id gid] norm-rev) (update :revoked-ids (fnil conj #{}) gid)) [])
+           (ok :revoked norm-rev (-> st (assoc-in [:by-grant-id gid] norm-rev) (update :ids (fnil conj #{}) gid)) [])
 
            (= rid (revocation-id existing))
            (ok :duplicate existing st [])
@@ -1257,12 +1287,12 @@
            (ok :ignored-stale existing st (diag :grant-revocation-ignored-stale :info {:existing-epoch ex-ep}))))))))
 
 (defn hydrate-grant-revocations
-  "Purely hydrates a `:grant-revocations` map, deriving `:revoked-ids` from `:by-grant-id`
-   so persisted or legacy snapshots never drift on reload."
+  "Purely hydrates a grant revocation map, deriving `:ids` from `:by-grant-id`
+   so persisted snapshots never drift on reload."
   [rev-state]
   (let [raw (when (map? rev-state) (:by-grant-id rev-state))
         m (if (map? raw) raw {})]
-    {:by-grant-id m :revoked-ids (set (keys m))}))
+    {:by-grant-id m :ids (set (keys m))}))
 
 (defn replay-grant-revocations
   "Purely folds a sequence of `:grant-revocation-v1` records monotonically via
@@ -1444,10 +1474,46 @@
     (coll? xs) (reduce #(revoke-id %1 domain %2) store xs)
     :else store))
 
+(defn revocation-record-path
+  "BIP-081 W5 (CC-5.2): Canonical Record tombstone path for a revocation:
+   - `:grants` -> `\"grant/<issuer>/<grant-id>\"` (with `\"_\"` when issuer is omitted)
+   - `:principals` -> `\"grant/principal/<id>\"`
+   - `:deploy-authorities` -> `\"grant/deploy-authority/<id>\"`
+   - `:leases` -> `\"grant/lease/<id>\"`"
+  ([domain id] (revocation-record-path domain id nil))
+  ([domain id issuer]
+   (when-let [nid (normalize-rev-id domain id)]
+     (case domain
+       :grants (str "grant/" (or (when issuer (principal/canonical-principal-id issuer {:allow-v0? true}))
+                                 (when (schema/non-blank-str? issuer) (str/lower-case (str/trim issuer)))
+                                 "_") "/" nid)
+       :principals (str "grant/principal/" nid)
+       :deploy-authorities (str "grant/deploy-authority/" nid)
+       :leases (str "grant/lease/" nid)
+       nil))))
+
+(defn record-revocation-tombstone
+  "BIP-081 W5 (CC-5.2): Stores a revocation as a canonical `nil`-target Record tombstone
+   at `grant/<issuer>/<grant-id>` (or domain prefix) in the unified Record table via
+   `record/apply-revocation-tombstone`. Returns `{:ok? bool :state state' :table table' :path path :effects [...]}`."
+  ([state-or-table domain id] (record-revocation-tombstone state-or-table domain id {}))
+  ([state-or-table domain id opts]
+   (let [path (revocation-record-path domain id (or (:issuer opts) (get-in opts [:record :grant/issuer])))]
+     (if-not (and (revocation-domains domain) path)
+       (fail-grant :grant-revocation-malformed)
+       (record/apply-revocation-tombstone state-or-table (assoc opts :path path :domain domain :id (normalize-rev-id domain id)))))))
+
+(defn revocation-table-ids
+  "BIP-081 W5 (CC-5.2): Pure view over the unified Record table returning the set of
+   revoked IDs for `domain` from `nil`-target tombstones under the `\"grant/\"` prefix."
+  [state-or-table domain]
+  (into #{}
+        (keep (fn [[dom rid]] (when (= domain dom) (normalize-rev-id dom rid))))
+        (record/revocation-tombstone-entries state-or-table)))
+
 (defn hydrate-revocations
-  "Purely hydrates a canonical partitioned revocation store from canonical `:revocations`
-   and/or legacy persisted keys (`:grant-revocations`, `:revoked-dacs`, `:revoked-dac-ids`,
-   `:revoked-principals`, `:revoked-signers`, `:revoked-deploy-authorities`, `:revoked-leases`)."
+  "Purely hydrates a canonical partitioned revocation view from unified Record table tombstones
+   (`[:durable :records]` / `:record-table` under `grant/`) and `:revocations`."
   [state]
   (let [base (init-revocation-store)
         existing (when (map? state)
@@ -1459,32 +1525,70 @@
               base)]
     (if-not (map? state)
       st0
-      (let [gr (when (map? (:grant-revocations state)) (:grant-revocations state))]
-        (-> st0
-            (fold-rev-coll :grants (:by-grant-id gr))
-            (fold-rev-coll :grants (:revoked-ids gr))
-            (fold-rev-coll :grants (:revoked-dacs state))
-            (fold-rev-coll :grants (:revoked-dac-ids state))
-            (fold-rev-coll :principals (:revoked-principals state))
-            (fold-rev-coll :principals (:revoked-signers state))
-            (fold-rev-coll :deploy-authorities (:revoked-deploy-authorities state))
-            (fold-rev-coll :leases (:revoked-leases state)))))))
+      (let [st1 (reduce #(fold-rev-coll %1 %2 (revocation-table-ids state %2)) st0 revocation-domains)]
+        (cond-> st1
+          (map? (:revocations state)) (-> (fold-rev-coll :grants (:by-grant-id (:revocations state)))
+                                          (fold-rev-coll :grants (:ids (:revocations state))))
+          (coll? (:revocation-ids state)) (fold-rev-coll :grants (:revocation-ids state))
+          (coll? (:deploy-authority-revocations state)) (fold-rev-coll :deploy-authorities (:deploy-authority-revocations state))
+          (coll? (:signer-revocations state)) (fold-rev-coll :principals (:signer-revocations state))
+          (coll? (:lease-revocations state)) (fold-rev-coll :leases (:lease-revocations state)))))))
+
+(defn revocation-ids-for
+  "BIP-081 W5 (CC-5.2): Pure view returning the canonical set of revoked IDs in `domain`
+   (or union across all domains when `domain` is `:all`) from unified Record table tombstones
+   and `:revocations`."
+  [state-or-opts domain]
+  (cond
+    (set? state-or-opts) state-or-opts
+    (map? state-or-opts) (let [store (hydrate-revocations state-or-opts)]
+                           (into (set (:revocation-ids state-or-opts))
+                                 (mapcat #(get-in store [% :ids]))
+                                 (if (= :all domain) revocation-domains [domain])))
+    (coll? state-or-opts) (set state-or-opts)
+    :else #{}))
 
 (defn revoked?
-  "Purely checks whether `id` is revoked in `domain` of `store-or-state` (alias-aware for principals)."
+  "Purely checks whether `id` is revoked in `domain` of `store-or-state` (alias-aware for principals).
+   BIP-081 W5 (CC-5.2): Reads as a pure view over the unified Record table (`[:durable :records]` /
+   `:record-table`) tombstones under `grant/`, with compatibility fallback to `:revocations`."
   ([store-or-state domain id] (revoked? store-or-state domain id {}))
   ([store-or-state domain id {:keys [rotation-registry]}]
    (boolean
     (when (and (revocation-domains domain) (some? id) (map? store-or-state))
-      (let [store (cond
+      (let [rt-ids (revocation-table-ids store-or-state domain)
+            store (cond
                     (set? (get-in store-or-state [domain :ids])) store-or-state
                     (set? (get-in store-or-state [:revocations domain :ids])) (:revocations store-or-state)
+                    (seq rt-ids) nil
                     :else (hydrate-revocations store-or-state))
-            id-set (get-in store [domain :ids] #{})
+            id-set (into rt-ids (get-in store [domain :ids] #{}))
             nid (normalize-rev-id domain id)]
         (when (and (seq id-set) nid)
           (or (contains? id-set nid)
               (when (principal-alias-domains domain)
                 (or (some id-set (or (principal/identity-alias-set id rotation-registry) #{nid}))
                     (some #(principal/principal-equal? id % rotation-registry) id-set))))))))))
+
+(defn check-revocation-view
+  "BIP-081 W5 (CC-5.2, Lumen 1163): Pure fail-closed revocation check over the unified
+   Record table prefix view (`grant/`), enforcing `:max-revocation-staleness-epochs`
+   (default 64) BEFORE accepting a non-revoked verdict."
+  ([store-or-state domain id] (check-revocation-view store-or-state domain id {}))
+  ([store-or-state domain id {:keys [current-epoch revocation-sync-epoch max-revocation-staleness-epochs] :as opts}]
+   (let [max-stale (if (contains? opts :max-revocation-staleness-epochs)
+                     max-revocation-staleness-epochs
+                     default-max-revocation-staleness-epochs)]
+     (cond
+       (or (not (nonneg-int? current-epoch)) (not (nonneg-int? max-stale))
+           (and (some? revocation-sync-epoch) (not (nonneg-int? revocation-sync-epoch))))
+       (fail-grant :grant-missing-clock nil {:domain domain :id id})
+
+       (and (some? revocation-sync-epoch) (exact> (exact- current-epoch revocation-sync-epoch) max-stale))
+       (fail-grant :revocation-state-stale nil {:current-epoch current-epoch :sync-epoch revocation-sync-epoch :max-staleness max-stale})
+
+       (revoked? store-or-state domain id opts)
+       (fail-grant :grant-revoked nil {:domain domain :id id})
+
+       :else {:ok? true :revoked? false :effects []}))))
 

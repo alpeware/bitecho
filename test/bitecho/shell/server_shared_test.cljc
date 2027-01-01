@@ -1274,7 +1274,7 @@
                 :apply-event! (fn [_acs k ev] (vswap! events conj [k (:type ev) (:channel-id ev)]) {:node :agent1})
                 :replay-gossip! (fn [k] (vswap! replays conj k))})]
       ((:on-open cbs) {})
-      (is (= 0 (count @replays)))
+      (is (empty? @replays))
       ((:on-open cbs) {:channel-id 3})
       (is (= ["pk-auth"] @replays))
       ((:on-data-channel cbs) {:stream-id 5})
@@ -1347,7 +1347,7 @@
                  now-ms (gen/choose 0 2000000000000)]
                 (let [s (server-shared/next-monotonic-telemetry-seq prev-seq now-ms prev-on-chain)]
                   (and (> s prev-seq)
-                       (> s (long (or prev-on-chain 0)))
+                       (> s (schema/long0 prev-on-chain))
                        (>= s (quot now-ms 1000))))))
 
 (defspec ^{:doc "build-node-telemetry-runtime-summary preserves bounds: max >= p99 >= 0 and rounded slope."}
@@ -1961,7 +1961,7 @@
   (prop/for-all [path (gen/elements ["/app" "/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"])
                  q (gen/one-of [(gen/return nil) (gen/return "") (gen/return "tab=chat&v=1")])]
                 (let [r (server-shared/build-app-redirect-response path q)
-                      exp-loc (if (and (string? q) (not (str/blank? q))) (str "/app/?" q) "/app/")]
+                      exp-loc (if (schema/non-blank-str? q) (str "/app/?" q) "/app/")]
                   (and (map? r)
                        (= (if (= path "/app") 301 302) (:status r))
                        (= exp-loc (get-in r [:headers "Location"]))
@@ -2297,14 +2297,14 @@
         (ln-shared/apply-config-pointer-env2-override! sa ptr-empty))
       (is (= 1798044679 (:config-pointer-env2-seq @sa)))
       (is (nil? (:config-pointer-env2-override @sa)))
-      (is (= 0 (long (or (get-in @sa [:diagnostics :config-pointer-env2-stale-seq]) 0))))
+      (is (= 0 (schema/long0 (get-in @sa [:diagnostics :config-pointer-env2-stale-seq]))))
 
       ;; Flip pointer (higher :seq) + 3 steady-state 60s re-polls -> override active, 0 stale diagnostics
       (dotimes [_ 4]
         (ln-shared/apply-config-pointer-env2-override! sa ptr-on))
       (is (= 1798045000 (:config-pointer-env2-seq @sa)))
       (is (= {:envelope-v2-emit? true} (:config-pointer-env2-override @sa)))
-      (is (= 0 (long (or (get-in @sa [:diagnostics :config-pointer-env2-stale-seq]) 0))))
+      (is (= 0 (schema/long0 (get-in @sa [:diagnostics :config-pointer-env2-stale-seq]))))
 
       ;; Same :seq with DIFFERENT :domains (equivocation!) -> rejected & counted (+1)
       (ln-shared/apply-config-pointer-env2-override!
@@ -2357,7 +2357,7 @@
                                (and (= (:max-seq model) (:config-pointer-env2-seq final-st))
                                     (= (:ov model) (:config-pointer-env2-override final-st))
                                     (= (:stale model)
-                                       (long (or (get-in final-st [:diagnostics :config-pointer-env2-stale-seq]) 0)))))))]
+                                       (schema/long0 (get-in final-st [:diagnostics :config-pointer-env2-stale-seq])))))))]
       (is (:pass? res) (pr-str res)))))
 
 ;; =============================================================================
@@ -2422,7 +2422,7 @@
                                                      :registry-name :shell/p2p-peers
                                                      :state-atom st-atom}))))
                       expected-evictions (max 0 (- n-peers max-peers))
-                      actual-evictions (long (or (get-in @st-atom [:diagnostics :peer-registry-cap-evicted]) 0))
+                      actual-evictions (schema/long0 (get-in @st-atom [:diagnostics :peer-registry-cap-evicted]))
                       ;; execute-conn-effects!
                       closed-nodes (atom [])
                       diag-log (atom [])
@@ -4145,7 +4145,7 @@
           first-sha nil
           remaining events]
      (if (empty? remaining)
-       (let [base-bytes (long (or (get-in st [:runtime-baseline-ab :bytes]) 0))]
+       (let [base-bytes (schema/long0 (get-in st [:runtime-baseline-ab :bytes]))]
          (and (= exp-polls (long (get-in st [:poll-telemetry :poll-count] 0)))
               (= exp-verrs (long (:validator-event-error-count st 0)))
               (= seen-shutdown? (boolean (:shutting-down? st)))
@@ -4162,7 +4162,7 @@
                     (:sha256 ev)
                     first-sha)]
          (if (and (or (not seen-shutdown?) (true? (:shutting-down? st')))
-                  (<= (long (or (get-in st' [:runtime-baseline-ab :bytes]) 0)) 524288))
+                  (<= (schema/long0 (get-in st' [:runtime-baseline-ab :bytes])) 524288))
            (recur st' polls' verrs' shut' sha' (rest remaining))
            false))))))
 
@@ -4640,7 +4640,7 @@
         (ln-shared/handle-serve-line! {"cmd" "status"} ctx (make-io resp-box))
         (is (true? (get @resp-box "ok"))
             (str "ctl status must succeed without crashing; got: " @resp-box))
-        (is (= 0 (count @probe-calls))
+        (is (empty? @probe-calls)
             "local-only ctl status must not trigger an outbound relay cap probe"))
       (let [st-atom (atom base-state)
             resp-box (atom nil)
@@ -4932,9 +4932,9 @@
           [st-gossip fx-gossip] (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs)]
       (is (= 1 (get-in st-pinned [:diagnostics :env2-rejected-count])))
       (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-pinned)) "reason")))
-      (is (= 1 (long (or (get-in st-unp [:diagnostics :env2-rejected-count]) 0))))
+      (is (= 1 (schema/long0 (get-in st-unp [:diagnostics :env2-rejected-count]))))
       (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-unp)) "reason")))
-      (is (= 1 (long (or (get-in st-gossip [:diagnostics :env2-rejected-count]) 0))))
+      (is (= 1 (schema/long0 (get-in st-gossip [:diagnostics :env2-rejected-count]))))
       (is (= "env2-v1-wire-retired" (get (first (hub-common/fx-stdout-events fx-gossip)) "reason"))))))
 
 (deftest wave46-browser-policy-alignment-test
@@ -6883,7 +6883,7 @@
       (let [res (grant/verify-attenuation-chain g [] {:trust-anchors #{issuer}})]
         (is (true? (:ok? res)))))
 
-    (testing "pipeline/admit-call fails closed when ctx omits :trust-anchors even with valid self-signed grant"
+    (testing "env2-h/admit-call fails closed when ctx omits :trust-anchors even with valid self-signed grant"
       (let [st0 (pipeline/init-pipeline-state {:provider-principal test-ed-pub-hex
                                                :signing-configured? true
                                                :role :node})
@@ -6908,12 +6908,12 @@
                   :subnet "bitecho.org/dev"
                   :payload {:q [:find '?x]}
                   :grant g}
-            [_ fx] (pipeline/admit-call st1 call
-                                        {:require-grant? true
-                                         :grant-policy {:network-uri "devnet.bitecho.org"
-                                                        :genesis-cid test-genesis-cid
-                                                        :current-epoch 100}
-                                         :subnet "bitecho.org/dev"})]
+            [_ fx] (env2-h/admit-call st1 call
+                                      {:require-grant? true
+                                       :grant-policy {:network-uri "devnet.bitecho.org"
+                                                      :genesis-cid test-genesis-cid
+                                                      :current-epoch 100}
+                                       :subnet "bitecho.org/dev"})]
         (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :rpc-unauthorized (:code %))
                         (= :missing-trust-anchors (:detail %))) fx)
@@ -8051,7 +8051,7 @@
                    ;; bounty-create committed
                    (= :locked (:status (cell-shadow/get-bounty sm3 bid)))
                    ;; bounty-settle verified & committed
-                   (zero? (long (or (get-in sm4 [:diagnostics :non-proof-preserving-pqc-receipt]) 0)))
+                   (zero? (schema/long0 (get-in sm4 [:diagnostics :non-proof-preserving-pqc-receipt])))
                    (nil? (cell-shadow/get-bounty sm4 bid))
                    (> (get-in sm4 [:ledger b-pid :balance]) (get-in sm3 [:ledger b-pid :balance]))))))
 
@@ -8479,7 +8479,7 @@
                        (= hot-after-small (:hot-bytes store))
                        (every? #(some? (get-in store [:entries % :bytes])) small-cids)
                        (every? #(nil? (get-in store [:entries % :bytes])) large-cids)
-                       (every? #(pos? (long (or (get-in store [:entries % :size]) 0))) large-cids)
+                       (every? #(pos? (schema/long0 (get-in store [:entries % :size]))) large-cids)
                        (some? first-large-entry)
                        (= (count large-cids) (count cold-diags))
                        (= (count large-cids) (get-in store [:diagnostics :blob-stored-cold]))
@@ -9560,8 +9560,8 @@
           "850ms exceeds 200ms threshold and emits :ctl-latency-high")
       (is (pos? (get-in @st-atom [:diagnostics :ctl-latency-high] 0)))
       (is (map? lat) "bitecho.status/v1 surfaces live latency map")
-      (is (= 850 (long (or (get ctl-lat "last") 0))))
-      (is (>= (long (or (get ctl-lat "max") 0)) 850))
+      (is (= 850 (schema/long0 (get ctl-lat "last"))))
+      (is (>= (schema/long0 (get ctl-lat "max")) 850))
       (is (number? (get ctl-lat "p95")))
       (is (map? (get resp "storage")) "bitecho.status/v1 surfaces live storage map"))))
 

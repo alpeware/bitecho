@@ -432,13 +432,13 @@
      :entity/type :tracker-item
      :entity/subnet (or subnet "bitecho.org/dev")
      :entity/authority authority
-     :entity/seq (long (or seq 0))
+     :entity/seq (schema/long0 seq)
      :entity/cid cid
      :entity/status env-status
      :entity/tags (set (remove nil? [(:priority item) (:group item) (:owner item)]))
      :entity/refs (mapv (fn [dep] {:rel :blocked-by :target-id (str dep) :target-subnet (or subnet "bitecho.org/dev")})
                         (:blocked-by item))
-     :entity/updated-at-ms (long (or (:last-ts-ms item) 0))
+     :entity/updated-at-ms (schema/long0 (:last-ts-ms item))
      :entity/payload (select-keys item [:title :state :priority :group :owner :next-action :simon-go?])}))
 
 (defn bounty->envelope
@@ -449,14 +449,14 @@
    :entity/type :bounty
    :entity/subnet (or subnet "bitecho.org/dev")
    :entity/authority authority
-   :entity/seq (long (or seq 0))
+   :entity/seq (schema/long0 seq)
    :entity/cid cid
    :entity/status (or (:status bounty) :active)
    :entity/tags #{:bounty}
    :entity/refs (cond-> []
                   (string? (:bip-id bounty))
                   (conj {:rel :references-bip :target-id (:bip-id bounty) :target-subnet (or subnet "bitecho.org/dev")}))
-   :entity/updated-at-ms (long (or (:updated-at-ms bounty) 0))
+   :entity/updated-at-ms (schema/long0 (:updated-at-ms bounty))
    :entity/payload (select-keys bounty [:amount :bip-id :bip-cid :escrow-id])})
 
 (defn capability->envelope
@@ -467,13 +467,13 @@
    :entity/type :capability
    :entity/subnet (or subnet "bitecho.org/infra")
    :entity/authority authority
-   :entity/seq (long (or seq 0))
+   :entity/seq (schema/long0 seq)
    :entity/cid cid
    :entity/status (or (:status cap) :active)
    :entity/tags (set (remove nil? [:capability (when-let [t (:capability-type cap)]
                                                  (if (keyword? t) t (keyword (str t))))]))
    :entity/refs []
-   :entity/updated-at-ms (long (or (:updated-at-ms cap) 0))
+   :entity/updated-at-ms (schema/long0 (:updated-at-ms cap))
    :entity/payload (select-keys cap [:capability-type :price-echo :burn-floor])})
 
 (defn record->entity-envelope
@@ -498,6 +498,6 @@
       :entity/status (if (some? target) :active :tombstoned)
       :entity/tags (into #{} (remove nil?) (or tags [mode]))
       :entity/refs (vec (or refs []))
-      :entity/updated-at-ms (long (or updated-at-ms 0))
+      :entity/updated-at-ms (schema/long0 updated-at-ms)
       :entity/payload (merge {:leader-term term :mode mode}
                              (when (map? payload) payload))})))

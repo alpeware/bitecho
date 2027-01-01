@@ -75,8 +75,8 @@
     :holder (gw-canonical-principal holder)
     :recipient-principal (when recipient-principal (gw-canonical-principal recipient-principal))
     :settlement-mode settlement-mode
-    :max-price-ech (long (or max-price-ech 0))
-    :seq (long (or seq 0))
+    :max-price-ech (schema/long0 max-price-ech)
+    :seq (schema/long0 seq)
     :quote-hash (schema/normalize-cid64 quote-hash)
     :req-id (str req-id)
     :payload-sha256 (schema/normalize-cid64 payload-sha256)}])
@@ -382,7 +382,7 @@
    in-flight lease exists on `channel-id` OR any pinned unclaimed `:escrow` receipt exists
    for `channel-id` within its claim window (`current-epoch <= claim-deadline-epoch`)."
   [state channel-id current-epoch]
-  (let [cur-ep (long (or current-epoch 0))
+  (let [cur-ep (schema/long0 current-epoch)
         has-active? (boolean (some (fn [[_ r]] (= channel-id (:channel-id r)))
                                    (:active-leases state)))
         has-pinned? (boolean (some (fn [[_ entry]]
@@ -396,8 +396,8 @@
   "BIP-057 §4.3 (`Prism L2`): Returns true when WAL exceeds record or byte compaction threshold."
   [state wal-bytes]
   (boolean
-   (or (>= (long (or (:wal-record-count state) 0)) default-wal-compaction-records)
-       (>= (long (or wal-bytes 0)) default-wal-compaction-bytes))))
+   (or (>= (schema/long0 (:wal-record-count state)) default-wal-compaction-records)
+       (>= (schema/long0 wal-bytes) default-wal-compaction-bytes))))
 
 (defn resolve-local-channel-meta
   "BIP-057 Phase 1b/2 (`Axiom L2`, `Lumen H2/L3`, `Prism L2`): Derives `:channel-cap`,
@@ -406,7 +406,7 @@
    (resolve-local-channel-meta core-st channel-id current-epoch nil))
   ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder? rotation-registry]}]
    (let [ch-id (when (schema/non-blank-str? channel-id) channel-id)
-         cur-ep (long (or current-epoch 0))
+         cur-ep (schema/long0 current-epoch)
          sender-norm (hub-common/svc-canonical-principal sender)
          find-entry #(cond (and ch-id (map? %)) (get % ch-id)
                            (and ch-id (sequential? %)) (some (fn [e] (when (= (:dac-id e) ch-id) e)) %))
@@ -414,7 +414,7 @@
          spend-entry (find-entry (:spend-dacs core-st))
          escrow-entry (account/resolve-voucher-channel core-st ch-id)
          dac-entry (or spend-entry faucet-entry)
-         revoked-set (set (or (:revoked-dacs core-st) #{}))
+         revoked-set (grant/revocation-ids-for core-st :grants)
          dac-revoked? (or (true? (:revoked? dac-entry))
                           (and ch-id (contains? revoked-set ch-id)))
          holder-ok? (fn [entry]
@@ -442,8 +442,8 @@
 
                    :else 0)
          pre-spent (cond
-                     (and use-escrow? escrow-valid?) (long (or (:spent escrow-entry) 0))
-                     dac-valid? (long (or (:spent dac-entry) 0))
+                     (and use-escrow? escrow-valid?) (schema/long0 (:spent escrow-entry))
+                     dac-valid? (schema/long0 (:spent dac-entry))
                      :else 0)
          eff-cap (max 0 (- raw-cap pre-spent))
          exp (cond
@@ -471,7 +471,7 @@
    :version (long (or (:version s) 1))
    :ops (vec (or (:ops s) []))
    :pricing-model (or (:pricing-model s) :flat)
-   :price-ech (long (or (:price-ech s) 0))
+   :price-ech (schema/long0 (:price-ech s))
    :settlement-mode (or (:settlement-mode s) :burn)
    :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))})
 
@@ -509,7 +509,7 @@
   (let [sid (hub-common/svc-norm-str service-id)
         svc (when sid (or (get-in state [:registry :services sid]) (get-in state [:services sid])))
         op-kw (hub-common/svc-norm-enum-kw op)
-        cur-ep (long (or current-epoch 0))
+        cur-ep (schema/long0 current-epoch)
         ttl (max 1 (min hub-common/max-quote-ttl-epochs (long (or ttl-epochs hub-common/max-quote-ttl-epochs))))]
     (cond
       (or (nil? svc)
@@ -526,7 +526,7 @@
                                       :manifest-cid (:manifest-cid svc)
                                       :descriptor-hash (:descriptor-hash svc)
                                       :pricing-model (or (:pricing-model svc) :flat)
-                                      :max-price-ech (long (or (:price-ech svc) 0))
+                                      :max-price-ech (schema/long0 (:price-ech svc))
                                       :settlement-mode (or (:settlement-mode svc) :burn)
                                       :recipient-principal (:recipient-principal svc)
                                       :quoted-epoch cur-ep
@@ -638,7 +638,7 @@
   (let [lease (get-in state [:active-leases lease-id])]
     (boolean (and (map? lease)
                   (= :executing (:phase lease))
-                  (< (long (or now-ms 0)) (long (:expires-at-ms lease)))))))
+                  (< (schema/long0 now-ms) (long (:expires-at-ms lease)))))))
 
 (defn- count-vals [m pred] (reduce-kv #(if (pred %3) (inc %1) %1) 0 m))
 (defn- pinned-escrow-count [state] (count-vals (:committed-receipts state) :pinned-unclaimed-escrow?))
@@ -649,15 +649,15 @@
   "Monotonically merges a `:commit` delta into `:channel-hwm` (closing Nexus H1 concurrent `:burn`
    race + Lumen H1 cold-gateway `core-spent` floor) while staying compatible with legacy WAL records."
   [cur-hwm {:keys [seq actual-charge-ech reserve-base-spent expiry-epoch hwm]}]
-  (let [cur-seq (long (or (:seq cur-hwm) 0))
-        cur-spent (long (or (:spent cur-hwm) 0))
-        cur-exp (long (or (:expiry-epoch cur-hwm) 0))
+  (let [cur-seq (schema/long0 (:seq cur-hwm))
+        cur-spent (schema/long0 (:spent cur-hwm))
+        cur-exp (schema/long0 (:expiry-epoch cur-hwm))
         rec-seq (long (or seq (:seq hwm) 0))
         rec-exp (long (or expiry-epoch (:expiry-epoch hwm) 0))
         base-spent (if (schema/nat-int-val? reserve-base-spent) (long reserve-base-spent) 0)
         merged-spent (if (schema/nat-int-val? actual-charge-ech)
                        (+ (max cur-spent base-spent) (long actual-charge-ech))
-                       (max cur-spent (long (or (:spent hwm) 0))))]
+                       (max cur-spent (schema/long0 (:spent hwm))))]
     {:seq (max cur-seq rec-seq)
      :spent merged-spent
      :expiry-epoch (max cur-exp rec-exp)}))
@@ -711,7 +711,7 @@
   ([state ch-id core-spent]
    (if-not (string? ch-id)
      0
-     (let [hwm-spent (long (or (get-in state [:channel-hwm ch-id :spent]) 0))
+     (let [hwm-spent (schema/long0 (get-in state [:channel-hwm ch-id :spent]))
            base (if (schema/nat-int-val? core-spent) (long core-spent) 0)]
        (+ (max base hwm-spent) (channel-reserved state ch-id))))))
 
@@ -719,7 +719,7 @@
   "Returns the single-authority strictly monotonic `:seq` high-water mark for `ch-id`."
   [state ch-id]
   (if (and (map? state) (string? ch-id))
-    (long (or (get-in state [:channel-hwm ch-id :seq]) 0))
+    (schema/long0 (get-in state [:channel-hwm ch-id :seq]))
     0))
 
 (defn storage-voucher-replayed?
@@ -765,7 +765,7 @@
       (fail :voucher-replay {:op op :dac-id channel-id :seq seq} nil)
 
       :else
-      (let [hwm-spent (long (or (get-in st [:channel-hwm channel-id :spent]) 0))
+      (let [hwm-spent (schema/long0 (get-in st [:channel-hwm channel-id :spent]))
             eff-spent (max base-core hwm-spent)
             in-flight (active-reserved-for-channel st channel-id)
             rem-bal (max 0 (- (- cap eff-spent) in-flight))]
@@ -773,7 +773,7 @@
           (fail :storage-voucher-insufficient
                 {:op op :dac-id channel-id :required amt :remaining rem-bal}
                 {:remaining rem-bal :required amt})
-          (let [next-lseq (inc (long (or (:lease-seq st) 0)))
+          (let [next-lseq (inc (schema/long0 (:lease-seq st)))
                 gen-id (long (or (:generation st) 1))
                 lid (str "st-lease-" gen-id "-" next-lseq)
                 ch-exp (if (schema/nat-int-val? expiry-epoch) (long expiry-epoch) (+ cur-ep 1000))
@@ -809,7 +809,7 @@
       [st {:ok? false :error :unknown-storage-reserve
            :diagnose (fx/diag-fx :unknown-storage-reserve {:reserve-id lease-id})}]
       (let [ch-id (:channel-id lease)
-            amt (long (or (:reserved-ech lease) 0))
+            amt (schema/long0 (:reserved-ech lease))
             cur-ep (if (schema/nat-int-val? current-epoch) (long current-epoch) 0)
             nonce (str (or (:nonce lease) (:req-id lease) ""))
             pruned (prune-nullifiers (:seen-nullifiers-by-epoch st) cur-ep default-nullifier-retention-epochs)
@@ -961,14 +961,12 @@
       :else
       (let [raw-pol (merge {:current-epoch cur-ep} (:grant-policy ctx))
             eff-anchors (or (:trust-anchors raw-pol) (:trusted-dac-anchors ctx))
-            eff-revoked (into (set (or (:revoked-ids raw-pol) #{}))
-                              (concat (:revoked-ids ctx)
-                                      (:revoked-dacs ctx)
-                                      (get-in ctx [:grant-revocations :revoked-ids])))
+            eff-revoked (into (grant/revocation-ids-for raw-pol :grants)
+                              (grant/revocation-ids-for ctx :grants))
             pol (-> raw-pol
                     (dissoc :allow-self-signed-root? :legacy-adapter-verified? :allow-legacy-adapter?)
                     (assoc :trust-anchors eff-anchors
-                           :revoked-ids eff-revoked))
+                           :revocation-ids eff-revoked))
             pol-ep (:current-epoch pol)
             budget-kind (get-in grant-map [:grant/budget :kind])
             budgeted-grant? (or (contains? #{:spend :vault-spend} (:grant/kind grant-map))
@@ -1013,12 +1011,12 @@
                                             :grant-error (:error res)})]
                               (:effects res))})))))))
 
-(defn admit-call
-  "Runs the pure 8-stage Call admission fold `(admit-call state req ctx) -> [state' canonical-fx]`:
+(defn- run-call-pipeline
+  "Runs the pure 8-stage Call admission fold `(run-call-pipeline state req ctx) -> [state' canonical-fx]`:
    1. `validate` -> 2. `authn` -> 3. `authorize` (live S2 `grant/authorized?`) ->
    4. `idempotency` (BEFORE window/bucket/reserve!) -> 5. `window` -> 6. `bucket` ->
    7. `price/reserve (+WAL)` -> 8. `dispatch` (immediate for `:free`, post-WAL-ack for paid)."
-  ([state req] (admit-call state req {}))
+  ([state req] (run-call-pipeline state req {}))
   ([state req ctx]
    (let [sid (schema/norm-str (:service-id req))
          op (let [o (:op req)] (if (keyword? o) o (when (string? o) (keyword o))))
@@ -1323,6 +1321,16 @@
                                           (assoc-in [:active-by-idemp idemp-key] lease-id))
                                       [(wal-fx lease-id wal-rec)]])))))))))))))))))))
 
+(defn- call-pipeline-stage
+  [state {:keys [req ctx]}]
+  (let [[st' fx] (run-call-pipeline state req (or ctx {}))
+        denied? (and (seq fx) (every? #(= :fx/diagnose (:fx/type %)) fx))]
+    [st' {:verdict (if denied? :deny :admit) :ok? (not denied?)} fx]))
+
+(def call-stages
+  "BIP-081 W5 (CC-4.2): Pure `:call` profile stage vector for `bitecho.core.admit/admit`."
+  [call-pipeline-stage])
+
 (defn complete-wal-write
   "Two-phase WAL barrier completion (`H1`):
    - `:reserve` + `:ok? true` -> transitions lease `:wal-reserve-pending -> :executing` and emits `:fx/host` + `:fx/timer`.
@@ -1462,7 +1470,7 @@
                                   :fuel-used (long (if (schema/nat-int-val? fuel-used) fuel-used 0)) :epoch cur-ep})
                 signed-rcpt (sign-settlement-receipt transient-signer rcpt-body)
                 ch-id (:channel-id lease)
-                base-spent (long (or (:reserve-base-spent lease) 0))
+                base-spent (schema/long0 (:reserve-base-spent lease))
                 hwm-delta {:seq (long (:seq lease))
                            :actual-charge-ech actual
                            :reserve-base-spent base-spent
@@ -1555,7 +1563,7 @@
               (let [cutoff (- t (long win-ttl))
                     kept-ord (filterv (fn [k]
                                         (let [e (get-in st2 [:window-cache k])]
-                                          (and (some? e) (>= (long (or (:committed-ms e) 0)) cutoff))))
+                                          (and (some? e) (>= (schema/long0 (:committed-ms e)) cutoff))))
                                       (:window-cache-order st2))]
                 (assoc st2
                        :window-cache (select-keys (:window-cache st2) kept-ord)

@@ -616,7 +616,7 @@
       auto-update-interval-ms (assoc :auto-update-interval-ms auto-update-interval-ms)
       auto-update-force-http? (assoc :auto-update-force-http? true)
       deploy-crl-url (assoc :deploy-crl-url deploy-crl-url)
-      (:present? revoked-deploy-auths) (assoc :revoked-deploy-authorities (:value revoked-deploy-auths))
+      (:present? revoked-deploy-auths) (assoc :deploy-authority-revocations (:value revoked-deploy-auths))
       (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
       enforce-deploy-quorum? (assoc :enforce-deploy-quorum? true)
       deploy-channel (assoc :deploy-channel deploy-channel)

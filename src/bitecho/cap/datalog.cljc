@@ -206,8 +206,8 @@
          (if-not (:ok? acc)
            (reduced acc)
            (let [res (principal/verify-validator-set-descriptor desc (or root-ctx {}))
-                 ep-eff (when (:ok? res) (long (or (:epoch-effective res) 0)))
-                 prev-eff (long (or (:last-effective acc) 0))]
+                 ep-eff (when (:ok? res) (schema/long0 (:epoch-effective res)))
+                 prev-eff (schema/long0 (:last-effective acc))]
              (cond
                (not (:ok? res))
                {:ok? false :error :chain-state-quorum-epoch-missing :detail (or (:error res) (:code res))}
@@ -264,7 +264,7 @@
    :effects [(merge {:fx/type :fx/diagnose
                      :code code
                      :phase phase
-                     :generation (long (or generation 0))
+                     :generation (schema/long0 generation)
                      :last-error code
                      :dropped 1}
                     detail)]})
@@ -475,7 +475,7 @@
                             interval-epochs (long (or (:witness-anchor-interval-epochs eff-limits) 64))
                             max-stale (long (:max-checkpoint-staleness-epochs eff-limits))
                             max-future (long (:max-future-drift-epochs eff-limits))
-                            floor-ep (long (or (:pointer-floor floors) 0))
+                            floor-ep (schema/long0 (:pointer-floor floors))
                             max-skew (long (:max-advisory-clock-skew-ms eff-limits))
                             proof-check
                             (reduce-kv
@@ -528,10 +528,10 @@
                                        ptr-path (str (:pointer/path ptr))
                                        ptr-key [subnet-id ptr-path]
                                        prev-head (get-in acc [:floors :known-head-floors ptr-key])
-                                       cur-term (long (or (:pointer/leader-term ptr) 0))
-                                       cur-seq (long (or (:pointer/seq ptr) 0))
-                                       prev-term (long (or (:leader-term prev-head) 0))
-                                       prev-seq (long (or (:seq prev-head) 0))
+                                       cur-term (schema/long0 (:pointer/leader-term ptr))
+                                       cur-seq (schema/long0 (:pointer/seq ptr))
+                                       prev-term (schema/long0 (:leader-term prev-head))
+                                       prev-seq (schema/long0 (:seq prev-head))
                                        prev-cid (schema/normalize-hex (:pointer-cid prev-head))
                                        in-cid (schema/normalize-hex (or (:pointer/cid ptr) ptr-target (str source-cid)))
                                        src-key (schema/normalize-hex (str source-cid))
@@ -731,10 +731,10 @@
   ([fuel-used] (datalog-scan-ech-cost fuel-used nil))
   ([fuel-used {:keys [free-public-tuples ech-base-paid ech-per-tuple]
                :or {free-public-tuples 256 ech-base-paid 1 ech-per-tuple 1}}]
-   (let [used (max 0 (long (or fuel-used 0)))
+   (let [used (max 0 (schema/long0 fuel-used))
          free (max 0 (long (if (some? free-public-tuples) free-public-tuples 256)))
-         base (max 0 (long (or ech-base-paid 0)))
-         per (max 0 (long (or ech-per-tuple 0)))]
+         base (max 0 (schema/long0 ech-base-paid))
+         per (max 0 (schema/long0 ech-per-tuple))]
      (cond
        (and (pos? free) (<= used free))
        0
@@ -855,8 +855,8 @@
         eff-now (long (or now-ms (:now-ms conn) 0))]
     (case type
       :start-session
-      (let [p-bytes (max 0 (long (or proof-bytes 0)))
-            u-bytes (max 0 (long (or unsealed-bytes 0)))
+      (let [p-bytes (max 0 (schema/long0 proof-bytes))
+            u-bytes (max 0 (schema/long0 unsealed-bytes))
             slots (long (get-in conn [:datalog :active-slots] 0))
             anon-slots (long (get-in conn [:datalog :anon-active-slots] 0))
             used-p (long (get-in conn [:datalog :used-proof-bytes] 0))
@@ -1009,7 +1009,7 @@
           (conn-diag conn :stale-datalog-worker-callback-ignored {:session-id session-id :event-generation generation})
           (let [pkey (:principal-key s)
                 cd-ms (long (or (:eval-timeout-cooldown-ms event) (:eval-timeout-cooldown-ms limits 15000)))
-                charged (long (or (:charged-ech event) 0))
+                charged (schema/long0 (:charged-ech event))
                 actual-fuel (:actual-fuel-used event)
                 c-rel (release-session conn session-id)
                 c-cd (if (and pkey (pos? cd-ms))
@@ -1154,14 +1154,14 @@
                         scan-out (loop [c cur0]
                                    (if (and t0-ms
                                             (> (- (long (now-ms-fn)) t0-ms) max-eval-ms))
-                                     {:ok? false :timed-out? true :fuel-used (long (or (:fuel-used c) 0)) :scanned (long (or (:scanned c) 0))}
+                                     {:ok? false :timed-out? true :fuel-used (schema/long0 (:fuel-used c)) :scanned (schema/long0 (:scanned c))}
                                      (let [[tag payload] (scan-step c)]
                                        (if (= :more tag) (recur payload) payload))))
                         timed-out? (or (true? on-eval-timeout?)
                                        (true? (:timed-out? scan-out))
                                        (and t0-ms
                                             (> (- (long (now-ms-fn)) t0-ms) max-eval-ms)))
-                        fuel-used (long (or (:fuel-used scan-out) 0))
+                        fuel-used (schema/long0 (:fuel-used scan-out))
                         scanned (long (or (:scanned scan-out) fuel-used))
                         cost (if (true? paid?)
                                (datalog-scan-ech-cost fuel-used ech-cost-opts)

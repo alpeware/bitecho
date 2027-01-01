@@ -84,7 +84,7 @@
    (fn [acc [p a] v]
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
-           amt (long (or v 0))]
+           amt (schema/long0 v)]
        (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
    {}
    (or m {})))
@@ -330,7 +330,7 @@
         nid (schema/normalize-hex acct-id)
         echo? (= :ECHO asset)
         bals (if (and echo? nid)
-               {[nid :ECHO] (long (or (get-in state [:ledger nid :balance]) 0))}
+               {[nid :ECHO] (schema/long0 (get-in state [:ledger nid :balance]))}
                (or (:balances dur) {}))
         htlcs-view (cell-shadow/all-htlcs state)
         res (op-fn {:balances bals :contracts htlcs-view
@@ -378,7 +378,7 @@
              lr (cell-shadow/direct-lock-cell
                  st {:origin-kind :htlc :origin-id (:htlc-id h) :owner (:sender h)
                      :amount (long (:amount h)) :asset-id (:asset-id h)
-                     :epoch (long (or current-epoch 0)) :expires-epoch (:timelock-epoch h)
+                     :epoch (schema/long0 current-epoch) :expires-epoch (:timelock-epoch h)
                      :meta {:receiver (:receiver h) :hashlock (:hashlock h) :pair-role (:pair-role h)}})]
          (if (:ok? lr) lr (assoc lr :diag-code :cell-lock-failed)))))))
 

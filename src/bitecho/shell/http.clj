@@ -438,7 +438,7 @@
 
         (and (map? body) (:file body))
         (let [^File file (:file body)
-              offset (long (or (:offset body) 0))
+              offset (schema/long0 (:offset body))
               len (long (or (:length body) (- (.length file) offset)))]
           (.sendResponseHeaders exchange status len)
           (with-open [raf (RandomAccessFile. file "r")
@@ -1416,7 +1416,7 @@
               missing-query-pop? (send-http-err! exchange 403 "missing-pop-headers" "status" "rejected")
               invalid-wait? (send-http-err! exchange 400 "invalid-wait-ms")
               :else
-              (let [wait-ms (long (or parsed-wait 0))
+              (let [wait-ms (schema/long0 parsed-wait)
                     now-ms (System/currentTimeMillis)
                     server-ep (or (when-let [f (:current-epoch-fn config)] (try-nil f)) (:current-epoch config))
                     poll-event (assoc (server-shared/build-relay-poll-event parsed server-ep now-ms)
@@ -1530,7 +1530,7 @@
                               (:chain-state-fetcher config)
                               (try ((:chain-state-fetcher config) pubkey nonce) (catch Exception _ []))
 
-                              (and (nil? nonce) cached (< (- now-ms (long (or (:cached-at-ms cached) 0))) 25000))
+                              (and (nil? nonce) cached (< (- now-ms (schema/long0 (:cached-at-ms cached))) 25000))
                               (:snapshots cached)
 
                               (and subnet-runtime (or (:validator-node subnet-runtime)
@@ -1915,7 +1915,7 @@
             (let [st (when subnet-runtime (infra/runtime-status subnet-runtime))
                   role-s (name (or (:role st) :standalone))
                   leader-s (str (or (:leader-id st) :none))
-                  term-n (long (or (:term st) 0))
+                  term-n (schema/long0 (:term st))
                   healthy-n (count (or (:healthy-nodes st) #{}))
                   egress (long (get-in @limiter-atom [:egress-by-month (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))] 0))
                   rt-jvm (Runtime/getRuntime)
@@ -2000,7 +2000,7 @@
                       body (:response/body resp)
                       body-len (cond (bytes? body) (alength ^bytes body)
                                      (string? body) (alength (.getBytes ^String body StandardCharsets/UTF_8))
-                                     (map? body) (long (or (:length body) 0))
+                                     (map? body) (schema/long0 (:length body))
                                      (instance? File body) (.length ^File body)
                                      :else 0)]
                   (if (pos? body-len)
@@ -2336,7 +2336,7 @@
                                                                    (connect-bridge!)))]
                                              (when active-conn
                                                (let [sent-res (ln-shared/send-all-envelopes! (:send-fn active-conn) [payload-to-send])]
-                                                 (when-not (pos? (long (or (:sent sent-res) 0)))
+                                                 (when-not (pos? (schema/long0 (:sent sent-res)))
                                                    (when-let [reconn (connect-bridge!)]
                                                      (ln-shared/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
                                            (catch Exception _ nil))))))

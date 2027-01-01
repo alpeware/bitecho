@@ -119,7 +119,7 @@
 
 (defn- admit-and-wal-reserve
   [st ev]
-  (let [[s1 fx1] (pipeline/admit-call st ev {})
+  (let [[s1 fx1] (env2-h/admit-call st ev {})
         wal-res (first (filter #(and (= :fx/persist (:fx/type %)) (= :barrier (:op %))) fx1))]
     (if wal-res
       (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id wal-res) :kind :reserve :ok? true})]
@@ -280,10 +280,10 @@
                   (pipeline/register-service free-svc) first
                   (pipeline/register-service esc-svc) first
                   (pipeline/register-service burn-svc) first)
-          [_ fx-free] (pipeline/admit-call st0 {:sender caller-hex :service-id "free-calc" :op :plugin.free-calc/eval
-                                                :req-id "free-1" :payload {:x 1} :current-epoch 100 :now-ms 1000} {})
-          [_ fx-nil] (pipeline/admit-call st0 {:sender nil :service-id "free-calc" :op :plugin.free-calc/eval
-                                               :req-id "nil-1" :payload {:x 1} :current-epoch 100 :now-ms 1000} {})
+          [_ fx-free] (env2-h/admit-call st0 {:sender caller-hex :service-id "free-calc" :op :plugin.free-calc/eval
+                                              :req-id "free-1" :payload {:x 1} :current-epoch 100 :now-ms 1000} {})
+          [_ fx-nil] (env2-h/admit-call st0 {:sender nil :service-id "free-calc" :op :plugin.free-calc/eval
+                                             :req-id "nil-1" :payload {:x 1} :current-epoch 100 :now-ms 1000} {})
           [_ fx-tx] (pipeline/register-service st0 (make-test-service prov-hex {:service-id "tx-svc" :price-ech 50 :settlement-mode :transfer}))
           [_ fx-sub] (pipeline/register-service st0 (assoc esc-svc :service-id "sub-svc"
                                                            :split-policy {:burn-bps 2000 :operator-bps 8000 :subnet-bps 0}))
@@ -293,7 +293,7 @@
           ev (make-paid-admit-ev {:caller-kp caller-kp :svc esc-svc :op :plugin.echo-calc/eval
                                   :req-id "r-1" :payload {:a 2 :b 3} :channel-id "ch-1" :seq-n 1 :epoch 500 :now-ms 10000})
           diag-codes (fn [fx] (set (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) fx)))
-          admit-diags (fn [st e] (diag-codes (second (pipeline/admit-call st e {}))))
+          admit-diags (fn [st e] (diag-codes (second (env2-h/admit-call st e {}))))
           verify-r (fn [r] (pipeline/verify-settlement-receipt r {:provider-pubkey prov-hex}))]
       (is (and (some #(= :fx/host (:fx/type %)) fx-free) (not (some #(= :barrier (:op %)) fx-free))))
       (doseq [[codes exp] [[(diag-codes fx-nil) :rpc-unauthenticated-sender]
@@ -317,7 +317,7 @@
                                              :service-generation (:service-generation disp) :ok? true :result {:sum 5}
                                              :now-ms 10050 :current-epoch 500 :provider-privkey (:private prov-kp)})
             rcpt (:settlement-receipt send-fx)
-            [st3 fx-retry] (pipeline/admit-call st2 ev {})
+            [st3 fx-retry] (env2-h/admit-call st2 ev {})
             cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-retry))]
         (is (= [true :reserve false true 100 25 75 true false :provider-principal-mismatch
                 :receipt-id-mismatch false {:sum 5} 100 true]
@@ -341,8 +341,8 @@
                                                           :now-ms 1050 :current-epoch 500 :provider-privkey (:private prov-kp)})
             rcpt-b (:settlement-receipt send-b)]
         (is (= :invalid-burn-split (:error (pipeline/verify-settlement-receipt (assoc rcpt-b :burn-ech 0 :provider-credit-ech 10) {:provider-pubkey prov-hex}))))
-        (is (contains? (diag-codes (second (pipeline/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay))
-        (is (contains? (diag-codes (second (pipeline/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key)))
+        (is (contains? (diag-codes (second (env2-h/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay))
+        (is (contains? (diag-codes (second (env2-h/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key)))
       ;; MAX_SAFE_INTEGER receipt roundtrip
       (let [max-ech receipt/max-safe-integer
             whale-svc (make-test-service prov-hex {:service-id "whale-calc" :price-ech max-ech :settlement-mode :escrow})
@@ -518,11 +518,11 @@
           [gwc2 _] (pipeline/complete-execution gwc1 {:lease-id (:lease-id dc1) :lease-generation (:lease-generation dc1)
                                                       :service-generation (:service-generation dc1) :ok? false
                                                       :error :plugin-cached-response :now-ms 1010 :current-epoch 500})
-          [_ fx-m2-next] (pipeline/admit-call gwc2 {:sender caller-hex :service-id "echo-calc" :op :plugin.echo-calc/eval
-                                                    :req-id "r-m2-2" :payload {:a 3 :b 4} :current-epoch 500 :now-ms 1020
-                                                    :channel-id "ch-m2" :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
-                                                    :payment {:dac-id "ch-m2" :voucher-nonce "vn-2" :max-price-ech 50 :quote-binding q
-                                                              :caller-auth (mk-auth "ch-m2" "r-m2-2" 2 {:a 3 :b 4})}} {})
+          [_ fx-m2-next] (env2-h/admit-call gwc2 {:sender caller-hex :service-id "echo-calc" :op :plugin.echo-calc/eval
+                                                  :req-id "r-m2-2" :payload {:a 3 :b 4} :current-epoch 500 :now-ms 1020
+                                                  :channel-id "ch-m2" :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
+                                                  :payment {:dac-id "ch-m2" :voucher-nonce "vn-2" :max-price-ech 50 :quote-binding q
+                                                            :caller-auth (mk-auth "ch-m2" "r-m2-2" 2 {:a 3 :b 4})}} {})
           ;; String-keyed snake_case JSON payment normalization
           ca-json (mk-auth "ch-json" "r-json-1" 1 {:a 1 :b 2})
           json-pay {"dac_id" "ch-json" "voucher_nonce" "vn-json-1" "max_price_ech" 50
@@ -534,10 +534,10 @@
                                    "recipient_principal" prov-hex "settlement_mode" "escrow" "max_price_ech" 50 "seq" 1
                                    "quote_hash" (:quote-hash ca-json) "req_id" "r-json-1"
                                    "payload_sha256" (:payload-sha256 ca-json) "sig" (:sig ca-json)}}
-          [_ fx-json] (pipeline/admit-call gw0 {:sender caller-hex :service-id "echo-calc" :op :plugin.echo-calc/eval
-                                                :req-id "r-json-1" :payload {:a 1 :b 2} :current-epoch 500 :now-ms 1000
-                                                :channel-id "ch-json" :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
-                                                :payment json-pay} {})
+          [_ fx-json] (env2-h/admit-call gw0 {:sender caller-hex :service-id "echo-calc" :op :plugin.echo-calc/eval
+                                              :req-id "r-json-1" :payload {:a 1 :b 2} :current-epoch 500 :now-ms 1000
+                                              :channel-id "ch-json" :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
+                                              :payment json-pay} {})
           ;; Boot reload preserves operator pricing override; :burn rollback preserves nil recipient & :lkg-pricing-override
           pins2 (:pins (first (filter #(= :plugin-pins (:kind %)) fx-en)))
           blobs {(:manifest-cid b1) (:manifest-bytes b1) (:source-cid b1) (:source-bytes b1)}
@@ -586,7 +586,7 @@
           core-st {:spend-dacs {"dac-paid" {:dac-id "dac-paid" :holder "aa11" :cap 500 :spent 120 :expiry-epoch 2500}
                                 "dac-rev" {:dac-id "dac-rev" :holder "aa11" :cap 500 :revoked? true :expiry-epoch 2500}
                                 "dac-rev2" {:dac-id "dac-rev2" :holder "aa11" :cap 500 :expiry-epoch 2500}}
-                   :revoked-dacs #{"dac-rev2"}
+                   :revocation-ids #{"dac-rev2"}
                    :faucet-spend-dacs {"dac-faucet" {:dac-id "dac-faucet" :cap 120 :spend-dac {"cap" 120 "expiry_epoch" 1800}}}
                    :escrow-channels {"ch-escrow" {:locked-ech 900 :expiry-epoch 3000}
                                      "esc-1" {:holder "aa11" :locked-ech 800 :spent 100 :expiry-epoch 3000}

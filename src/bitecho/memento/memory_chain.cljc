@@ -135,8 +135,8 @@
   [{:keys [head-cid seq gen owner-pubkeys retention-policy storage-accounting]}]
   {:pointer/type :memento/head-pointer
    :head-cid head-cid
-   :seq (long (or seq 0))
-   :gen (long (or gen 0))
+   :seq (schema/long0 seq)
+   :gen (schema/long0 gen)
    :encrypted? true
    :owner-pubkeys (when (some? owner-pubkeys) (vec owner-pubkeys))
    :retention-policy retention-policy
@@ -229,7 +229,7 @@
           plaintext (:plaintext-bytes event)
           pt-len (fressian/count-bytes plaintext)
           est-frame-bytes (+ mc/frame-header-bytes pt-len 16)
-          projected-bytes (+ (long (or (:total-bytes-at-rest chain) 0))
+          projected-bytes (+ (schema/long0 (:total-bytes-at-rest chain))
                              (long (or (:bytes-at-rest acct) est-frame-bytes)))]
       (cond
         (not= :idle (:phase chain))
@@ -328,7 +328,7 @@
         (let [p (:pending chain)
               frame-bytes (long (or (get-in p [:storage-accounting :bytes-at-rest])
                                     (fressian/count-bytes (:frame-bytes p))))
-              next-bytes (+ (long (or (:total-bytes-at-rest chain) 0)) frame-bytes)
+              next-bytes (+ (schema/long0 (:total-bytes-at-rest chain)) frame-bytes)
               new-head {:seq (:seq p) :head-cid (:cid p) :gen cb-gen}]
           [(assoc chain
                   :phase :idle
@@ -432,7 +432,7 @@
    Halts with counted :diagnose on missing blob, AEAD tag failure, stale generation,
    forked :prev-cid, key loss, bad genesis signature, ceiling breach, or depth cap exceeded."
   [ws event]
-  (let [cb-gen (long (or (:gen event) 0))
+  (let [cb-gen (schema/long0 (:gen event))
         curr-gen (:generation ws)]
     (cond
       (not= :walking (:phase ws))

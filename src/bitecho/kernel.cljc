@@ -5,6 +5,7 @@
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
   (:require [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
@@ -138,7 +139,7 @@
    (long min-amt)
    (long max-amt)
    (long expiry-epoch)
-   (long (or fee-bps 0))])
+   (schema/long0 fee-bps)])
 
 (defn- fx-fail
   [code generation detail]
@@ -147,7 +148,7 @@
    :effects [(merge {:fx/type :fx/diagnose
                      :code code
                      :phase :fx-quote
-                     :generation (long (or generation 0))
+                     :generation (schema/long0 generation)
                      :last-error code
                      :dropped 1}
                     detail)]})
@@ -256,7 +257,7 @@
    (fn [acc [p a] v]
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
-           amt (long (or v 0))]
+           amt (schema/long0 v)]
        (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
    {}
    (or m {})))
@@ -420,7 +421,7 @@
                                           (safe-add-ok? cur total-delta)))
                                       credit-deltas)
                 burned-cur (long (get-in ledger [:burned norm-out] 0))
-                echo-burn-cur (long (or (:echo-burn-for-mint ledger) 0))]
+                echo-burn-cur (schema/long0 (:echo-burn-for-mint ledger))]
             (cond
               (< maker-esc out-gross)
               (fx-fail :fx-escrow-insufficient generation {:escrow maker-esc :required out-gross})
@@ -465,15 +466,17 @@
   ([]
    (init-kernel-state {}))
   ([durable-init]
-   {:durable (if (map? durable-init) durable-init {})
-    :ephemeral {:kernel/generations {}
-                :conns {}
-                :pending-sends []
-                :crypto-pending {}
-                :crypto-results {}}
-    :diagnostics {:dropped 0
-                  :causes {}
-                  :info {}}}))
+   (let [d0 (if (map? durable-init) durable-init {})
+         d1 (if (contains? d0 :records) d0 (assoc d0 :records (record/init-record-table)))]
+     {:durable d1
+      :ephemeral {:kernel/generations {}
+                  :conns {}
+                  :pending-sends []
+                  :crypto-pending {}
+                  :crypto-results {}}
+      :diagnostics {:dropped 0
+                    :causes {}
+                    :info {}}})))
 
 (defn kernel-root?
   "Returns true iff `x` is a canonical `{:durable ... :ephemeral ...}` kernel root map."
@@ -651,7 +654,7 @@
             (and (some? (:cid event)) (not= (:cid event) actual-cid))
             (and (some? (:seq event)) (not= (long (:seq event)) (long (:pointer/seq ptr))))
             (and (some? (:leader-term event))
-                 (not= (long (:leader-term event)) (long (or (:pointer/leader-term ptr) 0))))
+                 (not= (long (:leader-term event)) (schema/long0 (:pointer/leader-term ptr))))
             ;; Vector S3 M1: outer event :mode / :prev-cid MUST NOT disagree with signed pointer
             (let [ptr-mode (or (:pointer/mode ptr) :full)
                   ev-mode (:mode event)]
@@ -692,7 +695,7 @@
                                 :cid actual-cid
                                 :bytes bs
                                 :seq (:pointer/seq signed-ptr)
-                                :leader-term (long (or (:pointer/leader-term signed-ptr) 0))
+                                :leader-term (schema/long0 (:pointer/leader-term signed-ptr))
                                 :authority (:pointer/authority signed-ptr)
                                 :principal-type (:principal-type vres)
                                 :mode eff-mode
@@ -1279,7 +1282,7 @@
          :op (:op event)
          :peer-id peer-id
          :cur-gen cur-gen}]]
-      (let [next-gen (max (inc cur-gen) (long (or (:generation event) 0)))
+      (let [next-gen (max (inc cur-gen) (schema/long0 (:generation event)))
             transport (or (:transport event) (:transport entry))
             target (or (:target event) (:target entry))
             next-entry (assoc entry
@@ -1466,7 +1469,7 @@
       :else
       (let [scope [(:genesis-cid raw-event) (:scope raw-event)]
             ev-gen (:generation raw-event)
-            cur-gen (long (or (get-in state [:ephemeral :kernel/generations scope]) 0))]
+            cur-gen (schema/long0 (get-in state [:ephemeral :kernel/generations scope]))]
         (cond
           (and (contains? async-completion-ops op) (not (integer? ev-gen)))
           (fold-diagnostics state [{:fx/type :fx/diagnose
@@ -1544,7 +1547,7 @@
   (let [gcid (if (and (string? raw-gcid) (= 64 (count raw-gcid))) raw-gcid zero-genesis-cid)
         k0 (if (and (map? raw-k) (map? (:ephemeral raw-k))) raw-k (init-kernel-state {:genesis-cid gcid}))
         eff-scope (or scope :light/command)
-        cur-gen (long (or (get-in k0 [:ephemeral :kernel/generations [gcid eff-scope]]) 0))]
+        cur-gen (schema/long0 (get-in k0 [:ephemeral :kernel/generations [gcid eff-scope]]))]
     [k0 gcid eff-scope (if (integer? gen-opt)
                          (long gen-opt)
                          (max 1 cur-gen))]))

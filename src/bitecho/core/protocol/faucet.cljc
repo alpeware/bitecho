@@ -608,7 +608,7 @@
     :redeemed-vouchers         (set (or (:redeemed-vouchers opts) #{}))
     :receipts                  (or (:receipts opts) {})
     :blobs                     (or (:blobs opts) {})
-    :record-table              (or (:record-table opts) (record/init-record-table))
+    :record-table              (record/mount-record-table opts)
     :diagnostics               (or (:diagnostics opts) {})
     ;; BIP-038 §3.5 (Lock 3): Holder-bound Spend-DAC HTTP faucet endpoint (DISABLED by default)
     :spend-dac-endpoint-enabled? (boolean (:spend-dac-endpoint-enabled? opts))

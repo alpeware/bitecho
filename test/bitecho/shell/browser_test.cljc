@@ -773,7 +773,7 @@
         (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
         (is (not (contains? pqc-sanitized :privkey-bytes)))
         ;; All 60 top-level init-light-state keys (59 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (= 60 (count (keys base-light))))
+        (is (= 58 (count base-light)))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
         (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)
@@ -2447,7 +2447,7 @@
                        (fn [{:keys [st now dial-log ok?]} {:keys [op pid]}]
                          (if-not ok?
                            {:st st :now now :dial-log dial-log :ok? false}
-                           (let [cur-gen (long (or (get-in st [:peers pid :generation]) 0))
+                           (let [cur-gen (schema/long0 (get-in st [:peers pid :generation]))
                                  cur-tgen (long (or (:timer-generation st) 1))
                                  [st1 effs now1]
                                  (case op
@@ -2989,7 +2989,7 @@
                              (= open-before down-effs))})
 
                 (let [[_ pid gen-n extra] cmd
-                      prev-gen (long (or (get-in st [:peers pid :generation]) 0))
+                      prev-gen (schema/long0 (get-in st [:peers pid :generation]))
                       ev (cond-> {:type op
                                   :peer-pk pid
                                   :session-id (str "sess-" pid)

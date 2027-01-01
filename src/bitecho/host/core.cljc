@@ -478,8 +478,8 @@
    :os-id (str (or os-id "gentoo"))
    :kernel-version (str (or kernel-version "6.1.0-56"))
    :pubkey pubkey
-   :balance (long (or balance 0))
-   :state-epoch (long (or epoch 0))
+   :balance (schema/long0 balance)
+   :state-epoch (schema/long0 epoch)
    :ips (or ips {})
    :bootstrap-descriptors (vec (or bootstrap-descriptors []))
    :home-sets (set (or home-sets #{}))
@@ -614,7 +614,7 @@
   [host-state {:keys [epoch kernel-version reboot-required? kexec-ok? downtime-ms]}]
   (let [ep (long (or epoch (:state-epoch host-state) 0))
         budget (long (:kexec-budget-ms host-state 10000))
-        dt (long (or downtime-ms 0))]
+        dt (schema/long0 downtime-ms)]
     (if-not reboot-required?
       [(assoc host-state :kernel-version (or kernel-version (:kernel-version host-state)))
        []]
@@ -690,7 +690,7 @@
      :arch (str/lower-case (str (or arch "amd64")))
      :phase :watching
      :generation 1
-     :active-config-seq (long (or (:seq current-pointer) 0))
+     :active-config-seq (schema/long0 (:seq current-pointer))
      :current-pointer current-pointer
      :current-host-target current-host-target
      :current-code-cid (schema/normalize-hex current-code-cid)
@@ -796,7 +796,7 @@
   [watcher-state event]
   (let [cur-gen (long (:generation watcher-state 1))
         ev-gen (:generation event)
-        ep (long (or (:epoch event) 0))]
+        ep (schema/long0 (:epoch event))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:fx/type :fx/diagnose
                   :reason :stale-generation-callback

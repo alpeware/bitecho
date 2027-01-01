@@ -319,7 +319,7 @@
           holder (make-id "rpc-dac-holder")
           valid-dac (spend-dac/issue-spend-dac (:pub issuer) (:priv issuer) {:dac-id "dac-1" :holder (:pub holder) :cap 1000 :issued-epoch 10 :expiry-epoch 100 :spent 0})
           untrusted-dac (spend-dac/issue-spend-dac (:pub other-issuer) (:priv other-issuer) {:dac-id "dac-u" :holder (:pub holder) :cap 1000 :issued-epoch 10 :expiry-epoch 100})
-          v-opts {:paid-reads-enabled? true :current-epoch 50 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}}
+          v-opts {:paid-reads-enabled? true :current-epoch 50 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}}
           req-base {:cid sample-cid :offset 0 :length 1024}
           ctx (assoc v-opts :handlers {:directory-lookup (fn [p] (if (= "bitecho.org/nexus" (:name p)) {:ok? true :data {:path "dir/bitecho.org/nexus" :pubkey "302a...nexus"}} {:ok? false :error :not-found}))
                                        :pointer-get (fn [{:keys [path]}] {:ok? true :data {:path path :pointer {:pointer/seq 7 :pointer/target sample-cid}}})
@@ -347,7 +347,7 @@
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "f" :blob-get-chunk req-base {:type :spend-dac :amount 100 :sig "deadbeef"}) v-opts))))
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "t" :blob-get-chunk req-base (assoc valid-dac :cap 999999)) v-opts))))
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "e" :blob-get-chunk req-base valid-dac) (assoc v-opts :current-epoch 101)))))
-      (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "r" :blob-get-chunk req-base valid-dac) (assoc v-opts :revoked-dacs #{"dac-1"})))))
+      (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "r" :blob-get-chunk req-base valid-dac) (assoc v-opts :revocation-ids #{"dac-1"})))))
       (is (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "u" :blob-get-chunk req-base untrusted-dac) v-opts))))
       (is (and (true? (:ok? dir-json-res)) (= "302a...nexus" (get-in dir-json-res [:data :pubkey]))
                (true? (:ok? chk-json-res)) (= 1024 (get-in chk-json-res [:data :length]))

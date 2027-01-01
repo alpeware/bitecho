@@ -114,7 +114,7 @@
    Falls back to scanning `:entries` only for legacy deserialized stores lacking `:committed-bytes`."
   [store]
   (if (contains? store :committed-bytes)
-    (long (or (:committed-bytes store) 0))
+    (schema/long0 (:committed-bytes store))
     (reduce (fn [acc [_ entry]]
               (+ acc (long (or (:size entry)
                                (when (:bytes entry) (fressian/count-bytes (:bytes entry)))
@@ -284,10 +284,10 @@
                            (assoc-in [:entries norm-cid :last-access] next-seq)
                            (assoc-in [:entries norm-cid :media-type] resolved-mt))
                 :effects []}
-               (let [pins (long (or (:pins existing) 0))
+               (let [pins (schema/long0 (:pins existing))
                      app-pinned? (boolean (:app-pinned? existing))
                      was-present? (some? existing)
-                     old-sz (long (or (:size existing) 0))
+                     old-sz (schema/long0 (:size existing))
                      delta-sz (- sz old-sz)
                      max-entry (:max-hot-blob-bytes store)
                      oversize-cold? (and (some? max-entry)
@@ -305,7 +305,7 @@
                                           (zero? pins))
                      store-cold? (or oversize-cold? first-hit-cold?)]
                  (if store-cold?
-                   (if (and existing (nil? (:bytes existing)) (= sz (long (or (:size existing) 0))))
+                   (if (and existing (nil? (:bytes existing)) (= sz (schema/long0 (:size existing))))
                      {:ok? true
                       :cid norm-cid
                       :store (-> store
@@ -362,9 +362,9 @@
     {:ok? false :error :invalid-cid :store store :effects []}
     (let [norm-cid (str/lower-case (str/trim (str cid)))
           existing (get-in store [:entries norm-cid])
-          sz (long (or (:size existing) 0))
+          sz (schema/long0 (:size existing))
           max-app (long (or (:max-pinned-app-bytes store) default-pinned-app-max-bytes))
-          curr-app (long (or (:pinned-app-bytes store) 0))
+          curr-app (schema/long0 (:pinned-app-bytes store))
           already-app? (boolean (:app-pinned? existing))]
       (cond
         already-app?
@@ -381,7 +381,7 @@
           {:ok? false :error :pinned-app-cap-exceeded :cid norm-cid :store st' :effects [diag]})
 
         :else
-        (let [prev-pins (long (or (:pins existing) 0))
+        (let [prev-pins (schema/long0 (:pins existing))
               st' (if existing
                     (-> store
                         (assoc-in [:entries norm-cid :app-pinned?] true)
@@ -505,7 +505,7 @@
       (assoc :pointer/mode :delta
              :pointer/prev-cid (schema/normalize-hex (:pointer/prev-cid pointer))
              :pointer/anchor-cid (schema/normalize-hex (:pointer/anchor-cid pointer))
-             :pointer/chain-depth (long (or (:pointer/chain-depth pointer) 0)))
+             :pointer/chain-depth (schema/long0 (:pointer/chain-depth pointer)))
       (some? (:pointer/leader-term pointer))
       (assoc :pointer/leader-term (long (:pointer/leader-term pointer)))
       (some? (:pointer/expires pointer))
@@ -671,7 +671,7 @@
    (:ok? (verify-dac dac {:expected-agent-pubkey expected-agent-hex
                           :trust-anchors trust-anchor-set
                           :current-epoch current-epoch
-                          :revoked-dac-ids revoked-dac-ids
+                          :revocation-ids revoked-dac-ids
                           :required-scope "anchor"}))))
 
 (defn- authorize-path-acl
@@ -771,7 +771,7 @@
                                           (some #(match-id? auth %) anchors))
                     dac (or (:dac ctx) (:dac proof))
                     dac-authorized? (and (not direct-authority?)
-                                         (verify-anchor-dac dac auth anchors (:current-epoch ctx) (:revoked-dac-ids ctx)))]
+                                         (verify-anchor-dac dac auth anchors (:current-epoch ctx) (:revocation-ids ctx)))]
                 (if (or direct-authority? dac-authorized?)
                   {:ok? true
                    :principal-type :anchor-authority-or-dac}
@@ -817,7 +817,7 @@
                     ;; F7: NEVER fall back to untrusted proof-claimed owners; require prior :owner-multisig from principal or ctx
                     ms (or (:owner-multisig p-entry) (:owner-multisig ctx))
                     owners (when (map? ms) (set (keep norm-id (:pubkeys ms))))
-                    threshold (when (map? ms) (long (or (:threshold ms) 0)))]
+                    threshold (when (map? ms) (schema/long0 (:threshold ms)))]
                 (cond
                   (and expected-auth (not= norm-auth expected-auth))
                   {:ok? false :error :unauthorized-pointer-authority}
@@ -936,7 +936,7 @@
                                :else false))
               ;; F7: Strictly use ACL-verified prior owners & threshold, never untrusted proof-claimed owners
               allowed (set (keep norm-signer (:signers acl-res)))
-              threshold (long (or (:threshold acl-res) 0))
+              threshold (schema/long0 (:threshold acl-res))
               tuple ["bitecho-pointer-directory-entity-v2"
                      (str (:pointer/subnet pointer))
                      path
@@ -1116,7 +1116,7 @@
                         (verify-dac decoded {:expected-agent-pubkey agent-pub
                                              :trust-anchors #{(:pointer/authority pointer)}
                                              :current-epoch (:current-epoch ctx)
-                                             :revoked-dac-ids (:revoked-dac-ids ctx)}))]
+                                             :revocation-ids (:revocation-ids ctx)}))]
           (cond
             (or (nil? agent-pub)
                 (nil? proof-caps)
@@ -1258,7 +1258,7 @@
                  expires-epoch (:pointer/expires-epoch pointer)
                  now-ms (:now-ms ctx)
                  current-epoch (:current-epoch ctx)
-                 skew-epochs (max 0 (long (or (:skew-epochs ctx) 0)))
+                 skew-epochs (max 0 (schema/long0 (:skew-epochs ctx)))
                  acme-path? (str/starts-with? (str (:pointer/path pointer)) "acme/challenge/")
                  epoch-primary? (and (not acme-path?)
                                      (some? expires-epoch)
@@ -1508,7 +1508,7 @@
   ([] (init-data-state nil))
   ([opts]
    {:blobs (init-blob-store opts)
-    :record-table (record/init-record-table)
+    :record-table (record/mount-record-table)
     :diagnostics {:rejected-pointers 0
                   :stale-pointers 0}}))
 
@@ -1551,7 +1551,7 @@
         {:ok? false :applied? false :error err :state st' :effects [diag]})
       (let [valid-ptr (:pointer v-res)
             k [(:pointer/subnet valid-ptr) (:pointer/path valid-ptr)]
-            rt0 (or (:record-table state) (record/init-record-table))
+            rt0 (record/mount-record-table state)
             old-target (:pointer/target (record/state-resolve-pointer state (:pointer/subnet valid-ptr) (:pointer/path valid-ptr)))
             prev-chain-cids (vec (or (when-let [ch (seq (get-in rt0 [:chains k]))]
                                        (keep :target ch))

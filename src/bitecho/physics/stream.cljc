@@ -65,12 +65,12 @@
          :effects [{:fx/type :fx/diagnose :reason :invalid-stream-open}]}
 
         :else
-        (let [next-gen (inc (long (or (:generation cur) 0)))
+        (let [next-gen (inc (schema/long0 (:generation cur)))
               st' (assoc-in state [:streams k]
                             {:phase :open
                              :generation next-gen
                              :transport transport
-                             :metered-wire-bytes (long (or (:metered-wire-bytes cur) 0))})]
+                             :metered-wire-bytes (schema/long0 (:metered-wire-bytes cur))})]
           {:ok? true
            :generation next-gen
            :state st'
@@ -78,8 +78,8 @@
                       :transport transport :generation next-gen}]}))
 
       (:send :recv)
-      (let [cur-gen (long (or (:generation cur) 0))
-            ev-gen (long (or generation 0))]
+      (let [cur-gen (schema/long0 (:generation cur))
+            ev-gen (schema/long0 generation)]
         (cond
           (or (nil? cur) (not= :open (:phase cur)))
           (let [st' (-> state
@@ -135,8 +135,8 @@
                             :padded-wire-bytes pw}]})))))
 
       :close
-      (let [cur-gen (long (or (:generation cur) 0))
-            ev-gen (long (or generation 0))]
+      (let [cur-gen (schema/long0 (:generation cur))
+            ev-gen (schema/long0 generation)]
         (cond
           (nil? cur)
           {:ok? false

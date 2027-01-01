@@ -11,6 +11,7 @@
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as core-data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -332,15 +333,15 @@
    is empty/omitted. Shape-only / forged vouchers always fail closed."
   ([voucher]
    (valid-rpc-voucher? voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op rotation-registry]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revocation-ids op rotation-registry]}]
    (boolean
     (when-let [dac (normalize-spend-dac-voucher voucher)]
-      (let [cap (long (or (:cap dac) 0))
-            spent (long (or (:spent dac) 0))
-            expiry (long (or (:expiry-epoch dac) 0))
+      (let [cap (schema/long0 (:cap dac))
+            spent (schema/long0 (:spent dac))
+            expiry (schema/long0 (:expiry-epoch dac))
             issuer-canon (principal/canonical-principal-id (:issuer dac) {:allow-v0? true})
             trusted-raw (when (seq trusted-dac-anchors) trusted-dac-anchors)
-            revoked-set (or revoked-dacs #{})
+            revoked-set (or revocation-ids #{})
             raw-ops (:allowed-ops dac)
             allowed-ops-set (when (some? raw-ops)
                               (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
@@ -407,7 +408,7 @@
 (defn- read-channel-reserved
   [st ch-id]
   (if (and (map? st) (string? ch-id))
-    (reduce-kv (fn [acc _ l] (if (= ch-id (:channel-id l)) (+ acc (long (or (:reserved-ech l) 0))) acc))
+    (reduce-kv (fn [acc _ l] (if (= ch-id (:channel-id l)) (+ acc (schema/long0 (:reserved-ech l))) acc))
                0
                (:active-leases st))
     0))
@@ -416,14 +417,14 @@
   [st ch-id core-spent]
   (if-not (string? ch-id)
     0
-    (+ (max (long (or core-spent 0))
-            (long (or (get-in st [:channel-hwm ch-id :spent]) 0)))
+    (+ (max (schema/long0 core-spent)
+            (schema/long0 (get-in st [:channel-hwm ch-id :spent])))
        (read-channel-reserved st ch-id))))
 
 (defn- read-channel-seq-hwm
   [st ch-id]
   (if (and (map? st) (string? ch-id))
-    (long (or (get-in st [:channel-hwm ch-id :seq]) 0))
+    (schema/long0 (get-in st [:channel-hwm ch-id :seq]))
     0))
 
 (defn- read-voucher-replayed?
@@ -440,7 +441,7 @@
             (and (string? nonce) (not (str/blank? nonce))
                  (or (boolean (some (fn [[_ l]] (and (= ch-id (:channel-id l)) (= nonce (:nonce l))))
                                     (:active-leases st)))
-                     (let [min-keep (- (long (or cur-ep 0)) (long (or retention-epochs nullifier-retention-epochs)))]
+                     (let [min-keep (- (schema/long0 cur-ep) (long (or retention-epochs nullifier-retention-epochs)))]
                        (boolean (some #(contains? (val %) [ch-id nonce])
                                       (filter (fn [[ep _]] (>= (long ep) min-keep))
                                               (or (:seen-nullifiers-by-epoch st) {})))))))))))
@@ -487,8 +488,8 @@
 
       :else
       (let [dac-id (str (:dac-id dac))
-            cur-ep (long (or current-epoch 0))
-            cap (long (or (:cap dac) 0))
+            cur-ep (schema/long0 current-epoch)
+            cap (schema/long0 (:cap dac))
             nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
             seq-info (parse-voucher-seq voucher req)
             vseq (when (:ok? seq-info) (:seq seq-info))
@@ -499,7 +500,7 @@
                                  (filter (fn [[ep _]] (>= (long ep) min-keep-ep)))
                                  (or (:seen-nullifiers-by-epoch st) {}))
             seen-in-window? (boolean (some #(contains? % nullifier) (vals pruned-buckets)))
-            prior-spent (read-channel-used st dac-id (long (or (:spent dac) 0)))
+            prior-spent (read-channel-used st dac-id (schema/long0 (:spent dac)))
             rem-bal (max 0 (- cap prior-spent))
             next-spent (+ prior-spent amt)]
         (cond
@@ -528,7 +529,7 @@
            :vseq vseq
            :nonce nonce
            :amt amt
-           :core-spent (long (or (:spent dac) 0))
+           :core-spent (schema/long0 (:spent dac))
            :expiry-epoch (long (or (:expiry-epoch dac) (+ cur-ep 1000)))
            :pruned-buckets pruned-buckets
            :next-spent next-spent
@@ -734,11 +735,11 @@
   [{:keys [snap-finalized-epoch local-finalized-epoch
            snap-network-generation local-network-generation
            consecutive-unchanged max-unchanged-ticks]}]
-  (let [snap-ep (max 0 (long (or snap-finalized-epoch 0)))
-        local-ep (max 0 (long (or local-finalized-epoch 0)))
+  (let [snap-ep (max 0 (schema/long0 snap-finalized-epoch))
+        local-ep (max 0 (schema/long0 local-finalized-epoch))
         snap-gen (long (or snap-network-generation 1))
         local-gen (long (or local-network-generation 1))
-        prev-unchanged (max 0 (long (or consecutive-unchanged 0)))
+        prev-unchanged (max 0 (schema/long0 consecutive-unchanged))
         cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))
         stale (fn [detail next-u extra]
                 {:fresh? false :reason :relay-chain-state-stale-quorum :detail detail :next-unchanged next-u
@@ -859,7 +860,7 @@
             rid (str req-id)]
         (if (contains? (:pending st) rid)
           [(bump-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
-          (let [now (long (or now-ms 0))
+          (let [now (schema/long0 now-ms)
                 tout (long (or timeout-ms 15000))
                 st' (-> st
                         (assoc-in [:pending rid] {:req-id rid :op op :route (or route :wire) :gen cur-gen
@@ -885,7 +886,7 @@
              [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
 
       :tick-timeout
-      (let [now (long (or (:now-ms event) 0))
+      (let [now (schema/long0 (:now-ms event))
             expired (filter (fn [[_ v]] (>= now (long (:deadline-ms v)))) (:pending st))]
         (if (empty? expired)
           [st []]
@@ -1025,7 +1026,7 @@
          eligible? (fn [dac]
                      (when (and (map? dac) (= :spend-dac (:type dac)))
                        (let [rem-bal (remaining-voucher-balance dac)
-                             exp (long (or (:expiry-epoch dac) 0))
+                             exp (schema/long0 (:expiry-epoch dac))
                              issuer-lc (norm-identity-str (:issuer dac))
                              holder-lc (norm-identity-str (:holder dac))
                              raw-ops (:allowed-ops dac)
@@ -1088,7 +1089,7 @@
                          :requested-dac-id spend-dac-id
                          :candidate-count (count filtered)}})
            (let [chosen (first (sort-by (fn [d]
-                                          [(long (or (:expiry-epoch d) 0))
+                                          [(schema/long0 (:expiry-epoch d))
                                            (- (remaining-voucher-balance d))
                                            (str (:dac-id d))])
                                         eligible))]
@@ -1114,7 +1115,7 @@
   [dac-id-prefix eff-ep pubkey-hex]
   (let [prefix (let [p (some-> dac-id-prefix str str/trim not-empty)]
                  (or p "vdac-browser-storage"))
-        ep (long (or eff-ep 0))
+        ep (schema/long0 eff-ep)
         canon-pk (or (canonical-principal-str pubkey-hex)
                      (norm-identity-str pubkey-hex)
                      "")
@@ -1128,9 +1129,9 @@
    (e.g. derived `echp1...` ML-DSA-65 principal) while keeping `:issuer` = normalized `pubkey-hex`."
   [state {:keys [op pubkey-hex holder-id current-epoch req-id cap expiry-epochs dac-id-prefix]}]
   (let [base-st (if (map? state) state {})
-        eff-ep (long (max (long (or current-epoch 0))
-                          (long (or (:epoch base-st) 0))
-                          (long (or (:finalized-epoch base-st) 0))))
+        eff-ep (long (max (schema/long0 current-epoch)
+                          (schema/long0 (:epoch base-st))
+                          (schema/long0 (:finalized-epoch base-st))))
         op-kw (when op (if (keyword? op) op (keyword (str op))))
         norm-holder (norm-identity-str holder-id)
         existing (select-storage-rpc-voucher
@@ -1337,7 +1338,7 @@
    NEVER trusts raw `:cap` on unverified/forged maps — fails closed to `:balance 0`."
   ([voucher]
    (verify-storage-rpc-voucher-balance voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state verified-sender require-verified-sender? req-id rotation-registry]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revocation-ids op ledger-spent voucher-ledger-state verified-sender require-verified-sender? req-id rotation-registry]}]
    (if (nil? voucher)
      {:ok? false :present? false :balance 0 :reason :missing-voucher}
      (let [dac (normalize-spend-dac-voucher voucher)
@@ -1354,7 +1355,7 @@
        (cond
          (not (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
                                                     :trusted-dac-anchors trusted-dac-anchors
-                                                    :revoked-dacs revoked-dacs
+                                                    :revocation-ids revocation-ids
                                                     :op op
                                                     :rotation-registry rotation-registry})))
          {:ok? false
@@ -1386,7 +1387,7 @@
 
          :else
          (let [dac-id (str (:dac-id dac))
-               cur-ep (long (or current-epoch 0))
+               cur-ep (schema/long0 current-epoch)
                vseq (:seq seq-info)
                nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))]
            (if (read-voucher-replayed? voucher-ledger-state dac-id vseq nonce cur-ep nullifier-retention-epochs)
@@ -1395,12 +1396,12 @@
               :balance 0
               :reason :voucher-replay
               :dac-id dac-id}
-             (let [eff-ledger (read-channel-used voucher-ledger-state dac-id (long (or ledger-spent 0)))
+             (let [eff-ledger (read-channel-used voucher-ledger-state dac-id (schema/long0 ledger-spent))
                    bal (remaining-voucher-balance dac eff-ledger)]
                {:ok? true
                 :present? true
                 :balance bal
-                :cap (long (or (:cap dac) 0))
+                :cap (schema/long0 (:cap dac))
                 :expiry-epoch (long (or (:expiry-epoch dac) (+ cur-ep 1000)))
                 :dac-id dac-id}))))))))
 
@@ -1478,20 +1479,20 @@
       in-zero-subnet? 0
 
       (or (= op :blob-put-chunk) (= op :blob-put))
-      (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (long (or write-ech-per-kib 0))})
+      (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 write-ech-per-kib)})
 
       (= op :blob-get-chunk)
       (if (true? public-web-allowlisted?)
         0
-        (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (long (or read-ech-per-kib 0))}))
+        (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 read-ech-per-kib)}))
 
       (= op :pointer-put)
-      (long (max 0 (long (or pointer-write-ech 0))))
+      (long (max 0 (schema/long0 pointer-write-ech)))
 
       (= op :pointer-get)
       (if (true? public-web-allowlisted?)
         0
-        (long (max 0 (long (or pointer-read-ech 0)))))
+        (long (max 0 (schema/long0 pointer-read-ech))))
 
       :else 0)))
 
@@ -1660,7 +1661,7 @@
                                              (assoc policy
                                                     :subnet subnet
                                                     :public-web-allowlisted? public-web-allowlisted?)))
-        bal (long (or voucher-balance 0))
+        bal (schema/long0 voucher-balance)
         v-ok? (true? voucher-verified?)
         v-failed? (and (true? voucher-present?) (not v-ok?))
         covered-by-voucher? (and v-ok? (>= bal raw-cost))
@@ -1802,7 +1803,7 @@
    transport continue to decode cleanly with zero wire break."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? :optional :allow-v0? true))
+    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes raw-bytes :ctx (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? :optional :allow-v0? true)} env2/wire-stages)
           res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
@@ -1819,15 +1820,17 @@
    (when-let [raw-input (normalize-relay-rpc-input raw-env)]
      (let [opts-m (if (map? opts) opts {})
            net-uri (or (:net-uri opts-m) (:network-uri opts-m) env2/default-net-uri)
-           u-res (env2/admit-wire-frame
-                  raw-input
-                  (assoc opts-m
-                         :mode :agent-event
-                         :channel :http
-                         :envelope-v2-read? (if (contains? opts-m :envelope-v2-read?)
-                                              (boolean (:envelope-v2-read? opts-m))
-                                              true)
-                         :net-uri net-uri))
+           [_ u-res _] (admit/admit
+                        :wire nil
+                        {:raw-bytes raw-input
+                         :ctx (assoc opts-m
+                                     :mode :agent-event
+                                     :channel :http
+                                     :envelope-v2-read? (if (contains? opts-m :envelope-v2-read?)
+                                                          (boolean (:envelope-v2-read? opts-m))
+                                                          true)
+                                     :net-uri net-uri)}
+                        env2/wire-stages)
            inner (when (:ok? u-res) (:event u-res))]
        (when (and (map? inner) (= :rpc-req (:type inner)) (= :blob-get-chunk (:op inner)))
          (let [payload (:payload inner)
@@ -1854,10 +1857,13 @@
          net-uri (or (:net-uri opts) (:network-uri rpc-ctx) (:net-uri rpc-ctx))
          ev2-read? (boolean (if (contains? opts :envelope-v2-read?) (:envelope-v2-read? opts) (get rpc-ctx :envelope-v2-read? true)))
          u-res (when (some? raw-input)
-                 (env2/admit-wire-frame
-                  raw-input
-                  (cond-> (assoc (or opts {}) :mode :agent-event :channel :http :envelope-v2-read? ev2-read?)
-                    net-uri (assoc :net-uri net-uri))))
+                 (second
+                  (admit/admit
+                   :wire nil
+                   {:raw-bytes raw-input
+                    :ctx (cond-> (assoc (or opts {}) :mode :agent-event :channel :http :envelope-v2-read? ev2-read?)
+                           net-uri (assoc :net-uri net-uri))}
+                   env2/wire-stages)))
          inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        (cond-> {:handled? false}

@@ -428,7 +428,7 @@
   "Determines whether a chunk with `:refcount` unreferenced at `:unreferenced-since-epoch`
    is eligible for garbage collection at `:current-epoch` given `:grace-epochs` (>= 4)."
   [{:keys [refcount unreferenced-since-epoch current-epoch grace-epochs]}]
-  (let [rc (long (or refcount 0))
+  (let [rc (schema/long0 refcount)
         ge (when (integer-number? grace-epochs) (long grace-epochs))]
     (cond
       (or (nil? ge) (< ge min-grace-epochs))
@@ -448,7 +448,7 @@
        :effects []}
 
       :else
-      (let [elapsed (- (long (or current-epoch 0)) (long (or unreferenced-since-epoch 0)))
+      (let [elapsed (- (schema/long0 current-epoch) (schema/long0 unreferenced-since-epoch))
             remaining (max 0 (- ge elapsed))]
         (if (>= elapsed ge)
           {:eligible? true
@@ -619,7 +619,7 @@
                       "artifact_name" (str (or artifact-name "artifact.bin"))
                       "content_type" (or content-type "application/octet-stream")
                       "chunk_size" (long (or chunk-size default-chunk-bytes))
-                      "total_bytes" (long (or total-bytes 0))
+                      "total_bytes" (schema/long0 total-bytes)
                       "total_sha256" (when (string? total-sha256) (str/lower-case (str/trim total-sha256)))
                       "state_owner" (when (string? state-owner) (str/lower-case (str/trim state-owner)))
                       "retention_policy" {"grace_epochs" (long (or grace-epochs min-grace-epochs))}
@@ -648,7 +648,7 @@
   ([state subnet path explicit-seq remote-seq]
    (let [clean-path (str/replace (str/trim (str (or path ""))) #"^/+" "")
          local-seq (core-record/state-min-seq state subnet clean-path)
-         rem-s (long (or remote-seq 0))
+         rem-s (schema/long0 remote-seq)
          prev-seq (max local-seq rem-s)
          seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
      (if (<= seq-num prev-seq)

@@ -6,6 +6,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
@@ -94,8 +95,8 @@
 (defn effective-chain-epoch
   "Returns the best-known on-chain epoch from `:epoch` and `[:account :finalized-epoch]`."
   [state]
-  (max (long (or (:epoch state) 0))
-       (long (or (get-in state [:account :finalized-epoch]) 0))))
+  (max (schema/long0 (:epoch state))
+       (schema/long0 (get-in state [:account :finalized-epoch]))))
 
 (def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
 
@@ -326,7 +327,7 @@
                              {:pointer/key [s p] :pointer/subnet s :pointer/path p :pointer/kind k
                               :pointer/authority a :pointer/tombstoned? t?
                               :pointer/target-cid (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str)
-                              :pointer/seq (long (or (:pointer/seq ptr) 0))}))))
+                              :pointer/seq (schema/long0 (:pointer/seq ptr))}))))
                  (sort-by (juxt :pointer/path :pointer/subnet))
                  vec)))]
     {:ri ri :rows out}))
@@ -353,8 +354,8 @@
                                      cs (or (some-> (:capability/subnet d) str) (str s))
                                      ct (or (norm-cap-type-str (:capability/type d)) "")
                                      pr (or (some-> (or (:capability/provider d) (:pointer/authority ptr)) str str/lower-case) "")
-                                     pe (long (or (:capability/price-echo d) 0))
-                                     bf (long (or (:capability/burn-floor d) 0))]
+                                     pe (schema/long0 (:capability/price-echo d))
+                                     bf (schema/long0 (:capability/burn-floor d))]
                                  (when (and (or (nil? sub-f) (= cs sub-f))
                                             (or (nil? type-f) (= ct type-f))
                                             (or (nil? prov-f) (= pr prov-f))
@@ -461,7 +462,7 @@
 (defn check-and-deduct-burn
   "Validates spendable balance against `burn-amt` and updates local accounting."
   [state burn-amt]
-  (let [burn (max 0 (long (or burn-amt 0)))
+  (let [burn (max 0 (schema/long0 burn-amt))
         acct (:account state)
         has-bal? (and (map? acct) (or (some? (:spendable acct)) (some? (:balance acct))))
         spendable (when has-bal? (long (parse-long-safe (or (:spendable acct) (:balance acct)) 0)))]
@@ -733,7 +734,7 @@
    Strictly preserves identity, keystores, ML-DSA-65/KEM keys, petnames, E2EE keyboxes,
    subscriptions, sessions, inbox/outbox, pins, pointers, env2-state, and Mode-B floors."
   [state fin-epoch]
-  (let [ep (long (or fin-epoch 0))
+  (let [ep (schema/long0 fin-epoch)
         voucher-cap (+ ep 15)
         old-sd (:spend-dacs state)
         new-sd (when (map? old-sd) (evict-future-vouchers old-sd voucher-cap))
@@ -787,7 +788,7 @@
     (reduce-kv
      (fn [acc k v1]
        (if (and (number? v1) (not (and excl (contains? excl k))))
-         (let [extra (- (- (long v1) (long (or (get d0 k) 0))) (long (get lifted-counts k 0)))]
+         (let [extra (- (- (long v1) (schema/long0 (get d0 k))) (long (get lifted-counts k 0)))]
            (if (pos? extra)
              (into acc (repeat extra (assoc extra-kv :fx/type :fx/diagnose :code k)))
              acc))
@@ -1084,11 +1085,11 @@
    :manifest-cid (schema/normalize-cid64 manifest-cid)
    :descriptor-hash (schema/normalize-cid64 descriptor-hash)
    :pricing-model (or pricing-model :flat)
-   :max-price-ech (long (or max-price-ech 0))
+   :max-price-ech (schema/long0 max-price-ech)
    :settlement-mode settlement-mode
    :recipient-principal (when recipient-principal (svc-canonical-principal recipient-principal))
-   :quoted-epoch (long (or quoted-epoch 0))
-   :quote-expires-epoch (long (or quote-expires-epoch 0))})
+   :quoted-epoch (schema/long0 quoted-epoch)
+   :quote-expires-epoch (schema/long0 quote-expires-epoch)})
 
 (defn compute-quote-hash
   "Canonical SHA-256 hex digest of a `bitecho.rpc.quote/v1` map."
@@ -1180,7 +1181,7 @@
   [core-st {:keys [peer service-id op subnet-id current-epoch ttl-epochs]}]
   (let [sid (svc-norm-str service-id)
         op-kw (svc-norm-enum-kw op)
-        cur-ep (long (or current-epoch 0))
+        cur-ep (schema/long0 current-epoch)
         ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))
         remote-svcs (resolve-remote-rpc-services core-st {:peer peer :subnet-id subnet-id})
         svc (first (filter #(= sid (:service-id %)) remote-svcs))]
@@ -1197,7 +1198,7 @@
                            :manifest-cid (:manifest-cid svc)
                            :descriptor-hash (:descriptor-hash svc)
                            :pricing-model (or (:pricing-model svc) :flat)
-                           :max-price-ech (long (or (:price-ech svc) 0))
+                           :max-price-ech (schema/long0 (:price-ech svc))
                            :settlement-mode (or (:settlement-mode svc) :burn)
                            :recipient-principal (:recipient-principal svc)
                            :quoted-epoch cur-ep
@@ -1309,7 +1310,7 @@
                                      (>= (count (filter unauthenticated-sig-invalid-event? cur-q)) 16))]
       (if sig-flood-suppressed?
         (bump-diag state :broadcast-sig-invalid-queue-throttled)
-        (let [next-id (inc (long (or (:last-event-id state) 0)))
+        (let [next-id (inc (schema/long0 (:last-event-id state)))
               existing-ts (when (map? ev)
                             (parse-long-safe (or (schema/safe-map-get ev "timestamp_ms")
                                                  (schema/safe-map-get ev :timestamp-ms)
@@ -1377,11 +1378,11 @@
                             :req-id req-id
                             :op (:op entry)
                             :gen-tuple [eg sg]
-                            :sent-ms (long (or (:ts-ms entry) 0))
+                            :sent-ms (schema/long0 (:ts-ms entry))
                             :deadline-ms (long dl)
                             :meta {:session-id sid
                                    :peer (:peer entry)
-                                   :ts-ms (long (or (:ts-ms entry) 0))
+                                   :ts-ms (schema/long0 (:ts-ms entry))
                                    :timeout-ms (long (or (:timeout-ms entry) 30000))}})))
                 {}
                 (or (:peer-rpc-pending state) {}))]
@@ -1445,7 +1446,7 @@
     (let [curr-epoch (effective-chain-epoch state)
           dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
                                         :current-epoch curr-epoch
-                                        :revoked-dac-ids (:revoked-dacs state)
+                                        :revocation-ids (grant/revocation-ids-for state :grants)
                                         :required-scope required-scopes})]
       (if-not (:ok? dac-res)
         (let [err (:error dac-res)]
@@ -1455,7 +1456,7 @@
               dac-spend-map (if (map? (:dac-spend state)) (:dac-spend state) {})
               current-record (get dac-spend-map dac-id)
               current-spent (if (and (map? current-record) (= (:epoch current-record) curr-epoch))
-                              (long (or (:spent current-record) 0)) 0)
+                              (schema/long0 (:spent current-record)) 0)
               new-spent (+ current-spent (long amount))]
           (if (> new-spent max-spend)
             {:ok? false :error "dac-max-spend-exceeded"}

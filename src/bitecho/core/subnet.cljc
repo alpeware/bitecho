@@ -13,6 +13,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.core.record :as record]
@@ -216,10 +217,10 @@
    Maintains clock-free monotonic `:term` across leader elections and peer heartbeats, converging to the
    peer's `:term` when adopting an already-elected leader rather than leapfrogging terms."
   [le-state event now-ms]
-  (let [t (long (or now-ms 0))
+  (let [t (schema/long0 now-ms)
         etype (:type event)
         local-term (long (:term le-state 0))
-        remote-term (if (= etype :heartbeat) (long (or (:term event) 0)) 0)
+        remote-term (if (= etype :heartbeat) (schema/long0 (:term event)) 0)
         remote-leader (when (= etype :heartbeat) (:leader-id event))
         base-term (max local-term remote-term)
         st1 (case etype
@@ -338,12 +339,12 @@
   (let [ttl-ms (long (or (get-in policy [:subnet/storage :self-owner-blob-ttl-ms])
                          default-self-owner-blob-ttl-ms))
         tracked (or (:self-owner-blobs state) {})
-        now (long (or now-ms 0))]
+        now (schema/long0 now-ms)]
     (if (or (empty? tracked) (<= now 0))
       state
       (let [expired-cids (keep (fn [[cid {:keys [added-ms]}]]
                                  (when (and (> now 0)
-                                            (>= (- now (long (or added-ms 0))) ttl-ms)
+                                            (>= (- now (schema/long0 added-ms)) ttl-ms)
                                             (not (data/blob-pinned? (get-in state [:data :blobs]) cid)))
                                    cid))
                                tracked)]
@@ -351,7 +352,7 @@
           state
           (reduce (fn [st cid]
                     (let [entry (get-in st [:data :blobs :entries cid])
-                          sz (long (or (:size entry) 0))
+                          sz (schema/long0 (:size entry))
                           hot? (some? (:bytes entry))]
                       (-> st
                           (update :self-owner-blobs dissoc cid)
@@ -407,9 +408,9 @@
                          (fressian/count-bytes (:blob/bytes blob))
                          -1)
               norm-sender (or (normalize-principal-or-pubkey sender) :self-storage)
-              now-ms (long (or (:now-ms event) 0))
+              now-ms (schema/long0 (:now-ms event))
               cleaned-st (gc-expired-self-owner-blobs state policy now-ms)
-              unpinned-cur (long (or (get-in cleaned-st [:data :blobs :unpinned-bytes]) 0))
+              unpinned-cur (schema/long0 (get-in cleaned-st [:data :blobs :unpinned-bytes]))
               unpinned-max (long (or (get-in cleaned-st [:data :blobs :max-unpinned-bytes])
                                      data/default-max-unpinned-bytes))
               sender-unpinned-cnt (count (filter (fn [[cid rec]]
@@ -555,7 +556,7 @@
                                  (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey sender
                                                                       :trust-anchors anchors
                                                                       :current-epoch (:epoch event)
-                                                                      :revoked-dac-ids (effective-revoked-ids state)})))))
+                                                                      :revocation-ids (effective-revoked-ids state)})))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
@@ -566,7 +567,7 @@
                                      (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey cert-pub
                                                                           :trust-anchors anchors
                                                                           :current-epoch (:epoch event)
-                                                                          :revoked-dac-ids (effective-revoked-ids state)})))))
+                                                                          :revocation-ids (effective-revoked-ids state)})))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
 
@@ -601,7 +602,7 @@
                      :policy policy
                      :data (data/init-data-state opts)
                      :admitted-members anchors
-                     :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations opts))
+                     :revocations (grant/hydrate-revocations opts)
                      :leader-election le-state
                      :burned-ech 0
                      :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy opts) {}))
@@ -658,7 +659,7 @@
        (or (:require-pqc-identity? instance) (:gate/require-pqc-identity? gate)) (assoc :require-pqc-identity? true)
        dac (assoc :dac dac)
        (some? cur-ep) (assoc :current-epoch cur-ep)
-       (or (set? (:revoked-dac-ids instance)) (seq revoked)) (assoc :revoked-dac-ids revoked)))))
+       (seq revoked) (assoc :revocation-ids revoked)))))
 
 ;; =============================================================================
 ;; 3. Child State-Root Anchoring (Milestone 12 / UNIFICATION.md §§4-6)
@@ -677,9 +678,9 @@
         p-sid (str (or parent-subnet (get-in child-instance [:policy :subnet/parent-id]) "global"))
         root (data/compute-merkle-root child-instance child-sid now-ms)
         last-anc (or (:anchoring-state child-instance) {})
-        c-epoch (long (or child-epoch (when (pos? (long (or (:last-child-epoch last-anc) 0))) (:last-child-epoch last-anc)) 1))
+        c-epoch (long (or child-epoch (when (pos? (schema/long0 (:last-child-epoch last-anc))) (:last-child-epoch last-anc)) 1))
         p-epoch (when parent-epoch (long parent-epoch))
-        a-seq (long (or anchor-seq (inc (long (or (:last-anchor-seq last-anc) 0)))))
+        a-seq (long (or anchor-seq (inc (schema/long0 (:last-anchor-seq last-anc)))))
         prev-cid (when-let [p (or prev-anchor-cid (:last-anchor-cid last-anc))]
                    (schema/normalize-hex p))
         state-root-map (cond-> {:bitecho/type :subnet-state-root
@@ -690,7 +691,7 @@
                                 :anchor-seq a-seq
                                 :merkle-root root
                                 :prev-anchor-cid prev-cid
-                                :timestamp (long (or now-ms 0))
+                                :timestamp (schema/long0 now-ms)
                                 :active-pointer-count (count (data/active-subnet-pointers child-instance child-sid now-ms))}
                          p-epoch (assoc :parent-epoch p-epoch))
         blob-bytes (fressian/encode-canonical state-root-map)
@@ -829,7 +830,7 @@
    `{:state updated-instance :applied? boolean :effects [...]}`."
   [instance event]
   (let [instance (or (:instance instance) instance)
-        now-ms (long (or (:now-ms event) 0))
+        now-ms (schema/long0 (:now-ms event))
         etype (:type event)
         policy (:policy instance)
         sid (:subnet/id policy)]
@@ -863,16 +864,24 @@
                    (schema/non-blank-str? gen-cid) (assoc :genesis-cid gen-cid)
                    (map? rot-reg) (assoc :rotation-registry rot-reg)
                    (map? (:target-grant event)) (assoc :target-grant (:target-grant event)))
-            {:keys [ok? state status error revocation effects]}
-            (grant/apply-grant-revocation (:grant-revocations instance) norm-rev opts)
+            {:keys [ok? status error revocation effects]}
+            (grant/apply-grant-revocation (let [gr (get-in instance [:revocations :grants])]
+                                            {:by-grant-id (or (:records gr) {}) :ids (or (:ids gr) #{})})
+                                          norm-rev opts)
             fxs (vec effects)
             inst-diag (reduce #(if (and (= :fx/diagnose (:fx/type %2)) (keyword? (:code %2)))
                                  (fx/record-diag %1 (:code %2)) %1)
                               instance fxs)]
         (if ok?
           (let [gid (or (:grant/id revocation) (:grant/id norm-rev))
-                rev-store (grant/revoke-id (grant/hydrate-revocations inst-diag) :grants gid revocation)]
-            {:state (-> inst-diag (assoc :grant-revocations state :revocations rev-store) (update :revoked-dac-ids (fnil conj #{}) gid))
+                rev-store (grant/revoke-id (grant/hydrate-revocations inst-diag) :grants gid revocation)
+                tomb-res (grant/record-revocation-tombstone
+                          (or (get-in inst-diag [:data :record-table]) (:record-table inst-diag))
+                          :grants gid {:issuer (:grant/issuer revocation) :subnet sid :record revocation})
+                inst' (-> inst-diag
+                          (assoc :revocations rev-store)
+                          (cond-> (map? (:table tomb-res)) (update :data record/set-record-table (:table tomb-res))))]
+            {:state inst'
              :applied? true :status status :grant-id gid :effects fxs})
           {:state inst-diag :applied? false :error error :effects fxs}))
 
@@ -894,7 +903,7 @@
           (let [econ (:subnet/economy policy)
                 econ-mode (:economy/mode econ :none)
                 burn-floor (long (:economy/burn-floor econ 0))
-                provided-burn (long (or (:burn event) 0))
+                provided-burn (schema/long0 (:burn event))
                 paid-op? (and (not= econ-mode :none)
                               (contains? #{:put-blob :publish-pointer} etype))
                 pay-res (if paid-op?
@@ -984,23 +993,26 @@
                         norm-wsub (when is-witness-path?
                                     (witness/normalize-witness-subnet-id (:pointer/subnet ptr)))
                         witness-v (when (and is-witness-path? (or (not requires-target-blob?) (:hit? pre-blob-read)))
-                                    (witness/admit-witness-pointer
-                                     ptr
-                                     {:blob (:blob pre-blob-read)
-                                      :prev-desc (get-in inst1 [:witness-state norm-wsub :latest-committee])
-                                      :committee-desc (or (:committee-desc event)
-                                                          (get-in inst1 [:witness-state norm-wsub :latest-committee]))
-                                      :seen-witness-buckets (or (get-in inst1 [:witness-state norm-wsub :seen-buckets]) {})
-                                      :validator-committee (or (:validator-committee inst1)
-                                                               (get-in policy [:subnet/gate :gate/trust-anchors]))
-                                      :governance-signers (:governance-signers inst1)
-                                      :eligible-pool (or (:eligible-pool event)
-                                                         (get-in inst1 [:witness-state norm-wsub :eligible-pool]))
-                                      :final-qc (:final-qc event)
-                                      :genesis-cid (or (:network-genesis-cid inst1) (:subnet/genesis-policy-cid policy))
-                                      :network-uri (or (:network-uri inst1) "devnet.bitecho.org")
-                                      :policy (or (:witness-election-params inst1) (:policy event))
-                                      :require-pqc-identity? (:require-pqc-identity? inst1)}))]
+                                    (second
+                                     (admit/admit
+                                      :witness-pointer {}
+                                      {:ptr ptr
+                                       :opts {:blob (:blob pre-blob-read)
+                                              :prev-desc (get-in inst1 [:witness-state norm-wsub :latest-committee])
+                                              :committee-desc (or (:committee-desc event)
+                                                                  (get-in inst1 [:witness-state norm-wsub :latest-committee]))
+                                              :seen-witness-buckets (or (get-in inst1 [:witness-state norm-wsub :seen-buckets]) {})
+                                              :validator-committee (or (:validator-committee inst1)
+                                                                       (get-in policy [:subnet/gate :gate/trust-anchors]))
+                                              :governance-signers (:governance-signers inst1)
+                                              :eligible-pool (or (:eligible-pool event)
+                                                                 (get-in inst1 [:witness-state norm-wsub :eligible-pool]))
+                                              :final-qc (:final-qc event)
+                                              :genesis-cid (or (:network-genesis-cid inst1) (:subnet/genesis-policy-cid policy))
+                                              :network-uri (or (:network-uri inst1) "devnet.bitecho.org")
+                                              :policy (or (:witness-election-params inst1) (:policy event))
+                                              :require-pqc-identity? (:require-pqc-identity? inst1)}}
+                                      witness/witness-pointer-stages)))]
                     (cond
                       (and requires-target-blob? (not (:hit? pre-blob-read)))
                       (let [diag (cond
@@ -1077,7 +1089,7 @@
                                                                  (get-in inst2 [:anchoring-state :last-merkle-root])))
                                                   (apply-subnet-anchor
                                                    inst2 sid policy anc-cfg creds
-                                                   (inc (long (or (get-in inst2 [:anchoring-state :last-child-epoch]) 0)))
+                                                   (inc (schema/long0 (get-in inst2 [:anchoring-state :last-child-epoch])))
                                                    now-ms))]
                                     {:state (or (:state anc-res) inst2)
                                      :applied? true
@@ -1169,14 +1181,14 @@
                       (apply-subnet-anchor
                        inst1 sid policy anc-cfg creds
                        (long (or (:child-epoch event)
-                                 (inc (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0)))))
+                                 (inc (schema/long0 (get-in inst1 [:anchoring-state :last-child-epoch])))))
                        now-ms)))
 
                   :epoch-tick
                   (let [anc-cfg (get-in policy [:subnet/anchoring])
                         cadence (or (:cadence anc-cfg) (:anchoring/cadence anc-cfg) (:trigger anc-cfg))
                         creds (merge anc-cfg (:anchoring-creds inst1))
-                        last-ep (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0))
+                        last-ep (schema/long0 (get-in inst1 [:anchoring-state :last-child-epoch]))
                         next-epoch (long (or (:epoch event) (inc last-ep)))
                         interval (if (= cadence :on-change)
                                    1
@@ -1204,7 +1216,7 @@
    (canonical-directory-pop-string domain nick agent-pub sorted-hs ep prev-pub suites-str nil))
   ([domain nick agent-pub sorted-hs ep prev-pub suites-str kem-str]
    (let [base (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
-                   (str/join "," sorted-hs) "|" (long (or ep 0)) "|" (or prev-pub ""))
+                   (str/join "," sorted-hs) "|" (schema/long0 ep) "|" (or prev-pub ""))
          with-suites (if (seq suites-str) (str base "|" suites-str) base)]
      (if (seq kem-str)
        (str with-suites "|kem=" kem-str)
@@ -1229,7 +1241,7 @@
            nick (lc-trim (:nickname pop-m))
            [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
            hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
-           ep (long (or (:epoch pop-m) 0))
+           ep (schema/long0 (:epoch pop-m))
            raw-prev (:prev-pubkey pop-m)
            [prev-pub prev-v1?] (norm-pk raw-prev)
            rot-sig (:rotation-signature pop-m)
@@ -1288,7 +1300,7 @@
                         :pubkey agent-pub
                         :home-set hs
                         :epoch ep
-                        :issued-epoch (long (or issued-epoch 0))
+                        :issued-epoch (schema/long0 issued-epoch)
                         :expires-epoch exp-ep
                         :pop-signature (:pop-signature pop-map)
                         :directory-pubkey norm-dir}
@@ -1417,9 +1429,9 @@
   (let [norm-anchor (schema/normalize-hex anchor-pubkey)
         norm-agent (schema/normalize-hex agent-pubkey)
         caps (vec (sort (distinct (map #(str/lower-case (name %)) capabilities))))
-        iss-ep (long (or issued-epoch 0))
-        exp-ep (long (or expires-epoch 0))
-        max-spend (long (or max-spend-per-epoch 0))
+        iss-ep (schema/long0 issued-epoch)
+        exp-ep (schema/long0 expires-epoch)
+        max-spend (schema/long0 max-spend-per-epoch)
         canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend caps)
         dac-sig (:sig (principal/prove-wire anchor-privkey "bitecho-dac-v1"
                                             {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
@@ -1467,7 +1479,7 @@
          ctx {:subnet (:pointer/subnet pointer)
               :blobs (:store put-res)
               :current-epoch current-epoch
-              :revoked-dac-ids revoked-dac-ids
+              :revocation-ids revoked-dac-ids
               :path-acl [{:pattern "dac/*" :principal {:type :pubkey :pubkey norm-anchor}}]}]
      (cond
        (not (:ok? put-res))
@@ -1486,7 +1498,7 @@
                       (:ok? (data/verify-dac dac {:expected-agent-pubkey (:agent-pubkey dac)
                                                   :trust-anchors #{norm-anchor}
                                                   :current-epoch current-epoch
-                                                  :revoked-dac-ids revoked-dac-ids})))
+                                                  :revocation-ids revoked-dac-ids})))
                {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
                {:ok? false :error :invalid-dac}))))))))
 
@@ -1505,7 +1517,7 @@
                         :callee norm-agent
                         :candidates norm-cands
                         :price (long (or price 10))
-                        :epoch (long (or epoch 0))}
+                        :epoch (schema/long0 epoch)}
                  ice-ufrag (assoc :ice-ufrag ice-ufrag)
                  ice-pwd (assoc :ice-pwd ice-pwd))
         blob (data/make-blob (fressian/encode-canonical hs-map) "application/fressian")

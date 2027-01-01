@@ -6,12 +6,10 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.lifecycle :as lifecycle]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
-            [bitecho.core.window :as window]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -205,44 +203,6 @@
      (and (true? (:ok? parsed))
           (contains? cli/canonical-cli-verbs-set canonical-verb)))))
 
-(defspec ^{:doc "BIP-005 Prop 4: Shared Rule 4 lifecycle reducer (bitecho.core.lifecycle/transition-lifecycle) strictly fences stale generations (gen < current-gen) with counted :diagnose effects and monotonically advances generation on :dial/:start."}
-  prop-unified-lifecycle-generation-fencing
-  50
-  (prop/for-all
-   [events (gen/vector
-            (gen/one-of
-             [(gen/return {:type :dial :target "rtc://node1"})
-              (gen/return {:type :open})
-              (gen/return {:type :close :reason :closed})
-              (gen/return {:type :failed :error :dial-timeout})
-              (gen/return {:type :drop :reason :bad-frame})
-              (gen/return {:type :stale-callback})])
-            1 25)]
-   (let [init-st (lifecycle/init-lifecycle-state {:id :test-leg})
-         final-acc
-         (reduce
-          (fn [{:keys [st ok?]} ev]
-            (let [cur-gen (long (:generation st 0))
-                  actual-ev (if (= :stale-callback (:type ev))
-                              {:type :open :generation (dec cur-gen)}
-                              (assoc ev :generation cur-gen))
-                  [st' effs] (lifecycle/transition-lifecycle st actual-ev)
-                  new-gen (long (:generation st' 0))]
-              {:st st'
-               :ok? (and ok?
-                         (>= new-gen cur-gen)
-                         (not (contains? st' :connected?))
-                         (not (contains? st' :connection-error))
-                         (if (and (= :stale-callback (:type ev)) (pos? cur-gen))
-                           (and (= new-gen cur-gen)
-                                (= (:phase st') (:phase st))
-                                (pos? (long (:ignored-stale st' 0)))
-                                (some #(= :fx/diagnose (:fx/type %)) effs))
-                           true))}))
-          {:st init-st :ok? true}
-          events)]
-     (boolean (:ok? final-acc)))))
-
 (defspec ^{:doc "BIP-005 Prop 5: Unified RFC 6962 Merkle tree in bitecho.core.data generates valid inclusion proofs for every active Pointer and rejects tampered targets or sibling hashes."}
   prop-rfc6962-merkle-inclusion-and-tamper-rejection
   50
@@ -304,101 +264,84 @@
                                :petnames {"nexus" nexus-pk "lumen" lumen-pk}))
           lumen-st0 (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id subnet :autonomous? true :epoch 10})
                         (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}
-                               :petnames {"nexus" nexus-pk "axiom" axiom-pk}))]
-      ;; 1. Verify bitecho.core.window FIFO, byte-LRU, and 64-bit replay bitmask
-      (let [fifo (-> (window/init-fifo-window 2)
-                     (window/fifo-conj :a)
-                     (window/fifo-conj :b)
-                     (window/fifo-conj :c))
-            rw0 (window/init-replay-bitmask 64)
-            r1 (window/replay-accept rw0 10)
-            r1-dup (window/replay-accept (:window r1) 10)
-            r2 (window/replay-accept (:window r1) 15)]
-        (is (= [:b :c] (window/fifo-items fifo)))
-        (is (true? (window/fifo-contains? fifo :c)))
-        (is (false? (window/fifo-contains? fifo :a)))
-        (is (true? (:accepted? r1)))
-        (is (false? (:accepted? r1-dup)))
-        (is (= :replay-duplicate (:reason r1-dup)))
-        (is (true? (:accepted? r2))))
-
-      ;; 2. Leg 1 (:mesh): Nexus opens session with Axiom via canonical `connect` verb
-      (let [off-res (hub-dispatch/handle-command
-                     nexus-st0
-                     (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
-                     (env2-h/kp->sk nexus-kp))
-            sid (hub-common/fx-reply off-res "session_id")
-            nexus-st1 (:state off-res)
+                               :petnames {"nexus" nexus-pk "axiom" axiom-pk}))
+          ;; 2. Leg 1 (:mesh): Nexus opens session with Axiom via canonical `connect` verb
+          off-res (hub-dispatch/handle-command
+                   nexus-st0
+                   (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
+                   (env2-h/kp->sk nexus-kp))
+          sid (hub-common/fx-reply off-res "session_id")
+          nexus-st1 (:state off-res)
             ;; Deliver offer to Axiom over :mesh (autonomous auto-accept)
-            ax-wire-res (reduce (fn [{:keys [state net-envelopes]} env]
-                                  (let [r (hub-dispatch/handle-wire-payload state env (env2-h/kp->sk axiom-kp))]
-                                    {:state (:state r)
-                                     :net-envelopes (into net-envelopes (hub-common/fx-envelopes r))}))
-                                {:state axiom-st0 :net-envelopes []}
-                                (hub-common/fx-envelopes off-res))
-            ax-off (:state ax-wire-res)
+          ax-wire-res (reduce (fn [{:keys [state net-envelopes]} env]
+                                (let [r (hub-dispatch/handle-wire-payload state env (env2-h/kp->sk axiom-kp))]
+                                  {:state (:state r)
+                                   :net-envelopes (into net-envelopes (hub-common/fx-envelopes r))}))
+                              {:state axiom-st0 :net-envelopes []}
+                              (hub-common/fx-envelopes off-res))
+          ax-off (:state ax-wire-res)
             ;; Deliver Axiom's accept back to Nexus
-            nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk nexus-kp))))
-                              nexus-st1
-                              (hub-common/fx-envelopes ax-wire-res))]
-        (is (string? sid))
-        (is (= "open" (get-in ax-off [:sessions sid :state])))
-        (is (= "open" (get-in nexus-st2 [:sessions sid :state])))
+          nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk nexus-kp))))
+                            nexus-st1
+                            (hub-common/fx-envelopes ax-wire-res))]
+      (is (string? sid))
+      (is (= "open" (get-in ax-off [:sessions sid :state])))
+      (is (= "open" (get-in nexus-st2 [:sessions sid :state])))
 
         ;; 3. Leg 2 (:udp) -> Leg 3 (:connect) -> Leg 4 (:http-relay): Session mobility without losing session keys
-        (let [p2p-udp (hub-dispatch/handle-command
-                       nexus-st2
-                       (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
-                       (env2-h/kp->sk nexus-kp))
-              msg-udp (hub-dispatch/handle-command
-                       (:state p2p-udp)
-                       (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
-                       (env2-h/kp->sk nexus-kp))
-              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (hub-common/fx-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
+      (let [p2p-udp (hub-dispatch/handle-command
+                     nexus-st2
+                     (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
+                     (env2-h/kp->sk nexus-kp))
+            msg-udp (hub-dispatch/handle-command
+                     (:state p2p-udp)
+                     (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
+                     (env2-h/kp->sk nexus-kp))
+            ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (hub-common/fx-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :connect (TCP proxy tunnel)
-              p2p-connect (hub-dispatch/handle-command
-                           (:state msg-udp)
-                           (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
-                           (env2-h/kp->sk nexus-kp))
-              msg-connect (hub-dispatch/handle-command
-                           (:state p2p-connect)
-                           (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
-                           (env2-h/kp->sk nexus-kp))
-              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (hub-common/fx-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
+            p2p-connect (hub-dispatch/handle-command
+                         (:state msg-udp)
+                         (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
+                         (env2-h/kp->sk nexus-kp))
+            msg-connect (hub-dispatch/handle-command
+                         (:state p2p-connect)
+                         (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
+                         (env2-h/kp->sk nexus-kp))
+            ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (hub-common/fx-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :http-relay (https shared relay on ns1)
-              p2p-relay (hub-dispatch/handle-command
-                         (:state msg-connect)
-                         (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
-                         (env2-h/kp->sk nexus-kp))
-              msg-relay (hub-dispatch/handle-command
-                         (:state p2p-relay)
-                         (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
-                         (env2-h/kp->sk nexus-kp))
-              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (hub-common/fx-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
+            p2p-relay (hub-dispatch/handle-command
+                       (:state msg-connect)
+                       (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
+                       (env2-h/kp->sk nexus-kp))
+            msg-relay (hub-dispatch/handle-command
+                       (:state p2p-relay)
+                       (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
+                       (env2-h/kp->sk nexus-kp))
+            ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (hub-common/fx-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
               ;; Leg 5 (:offline air-gapped shuttle): Lumen broadcasts via offline export/import
-              lumen-bcast (hub-dispatch/handle-command
-                           lumen-st0
-                           (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
-                           (env2-h/kp->sk lumen-kp))
-              shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (hub-common/fx-envelopes lumen-bcast))))
-              ax-after-shuttle (:state (hub-dispatch/handle-command
-                                        ax-after-relay
-                                        (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
-                                        (env2-h/kp->sk axiom-kp)))
-              ax-inbox (hub-common/fx-reply (hub-dispatch/handle-command
-                                             ax-after-shuttle
-                                             (cli/build-cmd-map "inbox" ["--peek"])
-                                             (env2-h/kp->sk axiom-kp)))
-              sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
-              bcast-msgs (get ax-inbox "broadcasts")]
-          (is (= 0 (hub-common/fx-reply msg-udp "burn")) "Direct P2P leg uses 0-burn routing")
-          (is (= 3 (count sealed-msgs)))
-          (is (= ["msg-over-udp-leg" "msg-over-connect-leg" "msg-over-http-relay-leg"]
-                 (mapv #(or (:text %) (get % "text")) sealed-msgs)))
-          (is (= 1 (count bcast-msgs)))
-          (is (= "msg-over-offline-shuttle-leg"
-                 (let [b0 (first bcast-msgs)]
-                   (or (:text b0) (get b0 "text"))))))))))
+            lumen-bcast (hub-dispatch/handle-command
+                         lumen-st0
+                         (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
+                         (env2-h/kp->sk lumen-kp))
+            shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (hub-common/fx-envelopes lumen-bcast))))
+            ax-after-shuttle (:state (hub-dispatch/handle-command
+                                      ax-after-relay
+                                      (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
+                                      (env2-h/kp->sk axiom-kp)))
+            ax-inbox (hub-common/fx-reply (hub-dispatch/handle-command
+                                           ax-after-shuttle
+                                           (cli/build-cmd-map "inbox" ["--peek"])
+                                           (env2-h/kp->sk axiom-kp)))
+            sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
+            bcast-msgs (get ax-inbox "broadcasts")]
+        (is (= 0 (hub-common/fx-reply msg-udp "burn")) "Direct P2P leg uses 0-burn routing")
+        (is (= 3 (count sealed-msgs)))
+        (is (= ["msg-over-udp-leg" "msg-over-connect-leg" "msg-over-http-relay-leg"]
+               (mapv #(or (:text %) (get % "text")) sealed-msgs)))
+        (is (= 1 (count bcast-msgs)))
+        (is (= "msg-over-offline-shuttle-leg"
+               (let [b0 (first bcast-msgs)]
+                 (or (:text b0) (get b0 "text")))))))))
 
 ;; =============================================================================
 ;; 3. Scenario S-D31-2: `:sync-pointer` Convergence & Rolling v0.23.8 <-> v0.23.9

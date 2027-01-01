@@ -10,6 +10,7 @@
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
@@ -3791,10 +3792,11 @@
               (upd-peer! :peer-cid cid)
               (when-let [payload (:payload evt)]
                 (let [cur-gen (schema/long0 (get-in @ingress-peers-atom [peer-key :bound-gen]))
-                      admitted (env2/admit-wire-frame
-                                payload
-                                (cond-> {:mode :agent-event :envelope-v2-read? true}
-                                  (pos? cur-gen) (assoc :cur-gen cur-gen)))
+                      admitted (second (admit/admit :wire nil
+                                                    {:raw-bytes payload
+                                                     :ctx (cond-> {:mode :agent-event :envelope-v2-read? true}
+                                                            (pos? cur-gen) (assoc :cur-gen cur-gen))}
+                                                    env2/wire-stages))
                       inner-ev (:event admitted)
                       v2-ok? (and (:ok? admitted) (map? inner-ev))
                       bind-v2? (and v2-ok? (= :p2p-link-bind (:type inner-ev)))
@@ -5561,26 +5563,26 @@
   "Shared Fressian state decode, corrupt fallback diagnostic, `.v0238.bak` backup,
    and legacy migration handler across Node.js & JVM."
   [state-file raw-bytes opts {:keys [on-corrupt! backup-v0238! migrate-legacy!]}]
-  (let [decoded (try
+  (let [sf (str state-file)
+        decoded (try
                   (hub-pers/decode-light-state raw-bytes)
                   (catch #?(:clj Exception :cljs :default) e
-                    {::corrupt-error (or (ex-message e)
-                                         #?(:clj (.getMessage ^Exception e) :cljs (.-message e))
-                                         (str e))}))]
+                    {::corrupt-error (or (ex-message e) (str e))}))]
     (if (or (not (map? decoded)) (contains? decoded ::corrupt-error))
       (do
         (when on-corrupt!
-          (on-corrupt! {:fx/type :fx/diagnose
-                        :reason :local-state-corrupt-fallback
-                        :error "local-state-corrupt-fallback"
-                        :state-file (str state-file)
-                        :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")}))
+          (on-corrupt! (fx/diag-fx :local-state-corrupt-fallback
+                                   {:reason :local-state-corrupt-fallback
+                                    :error "local-state-corrupt-fallback"
+                                    :state-file sf
+                                    :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")})))
         nil)
       (do
-        (when (and backup-v0238! (hub-pers/legacy-v0238-state? decoded))
-          (backup-v0238! (str state-file ".v0238.bak") raw-bytes))
-        (let [migrated-v0238 (hub-pers/migrate-light-state (kernel/light-state decoded))
-              mig-res (migrate-legacy! (str state-file) migrated-v0238 opts)]
+        (when (and backup-v0238! (not (some decoded [:record-table :pointers]))
+                   (or (some #(seq (get decoded %)) [:artifact-pointers :storage-pointers :capabilities])
+                       (seq (get-in decoded [:governance :pointers]))))
+          (backup-v0238! (str sf ".v0238.bak") raw-bytes))
+        (let [mig-res (migrate-legacy! sf (hub-pers/migrate-light-state (kernel/light-state decoded)) opts)]
           (if (:ok? mig-res)
             (dissoc (:state mig-res) :migration-deferred?)
             (-> (:state mig-res)
@@ -7007,7 +7009,7 @@
       (let [cid (:blob/cid blob)
             payload (or raw-bytes (:blob/bytes blob))
             media-type (or (:blob/media-type blob) "application/octet-stream")]
-        (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? payload))
+        (if-not (and (map? blob) (schema/non-blank-str? cid) (some? payload))
           (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil :detail "missing-blob-payload" :relay-url base-url :cid (or cid resp-cid)})
           (with-backoff-retry!
             max-r schedule! #(core-infra/compute-retry-after-delay-ms nil %)

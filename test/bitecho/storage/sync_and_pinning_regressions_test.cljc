@@ -507,7 +507,7 @@
               (str subnet)
               (if (keyword? op) (name op) (str op))
               (str (:ed-spki actor))
-              (long (or ep 0))
+              (schema/long0 ep)
               body])]
     {:bitecho/type :governance-replicate
      :subnet-id subnet
@@ -1030,7 +1030,7 @@
                    ctx io)]
         (is (true? (get resp2 "ok")) (pr-str resp2))
         (is (= 9 (get resp2 "seq")))
-        (is (zero? (long (or (get-in @state-atom [:diagnostics :artifact-put-remote-seq-lookup-failed]) 0)))))
+        (is (zero? (schema/long0 (get-in @state-atom [:diagnostics :artifact-put-remote-seq-lookup-failed])))))
 
       ;; 3. Remote lookup failure increments :artifact-put-remote-seq-lookup-failed and preserves local floor (now 9 -> 10)
       (reset! lookup-reply {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :status 503})
@@ -2492,7 +2492,7 @@
                             :dispatch-auto-reply! (fn [envs _ _ _ _ _ _] (swap! dc-sent into envs))})
                       _ ((:on-message cbs) {:payload bob-wire})]
                   (and (verify-no-downgrade @rto-sent)
-                       (pos? (long (or (get-in @sa1 [:diagnostics :env2-tx-count]) 0)))
+                       (pos? (schema/long0 (get-in @sa1 [:diagnostics :env2-tx-count])))
                        (verify-no-downgrade @poll-routed)
                        (verify-no-downgrade @poll-sub)
                        (verify-no-downgrade @once-envs)

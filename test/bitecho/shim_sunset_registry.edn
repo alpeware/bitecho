@@ -16,7 +16,6 @@
  {:fn "bitecho.hub.dispatch/commit-artifact-put-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
  {:fn "bitecho.hub.dispatch/commit-pointer-replication-compat" :introduced "BIP-068" :sunset-by "BIP-081-W4"}
  {:fn "bitecho.hub.identity/check-directory-suite-compatibility" :introduced "BIP-061" :sunset-by "BIP-081-W8"}
- {:fn "bitecho.hub.persistence/legacy-v0238-state?" :introduced "BIP-040" :sunset-by "BIP-081-W5"}
  {:fn "bitecho.hub.persistence/check-wire-format-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.hub.persistence/check-wire-version-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.light-node.cli/legacy-verb-desugar-table" :introduced "BIP-060" :sunset-by "BIP-081-W8"}

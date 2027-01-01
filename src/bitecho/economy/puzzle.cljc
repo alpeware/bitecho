@@ -571,7 +571,7 @@
       (if vault-mode?
         {:valid? false :error :vault-requires-explicit-conditions}
         {:valid? true
-         :conditions [{:type :release :receiver (:receiver env-ctx) :amount (long (or (:amount env-ctx) 0))}]})
+         :conditions [{:type :release :receiver (:receiver env-ctx) :amount (schema/long0 (:amount env-ctx))}]})
 
       (or (false? res) (nil? res))
       {:valid? false :error :puzzle-returned-false}
@@ -581,8 +581,8 @@
                             (or (vector? res) (seq? res)) (vec res)
                             :else [res])
             conditions (mapv to-cond-map raw-conds)
-            env-epoch (long (or (:epoch env-ctx) 0))
-            env-amount (long (or (:amount env-ctx) 0))]
+            env-epoch (schema/long0 (:epoch env-ctx))
+            env-amount (schema/long0 (:amount env-ctx))]
         (if-not (and (sequential? conditions) (seq conditions) (every? map? conditions))
           {:valid? false :error :invalid-puzzle-conditions}
           (loop [rem conditions

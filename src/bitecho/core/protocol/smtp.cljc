@@ -307,7 +307,7 @@
    (check-smtp-line-buffer-bound cur-len add-len default-max-smtp-line-bytes))
   ([cur-len add-len max-bytes]
    (let [cap (max 1 (long (or max-bytes default-max-smtp-line-bytes)))
-         next-len (+ (long (or cur-len 0)) (long (or add-len 0)))]
+         next-len (+ (schema/long0 cur-len) (schema/long0 add-len))]
      (if (> next-len cap)
        {:ok? false
         :effects [{:fx/type :fx/diagnose

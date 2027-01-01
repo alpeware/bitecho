@@ -230,7 +230,7 @@
                             (max 1 (long (Math/ceil (* (/ 2.0 3.0) (max 1 (count gov-signers))))))))
            tuple (witness-election-params-signing-tuple policy)
            sig-res (principal/verify-threshold gov-signers tuple (:signatures policy) thresh (witness-th-opts opts))
-           valid-cnt (long (or (:verified-count sig-res) 0))
+           valid-cnt (schema/long0 (:verified-count sig-res))
            act-ep (:wave1b-election-activation-epoch policy)
            prev-ep (when (map? prev-params) (:wave1b-election-activation-epoch prev-params))
            eff-lead (max 3 (long (or min-activation-lead 3)))]
@@ -275,10 +275,10 @@
      (:commercial-affiliation cand)
      (vec (sort (map str (:disjoint-from-commercial-operators cand))))
      (:asset bp)
-     (long (or (:amount bp) 0))
+     (schema/long0 (:amount bp))
      (str (:escrow-cid bp))
-     (long (or (:locked-until-epoch bp) 0))
-     (long (or (:registered-epoch cand) 0))]))
+     (schema/long0 (:locked-until-epoch bp))
+     (schema/long0 (:registered-epoch cand))]))
 
 (defn canonical-candidate-summary
   "Deterministic projection used for `:candidate-pool-cid` hashing and descriptor `:committee` entries."
@@ -293,11 +293,11 @@
   [cand norm-pk norm-ecid target-ep disqualified-candidates]
   (let [op-id (str (:operator-id cand))
         ctrl (str (:controller-prefix cand))
-        ep (long (or target-ep 0))]
+        ep (schema/long0 target-ep)]
     (boolean
      (some (fn [entry]
              (when (map? entry)
-               (let [until (long (or (:disqualified-until-epoch entry) 0))
+               (let [until (schema/long0 (:disqualified-until-epoch entry))
                      b-pk (normalize-witness-pubkey (:pubkey entry))
                      b-op (str (:operator-id entry))
                      b-ctrl (str (:controller-prefix entry))
@@ -384,7 +384,7 @@
                  (= (schema/normalize-hex (:puzzle-hash esc)) (slash-puzzle-cid))
                  (integer? (:amount esc))
                  (>= (long (:amount esc)) min-bond)
-                 (>= (long (:amount esc)) (long (or (:amount bp) 0)))
+                 (>= (long (:amount esc)) (schema/long0 (:amount bp)))
                  (= (long (:expires-epoch esc)) (long (or (:locked-until-epoch bp) -1)))
                  (> (long (:expires-epoch esc)) valid-until)))
        (witness-fail :witness-insufficient-bond :candidate-verify {:pubkey norm-pk :escrow-cid ecid})
@@ -552,7 +552,7 @@
    (schema/normalize-hex (:network-genesis-cid desc))
    (str (:subnet-id desc))
    (:rotation-kind desc)
-   (long (or (:committee-epoch desc) 0))
+   (schema/long0 (:committee-epoch desc))
    (when-let [p (:prev-descriptor-cid desc)] (schema/normalize-hex p))
    (schema/normalize-hex (:candidate-pool-cid desc))
    (committee-descriptor-core desc)])
@@ -635,7 +635,7 @@
                (= :witness/committee-descriptor (:bitecho/type desc)))
     (witness-fail :untrusted-witness-committee :descriptor {:reason :malformed-descriptor})
     (let [eff-pol (merge default-witness-election-params (or policy {}))
-          q-thresh (long (or (:quorum-threshold desc) 0))
+          q-thresh (schema/long0 (:quorum-threshold desc))
           sigs (:signatures desc)
           sig-budget (+ q-thresh 2)]
       (if (or (<= q-thresh 0)
@@ -649,16 +649,16 @@
               sub-id (:subnet-id desc)
               c-ep (long (or (:committee-epoch desc) -1))
               ep-fin (long (or (:epoch-finalized desc) -1))
-              ep-nb (long (or (:not-before-epoch desc) 0))
+              ep-nb (schema/long0 (:not-before-epoch desc))
               ep-eff (long (or (:epoch-effective desc) -1))
               v-from (long (or (:valid-from-epoch desc) -1))
               v-until (long (or (:valid-until-epoch desc) -1))
-              min-ke (long (or (:min-key-epoch desc) 0))
+              min-ke (schema/long0 (:min-key-epoch desc))
               max-val-span (long (:max-committee-validity-epochs eff-pol))
               eff-lead (max 3 (long configured-lead))
               prev-cid (when prev-desc (compute-descriptor-cid prev-desc))
               computed-cid (compute-descriptor-cid desc)
-              exp-min-ke (if prev-desc (long (or (:min-key-epoch prev-desc) 0)) 1)
+              exp-min-ke (if prev-desc (schema/long0 (:min-key-epoch prev-desc)) 1)
               outgoing-pks (when prev-desc (mapv :pubkey (:committee prev-desc)))
               outgoing-thresh (when prev-desc (long (:quorum-threshold prev-desc)))
               val-pks (vec (keep normalize-witness-pubkey validator-committee))
@@ -936,7 +936,7 @@
          (witness-fail :witness-signature-budget-exceeded :batch-verify
                        {:sig-count (when (sequential? sigs) (count sigs)) :budget budget})
          (let [w-ep (long witness-epoch)
-               v-from (long (or (:valid-from-epoch desc) 0))
+               v-from (schema/long0 (:valid-from-epoch desc))
                v-until (long (or (:valid-until-epoch desc) -1))]
            (if (or (< w-ep v-from) (> w-ep v-until))
              (witness-fail :mode-b-stale-checkpoint :batch-verify
@@ -947,7 +947,7 @@
                           (schema/normalize-hex merkle-root)]
                    comm-pks (mapv :pubkey (:committee desc))
                    res (principal/verify-threshold comm-pks tuple sigs q-thresh (witness-th-opts opts))
-                   valid-n (long (or (:verified-count res) 0))]
+                   valid-n (schema/long0 (:verified-count res))]
                (if (< valid-n q-thresh)
                  (witness-fail :untrusted-witness-committee :batch-verify
                                {:valid-witness-sigs valid-n :required q-thresh})
@@ -1020,13 +1020,7 @@
             idx (mod (+ (long off) (long epoch)) n)]
         (nth members idx)))))
 
-(defn admit-witness-pointer
-  "Verifies and admits canonical `witness/<norm-subnet-id>/{committee,batch}/<epoch>` pointers (`W2.4`):
-   - Enforces canonical lowercase path syntax & exact subnet match
-   - Verifies content-addressed `:blob` bytes against `:pointer/target`
-   - For `:committee`: requires validator/governance publisher & valid committee descriptor
-   - For `:batch`: requires elected `select-witness-coordinator` authority, 64-epoch cadence guard,
-     and PQC witness quorum (`:forbidden-witness-descriptor-publish` / `:witness-cadence-exceeded`)."
+(defn- witness-pointer-eval
   [ptr {:keys [blob prev-desc committee-desc seen-witness-buckets validator-committee
                governance-signers cadence-interval-epochs]
         :as opts}]
@@ -1108,6 +1102,15 @@
                          :merkle-root (schema/normalize-hex (:merkle-root decoded))
                          :seen-witness-buckets (:buckets cad)
                          :effects []}))))))))))))
+
+(defn- witness-pointer-stage
+  [state {:keys [ptr opts]}]
+  (let [res (witness-pointer-eval ptr (or opts {}))]
+    [state (assoc res :verdict (if (:ok? res) :admit :deny)) (vec (:effects res))]))
+
+(def witness-pointer-stages
+  "BIP-081 W5 (CC-4.2): Pure `:witness-pointer` profile stage vector for `bitecho.core.admit/admit`."
+  [witness-pointer-stage])
 
 ;; =============================================================================
 ;; Trust-Root Manifest, Boot Verification, & Mode-B Release-Generation Floors
@@ -1219,7 +1222,7 @@
                              (integer? (:max-epochs sunset))
                              (<= 1 (long (:max-epochs sunset)) 100000))
              wc (:trusted-witness-committee manifest)
-             threshold (long (or (:threshold wc) 0))]
+             threshold (schema/long0 (:threshold wc))]
          (cond
            (or (not emb-str)
                (not= emb-str computed)
@@ -1706,7 +1709,7 @@
    MUST NOT loop restarting `.lkg` (which would hit `:mode-b-floor-release-generation-mismatch`
    forever). Returns `{:ok? false :halt-crash-loop? true :quarantine-lkg? true :recovery-required? true}`."
   [persisted-floors lkg-generation opts]
-  (let [lkg-gen (long (or lkg-generation 0))
+  (let [lkg-gen (schema/long0 lkg-generation)
         res (check-floor-release-generation persisted-floors lkg-gen opts)]
     (if (:ok? res)
       res

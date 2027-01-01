@@ -1448,7 +1448,7 @@
    and `(count rotated-bytes) > (:offset cursor)`, then resets to `{:offset 0 :ino active-ino}` and reads
    complete lines from active. Returns `{:cursor' {:offset n :ino i} :lines [...]}`."
   [fs cursor]
-  (let [last-off (max 0 (long (or (:offset cursor) 0)))
+  (let [last-off (max 0 (schema/long0 (:offset cursor)))
         last-ino (:ino cursor)
         active-ino (:active-ino fs)
         active-str (str (or (:active-bytes fs) ""))
@@ -1484,7 +1484,7 @@
    Shells inject `{:stat-meta fn :read-lines! fn}` where `:stat-meta` returns `{:ino id :size n}` or nil."
   [path cursor {:keys [stat-meta read-lines!]}]
   (let [p (str path)
-        last-off (max 0 (long (or (:offset cursor) 0)))
+        last-off (max 0 (schema/long0 (:offset cursor)))
         last-ino (:ino cursor)]
     (if-let [cur (stat-meta p)]
       (let [cur-ino (:ino cur)
@@ -1569,7 +1569,7 @@
   {"ok" false
    "error" "control-channel-unobserved"
    "outcome_unobserved" true
-   "timeout_ms" (long (or timeout-ms 0))
+   "timeout_ms" (schema/long0 timeout-ms)
    "message" "Control channel timed out before observing session outcome; inspect `ctl status` for actual session state."})
 
 ;; =============================================================================

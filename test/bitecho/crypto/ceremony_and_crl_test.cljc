@@ -259,20 +259,20 @@
         (is (= "mldsa65" (:sig-alg st)))
         (is (true? (:require-pqc-identity? st)))
         (is (true? (:require-pqc? st))))
-      (is (= "echp1test" (get sf-fresh "principal_id")))
-      (is (= "mldsa65" (get sf-fresh "sig_alg")))
-      (is (true? (get sf-fresh "require_pqc_identity")))
-      (is (true? (get sf-fresh "require_pqc")))
+      (is (and (= "echp1test" (get sf-fresh "principal_id"))
+               (= "mldsa65" (get sf-fresh "sig_alg"))
+               (true? (get sf-fresh "require_pqc_identity"))
+               (true? (get sf-fresh "require_pqc"))))
       ;; Axiom M1: ctl status / /statusz (status-core/render-status) must also echo all 4 flags from state
       (let [rendered (status-core/render-status st-fresh {:runtime :nodejs})
             sf-status (get rendered "security_flags")]
-        (is (= "echp1test" (get sf-status "principal_id")))
-        (is (= "mldsa65" (get sf-status "sig_alg")))
-        (is (true? (get sf-status "require_pqc_identity")))
-        (is (true? (get sf-status "require_pqc")))
-        (is (true? (get sf-status "env2_read")))
-        (is (true? (get sf-status "env2_emit")))
-        (is (true? (get sf-status "env2_pin_enforce")))
+        (is (and (= "echp1test" (get sf-status "principal_id"))
+                 (= "mldsa65" (get sf-status "sig_alg"))
+                 (true? (get sf-status "require_pqc_identity"))
+                 (true? (get sf-status "require_pqc"))
+                 (true? (get sf-status "env2_read"))
+                 (true? (get sf-status "env2_emit"))
+                 (true? (get sf-status "env2_pin_enforce"))))
         (is (= "enforcing" (get sf-status "env2_pin_status"))))))
 
   (testing "Vector M1: non-default --envelope-v2-* flags propagate end-to-end (fresh & loaded) into startup-security-flags and ctl status (deprecated --envelope-v2-pin-persist ignored cleanly)"
@@ -484,13 +484,13 @@
           relay-res (relay/reduce-relay relay-st {:type :relay-submit :envelope env :now-ms 1796942000000})
           st0 (sm/init-state [ed-pub-hex] ed-pub-hex {:basalt-max-view-size 4})
           sm-res (sm/handle-event st0 (assoc unwrapped :dsa-provider prov))]
-      (is (true? (:ok? env-res)))
-      (is (contains? core-mesh/allowed-agent-events :principal-rotate))
-      (is (contains? core-mesh/allowed-network-events :principal-rotate))
-      (is (some? unwrapped))
-      (is (= :principal-rotate (:type unwrapped)))
-      (is (true? (:ok? relay-res)))
-      (is (some #(= :validators (:to %)) (:effects relay-res)))
+      (is (and (true? (:ok? env-res))
+               (contains? core-mesh/allowed-agent-events :principal-rotate)
+               (contains? core-mesh/allowed-network-events :principal-rotate)
+               (some? unwrapped)
+               (= :principal-rotate (:type unwrapped))
+               (true? (:ok? relay-res))
+               (some #(= :validators (:to %)) (:effects relay-res))))
       (is (= (:principal-id bundle)
              (:v1-id (get-in sm-res [:state :rotation-registry :prev->new (get-in bundle [:record :prev-principal-id])]))))))
 
@@ -551,11 +551,11 @@
                         :ed25519-privkey-bytes (:private ed-kp)
                         :epoch 240712}
                        prov)]
-      (is (true? (:ok? rebuilt)))
-      (is (= (:principal-id orig) (:principal-id rebuilt)))
-      (is (= (:prev-principal-id orig) (:prev-principal-id rebuilt)))
-      (is (true? (:ok? (principal/verify-rotation-record (:record rebuilt) prov))))
-      (is (false? (:ok? corrupt-res)))
+      (is (and (true? (:ok? rebuilt))
+               (= (:principal-id orig) (:principal-id rebuilt))
+               (= (:prev-principal-id orig) (:prev-principal-id rebuilt))
+               (true? (:ok? (principal/verify-rotation-record (:record rebuilt) prov)))
+               (false? (:ok? corrupt-res))))
       (is (= :invalid-mldsa65-seed (:error corrupt-res))))))
 
 ;; =============================================================================
@@ -661,11 +661,11 @@
                                             :metadata {:mldsa65-seed-hex "deadbeef"}})
           corrupt-res (kp/provision-keystore-mldsa65 {:keystore-map ks-corrupt
                                                       :passphrase "correct-pw"})]
-      (is (false? (:ok? bad-pw)))
-      (is (= :invalid-passphrase-or-corrupt (:error bad-pw)))
-      (is (map? (:diagnose bad-pw)))
-      (is (false? (:ok? corrupt-res)))
-      (is (= :invalid-mldsa65-seed (:error corrupt-res)))
+      (is (and (false? (:ok? bad-pw))
+               (= :invalid-passphrase-or-corrupt (:error bad-pw))
+               (map? (:diagnose bad-pw))
+               (false? (:ok? corrupt-res))
+               (= :invalid-mldsa65-seed (:error corrupt-res))))
       (is (map? (:diagnose corrupt-res))))))
 
 (deftest test-6-node-rolling-upgrade-and-strict-pqc-validator-qc
@@ -879,10 +879,10 @@
               res-leg-roll (streamlet/handle-streamlet-event st-rolling ev-far-leg)
               res-pqc-strict (streamlet/handle-streamlet-event st-strict ev-far-pqc)
               res-leg-strict (streamlet/handle-streamlet-event st-strict ev-far-leg)]
-          (is (true? (:valid? q-pqc-roll)))
-          (is (true? (:valid? q-leg-roll)))
-          (is (true? (:valid? q-pqc-strict)))
-          (is (false? (:valid? q-leg-strict)))
+          (is (and (true? (:valid? q-pqc-roll))
+                   (true? (:valid? q-leg-roll))
+                   (true? (:valid? q-pqc-strict))
+                   (false? (:valid? q-leg-strict))))
           (is (= 200 (get-in res-pqc-roll [:state :epoch]))
               "F-EPOCH-1 rolling ancestor-sync must accept PQC dual-signed quorum votes under populated :validator-keys")
           (is (= 200 (get-in res-leg-roll [:state :epoch]))
@@ -919,11 +919,11 @@
         ;; M1 regression: standalone validator render-statusz surfaces Step 2b readiness fields
         statusz-line (core-mesh/render-statusz rebound 5 6)
         statusz-parsed (core-mesh/parse-statusz-line statusz-line)]
-    (is (= (:principal-id v0) (:principal-id st0)))
-    (is (= "mldsa65" (:sig-alg st0)))
-    (is (some? (:mldsa65-keypair st0)))
-    (is (true? (:require-pqc-validator-qc? st0)))
-    (is (fressian/bytes? (get-in st0 [:validator-keys (:pubkey-hex v0) :pk-bytes])))
+    (is (and (= (:principal-id v0) (:principal-id st0))
+             (= "mldsa65" (:sig-alg st0))
+             (some? (:mldsa65-keypair st0))
+             (true? (:require-pqc-validator-qc? st0))
+             (fressian/bytes? (get-in st0 [:validator-keys (:pubkey-hex v0) :pk-bytes]))))
     ;; Snapshot sanitizer MUST strip :mldsa65-keypair (private key material)
     (is (nil? (:mldsa65-keypair stripped))
         "strip-unserializable-state must NEVER persist :mldsa65-keypair to disk")
@@ -957,13 +957,13 @@
                  :require-pqc-validator-qc? true
                  :validator-pqc-qc-ready? true})
           wire (flags/security-flags->wire echo)]
-      (is (true? (:require-pqc-validator-qc? echo)))
-      (is (true? (:validator-pqc-qc-ready? echo)))
-      (is (true? (get wire "require_pqc_validator_qc")))
-      (is (true? (get wire "validator_pqc_qc_ready")))
-      (is (true? (get wire "env2_read")))
-      (is (true? (get wire "env2_emit")))
-      (is (true? (get wire "env2_pin_enforce")))
+      (is (and (true? (:require-pqc-validator-qc? echo))
+               (true? (:validator-pqc-qc-ready? echo))
+               (true? (get wire "require_pqc_validator_qc"))
+               (true? (get wire "validator_pqc_qc_ready"))
+               (true? (get wire "env2_read"))
+               (true? (get wire "env2_emit"))
+               (true? (get wire "env2_pin_enforce"))))
       (is (= "enforcing" (get wire "env2_pin_status"))))))
 
 (deftest test-step2b-hotfix-compact-proof-wire-budget-and-lag6-catchup
@@ -1266,11 +1266,11 @@
                         :signers [{:signer-pk (:pk s1) :signer-sk (:sk s1)}
                                   {:signer-pk (:pk s2) :signer-sk (:sk s2)}]}
                        base-04)]
-        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50))))
-        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50 {:require-pqc-identity? true}))))
-        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id ms) signed-04 50 {:require-pqc-identity? true}))))
-        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (str/upper-case (:principal-id s1)) signed-03 50))))
-        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) (assoc signed-03 :domain "evil.org") 50 {:require-pqc-identity? true}))))
+        (is (and (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50)))
+                 (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) signed-03 50 {:require-pqc-identity? true})))
+                 (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id ms) signed-04 50 {:require-pqc-identity? true})))
+                 (false? (:ok? (hub-fed/verify-bootstrap-descriptor (str/upper-case (:principal-id s1)) signed-03 50)))
+                 (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:principal-id s1) (assoc signed-03 :domain "evil.org") 50 {:require-pqc-identity? true})))))
         (is (= :authority-pubkey-mismatch
                (:error (hub-fed/verify-bootstrap-descriptor (:principal-id s2) signed-03 50 {:require-pqc-identity? true}))))))
 
@@ -1335,10 +1335,10 @@
            (is (= 0 (:dropped diag-res)))
            (is (= (vec (fressian/encode-wire parsed-edn))
                   (vec (fressian/encode-wire parsed-txt))))
-           (is (= (:principal-id s1) (:authority-pubkey parsed-txt)))
-           (is (= (:principal-id cust-s) (:custody-pubkey parsed-txt)))
-           (is (= (:principal-id tr-s) (:treasury-pubkey parsed-txt)))
-           (is (map? (:principal-proof parsed-txt)))
+           (is (and (= (:principal-id s1) (:authority-pubkey parsed-txt))
+                    (= (:principal-id cust-s) (:custody-pubkey parsed-txt))
+                    (= (:principal-id tr-s) (:treasury-pubkey parsed-txt))
+                    (map? (:principal-proof parsed-txt))))
            (is (thrown-with-msg?
                 Exception #"Invalid descriptor"
                 (bootstrap-codec/parse-bootstrap-edn (assoc signed :authority-pubkey (str/upper-case (:principal-id s1))))))
@@ -1405,20 +1405,20 @@
                                                       :release (:release pqc-bundle)
                                                       :envelope (:envelope pqc-bundle)
                                                       :blobs (:blobs pqc-bundle)})]
-        (is (true? (:require-pqc-identity? st-pqc)))
-        (is (nil? (:active-release st-rej)))
-        (is (= 1 (get-in st-rej [:diagnostics :dropped])))
-        (is (= :fx/diagnose (:fx/type (first effs-rej))))
-        (is (= :active (:phase st-ok)))
+        (is (and (true? (:require-pqc-identity? st-pqc))
+                 (nil? (:active-release st-rej))
+                 (= 1 (get-in st-rej [:diagnostics :dropped]))
+                 (= :fx/diagnose (:fx/type (first effs-rej)))
+                 (= :active (:phase st-ok))))
         (is (= 1 (:current-seq st-ok)))))))
 
 (deftest test-b3-browser-pqc-policy-and-bootstrap-opts
   (let [s1 (w2boot-make-mldsa65-signer "br-1")]
     (testing "B3a: resolve-browser-require-pqc? checks both top-level and :light-state"
-      (is (false? (browser/resolve-browser-require-pqc? {})))
-      (is (true? (browser/resolve-browser-require-pqc? {:light-state {:require-pqc? true}})))
-      (is (true? (browser/resolve-browser-require-pqc? {:require-pqc? true :light-state {:require-pqc? false}})))
-      (is (= sealed/default-crypto-suites (browser/resolve-browser-default-offer-suites nil)))
+      (is (and (false? (browser/resolve-browser-require-pqc? {}))
+               (true? (browser/resolve-browser-require-pqc? {:light-state {:require-pqc? true}}))
+               (true? (browser/resolve-browser-require-pqc? {:require-pqc? true :light-state {:require-pqc? false}}))
+               (= sealed/default-crypto-suites (browser/resolve-browser-default-offer-suites nil))))
       (is (= ["suite-v1-aes256gcm"] (browser/resolve-browser-default-offer-suites {:crypto-suites ["suite-v1-aes256gcm"]}))))
 
     (testing "B3b: resolve-browser-bootstrap-verify-opts honors opts/node overrides and dormant defaults"
@@ -1443,10 +1443,10 @@
                                            :sig-alg "mldsa65"})
                peer-kp (crypto/generate-keypair)
                peer-hex (fressian/bytes->hex (:public-key peer-kp))]
-           (is (true? (get-in @na [:light-state :require-pqc?])))
-           (is (true? (get-in @na [:light-state :require-pqc-identity?])))
-           (is (= (:principal-id s1) (get-in @na [:light-state :principal-id])))
-           (is (= "mldsa65" (get-in @na [:light-state :sig-alg])))
+           (is (and (true? (get-in @na [:light-state :require-pqc?]))
+                    (true? (get-in @na [:light-state :require-pqc-identity?]))
+                    (= (:principal-id s1) (get-in @na [:light-state :principal-id]))
+                    (= "mldsa65" (get-in @na [:light-state :sig-alg]))))
            ;; Downgrade session inside :sessions on node that has :require-pqc? only in :light-state -> must fail closed on send!
            (swap! na (fn [st]
                        (-> st
@@ -1571,11 +1571,11 @@
     (testing "MED-1b: oversized (>262144 hex chars) or malformed Authority Principal Proof flags explicit error"
       (let [ov-parsed (hub-fed/parse-bootstrap-descriptor-pure oversized-txt)
             mf-parsed (hub-fed/parse-bootstrap-descriptor-pure malformed-txt)]
-        (is (nil? (:principal-proof ov-parsed)))
-        (is (= :invalid-principal-proof (:principal-proof-error ov-parsed)))
-        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid ov-parsed 20))))
-        (is (nil? (:principal-proof mf-parsed)))
-        (is (= :invalid-principal-proof (:principal-proof-error mf-parsed)))
+        (is (and (nil? (:principal-proof ov-parsed))
+                 (= :invalid-principal-proof (:principal-proof-error ov-parsed))
+                 (false? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid ov-parsed 20)))
+                 (nil? (:principal-proof mf-parsed))
+                 (= :invalid-principal-proof (:principal-proof-error mf-parsed))))
         (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor pqc-pid mf-parsed 20))))))
     #?(:clj
        (let [unsigned-file (java.io.File/createTempFile "w2-unsigned-" ".txt")
@@ -1665,12 +1665,12 @@
                                                :expectedAuthorityPubkey "echp1deadbeef"})
            after-count (get-in @na [:light-state :diagnostics :untrusted-bootstrap-descriptor] 0)
            last-err (get-in @na [:light-state :diagnostics :last-error])]
-       (is (false? (aget res "ok")))
-       (is (= "untrusted-bootstrap-descriptor" (aget res "error")))
-       (is (string? (aget res "cause")))
-       (is (= (inc before-count) after-count))
-       (is (string? last-err))
-       (is (clojure.string/includes? last-err "untrusted-bootstrap-descriptor:"))
+       (is (and (false? (aget res "ok"))
+                (= "untrusted-bootstrap-descriptor" (aget res "error"))
+                (string? (aget res "cause"))
+                (= (inc before-count) after-count)
+                (string? last-err)
+                (clojure.string/includes? last-err "untrusted-bootstrap-descriptor:")))
        (testing "LOW-3 browser connect-mesh enforces expiry when currentEpoch > expires-epoch"
          (let [pqc-seed (.encode (js/TextEncoder.) "w2-r2-low3-expiry")
                pqc-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 pqc-seed))
@@ -1981,11 +1981,11 @@
             res-brick (app-release/apply-deploy-authority-crl st-edpid crl-revoke-s2 {:current-epoch 250000})
             res-revoke-ed (app-release/apply-deploy-authority-crl st-edpid crl-revoke-edpid {:current-epoch 250000})
             res-algs-ok (app-release/apply-deploy-authority-crl st-with-algs crl-revoke-s2 {:current-epoch 250000})]
-        (is (= :crl-would-brick-quorum (:error res-brick)))
-        (is (true? (:ok? res-revoke-ed)))
-        (is (contains? (get-in res-revoke-ed [:state :revoked-deploy-authorities]) (:v1-ed-pid ed1)))
-        (is (true? (:ok? res-algs-ok)))
-        (is (contains? (get-in res-algs-ok [:state :revoked-deploy-authorities]) (:principal-id s2)))))
+        (is (and (= :crl-would-brick-quorum (:error res-brick))
+                 (true? (:ok? res-revoke-ed))
+                 (contains? (get-in res-revoke-ed [:state :deploy-authority-revocations]) (:v1-ed-pid ed1))
+                 (true? (:ok? res-algs-ok))))
+        (is (contains? (get-in res-algs-ok [:state :deploy-authority-revocations]) (:principal-id s2)))))
 
     (testing "Axiom r3 MED-1: 0x04 multisig descriptor padded with 0x01 Ed25519 echp1 rejects revoking PQC signer, allows revoking ed-pid"
       (let [ed-pad (w2crl-make-ed25519-signer "h2-r4-edpad")
@@ -2015,7 +2015,7 @@
             res-ok (app-release/apply-deploy-authority-crl st-padded crl-revoke-ed {:current-epoch 250000})]
         (is (= :crl-would-brick-quorum (:error res-brick)))
         (is (true? (:ok? res-ok)))
-        (is (contains? (get-in res-ok [:state :revoked-deploy-authorities]) (:v1-ed-pid ed-pad)))))
+        (is (contains? (get-in res-ok [:state :deploy-authority-revocations]) (:v1-ed-pid ed-pad)))))
 
     (testing "H2: CRL attempting Long/MAX_VALUE or jump > cap -> :crl-floor-jump-exceeds-cap; valid CRL succeeds"
       (let [huge-floor #?(:clj Long/MAX_VALUE :cljs 9007199254740991)
@@ -2036,7 +2036,7 @@
         (is (= :crl-floor-jump-exceeds-cap (:error res-max)))
         (is (true? (:ok? res-ok)))
         (is (= 250 (get-in res-ok [:state :min-config-seq-floor])))
-        (is (contains? (get-in res-ok [:state :revoked-deploy-authorities]) (:principal-id s3)))))))
+        (is (contains? (get-in res-ok [:state :deploy-authority-revocations]) (:principal-id s3)))))))
 
 (deftest test-crl-poll-effect-persistence-roundtrip-and-cli-flags
   (let [s1 (w2crl-make-mldsa65-signer "wire-s1")
@@ -2069,7 +2069,7 @@
                            :crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
                            :trusted-deploy-authorities #{(:principal-id ms04)}
                            :min-config-seq-floor 50
-                           :revoked-deploy-authorities #{}
+                           :deploy-authority-revocations #{}
                            :persisted-policy parsed})]
         ;; HIGH-1: when :crl-url is set, :poll-tick emits ONLY :fetch-crl (NOT :fetch-pointer yet!)
         (is (= 1 (count poll-effs)))
@@ -2081,15 +2081,15 @@
         ;; After :apply-crl {:from-poll? true}, emits :persist-updater-policy AND :fetch-pointer at same gen
         (is (some #(= :fetch-pointer (:call-op %)) crl-effs))
         ;; On :crl-fetch-failed {:from-poll? true}, records counted diagnose AND emits :fetch-pointer
-        (is (= 1 (get-in st-fail [:diagnostics :causes :light-update-crl-fetch-failed])))
-        (is (some #(= :light-update-crl-fetch-failed (:reason %)) fail-effs))
-        (is (some #(= :fetch-pointer (:call-op %)) fail-effs))
-        (is (some? persist-eff))
-        (is (= "bitecho.updater-policy/v1" (get-in persist-eff [:policy :schema])))
-        (is (= 3 (:crl-seq st1)))
-        (is (= 3 (:crl-seq st-restarted)))
-        (is (= 150 (:min-config-seq-floor st-restarted)))
-        (is (contains? (:revoked-deploy-authorities st-restarted) (:principal-id s3)))
+        (is (and (= 1 (get-in st-fail [:diagnostics :causes :light-update-crl-fetch-failed]))
+                 (some #(= :light-update-crl-fetch-failed (:reason %)) fail-effs)
+                 (some #(= :fetch-pointer (:call-op %)) fail-effs)
+                 (some? persist-eff)
+                 (= "bitecho.updater-policy/v1" (get-in persist-eff [:policy :schema]))
+                 (= 3 (:crl-seq st1))
+                 (= 3 (:crl-seq st-restarted))
+                 (= 150 (:min-config-seq-floor st-restarted))
+                 (contains? (:deploy-authority-revocations st-restarted) (:principal-id s3))))
         ;; Corrupted persisted policy fails closed cleanly (no throw)
         (is (nil? (app-release/parse-persisted-updater-policy "corrupted")))
         (is (nil? (app-release/parse-persisted-updater-policy {:crl-seq "bad"})))
@@ -2099,17 +2099,17 @@
                            {:schema "bitecho.updater-policy/v1"
                             :crl-seq "bad"
                             :min-config-seq-floor 150
-                            :revoked-deploy-authorities [(:principal-id s3)]})
+                            :deploy-authority-revocations [(:principal-id s3)]})
               st-salvaged (app-release/init-light-updater-state
                            {:node-id "wire-salvage"
                             :pointer-url "https://bitecho.org/config/devnet/active.edn"
                             :trusted-deploy-authorities #{(:principal-id ms04)}
                             :persisted-policy partial-pol})]
-          (is (= 150 (:min-config-seq-floor partial-pol)))
-          (is (= #{(:principal-id s3)} (:revoked-deploy-authorities partial-pol)))
-          (is (= [:crl-seq] (:corrupt-fields partial-pol)))
-          (is (= 150 (:min-config-seq-floor st-salvaged)))
-          (is (contains? (:revoked-deploy-authorities st-salvaged) (:principal-id s3)))
+          (is (and (= 150 (:min-config-seq-floor partial-pol))
+                   (= #{(:principal-id s3)} (:deploy-authority-revocations partial-pol))
+                   (= [:crl-seq] (:corrupt-fields partial-pol))
+                   (= 150 (:min-config-seq-floor st-salvaged))
+                   (contains? (:deploy-authority-revocations st-salvaged) (:principal-id s3))))
           (is (= 1 (get-in st-salvaged [:diagnostics :causes :persisted-updater-policy-corrupt]))))))
 
     (testing "Item (1) & Rule 6: CLI flag parsing & known-command-flags inventory for deploy CRL/quorum flags"
@@ -2125,13 +2125,13 @@
                      "--max-config-seq-floor-jump" "50000"]
                     (constantly nil))
             known (set cli/known-command-flags)]
-        (is (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:deploy-crl-url parsed)))
-        (is (= #{(:principal-id s3)} (:revoked-deploy-authorities parsed)))
-        (is (= 200 (:min-config-seq-floor parsed)))
-        (is (true? (:enforce-deploy-quorum? parsed)))
-        (is (= :active (:deploy-channel parsed)))
-        (is (= 260000 (:deploy-grace-until-epoch parsed)))
-        (is (= 50000 (:max-config-seq-floor-jump parsed)))
+        (is (and (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:deploy-crl-url parsed))
+                 (= #{(:principal-id s3)} (:deploy-authority-revocations parsed))
+                 (= 200 (:min-config-seq-floor parsed))
+                 (true? (:enforce-deploy-quorum? parsed))
+                 (= :active (:deploy-channel parsed))
+                 (= 260000 (:deploy-grace-until-epoch parsed))
+                 (= 50000 (:max-config-seq-floor-jump parsed))))
         (doseq [fl ["--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor"
                     "--enforce-deploy-quorum" "--deploy-channel" "--deploy-grace-until-epoch"
                     "--max-config-seq-floor-jump"]]
@@ -2186,7 +2186,7 @@
                         (and (true? (:ok? res))
                              (= (:crl-seq st1) (:crl-seq st-restarted))
                              (= (:min-config-seq-floor st1) (:min-config-seq-floor st-restarted))
-                             (= (:revoked-deploy-authorities st1) (:revoked-deploy-authorities st-restarted)))))))))
+                             (= (:deploy-authority-revocations st1) (:deploy-authority-revocations st-restarted)))))))))
 
 ;; =============================================================================
 ;; Graduated from window2_deploy_quorum_crl_floor_test.cljc
@@ -2295,10 +2295,10 @@
             multi-bytes (w2q-pointer-signing-bytes base-multi)
             ptr-multi-2 (assoc base-multi :principal-proofs {(:principal-id s1) (w2q-sign-0x03 s1 multi-bytes)
                                                              (:principal-id s2) (w2q-sign-0x03 s2 multi-bytes)})]
-        (is (true? (:ok? (app-release/verify-config-pointer active-state ptr-04-ok))))
-        (is (true? (:ok? (app-release/verify-config-pointer active-state ptr-multi-2))))
-        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-04-1of1))))
-        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-03))))
+        (is (and (true? (:ok? (app-release/verify-config-pointer active-state ptr-04-ok)))
+                 (true? (:ok? (app-release/verify-config-pointer active-state ptr-multi-2)))
+                 (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-04-1of1)))
+                 (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer active-state ptr-03)))))
         (is (false? (:ok? (app-release/verify-config-pointer active-state ptr-ed))))))
 
     (testing "canary.edn under :require-pqc-identity? allows 1-of-N (0x03) while still rejecting Ed25519"
@@ -2344,16 +2344,16 @@
             ptr-04-below-floor (w2q-sign-ptr-0x04 ms04 [s2 s3] (w2q-make-base-ptr (:principal-id ms04) 99))
             ;; 0x04 pointer signed by unrevoked [s2 s3] and seq 100 >= floor 100 -> ACCEPTED!
             ptr-04-ok (w2q-sign-ptr-0x04 ms04 [s2 s3] (w2q-make-base-ptr (:principal-id ms04) 100))]
-        (is (= 1 (:crl-seq st1)))
-        (is (= 100 (:min-config-seq-floor st1)))
-        (is (contains? (:revoked-deploy-authorities st1) (:pub-hex legacy-ed)))
-        (is (contains? (:revoked-deploy-authorities st1) (:principal-id s1)))
-        (is (seq effs1))
-        (is (some #(= :stale-crl-seq (:cause %)) effs-stale))
-        (is (= 1 (get-in st-stale [:diagnostics :causes :light-update-crl-rejected])))
-        (is (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-ed-revoked {:check-seq? false}))))
-        (is (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-04-revoked-member {:check-seq? false}))))
-        (is (= :below-config-seq-floor (:error (app-release/verify-config-pointer st1 ptr-04-below-floor {:check-seq? false}))))
+        (is (and (= 1 (:crl-seq st1))
+                 (= 100 (:min-config-seq-floor st1))
+                 (contains? (:deploy-authority-revocations st1) (:pub-hex legacy-ed))
+                 (contains? (:deploy-authority-revocations st1) (:principal-id s1))
+                 (seq effs1)
+                 (some #(= :stale-crl-seq (:cause %)) effs-stale)
+                 (= 1 (get-in st-stale [:diagnostics :causes :light-update-crl-rejected]))
+                 (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-ed-revoked {:check-seq? false})))
+                 (= :revoked-deploy-authority (:error (app-release/verify-config-pointer st1 ptr-04-revoked-member {:check-seq? false})))
+                 (= :below-config-seq-floor (:error (app-release/verify-config-pointer st1 ptr-04-below-floor {:check-seq? false})))))
         (is (true? (:ok? (app-release/verify-config-pointer st1 ptr-04-ok {:check-seq? false}))))))
 
     (testing "CRITICAL-1: single legacy Ed25519 key CANNOT apply a CRL during dual-anchor grace window"
@@ -2421,9 +2421,9 @@
             ;; top-level revoked #{} + config revoked #{s1} -> s1 stays revoked!
             st-both (assoc st-strict
                            :min-config-seq-floor 50
-                           :revoked-deploy-authorities #{}
+                           :deploy-authority-revocations #{}
                            :config {:min-config-seq-floor 100
-                                    :revoked-deploy-authorities #{(:principal-id s1)}})
+                                    :deploy-authority-revocations #{(:principal-id s1)}})
             crl-60 (w2q-sign-crl-0x04 ms04 [s2 s3]
                                       {:crl-seq 1
                                        :author-pubkey (:principal-id ms04)
@@ -2442,20 +2442,20 @@
                                    (:principal-id ms04) (assoc (w2q-sign-0x04 ms04 [s1 s2] pbytes)
                                                                :signer-alg :mldsa65)})
             res-spoofed (app-release/verify-config-pointer st-strict spoofed-nested)]
-        (is (= :malformed-crl (:error res-bad-crl-seq)))
-        (is (= :malformed-crl (:error res-bad-crl-floor)))
-        (is (= :malformed-crl (:error res-bad-crl-ep)))
-        (is (= :malformed-config-pointer (:error res-bad-ptr-seq)))
-        (is (= :malformed-config-pointer (:error res-bad-0x04)))
-        (is (some #(= :malformed-config-pointer (:cause %)) effs-tick-bad))
-        (is (= 1 (get-in st-tick-bad [:diagnostics :causes :light-update-pointer-rejected])))
-        (is (= :crl-not-yet-effective (:error res-future-crl)))
-        (is (= :active ch-query))
-        (is (= :active ch-frag))
-        (is (= :canary ch-canary-query))
-        (is (true? (:ok? res-both-crl)))
-        (is (= 100 (get-in res-both-crl [:state :min-config-seq-floor])))
-        (is (= :revoked-deploy-authority (:error res-both-rev)))
+        (is (and (= :malformed-crl (:error res-bad-crl-seq))
+                 (= :malformed-crl (:error res-bad-crl-floor))
+                 (= :malformed-crl (:error res-bad-crl-ep))
+                 (= :malformed-config-pointer (:error res-bad-ptr-seq))
+                 (= :malformed-config-pointer (:error res-bad-0x04))
+                 (some #(= :malformed-config-pointer (:cause %)) effs-tick-bad)
+                 (= 1 (get-in st-tick-bad [:diagnostics :causes :light-update-pointer-rejected]))
+                 (= :crl-not-yet-effective (:error res-future-crl))
+                 (= :active ch-query)
+                 (= :active ch-frag)
+                 (= :canary ch-canary-query)
+                 (true? (:ok? res-both-crl))
+                 (= 100 (get-in res-both-crl [:state :min-config-seq-floor]))
+                 (= :revoked-deploy-authority (:error res-both-rev))))
         (is (= :nested-multisig-not-allowed (:error res-spoofed)))))
 
     (testing "Axiom r4: huge out-of-range ints, mixed-key pointer maps, map :revoked, reducer-path future CRL, and exact canary path segments"
@@ -2486,7 +2486,7 @@
                              st-strict
                              (assoc (w2q-make-base-ptr (:principal-id ms04) 10) :policy-theta {[:a] 1 :b 2}))
             ;; Huge state threshold/floor + non-coll revoked do not throw
-            st-huge-cfg (assoc st-strict :active-quorum-threshold huge-int :min-config-seq-floor huge-int :revoked-deploy-authorities 5)
+            st-huge-cfg (assoc st-strict :active-quorum-threshold huge-int :min-config-seq-floor huge-int :deploy-authority-revocations 5)
             th-safe (app-release/required-deploy-threshold st-huge-cfg)
             ;; Future-effective CRL through reduce-light-update-tick :apply-crl (live reducer path!)
             init-st (app-release/init-light-updater-state
@@ -2508,24 +2508,24 @@
             ch-proto-rel (app-release/deploy-channel-for-state {:pointer-url "//canary/active.edn"})
             ch-canary-exact (app-release/deploy-channel-for-state {:pointer-url "https://x.example/config/devnet/canary.edn"})
             ch-canary-dir (app-release/deploy-channel-for-state {:pointer-url "https://x.example/canary/manifest.edn"})]
-        (is (= :malformed-crl (:error res-huge-crl-seq)))
-        (is (= :malformed-crl (:error res-huge-crl-floor)))
-        (is (= :malformed-crl (:error res-huge-crl-ep)))
-        (is (= :malformed-crl (:error res-map-revoked)))
-        (is (= :malformed-config-pointer (:error res-huge-ptr-seq)))
-        (is (= :malformed-config-pointer (:error res-huge-ptr-ep)))
-        (is (= :malformed-config-pointer (:error res-huge-ms-th)))
-        (is (= :malformed-config-pointer (:error res-mixed-domains)))
-        (is (= :malformed-config-pointer (:error res-mixed-theta)))
-        (is (= 2 th-safe))
-        (is (some #(= :crl-not-yet-effective (:cause %)) effs-after-fut))
-        (is (= 0 (:crl-seq st-after-fut)))
-        (is (= 0 (:min-config-seq-floor st-after-fut)))
-        (is (empty? (:revoked-deploy-authorities st-after-fut)))
-        (is (= :active ch-evil))
-        (is (= :active ch-upper))
-        (is (= :active ch-proto-rel))
-        (is (= :canary ch-canary-exact))
+        (is (and (= :malformed-crl (:error res-huge-crl-seq))
+                 (= :malformed-crl (:error res-huge-crl-floor))
+                 (= :malformed-crl (:error res-huge-crl-ep))
+                 (= :malformed-crl (:error res-map-revoked))
+                 (= :malformed-config-pointer (:error res-huge-ptr-seq))
+                 (= :malformed-config-pointer (:error res-huge-ptr-ep))
+                 (= :malformed-config-pointer (:error res-huge-ms-th))
+                 (= :malformed-config-pointer (:error res-mixed-domains))
+                 (= :malformed-config-pointer (:error res-mixed-theta))
+                 (= 2 th-safe)
+                 (some #(= :crl-not-yet-effective (:cause %)) effs-after-fut)
+                 (= 0 (:crl-seq st-after-fut))
+                 (= 0 (:min-config-seq-floor st-after-fut))
+                 (empty? (:deploy-authority-revocations st-after-fut))
+                 (= :active ch-evil)
+                 (= :active ch-upper)
+                 (= :active ch-proto-rel)
+                 (= :canary ch-canary-exact)))
         (is (= :canary ch-canary-dir))))
 
     (testing "Axiom r5 (1M): missing or huge/malformed :epoch on :apply-crl fails closed without throw or future-CRL bypass"
@@ -2549,12 +2549,12 @@
                                  init-st {:type :apply-crl :crl future-crl :epoch huge-int})
             ;; Direct call with missing :epoch / :current-epoch and :effective-epoch > 0 -> :missing-current-epoch
             res-direct-missing (app-release/apply-deploy-authority-crl init-st future-crl)]
-        (is (some #(= :missing-current-epoch (:cause %)) effs-missing))
-        (is (= 0 (:crl-seq st-missing)))
-        (is (empty? (:revoked-deploy-authorities st-missing)))
-        (is (some #(= :missing-current-epoch (:cause %)) effs-huge))
-        (is (= 0 (:crl-seq st-huge)))
-        (is (empty? (:revoked-deploy-authorities st-huge)))
+        (is (and (some #(= :missing-current-epoch (:cause %)) effs-missing)
+                 (= 0 (:crl-seq st-missing))
+                 (empty? (:deploy-authority-revocations st-missing))
+                 (some #(= :missing-current-epoch (:cause %)) effs-huge)
+                 (= 0 (:crl-seq st-huge))
+                 (empty? (:deploy-authority-revocations st-huge))))
         (is (= :missing-current-epoch (:error res-direct-missing)))))))
 
 (defspec ^{:doc "Property: CRL revocations are irreversible, monotonic floor ratchets upward, and sub-floor or revoked-member pointers always fail closed."}
@@ -2593,7 +2593,7 @@
                         v2 (app-release/verify-config-pointer st2 ptr-s2s3 {:check-seq? false})]
                     (and (= expected-floor (:min-config-seq-floor st2))
                          (or (not revoke-s1?)
-                             (and (contains? (:revoked-deploy-authorities st2) (:principal-id s1))
+                             (and (contains? (:deploy-authority-revocations st2) (:principal-id s1))
                                   (not (:ok? v1))))
                          (if (< ptr-seq expected-floor)
                            (= :below-config-seq-floor (:error v2))
@@ -2657,11 +2657,11 @@
           ;; Malformed hex sig in EDN pointer & CRL must fail closed
           bad-ptr-rt (assoc-in ptr-04-rt [:principal-proof :member-proofs 0 :sig] "not-hex-xyz!")
           bad-crl-rt (assoc-in crl-04-rt [:principal-proof :member-proofs 0 :sig] "abc")]
-      (is (false? (:ok? (app-release/verify-config-pointer canary-grace-state ptr-ed-rt))))
-      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-hyb-rt))))
-      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-03-rt))))
-      (is (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-04-rt))))
-      (is (true? (:ok? (app-release/verify-config-pointer active-pqc-state ptr-04-rt))))
+      (is (and (false? (:ok? (app-release/verify-config-pointer canary-grace-state ptr-ed-rt)))
+               (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-hyb-rt)))
+               (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-03-rt)))
+               (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-04-rt)))
+               (true? (:ok? (app-release/verify-config-pointer active-pqc-state ptr-04-rt)))))
       (let [crl-res (app-release/apply-deploy-authority-crl active-pqc-state crl-04-rt {:current-epoch 250000})]
         (is (true? (:ok? crl-res)))
         (is (= 1 (get-in crl-res [:state :crl-seq])))
@@ -2904,12 +2904,12 @@
                                                   {:dac-id "dac-pqc-1"
                                                    :vault-id "vault-pqc-1"
                                                    :principal-proof rev-proof})]
-        (is (true? (:ok? iss-res)))
-        (is (true? (:ok? sp-res)))
-        (is (= 990000 (:balance (cell-shadow/get-vault st3 "vault-pqc-1"))))
-        (is (= 9950 (get-in st3 [:ledger (:principal-id receiver) :balance])))
-        (is (= 50 (:total-burned st3)))
-        (is (true? (:ok? rev-res)))
+        (is (and (true? (:ok? iss-res))
+                 (true? (:ok? sp-res))
+                 (= 990000 (:balance (cell-shadow/get-vault st3 "vault-pqc-1")))
+                 (= 9950 (get-in st3 [:ledger (:principal-id receiver) :balance]))
+                 (= 50 (:total-burned st3))
+                 (true? (:ok? rev-res))))
         (is (true? (get-in rev-res [:state :vault-spend-dacs "dac-pqc-1" :revoked?])))))))
 
 (deftest test-faucet-mldsa65-voucher-and-require-pqc-identity
@@ -3375,10 +3375,10 @@
                          :root-owner-multisig {:threshold 2
                                                :pubkeys [(:principal-id s1) (:principal-id s2) (:principal-id s3)]}
                          :require-pqc-identity? true}]
-        (is (true? (sm/verify-reconfigure-membership? st-single-pqc single-rcpt)))
-        (is (false? (sm/verify-reconfigure-membership? st-single-ed-req ed-rcpt)))
-        (is (true? (sm/verify-reconfigure-membership? st-root-pqc root-rcpt-0x04)))
-        (is (false? (sm/verify-reconfigure-membership? st-root-pqc single-rcpt)))
+        (is (and (true? (sm/verify-reconfigure-membership? st-single-pqc single-rcpt))
+                 (false? (sm/verify-reconfigure-membership? st-single-ed-req ed-rcpt))
+                 (true? (sm/verify-reconfigure-membership? st-root-pqc root-rcpt-0x04))
+                 (false? (sm/verify-reconfigure-membership? st-root-pqc single-rcpt))))
         (is (true? (sm/verify-reconfigure-membership? st-root-pqc root-sigs-rcpt)))))
 
     (testing "LOW-2a: vault root-pid / owner case-normalization prevents uppercase ECHP1 root bypass"
@@ -3506,20 +3506,20 @@
             u-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env unwrap-opts))
             sm0 (make-0x04-consensus-sm-state ms04-pid rx-pid (:pub-hex carrier) 100000)
             sm1-core (:state (sm/handle-event sm0 u-core))]
-        (is (some? u-core))
-        (is (= ms04-pid (:sender u-core)))
-        (is (= 1 (count (:pending-receipts sm1-core))))
-        (is (= :transfer (:type (first (:pending-receipts sm1-core)))))
-        (is (= ms04-pid (:sender (first (:pending-receipts sm1-core)))))
-        (is (= 2500 (:amount (first (:pending-receipts sm1-core)))))
+        (is (and (some? u-core)
+                 (= ms04-pid (:sender u-core))
+                 (= 1 (count (:pending-receipts sm1-core)))
+                 (= :transfer (:type (first (:pending-receipts sm1-core))))
+                 (= ms04-pid (:sender (first (:pending-receipts sm1-core))))
+                 (= 2500 (:amount (first (:pending-receipts sm1-core))))))
         #?(:clj
            (let [u-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed env unwrap-opts))
                  sm1-shell (:state (sm/handle-event sm0 u-shell))]
-             (is (some? u-shell))
-             (is (= ms04-pid (:sender u-shell)))
-             (is (= 1 (count (:pending-receipts sm1-shell))))
-             (is (= :transfer (:type (first (:pending-receipts sm1-shell)))))
-             (is (= ms04-pid (:sender (first (:pending-receipts sm1-shell)))))
+             (is (and (some? u-shell)
+                      (= ms04-pid (:sender u-shell))
+                      (= 1 (count (:pending-receipts sm1-shell)))
+                      (= :transfer (:type (first (:pending-receipts sm1-shell))))
+                      (= ms04-pid (:sender (first (:pending-receipts sm1-shell))))))
              (is (= 2500 (:amount (first (:pending-receipts sm1-shell)))))))))
 
     (testing "Negative: 1-of-3 (< threshold) 0x04 :on-deliver is rejected fail-closed"

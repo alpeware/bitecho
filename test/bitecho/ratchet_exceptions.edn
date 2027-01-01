@@ -10,7 +10,18 @@
 ;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`.
 ;;   3. Each entry MUST carry a non-expired `:expires-bip` (`> current-bip-wave`);
 ;;      any expired or malformed entry fails CI unconditionally.
-{:v2 {}
+{:v2 {:max-reachable-browser
+      {:from 97 :to 98 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by browser target while deleting 5 bespoke admission impls & 4 stacks (:ns-count 162->161)."}
+      :max-reachable-node-light
+      {:from 95 :to 96 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by node-light target while deleting 5 bespoke admission impls & 4 stacks."}
+      :max-reachable-node-full
+      {:from 110 :to 111 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by node-full target while deleting 5 bespoke admission impls & 4 stacks."}
+      :max-reachable-jvm-light
+      {:from 93 :to 94 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by jvm-light target while deleting 5 bespoke admission impls & 4 stacks."}}
  :v3 {:min-reachable-callers-prove
       {:from 94 :to 71 :bip "BIP-081-W3" :expires-bip "BIP-081-W7"
        :reason "BIP-081 W3 (CC-7): removed all 23 reachable in-hub synchronous principal/prove calls; all hub signing now emits deferred :fx/crypto executed by IShell IKeyProvider."}}}

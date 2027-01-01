@@ -111,10 +111,10 @@
              (or (nil? issued-epoch) (integer? issued-epoch))
              (or (nil? expires-epoch) (integer? expires-epoch))
              (or (nil? max-spend-per-epoch) (integer? max-spend-per-epoch))
-             (>= (long (or issued-epoch 0)) 0)
-             (or (zero? (long (or expires-epoch 0)))
-                 (>= (long (or expires-epoch 0)) (long (or issued-epoch 0))))
-             (>= (long (or max-spend-per-epoch 0)) 0)
+             (>= (schema/long0 issued-epoch) 0)
+             (or (zero? (schema/long0 expires-epoch))
+                 (>= (schema/long0 expires-epoch) (schema/long0 issued-epoch)))
+             (>= (schema/long0 max-spend-per-epoch) 0)
              (or (nil? scopes)
                  (and (coll? scopes)
                       (every? (fn [x] (and (or (string? x) (keyword? x) (symbol? x))
@@ -122,9 +122,9 @@
                               scopes))))
     (let [norm-anchor (common/normalize-pubkey-hex anchor-pubkey)
           norm-agent (common/normalize-pubkey-hex agent-pubkey)
-          iss-ep (long (or issued-epoch 0))
-          exp-ep (long (or expires-epoch 0))
-          max-spend (long (or max-spend-per-epoch 0))
+          iss-ep (schema/long0 issued-epoch)
+          exp-ep (schema/long0 expires-epoch)
+          max-spend (schema/long0 max-spend-per-epoch)
           sorted-scopes (vec (sort (distinct (map (fn [s] (str/lower-case (name s)))
                                                   (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
           canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
@@ -154,7 +154,7 @@
 (defn canonical-dac-revoke-string
   "Single-source canonical signing string for `bitecho-dac-revoke-v1` DAC revocations."
   [norm-anchor norm-agent dac-id rev-ep]
-  (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" (long (or rev-ep 0))))
+  (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" (schema/long0 rev-ep)))
 
 (defn- valid-dac-rev-inputs?
   [{:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch]}]
@@ -172,7 +172,7 @@
   (when (valid-dac-rev-inputs? req)
     (let [norm-anchor (common/normalize-pubkey-hex anchor-pubkey)
           norm-agent (common/normalize-pubkey-hex agent-pubkey)
-          rev-ep (long (or revoked-epoch 0))]
+          rev-ep (schema/long0 revoked-epoch)]
       (common/sign-or-defer-envelope
        {:bitecho/type :dac-revocation
         :dac-id dac-id
@@ -194,7 +194,7 @@
          (let [norm-anchor (common/normalize-pubkey-hex (:anchor-pubkey rev))
                norm-agent (common/normalize-pubkey-hex (:agent-pubkey rev))
                dac-id (:dac-id rev)
-               rev-ep (long (or (:revoked-epoch rev) 0))]
+               rev-ep (schema/long0 (:revoked-epoch rev))]
            (:ok? (principal/verify-dual-wire
                   norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
                   "bitecho-dac-revoke-v1" (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
@@ -221,7 +221,7 @@
    `escrow/calculate-escrow-settlement-take` (0.5% protocol settlement take, min 1),
    the net credit `(- gross take)` is strictly `>= net-needed` (`BUG-FAUCET-SPEND-DAC` H1)."
   [net-needed]
-  (let [need (max 0 (long (or net-needed 0)))]
+  (let [need (max 0 (schema/long0 net-needed))]
     (if (zero? need)
       0
       (loop [g (max 2 (+ need (quot (* need 50) 10000)))]
@@ -242,7 +242,7 @@
   "Deterministically selects the first claimed `:faucet-spend-dacs` entry with a non-blank
    `:vault-id` and remaining cap >= `required-gross-amt`."
   [state required-gross-amt]
-  (let [req (max 0 (long (or required-gross-amt 0)))]
+  (let [req (max 0 (schema/long0 required-gross-amt))]
     (when (pos? req)
       (some (fn [d]
               (let [rem-cap (faucet-spend-dac-remaining-cap d)]
@@ -615,7 +615,7 @@
                                                active-dac (when-let [d (:dac state)]
                                                             (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                                        :current-epoch curr-ep
-                                                                                       :revoked-dac-ids (:revoked-dacs state)}))
+                                                                                       :revocation-ids (grant/revocation-ids-for state :grants)}))
                                                               d))
                                                envelope (common/wrap-agent-event intent-payload (:pubkey state) crypto-mode active-dac opts)
                                                local-escrow (cond-> {:escrow-id escrow-id :payer payer-id :receiver receiver-pub
@@ -1243,8 +1243,8 @@
                      upd-rec (get-in st-after [:spend-dacs (str dac-id)])]
                  (ok-reply (assoc state :spend-dacs (:spend-dacs st-after) :used-spend-dac-nonces (:used-spend-dac-nonces st-after))
                            {"ok" true "mode" "local-only" "dac_id" (str dac-id) "op" (name op-kw)
-                            "amount" amount "burn_fee" burn-fee "spent" (long (or (:spent upd-rec) 0))
-                            "remaining" (max 0 (- (long (or (:cap upd-rec) 0)) (long (or (:spent upd-rec) 0))))}))
+                            "amount" amount "burn_fee" burn-fee "spent" (schema/long0 (:spent upd-rec))
+                            "remaining" (max 0 (- (schema/long0 (:cap upd-rec)) (schema/long0 (:spent upd-rec))))}))
                (err-reply (common/bump-diag state :spend-dac-spend-rejected) (name (or (:error res) :spend-dac-rejected)))))))))))
 
 (defn exec-spend-dac-revoke
@@ -1309,7 +1309,7 @@
       :else
       (let [res (verify-dac parsed-dac {:expected-agent-pubkey (:pubkey state)
                                         :current-epoch (when (:epoch-initialized? state) (:epoch state))
-                                        :revoked-dac-ids (:revoked-dacs state)})]
+                                        :revocation-ids (grant/revocation-ids-for state :grants)})]
         (if-not (:ok? res)
           (err-reply state (:error res))
           (let [dac (:dac res)]
@@ -1338,8 +1338,10 @@
                    (not (str/blank? network-genesis-cid)) (assoc :genesis-cid network-genesis-cid)
                    (map? (:rotation-registry state)) (assoc :rotation-registry (:rotation-registry state))
                    (and ag? (= aid (:grant/id norm-rev))) (assoc :target-grant attached))
-            {:keys [ok? status error revocation effects] rev-st :state}
-            (grant/apply-grant-revocation (:grant-revocations state) norm-rev opts)
+            {:keys [ok? status error revocation effects]}
+            (grant/apply-grant-revocation (let [gr (get-in state [:revocations :grants])]
+                                            {:by-grant-id (or (:records gr) {}) :ids (or (:ids gr) #{})})
+                                          norm-rev opts)
             fxs (vec effects)
             st-d (reduce #(if (and (= :fx/diagnose (:fx/type %2)) (keyword? (:code %2)))
                             (common/bump-diag %1 (:code %2)) %1)
@@ -1347,9 +1349,9 @@
         (if ok?
           (let [gid (or (:grant/id revocation) (:grant/id norm-rev))
                 rev-store (grant/revoke-id (grant/hydrate-revocations st-d) :grants gid revocation)
-                st' (cond-> (assoc st-d :grant-revocations rev-st
-                                   :revocations rev-store
-                                   :revoked-dacs (conj (set (:revoked-dacs state)) gid))
+                tomb-res (grant/record-revocation-tombstone st-d :grants gid
+                                                            {:issuer (:grant/issuer revocation) :record revocation})
+                st' (cond-> (assoc (:state tomb-res st-d) :revocations rev-store)
                       (= aid gid) (assoc :dac nil))]
             (common/hub-ok st' {"ok" true "revoked" true "status" (name status) "grant_id" gid} fxs))
           (common/hub-ok st-d {"ok" false "error" (name (or error :invalid-grant-revocation))} fxs)))
@@ -1364,9 +1366,10 @@
                     (or (empty? anchors) (boolean (some #(principal/principal-equal? anchor-pubkey %) anchors)))))
           (err-reply state "unauthorized-dac-revocation")
           :else
-          (let [rev-store (grant/revoke-id (grant/hydrate-revocations state) :grants dac-id raw-rev)]
-            (ok-reply (cond-> (assoc state :revocations rev-store
-                                     :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
+          (let [rev-store (grant/revoke-id (grant/hydrate-revocations state) :grants dac-id raw-rev)
+                tomb-res (grant/record-revocation-tombstone state :grants dac-id
+                                                            {:issuer anchor-pubkey :record raw-rev})]
+            (ok-reply (cond-> (assoc (:state tomb-res state) :revocations rev-store)
                         (= aid dac-id) (assoc :dac nil))
                       {"ok" true "revoked" true "dac_id" dac-id})))))))
 
@@ -1456,7 +1459,12 @@
                            :revoked-epoch (or (:epoch state) 0)}))
             new-state (cond-> (assoc-in state [:supervised-agents agent-id :status] :revoked)
                         revocation (assoc-in [:supervised-agents agent-id :revocation] revocation)
-                        revocation (update :revoked-dacs (fnil conj #{}) (or (:dac-id revocation) revocation)))
+                        revocation (#(let [res (grant/record-revocation-tombstone
+                                                %
+                                                (or (:dac-id revocation) revocation)
+                                                {:issuer (or anchor-pub "local")
+                                                 :epoch (or (:epoch state) 0)})]
+                                       (or (:state res) %))))
             effects (cond-> [{:fx/type :fx/diagnose
                               :reason :supervised-agent-dac-revoked
                               :agent-id agent-id

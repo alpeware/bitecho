@@ -918,7 +918,7 @@
                             :trusted-deploy-authorities #{"auth-a"}
                             :poll-interval-ms poll-ms
                             :crl-url crl-url
-                            :revoked-deploy-authorities revoked
+                            :deploy-authority-revocations revoked
                             :min-config-seq-floor floor-seq})
                       st (app-rel/init-light-updater-state cfg)]
                   (and (= "node-1" (:node-id cfg))
@@ -930,8 +930,8 @@
                          (= crl-url (:crl-url cfg))
                          (not (contains? cfg :crl-url)))
                        (if (seq revoked)
-                         (= (set revoked) (:revoked-deploy-authorities cfg))
-                         (not (contains? cfg :revoked-deploy-authorities)))
+                         (= (set revoked) (:deploy-authority-revocations cfg))
+                         (not (contains? cfg :deploy-authority-revocations)))
                        (= :watching (:phase st))))))
 
 (defspec ^{:doc "G-D1a property: classify-updater-blob-response accurately classifies 206 valid/malformed Content-Range, 200 range fallback, direct ok, and error/aborted responses."}
@@ -996,7 +996,7 @@
 (deftest g-d1a-pointer-crl-policy-and-dispatcher-test
   (testing "parse-persisted-updater-policy-str handles nil, valid policy, unparseable, and read error"
     (is (nil? (app-rel/parse-persisted-updater-policy-str nil)))
-    (let [valid-str (pr-str {:v 1 :crl-seq 3 :min-config-seq-floor 42 :revoked-deploy-authorities #{"a"}})
+    (let [valid-str (pr-str {:v 1 :crl-seq 3 :min-config-seq-floor 42 :deploy-authority-revocations #{"a"}})
           parsed (app-rel/parse-persisted-updater-policy-str valid-str)]
       (is (= 3 (:crl-seq parsed)))
       (is (= 42 (:min-config-seq-floor parsed))))

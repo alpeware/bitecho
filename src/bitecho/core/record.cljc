@@ -37,6 +37,36 @@
   "Default BIP-017a minimum grace epochs before unreferenced CIDs are eligible for GC."
   4)
 
+(def default-prefix-policies
+  "BIP-081 W5 (CC-5.1): Default per-prefix retention policies on the unified `[:durable :records]` table."
+  {"grant/" :retention/latest
+   "circle/" :retention/latest
+   "data/" :retention/latest
+   "faucet/" :retention/latest
+   "governance/" :retention/latest
+   "physics/" :retention/latest})
+
+(def ^:private runtime-ephemeral-keys
+  "Runtime-only keys that MUST never survive durable boot normalization or rollback."
+  #{:connected? :connection-error :kernel :rt-slots :read-index})
+
+(def ^:private sub-table-domain-keys
+  "Legacy per-domain sub-table keys consolidated onto `[:durable :records]`."
+  [:circle :data :faucet :governance :physics])
+
+(defn resolve-prefix-retention
+  "Resolves the effective retention policy for `path` using longest matching prefix in
+   `(:prefix-policies table)`, falling back to `(:retention-policy table)` or `:retention/latest`."
+  [table path]
+  (let [p (str path)
+        policies (when (map? (:prefix-policies table)) (:prefix-policies table))
+        matched (when (seq policies)
+                  (->> policies
+                       (filter (fn [[pre _]] (and (string? pre) (str/starts-with? p pre))))
+                       (sort-by (comp count key))
+                       last))]
+    (or (when matched (val matched)) (:retention-policy table) :retention/latest)))
+
 (defn canonical-record-path
   "Validates that `path` is already in canonical relative form (non-blank string, no leading/trailing
    whitespace, no leading `/`, no `.` or `..` traversal segment, no `//`, no `\\`, no ASCII control
@@ -55,21 +85,44 @@
 (defn init-record-table
   "Initializes a pure unified Record table with explicit retention policy, quota, and grace settings."
   ([] (init-record-table {}))
-  ([{:keys [retention-policy max-archive-entries max-archive-bytes min-grace-epochs]
+  ([{:keys [retention-policy max-archive-entries max-archive-bytes min-grace-epochs prefix-policies]
      :or {retention-policy :retention/latest
           max-archive-entries default-max-archive-entries
           max-archive-bytes default-max-archive-bytes
           min-grace-epochs default-min-grace-epochs}}]
-   {:retention-policy retention-policy
-    :max-archive-entries (max 1 (long max-archive-entries))
-    :max-archive-bytes (max 1 (long max-archive-bytes))
-    :min-grace-epochs (max 0 (long min-grace-epochs))
-    :records {}
-    :by-target {}
-    :chains {}
-    :archives {}
-    :pinned-checkpoints #{}
-    :grace-queue {}}))
+   (cond-> {:retention-policy retention-policy
+            :max-archive-entries (max 1 (long max-archive-entries))
+            :max-archive-bytes (max 1 (long max-archive-bytes))
+            :min-grace-epochs (max 0 (long min-grace-epochs))
+            :records {}
+            :by-target {}
+            :chains {}
+            :archives {}
+            :pinned-checkpoints #{}
+            :grace-queue {}}
+     (map? prefix-policies) (assoc :prefix-policies prefix-policies))))
+
+(defn mount-record-table
+  "BIP-081 W5 (CC-5.1): Mounts onto an existing unified `[:durable :records]` / `:record-table`
+   or constructs a prefix-scoped table view with per-prefix retention without creating an
+   independent `init-record-table` call site in domain modules."
+  ([] (init-record-table {}))
+  ([opts-or-state]
+   (cond
+     (and (map? opts-or-state) (map? (get-in opts-or-state [:durable :records])))
+     (get-in opts-or-state [:durable :records])
+
+     (and (map? opts-or-state) (map? (:record-table opts-or-state)))
+     (:record-table opts-or-state)
+
+     (map? opts-or-state)
+     (init-record-table opts-or-state)
+
+     :else (init-record-table {})))
+  ([state opts]
+   (or (when (map? state)
+         (or (get-in state [:durable :records]) (:record-table state)))
+       (init-record-table (if (map? opts) opts {})))))
 
 (defn normalize-record
   "Purely validates and normalizes an incoming record or `:pointer/*` map.
@@ -331,7 +384,7 @@
 
 (defn- validate-strict-delta
   [existing prev-chain rec]
-  (let [depth (long (or (:chain-depth rec) 0))
+  (let [depth (schema/long0 (:chain-depth rec))
         prev-cid (:prev-cid rec)
         anchor-cid (:anchor-cid rec)
         old-target (:target existing)
@@ -364,7 +417,7 @@
       :else
       (cond
         (not= :delta prev-mode) :delta-depth-mismatch
-        (not= depth (inc (long (or (:chain-depth existing) 0)))) :delta-depth-mismatch
+        (not= depth (inc (schema/long0 (:chain-depth existing)))) :delta-depth-mismatch
         (not= anchor-cid (:anchor-cid existing)) :delta-anchor-mismatch
         :else nil))))
 
@@ -381,7 +434,11 @@
   ([table incoming]
    (apply-record table incoming {}))
   ([table incoming opts]
-   (let [eff-policy (or (:retention-policy opts) (:retention-policy table) :retention/latest)
+   (let [raw-path (when (map? incoming) (or (:path incoming) (:pointer/path incoming)))
+         eff-policy (or (:retention-policy opts)
+                        (when raw-path (resolve-prefix-retention table raw-path))
+                        (:retention-policy table)
+                        :retention/latest)
          strict-delta? (if (contains? opts :strict-delta?) (boolean (:strict-delta? opts)) true)]
      (if-not (contains? valid-retention-policies eff-policy)
        {:ok? false :applied? false :error :invalid-retention-policy :table table :unpinned-cids #{}
@@ -647,7 +704,7 @@
     (or (:raw-pointer rec)
         (cond-> {:pointer/subnet (:subnet rec) :pointer/path (:path rec)
                  :pointer/authority (:authority rec) :pointer/seq (:seq rec)
-                 :pointer/leader-term (long (or (:leader-term rec) 0))
+                 :pointer/leader-term (schema/long0 (:leader-term rec))
                  :pointer/target (:target rec) :pointer/mode (or (:mode rec) :full)}
           (:prev-cid rec) (assoc :pointer/prev-cid (:prev-cid rec))
           (:anchor-cid rec) (assoc :pointer/anchor-cid (:anchor-cid rec))
@@ -730,6 +787,18 @@
   "Single-authority helper attaching an updated `:record-table` onto `state`."
   [state rt]
   (if (map? state) (assoc state :record-table rt) state))
+
+(defn put-unified-record-table
+  "BIP-081 W5 (CC-5.1): Single-authority helper storing updated unified Record table `rt`
+   into `state-or-table` (preferring `[:durable :records]`, or updating `:record-table`
+   when mounted on a sub-domain map)."
+  [state-or-table rt]
+  (cond
+    (and (map? state-or-table) (map? (:durable state-or-table))) (assoc-in state-or-table [:durable :records] rt)
+    (and (map? state-or-table) (contains? state-or-table :record-table)) (assoc state-or-table :record-table rt)
+    (and (map? state-or-table) (map? (:records state-or-table))) rt
+    (map? state-or-table) (assoc-in state-or-table [:durable :records] rt)
+    :else rt))
 
 (defn state-min-seq
   "Canonical monotonic sequence floor at `[subnet path]` from `:record-table` and legacy maps."
@@ -835,3 +904,134 @@
                   (:capability? opts) (assoc :capability? true))
          res (apply-record rt1 in-rec opts)]
      (assoc res :state (if (:applied? res) (assoc state :record-table (:table res)) state)))))
+
+;; =============================================================================
+;; BIP-081 W5 (CC-5.1): Mounted Prefix Views, Idempotent Boot Normalizer & Rollback
+;; =============================================================================
+
+(defn unified-record-table
+  "Returns the unified Record table from `state-or-table` (`[:durable :records]`, `:record-table`,
+   or bare table map), or `nil` if absent."
+  [s]
+  (when (map? s)
+    (or (let [r (get-in s [:durable :records])] (when (map? r) r))
+        (let [r (:record-table s)] (when (map? r) r))
+        (when (map? (:records s)) s))))
+
+(defn- filter-prefix-map
+  [m pre]
+  (if (map? m)
+    (reduce-kv (fn [a k v] (if (and (vector? k) (str/starts-with? (str (second k)) pre)) (assoc a k v) a)) {} m)
+    {}))
+
+(defn prefix-records
+  "Pure view returning `{[subnet path] rec}` for all records under `prefix` in `state-or-table`."
+  [state-or-table prefix]
+  (filter-prefix-map (:records (unified-record-table state-or-table)) (str prefix)))
+
+(defn mount-prefix-view
+  "BIP-081 W5 (CC-5.1): Projects a pure prefix-scoped view over the unified Record table
+   with per-prefix retention policy and filtered `:records`, `:chains`, and `:archives`."
+  [state-or-table prefix]
+  (let [rt (or (unified-record-table state-or-table) (init-record-table))
+        pre (str prefix)]
+    {:prefix pre
+     :retention-policy (resolve-prefix-retention rt pre)
+     :records (filter-prefix-map (:records rt) pre)
+     :chains (filter-prefix-map (:chains rt) pre)
+     :archives (filter-prefix-map (:archives rt) pre)}))
+
+(defn- strip-runtime-keys
+  [state]
+  (if-not (map? state)
+    state
+    (let [s1 (apply dissoc state runtime-ephemeral-keys)]
+      (if (map? (:durable s1)) (update s1 :durable #(apply dissoc % runtime-ephemeral-keys)) s1))))
+
+(defn normalize-durable-records-on-boot
+  "BIP-081 W5 (CC-5.1): Pure, strictly idempotent local boot normalizer lifting legacy
+   `:record-table`, 5 domain sub-tables (`:circle`, `:data`, `:faucet`, `:governance`, `:physics`),
+   and legacy pointer maps into the single unified `[:durable :records]` table, while stripping
+   all runtime ephemeral keys (`:connected?`, `:connection-error`, `:kernel`, `:rt-slots`, `:read-index`).
+   Non-destructive by default (`:prune-legacy? false`, §6 Human Anchor gate)."
+  ([state] (normalize-durable-records-on-boot state {}))
+  ([state {:keys [prune-legacy?]}]
+   (if-not (map? state)
+     state
+     (let [clean (strip-runtime-keys state)
+           base-rt (or (unified-record-table clean) (init-record-table))
+           seed-rt (init-record-table (select-keys base-rt [:retention-policy :max-archive-entries :max-archive-bytes :min-grace-epochs :prefix-policies]))
+           all-tables (keep #(when (map? %) %) (concat [(get-in clean [:durable :records]) (:record-table clean)]
+                                                       (map #(get-in clean [% :record-table]) sub-table-domain-keys)))
+           all-recs (->> (concat (mapcat #(vals (:records %)) all-tables) (extract-legacy-state-pointers clean))
+                         (filter map?)
+                         (sort-by (fn [r] [(str (or (:subnet r) (:pointer/subnet r) ""))
+                                           (str (or (:path r) (:pointer/path r) ""))
+                                           (long (or (:leader-term r) (:pointer/leader-term r) 0))
+                                           (long (or (:seq r) (:pointer/seq r) 0))
+                                           (str (or (:target r) (:pointer/target r) ""))])))
+           unified (assoc (:table (fold-records seed-rt all-recs {:strict-delta? false}))
+                          :pinned-checkpoints (reduce into #{} (keep :pinned-checkpoints all-tables))
+                          :grace-queue (apply merge {} (keep :grace-queue all-tables)))
+           s1 (assoc-in clean [:durable :records] unified)]
+       (if prune-legacy?
+         (reduce #(if (map? (get %1 %2)) (update %1 %2 dissoc :record-table) %1)
+                 (dissoc s1 :record-table :pointers :artifact-pointers :storage-pointers)
+                 sub-table-domain-keys)
+         (cond-> s1 (contains? clean :record-table) (assoc :record-table unified)))))))
+
+(defn apply-revocation-tombstone
+  "BIP-081 W5 (CC-5.2): Writes a canonical `nil`-target Record tombstone at `path` into the
+   unified Record table (`[:durable :records]` / `:record-table`)."
+  [state-or-table {:keys [subnet path domain id issuer record seq leader-term]}]
+  (let [rt0 (or (unified-record-table state-or-table) (mount-record-table))
+        sub (if (schema/non-blank-str? subnet) subnet "global")
+        cur-seq (schema/long0 (get-in rt0 [:records [sub path] :seq]))
+        nxt-seq (if (and (integer? seq) (>= seq 0)) (max (long seq) (inc cur-seq)) (inc cur-seq))
+        raw-ptr (cond-> {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq nxt-seq
+                         :revocation/domain domain :revocation/id id}
+                  issuer (assoc :revocation/issuer issuer)
+                  record (assoc :revocation/record record))
+        res (apply-record rt0 {:subnet sub :path path :target nil :seq nxt-seq
+                               :leader-term (if (and (integer? leader-term) (>= leader-term 0)) (long leader-term) 0)
+                               :mode :full :raw-pointer raw-ptr}
+                          {:strict-delta? false})]
+    (if-not (:ok? res)
+      res
+      (let [rt' (:table res)]
+        {:ok? true :state (put-unified-record-table state-or-table rt') :table rt' :path path :effects (:effects res)}))))
+
+(defn revocation-tombstone-entries
+  "BIP-081 W5 (CC-5.2): Pure view returning `[domain raw-id]` pairs from `nil`-target tombstones
+   under `\"grant/\"` in the unified Record table."
+  [state-or-table]
+  (reduce-kv
+   (fn [acc [_ path] rec]
+     (if (and (map? rec) (nil? (:target rec)))
+       (let [segs (str/split (str path) #"/")
+             rp (:raw-pointer rec)
+             dom (or (:revocation/domain rp)
+                     (get {"principal" :principals "deploy-authority" :deploy-authorities "lease" :leases} (second segs) :grants))
+             rid (or (:revocation/id rp) (last segs))]
+         (if rid (conj acc [dom rid]) acc))
+       acc))
+   []
+   (prefix-records state-or-table "grant/")))
+
+(defn denormalize-durable-records-for-rollback
+  "BIP-081 W5 (CC-5.1): Tested non-destructive rollback down-path projecting unified
+   `[:durable :records]` back into legacy `:record-table` and present domain sub-tables
+   so canary rollback to an `N-1` binary preserves every record without data loss."
+  ([state] (denormalize-durable-records-for-rollback state {}))
+  ([state _opts]
+   (if-not (map? state)
+     state
+     (let [clean (strip-runtime-keys state)
+           rt (or (unified-record-table clean) (init-record-table))
+           d (dissoc (or (:durable clean) {}) :records)
+           s2 (assoc (if (seq d) (assoc clean :durable d) (dissoc clean :durable)) :record-table rt)]
+       (reduce #(if (map? (get %1 %2))
+                  (assoc-in %1 [%2 :record-table] (:table (fold-records (init-record-table) (vals (prefix-records rt (str (name %2) "/"))) {:strict-delta? false})))
+                  %1)
+               s2
+               sub-table-domain-keys)))))

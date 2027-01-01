@@ -542,7 +542,7 @@
              _ (try (node-main/run-bounded-workers! 2 2 (fn [i ok _ c?] (if (zero? i) (do (reset! p-chk c?) (reset! p-fin ok)) (throw (js/Error. "sync-boom")))) (fn [] nil))
                     (catch :default e (reset! caught (.-message e))))]
          (is (and (= 1 (get-in @sa1 [:diagnostics :remote-blob-cid-mismatch])) (nil? (get-in @cb1 [:artifact-blobs good-cid]))))
-         (is (and (some? (get-in @cb2 [:artifact-blobs good-cid])) (zero? (long (or (get-in @sa2 [:diagnostics :remote-blob-cid-mismatch]) 0)))))
+         (is (and (some? (get-in @cb2 [:artifact-blobs good-cid])) (zero? (schema/long0 (get-in @sa2 [:diagnostics :remote-blob-cid-mismatch])))))
          (is (and (= 1 (get-in @sa3 [:diagnostics :remote-blob-cid-mismatch])) (nil? (get-in @cb3 [:artifact-blobs good-cid]))))
          (is (and (= 0 before-fin) (= 1 @done-cnt) (= 1 @fail-cnt) (true? @seen-c) (= "sync-boom" @caught) (true? ((deref p-chk)))))
          ((deref p-fin))))))
@@ -613,4 +613,4 @@
                        (= (if op-bulk? :bulk-replication :control) (:pool h0))
                        (= (if op-bulk? 2 16) (:max-sockets h0))
                        (= ep (get-in st [:durable :epoch]))
-                       (pos? (long (or (get-in st [:ephemeral :persist :ignored-stale]) 0)))))))
+                       (pos? (schema/long0 (get-in st [:ephemeral :persist :ignored-stale])))))))

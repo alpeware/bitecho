@@ -406,7 +406,7 @@
                             "slot_id" slot
                             "subnet_id" subnet
                             "mode" (name (or (:mode res) :full))
-                            "hops" (long (or (:hops res) 0))}
+                            "hops" (schema/long0 (:hops res))}
                            rec-fx))
           (common/hub-ok state {"ok" false "error" (name (:error res))}))))))
 
@@ -603,7 +603,7 @@
    authoritative finalized `:balance` (avoiding double-deduction on validator sync)."
   [state publish-intent net-receipt]
   (let [{:keys [subnet path cid seq blob pointer]} publish-intent
-        burn-amt (long (max 0 (long (or (:burn publish-intent) 0))))
+        burn-amt (long (max 0 (schema/long0 (:burn publish-intent))))
         confirmed (vec (or (:confirmed-replicas net-receipt)
                            (:endpoints net-receipt)
                            (when (:ok? net-receipt) ["relay"])
@@ -768,7 +768,7 @@
                             rep-payload (cond-> {:protocol-version common/current-wire-version :wire-format common/current-wire-format
                                                  :bitecho/type :artifact-replicate :type :artifact-replicate :subnet-id subnet
                                                  :path path :cid cid :seq seq-num :blob blob :pointer ptr :sender eff-pub
-                                                 :epoch (long (or (:epoch st-after-burn) 0)) :timestamp ts}
+                                                 :epoch (schema/long0 (:epoch st-after-burn)) :timestamp ts}
                                           revoke? (assoc :tombstoned true)
                                           (not revoke?) (assoc :replicas replicas))
                             rep-envelope (merge rep-payload
@@ -1516,7 +1516,7 @@
                 :subnet p-sub
                 :path p-path
                 :local-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) min-floor 0))
-                :remote-seq (long (or (:pointer/seq ptr) 0))}}
+                :remote-seq (schema/long0 (:pointer/seq ptr))}}
 
     :equivocation
     {:ok? false
@@ -1529,8 +1529,8 @@
                 :kind diag-kind
                 :subnet p-sub
                 :path p-path
-                :leader-term (long (or (:pointer/leader-term ptr) 0))
-                :seq (long (or (:pointer/seq ptr) 0))
+                :leader-term (schema/long0 (:pointer/leader-term ptr))
+                :seq (schema/long0 (:pointer/seq ptr))
                 :existing-cid (:pointer/target existing-ptr)
                 :incoming-cid (:pointer/target ptr)}}
 
@@ -1621,7 +1621,7 @@
                        (when cid (or (get-in state [:storage-blobs cid]) (get-in state [:blobs cid]))))
               min-seq (long (or (schema/kget m "min_seq" "min-seq" :min-seq "min_expected_seq" "min-expected-seq" :min-expected-seq)
                                 (record/state-min-seq state subnet path)))]
-          (if (or (some? explicit-ptr) (and ptr blob (not sync?) (>= (long (or (:pointer/seq ptr) 0)) min-seq)))
+          (if (or (some? explicit-ptr) (and ptr blob (not sync?) (>= (schema/long0 (:pointer/seq ptr)) min-seq)))
             {:needed? false}
             {:needed? true :kind :storage-path :subnet subnet :path path :local-cid cid :min-seq min-seq :sync? sync?}))
 

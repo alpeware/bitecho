@@ -385,8 +385,8 @@
    (str (:domain descriptor))
    (normalize-nodes-for-bootstrap (:nodes descriptor))
    (str (:authority-pubkey descriptor))
-   (long (or (:issued-epoch descriptor) 0))
-   (long (or (:expires-epoch descriptor) 0))])
+   (schema/long0 (:issued-epoch descriptor))
+   (schema/long0 (:expires-epoch descriptor))])
 
 (defn- bootstrap-valid-long?
   [x]

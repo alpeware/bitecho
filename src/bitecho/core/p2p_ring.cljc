@@ -124,7 +124,7 @@
          f (max 1 (min 16 (long (or failures 1))))
          mult (bit-shift-left 1 (dec f))
          raw (min cap (* base mult))
-         seed (long (or jitter-seed 0))
+         seed (schema/long0 jitter-seed)
          ;; Pure deterministic mixing (no wall-clock or unseeded rand)
          mix (bit-and 0x7fffffff (+ (* seed 1103515245) (* f 12345)))
          frac-bps (if (pos? jbps) (mod mix (inc jbps)) 0)
@@ -214,7 +214,7 @@
                          (when (and spec (not (pubkey-hex? spec))) spec)))
              last-rx-ep (let [ep (or (:last-rx-epoch p2p) (:last-rx-epoch live-entry))]
                           (when (integer? ep) (long ep)))
-             fails (long (or (:consecutive-failures rt-entry) 0))
+             fails (schema/long0 (:consecutive-failures rt-entry))
              next-retry (let [nr (:next-retry-at-ms rt-entry)]
                           (when (integer? nr) (long nr)))]
          (cond-> {"peer_pubkey_prefix" (pubkey-prefix pk)
@@ -242,8 +242,8 @@
    - Unresolved petname -> emits counted `:p2p-ring-peer-unresolved`.
    Returns `{:ring-runtime next-rt :actions [...] :diagnostics [...]}`."
   [state ring-runtime {:keys [ring-peers now-ms min-burn-floor spendable-ech jitter-seed probe-interval-ms]}]
-  (let [eff-now (long (or now-ms 0))
-        min-burn (max 0 (long (or min-burn-floor 0)))
+  (let [eff-now (schema/long0 now-ms)
+        min-burn (max 0 (schema/long0 min-burn-floor))
         spendable (max 0 (long (or spendable-ech
                                    (get-in state [:account :spendable])
                                    (get-in state [:account :balance])
@@ -259,9 +259,9 @@
                p2p (:p2p sess)
                phase (normalize-leg-phase p2p)
                entry (or (schema/safe-map-get ring-runtime pk) {})
-               prev-fails (long (or (:consecutive-failures entry) 0))
-               next-retry (long (or (:next-retry-at-ms entry) 0))
-               last-probe (long (or (:last-probe-at-ms entry) 0))]
+               prev-fails (schema/long0 (:consecutive-failures entry))
+               next-retry (schema/long0 (:next-retry-at-ms entry))
+               last-probe (schema/long0 (:last-probe-at-ms entry))]
            (cond
              (= :open phase)
              (let [probe-due? (>= (- eff-now last-probe) probe-int)

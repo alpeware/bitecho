@@ -30,7 +30,7 @@
 (defspec ed25519-verify-fails-on-corrupted-message 100
   (prop/for-all [msg-bytes gen/bytes
                  corruption-byte (gen/choose 1 255)]
-                (if (zero? (count msg-bytes))
+                (if (empty? msg-bytes)
                   true ; skip empty messages for corruption
                   (let [keypair (crypto/generate-keypair)
                         pubkey (:public keypair)

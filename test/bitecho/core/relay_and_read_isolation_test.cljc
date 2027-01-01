@@ -1982,11 +1982,11 @@
 
   (testing "Lumen seq 859 #2 bounded future-epoch keybox fetch guard (T-ENC-2)"
     (let [kr0 (sb/init-keybox-keyring-state {:max-tracked-fetches 4 :fetch-window-ms 60000 :max-fetches-per-epoch 2})
-          r-unverified (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 99 false 1000)
-          a1 (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 99 true 1000)
-          a2 (sb/admit-keybox-fetch (:state a1) "bitecho.org/dev" 99 true 2000)
-          a3 (sb/admit-keybox-fetch (:state a2) "bitecho.org/dev" 99 true 3000)
-          kr-lru (reduce (fn [st ep] (:state (sb/admit-keybox-fetch st "bitecho.org/dev" ep true (+ 5000 ep))))
+          r-unverified (env2-h/admit-keybox kr0 "bitecho.org/dev" 99 false 1000)
+          a1 (env2-h/admit-keybox kr0 "bitecho.org/dev" 99 true 1000)
+          a2 (env2-h/admit-keybox (:state a1) "bitecho.org/dev" 99 true 2000)
+          a3 (env2-h/admit-keybox (:state a2) "bitecho.org/dev" 99 true 3000)
+          kr-lru (reduce (fn [st ep] (:state (env2-h/admit-keybox st "bitecho.org/dev" ep true (+ 5000 ep))))
                          kr0 (range 1 12))]
       (is (false? (:admitted? r-unverified)))
       (is (= :broadcast-sig-invalid (:error r-unverified)))
@@ -2078,17 +2078,17 @@
       (is (= :keybox-unauthenticated (:error (sb/apply-verified-keybox-bundle kr0 str-smap alice "bad-opts"))))
       (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" "bad"))))
       (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" big-int))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 1 true "bad-now" "bad-opts"))))
+      (is (= :malformed-encrypted-broadcast (:error (env2-h/admit-keybox kr0 "bitecho.org/dev" 1 true "bad-now" "bad-opts"))))
       (is (false? (:duplicate? (sb/dedup-encrypted-broadcast (sb/init-replay-dedup-state) {:seq "bad"}))))
       (is (= :invalid-key-epoch (:error (sb/seal-subnet-broadcast {:subnet-id "bitecho.org/dev" :sender (:member-id alice) :key-epoch big-int}))))
       (is (= :malformed-encrypted-broadcast (:error (sb/open-subnet-broadcast str-smap "bad-opts"))))))
 
   (testing "Axiom L1 & L2: global fetch budget survives LRU eviction, negative caps clamp, multisig seal rejects forged proof"
     (let [kr0 (sb/init-keybox-keyring-state {:max-tracked-fetches 2 :max-fetches-per-epoch 2 :max-global-fetches 4 :fetch-window-ms 60000})
-          kr-neg (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 1 true 1000 {:max-tracked-fetches -5 :fetch-window-ms -10 :max-fetches-per-epoch -2})
-          after4 (reduce (fn [st ep] (sb/admit-keybox-fetch (:state st) "bitecho.org/dev" ep true (+ 1000 ep)))
+          kr-neg (env2-h/admit-keybox kr0 "bitecho.org/dev" 1 true 1000 {:max-tracked-fetches -5 :fetch-window-ms -10 :max-fetches-per-epoch -2})
+          after4 (reduce (fn [st ep] (env2-h/admit-keybox (:state st) "bitecho.org/dev" ep true (+ 1000 ep)))
                          {:state kr0} [1 2 3 4])
-          denied5 (sb/admit-keybox-fetch (:state after4) "bitecho.org/dev" 5 true 1005)
+          denied5 (env2-h/admit-keybox (:state after4) "bitecho.org/dev" 5 true 1005)
           m1 (make-mldsa65-id "p1a-l2-ms-1")
           m2 (make-mldsa65-id "p1a-l2-ms-2")
           ms-desc (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk m1) (:signer-pk m2)])

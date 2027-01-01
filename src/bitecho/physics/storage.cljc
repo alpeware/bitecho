@@ -29,10 +29,10 @@
           max-archive-entries record/default-max-archive-entries
           max-archive-bytes record/default-max-archive-bytes
           min-grace-epochs record/default-min-grace-epochs}}]
-   (let [rt (record/init-record-table {:retention-policy retention-policy
-                                       :max-archive-entries max-archive-entries
-                                       :max-archive-bytes max-archive-bytes
-                                       :min-grace-epochs min-grace-epochs})]
+   (let [rt (record/mount-record-table {:retention-policy retention-policy
+                                        :max-archive-entries max-archive-entries
+                                        :max-archive-bytes max-archive-bytes
+                                        :min-grace-epochs min-grace-epochs})]
      {:retention-policy (:retention-policy rt)
       :max-archive-entries (:max-archive-entries rt)
       :max-archive-bytes (:max-archive-bytes rt)
@@ -57,11 +57,10 @@
 
 (defn- ensure-record-table
   [state]
-  (or (:record-table state)
-      (record/init-record-table {:retention-policy (or (:retention-policy state) :retention/latest)
-                                 :max-archive-entries (or (:max-archive-entries state) record/default-max-archive-entries)
-                                 :max-archive-bytes (or (:max-archive-bytes state) record/default-max-archive-bytes)
-                                 :min-grace-epochs (or (:min-grace-epochs state) record/default-min-grace-epochs)})))
+  (record/mount-record-table state {:retention-policy (or (:retention-policy state) :retention/latest)
+                                    :max-archive-entries (or (:max-archive-entries state) record/default-max-archive-entries)
+                                    :max-archive-bytes (or (:max-archive-bytes state) record/default-max-archive-bytes)
+                                    :min-grace-epochs (or (:min-grace-epochs state) record/default-min-grace-epochs)}))
 
 (defn validate-chunk
   "Validates raw chunk `bs` against `[1, 196608]` byte bounds and expected lowercase SHA-256 `cid`."

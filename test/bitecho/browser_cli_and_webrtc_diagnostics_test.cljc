@@ -458,7 +458,7 @@
                  accepts both positional (id, text) and object ({sessionId/subnetId, text}) forms
                  and preserves multi-line UTF-8 text byte-for-byte verbatim."}
   prop-d40-4-multiline-utf8-message-and-broadcast-args 100
-  (prop/for-all [target-id (gen/such-that #(not (empty? %)) gen/string-alphanumeric)
+  (prop/for-all [target-id (gen/such-that #(seq %) gen/string-alphanumeric)
                  text gen-multiline-utf8
                  use-object? gen/boolean]
                 (let [msg-res (if use-object?

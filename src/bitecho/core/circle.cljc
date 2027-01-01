@@ -483,11 +483,11 @@
                 (if-not (:ok? r2)
                   (fail :cell-credit-failed r2 parent-vault-id)
                   {:ok? true :state (:state r2) :returned-principal principal
-                   :revoked-leases revoked-leases :effects (vec (concat (:effects r1) (:effects r2)))}))))
+                   :lease-revocations revoked-leases :effects (vec (concat (:effects r1) (:effects r2)))}))))
           {:ok? true
            :state st2
            :returned-principal principal
-           :revoked-leases revoked-leases
+           :lease-revocations revoked-leases
            :effects []})))))
 
 (defn initiate-recovery
@@ -892,7 +892,7 @@
               :config-seq (long (or (:config-seq config-map) 0))
               :active-signers (principal/dedup-spki-pubkeys (:active-signers config-map))
               :w4-ms-signers (principal/dedup-spki-pubkeys (:w4-ms-signers config-map))
-              :revoked-signers (principal/dedup-spki-pubkeys (:revoked-signers config-map))
+              :signer-revocations (principal/dedup-spki-pubkeys (:signer-revocations config-map))
               :gated-paths (vec (sort (distinct (filter string? (:gated-paths config-map)))))
               :lkg-targets (into (sorted-map)
                                  (map (fn [[p cids]]
@@ -950,10 +950,10 @@
    :genesis-gate-config-cid (when (principal/desc-valid-cid-64? genesis-gate-config-cid)
                               (str/lower-case (str/trim genesis-gate-config-cid)))
    :active-config nil
-   :record-table (record/init-record-table)
+   :record-table (record/mount-record-table)
    :ratified-targets {}
    :consumed-receipts #{}
-   :revoked-signers #{}
+   :signer-revocations #{}
    :advisory-twin-pubkeys (set (keep normalize-spki-pubkey advisory-twin-pubkeys))
    :consecutive-unratified-rollbacks 0
    :last-error nil
@@ -978,7 +978,7 @@
               (principal/verify-threshold
                allowed-signers payload sigs 1
                {:allow-v0? true
-                :revoked-ids revoked-signers
+                :revocation-ids revoked-signers
                 :advisory-twins twin-pubkeys
                 :skip-context-wrap? true}))
              []))))
@@ -1029,7 +1029,7 @@
               computed (when (map? cfg) (vcs-gate-config-cid cfg))
               active-s (principal/dedup-spki-pubkeys (:active-signers cfg))
               w4-s (principal/dedup-spki-pubkeys (:w4-ms-signers cfg))
-              rev-s (set (principal/dedup-spki-pubkeys (:revoked-signers cfg)))
+              rev-s (set (principal/dedup-spki-pubkeys (:signer-revocations cfg)))
               twins (:advisory-twin-pubkeys s)]
           (cond
             (or (not (map? cfg)) (not= computed (:genesis-gate-config-cid s)))
@@ -1048,11 +1048,11 @@
                                   :config-cid computed
                                   :active-signers active-s
                                   :w4-ms-signers w4-s
-                                  :revoked-signers (vec (sort rev-s)))
+                                  :signer-revocations (vec (sort rev-s)))
                   s' (-> s
                          (assoc :phase :synced
                                 :active-config norm-cfg
-                                :revoked-signers (into (:revoked-signers s) rev-s)
+                                :signer-revocations (into (:signer-revocations s) rev-s)
                                 :last-error nil)
                          (update :ratified-targets merge-lkg-targets (:lkg-targets cfg)))]
               [s' [{:fx/type :fx/emit :op :event :kind :gate-synced :config-cid computed}]])))
@@ -1078,8 +1078,8 @@
                     next-cid (vcs-gate-config-cid next-cfg)
                     next-active (principal/dedup-spki-pubkeys (:active-signers next-cfg))
                     next-w4 (principal/dedup-spki-pubkeys (:w4-ms-signers next-cfg))
-                    next-rev (set (principal/dedup-spki-pubkeys (:revoked-signers next-cfg)))
-                    cur-rev (:revoked-signers s)
+                    next-rev (set (principal/dedup-spki-pubkeys (:signer-revocations next-cfg)))
+                    cur-rev (:signer-revocations s)
                     twins (:advisory-twin-pubkeys s)
                     rid (:receipt-id rcpt)]
                 (cond
@@ -1124,10 +1124,10 @@
                                         :config-cid next-cid
                                         :active-signers next-active
                                         :w4-ms-signers next-w4
-                                        :revoked-signers (vec (sort next-rev)))
+                                        :signer-revocations (vec (sort next-rev)))
                         s' (-> s
                                (assoc :active-config norm-cfg
-                                      :revoked-signers (into cur-rev next-rev)
+                                      :signer-revocations (into cur-rev next-rev)
                                       :consecutive-unratified-rollbacks 0
                                       :last-error nil)
                                (update :consumed-receipts conj rid)
@@ -1184,7 +1184,7 @@
                                                            :target-cid norm-target :config-cid (:config-cid active-cfg)
                                                            :receipt-id rid})
                                 (:active-signers active-cfg)
-                                (:revoked-signers s)
+                                (:signer-revocations s)
                                 (:advisory-twin-pubkeys s)))
                         3))
                 (gate-refuse s :insufficient-stage2-quorum {:path ptr-path :seq ptr-seq})
@@ -1220,7 +1220,7 @@
                   rid (:receipt-id rcpt)
                   repo (or (:repo ev) "bitecho")
                   target-cfg (:target-config ev)
-                  cur-rev (:revoked-signers s)
+                  cur-rev (:signer-revocations s)
                   twins (:advisory-twin-pubkeys s)]
               (cond
                 (>= (long (or (:consecutive-unratified-rollbacks s) 0)) 1)
@@ -1289,7 +1289,7 @@
                                                             :config-cid (vcs-gate-config-cid target-cfg)
                                                             :active-signers (principal/dedup-spki-pubkeys (:active-signers target-cfg))
                                                             :w4-ms-signers (principal/dedup-spki-pubkeys (:w4-ms-signers target-cfg))
-                                                            :revoked-signers (vec (sort cur-rev)))))
+                                                            :signer-revocations (vec (sort cur-rev)))))
                              (assoc :last-error nil))]
                   [s' (into [{:fx/type :fx/emit :op :event :kind :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]
                             (:effects rec-res))])))))

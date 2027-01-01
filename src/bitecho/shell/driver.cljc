@@ -94,7 +94,7 @@
          st1 (update-in state [:ephemeral :driver :diag-agg k]
                         (fn [prev]
                           {:phase phase :generation gen :reason reason
-                           :count (inc (long (or (:count prev) 0)))
+                           :count (inc (schema/long0 (:count prev)))
                            :last diag}))]
      (if fold-kernel?
        (first (kernel/fold-diagnostics st1 [(assoc diag :fx/type :fx/diagnose :code reason)]))
@@ -113,7 +113,7 @@
   (let [drv (or (get-in state [:ephemeral :driver]) {})
         q (or (:inbound-queue drv) [])
         max-q (long (or (:max-inbound-queue drv) default-max-inbound-queue))
-        gen (long (or (get-in state [:ephemeral :persist :gen]) 0))]
+        gen (schema/long0 (get-in state [:ephemeral :persist :gen]))]
     (if (< (count q) max-q)
       [(assoc-in state [:ephemeral :driver :inbound-queue] (conj q event)) []]
       (let [diag (diag-map :inbound-queue-backpressure
@@ -144,7 +144,7 @@
            (if-not (:ok? san)
              (let [d (diag-map (:code san) {:phase :persist :generation gen :forbidden-keys (:forbidden-keys san)})]
                [(record-coalesced-diagnostic st d) (conj out d)])
-             (let [seq' (inc (long (or (:seq p) 0)))
+             (let [seq' (inc (schema/long0 (:seq p)))
                    dur (:durable san)]
                [(-> st
                     (assoc :durable dur)
@@ -157,7 +157,7 @@
 
          (and (barrier-pending? st) (network-visible-effect? fx))
          [(update-in st [:ephemeral :persist :pending-sends] (fnil conj [])
-                     (assoc fx ::barrier-seq (long (or (:seq p) 0)))) out]
+                     (assoc fx ::barrier-seq (schema/long0 (:seq p)))) out]
 
          :else [st (conj out fx)])))
    [state []]
@@ -186,21 +186,21 @@
         [(record-coalesced-diagnostic state d) [d]])
 
       (= :persist/saved op)
-      (let [last-fsync (long (or (:last-fsync-seq p) 0))
+      (let [last-fsync (schema/long0 (:last-fsync-seq p))
             ev-seq (long (or (:seq ev) (:seq p) 0))
             acked-seqs (cond-> (set (:acked-seqs p)) (> ev-seq last-fsync) (conj ev-seq))
             inflight (or (:inflight p) {})
             acked (if (seq inflight)
                     (reduce (fn [cur s] (if (contains? acked-seqs s) (long s) (reduced cur)))
                             last-fsync (sort (keys inflight)))
-                    (if (or (= ev-seq (inc last-fsync)) (= ev-seq (long (or (:seq p) 0))))
+                    (if (or (= ev-seq (inc last-fsync)) (= ev-seq (schema/long0 (:seq p))))
                       (max last-fsync ev-seq)
                       last-fsync))
             rem-acked (into #{} (filter #(> (long %) acked)) acked-seqs)
             committed (if (> acked last-fsync) (get inflight acked (:durable state)) (or (:committed p) (:durable state)))
             {rel true held false} (group-by #(<= (long (or (::barrier-seq %) 0)) acked) (:pending-sends p))]
         [(assoc-in state [:ephemeral :persist]
-                   (assoc p :phase (if (< acked (long (or (:seq p) 0))) :persisting :idle)
+                   (assoc p :phase (if (< acked (schema/long0 (:seq p))) :persisting :idle)
                           :committed committed
                           :inflight (into {} (remove #(<= (long (key %)) acked) inflight))
                           :acked-seqs rem-acked
@@ -725,7 +725,7 @@
       [wst ok-res wrote?]
       (let [{:keys [unknown follow-up-events]} (exec-writer-effects! effs handlers)
             fail-ev (first (filter #(false? (:ok? %)) follow-up-events))
-            ok1 (cond (pos? (long (or unknown 0))) {:ok? false :error :no-snapshot-effect-executed}
+            ok1 (cond (pos? (schema/long0 unknown)) {:ok? false :error :no-snapshot-effect-executed}
                       fail-ev {:ok? false :error (or (:error fail-ev) :snapshot-write-failed)}
                       :else ok-res)
             [wst' next-effs] (reduce (fn [[w acc] ev]
@@ -889,7 +889,7 @@
 
 (defn- classify-generation-error
   [state event]
-  (let [cur-gen (long (or (:generation state) 0))
+  (let [cur-gen (schema/long0 (:generation state))
         ev-gen (:generation event)]
     (cond
       (not (integer? ev-gen)) :missing-or-stale-generation
@@ -907,7 +907,7 @@
   [state event]
   (let [st (if (map? state) state (init-shell-lifecycle))
         op (:op event)
-        cur-gen (long (or (:generation st) 0))
+        cur-gen (schema/long0 (:generation st))
         pid (:peer-id st)
         with-gen (fn [f]
                    (if-let [ec (classify-generation-error st event)]
@@ -1067,7 +1067,7 @@
         fail! (fn [msg err ds extra]
                 (doseq [d ds] (emit! d))
                 (throw (ex-info msg (merge {:error err :diagnostics (into base-diags ds)} extra))))
-        seal-opts #(cond-> {:pubkey %1 :seed-bytes %2 :passphrase passphrase :created-ms (long (or now-ms 0)) :metadata %3}
+        seal-opts #(cond-> {:pubkey %1 :seed-bytes %2 :passphrase passphrase :created-ms (schema/long0 now-ms) :metadata %3}
                      kdf-iters (assoc :iterations kdf-iters))
         mk-ed (fn [tier]
                 (let [{:keys [public private] :as km} (crypto/generate-keypair)

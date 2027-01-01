@@ -485,7 +485,7 @@
    Given `{:verb :resp :remaining-ms :poll-interval-ms :has-poller? :peek?}`,
    returns `{:continue? bool :delay-ms long :next-remaining-ms long}`."
   [{:keys [verb resp remaining-ms poll-interval-ms has-poller? peek?]}]
-  (let [rem-ms (long (or remaining-ms 0))
+  (let [rem-ms (schema/long0 remaining-ms)
         interval (long (max 1 (or poll-interval-ms default-mcp-wait-poll-interval-ms)))
         events (when (map? resp) (schema/kget-some resp "events" :events))
         waiting? (and (map? resp)
@@ -579,7 +579,7 @@
    Returns `{:sync-state sync-st' :state state' :effects effs :finalized-epoch fin-ep}`."
   [sync-st state res cur-gen now-ms]
   (let [fin-ep (long (or (get-in state [:account :finalized-epoch]) (:epoch state) 0))
-        bal (long (or (get-in state [:account :balance]) 0))
+        bal (schema/long0 (get-in state [:account :balance]))
         spend (long (or (get-in state [:account :spendable]) bal 0))
         [sync-st' effs] (sync-core/step-auto-sync sync-st
                                                   {:type :fetch-ok
@@ -730,7 +730,7 @@
   {:mesh-submitted? (boolean mesh-ok?)
    :p2p-direct? (boolean p2p-direct?)
    :mesh-peers-targeted (if mesh-ok? 1 0)
-   :p2p-peers-targeted (long (or p2p-peers-targeted 0))
+   :p2p-peers-targeted (schema/long0 p2p-peers-targeted)
    :error error})
 
 (defn build-p2p-remote-sdp
@@ -1192,7 +1192,7 @@
             ensure-cids!
             (fn [init-blobs cid-items allow-remote? max-total-bytes init-bytes cb]
               (let [cap (long (or max-total-bytes vcs-checkout/default-max-checkout-bytes))
-                    start-bytes (long (or init-bytes 0))
+                    start-bytes (schema/long0 init-bytes)
                     norm-items (->> cid-items
                                     (map (fn [item]
                                            (if (map? item)

@@ -600,7 +600,7 @@
              raw-max (if (contains? env :max-hops) (:max-hops env) (get opts :max-hops fam-max))]
          (if-not (valid-max-hops? raw-max fam-max)
            (fail :env2-invalid-max-hops {:max-hops raw-max :family-max-hops fam-max})
-           (let [cur-hop (long (or (:hop env) 0))
+           (let [cur-hop (schema/long0 (:hop env))
                  lim (long raw-max)]
              (if (>= cur-hop lim)
                (fail :env2-hop-limit-exceeded {:type (:t env) :hop cur-hop :max-hops lim})
@@ -918,7 +918,7 @@
                    std-max (:standard fressian/wire-class-max-bytes)
                    b-res (if bytes?
                            (let [raw-len (fressian/count-bytes raw-or-map)
-                                 decomp (long (or (:decompressed-bytes stats) 0))]
+                                 decomp (schema/long0 (:decompressed-bytes stats))]
                              (if (and (not (dtls-attestation? dtls-attestation))
                                       (nil? max-raw-bytes) (not= :cas-chunk class) (not cas-b?)
                                       (or (> raw-len std-max) (> decomp std-max)))
@@ -1482,7 +1482,7 @@
                   (and (integer? effective-epoch)
                        (let [dac-opts {:current-epoch effective-epoch
                                        :required-scope (when (map? opts) (:required-scope opts))
-                                       :revoked-dac-ids (when (map? opts) (:revoked-dacs opts))
+                                       :revocation-ids (when (map? opts) (:revocation-ids opts))
                                        :rotation-registry (when (map? opts) (:rotation-registry opts))}]
                          (boolean
                           (or (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
@@ -1601,7 +1601,7 @@
             (finalize base-event verified-sender)))
 
         :artifact-blob-chunk-req
-        (let [req-cid (:cid base-event) req-off (long (or (:offset base-event) 0)) req-len (long (or (:length base-event) 196608))]
+        (let [req-cid (:cid base-event) req-off (schema/long0 (:offset base-event)) req-len (long (or (:length base-event) 196608))]
           (when (and (string? req-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim req-cid)) (<= 0 req-off) (<= 1 req-len 262144))
             (-> base-event (dissoc :sender-pubkey-bytes :rng)
                 (assoc :sender verified-sender :envelope-version 2 :cid (str/lower-case (str/trim req-cid)) :offset req-off :length req-len))))
@@ -1808,9 +1808,18 @@
                   (fail :env2-rate-limited {:type t :per-min rpm :count cnt})
                   {:ok? true :state (assoc st1 :policy-rate (assoc pr rk {:bucket bkt :count (inc cnt)}))})))))))))
 
-(defn- admit-wire-frame*
-  [ingress-state raw-bytes ctx]
-  (let [ctx-m (if (map? ctx) ctx {})
+(defn- bump-ingress-diag
+  [st0 st1 res]
+  (let [delta (:diagnostics res)
+        base (or (:diagnostics st0) {:dropped 0 :causes {}})]
+    (assoc st1
+           :diagnostics {:dropped (+ (schema/long0 (:dropped base)) (schema/long0 (:dropped delta)))
+                         :causes (merge-with + (or (:causes base) {}) (:causes delta))})))
+
+(defn- wire-decode-stage
+  [ingress-state {:keys [raw-bytes ctx] :as req}]
+  (let [st0 (if (map? ingress-state) ingress-state {})
+        ctx-m (if (map? ctx) ctx {})
         mode (or (:mode ctx-m) :envelope-v2)
         dtls-att (:dtls-attestation ctx-m)
         cur-gen (some #(when (integer? %) (long %))
@@ -1819,22 +1828,19 @@
         net-gen (if (integer? (:network-generation ctx-m)) (long (:network-generation ctx-m)) cur-gen)
         strip-ctx (dissoc ctx-m :mode :cur-gen :generation :network-generation :allow-rpc-call? :allowed-types
                           :current-epoch :now-ms :enforce-admission? :enforce-policy? :admitted-subnets)
-        finish (fn [r fenv fev]
-                 (let [pol (enforce-type-table-policy ingress-state fenv (:verified-sender r) ctx-m)]
-                   (if-not (:ok? pol)
-                     (assoc (fail-ingress-res (:error pol) (:wire-version r) (:effects r) nil (:detail pol))
-                            :policy-state ingress-state)
-                     {:ok? true :frame fenv :envelope fenv :event fev
-                      :verified-sender (:verified-sender r) :wire-version (:wire-version r)
-                      :type (or (:type r) (:t fenv)) :stats (:stats r)
-                      :effects (vec (:effects r)) :diagnostics {:dropped 0 :causes {}}
-                      :policy-state (:state pol)})))]
+        fail! (fn [err wv effs diag detail]
+                (let [r (fail-ingress-res err wv effs diag detail)
+                      st' (bump-ingress-diag st0 st0 r)]
+                  [st' (assoc r :verdict :deny :ingress-state st') (:effects r)]))]
     (case mode
       :agent-event
       (let [r (unwrap-authenticated-agent-event-detailed raw-bytes strip-ctx)]
         (if (:ok? r)
-          (finish r (fence-wire-map (:envelope r) cur-gen net-gen) (fence-wire-map (:event r) cur-gen net-gen))
-          (fail-ingress-res (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)))
+          [st0 {:verdict :admit :ok? true
+                :req (assoc req :ctx-m ctx-m :raw-res r
+                            :fenv (fence-wire-map (:envelope r) cur-gen net-gen)
+                            :fev (fence-wire-map (:event r) cur-gen net-gen))} []]
+          (fail! (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)))
 
       (:envelope-v2 :rpc-reply)
       (let [rpc? (= :rpc-reply mode)
@@ -1845,32 +1851,35 @@
                         (when rpc? (if (:allow-rpc-call? ctx-m) #{:rpc/reply :rpc/call} #{:rpc/reply})))
             r (decode-envelope-v2-wire raw-bytes dec-opts)]
         (cond
-          (not (:ok? r)) (fail-ingress-res (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)
+          (not (:ok? r)) (fail! (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)
           (and (set? allowed) (not (contains? allowed (:t (:envelope r)))))
-          (fail-ingress-res :env2-unexpected-envelope-type (:wire-version r) (:effects r) nil {:type (:t (:envelope r))})
-          :else (finish r (fence-wire-map (:envelope r) cur-gen net-gen) nil)))
+          (fail! :env2-unexpected-envelope-type (:wire-version r) (:effects r) nil {:type (:t (:envelope r))})
+          :else
+          [st0 {:verdict :admit :ok? true
+                :req (assoc req :ctx-m ctx-m :raw-res r
+                            :fenv (fence-wire-map (:envelope r) cur-gen net-gen)
+                            :fev nil)} []]))
 
-      (fail-ingress-res :wire-ingress-unknown-mode nil [] nil {:mode mode}))))
+      (fail! :wire-ingress-unknown-mode nil [] nil {:mode mode}))))
 
-(defn admit-wire-frame
-  "BIP-062 Wave 2 (P6) + BIP-075A: Single canonical pure Sans-IO wire-ingress fold.
-   Unifies bounded zero-backref Envelope v2 decode, signature/DTLS verification,
-   unconditional INC-2026-12-28 wire-fencing (`:ingress :wire`, shell-owned `:generation` /
-   `:network-generation`), full 6-field `envelope-v2-type-table` policy enforcement,
-   and fail-closed Rule 5 `:fx/diagnose` + `dropped == sum(causes)`."
-  ([raw-bytes] (admit-wire-frame raw-bytes {}))
-  ([raw-bytes ctx]
-   (dissoc (admit-wire-frame* nil raw-bytes ctx) :policy-state))
-  ([ingress-state raw-bytes ctx]
-   (let [st0 (if (map? ingress-state) ingress-state {})
-         res (admit-wire-frame* st0 raw-bytes ctx)
-         st1 (or (:policy-state res) st0)
-         delta (:diagnostics res)
-         base (or (:diagnostics st0) {:dropped 0 :causes {}})]
-     (assoc (dissoc res :policy-state) :ingress-state
-            (assoc st1
-                   :diagnostics {:dropped (+ (long (or (:dropped base) 0)) (long (or (:dropped delta) 0)))
-                                 :causes (merge-with + (or (:causes base) {}) (:causes delta))})))))
+(defn- wire-policy-stage
+  [ingress-state {:keys [ctx-m raw-res fenv fev]}]
+  (let [st0 (if (map? ingress-state) ingress-state {})
+        pol (enforce-type-table-policy st0 fenv (:verified-sender raw-res) ctx-m)]
+    (if-not (:ok? pol)
+      (let [r (fail-ingress-res (:error pol) (:wire-version raw-res) (:effects raw-res) nil (:detail pol))
+            st' (bump-ingress-diag st0 st0 r)]
+        [st' (assoc r :verdict :deny :ingress-state st') (:effects r)])
+      (let [res {:ok? true :verdict :admit :frame fenv :envelope fenv :event fev
+                 :verified-sender (:verified-sender raw-res) :wire-version (:wire-version raw-res)
+                 :type (or (:type raw-res) (:t fenv)) :stats (:stats raw-res)
+                 :effects (vec (:effects raw-res)) :diagnostics {:dropped 0 :causes {}}}
+            st' (bump-ingress-diag st0 (:state pol) res)]
+        [st' (assoc res :ingress-state st') (:effects res)]))))
+
+(def wire-stages
+  "BIP-081 W5 (CC-4.2): Pure `:wire` profile stage vector for `bitecho.core.admit/admit`."
+  [wire-decode-stage wire-policy-stage])
 
 ;; =============================================================================
 ;; 7. BIP-061 Wave 2B: Shared Shell `:fx/crypto` Signing Boundary (`IShell` + `IKeyProvider`)
@@ -1879,7 +1888,7 @@
 (defn- crypto-payload->bytes
   ([payload] (crypto-payload->bytes payload nil))
   ([payload domain]
-   (if (and (string? domain) (not (str/blank? domain)))
+   (if (schema/non-blank-str? domain)
      (:bytes (principal/signing-bytes domain payload))
      (cond
        (fressian/bytes? payload) payload
@@ -2186,7 +2195,7 @@
                                                          (#{:read-index :read-index-ops :blobs :storage-blobs :storage-read-cache
                                                             :inbox :seen-ids :seen-window :diagnostics :petnames
                                                             :directory-cache :keybox-cache :subnet-policies :rotation-registry
-                                                            :revoked-dacs :trusted-dac-anchors} k) [c acc]
+                                                            :revocations :trusted-dac-anchors} k) [c acc]
                                                          :else (let [[c' val'] (walk c val)]
                                                                  [c' (if (identical? val' val) acc (assoc acc k val'))])))
                                                      [cache v] v)]

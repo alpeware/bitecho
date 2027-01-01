@@ -34,7 +34,7 @@
     :lab-subnets {}
     :subnet-anchors {}
     :bips {}
-    :record-table (record/init-record-table)
+    :record-table (record/mount-record-table)
     :bounties {}
     :capabilities {}
     :circles {:builders-stewards {}

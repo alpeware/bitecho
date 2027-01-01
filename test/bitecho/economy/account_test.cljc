@@ -1093,7 +1093,7 @@
                                            :expiry-epoch 100})
            opts {:current-epoch 50
                  :trusted-dac-anchors #{(:pubkey-hex issuer)}
-                 :revoked-dacs #{}
+                 :revocations #{}
                  :charge-amount charge1}
            req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 1024} dac)
            l0 (server-ctx/init-payment-ledger)

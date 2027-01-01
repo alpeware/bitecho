@@ -12,7 +12,8 @@
    - Rule 5 (Zero Silent Failures): Every denial, replay, rate-limit hit, spoofed
      inner sender, expired grant, or invalid admin op emits a counted `:diagnose`
      and redacted audit record."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.core.admit :as admit]
+            [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
@@ -526,7 +527,7 @@
    for peer-RPC / `:devops/*` / `:devops-admin` authorization (V-HH4-2).
    Normalizes JSON string/snake_case keys and fails closed on wrong kind, forged signature,
    expired epoch, revoked principal/grant, or wrong grantee."
-  [raw-grant {:keys [sender op trust-anchors current-epoch revoked-ids rotation-registry
+  [raw-grant {:keys [sender op trust-anchors current-epoch revocation-ids rotation-registry
                      require-pqc? require-pqc-identity? network-uri genesis-cid
                      dsa-provider parent-chain subnet path]}]
   (let [pk (normalize-pubkey sender)
@@ -537,7 +538,7 @@
       (not (contains? #{:peer-rpc :devops} (:grant/kind g))) {:ok? false :error :peer-rpc-grant-kind-invalid}
       :else
       (let [pol (cond-> {:trust-anchors (or trust-anchors #{})
-                         :revoked-ids (set (or revoked-ids #{}))
+                         :revocation-ids (set (or revocation-ids #{}))
                          :rotation-registry rotation-registry
                          :require-pqc-identity? (boolean (or require-pqc-identity? require-pqc?))
                          :current-epoch (long (or current-epoch 0))}
@@ -580,7 +581,7 @@
         (let [vres (data/verify-dac san {:expected-agent-pubkey (:sender opts)
                                          :trust-anchors (:trust-anchors opts)
                                          :current-epoch (long (or (:current-epoch opts) 0))
-                                         :revoked-dac-ids (into (:revoked-ids opts) (:revoked-dac-ids opts))
+                                         :revocation-ids (set (or (:revocation-ids opts) #{}))
                                          :rotation-registry (:rotation-registry opts)
                                          :disallow-never-expires? true
                                          :required-scope "capability-invoke"})]
@@ -588,11 +589,11 @@
 
 (defn authorize-peer-rpc
   "Pure fail-closed authorization check for an E2EE peer-RPC request.
-   Enforces default-deny allowlists, fail-closed `:revoked-ids` (with `:rotation-registry`
+   Enforces default-deny allowlists, fail-closed `:revocation-ids` (with `:rotation-registry`
    alias resolution), `:require-pqc?` / `:require-pqc-identity?` for `:devops/*` and
    `:sci-eval` `:devops-admin`, and signed `:grant-v1` / DAC verification (V-HH4-2 / N6)."
   [policy {:keys [authenticated-sender inner-sender op member-subnets current-epoch now-ms
-                  rotation-registry revoked-ids revoked-dac-ids require-pqc? require-pqc-identity?
+                  rotation-registry revocation-ids require-pqc? require-pqc-identity?
                   trust-anchors grant grant-v1 dac payload profile dsa-provider parent-chain
                   network-uri genesis-cid] :as ctx}]
   (let [auth-pk (normalize-pubkey authenticated-sender)
@@ -600,8 +601,8 @@
         norm-op (normalize-op op)
         pol (if (map? policy) policy (init-peer-rpc-policy))
         rot-reg (or rotation-registry (:rotation-registry pol))
-        rev-set (into (set (keep normalize-pubkey (or (:revoked-ids pol) #{})))
-                      (keep normalize-pubkey (or revoked-ids #{})))
+        rev-set (into (set (keep normalize-pubkey (or (:revocation-ids pol) #{})))
+                      (keep normalize-pubkey (or revocation-ids #{})))
         devops-on? (true? (or (:enable-peer-devops-admin? pol) (:enable-devops-admin? pol)))
         req-pqc? (boolean (or require-pqc? require-pqc-identity?
                               (:require-pqc? pol) (:require-pqc-identity? pol)))
@@ -667,8 +668,9 @@
                                      (:subnets pol))))
             grant-opts {:sender auth-pk :op norm-op
                         :trust-anchors (or trust-anchors (:trust-anchors pol) #{})
-                        :current-epoch current-epoch :revoked-ids rev-set
-                        :revoked-dac-ids revoked-dac-ids :rotation-registry rot-reg
+                        :current-epoch current-epoch
+                        :revocation-ids (into rev-set (or revocation-ids #{}))
+                        :rotation-registry rot-reg
                         :require-pqc? req-pqc? :dsa-provider dsa-provider
                         :parent-chain parent-chain :subnet (:subnet ctx)
                         :network-uri (or network-uri (:network-uri pol))
@@ -1189,7 +1191,7 @@
    bytes from an unsealed E2EE `:session/msg` payload via `env2/admit-wire-frame` + `env2/project-peer-rpc-envelope`."
   [wire-bytes]
   (when (and (fressian/bytes? wire-bytes) (<= 1 (fressian/count-bytes wire-bytes) max-peer-rpc-wire-bytes))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true})]
+    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes wire-bytes :ctx {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true}} env2/wire-stages)]
       (when ok?
         (env2/project-peer-rpc-envelope envelope)))))
 

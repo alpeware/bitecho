@@ -11,6 +11,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
@@ -130,7 +131,7 @@
       :tier/circle
 
       (or (= norm-sub "bitecho.org/welcome-01")
-          (<= (long (or burn-amt 0)) 0))
+          (<= (schema/long0 burn-amt) 0))
       :tier/lobby
 
       :else
@@ -254,13 +255,13 @@
       :min-signaling-burn (long (or (:min-signaling-burn opts) 100))
       :zero-burn-subnets (:zero-burn-subnets opts)
       :subnet-policies (or (:subnet-policies opts) {})
-      :current-epoch (long (or (:current-epoch opts) 0))
+      :current-epoch (schema/long0 (:current-epoch opts))
       :revocations (grant/hydrate-revocations opts)
-      :revoked-dac-ids (into #{} (or (:revoked-dac-ids opts) []))
+      :revocation-ids (into #{} (or (:revocation-ids opts) []))
       :circle-subnets (:circle-subnets opts)
       :rotation-registry (:rotation-registry opts)
       :cached-chain-state (:cached-chain-state opts)
-      :pending-burn-epoch (long (or (get-in opts [:cached-chain-state :epoch]) 0))
+      :pending-burn-epoch (schema/long0 (get-in opts [:cached-chain-state :epoch]))
       :pending-burn-by-sender {}
       :max-unsolicited-p2p-per-sender (long (or (:max-unsolicited-p2p-per-sender opts) 32))
       :unsolicited-p2p-window-ms (long (or (:unsolicited-p2p-window-ms opts) 60000))
@@ -347,7 +348,7 @@
             dac-ok? (boolean
                      (and (not allowlisted?) norm-actor (pos? eff-epoch) (map? dac) (seq trust-anchors)
                           (some #(:ok? (data/verify-dac dac {:expected-agent-pubkey norm-actor :trust-anchors trust-anchors
-                                                             :current-epoch eff-epoch :revoked-dac-ids revoked
+                                                             :current-epoch eff-epoch :revocation-ids revoked
                                                              :required-scope % :rotation-registry rot-reg}))
                                 scopes)))]
         (if (or allowlisted? dac-ok?)
@@ -458,7 +459,7 @@
                 max-per-win (max 1 (long (or (:max-per-window rl-cfg) 5)))
                 win-ms (max 1 (long (or (:window-ms rl-cfg) 60000)))
                 max-senders (max 1 (long (or (:max-tracked-senders rl-cfg) 2048)))
-                prev-now (long (or (:welcome-last-now-ms state) 0))
+                prev-now (schema/long0 (:welcome-last-now-ms state))
                 cand-now (if (and (number? now-ms) (pos? (long now-ms)))
                            (long now-ms)
                            (max 1 prev-now))
@@ -634,8 +635,8 @@
    Zero wall-clock dependency; binds `poll-epoch` directly."
   [pubkey since-seq poll-epoch nonce]
   (let [pk (str/lower-case (str/trim (str (or pubkey ""))))
-        seq-num (long (or since-seq 0))
-        ep (long (or poll-epoch 0))
+        seq-num (schema/long0 since-seq)
+        ep (schema/long0 poll-epoch)
         n (str (or nonce ""))]
     (str "bitecho-relay-poll-v2|" pk "|" seq-num "|" ep "|" n)))
 
@@ -713,9 +714,9 @@
    linear fallback for synthetic/unsorted states (`Axiom 2920 M1` + `L1`)."
   [state raw-since-bseq now-ms sub-filter-set]
   (let [max-bcast-seq (long (get state :next-broadcast-seq 0))
-        raw-sb (long (or raw-since-bseq 0))
+        raw-sb (schema/long0 raw-since-bseq)
         since-bseq (if (> raw-sb max-bcast-seq) 0 raw-sb)
-        now (long (or now-ms 0))
+        now (schema/long0 now-ms)
         ttl-ms (long (get state :ttl-ms 86400000))
         cutoff-ms (- now ttl-ms)
         bcasts (get state :broadcasts [])
@@ -826,7 +827,7 @@
          nonce (or (:nonce req) (get req "nonce"))
          signature (or (:signature req) (get req "signature"))
          now-ms (or now-override (:now-ms req) (:now_ms req) (get req "now-ms") (get req "now_ms"))
-         now (long (or now-ms 0))
+         now (schema/long0 now-ms)
          max-n (long (get state :max-nonces 2048))
          norm-pk (when pubkey (schema/normalize-ed25519-pubkey-hex pubkey))
          nonce-str (str (or nonce ""))
@@ -881,7 +882,7 @@
 
                :else
                (let [signing-str (poll-signing-str-v2 norm-pk (or since-seq 0) poll-ep nonce-str)
-                     canon-payload {:pubkey norm-pk :since-seq (long (or since-seq 0)) :poll-epoch (long poll-ep) :nonce nonce-str}
+                     canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}
                      ver (principal/verify-dual-wire
                           norm-pk signing-str "bitecho-relay-poll-v2"
                           canon-payload signature)]
@@ -966,12 +967,12 @@
   [state norm-sender burn-amt event]
   (let [ccs (:cached-chain-state state)]
     (if (or (nil? ccs)
-            (<= (long (or burn-amt 0)) 0)
+            (<= (schema/long0 burn-amt) 0)
             (:from-validator? event)
             (:balance-proof-verified? event))
       {:ok? true :state state}
       (let [cached-ep (long (or (:epoch ccs) (get ccs "epoch") 0))
-            pending-ep (long (or (:pending-burn-epoch state) 0))
+            pending-ep (schema/long0 (:pending-burn-epoch state))
             pending-map (if (= cached-ep pending-ep)
                           (get state :pending-burn-by-sender {})
                           {})
@@ -1270,7 +1271,7 @@
 (defn reduce-relay
   "Pure Sans-IO HTTP Gateway Relay Reducer (`state + event -> {:state :ok? :response :effects}`)."
   [state event]
-  (let [now-ms (long (or (:now-ms event) 0))]
+  (let [now-ms (schema/long0 (:now-ms event))]
     (case (:type event)
       (:relay-submit :submit)
       (let [raw-env (or (:envelope event) (:wire-bytes event))
@@ -1297,13 +1298,15 @@
           (reject! :payload-too-large :too-large {:size payload-size :max (min max-payload max-total)})
 
           :else
-          (let [inbound (env2/admit-wire-frame
-                         wire-bytes
-                         {:mode :envelope-v2
-                          :envelope-v2-read? (boolean (get state :envelope-v2-read? true))
-                          :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
-                          :channel :http
-                          :allow-v0? false})
+          (let [[_ inbound _] (admit/admit
+                               :wire nil
+                               {:raw-bytes wire-bytes
+                                :ctx {:mode :envelope-v2
+                                      :envelope-v2-read? (boolean (get state :envelope-v2-read? true))
+                                      :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
+                                      :channel :http
+                                      :allow-v0? false}}
+                               {:stages env2/wire-stages})
                 v2-env (when (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:envelope inbound)))
                          (:envelope inbound))
                 v2-ok? (map? v2-env)
@@ -1560,12 +1563,12 @@
                                 forward-to-validators? (and (not from-val?)
                                                             (not= :p2p-link-bind inner-type)
                                                             (or (nil? gossip-msg)
-                                                                (>= (long (or burn-amt 0)) min-burn)))
+                                                                (>= (schema/long0 burn-amt) min-burn)))
                                 forward-to-agents? (not from-val?)
                                 bal-chk (if (and (= :receive-gossip ev-type)
                                                  (not p2p-relay-eligible?)
                                                  (not zero-burn-broadcast-exempt?)
-                                                 (pos? (long (or burn-amt 0))))
+                                                 (pos? (schema/long0 burn-amt)))
                                           (check-relay-balance-and-pending-burn state sender burn-amt event)
                                           {:ok? true :state state})
                                 st-after-bal (if (:ok? bal-chk) (:state bal-chk) state)
@@ -1865,8 +1868,8 @@
                                 (:current-epoch state)))
                            (:nonce-epoch v))
                 state-with-nonce (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
-                raw-since-seq (long (or (:since-seq event) 0))
-                raw-since-bseq (long (or (:since-broadcast-seq event) 0))
+                raw-since-seq (schema/long0 (:since-seq event))
+                raw-since-bseq (schema/long0 (:since-broadcast-seq event))
                 max-inbox-seq (long (get-in state [:inbox-seqs norm-pk] 0))
                 max-bcast-seq (long (get state :next-broadcast-seq 0))
                 reset-seq? (> raw-since-seq max-inbox-seq)
@@ -1951,7 +1954,7 @@
              :effects effs})))
 
       :relay-ack
-      (let [ack-seq (long (or (:ack-seq event) 0))
+      (let [ack-seq (schema/long0 (:ack-seq event))
             ack-bseq (when-let [b (or (:ack-broadcast-seq event) (:ack_broadcast_seq event))] (long b))
             pop-event (assoc event :since-seq ack-seq)
             v (verify-poll-request state pop-event)]
@@ -2020,7 +2023,7 @@
   [state recipient-pubkey rpc-res-bytes req-id now-ms]
   (let [recipient (or (schema/normalize-ed25519-pubkey-hex recipient-pubkey)
                       (principal/canonical-principal-id recipient-pubkey))
-        now-l (long (or now-ms 0))
+        now-l (schema/long0 now-ms)
         next-seq (inc (long (get-in state [:inbox-seqs recipient] 0)))
         wire-hex (basalt/bytes->hex rpc-res-bytes)
         payload-size #?(:clj (alength ^bytes rpc-res-bytes)
@@ -2129,7 +2132,7 @@
    {:keys [trusted-socket-addr trusted-cosign-pubkeys validator-committee allowed-peer-pubkeys
            require-chain-state-auth? now-ms dsa-provider require-pqc-identity?]}]
   (let [def0 (or defense-state (defense/init-defense-state))
-        eff-now (long (or now-ms 0))
+        eff-now (schema/long0 now-ms)
         norm-op (when (some? op)
                   (str/lower-case (str/trim (if (keyword? op) (name op) (str op)))))
         cosign-op? (or (true? require-chain-state-auth?)
@@ -2142,7 +2145,7 @@
                                       (keep witness/normalize-witness-pubkey allowed-peer-pubkeys)))
         norm-signer (witness/normalize-witness-pubkey signer)
         norm-target (or (normalize-chain-state-pubkey pubkey) "")
-        eff-epoch (long (or epoch 0))
+        eff-epoch (schema/long0 epoch)
         sig-valid? (boolean
                     (and cosign-op?
                          norm-signer
@@ -2230,7 +2233,7 @@
                  (not (str/blank? nonce-str)) (not (str/blank? (str sig)))
                  (not (contains? used-v2 pair-v2)))
         (let [signing-str (poll-signing-str-v2 norm-pk since-seq poll-ep nonce-str)
-              canon-payload {:pubkey norm-pk :since-seq (long (or since-seq 0)) :poll-epoch (long poll-ep) :nonce nonce-str}]
+              canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}]
           (when (:ok? (principal/verify-dual-wire
                        norm-pk signing-str "bitecho-relay-poll-v2"
                        canon-payload sig))
@@ -2378,8 +2381,8 @@
   [def-dec now-ms]
   (let [act (if (map? def-dec) (:action def-dec) def-dec)
         until-ms (long (or (when (map? def-dec) (:ban-until-ms def-dec)) 0))
-        rem-ms (if (and (= :ban act) (> until-ms (long (or now-ms 0))))
-                 (- until-ms (long (or now-ms 0)))
+        rem-ms (if (and (= :ban act) (> until-ms (schema/long0 now-ms)))
+                 (- until-ms (schema/long0 now-ms))
                  1000)
         ms (min 300000 (max 1000 rem-ms))]
     {:retry-after-ms ms
@@ -2424,10 +2427,10 @@
   (let [{:keys [since-seq seq-gte since-broadcast-seq subnets limit timeout-ms wait-ms
                 nonce timestamp-ms]} opts
         eff-since (long (or since-seq seq-gte 0))
-        bseq (long (or since-broadcast-seq 0))
+        bseq (schema/long0 since-broadcast-seq)
         eff-timeout (if (some? timeout-ms) timeout-ms wait-ms)
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
-        now-ms (long (or timestamp-ms 0))
+        now-ms (schema/long0 timestamp-ms)
         eff-nonce (str (or nonce ""))
         params (cond-> [["pubkey" (str pubkey-hex)]
                         ["since_seq" (str eff-since)]]
@@ -2467,12 +2470,12 @@
    Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
   [relay-url pubkey-hex privkey-bytes up-to-seq opts]
   (let [{:keys [nonce timestamp-ms]} opts
-        ack-seq (long (or up-to-seq 0))
+        ack-seq (schema/long0 up-to-seq)
         ack-bseq (if (some? (:ack-broadcast-seq opts))
                    (:ack-broadcast-seq opts)
                    (:ack_broadcast_seq opts))
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
-        now-ms (long (or timestamp-ms 0))
+        now-ms (schema/long0 timestamp-ms)
         eff-nonce (str (or nonce ""))
         url (str (normalize-relay-base-url relay-url) "/relay/v1/ack")
         auth (build-poll-auth-fields

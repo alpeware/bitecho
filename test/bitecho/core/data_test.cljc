@@ -7,6 +7,7 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -445,10 +446,10 @@
                                                  :pointer/target (:blob/cid malformed-blob)
                                                  :pointer/proof {:proof/type :cert :fingerprint cert-fp}})]
         (is (= :cert-fingerprint-mismatch (:error (data/verify-pointer ptr-to-malformed (assoc infra-ctx :blobs blobs-with-malformed))))))
-      (is (:ok? (data/verify-pointer valid-acme-ptr infra-ctx)))
-      (is (= :invalid-acme-proof (:error (data/verify-pointer wrong-thumb-acme-ptr infra-ctx))))
-      (is (= :invalid-acme-proof (:error (data/verify-pointer wrong-path-acme-ptr infra-ctx))))
-      (is (:ok? (data/verify-pointer valid-dac-ptr dac-ctx)))
+      (is (and (:ok? (data/verify-pointer valid-acme-ptr infra-ctx))
+               (= :invalid-acme-proof (:error (data/verify-pointer wrong-thumb-acme-ptr infra-ctx)))
+               (= :invalid-acme-proof (:error (data/verify-pointer wrong-path-acme-ptr infra-ctx)))
+               (:ok? (data/verify-pointer valid-dac-ptr dac-ctx))))
       (is (= :dac-capability-escalation (:error (data/verify-pointer escalated-dac-ptr dac-ctx)))))))
 
 ;; =============================================================================
@@ -489,7 +490,7 @@
                       expected-agent (if (= mode :wrong-agent) (:pub other) (:pub agent))
                       revoked (if (= mode :revoked) #{(:dac-id dac)} #{})
                       opts {:expected-agent-pubkey expected-agent :trust-anchors #{(:pub anchor)}
-                            :current-epoch cur-ep :revoked-dac-ids revoked :required-scope "anchor"}
+                            :current-epoch cur-ep :revocation-ids revoked :required-scope "anchor"}
                       r-data (data/verify-dac dac opts)
                       r-ln (hub-econ/verify-dac dac opts)
                       r-anchor (data/verify-anchor-dac dac expected-agent #{(:pub anchor)} cur-ep revoked)
@@ -683,11 +684,11 @@
           ctx {:subnet "bitecho.org/test" :trust-anchors #{(:pub allowed-kp) (:pub stranger-kp)}
                :path-acl [{:pattern "anchor/*" :principal {:type :allowlist :pubkeys #{(:pub allowed-kp)}}}]}
           pol (core-infra/default-infra-policy {:trust-anchors #{(:pub anchor)}})]
-      (is (= (:dac-id d1) (data/canonical-dac-id d1)))
-      (is (= (:dac-id dac) (data/canonical-dac-id dac)))
-      (is (true? (:ok? (subnet/verify-dac-pointer pointer blob (:pub anchor) 50))))
-      (is (true? (:ok? (data/verify-pointer p-ok ctx))))
-      (is (false? (:ok? (data/verify-pointer p-bad ctx))))
+      (is (and (= (:dac-id d1) (data/canonical-dac-id d1))
+               (= (:dac-id dac) (data/canonical-dac-id dac))
+               (true? (:ok? (subnet/verify-dac-pointer pointer blob (:pub anchor) 50)))
+               (true? (:ok? (data/verify-pointer p-ok ctx)))
+               (false? (:ok? (data/verify-pointer p-bad ctx)))))
       (is (empty? (filter #(and (= :allowlist (get-in % [:principal :type]))
                                 (empty? (or (get-in % [:principal :signers]) (get-in % [:principal :pubkeys]))))
                           (:subnet/path-acl pol))))))
@@ -718,14 +719,14 @@
                           :pointers {["bitecho.org/infra" "subnet/policy"] {:pointer/path "subnet/policy" :pointer/seq 2 :pointer/target "a8eeefeb6d6fb58dffa1646f6ccd4b24ef2804c12bc76ae91e8afdadff668bef"}}}
           persisted-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk persisted-snap)
           rollback-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk (assoc persisted-snap :policy-seq-floor 5))]
-      (is (pos? (fressian/count-bytes bytes)))
-      (is (= (get-in proof [:signatures (:pub kp)]) sig-hex))
-      (is (= #{config/devnet-w4-pqc-deploy-authority-principal} config/default-trusted-deploy-authorities))
-      (is (false? (get-in missing-res [:policy-boot :ok?])))
-      (is (true? (get-in seeded-res [:policy-boot :ok?])))
-      (is (true? (get-in persisted-res [:policy-boot :ok?])))
-      (is (false? (get-in rollback-res [:policy-boot :ok?])))
-      (is (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry))
+      (is (and (pos? (fressian/count-bytes bytes))
+               (= (get-in proof [:signatures (:pub kp)]) sig-hex)
+               (= #{config/devnet-w4-pqc-deploy-authority-principal} config/default-trusted-deploy-authorities)
+               (false? (get-in missing-res [:policy-boot :ok?]))
+               (true? (get-in seeded-res [:policy-boot :ok?]))
+               (true? (get-in persisted-res [:policy-boot :ok?]))
+               (false? (get-in rollback-res [:policy-boot :ok?]))
+               (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry)))
       (is (some #{"--seed-genesis-policy"} cli/known-command-flags)))))
 
 ;; Graduated from test/bitecho/p4_b_blob_manifest_cid_unification_test.cljc (Wave 9B)
@@ -892,10 +893,10 @@
     (testing "Rejects non-map or invalid :schema fail-closed with :diagnose effect"
       (doseq [bad [nil "not-a-map" [] (dissoc valid-tree :schema) (assoc valid-tree :schema :bitecho/tree-v2)]]
         (let [res (chunk-const/validate-tree-v1 bad)]
-          (is (false? (:ok? res)))
-          (is (= :invalid-manifest (:error res)))
-          (is (seq (:effects res)))
-          (is (= :fx/diagnose (:fx/type (first (:effects res)))))
+          (is (and (false? (:ok? res))
+                   (= :invalid-manifest (:error res))
+                   (seq (:effects res))
+                   (= :fx/diagnose (:fx/type (first (:effects res))))))
           (is (nil? (chunk-const/tree-v1-cid bad))))))
 
     (testing "Rejects bad chunk CIDs fail-closed"
@@ -918,8 +919,32 @@
                          (assoc :total-bytes 2048)
                          (assoc :leaves [{:index 0 :cid cid1 :size 1024}
                                          {:index 2 :cid cid1 :size 1024}])))]
-        (is (false? (:ok? res-neg)))
-        (is (= :storage-accounting-mismatch (:error res-neg)))
-        (is (= "non-contiguous-chunk-index" (:reason res-neg)))
-        (is (false? (:ok? res-gap)))
+        (is (and (false? (:ok? res-neg))
+                 (= :storage-accounting-mismatch (:error res-neg))
+                 (= "non-contiguous-chunk-index" (:reason res-neg))
+                 (false? (:ok? res-gap))))
         (is (= :storage-accounting-mismatch (:error res-gap)))))))
+
+;; -----------------------------------------------------------------------------
+;; BIP-081 W5 (CC-5.1): Unified [:durable :records] Boot Normalizer & Rollback
+;; -----------------------------------------------------------------------------
+
+(defspec ^{:doc "BIP-081 W5 (CC-5.1): normalize-durable-records-on-boot is strictly idempotent, strips runtime keys, supports per-prefix retention views, and round-trips cleanly through denormalize-durable-records-for-rollback."}
+  prop-w5-boot-normalizer-idempotence-and-rollback-roundtrip 40
+  (prop/for-all [s1 (gen/choose 1 50) s2 (gen/choose 1 50)
+                 sub (gen/elements ["bitecho.org/dev" "global" "bitecho.org/lab"])
+                 dom (gen/elements [:circle :data :faucet :governance :physics])]
+                (let [c1 (crypto/sha256-hex (str "w5-c1-" s1)) c2 (crypto/sha256-hex (str "w5-c2-" s2))
+                      r1 {:subnet sub :path (str (name dom) "/item-" s1) :target c1 :seq s1 :leader-term 0 :mode :full}
+                      r2 {:subnet sub :path (str "data/extra-" s2) :target c2 :seq s2 :leader-term 1 :mode :full}
+                      mk #(:table (record/apply-record (record/init-record-table) %))
+                      n1 (record/normalize-durable-records-on-boot {:record-table (mk r2) dom {:record-table (mk r1)} :connected? true :connection-error "t" :kernel {:s 1} :rt-slots {:t 1}})
+                      rb (record/denormalize-durable-records-for-rollback n1)]
+                  (and (= [n1 (get-in n1 [:durable :records]) c1 c2 c1]
+                          [(record/normalize-durable-records-on-boot n1)
+                           (get-in (record/normalize-durable-records-on-boot rb) [:durable :records])
+                           (:target (record/resolve-record (get-in n1 [:durable :records]) sub (:path r1)))
+                           (:target (record/resolve-record (get-in n1 [:durable :records]) sub (:path r2)))
+                           (:target (record/resolve-record (:record-table rb) sub (:path r1)))])
+                       (not-any? #(or (contains? n1 %) (contains? rb %)) [:connected? :connection-error :kernel :rt-slots])
+                       (contains? (:records (record/mount-prefix-view n1 (str (name dom) "/"))) [sub (:path r1)])))))

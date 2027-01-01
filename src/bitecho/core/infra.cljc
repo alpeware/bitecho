@@ -559,7 +559,7 @@
   [{:keys [content-type size-bytes accept-encoding supported-encodings min-bytes max-bytes]}]
   (let [min-b (long (or min-bytes default-min-compress-bytes))
         max-b (long (or max-bytes default-max-compress-bytes))
-        sz (long (or size-bytes 0))]
+        sz (schema/long0 size-bytes)]
     (when (and (>= sz min-b)
                (<= sz max-b)
                (compressible-content-type? content-type))
@@ -636,7 +636,7 @@
        (let [prev (get-in c [:entries k])
              base-entries (if prev (dissoc (:entries c) k) (:entries c))
              base-order (if prev (vec (remove #(= % k) (:order c))) (vec (:order c)))
-             base-bytes (- (long (:total-bytes c 0)) (long (or (:size prev) 0)))
+             base-bytes (- (long (:total-bytes c 0)) (schema/long0 (:size prev)))
              entries1 (assoc base-entries k {:val payload :size sz})
              order1 (conj base-order k)
              bytes1 (+ base-bytes sz)]
@@ -647,7 +647,7 @@
                     (or (> (count entries) cap-n)
                         (> tot cap-b)))
              (let [evict-k (first order)
-                   evict-sz (long (or (get-in entries [evict-k :size]) 0))]
+                   evict-sz (schema/long0 (get-in entries [evict-k :size]))]
                (recur (dissoc entries evict-k)
                       (subvec order 1)
                       (max 0 (- tot evict-sz))))
@@ -1219,8 +1219,8 @@
         cd (long (or cooldown-ms default-offheap-gc-cooldown-ms))
         ab-cap (long (or max-array-buffers-bytes default-offheap-gc-max-array-buffers-bytes))
         ext-cap (long (or max-external-bytes default-offheap-gc-max-external-bytes))
-        last-t (long (or last-gc-ms 0))
-        now-t (long (or now-ms 0))]
+        last-t (schema/long0 last-gc-ms)
+        now-t (schema/long0 now-ms)]
     (boolean
      (and (true? gc-available?)
           (>= (- now-t last-t) cd)
@@ -1244,13 +1244,13 @@
         below-low-water? (and (< (long (:array-buffers-bytes post-m)) (long (:low-water-array-buffers-bytes st)))
                               (< (long (:external-bytes post-m)) (long (:low-water-external-bytes st))))
         ineffective? (and (not below-low-water?) (< reclaimed-ratio 0.10))
-        pause (max 0 (long (or pause-ms 0)))
+        pause (max 0 (schema/long0 pause-ms))
         next-cd (if ineffective?
                   (min (long (:max-cooldown-ms st))
                        (* 2 (long (:effective-cooldown-ms st))))
                   (long (:base-cooldown-ms st)))
         st' (-> st
-                (assoc :last-gc-ms (long (or now-ms 0))
+                (assoc :last-gc-ms (schema/long0 now-ms)
                        :effective-cooldown-ms next-cd
                        :last-gc-pause-ms pause
                        :consecutive-ineffective (if ineffective? (inc (long (:consecutive-ineffective st 0))) 0))
@@ -1413,7 +1413,7 @@
 
           :drain-progress
           (if (and (= :draining (:phase st)) (not (get st side-ck)))
-            (let [elapsed (long (or (:elapsed-ms event) 0))
+            (let [elapsed (schema/long0 (:elapsed-ms event))
                   hard-cap (long (:max-drain-ms st max-passthrough-drain-ms))]
               (if (> elapsed hard-cap)
                 [(assoc st :phase :closed side-ck true :drain-timer-active? false)
@@ -1548,7 +1548,7 @@
   [q peer now-ms]
   (let [max-inf (:max-in-flight-per-peer q)
         ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
-        backoff-until (long (or (:backoff-until-ms ps) 0))]
+        backoff-until (schema/long0 (:backoff-until-ms ps))]
     (if (< (long now-ms) backoff-until)
       [q []]
       (loop [cur-q q
@@ -1580,7 +1580,7 @@
   (let [ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
         max-inf (:max-in-flight-per-peer q)
         max-qd (:max-queued-per-peer q)
-        backoff-until (long (or (:backoff-until-ms ps) 0))
+        backoff-until (schema/long0 (:backoff-until-ms ps))
         can-dispatch-now? (and (>= (long now-ms) backoff-until)
                                (< (count (:in-flight ps)) max-inf)
                                (empty? (:pending ps)))]
@@ -1629,25 +1629,25 @@
                                  (= status 429)
                                  (= status 503)
                                  (some? error)))
-        prev-errs (long (or (:consecutive-errors ps1) 0))
+        prev-errs (schema/long0 (:consecutive-errors ps1))
         next-errs (if (or perm-4xx? transient-fail?) (inc prev-errs) 0)
         default-b (long (or (:default-backoff-ms q) 2000))
         perm-b (long (or (:perm-4xx-backoff-ms q) 30000))
         max-b (long (or (:max-backoff-ms q) 60000))
         backoff-ms (cond
                      perm-4xx?
-                     (max perm-b (long (or retry-after-ms 0)))
+                     (max perm-b (schema/long0 retry-after-ms))
 
                      transient-fail?
                      (let [shift (min 5 (max 0 (dec next-errs)))
                            exp-b (min max-b (* default-b (bit-shift-left 1 shift)))]
-                       (max exp-b (long (or retry-after-ms 0))))
+                       (max exp-b (schema/long0 retry-after-ms)))
 
                      :else 0)
         ps2 (if (or perm-4xx? transient-fail?)
               (-> ps1
                   (assoc :consecutive-errors next-errs)
-                  (assoc :backoff-until-ms (max (long (or (:backoff-until-ms ps1) 0))
+                  (assoc :backoff-until-ms (max (schema/long0 (:backoff-until-ms ps1))
                                                 (+ (long now-ms) backoff-ms))))
               (-> ps1
                   (assoc :consecutive-errors 0)
@@ -1672,7 +1672,7 @@
   (let [now (long now-ms)
         delays (keep (fn [[_peer ps]]
                        (when (seq (:pending ps))
-                         (let [until-ms (long (or (:backoff-until-ms ps) 0))]
+                         (let [until-ms (schema/long0 (:backoff-until-ms ps))]
                            (max 250 (- until-ms now)))))
                      (:peers q))]
     (when (seq delays)
@@ -1699,7 +1699,7 @@
   [{:keys [pressure-state consecutive-failures base-interval-ms last-probe-ms now-ms]}]
   (let [tier (or pressure-state :nominal)
         base (max 1000 (long (or base-interval-ms 5000)))
-        fails (max 0 (long (or consecutive-failures 0)))
+        fails (max 0 (schema/long0 consecutive-failures))
         pressure-int (case tier
                        :elevated (max 10000 (* 2 base))
                        :shedding (max 20000 (* 4 base))
@@ -1708,7 +1708,7 @@
                    (min 30000 (* base (bit-shift-left 1 (min 4 fails))))
                    base)
         eff-int (long (max pressure-int fail-int))
-        now (long (or now-ms 0))
+        now (schema/long0 now-ms)
         probe? (or (nil? last-probe-ms)
                    (< now (long last-probe-ms))
                    (>= (- now (long last-probe-ms)) eff-int))]
@@ -1736,7 +1736,7 @@
                        :elevated (max 10000 (* 2 base))
                        :shedding (max 20000 (* 4 base))
                        0)
-        eff-int (long (max pressure-int (max 0 (long (or max-backed-off-interval-ms 0)))))]
+        eff-int (long (max pressure-int (max 0 (schema/long0 max-backed-off-interval-ms))))]
     (if (pos? eff-int)
       (long (max base-to (+ (* 2 eff-int) base)))
       base-to)))
@@ -1748,8 +1748,8 @@
   [hb-state peer effective-interval-ms]
   (let [st (or hb-state {})
         prev (get st peer {:consecutive-failures 0 :last-probe-ms 0 :backed-off-interval-ms 0})
-        prev-b (long (or (:backed-off-interval-ms prev) 0))
-        eff-b (max 0 (long (or effective-interval-ms 0)))]
+        prev-b (schema/long0 (:backed-off-interval-ms prev))
+        eff-b (max 0 (schema/long0 effective-interval-ms))]
     (assoc st peer (assoc prev :backed-off-interval-ms (max prev-b eff-b)))))
 
 (defn record-peer-heartbeat-outcome
@@ -1759,9 +1759,9 @@
   [hb-state peer ok? now-ms]
   (let [st (or hb-state {})
         prev (get st peer {:consecutive-failures 0 :last-probe-ms 0 :backed-off-interval-ms 0})
-        next-fails (if ok? 0 (inc (long (or (:consecutive-failures prev) 0))))]
+        next-fails (if ok? 0 (inc (schema/long0 (:consecutive-failures prev))))]
     (assoc st peer {:consecutive-failures next-fails
-                    :last-probe-ms (long (or now-ms 0))
+                    :last-probe-ms (schema/long0 now-ms)
                     :backed-off-interval-ms 0})))
 
 (defn init-cold-blob-write-queue
@@ -1931,7 +1931,7 @@
                     :reason :artifact-http-shed-peer-replication-paced
                     :pressure-state tier
                     :method method
-                    :in-flight (long (or peer-repl-in-flight 0))}}
+                    :in-flight (schema/long0 peer-repl-in-flight)}}
 
         (and (not severe-fd?) verified-peer-post?)
         {:admitted? true
@@ -1984,7 +1984,7 @@
         verified-peer-post? (and (= (:method params) :POST)
                                  (true? (:replicated? params))
                                  (true? (:peer-auth-verified? params)))
-        cur-inf (max 0 (long (or (:peer-repl-in-flight ms) 0)))
+        cur-inf (max 0 (schema/long0 (:peer-repl-in-flight ms)))
         last-ms (:peer-repl-last-admitted-ms ms)
         gate (evaluate-artifact-http-pressure
               (cond-> params
@@ -1995,7 +1995,7 @@
         next-ms (if acquire?
                   (-> ms
                       (assoc :peer-repl-in-flight (inc cur-inf))
-                      (assoc :peer-repl-last-admitted-ms (long (or (:now-ms params) 0))))
+                      (assoc :peer-repl-last-admitted-ms (schema/long0 (:now-ms params))))
                   ms)]
     [next-ms (assoc gate :slot-acquired? acquire?)]))
 
@@ -2004,7 +2004,7 @@
    or out-of-order release calls can never drive the counter negative."
   [metrics-state]
   (let [ms (or metrics-state {})
-        cur (max 0 (long (or (:peer-repl-in-flight ms) 0)))]
+        cur (max 0 (schema/long0 (:peer-repl-in-flight ms)))]
     (assoc ms :peer-repl-in-flight (max 0 (dec cur)))))
 
 (def http-blob-auth-max-skew-ms
@@ -2527,8 +2527,8 @@
                       :reason :http-read-nonce-rate-limited
                       :cap cap}}
           {:ok? true
-           :nonces (assoc base k {:ver :v2 :val (max (long (or epoch 0))
-                                                     (long (or server-epoch 0)))})})))))
+           :nonces (assoc base k {:ver :v2 :val (max (schema/long0 epoch)
+                                                     (schema/long0 server-epoch))})})))))
 
 (defn bump-diagnostic-counter
   "Pure helper to increment a counted Rule 5 diagnostic key inside `(:diagnostics state)`."
@@ -2592,8 +2592,8 @@
 
       :else
       (let [relay-st (cond-> {:subnet-policies (or subnet-policies {})
-                              :current-epoch (long (or current-epoch 0))
-                              :revoked-dac-ids (or revoked-dac-ids #{})}
+                              :current-epoch (schema/long0 current-epoch)
+                              :revocation-ids (or revoked-dac-ids #{})}
                        (map? rotation-registry) (assoc :rotation-registry rotation-registry))
             ;; Probe public-vs-private first (with nil reader): if :public, no auth needed.
             pub-probe (relay/check-subnet-read-admission relay-st subnet-id nil nil current-epoch)]
@@ -2653,8 +2653,8 @@
         ptrs (vec (or matching-ptrs []))
         public-ptr? (boolean (some #(public-web-artifact-path? (:subnet %) (:path %)) ptrs))
         relay-st (cond-> {:subnet-policies (or subnet-policies {})
-                          :current-epoch (long (or current-epoch 0))
-                          :revoked-dac-ids (or revoked-dac-ids #{})}
+                          :current-epoch (schema/long0 current-epoch)
+                          :revocation-ids (or revoked-dac-ids #{})}
                    (map? rotation-registry) (assoc :rotation-registry rotation-registry))
         public-subnet-ptr? (boolean
                             (some (fn [{:keys [subnet]}]
@@ -2753,7 +2753,7 @@
                                     (when-not (js/isNaN n) n))))))
         raw-ms (if (some? parsed-sec)
                  (* 1000 (long parsed-sec))
-                 (* 250 (inc (max 0 (long (or attempt 0))))))]
+                 (* 250 (inc (max 0 (schema/long0 attempt)))))]
     (long (max 250 (min 30000 raw-ms)))))
 
 (defn plan-idle-agent-reap
@@ -2764,7 +2764,7 @@
   ([agent-conns now-ms]
    (plan-idle-agent-reap agent-conns now-ms nil))
   ([agent-conns now-ms opts]
-   (let [now (long (or now-ms 0))
+   (let [now (schema/long0 now-ms)
          anon-max (max 1 (long (or (:anon-idle-ms opts) default-anon-agent-idle-ms)))
          auth-max (max 1 (long (or (:auth-idle-ms opts) default-auth-agent-idle-ms)))
          entries (for [[k c] (or agent-conns {})
@@ -2775,10 +2775,10 @@
                                            (and (string? k) (str/starts-with? k "colocated-bridge-")))))
                        :let [anon? (or (and (vector? k) (= :anon (first k)))
                                        (and (string? k) (str/starts-with? k "anon-")))
-                             ts (max (long (or (:last-rx-at c) 0))
-                                     (long (or (:last-tx-at c) 0))
-                                     (long (or (:connected-at c) 0))
-                                     (long (or (:created-at c) 0)))
+                             ts (max (schema/long0 (:last-rx-at c))
+                                     (schema/long0 (:last-tx-at c))
+                                     (schema/long0 (:connected-at c))
+                                     (schema/long0 (:created-at c)))
                              idle-ms (if (pos? ts) (max 0 (- now ts)) 0)
                              limit (if anon? anon-max auth-max)]
                        :when (and (pos? ts) (>= idle-ms limit))]

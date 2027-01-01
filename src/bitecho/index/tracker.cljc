@@ -925,7 +925,7 @@
                                                        (normalize-ech-cost (:ech-cost fields)))
                                       :last-event-id (str (:event-id ev))
                                       :last-actor actor
-                                      :last-ts-ms (long (or (:ts-ms ev) 0))})]
+                                      :last-ts-ms (schema/long0 (:ts-ms ev))})]
                           (cond-> (assoc-in acc [:items item-id] merged-item)
                             (not (contains? known-states norm-st))
                             (update :diagnostics conj
@@ -1259,9 +1259,9 @@
          ob (:results ob-res)
          sweep (or (:sweep-counter snapshot) (extract-sweep-counter items))
          sweep-section (when (map? sweep)
-                         (let [feat (long (or (:feature-commits sweep) 0))
+                         (let [feat (schema/long0 (:feature-commits sweep))
                                thresh (long (or (:threshold sweep) 50))
-                               total (long (or (:total-commits sweep) 0))
+                               total (schema/long0 (:total-commits sweep))
                                repos (count (:counts-since-wave6 sweep))
                                baseline (:baseline-ledger-cid sweep)]
                            [""
@@ -1422,7 +1422,7 @@
          q (actionable-queue snapshot)
          ob-res (open-bips-result snapshot)
          steward (normalize-owner (or (:steward opts) :axiom))
-         now-ms (long (or (:now-ms opts) 0))
+         now-ms (schema/long0 (:now-ms opts))
          sweep (extract-sweep-counter (:items snapshot))
          canon-snap (cond-> (assoc snapshot
                                    :schema "bitecho/tracker-v1"
@@ -1496,8 +1496,8 @@
         warn-pct (double (:unattributed-ab-warn-pct thresholds))
         crit-pct (double (:unattributed-ab-pct thresholds))
         sustained-n (long (:ab-sustained-polls thresholds))
-        next-crit-polls (if (>= ab-pct crit-pct) (inc (long (or (:crit-polls prev-node-streak) 0))) 0)
-        next-warn-polls (if (> ab-pct warn-pct) (inc (long (or (:warn-polls prev-node-streak) 0))) 0)
+        next-crit-polls (if (>= ab-pct crit-pct) (inc (schema/long0 (:crit-polls prev-node-streak))) 0)
+        next-warn-polls (if (> ab-pct warn-pct) (inc (schema/long0 (:warn-polls prev-node-streak))) 0)
         next-streak {:warn-polls next-warn-polls :crit-polls next-crit-polls}
         diags (or (:diagnostics snap) {})
         cur-td-rej (diag-counter diags :telemetry-digest-publish-rejected :telemetry_digest_publish_rejected)
@@ -1511,10 +1511,10 @@
                        :snapshot-encode-slow cur-snap-slow
                        :fetch-bundle-blob-failed cur-fetch-fail}
         has-prev? (map? prev-node-counters)
-        delta-pub-rej (if has-prev? (max 0 (- cur-pub-rej (long (or (:publish-rejected prev-node-counters) 0)))) cur-pub-rej)
-        delta-lag (if has-prev? (max 0 (- cur-lag (long (or (:event-loop-lag-high prev-node-counters) 0)))) cur-lag)
-        delta-snap-slow (if has-prev? (max 0 (- cur-snap-slow (long (or (:snapshot-encode-slow prev-node-counters) 0)))) cur-snap-slow)
-        delta-fetch-fail (if has-prev? (max 0 (- cur-fetch-fail (long (or (:fetch-bundle-blob-failed prev-node-counters) 0)))) cur-fetch-fail)
+        delta-pub-rej (if has-prev? (max 0 (- cur-pub-rej (schema/long0 (:publish-rejected prev-node-counters)))) cur-pub-rej)
+        delta-lag (if has-prev? (max 0 (- cur-lag (schema/long0 (:event-loop-lag-high prev-node-counters)))) cur-lag)
+        delta-snap-slow (if has-prev? (max 0 (- cur-snap-slow (schema/long0 (:snapshot-encode-slow prev-node-counters)))) cur-snap-slow)
+        delta-fetch-fail (if has-prev? (max 0 (- cur-fetch-fail (schema/long0 (:fetch-bundle-blob-failed prev-node-counters)))) cur-fetch-fail)
         os-th (get-in snap [:os :thresholds] {})
         os-high? (boolean (some true? (vals os-th)))
         alerts
@@ -1591,7 +1591,7 @@
    Returns `{:events [...] :diagnostics [...] :next-counters {...} :next-ab-streak {...}}`."
   [status-snaps existing-snapshot opts]
   (let [thresholds (merge default-telemetry-thresholds (or (:thresholds opts) {}))
-        now-ms (long (or (:now-ms opts) 0))
+        now-ms (schema/long0 (:now-ms opts))
         actor (normalize-owner (or (:actor opts) :axiom))
         rate-limit-ms (long (or (:rate-limit-ms opts) (:rate-limit-ms thresholds)))
         prev-counters (or (:prev-counters opts) {})
@@ -1612,7 +1612,7 @@
            (let [id (:item-id cand)
                  prev (get existing-by-id id)
                  prev-open? (and prev (open-state? (:state prev)))
-                 prev-ts (long (or (:last-ts-ms prev) 0))
+                 prev-ts (schema/long0 (:last-ts-ms prev))
                  within-window? (and prev-open? (< (- now-ms prev-ts) rate-limit-ms))]
              (if within-window?
                (update acc :diagnostics conj

@@ -87,7 +87,7 @@
    `c(b) = w_class(b) * (1 + chunk-count(b) + size-bytes(b) / 1 MiB) * fetch-cost-factor(b)`."
   [{:keys [size-bytes media-type chunk-count fetch-cost-factor]}]
   (let [w (asset-class-weight media-type)
-        sz (double (max 0 (long (or size-bytes 0))))
+        sz (double (max 0 (schema/long0 size-bytes)))
         chunks (double (max 1 (long (or chunk-count 1))))
         fcf (max 1.0 (double (or fetch-cost-factor 1.0)))]
     (* w (+ 1.0 chunks (/ sz one-mib-double)) fcf)))
@@ -96,7 +96,7 @@
   "Computes sublinear size denominator:
    `s_eff(b) = max(1.0, log2(size-bytes(b) / 4096 + 2))`."
   [size-bytes]
-  (let [sz (double (max 0 (long (or size-bytes 0))))
+  (let [sz (double (max 0 (schema/long0 size-bytes)))
         arg (+ (/ sz 4096.0) 2.0)
         log2-val (/ #?(:clj (Math/log arg) :cljs (js/Math.log arg)) ln2)]
     (max 1.0 log2-val)))
@@ -134,9 +134,9 @@
     (if-not norm
       idx
       (let [existing (get-in idx [:entries norm])
-            old-sz (long (or (:size-bytes existing) 0))
+            old-sz (schema/long0 (:size-bytes existing))
             sz (max 0 (long (or size-bytes old-sz 0)))
-            next-seq (inc (long (or (:access-seq idx) 0)))
+            next-seq (inc (schema/long0 (:access-seq idx)))
             mt (or media-type (:media-type existing) "application/octet-stream")
             entry {:cid norm
                    :size-bytes sz
@@ -150,7 +150,7 @@
         (-> idx
             (assoc :access-seq next-seq)
             (assoc-in [:entries norm] entry)
-            (assoc :total-bytes (max 0 (+ (long (or (:total-bytes idx) 0)) (- sz old-sz)))))))))
+            (assoc :total-bytes (max 0 (+ (schema/long0 (:total-bytes idx)) (- sz old-sz)))))))))
 
 (defn record-access
   "Purely increments reuse frequency and updates `:last-access` for a cached CID."
@@ -159,7 +159,7 @@
    (let [idx (or cache-index (init-cache-index))
          norm (schema/normalize-cid64 cid)]
      (if-let [entry (and norm (get-in idx [:entries norm]))]
-       (let [next-seq (inc (long (or (:access-seq idx) 0)))]
+       (let [next-seq (inc (schema/long0 (:access-seq idx)))]
          (-> idx
              (assoc :access-seq next-seq)
              (assoc-in [:entries norm]
@@ -182,7 +182,7 @@
       index
       (-> index
           (update :entries dissoc norm-cid)
-          (update :total-bytes #(max 0 (- (long (or % 0)) (long (or (:size-bytes existing) 0)))))))))
+          (update :total-bytes #(max 0 (- (long (or % 0)) (schema/long0 (:size-bytes existing)))))))))
 
 (defn prune-inline-hot-blobs
   "BIP-025 F1: Purely bounds live in-memory `:blobs` in `state` to at most `max-hot-blobs`
@@ -192,7 +192,7 @@
   ([state max-hot-blobs]
    (if-not (map? state)
      state
-     (let [cap (max 0 (long (or max-hot-blobs 0)))
+     (let [cap (max 0 (schema/long0 max-hot-blobs))
            blobs (or (:blobs state) {})
            trimmed-blobs (if (<= (count blobs) cap)
                            blobs
@@ -360,7 +360,7 @@
         watermark (max min-abs pct-bytes)]
     (if (and (number? host-free-bytes) (< (long host-free-bytes) watermark))
       (let [deficit (- watermark (long host-free-bytes))
-            cur-bytes (max 0 (long (or current-cache-bytes 0)))
+            cur-bytes (max 0 (schema/long0 current-cache-bytes))
             disk-budget (max 0 (- cur-bytes deficit))]
         {:effective-budget-bytes (min cfg-budget disk-budget)
          :cause :host-disk-watermark
@@ -391,7 +391,7 @@
                                    :min-free-disk-pct min-free-disk-pct
                                    :current-cache-bytes (:total-bytes idx0)})
         evict-cause (or cause (:cause binfo))
-        total0 (long (or (:total-bytes idx0) 0))]
+        total0 (schema/long0 (:total-bytes idx0))]
     (if (<= total0 effective-budget-bytes)
       {:cache-index idx0
        :evicted []
@@ -430,7 +430,7 @@
              :effective-budget-bytes effective-budget-bytes
              :effects effects}
             (let [{:keys [entry score cid]} (first rem-cands)
-                  sz (long (or (:size-bytes entry) 0))
+                  sz (schema/long0 (:size-bytes entry))
                   tier (:tier entry)
                   reason (if (= tier :pinned)
                            :cache-pinned-emergency-evicted
@@ -474,7 +474,7 @@
                                        :freq 1
                                        :chunk-count 1
                                        :fetch-cost-factor 1.0
-                                       :last-access (long (or (:mtime-ms item) 0))
+                                       :last-access (schema/long0 (:mtime-ms item))
                                        :inserted-l 0.0}))))
                           (sort-by :cid))
         corrupt-skipped (- (count disk-entries) (count sorted-valid))
@@ -505,11 +505,11 @@
      with `:migration-insufficient-disk-space` so original `state.fressian` is never mutated."
   [unique-blobs {:keys [pinned-cids active-pointer-cids host-free-bytes
                         compacted-core-bytes min-free-disk-bytes legacy-state-bytes]}]
-  (let [core-sz (max 0 (long (or compacted-core-bytes 0)))
+  (let [core-sz (max 0 (schema/long0 compacted-core-bytes))
         min-free (max 0 (long (or min-free-disk-bytes default-min-free-disk-bytes)))
         classified (mapv (fn [[cid info]]
                            (let [tier (classify-tier cid pinned-cids active-pointer-cids)
-                                 sz (max 0 (long (or (:size-bytes info) 0)))]
+                                 sz (max 0 (schema/long0 (:size-bytes info)))]
                              (assoc info :cid cid :size-bytes sz :tier tier)))
                          (sort-by key unique-blobs))
         total-unique-bytes (reduce + 0 (map :size-bytes classified))
@@ -537,7 +537,7 @@
                       :reason :migration-insufficient-disk-space
                       :required-bytes required-protected
                       :available-bytes avail
-                      :state-bytes (long (or legacy-state-bytes 0))}]}
+                      :state-bytes (schema/long0 legacy-state-bytes)}]}
           (let [tier2-ordered (->> tier2
                                    (map (fn [e] (assoc e :score (retention-score 0.0 e))))
                                    (sort-by (fn [e] [(:score e) (:cid e)])))
@@ -589,6 +589,6 @@
                            (update acc t (fnil inc 0))))
                        {:pinned 0 :active-pointer 0 :historical-unreferenced 0}
                        entries)]
-    {:cache-bytes (long (or (:total-bytes cache-index) 0))
+    {:cache-bytes (schema/long0 (:total-bytes cache-index))
      :cache-entries (count entries)
      :cache-entries-by-tier counts}))

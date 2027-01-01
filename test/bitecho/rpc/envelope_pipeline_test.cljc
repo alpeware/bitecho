@@ -3,6 +3,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-datalog]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
@@ -615,10 +616,10 @@
     (let [b-huge (bucket/init-buckets {:capacity 999999999999999 :refill-per-sec 10 :max-keys 4 :max-concurrency 2})
           r-ok (bucket/consume-token b-huge :k1 1000 100)
           r-ovf (bucket/consume-token b-huge :k1 1000 (+ bucket/max-safe-milli-tokens 1))]
-      (is (<= (:capacity b-huge) bucket/max-safe-milli-tokens))
-      (is (true? (:ok? r-ok)))
-      (is (false? (:ok? r-ovf)))
-      (is (= :bucket-cost-overflow (:error r-ovf)))
+      (is (and (<= (:capacity b-huge) bucket/max-safe-milli-tokens)
+               (true? (:ok? r-ok))
+               (false? (:ok? r-ovf))
+               (= :bucket-cost-overflow (:error r-ovf))))
       (is (= :fx/diagnose (get-in r-ovf [:effects 0 :fx/type]))))))
 
 (deftest registry-per-service-gen-and-role-gates-test
@@ -683,16 +684,16 @@
                                  :payload {:q [:find '?x]} :ch-id "esc-1" :seq-n 1
                                  :cur-ep 10 :now-ms 1000 :max-price 25 :grant-map g-valid})
           ;; Missing grant fails closed when :require-grant? true
-          [st-nog fx-nog] (pipeline/admit-call st1 (dissoc call1 :grant) ctx)
+          [st-nog fx-nog] (env2-h/admit-call st1 (dissoc call1 :grant) ctx)
           ;; Valid call enters :wal-reserve-pending (NO :fx/exec yet!)
-          [st2 fx2] (pipeline/admit-call st1 call1 ctx)
+          [st2 fx2] (env2-h/admit-call st1 call1 ctx)
           wal-res-fx (first (filter #(= :fx/persist (:fx/type %)) fx2))
           lid (get-in wal-res-fx [:record :lease :lease-id])]
-      (is (some #(= :rpc-unauthorized (:code %)) fx-nog))
-      (is (empty? (:active-leases st-nog)))
-      (is (some? wal-res-fx))
-      (is (= :reserve (get-in wal-res-fx [:record :kind])))
-      (is (not-any? #(= :fx/host (:fx/type %)) fx2))
+      (is (and (some #(= :rpc-unauthorized (:code %)) fx-nog)
+               (empty? (:active-leases st-nog))
+               (some? wal-res-fx)
+               (= :reserve (get-in wal-res-fx [:record :kind]))
+               (not-any? #(= :fx/host (:fx/type %)) fx2)))
 
       ;; Inject reserve WAL write failure -> rolls back cleanly, bucket lease released!
       (let [[st-rf fx-rf] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? false :error :disk-full})]
@@ -705,7 +706,7 @@
       (let [[st3 fx3] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? true})
             exec-fx (first (filter #(= :fx/host (:fx/type %)) fx3))
             ;; Concurrent in-flight duplicate retry -> :rpc-request-in-flight (never nil!)
-            [_ fx-inflight] (pipeline/admit-call st3 call1 ctx)
+            [_ fx-inflight] (env2-h/admit-call st3 call1 ctx)
             ;; Stale-generation completion MUST NOT release live lease!
             [st-stale fx-stale] (pipeline/complete-execution
                                  st3 {:lease-id lid :lease-generation 999 :service-generation (:service-generation exec-fx)
@@ -718,13 +719,13 @@
                             :now-ms 1200 :current-epoch 10 :ok? true :result {:rows [1 2]}
                             :provider-privkey (:private prov)})
             wal-commit-fx (first (filter #(= :fx/persist (:fx/type %)) fx4))]
-        (is (some? exec-fx))
-        (is (some #(= :rpc-request-in-flight (:code %)) fx-inflight))
-        (is (= st3 st-stale))
-        (is (contains? (:active-leases st-stale) lid))
-        (is (some #(= :rpc-stale-generation-callback (:code %)) fx-stale))
-        (is (some? wal-commit-fx))
-        (is (= :commit (get-in wal-commit-fx [:record :kind])))
+        (is (and (some? exec-fx)
+                 (some #(= :rpc-request-in-flight (:code %)) fx-inflight)
+                 (= st3 st-stale)
+                 (contains? (:active-leases st-stale) lid)
+                 (some #(= :rpc-stale-generation-callback (:code %)) fx-stale)
+                 (some? wal-commit-fx)
+                 (= :commit (get-in wal-commit-fx [:record :kind]))))
         ;; Two-phase barrier: before WAL commit ack, RAM has 0 committed receipts and 0 :fx/send!
         (is (empty? (:committed-receipts st4)))
         (is (not-any? #(= :fx/send (:fx/type %)) fx4))
@@ -740,12 +741,12 @@
         (let [[st5 fx5] (pipeline/complete-wal-write st4 {:lease-id lid :kind :commit :ok? true})
               send-fx (first (filter #(= :fx/send (:fx/type %)) fx5))
               ;; Idempotent replay returns cached receipt + increments :replay-hits-count (Axiom 2847 L1)
-              [st6 fx6] (pipeline/admit-call st5 call1 ctx)
+              [st6 fx6] (env2-h/admit-call st5 call1 ctx)
               ;; Tampered payload with same req-id -> :rpc-idempotency-payload-mismatch
               call1-tampered (make-paid-call {:caller caller :svc svc :op :query :req-id "req-1"
                                               :payload {:q [:find '?tampered]} :ch-id "esc-1" :seq-n 2
                                               :cur-ep 10 :now-ms 1300 :max-price 25 :grant-map g-valid})
-              [_ fx-tamp] (pipeline/admit-call st5 call1-tampered ctx)
+              [_ fx-tamp] (env2-h/admit-call st5 call1-tampered ctx)
               ;; Crash between WAL fsync and :fx/send -> reboot via 5-tag WAL replay!
               wal-lines [(pr-str (:record wal-res-fx))
                          (pr-str (:record wal-commit-fx))
@@ -757,15 +758,15 @@
                                                :replay-window-epochs 5}
                                               wal-lines 2000)
               [boot-reg _] (pipeline/register-service (:state boot) svc-spec)
-              [boot-replay fx-boot-replay] (pipeline/admit-call boot-reg call1 ctx)]
-          (is (some? send-fx))
-          (is (some? (:settlement-receipt send-fx)))
-          (is (= 1 (count (:committed-receipts st5))))
-          (is (= 25 (get-in st5 [:channel-hwm "esc-1" :spent])))
-          (is (= 1 (:replay-hits-count st6)))
-          (is (some #(= :rpc-idempotent-replay-hit (:code %)) fx6))
-          (is (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx6))
-          (is (some #(= :rpc-idempotency-payload-mismatch (:code %)) fx-tamp))
+              [boot-replay fx-boot-replay] (env2-h/admit-call boot-reg call1 ctx)]
+          (is (and (some? send-fx)
+                   (some? (:settlement-receipt send-fx))
+                   (= 1 (count (:committed-receipts st5)))
+                   (= 25 (get-in st5 [:channel-hwm "esc-1" :spent]))
+                   (= 1 (:replay-hits-count st6))
+                   (some #(= :rpc-idempotent-replay-hit (:code %)) fx6)
+                   (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx6)
+                   (some #(= :rpc-idempotency-payload-mismatch (:code %)) fx-tamp)))
           ;; Reboot trimmed torn tail and replayed cached receipt with 0 extra charge!
           (is (false? (:paid-admission-halted? (:state boot))))
           (is (some #(= :rpc-wal-torn-tail-trimmed (:code %)) (:diagnostics boot)))
@@ -807,15 +808,15 @@
                       :allowed-roles #{:relay :node :light-node}}
           [st0b _] (pipeline/register-service st0 devops-default-svc)
           ;; Axiom 2852 M1: :durable-ring / devops* defaults :require-grant? true even when ctx = {}!
-          [_ fx-default-nogrant] (pipeline/admit-call st0b {:sender (:spki-hex caller) :service-id "devops.default"
-                                                            :op :devops/status :req-id "dn1" :payload {:n 1}
-                                                            :now-ms 1000 :current-epoch 10} {})
+          [_ fx-default-nogrant] (env2-h/admit-call st0b {:sender (:spki-hex caller) :service-id "devops.default"
+                                                          :op :devops/status :req-id "dn1" :payload {:n 1}
+                                                          :now-ms 1000 :current-epoch 10} {})
           [st1 _] (pipeline/register-service st0b devops-svc)
           ;; Complete 2 distinct DevOps calls to fill durable-ring-cap = 2
           complete-free (fn [st rid]
-                          (let [[sa fxa] (pipeline/admit-call st {:sender (:spki-hex caller) :service-id "devops"
-                                                                  :op :devops/status :req-id rid :payload {:n rid}
-                                                                  :now-ms 1000 :current-epoch 10} {})
+                          (let [[sa fxa] (env2-h/admit-call st {:sender (:spki-hex caller) :service-id "devops"
+                                                                :op :devops/status :req-id rid :payload {:n rid}
+                                                                :now-ms 1000 :current-epoch 10} {})
                                 ex (first (filter #(= :fx/host (:fx/type %)) fxa))
                                 [sb _] (pipeline/complete-execution
                                         sa {:lease-id (:lease-id ex) :lease-generation (:lease-generation ex)
@@ -824,18 +825,18 @@
                             sb))
           st2 (-> st1 (complete-free "d1") (complete-free "d2"))
           ;; 3rd fresh DevOps call MUST fail closed :devops-idempotency-ring-full!
-          [st-full fx-full] (pipeline/admit-call st2 {:sender (:spki-hex caller) :service-id "devops"
-                                                      :op :devops/status :req-id "d3" :payload {:n "d3"}
-                                                      :now-ms 1100 :current-epoch 10} {})
+          [st-full fx-full] (env2-h/admit-call st2 {:sender (:spki-hex caller) :service-id "devops"
+                                                    :op :devops/status :req-id "d3" :payload {:n "d3"}
+                                                    :now-ms 1100 :current-epoch 10} {})
           ;; Replay of committed "d1" still succeeds even when ring is full!
-          [st-rep fx-rep] (pipeline/admit-call st2 {:sender (:spki-hex caller) :service-id "devops"
-                                                    :op :devops/status :req-id "d1" :payload {:n "d1"}
-                                                    :now-ms 1100 :current-epoch 10} {})]
-      (is (some #(= :rpc-unauthorized (:code %)) fx-default-nogrant))
-      (is (= 2 (count (:idempotency-ring st2))))
-      (is (some #(= :devops-idempotency-ring-full (:code %)) fx-full))
-      (is (= st2 st-full))
-      (is (= 1 (:replay-hits-count st-rep)))
+          [st-rep fx-rep] (env2-h/admit-call st2 {:sender (:spki-hex caller) :service-id "devops"
+                                                  :op :devops/status :req-id "d1" :payload {:n "d1"}
+                                                  :now-ms 1100 :current-epoch 10} {})]
+      (is (and (some #(= :rpc-unauthorized (:code %)) fx-default-nogrant)
+               (= 2 (count (:idempotency-ring st2)))
+               (some #(= :devops-idempotency-ring-full (:code %)) fx-full)
+               (= st2 st-full)
+               (= 1 (:replay-hits-count st-rep))))
       (is (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-rep)))
 
     ;; Escrow dual-bound auto-unpin & max-pinned-escrows ceiling
@@ -849,7 +850,7 @@
           svc (registry/lookup-service (:registry st1) "core.datalog")
           c1 (make-paid-call {:caller caller :svc svc :op :query :req-id "e1" :payload {:x 1}
                               :ch-id "esc-pin-1" :seq-n 1 :cur-ep 10 :now-ms 1000 :max-price 10})
-          [s2 fx2] (pipeline/admit-call st1 c1 {})
+          [s2 fx2] (env2-h/admit-call st1 c1 {})
           lid (get-in (first (filter #(= :fx/persist (:fx/type %)) fx2)) [:record :lease :lease-id])
           [s3 fx3] (pipeline/complete-wal-write s2 {:lease-id lid :kind :reserve :ok? true})
           ex (first (filter #(= :fx/host (:fx/type %)) fx3))
@@ -861,17 +862,17 @@
           ;; 2nd escrow call blocked by :max-pinned-escrows = 1
           c2 (make-paid-call {:caller caller :svc svc :op :query :req-id "e2" :payload {:x 2}
                               :ch-id "esc-pin-2" :seq-n 1 :cur-ep 11 :now-ms 1200 :max-price 10})
-          [_ fx-cap] (pipeline/admit-call s5 c2 {})
+          [_ fx-cap] (env2-h/admit-call s5 c2 {})
           ;; Tick at epoch 105 (past claim-deadline 100, STILL INSIDE replay-window 100+10=110): MUST REMAIN PINNED!
           [s-mid _] (pipeline/tick-and-prune s5 {:now-ms 2000 :current-epoch 105})
           ;; Tick at epoch 111 (past BOTH claim-deadline 100 AND replay-window 110): auto-unpins & prunes expired channel!
           [s-end fx-end] (pipeline/tick-and-prune s-mid {:now-ms 3000 :current-epoch 111})]
-      (is (some #(= :rpc-escrow-pin-table-full (:code %)) fx-cap))
-      (is (true? (some :pinned-unclaimed-escrow? (vals (:committed-receipts s-mid)))))
-      (is (contains? (:channel-hwm s-mid) "esc-pin-1"))
-      (is (not-any? :pinned-unclaimed-escrow? (vals (:committed-receipts s-end))))
-      (is (some #(= :rpc-escrow-auto-unpinned (:code %)) fx-end))
-      (is (some #(and (= :fx/persist (:fx/type %)) (= :escrow-settled (get-in % [:record :kind]))) fx-end))
+      (is (and (some #(= :rpc-escrow-pin-table-full (:code %)) fx-cap)
+               (true? (some :pinned-unclaimed-escrow? (vals (:committed-receipts s-mid))))
+               (contains? (:channel-hwm s-mid) "esc-pin-1")
+               (not-any? :pinned-unclaimed-escrow? (vals (:committed-receipts s-end)))
+               (some #(= :rpc-escrow-auto-unpinned (:code %)) fx-end)
+               (some #(and (= :fx/persist (:fx/type %)) (= :escrow-settled (get-in % [:record :kind]))) fx-end)))
       (is (not (contains? (:channel-hwm s-end) "esc-pin-1"))))))
 
 (defspec ^{:doc "Rule 1: 100-trial stateful command model across lifecycle, paid calls, retries, WAL failures, stale gen & pruning"}
@@ -914,7 +915,7 @@
                      call (make-paid-call {:caller caller :svc svc :op :query :req-id rid
                                            :payload {:n (second op)} :ch-id "ch-burn-1" :seq-n seq-n
                                            :cur-ep 10 :now-ms now :max-price 10})
-                     [st' fx] (pipeline/admit-call st call {})]
+                     [st' fx] (env2-h/admit-call st call {})]
                  (if (every? :fx/type fx)
                    (recur st' (inc seq-n) now call (rest rem-ops))
                    false))
@@ -922,7 +923,7 @@
                :replay-last
                (if-not last-call
                  (recur st seq-n now last-call (rest rem-ops))
-                 (let [[st' fx] (pipeline/admit-call st (assoc last-call :now-ms now) {})]
+                 (let [[st' fx] (env2-h/admit-call st (assoc last-call :now-ms now) {})]
                    (if (and (= (:channel-hwm st) (:channel-hwm st'))
                             (every? :fx/type fx))
                      (recur st' seq-n now last-call (rest rem-ops))
@@ -1028,7 +1029,7 @@
                                           :recipient-principal (:recipient-principal svc) :settlement-mode :escrow
                                           :max-price-ech 40 :quote-hash (hub-common/compute-quote-hash q)
                                           :req-id "r-h3-1" :payload-sha256 psha})
-          [gw2a fx2a] (pipeline/admit-call
+          [gw2a fx2a] (env2-h/admit-call
                        (assoc-in gw1 [:channel-hwm "esc-h3"] {:seq 0 :spent 40 :expiry-epoch 50})
                        (merge meta-h3
                               {:sender (:spki-hex caller) :service-id "core.datalog"
@@ -1078,10 +1079,10 @@
                               :ch-id "ch-b" :seq-n 1 :cur-ep 10 :now-ms 1000 :max-price 40})
           c2 (make-paid-call {:caller caller :svc svc :op :query :req-id "b2" :payload {:n 2}
                               :ch-id "ch-b" :seq-n 2 :cur-ep 10 :now-ms 1001 :max-price 40})
-          [s2 fx-a1] (pipeline/admit-call st1 c1 {})
+          [s2 fx-a1] (env2-h/admit-call st1 c1 {})
           w-res1 (first (filter #(= :fx/persist (:fx/type %)) fx-a1))
           lid1 (:lease-id w-res1)
-          [s3 fx-a2] (pipeline/admit-call s2 c2 {})
+          [s3 fx-a2] (env2-h/admit-call s2 c2 {})
           w-res2 (first (filter #(= :fx/persist (:fx/type %)) fx-a2))
           lid2 (:lease-id w-res2)
           [s4 fx-r1] (pipeline/complete-wal-write s3 {:lease-id lid1 :kind :reserve :ok? true})
@@ -1110,11 +1111,11 @@
                                              [(pr-str (:record w-res1)) (pr-str (:record w-res2))
                                               (pr-str (:record w-com1)) (pr-str (:record w-com2))]
                                              2000)]
-      (is (= 2 (get-in s9 [:channel-hwm "ch-b" :seq])))
-      (is (= 80 (get-in s9 [:channel-hwm "ch-b" :spent])))
-      (is (= 2 (get-in (:state boot-21) [:channel-hwm "ch-b" :seq])))
-      (is (= 80 (get-in (:state boot-21) [:channel-hwm "ch-b" :spent])))
-      (is (= 2 (get-in (:state boot-12) [:channel-hwm "ch-b" :seq])))
+      (is (and (= 2 (get-in s9 [:channel-hwm "ch-b" :seq]))
+               (= 80 (get-in s9 [:channel-hwm "ch-b" :spent]))
+               (= 2 (get-in (:state boot-21) [:channel-hwm "ch-b" :seq]))
+               (= 80 (get-in (:state boot-21) [:channel-hwm "ch-b" :spent]))
+               (= 2 (get-in (:state boot-12) [:channel-hwm "ch-b" :seq]))))
       (is (= 80 (get-in (:state boot-12) [:channel-hwm "ch-b" :spent])))))
 
   (testing "Lumen H1: Cold :channel-hwm preserves core-spent floor in pipeline (no overdraw)"
@@ -1127,7 +1128,7 @@
           pc1 (assoc (make-paid-call {:caller caller :svc psvc :op :query :req-id "cold-1" :payload {:x 1}
                                       :ch-id "esc-cold" :seq-n 1 :cur-ep 10 :now-ms 1000 :max-price 35})
                      :channel-raw-cap 100 :channel-spent 40)
-          [p2 fxp2] (pipeline/admit-call p1 pc1 {})
+          [p2 fxp2] (env2-h/admit-call p1 pc1 {})
           plid (get-in (first (filter #(= :fx/persist (:fx/type %)) fxp2)) [:lease-id])
           [p3 fxp3] (pipeline/complete-wal-write p2 {:lease-id plid :kind :reserve :ok? true})
           pex (first (filter #(= :fx/host (:fx/type %)) fxp3))
@@ -1140,7 +1141,7 @@
           pc2 (assoc (make-paid-call {:caller caller :svc psvc :op :query :req-id "cold-2" :payload {:x 2}
                                       :ch-id "esc-cold" :seq-n 2 :cur-ep 10 :now-ms 1200 :max-price 35})
                      :channel-raw-cap 100 :channel-spent 40)
-          [p6 fxp6] (pipeline/admit-call p5 pc2 {})]
+          [p6 fxp6] (env2-h/admit-call p5 pc2 {})]
       (is (= 75 (get-in p5 [:channel-hwm "esc-cold" :spent])))
       (is (empty? (:active-leases p6)))
       (is (some #(= :rpc-insufficient-balance (:code %)) fxp6)))))
@@ -1180,9 +1181,9 @@
                                      :grant/subnet "bitecho.org/dev" :grant/ops #{:query}
                                      :grant/path-glob nil :grant/budget {:kind :cap-ech :cap 100 :spent 0}
                                      :grant/not-before 1 :grant/expires 500})
-          [_ fx-h2] (pipeline/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.fuel" :op :query
-                                              :req-id "h2-1" :payload {:q 1} :now-ms 1000 :current-epoch 10
-                                              :grant g-spend :payment {"max_price_ech" 5000}} g-ctx)
+          [_ fx-h2] (env2-h/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.fuel" :op :query
+                                            :req-id "h2-1" :payload {:q 1} :now-ms 1000 :current-epoch 10
+                                            :grant g-spend :payment {"max_price_ech" 5000}} g-ctx)
           ;; Lumen M2: exhausted :cap-ech :caretaker grant rejected on paid call!
           g-care (grant/sign-grant (:private prov)
                                    {:bitecho/type :grant-v1 :grant/kind :caretaker
@@ -1191,20 +1192,20 @@
                                     :grant/subnet "bitecho.org/dev" :grant/ops #{:query}
                                     :grant/path-glob nil :grant/budget {:kind :cap-ech :cap 10 :spent 10}
                                     :grant/not-before 1 :grant/expires 500})
-          [_ fx-m2] (pipeline/admit-call st4 (make-paid-call {:caller caller :svc f-svc :op :query :req-id "m2-1"
-                                                              :payload {:q 1} :ch-id "c1" :seq-n 1 :cur-ep 10
-                                                              :now-ms 1000 :max-price 25 :grant-map g-care}) g-ctx)
+          [_ fx-m2] (env2-h/admit-call st4 (make-paid-call {:caller caller :svc f-svc :op :query :req-id "m2-1"
+                                                            :payload {:q 1} :ch-id "c1" :seq-n 1 :cur-ep 10
+                                                            :now-ms 1000 :max-price 25 :grant-map g-care}) g-ctx)
           ;; Lumen M1: malformed :current-epoch fails closed without ClassCastException!
-          [_ fx-ep] (pipeline/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
-                                              :req-id "ep-1" :payload {} :now-ms 1000 :current-epoch "bad"}
-                                         {:require-grant? true :grant-policy {:trust-anchors #{(:spki-hex prov)}}})
+          [_ fx-ep] (env2-h/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
+                                            :req-id "ep-1" :payload {} :now-ms 1000 :current-epoch "bad"}
+                                       {:require-grant? true :grant-policy {:trust-anchors #{(:spki-hex prov)}}})
           ;; Nexus M1: malformed :outer-sender fails closed :rpc-sender-spoof-rejected!
-          [_ fx-spoof] (pipeline/admit-call st4 {:sender (:spki-hex caller) :outer-sender "NOT-A-VALID-PRINCIPAL"
-                                                 :service-id "svc.win" :op :ping :req-id "sp-1" :payload {}
-                                                 :now-ms 1000 :current-epoch 10} {})
+          [_ fx-spoof] (env2-h/admit-call st4 {:sender (:spki-hex caller) :outer-sender "NOT-A-VALID-PRINCIPAL"
+                                               :service-id "svc.win" :op :ping :req-id "sp-1" :payload {}
+                                               :now-ms 1000 :current-epoch 10} {})
           ;; Nexus H3: :window-ttl transient failure DOES NOT poison H4 retry!
-          [sw1 fxw1] (pipeline/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
-                                               :req-id "w-retry" :payload {:v 1} :now-ms 1000 :current-epoch 10} {})
+          [sw1 fxw1] (env2-h/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
+                                             :req-id "w-retry" :payload {:v 1} :now-ms 1000 :current-epoch 10} {})
           w-ex (first (filter #(= :fx/host (:fx/type %)) fxw1))
           ;; Nexus M2: nil :service-generation rejected leaving live lease untouched!
           [sw-nil fx-nilgen] (pipeline/complete-execution sw1 {:lease-id (:lease-id w-ex)
@@ -1216,22 +1217,22 @@
                                                     :service-generation (:service-generation w-ex)
                                                     :now-ms 1100 :current-epoch 10 :ok? false :error :transient})
           ;; Retry same req-id after bucket refills (now-ms 2500) MUST succeed!
-          [sw3 fxw3] (pipeline/admit-call sw2 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
-                                               :req-id "w-retry" :payload {:v 1} :now-ms 2500 :current-epoch 10} {})
+          [sw3 fxw3] (env2-h/admit-call sw2 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
+                                             :req-id "w-retry" :payload {:v 1} :now-ms 2500 :current-epoch 10} {})
           ;; Nexus M3: concurrent burst on :durable-ring-cap 1 blocks 2nd in-flight call!
-          [sd1 _] (pipeline/admit-call st4 {:sender (:spki-hex caller) :service-id "devops.cap" :op :devops/status
-                                            :req-id "dr-1" :payload {:n 1} :now-ms 1000 :current-epoch 10} {})
-          [_ fx-dr2] (pipeline/admit-call sd1 {:sender (:spki-hex caller) :service-id "devops.cap" :op :devops/status
-                                               :req-id "dr-2" :payload {:n 2} :now-ms 3000 :current-epoch 10} {})
+          [sd1 _] (env2-h/admit-call st4 {:sender (:spki-hex caller) :service-id "devops.cap" :op :devops/status
+                                          :req-id "dr-1" :payload {:n 1} :now-ms 1000 :current-epoch 10} {})
+          [_ fx-dr2] (env2-h/admit-call sd1 {:sender (:spki-hex caller) :service-id "devops.cap" :op :devops/status
+                                             :req-id "dr-2" :payload {:n 2} :now-ms 3000 :current-epoch 10} {})
           ;; Nexus M3: concurrent burst on :max-pinned-escrows 1 blocks 2nd in-flight escrow!
           ec1 (make-paid-call {:caller caller :svc e-svc :op :query :req-id "ec-1" :payload {:n 1}
                                :ch-id "esc-a" :seq-n 1 :cur-ep 10 :now-ms 1000 :max-price 10})
           ec2 (make-paid-call {:caller caller :svc e-svc :op :query :req-id "ec-2" :payload {:n 2}
                                :ch-id "esc-b" :seq-n 1 :cur-ep 10 :now-ms 3000 :max-price 10})
-          [se1 _] (pipeline/admit-call st4 ec1 {})
-          [_ fx-ec2] (pipeline/admit-call se1 ec2 {})
+          [se1 _] (env2-h/admit-call st4 ec1 {})
+          [_ fx-ec2] (env2-h/admit-call se1 ec2 {})
           ;; Lumen L1: negative :channel-spent fails closed!
-          [_ fx-neg-sp] (pipeline/admit-call st4 (assoc ec1 :channel-spent -5) {})
+          [_ fx-neg-sp] (env2-h/admit-call st4 (assoc ec1 :channel-spent -5) {})
           ;; Nexus L1 + Axiom L1/L2: correlate nil opts, nil :generation reply, bounded :peer-generations
           c0 (correlate/init-correlate-state {:default-timeout-ms nil :max-pending nil :max-peer-generations 2})
           [c1 _] (correlate/transition c0 {:type :call/send :peer-key "p1" :req-id "r1" :op :ping :payload {} :now-ms 100})
@@ -1248,26 +1249,26 @@
           v-free-wal (registry/validate-service-descriptor
                       {:service-id "bad.ret" :ops #{:x} :pricing-model :free :settlement-mode :free
                        :retention :wal-pinned})]
-      (is (some #(= :rpc-unauthorized (:code %)) fx-h2))
-      (is (some #(= :rpc-unauthorized (:code %)) fx-m2))
-      (is (some #(= :rpc-malformed-request (:code %)) fx-ep))
-      (is (some #(= :rpc-sender-spoof-rejected (:code %)) fx-spoof))
-      (is (= sw1 sw-nil))
-      (is (some #(= :rpc-stale-generation-callback (:code %)) fx-nilgen))
-      (is (= 1 (count (:active-leases sw3))))
-      (is (some #(= :fx/host (:fx/type %)) fxw3))
-      (is (some #(= :devops-idempotency-ring-full (:code %)) fx-dr2))
-      (is (some #(= :rpc-escrow-pin-table-full (:code %)) fx-ec2))
-      (is (some #(= :rpc-invalid-price (:code %)) fx-neg-sp))
-      (is (= c1 c-nil))
-      (is (some #(= :rpc-stale-reply-dropped (:code %)) fx-cnil))
-      (is (<= (count (:peer-generations c4)) 2))
-      (is (<= (:capacity b-big) bucket/max-safe-milli-tokens))
-      (is (false? (:ok? v-part-sp)))
-      (is (= :rpc-invalid-split-policy (:error v-part-sp)))
-      (is (false? (:ok? v-free-wal)))
-      (is (= :rpc-invalid-retention-mode (:error v-free-wal)))
-      (is (= 2 (count (registry/canonicalize-call-payload {1 :a "1" :b}))))
+      (is (and (some #(= :rpc-unauthorized (:code %)) fx-h2)
+               (some #(= :rpc-unauthorized (:code %)) fx-m2)
+               (some #(= :rpc-malformed-request (:code %)) fx-ep)
+               (some #(= :rpc-sender-spoof-rejected (:code %)) fx-spoof)
+               (= sw1 sw-nil)
+               (some #(= :rpc-stale-generation-callback (:code %)) fx-nilgen)
+               (= 1 (count (:active-leases sw3)))
+               (some #(= :fx/host (:fx/type %)) fxw3)
+               (some #(= :devops-idempotency-ring-full (:code %)) fx-dr2)
+               (some #(= :rpc-escrow-pin-table-full (:code %)) fx-ec2)
+               (some #(= :rpc-invalid-price (:code %)) fx-neg-sp)
+               (= c1 c-nil)
+               (some #(= :rpc-stale-reply-dropped (:code %)) fx-cnil)
+               (<= (count (:peer-generations c4)) 2)
+               (<= (:capacity b-big) bucket/max-safe-milli-tokens)
+               (false? (:ok? v-part-sp))
+               (= :rpc-invalid-split-policy (:error v-part-sp))
+               (false? (:ok? v-free-wal))
+               (= :rpc-invalid-retention-mode (:error v-free-wal))
+               (= 2 (count (registry/canonicalize-call-payload {1 :a "1" :b})))))
       (is (not= (registry/canonical-payload-sha256 {1 :a})
                 (registry/canonical-payload-sha256 {"1" :a}))))))
 
@@ -1378,13 +1379,13 @@
                                                 pl-st
                                                 {:op :blob-put :voucher v :req-id (str "r-" next-seq)
                                                  :charge-amount (:amount c) :core-spent core-spent}
-                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}})]
                                    (if-not (:ok? r1)
                                      (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
                                 ;; Only attempt write AFTER reservation succeeds!
                                      (if (:write-ok? c)
                                        (let [[p2 r2] (server-ctx/commit-storage-voucher p1 (:reserve-id r1)
-                                                                                        {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                                                                        {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}})]
                                          (if (:ok? r2)
                                            (assoc acc
                                                   :pl-st p2
@@ -1406,7 +1407,7 @@
                                                 pl-st
                                                 {:op :blob-put :voucher v :req-id (str "rr-" next-seq)
                                                  :charge-amount (:amount c) :core-spent core-spent}
-                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}})]
                                    (if (:ok? r1)
                                      (assoc acc
                                             :pl-st p1
@@ -1420,7 +1421,7 @@
                                    acc
                                    (let [rid (first pending-storage)
                                          [p1 r1] (server-ctx/commit-storage-voucher pl-st rid
-                                                                                    {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
+                                                                                    {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{}})]
                                      (assoc acc
                                             :pl-st p1
                                             :pending-storage (subvec pending-storage 1)
@@ -1639,7 +1640,7 @@
             _ (reset! pl-atom (:gateway adm))
             vchk (server-ctx/verify-cross-stack-voucher-balance
                   (make-voucher dac 5 "n-seq5") @pl-atom
-                  {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{} :op :blob-put :req-id "bp-5"})
+                  {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revocation-ids #{} :op :blob-put :req-id "bp-5"})
             r-get ((:blob-get-chunk (:handlers (mk-ctx))) {:cid priv-cid :offset 0 :length 1024}
                                                           {:sender (:pub caller) :req-id "get-over" :voucher (make-voucher dac 6 "n-get6")})]
         (is (and (not (:ok? vchk)) (= :voucher-replay (:reason vchk))
@@ -2402,8 +2403,8 @@
                   (and (not-any? #(:ok? (env2/decode-envelope-v2-wire % {})) [ub (env2/canonical-envelope-v2-bytes (assoc-in s [:body :payload :t] 1))])
                        (:ok? (env2/decode-envelope-v2-wire ub {:verify? false}))
                        (= pid (:verified-sender (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes s) {})))
-                       (boolean (some #(= :rpc-caller-auth-invalid (:code %)) (second (pipeline/admit-call st0 (assoc c :rotation-registry rot) {}))))
-                       (boolean (some #(= :barrier (:op %)) (second (pipeline/admit-call st0 c {:rotation-registry rot}))))
+                       (boolean (some #(= :rpc-caller-auth-invalid (:code %)) (second (env2-h/admit-call st0 (assoc c :rotation-registry rot) {}))))
+                       (boolean (some #(= :barrier (:op %)) (second (env2-h/admit-call st0 c {:rotation-registry rot}))))
                        (loop [h 0 bs (env2/canonical-envelope-v2-bytes gs)]
                          (let [r (relay/reduce-relay (relay/init-relay-state {:min-signaling-burn 0 :zero-burn-subnets #{"bitecho.org/welcome-01"} :network-uri env2/default-net-uri}) {:type :relay-submit :envelope bs :now-ms (+ 1000 h)})]
                            (if (< h max-hops)
@@ -2429,7 +2430,7 @@
                       att (env2/make-dtls-attestation {:peer-fp "fp1" :peer-pubkey "pk1" :dtls-version "1.3" :dtls-group "x25519" :generation 1 :term 1})
                       tx (fn [id nc] (mk :tx/intent {:id id :epoch ep :ts-ms now-ms :body {:tx-id id :sender pid :ops [{:op :noop}] :nonce nc}}))
                       base {:current-epoch ep :now-ms now-ms :enforce-admission? true}
-                      ad #(env2/admit-wire-frame %1 (eb %2) %3)
+                      ad #(env2-h/admit-wire %1 (eb %2) %3)
                       r-ok (ad {} ok-c base)
                       r-ad4 (ad {} con (assoc base :verify? false :dtls-attestation att))
                       r-tx1 (ad {} (tx (str "t1-" n) 5) base)
@@ -2470,3 +2471,19 @@
                        (identical? (get-in r0 [:state :read-index]) ri)
                        (identical? (get-in r1 [:state :read-index]) ri)
                        (identical? (get-in r1 [:state :read-index-ops]) ops)))))
+
+(defspec ^{:doc "BIP-081 W5 (CC-4.2): Canonical admit combinator folds pure stages for :record, :wire, and :call profiles, short-circuiting on first denial with counted :fx/diagnose."}
+  prop-w5-admit-combinator-profiles-wire-call-record 30
+  (prop/for-all [seq-n (gen/choose 1 100) sub (gen/elements ["global" "bitecho.org/dev"])]
+                (let [cid (crypto/sha256-hex (str "w5-admit-rec-" seq-n))
+                      st0 {:durable {:records (record/init-record-table)}}
+                      rec {:subnet sub :path (str "data/k-" seq-n) :target cid :seq seq-n :leader-term 0 :mode :full}
+                      [st1 v1 fx1] (admit/admit :record st0 {:record rec :opts {:strict-delta? false}})
+                      [st2 v2 fx2] (admit/admit :record st1 {:record (assoc rec :target (crypto/sha256-hex (str "equiv-" seq-n))) :opts {:strict-delta? false}})
+                      [st-u vu fx-u] (admit/admit :unknown-profile st0 {})]
+                  (and (= [:admit cid :deny :remote-pointer-equivocation st1 :deny :admit-unknown-profile st0]
+                          [(:verdict v1) (:target (record/resolve-record (get-in st1 [:durable :records]) sub (:path rec)))
+                           (:verdict v2) (:error v2) st2 (:verdict vu) (:error vu) st-u])
+                       (vector? fx1)
+                       (some #(= :remote-pointer-equivocation (:code %)) fx2)
+                       (some #(= :admit-unknown-profile (:code %)) fx-u)))))

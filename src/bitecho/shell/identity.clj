@@ -447,7 +447,7 @@
             (when (fn? on-keystore-saved!) (on-keystore-saved!))
             (let [receipt {:bundle-cid (when (string? bundle-cid)
                                          (str/lower-case (str/trim bundle-cid)))
-                           :settled-epoch (long (or settled-epoch 0))
+                           :settled-epoch (schema/long0 settled-epoch)
                            :key-epoch (:key-epoch store-res)
                            :subnet-id (:subnet-id store-res)}]
               (when (fn? on-receipt-saved!) (on-receipt-saved! receipt))

@@ -794,12 +794,12 @@
   "Authorizes an authenticated E2EE sender against `effective-caller-policy`
    (subnet membership, explicit peer allowlist with rotation-registry alias expansion,
     or verified `BIP-026` DAC / PQC `:grant-v1` `:capability-invoke`)."
-  [effective-caller-policy {:keys [sender member-subnets dac service-id op rotation-registry revoked-ids]}]
+  [effective-caller-policy {:keys [sender member-subnets dac service-id op rotation-registry revocation-ids]}]
   (let [pk (norm-pk sender)
         subs (set (or member-subnets #{}))
         req-sub (:required-subnet effective-caller-policy)
         allowed-peers (:allowed-peers effective-caller-policy)
-        rev-set (when (seq revoked-ids) (set (keep norm-pk revoked-ids)))
+        rev-set (when (seq revocation-ids) (set (keep norm-pk revocation-ids)))
         dac-subj-ok? (and (map? dac)
                           (or (= pk (norm-pk (:subject dac)))
                               (and (map? rotation-registry)
@@ -1037,7 +1037,7 @@
       (let [res (peer-rpc/verify-peer-rpc-grant
                  sanitized
                  (assoc opts :sender pk
-                        :revoked-ids (into (set (or (:revoked-ids opts) #{})) (:revoked-dac-ids opts))))]
+                        :revocation-ids (set (or (:revocation-ids opts) #{}))))]
         (if (:ok? res)
           [:ok {:verified? true :subject pk :ops #{:capability-invoke}
                 :plugin-scopes (extract-grant-plugin-scopes sanitized) :grant-id (:grant-id res)}]
@@ -1051,7 +1051,7 @@
    - Strips `:verified?` / `:subject` / `:plugin-scopes` on ingress (never trusts wire assertions).
    - Emits structured Rule 5 `:diagnose` (`:plugin-wire-dac-rejected` / `:plugin-wire-grant-rejected`)
      via `:on-diagnose` callback and/or `:return-result? true`."
-  [raw-dac {:keys [sender trust-anchors current-epoch revoked-dac-ids revoked-ids rotation-registry
+  [raw-dac {:keys [sender trust-anchors current-epoch revocation-ids rotation-registry
                    require-pqc-identity? disallow-never-expires? return-result? on-diagnose] :as opts}]
   (let [pk (norm-pk sender)
         emit-fail (fn [reason detail]
@@ -1070,8 +1070,8 @@
           (if (true? require-pqc-identity?)
             (emit-fail :plugin-wire-dac-rejected {:detail :pqc-identity-required})
             (let [vres (data/verify-dac san {:expected-agent-pubkey pk :trust-anchors trust-anchors
-                                             :current-epoch (long (or current-epoch 0))
-                                             :revoked-dac-ids (or revoked-dac-ids revoked-ids #{})
+                                             :current-epoch (schema/long0 current-epoch)
+                                             :revocation-ids (or revocation-ids #{})
                                              :rotation-registry rotation-registry
                                              :disallow-never-expires? (if (contains? opts :disallow-never-expires?)
                                                                         (boolean disallow-never-expires?) true)
@@ -1113,8 +1113,8 @@
   [m]
   (-> (select-keys m [:service-id :version :generation :caller :req-id :payload-sha256 :result-sha256 :error])
       (assoc :fx/type :fx/emit :op :event :kind :audit :rpc-op (:op m) :event :plugin-rpc-invocation :ok? (boolean (:ok? m))
-             :steps (long (or (:steps m) 0)) :alloc-bytes (long (or (:alloc-bytes m) 0))
-             :duration-ms (long (or (:duration-ms m) 0)) :ts-ms (long (or (:now-ms m) 0)))))
+             :steps (schema/long0 (:steps m)) :alloc-bytes (schema/long0 (:alloc-bytes m))
+             :duration-ms (schema/long0 (:duration-ms m)) :ts-ms (schema/long0 (:now-ms m)))))
 
 (defn- make-exec-invoke-fx
   [svc rec cur-gen svc-gen nsq kv-state active]
@@ -1298,7 +1298,7 @@
                                              :dac (:dac event)
                                              :service-id svc
                                              :rotation-registry (:rotation-registry event)
-                                             :revoked-ids (:revoked-ids event)})]
+                                             :revocation-ids (:revocation-ids event)})]
                                (when (:ok? auth)
                                  {:service-id svc
                                   :version (get-in p [:active :manifest :version])
@@ -1335,7 +1335,7 @@
             (fail :plugin-payload-too-large {:service-id svc :max-bytes max-payload-bytes})
 
             (and (not (true? (:allow-paid-billing? st)))
-                 (pos? (long (or (get-in p [:active :manifest :price-ech]) 0))))
+                 (pos? (schema/long0 (get-in p [:active :manifest :price-ech]))))
             (fail :plugin-billing-not-wired {:service-id svc})
 
             :else
@@ -1347,7 +1347,7 @@
                          :service-id svc
                          :op op
                          :rotation-registry (:rotation-registry event)
-                         :revoked-ids (:revoked-ids event)})]
+                         :revocation-ids (:revocation-ids event)})]
               (if-not (:ok? auth)
                 (fail (:error auth) (:detail auth))
                 (let [pending-dup (find-pending-invoke p pk op req-id)
@@ -1362,11 +1362,11 @@
                           {:service-id svc :op op :sender pk :req-id req-id})
 
                     (nil? (:in-flight p))
-                    (let [next-seq (inc (long (or (:service-seq p) 0)))
+                    (let [next-seq (inc (schema/long0 (:service-seq p)))
                           req-rec {:req-id req-id :sender pk :op op :payload payload
                                    :payload-sha256 payload-sha :service-seq next-seq
                                    :service-generation svc-gen
-                                   :now-ms (long (or (:now-ms event) 0))}
+                                   :now-ms (schema/long0 (:now-ms event))}
                           act (:active p)
                           st' (-> st
                                   (assoc-in [:plugins svc :in-flight] req-rec)
@@ -1382,7 +1382,7 @@
                     :else
                     (let [q-rec {:req-id req-id :sender pk :op op :payload payload
                                  :payload-sha256 payload-sha :service-generation svc-gen
-                                 :now-ms (long (or (:now-ms event) 0))}]
+                                 :now-ms (schema/long0 (:now-ms event))}]
                       [(update-in st [:plugins svc :queue] conj q-rec) []])))))))
 
         :complete-invoke
@@ -1444,7 +1444,7 @@
                   [next-inflight rem-q next-seq next-exec-fx]
                   (if (seq q)
                     (let [head-q (first q)
-                          nsq (inc (long (or (:service-seq p) 0)))
+                          nsq (inc (schema/long0 (:service-seq p)))
                           inf (assoc head-q :service-seq nsq :service-generation cur-sgen)]
                       [inf (vec (rest q)) nsq
                        [(make-exec-invoke-fx
@@ -1500,7 +1500,7 @@
    when `:enabled? true`). Any missing or tampered blob fails closed with a counted `:diagnose`
    and is NOT enabled. Returns `{:registry reg' :sources {scid src-str} :diagnostics [...]}`."
   [init-opts pins blob-lookup-fn now-ms]
-  (let [ts (long (or now-ms 0))
+  (let [ts (schema/long0 now-ms)
         diags-of #(filterv fx/diagnose? %)]
     (reduce-kv
      (fn [{:keys [registry sources diagnostics]} svc pin]

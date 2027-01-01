@@ -237,7 +237,7 @@
         kek (derive-passphrase-kek passphrase salt {:iterations iters})
         inner-payload (cond-> {:ed25519-seed (str/lower-case (fressian/bytes->hex seed))
                                :pubkey norm-pub
-                               :created-ms (long (or created-ms 0))}
+                               :created-ms (schema/long0 created-ms)}
                         (map? metadata) (assoc :metadata metadata))
         pt-bytes (fressian/encode-canonical inner-payload)
         boxed (crypto/secretbox kek nonce pt-bytes)]
@@ -284,7 +284,7 @@
                (string? (:pubkey keystore-map))
                (map? (:kdf keystore-map))
                (string? (get-in keystore-map [:kdf :salt-hex]))
-               (pos? (long (or (get-in keystore-map [:kdf :iterations]) 0)))
+               (pos? (schema/long0 (get-in keystore-map [:kdf :iterations])))
                (string? (:nonce-hex keystore-map))
                (string? (:ciphertext-hex keystore-map)))
     {:ok? false :error :invalid-keystore-format}
@@ -539,7 +539,7 @@
                                 :precomputed-sig prev-sig-bytes}
                                {:signer-pk ed-pub-bytes
                                 :signer-sk ed25519-privkey-bytes})
-                 eff-epoch (long (or epoch 0))
+                 eff-epoch (schema/long0 epoch)
                  rot (principal/sign-rotation-record
                       {:prev-principal-id ed-spki-hex
                        :prev-signer prev-signer

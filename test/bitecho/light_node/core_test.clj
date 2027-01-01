@@ -399,7 +399,7 @@
                                                      (and (= 0 (count (:outbox a-sess-final)))
                                                           (= 0 (count (:outbox-order a-sess-final)))
                                                           (= n (:acked-seq a-sess-final))
-                                                          (= 0 (count empty-replays))))))))))))))))
+                                                          (empty? empty-replays)))))))))))))))
 
 (deftest test-out-of-order-sack-and-contiguous-reconciliation
   (testing "Out-of-order delivery SACK purges only received sequence, preserves unreceived sequences in outbox, and contiguous ack reconciles all"
@@ -977,7 +977,7 @@
                  [dac {:current-epoch 25} "dac-expired"]
                  [dac {:current-epoch 5} "dac-future-epoch"]
                  [(assoc dac :signature zero-sig) {:current-epoch 15} "invalid-dac-signature"]
-                 [dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch 15} "dac-revoked"]]]
+                 [dac {:revocation-ids #{(:dac-id dac)} :current-epoch 15} "dac-revoked"]]]
           (let [v (hub-econ/verify-dac d opts)]
             (is (= [false err] [(:ok? v) (:error v)]))))
         (is (true? (hub-econ/verify-dac-revocation rev)))
@@ -1000,7 +1000,7 @@
         (is (= [(:dac-id dac) anchor-pub 0 (:dac-id dac) anchor-pub]
                [(get-in stat-resp ["dac" "dac_id"]) (get-in stat-resp ["dac" "anchor_pubkey"]) (get stat-resp "revoked_dacs_count")
                 (get-in id-resp ["dac" "dac_id"]) (get-in id-resp ["dac" "anchor_pubkey"])]))
-        (is (= [true true nil 1] [(hub-common/fx-reply rev-res "ok") (hub-common/fx-reply rev-res "revoked") (:dac st-revoked) (count (:revoked-dacs st-revoked))]))
+        (is (= [true true nil 1] [(hub-common/fx-reply rev-res "ok") (hub-common/fx-reply rev-res "revoked") (:dac st-revoked) (count (get-in st-revoked [:revocations :grants :ids]))]))
         (is (= [false "dac-revoked"] [(hub-common/fx-reply re-attach "ok") (hub-common/fx-reply re-attach "error")]))))
 
     (testing "3. directory-verify command and key continuity"
@@ -1177,8 +1177,8 @@
                    (= true (:ok? (hub-econ/verify-dac dac {:expected-agent-pubkey agent-pub :current-epoch issued-ep})))
                    (= false (:ok? (hub-econ/verify-dac dac {:current-epoch (+ expires-ep 1)})))
                    (= "dac-expired" (:error (hub-econ/verify-dac dac {:current-epoch (+ expires-ep 1)})))
-                   (= false (:ok? (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))
-                   (= "dac-revoked" (:error (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch issued-ep})))))))
+                   (= false (:ok? (hub-econ/verify-dac dac {:revocation-ids #{(:dac-id dac)} :current-epoch issued-ep})))
+                   (= "dac-revoked" (:error (hub-econ/verify-dac dac {:revocation-ids #{(:dac-id dac)} :current-epoch issued-ep})))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Axiom Step 2B Hardening: String-Keyed Continuity, Mistyped Fields, Spend Limits, Offer Binding
@@ -1635,7 +1635,7 @@
 
         ;; And fails closed in 2-arity when DAC is revoked
         (let [unwrapped-revoked (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
-                                                                                                        :revoked-dacs #{(:dac-id dac)}}))]
+                                                                                                        :revocation-ids #{(:dac-id dac)}}))]
           (is (nil? unwrapped-revoked)))))))
 
 ;; -----------------------------------------------------------------------------

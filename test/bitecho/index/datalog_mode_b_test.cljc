@@ -2885,17 +2885,17 @@
                      :pointer/proof {:proof/type :self}}
           comm-ptr (assoc comm-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private v1) (data/canonical-pointer-signing-payload (data/canonical-pointer-map comm-ptr0)))))
           bad-comm-ptr (assoc comm-ptr :pointer/path "witness/other-sub/committee/1")
-          admit-comm-ok (witness/admit-witness-pointer
+          admit-comm-ok (env2-h/admit-witness
                          comm-ptr {:blob {:blob/cid comm-cid :blob/bytes comm-bytes}
                                    :validator-committee (:val-pks fix)
                                    :eligible-pool (:pool1 fix)
                                    :final-qc (:qc1 fix)
                                    :genesis-cid (:gen-cid fix)
                                    :network-uri (:net-uri fix)})
-          admit-comm-bad-sub (witness/admit-witness-pointer
+          admit-comm-bad-sub (env2-h/admit-witness
                               bad-comm-ptr {:blob {:blob/cid comm-cid :blob/bytes comm-bytes}
                                             :validator-committee (:val-pks fix)})
-          admit-comm-unauth (witness/admit-witness-pointer
+          admit-comm-unauth (env2-h/admit-witness
                              (assoc comm-ptr :pointer/authority (:pub-hex outsider))
                              {:blob {:blob/cid comm-cid :blob/bytes comm-bytes}
                               :validator-committee (:val-pks fix)})
@@ -2926,7 +2926,7 @@
                       :pointer/timestamp 1797720001000
                       :pointer/proof {:proof/type :self}}
           batch-ptr (assoc batch-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop-kp) (data/canonical-pointer-signing-payload (data/canonical-pointer-map batch-ptr0)))))
-          admit-batch-ok (witness/admit-witness-pointer
+          admit-batch-ok (env2-h/admit-witness
                           batch-ptr {:blob {:blob/cid batch-cid :blob/bytes batch-bytes}
                                      :committee-desc d1
                                      :seen-witness-buckets {}})
@@ -2951,12 +2951,12 @@
                    :pointer/timestamp 1797720002000
                    :pointer/proof {:proof/type :self}}
           b2-ptr (assoc b2-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop2-kp) (data/canonical-pointer-signing-payload (data/canonical-pointer-map b2-ptr0)))))
-          admit-batch-cadence (witness/admit-witness-pointer
+          admit-batch-cadence (env2-h/admit-witness
                                b2-ptr {:blob {:blob/cid b2-cid :blob/bytes b2-bytes}
                                        :committee-desc d1
                                        :seen-witness-buckets (:seen-witness-buckets admit-batch-ok)})
           non-coord-ptr (assoc b2-ptr :pointer/authority (:pub-hex outsider))
-          admit-batch-unauth (witness/admit-witness-pointer
+          admit-batch-unauth (env2-h/admit-witness
                               non-coord-ptr {:blob {:blob/cid b2-cid :blob/bytes b2-bytes}
                                              :committee-desc d1
                                              :seen-witness-buckets {}})]

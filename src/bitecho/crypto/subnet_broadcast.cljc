@@ -1788,7 +1788,7 @@
    (normalize-hex-id (:network-genesis-cid desc))
    (str (:subnet-id desc))
    (:rotation-kind desc)
-   (long (or (:committee-epoch desc) 0))
+   (schema/long0 (:committee-epoch desc))
    (when-let [p (:prev-descriptor-cid desc)] (normalize-hex-id p))
    (normalize-hex-id (:candidate-pool-cid desc))
    (archival-desc-core desc)])
@@ -1999,93 +1999,100 @@
        (catch #?(:clj Exception :cljs :default) _
          (fx/fail-diag :malformed-encrypted-broadcast))))))
 
-(defn admit-keybox-fetch
-  "Bounded future-key-epoch `bundle.edn` fetch gate (`Lumen seq 859` #2, `T-ENC-2`).
-   Rejects unverified outer envelopes (`outer-verified? false`) BEFORE touching rate state,
-   clamps rate/capacity opts `>= 1`, and enforces BOTH per-`[norm-subnet-id key-epoch]` cap
-   and global sliding-window budget (`:max-global-fetches`) so epoch-rotation cannot amplify fetches."
-  ([keyring subnet-id key-epoch outer-verified? now-ms]
-   (admit-keybox-fetch keyring subnet-id key-epoch outer-verified? now-ms nil))
-  ([keyring subnet-id key-epoch outer-verified? now-ms opts]
-   (try
-     (let [kr (if (map? keyring) keyring (init-keybox-keyring-state))]
-       (cond
-         (not (true? outer-verified?))
-         (assoc (fx/fail-diag :broadcast-sig-invalid {:subnet-id (normalize-subnet-id subnet-id)})
-                :admitted? false
-                :state kr)
+(defn- keybox-fetch-gate
+  [keyring subnet-id key-epoch outer-verified? now-ms opts]
+  (try
+    (let [kr (if (map? keyring) keyring (init-keybox-keyring-state))]
+      (cond
+        (not (true? outer-verified?))
+        (assoc (fx/fail-diag :broadcast-sig-invalid {:subnet-id (normalize-subnet-id subnet-id)})
+               :admitted? false
+               :state kr)
 
-         (and (some? opts) (not (map? opts)))
-         (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+        (and (some? opts) (not (map? opts)))
+        (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
-         (not (or (nil? now-ms) (and (safe-int64? now-ms) (>= (long now-ms) 0))))
-         (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+        (not (or (nil? now-ms) (and (safe-int64? now-ms) (>= (long now-ms) 0))))
+        (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
-         :else
-         (let [norm-sub (normalize-subnet-id subnet-id)
-               ep-k (when (safe-int64? key-epoch) (long key-epoch))
-               sub-st (when norm-sub (safe-get (safe-get kr :subnets) norm-sub))
-               min-ep (max 1 (schema/safe-long (safe-get sub-st :min-key-epoch) 1))]
-           (cond
-             (or (nil? norm-sub) (nil? ep-k) (<= ep-k 0))
-             (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+        :else
+        (let [norm-sub (normalize-subnet-id subnet-id)
+              ep-k (when (safe-int64? key-epoch) (long key-epoch))
+              sub-st (when norm-sub (safe-get (safe-get kr :subnets) norm-sub))
+              min-ep (max 1 (schema/safe-long (safe-get sub-st :min-key-epoch) 1))]
+          (cond
+            (or (nil? norm-sub) (nil? ep-k) (<= ep-k 0))
+            (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
-             (< ep-k min-ep)
-             (assoc (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
-                    :admitted? false
-                    :state kr)
+            (< ep-k min-ep)
+            (assoc (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
+                   :admitted? false
+                   :state kr)
 
-             :else
-             (let [t (schema/safe-long now-ms 0)
-                   win-ms (max 1 (schema/safe-long (or (safe-get opts :fetch-window-ms)
-                                                       (safe-get kr :fetch-window-ms))
-                                                   60000))
-                   max-per (max 1 (schema/safe-long (or (safe-get opts :max-fetches-per-epoch)
-                                                        (safe-get kr :max-fetches-per-epoch))
-                                                    3))
-                   max-tracked (max 1 (schema/safe-long (or (safe-get opts :max-tracked-fetches)
-                                                            (safe-get kr :max-tracked-fetches))
-                                                        256))
-                   max-global (max 1 (schema/safe-long (or (safe-get opts :max-global-fetches)
-                                                           (safe-get kr :max-global-fetches))
-                                                       32))
-                   k [norm-sub ep-k]
-                   attempts-map (or (safe-get kr :fetch-attempts) {})
-                   recent (filterv #(and (safe-int64? %) (> (long %) (- t win-ms)))
-                                   (or (safe-get attempts-map k) []))
-                   global-recent (filterv #(and (safe-int64? %) (> (long %) (- t win-ms)))
-                                          (or (safe-get kr :global-fetch-timestamps) []))
-                   per-exceeded? (>= (count recent) max-per)
-                   global-exceeded? (>= (count global-recent) max-global)]
-               (if (or per-exceeded? global-exceeded?)
-                 (let [diag {:fx/type :fx/diagnose
-                             :reason :keybox-fetch-rate-limited
-                             :subnet-id norm-sub
-                             :key-epoch ep-k
-                             :scope (if global-exceeded? :global :per-epoch)
-                             :now-ms t}
-                       st' (update-in kr [:diagnostics :keybox-fetch-rate-limited] (fnil inc 0))]
-                   {:ok? false
-                    :admitted? false
-                    :error :keybox-fetch-rate-limited
-                    :diagnose diag
-                    :state st'})
-                 (let [updated-recent (conj recent t)
-                       updated-global (conj global-recent t)
-                       old-order (or (safe-get kr :fetch-order) [])
-                       order1 (if (contains? attempts-map k)
-                                (conj (filterv #(not= % k) old-order) k)
-                                (conj (vec old-order) k))
-                       drop-n (max 0 (- (count order1) max-tracked))
-                       evicted (when (pos? drop-n) (subvec order1 0 drop-n))
-                       order2 (if (pos? drop-n) (subvec order1 drop-n) order1)
-                       base-attempts (assoc attempts-map k updated-recent)
-                       attempts2 (if (seq evicted) (apply dissoc base-attempts evicted) base-attempts)]
-                   {:ok? true
-                    :admitted? true
-                    :state (assoc kr
-                                  :fetch-attempts attempts2
-                                  :fetch-order order2
-                                  :global-fetch-timestamps updated-global)})))))))
-     (catch #?(:clj Exception :cljs :default) _
-       (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state keyring)))))
+            :else
+            (let [t (schema/safe-long now-ms 0)
+                  win-ms (max 1 (schema/safe-long (or (safe-get opts :fetch-window-ms)
+                                                      (safe-get kr :fetch-window-ms))
+                                                  60000))
+                  max-per (max 1 (schema/safe-long (or (safe-get opts :max-fetches-per-epoch)
+                                                       (safe-get kr :max-fetches-per-epoch))
+                                                   3))
+                  max-tracked (max 1 (schema/safe-long (or (safe-get opts :max-tracked-fetches)
+                                                           (safe-get kr :max-tracked-fetches))
+                                                       256))
+                  max-global (max 1 (schema/safe-long (or (safe-get opts :max-global-fetches)
+                                                          (safe-get kr :max-global-fetches))
+                                                      32))
+                  k [norm-sub ep-k]
+                  attempts-map (or (safe-get kr :fetch-attempts) {})
+                  recent (filterv #(and (safe-int64? %) (> (long %) (- t win-ms)))
+                                  (or (safe-get attempts-map k) []))
+                  global-recent (filterv #(and (safe-int64? %) (> (long %) (- t win-ms)))
+                                         (or (safe-get kr :global-fetch-timestamps) []))
+                  per-exceeded? (>= (count recent) max-per)
+                  global-exceeded? (>= (count global-recent) max-global)]
+              (if (or per-exceeded? global-exceeded?)
+                (let [diag {:fx/type :fx/diagnose
+                            :reason :keybox-fetch-rate-limited
+                            :subnet-id norm-sub
+                            :key-epoch ep-k
+                            :scope (if global-exceeded? :global :per-epoch)
+                            :now-ms t}
+                      st' (update-in kr [:diagnostics :keybox-fetch-rate-limited] (fnil inc 0))]
+                  {:ok? false
+                   :admitted? false
+                   :error :keybox-fetch-rate-limited
+                   :diagnose diag
+                   :state st'})
+                (let [updated-recent (conj recent t)
+                      updated-global (conj global-recent t)
+                      old-order (or (safe-get kr :fetch-order) [])
+                      order1 (if (contains? attempts-map k)
+                               (conj (filterv #(not= % k) old-order) k)
+                               (conj (vec old-order) k))
+                      drop-n (max 0 (- (count order1) max-tracked))
+                      evicted (when (pos? drop-n) (subvec order1 0 drop-n))
+                      order2 (if (pos? drop-n) (subvec order1 drop-n) order1)
+                      base-attempts (assoc attempts-map k updated-recent)
+                      attempts2 (if (seq evicted) (apply dissoc base-attempts evicted) base-attempts)]
+                  {:ok? true
+                   :admitted? true
+                   :state (assoc kr
+                                 :fetch-attempts attempts2
+                                 :fetch-order order2
+                                 :global-fetch-timestamps updated-global)})))))))
+    (catch #?(:clj Exception :cljs :default) _
+      (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state keyring))))
+
+(defn- keybox-fetch-stage
+  [keyring {:keys [subnet-id key-epoch outer-verified? now-ms opts]}]
+  (let [res (keybox-fetch-gate keyring subnet-id key-epoch outer-verified? now-ms opts)
+        fx (cond
+             (:diagnose res) [(:diagnose res)]
+             (seq (:effects res)) (vec (:effects res))
+             :else [])]
+    [(:state res) (assoc res :verdict (if (:ok? res) :admit :deny)) fx]))
+
+(def keybox-fetch-stages
+  "BIP-081 W5 (CC-4.2): Pure `:keybox-fetch` profile stage vector for `bitecho.core.admit/admit`."
+  [keybox-fetch-stage])

@@ -102,12 +102,12 @@
 (defn ech->sub-units
   "Converts integer ECH to exact integer 10^5 atomic sub-units (clamped >= 0)."
   [ech]
-  (* (max 0 (long (or ech 0))) sub-units-per-ech))
+  (* (max 0 (schema/long0 ech)) sub-units-per-ech))
 
 (defn sub-units->ech-floor
   "Converts integer 10^5 atomic sub-units back to floor integer ECH (clamped >= 0)."
   [sub-units]
-  (quot (max 0 (long (or sub-units 0))) sub-units-per-ech))
+  (quot (max 0 (schema/long0 sub-units)) sub-units-per-ech))
 
 (def genesis-custody-supply
   "Canonical v2.1 Genesis custody supply: 18,900,000,000 ECHO (45% pre-minted)."
@@ -213,7 +213,7 @@
                                   (:amount %2)))]
         (+ (ledger-balance-sum (:ledger state-or-ctx))
            locked
-           (max 0 (long (or (:root-unallocated state-or-ctx) 0))))))
+           (max 0 (schema/long0 (:root-unallocated state-or-ctx))))))
     :else 0))
 
 (defn circulating-supply-ech
@@ -253,13 +253,13 @@
                                      acc))
                                  0
                                  ledger)
-                      (max 0 (long (or (:locked-custody-ech state-or-ctx) 0))))
+                      (max 0 (schema/long0 (:locked-custody-ech state-or-ctx))))
            led-sum (ledger-balance-sum ledger)]
        (max 0 (- led-sum cust-bal)))))
   ([total-supply locked-custody locked-escrow]
-   (max 0 (- (max 0 (long (or total-supply 0)))
-             (max 0 (long (or locked-custody 0)))
-             (max 0 (long (or locked-escrow 0)))))))
+   (max 0 (- (max 0 (schema/long0 total-supply))
+             (max 0 (schema/long0 locked-custody))
+             (max 0 (schema/long0 locked-escrow))))))
 
 (defn effective-hard-cap
   "Returns effective ECHO supply hard cap in ledger units:
@@ -279,7 +279,7 @@
   ([total-supply]
    (conditional-reserve-room total-supply nil))
   ([total-supply opts]
-   (max 0 (- (effective-hard-cap opts) (max 0 (long (or total-supply 0)))))))
+   (max 0 (- (effective-hard-cap opts) (max 0 (schema/long0 total-supply))))))
 
 (defn recycle-floor-k-bps
   "BIP-058 §3 pure integer-bps smoothstep floor curve `k(S_circ)` via exact BigInt intermediates
@@ -306,7 +306,7 @@
                                     (- (long (:supply-ramp-upper-ech o)) fl-whole)
                                     default-recycle-glide-band-ech)
                                   sub))))
-         s (max 0 (long (or s-circ-ech 0)))
+         s (max 0 (schema/long0 s-circ-ech))
          hi (+ fl band)]
      (cond
        (>= s hi) base-k
@@ -487,7 +487,7 @@
    (distribute-active-duty-shares total-amount attested-work {}))
   ([total-amount attested-work opts]
    (let [o (or opts {})
-         safe-amt (max 0 (long (or total-amount 0)))
+         safe-amt (max 0 (schema/long0 total-amount))
          weight-fn (or (:weight-fn o) (:active-duty-weight-fn o) :isqrt)
          s-max-bps (max 1 (min active-duty-s-max-bps
                                (long (or (:s-max-bps o) (:validator-stake-saturation-bps o) active-duty-s-max-bps))))
@@ -548,7 +548,7 @@
    (target-window-burn s-circ-ech {}))
   ([s-circ-ech opts]
    (let [o (or opts {})
-         s-circ (max 0 (long (or s-circ-ech 0)))
+         s-circ (max 0 (schema/long0 s-circ-ech))
          annual-bps (max 0 (long (or (:target-annual-bps o)
                                      (:fee-controller-target-annual-bps o)
                                      default-fee-target-annual-bps)))
@@ -597,10 +597,10 @@
                               (target-window-burn s-circ c))))
         actual (max 0 (long (cond
                               (some? (:actual-burn c)) (:actual-burn c)
-                              (seq trailing) (reduce (fn [acc x] (+ acc (max 0 (long (or x 0))))) 0 trailing)
+                              (seq trailing) (reduce (fn [acc x] (+ acc (max 0 (schema/long0 x)))) 0 trailing)
                               :else 0)))
         prev-dir (:direction c)
-        prev-flips (max 0 (long (or (:direction-flips c) 0)))
+        prev-flips (max 0 (schema/long0 (:direction-flips c)))
         low-th (if (pos? target) (mul-div-floor target (- 10000 deadband-bps) 10000) 0)
         high-th (if (pos? target) (mul-div-floor target (+ 10000 deadband-bps) 10000) 0)
         base {:fee-scale-bps cur-sc
@@ -682,7 +682,7 @@
                  recycle-max-k-bps
                  max-k-bps)
          effective-k (min k-cap (max 0 (long (or k-bps default-k-bps))))
-         safe-r (max 0 (long (or r-trailing 0)))]
+         safe-r (max 0 (schema/long0 r-trailing))]
      (mul-div-floor safe-r effective-k 10000))))
 
 (defn split-mint
@@ -706,7 +706,7 @@
    Recipients can be a map of {node-pubkey -> weight} or a collection of node-pubkeys.
    Returns a map of {node-pubkey -> allocated-amount}."
   [total-amount recipients]
-  (let [safe-amt (max 0 (long (or total-amount 0)))]
+  (let [safe-amt (max 0 (schema/long0 total-amount))]
     (cond
       (or (zero? safe-amt) (empty? recipients))
       {}
@@ -928,7 +928,7 @@
                     (boolean (seq mesh-shares))
                     (boolean (and (seq active-mesh-nodes)
                                   (if (map? active-mesh-nodes)
-                                    (some (fn [[_ w]] (pos? (long (or w 0)))) active-mesh-nodes)
+                                    (some (fn [[_ w]] (pos? (schema/long0 w))) active-mesh-nodes)
                                     (if (seq routing-scores)
                                       (some pos? (map #(long (get routing-scores % 0)) active-mesh-nodes))
                                       true)))))
@@ -985,7 +985,7 @@
              :streamlet-shares streamlet-shares
              :mesh-shares mesh-shares
              :all-mint-shares all-mint-shares
-             :sunset-custody-burned (+ (long (or (:sunset-custody-burned treasury-ctx) 0)) sunset-burned-now)
+             :sunset-custody-burned (+ (schema/long0 (:sunset-custody-burned treasury-ctx)) sunset-burned-now)
              :seq (:seq custody-res)
              :deps (:deps custody-res)
              :custody-commands (:commands custody-res)

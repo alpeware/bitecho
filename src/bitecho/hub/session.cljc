@@ -6,6 +6,7 @@
    - Mounted into `bitecho.kernel` at `[:durable :hub/session]` via `bitecho.fx/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -295,7 +296,7 @@
                 active-dac (when-let [d (:dac state)]
                              (when (and (:ok? (hub-econ/verify-dac d {:expected-agent-pubkey caller
                                                                       :current-epoch epoch
-                                                                      :revoked-dac-ids (:revoked-dacs state)}))
+                                                                      :revocation-ids (grant/revocation-ids-for state :grants)}))
                                         (let [sc (set (map name (:scopes d)))]
                                           (or (contains? sc "offer") (contains? sc "rendezvous"))))
                                d))
@@ -582,7 +583,7 @@
                          active-dac (when-let [d (:dac state)]
                                       (when (:ok? (hub-econ/verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                           :current-epoch epoch
-                                                                          :revoked-dac-ids (:revoked-dacs state)
+                                                                          :revocation-ids (grant/revocation-ids-for state :grants)
                                                                           :required-scope "offer"}))
                                         d))
                          raw-suites (or (seq (:crypto-suites state)) sealed/default-crypto-suites)
@@ -1610,7 +1611,7 @@
                  dac-check (when wire-dac
                              (hub-econ/verify-dac wire-dac {:expected-agent-pubkey (:caller msg)
                                                             :current-epoch ref-epoch
-                                                            :revoked-dac-ids (:revoked-dacs state)
+                                                            :revocation-ids (grant/revocation-ids-for state :grants)
                                                             :required-scope "offer"}))
                  economy-enabled? (get state :economy-enabled? true)
                  burn-floor (common/effective-signaling-burn-floor state)
@@ -2109,7 +2110,7 @@
               dac-check (when wire-dac
                           (hub-econ/verify-dac wire-dac {:expected-agent-pubkey caller
                                                          :current-epoch (:epoch state)
-                                                         :revoked-dac-ids (:revoked-dacs state)}))]
+                                                         :revocation-ids (grant/revocation-ids-for state :grants)}))]
           (if (and wire-dac (not (:ok? dac-check)))
             [state []]
             (let [dac-id (when (and wire-dac (:ok? dac-check))

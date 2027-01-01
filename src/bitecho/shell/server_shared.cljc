@@ -5,6 +5,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.config.flags :as flags]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -2156,9 +2157,9 @@
       {:v2-ev nil :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id})))
 
 (defn unwrap-server-agent-event-and-track
-  "Unwraps an inbound `:v 2` agent envelope via canonical `env2/admit-wire-frame`."
+  "Unwraps an inbound `:v 2` agent envelope via canonical `admit/admit :wire`."
   [raw-msg unwrap-opts]
-  (let [r (env2/admit-wire-frame raw-msg (assoc (if (map? unwrap-opts) unwrap-opts {}) :mode :agent-event))
+  (let [r (second (admit/admit :wire nil {:raw-bytes raw-msg :ctx (assoc (if (map? unwrap-opts) unwrap-opts {}) :mode :agent-event)} env2/wire-stages))
         u (:event r)]
     (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
       {:unwrapped u :wire-version :v2 :effects (:effects r)
@@ -2331,7 +2332,7 @@
         kdiag (or kernel-diagnostics
                   (get-in rt-metrics [:validator-kernel :diagnostics])
                   {:dropped 0 :causes {} :info {}})
-        k-dropped (long (or (:dropped kdiag) 0))
+        k-dropped (schema/long0 (:dropped kdiag))
         base {:ok true
               :runtime (or runtime "nodejs")
               :version version
@@ -2982,7 +2983,7 @@
   "Forwards a frozen gossip event across authenticated active agent DataChannels,
    deduplicating by `:sent-msg-ids`, enforcing BIP A Wave 2 (U3) `:subscribed-subnets`
    + `:read-policy` read isolation, and failing loudly on malformed bytes."
-  [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
+  [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revocation-ids rotation-registry]}]
   (when agent-conns
     (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
       (let [conf-res (relay/check-gossip-wire-confidentiality subnet-policies wire-bytes)
@@ -2996,7 +2997,7 @@
           (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)
                 acl-opts {:subnet-policies subnet-policies
                           :current-epoch current-epoch
-                          :revoked-dac-ids revoked-dac-ids
+                          :revocation-ids revocation-ids
                           :rotation-registry rotation-registry}]
             (doseq [[pk conn] @agent-conns
                     :when (and (not= pk exclude-sender)
@@ -3042,14 +3043,14 @@
 (defn replay-cached-gossip-to-agent!
   "Replays cached epoch gossip messages from state map `st` to an agent DataChannel,
    enforcing BIP A Wave 2 (U3) `:subscribed-subnets` + `:read-policy` read isolation."
-  [st agent-conns conn-key {:keys [apply-event! subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
+  [st agent-conns conn-key {:keys [apply-event! subnet-policies current-epoch revocation-ids rotation-registry]}]
   (when st
     (let [messages-map (or (:messages st) {})
           epochs-map (or (:message-epochs st) {})
           sorted-msgs (sort-by (fn [[mid _]] [(long (get epochs-map mid 0)) (str mid)]) messages-map)
           acl-opts {:subnet-policies subnet-policies
                     :current-epoch (or current-epoch (:epoch st) 0)
-                    :revoked-dac-ids revoked-dac-ids
+                    :revocation-ids revocation-ids
                     :rotation-registry (or rotation-registry (:rotation-registry st))}]
       (doseq [[mid message] sorted-msgs]
         (let [conn (when agent-conns (get @agent-conns conn-key))
@@ -3122,13 +3123,14 @@
               (on-reconnect-error! pid e))))))))
 
 (defn decode-peer-mesh-frame
-  "BIP-062 Wave 2: Strictly decodes an inbound DTLS peer-mesh frame via canonical `env2/admit-wire-frame`."
+  "BIP-062 Wave 2: Strictly decodes an inbound DTLS peer-mesh frame via canonical `admit/admit :wire`."
   [payload {:keys [envelope-v2-read? net-uri dtls-attestation]}]
-  (let [r (env2/admit-wire-frame
-           payload
-           {:mode :envelope-v2 :envelope-v2-read? (not (false? envelope-v2-read?))
-            :net-uri (or net-uri env2/default-net-uri)
-            :enforce-dtls-attestation? true :dtls-attestation dtls-attestation})
+  (let [r (second (admit/admit :wire nil
+                               {:raw-bytes payload
+                                :ctx {:mode :envelope-v2 :envelope-v2-read? (not (false? envelope-v2-read?))
+                                      :net-uri (or net-uri env2/default-net-uri)
+                                      :enforce-dtls-attestation? true :dtls-attestation dtls-attestation}}
+                               env2/wire-stages))
         v2? (and (:ok? r) (= 2 (:wire-version r)))]
     (cond-> {:v2? v2? :msg (when v2? (:envelope r)) :dec-res r}
       (:diagnose r) (assoc :diagnose (:diagnose r)))))

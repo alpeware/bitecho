@@ -9,8 +9,10 @@
             [bitecho.cache.core :as cache]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
+            [bitecho.core.admit :as admit]
             [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
@@ -3651,10 +3653,7 @@
           now-ms (.now js/Date)
           core-st (:core @runtime-atom)
           member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
-          revoked-ids (into #{} (concat (:revoked-principals core-st)
-                                        (get-in core-st [:grant-revocations :revoked-ids])
-                                        (:revoked-dacs core-st)
-                                        (:revoked-ids core-st)))
+          revoked-ids (grant/revocation-ids-for core-st :all)
           reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw rcpt]
                        (send-reply-fn!
                         (cond-> {"cmd" "rpc-respond" "session_id" target-sid "req_id" target-req-id
@@ -3674,7 +3673,7 @@
                   #(plugin-rpc/transition-plugin-registry
                     (or % (plugin-rpc/init-plugin-registry))
                     {:type :describe-plugins :sender sender :member-subnets member-subs
-                     :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids :now-ms now-ms}))
+                     :rotation-registry (:rotation-registry core-st) :revocation-ids revoked-ids :now-ms now-ms}))
               desc-fx (first-fx fx :reply)]
           (if desc-fx
             (reply-for! sid-wire req-id op-str true {:plugins (:plugins desc-fx)} nil nil)
@@ -3701,16 +3700,19 @@
                                                      :rotation-registry rot-reg}))
               pipe-admit-fx (when gw-svc
                               (step-pipe!
-                               #(pipeline/admit-call
-                                 % (cond-> {:sender sender :service-id svc-name :op op-kw
-                                            :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms}
-                                     paid-svc?
-                                     (merge {:channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
-                                             :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                             :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
-                                             :require-pqc-identity? (core-pqc-req? core-st)}
-                                            (select-keys ch-meta [:channel-raw-cap :channel-spent])))
-                                 {:rotation-registry rot-reg})))
+                               #((juxt first peek)
+                                 (admit/admit
+                                  :call %
+                                  {:req (cond-> {:sender sender :service-id svc-name :op op-kw
+                                                 :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms}
+                                          paid-svc?
+                                          (merge {:channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
+                                                  :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                                                  :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
+                                                  :require-pqc-identity? (core-pqc-req? core-st)}
+                                                 (select-keys ch-meta [:channel-raw-cap :channel-spent])))
+                                   :ctx {:rotation-registry rot-reg}}
+                                  pipeline/call-stages))))
               res-wal-fx (first-fx pipe-admit-fx :barrier)
               wal-admit-res (if res-wal-fx (flush-gateway-wal-effects! runtime-atom state-dir pipe-admit-fx) {:ok? true})
               res-ack-fx (when res-wal-fx (ack-wal! (:lease-id res-wal-fx) :reserve wal-admit-res))
@@ -3739,8 +3741,8 @@
                            dac-res (plugin-rpc/verify-wire-dac-for-plugin-invoke
                                     (or (get req-evt "dac") (:dac req-evt))
                                     {:sender sender :trust-anchors (or (:trusted-dac-anchors core-st) #{})
-                                     :current-epoch cur-ep :revoked-dac-ids (or (:revoked-dacs core-st) #{})
-                                     :revoked-ids revoked-ids :rotation-registry (:rotation-registry core-st)
+                                     :current-epoch cur-ep :revocation-ids revoked-ids
+                                     :rotation-registry (:rotation-registry core-st)
                                      :require-pqc-identity? (core-pqc-req? core-st)
                                      :network-uri (or (:network-uri core-st) (get-in core-st [:bootstrap :network-uri]) (:subnet-id core-st) "devnet.bitecho.org")
                                      :genesis-cid (:network-genesis-cid core-st) :op op-kw :return-result? true})
@@ -3753,7 +3755,7 @@
                                      reg)
                            [reg' fx] (plugin-rpc/transition-plugin-registry
                                       reg-pre {:type :admit-invoke :sender sender :member-subnets member-subs
-                                               :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids
+                                               :rotation-registry (:rotation-registry core-st) :revocation-ids revoked-ids
                                                :dac verified-dac :op op-kw :req-id req-id
                                                :payload raw-payload :now-ms now-ms})
                            queued-or-exec? (not (first-fx fx :diagnose))]

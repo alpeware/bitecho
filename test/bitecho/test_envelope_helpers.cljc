@@ -6,15 +6,18 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
+            [bitecho.core.admit :as admit]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.schema :as schema]
@@ -340,10 +343,36 @@
      :private (:private kp)
      :pub-hex (fressian/bytes->hex (:public kp))}))
 
+(defn admit-wire
+  "Test helper: invokes canonical `admit/admit :wire` with `env2/wire-stages`."
+  ([raw-bytes] (admit-wire nil raw-bytes {}))
+  ([raw-bytes ctx] (dissoc (second (admit/admit :wire nil {:raw-bytes raw-bytes :ctx ctx} env2/wire-stages)) :ingress-state))
+  ([ingress-state raw-bytes ctx] (second (admit/admit :wire ingress-state {:raw-bytes raw-bytes :ctx ctx} env2/wire-stages))))
+
+(defn admit-call
+  "Test helper: invokes canonical `admit/admit :call` with `pipeline/call-stages`."
+  ([state req] (admit-call state req {}))
+  ([state req ctx] ((juxt first peek) (admit/admit :call state {:req req :ctx ctx} pipeline/call-stages))))
+
+(defn admit-witness
+  "Test helper: invokes canonical `admit/admit :witness-pointer` with `witness/witness-pointer-stages`."
+  [ptr opts]
+  (second (admit/admit :witness-pointer {} {:ptr ptr :opts opts} witness/witness-pointer-stages)))
+
+(defn admit-keybox
+  "Test helper: invokes canonical `admit/admit :keybox-fetch` with `sb/keybox-fetch-stages`."
+  ([keyring subnet-id key-epoch outer-verified? now-ms]
+   (admit-keybox keyring subnet-id key-epoch outer-verified? now-ms nil))
+  ([keyring subnet-id key-epoch outer-verified? now-ms opts]
+   (second (admit/admit :keybox-fetch keyring
+                        {:subnet-id subnet-id :key-epoch key-epoch
+                         :outer-verified? outer-verified? :now-ms now-ms :opts opts}
+                        sb/keybox-fetch-stages))))
+
 (defn admit-dl-pipeline
   "Test helper: admits a native `:datalog-query` call on `rpc/pipeline` and acks its `:reserve` WAL write."
   [gw-st req]
-  (let [[s1 fx1] (pipeline/admit-call gw-st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
+  (let [[s1 fx1] (admit-call gw-st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
         cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx1))
         wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :barrier (:op %))) fx1))
         diag-fx (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]

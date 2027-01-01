@@ -53,7 +53,7 @@
 
 (defn- compute-unacked-aged-count
   [state now-ms]
-  (let [now (long (or now-ms 0))
+  (let [now (schema/long0 now-ms)
         thresh (long (or (schema/safe-map-get state :unacked-age-threshold-ms) default-unacked-age-threshold-ms))
         sessions (schema/safe-map-get state :sessions)]
     (if (and (pos? now) (map? sessions))
@@ -272,7 +272,7 @@
   (boolean (and connected?
                 (not degraded?)
                 (not sync-stalled?)
-                (or (pos? (long (or open-count 0)))
+                (or (pos? (schema/long0 open-count))
                     relay-fallback?
                     (= :open phase)
                     (= :connected phase)))))
@@ -767,7 +767,7 @@
    (record-latency-sample ring sample-ms nil))
   ([ring sample-ms {:keys [max-samples warn-ms diag-reason]}]
    (let [cap (max 1 (long (or max-samples default-latency-ring-max)))
-         val-ms (max 0 (long (or sample-ms 0)))
+         val-ms (max 0 (schema/long0 sample-ms))
          v (conj (vec (or ring [])) val-ms)
          trimmed (if (> (count v) cap)
                    (subvec v (- (count v) cap))
@@ -841,20 +841,20 @@
         dt (or (get canon "delivery_telemetry") {})
         camel-aliases {"subnetId" (get canon "subnet_id")
                        "transportHealthy" (get canon "transport_healthy")
-                       "meshConnected" (pos? (long (or (get canon "mesh_open_peers") 0)))
-                       "meshOpenPeers" (long (or (get canon "mesh_open_peers") 0))
+                       "meshConnected" (pos? (schema/long0 (get canon "mesh_open_peers")))
+                       "meshOpenPeers" (schema/long0 (get canon "mesh_open_peers"))
                        "relayFallbackActive" (boolean (get canon "relay_fallback_active"))
                        "connectedNodes" (vec (or (get peers "open") []))
                        "closedNodes" (vec (or (get peers "closed") []))
                        "dialingNodes" (vec (or (get peers "dialing") []))
                        "degraded" (boolean (get peers "degraded"))
-                       "deliveryTelemetry" {"sent" (long (or (get dt "sent") 0))
-                                            "acked" (long (or (get dt "acked") 0))
-                                            "unackedAged" (long (or (get dt "unacked_aged") 0))
+                       "deliveryTelemetry" {"sent" (schema/long0 (get dt "sent"))
+                                            "acked" (schema/long0 (get dt "acked"))
+                                            "unackedAged" (schema/long0 (get dt "unacked_aged"))
                                             "evictedByReason" (or (get dt "evicted_by_reason") {})
                                             "receivedButNotEmitted" (or (get dt "received_but_not_emitted") {})
                                             "fanout" (or (get dt "fanout") {})
-                                            "ringBufferCount" (long (or (get dt "ring_buffer_count") 0))}
+                                            "ringBufferCount" (schema/long0 (get dt "ring_buffer_count"))}
                        "securityFlags" (get canon "security_flags")
                        "kemKeys" (get canon "kem_keys")
                        "instanceLock" (get canon "instance_lock")
@@ -1371,11 +1371,11 @@
    (resolve-ab-dedup-cache state now-ms nil))
   ([state now-ms {:keys [ttl-ms bypass?]}]
    (let [ttl (long (max 1 (long (or ttl-ms default-ab-dedup-ttl-ms))))
-         now (long (or now-ms 0))
+         now (schema/long0 now-ms)
          cache (:ab-dedup-cache state)
          st-b (:st-ab-bytes cache)
          dc-b (:dc-total-ab-bytes cache)
-         measured-ms (long (or (:measured-at-ms cache) 0))]
+         measured-ms (schema/long0 (:measured-at-ms cache))]
      (cond
        (true? bypass?)
        {:hit? false :reason :bypassed}
@@ -1530,8 +1530,8 @@
 
       :poll-sample
       (update st :poll-telemetry assoc
-              :last-sample-ms (long (or (:now-ms event) 0))
-              :last-heap-used (long (or (:heap-used event) 0)))
+              :last-sample-ms (schema/long0 (:now-ms event))
+              :last-heap-used (schema/long0 (:heap-used event)))
 
       :validator-event-error
       (update st :validator-event-error-count (fnil inc 0))
@@ -1547,16 +1547,16 @@
       :cache-status-snapshot
       (assoc st :status-snapshot-cache
              {:json (:json event)
-              :updated-at-ms (long (or (:updated-at-ms event) 0))})
+              :updated-at-ms (schema/long0 (:updated-at-ms event))})
 
       :set-attr-gap-hysteresis
       (assoc st :attr-gap-hysteresis-high? (boolean (:high? event)))
 
       :post-gc-anchor-reset
       (assoc st :post-gc-anchor
-             {:last-post-gc-ab (long (or (:ab event) 0))
-              :last-post-gc-attr (long (or (:attr event) 0))
-              :last-gc-ms (long (or (:now-ms event) 0))})
+             {:last-post-gc-ab (schema/long0 (:ab event))
+              :last-post-gc-attr (schema/long0 (:attr event))
+              :last-gc-ms (schema/long0 (:now-ms event))})
 
       :post-gc-anchor-snap-down
       (let [cur (:post-gc-anchor st)
@@ -1566,22 +1566,22 @@
           (assoc st :post-gc-anchor
                  (assoc cur
                         :last-post-gc-ab (long inc-ab)
-                        :last-post-gc-attr (long (or (:attr event) 0))))
+                        :last-post-gc-attr (schema/long0 (:attr event))))
           st))
 
       :sample-runtime-baseline-ab
       (let [cur (:runtime-baseline-ab st)
-            now-ms (long (or (:now-ms event) 0))
-            net-base (max 0 (- (long (or (:current-ab event) 0))
-                               (long (or (:app-buckets-bytes event) 0))))
+            now-ms (schema/long0 (:now-ms event))
+            net-base (max 0 (- (schema/long0 (:current-ab event))
+                               (schema/long0 (:app-buckets-bytes event))))
             measured (min 524288 net-base)]
         (cond
           (nil? cur)
           (assoc st :runtime-baseline-ab {:bytes measured :first-ms now-ms})
 
           (and (true? (:post-gc? event))
-               (<= (- now-ms (long (or (:first-ms cur) 0))) 90000)
-               (> measured (long (or (:bytes cur) 0))))
+               (<= (- now-ms (schema/long0 (:first-ms cur))) 90000)
+               (> measured (schema/long0 (:bytes cur))))
           (assoc-in st [:runtime-baseline-ab :bytes] measured)
 
           :else st))
@@ -1592,9 +1592,9 @@
           (update :diagnostics update :ab-dedup-cache-hits (fnil inc 0)))
 
       :ab-dedup-cache-store
-      (let [st-b (max 0 (long (or (:st-ab-bytes event) 0)))
-            dc-b (max 0 (long (or (:dc-total-ab-bytes event) 0)))
-            now-ms (long (or (:now-ms event) 0))]
+      (let [st-b (max 0 (schema/long0 (:st-ab-bytes event)))
+            dc-b (max 0 (schema/long0 (:dc-total-ab-bytes event)))
+            now-ms (schema/long0 (:now-ms event))]
         (-> st
             (update :ab-dedup-cache
                     (fn [c]
@@ -1650,19 +1650,19 @@
   "Pure BIP-028 Phase 4 runtime baseline ArrayBuffer tracker (`cap-bytes` = 393216 light / 524288 full).
    Returns `[next-state bytes]`."
   [cur current-ab app-buckets-bytes cap-bytes now-ms post-gc?]
-  (let [net-base (max 0 (- (long (or current-ab 0)) (long (or app-buckets-bytes 0))))
+  (let [net-base (max 0 (- (schema/long0 current-ab) (schema/long0 app-buckets-bytes)))
         measured (min (long cap-bytes) net-base)]
     (cond
       (nil? cur)
       [{:bytes measured :first-ms now-ms} measured]
 
       (and post-gc?
-           (<= (- (long now-ms) (long (or (:first-ms cur) 0))) 90000)
-           (> measured (long (or (:bytes cur) 0))))
+           (<= (- (long now-ms) (schema/long0 (:first-ms cur))) 90000)
+           (> measured (schema/long0 (:bytes cur))))
       [(assoc cur :bytes measured) measured]
 
       :else
-      [cur (long (or (:bytes cur) 0))])))
+      [cur (schema/long0 (:bytes cur))])))
 
 ;; =============================================================================
 ;; State Root, Persistence Sanitizer, Telemetry, Memory Accounting, & Guards
@@ -1816,7 +1816,7 @@
   [current-ab current-attr {:keys [last-post-gc-ab last-post-gc-attr]}]
   (if (and (number? current-ab) (number? last-post-gc-ab))
     (let [ab-delta (- (long current-ab) (long last-post-gc-ab))
-          attr-growth (max 0 (- (long (or current-attr 0)) (long (or last-post-gc-attr 0))))]
+          attr-growth (max 0 (- (schema/long0 current-attr) (schema/long0 last-post-gc-attr)))]
       (max 0 (- ab-delta attr-growth)))
     0))
 
@@ -1843,7 +1843,7 @@
          [{:fx/type :fx/diagnose
            :reason :snapshot-scratch-busy-fallback
            :active-generation (:generation st)}]]
-        (let [next-gen (inc (long (or (:generation st) 0)))]
+        (let [next-gen (inc (schema/long0 (:generation st)))]
           [(assoc st :in-flight? true :generation next-gen)
            {:acquired? true :generation next-gen}
            []]))
@@ -1876,7 +1876,7 @@
         rss (:rss-bytes memory)
         heap-tot (:heap-total-bytes memory)
         ext (:external-bytes memory)
-        nn (fn [k] (max 0 (long (or (get attribution k) 0))))
+        nn (fn [k] (max 0 (schema/long0 (get attribution k))))
         hot (nn :hot-blob-cache-bytes)
         relay (nn :relay-queue-bytes)
         dc-q (nn :datachannel-queue-bytes)
@@ -1958,10 +1958,10 @@
   "Pure shared V8 memory & off-heap attribution builder for Node.js light & full nodes."
   [{:keys [mem-raw buckets gc-anchor gc-attr-mode heap-spaces]}]
   (let [app-sum (reduce + 0 (vals buckets))
-        ab (when mem-raw (long (or (:array-buffers-bytes mem-raw) 0)))
-        base-eff (let [b (long (or (:node-runtime-baseline-ab-bytes buckets) 0))]
+        ab (when mem-raw (schema/long0 (:array-buffers-bytes mem-raw)))
+        base-eff (let [b (schema/long0 (:node-runtime-baseline-ab-bytes buckets))]
                    (if mem-raw (min b (max 0 (- ab (- app-sum b)))) b))
-        pending-gc (compute-v8-pending-gc-ab-bytes ab (+ (- app-sum (long (or (:node-runtime-baseline-ab-bytes buckets) 0))) base-eff) gc-anchor)
+        pending-gc (compute-v8-pending-gc-ab-bytes ab (+ (- app-sum (schema/long0 (:node-runtime-baseline-ab-bytes buckets))) base-eff) gc-anchor)
         acct (when mem-raw
                (compute-memory-accounting mem-raw (assoc buckets
                                                          :node-runtime-baseline-ab-bytes base-eff

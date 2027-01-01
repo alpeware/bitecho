@@ -12,6 +12,8 @@
    - `0` atoms, `0` wall-clock, `0` `pr-str`, `0` SCI/Edamame, `0` direct `:diagnostics` updates."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.core.admit :as admit]
+            [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
@@ -194,7 +196,7 @@
                      (cond-> {:sender sender :settlement-mode (:settlement-mode svc) :require-explicit-holder? true}
                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
             rem-bal (max 0 (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
-                              (pipeline/channel-used pgw ch-id (long (or (:channel-spent ch-meta) 0)))))
+                              (pipeline/channel-used pgw ch-id (schema/long0 (:channel-spent ch-meta)))))
             call-req (cond-> {:service-id sid :op :datalog-query :sender sender :req-id eff-req-id
                               :payload (dissoc payload :payment "payment" :grant "grant" :parent-chain "parent-chain")
                               :current-epoch cur-ep :now-ms now-ms :channel-id ch-id
@@ -204,13 +206,13 @@
                        (some? grant) (assoc :grant grant)
                        (some? parent-chain) (assoc :parent-chain parent-chain)
                        (some? (:channel-raw-cap ch-meta)) (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
-                                                                 :channel-spent (long (or (:channel-spent ch-meta) 0))))
+                                                                 :channel-spent (schema/long0 (:channel-spent ch-meta))))
             call-ctx (cond-> {:subnet (or subnet (:subnet-id subnet-st) "global")}
                        (map? rot-reg) (assoc :rotation-registry rot-reg)
                        (map? grant-policy) (assoc :grant-policy grant-policy)
                        (not-empty trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
                        (true? require-grant?) (assoc :require-grant? true))
-            [pgw' fx] (pipeline/admit-call pgw call-req call-ctx)
+            [pgw' _ fx] (admit/admit :call pgw {:req call-req :ctx call-ctx} pipeline/call-stages)
             send-fx (fx-type fx :fx/send)
             pers-fx (fx-wal fx)
             exec-fx (fx-type fx :fx/host)
@@ -284,7 +286,7 @@
     (let [entry (or (get (cfg-or-sub nil subnet-st :spend-dacs nil) dac-id)
                     (get (cfg-or-sub nil subnet-st :faucet-spend-dacs nil) dac-id)
                     (account/resolve-voucher-channel subnet-st dac-id))]
-      (long (or (:spent entry) 0)))))
+      (schema/long0 (:spent entry)))))
 
 (defn- run-storage-write-with-enforce-reserve
   "Executes `:blob-put`, `:blob-put-chunk`, or `:pointer-put` with Bug #9b atomic
@@ -296,7 +298,7 @@
     (if-not (:ok? mres)
       (fail-with-diag mres :storage-voucher-insufficient)
       (let [enforce? (= :enforce (:metering-mode meter-policy))
-            charged (long (or (:charged-ech mres) 0))
+            charged (schema/long0 (:charged-ech mres))
             need-reserve? (and enforce? (:voucher-verified? mres) (pos? charged) (map? (:voucher auth-ctx)))
             res-res (when need-reserve?
                       (ledger-step-fn
@@ -359,16 +361,13 @@
                          0))
         sid-default (or (get-in subnet-st [:policy :subnet/id]) (:subnet-id subnet-st) "global")
         trusted-anchors (transport-rpc/resolve-trusted-dac-anchors config subnet-st)
-        revoked-dacs (into (set (cfg-or-sub config subnet-st :revoked-dacs []))
-                           (concat (:revoked-dac-ids subnet-st)
-                                   (get-in subnet-st [:grant-revocations :revoked-ids])
-                                   (get-in config [:grant-revocations :revoked-ids])))
+        revoked-dacs (into (grant/revocation-ids-for config :grants)
+                           (grant/revocation-ids-for subnet-st :grants))
         paid-reads? (boolean (:paid-reads-enabled? config))
         meter-policy (transport-rpc/resolve-storage-metering-policy config)
         v-opts (cond-> {:current-epoch cur-ep
                         :trusted-dac-anchors trusted-anchors
-                        :revoked-dacs revoked-dacs
-                        :revoked-ids revoked-dacs
+                        :revocation-ids revoked-dacs
                         :require-verified-sender? paid-reads?}
                  (map? rot-reg) (assoc :rotation-registry rot-reg))
         read-pl #(ensure-pipeline-st (when unified-pl? (payment-ledger-read-fn)))
@@ -388,7 +387,7 @@
         commit-voucher-direct! (fn [op auth-ctx mres]
                                  (when (and (= :enforce (:metering-mode meter-policy))
                                             (:voucher-verified? mres)
-                                            (pos? (long (or (:charged-ech mres) 0)))
+                                            (pos? (schema/long0 (:charged-ech mres)))
                                             (map? (:voucher auth-ctx))
                                             unified-pl?)
                                    (let [v (:voucher auth-ctx)
@@ -677,9 +676,9 @@
                                ar)))
                   gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
                   vchk (if gw-adm
-                         {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
+                         {:ok? gw-paid? :present? gw-paid? :balance (schema/long0 (:remaining-balance gw-adm))}
                          (check-voucher :datalog-query auth-ctx))
-                  paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
+                  paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (schema/long0 (:balance vchk)))))
                   finish-gw! (fn [out-res]
                                (if-not (and gw-paid? (:lease-id gw-adm))
                                  out-res
@@ -693,7 +692,7 @@
                                                           :lease-generation (:lease-generation gw-adm)
                                                           :service-generation (:service-generation gw-adm)
                                                           :ok? (true? (:ok? out-res)) :result (:data out-res) :error (:error out-res)
-                                                          :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
+                                                          :fuel-used (schema/long0 (get-in out-res [:data :fuel-used]))
                                                           :now-ms comp-now-ms :current-epoch cur-ep-gw
                                                           :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))}
                                                    (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn))})
@@ -738,7 +737,7 @@
                               :basis basis
                               :chain-state-qc qc
                               :paid? paid?
-                              :voucher-balance (when paid? (long (or (:balance vchk) 0)))
+                              :voucher-balance (when paid? (schema/long0 (:balance vchk)))
                               :now-ms now-ms
                               :now-ms-fn now-fn
                               :hmac-salt hmac-salt
@@ -752,10 +751,10 @@
                     (finish-gw! {:ok? false
                                  :error (or (:error run-res) :datalog-query-failed)
                                  :data (select-keys run-res [:fuel-used :scanned])})
-                    (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
+                    (let [cres (when (and paid? (not gw-paid?) (pos? (schema/long0 (:charged-ech run-res))))
                                  (let [mev (mk-mev :datalog-query (or (:sender auth-ctx) "anon")
                                                    (str "datalog:" (or (:req-id auth-ctx) now-ms))
-                                                   (long (or (:fuel-used run-res) 0)) (:subnet-id basis) vchk
+                                                   (schema/long0 (:fuel-used run-res)) (:subnet-id basis) vchk
                                                    {:charge-ech (:charged-ech run-res)})
                                        cm (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? true)))]
                                    (commit-voucher-direct! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
@@ -804,8 +803,7 @@
                     :gateway-paid-ops (when has-gw? #{:datalog-query})
                     :current-epoch cur-ep
                     :trusted-dac-anchors trusted-anchors
-                    :revoked-dacs revoked-dacs
-                    :revoked-ids revoked-dacs
+                    :revocation-ids revoked-dacs
                     :voucher-ledger-read-fn read-pl
                     :voucher-record-charge-fn pipeline/record-direct-voucher-charge
                     :voucher-record-stat-fn pipeline/record-voucher-stat

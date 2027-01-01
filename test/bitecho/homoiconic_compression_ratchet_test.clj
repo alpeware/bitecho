@@ -59,20 +59,20 @@
    jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 162
-   :max-total-sexprs 323223
-   :max-sexprs-per-cap 6877.1
+   :max-namespaces 161
+   :max-total-sexprs 323034
+   :max-sexprs-per-cap 6873.1
    :min-cljc-share 0.7908
    :max-ns-sexprs 14352
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2/W3)
-   :max-shell-total-sexprs 99981
-   :max-non-shell-sexprs 223242
-   :max-shell-browser-sexprs 22493
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2/W3/W5)
+   :max-shell-total-sexprs 99917
+   :max-non-shell-sexprs 223117
+   :max-shell-browser-sexprs 22487
    :max-shell-node-light-sexprs 25469
    :max-shell-jvm-light-sexprs 7558
-   :max-shell-node-full-sexprs 21025
-   :max-shell-jvm-full-sexprs 11064
+   :max-shell-node-full-sexprs 21022
+   :max-shell-jvm-full-sexprs 11056
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 4
@@ -88,10 +88,10 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 97
-   :max-reachable-node-light 95
-   :max-reachable-node-full 110
-   :max-reachable-jvm-light 93
+   :max-reachable-browser 98
+   :max-reachable-node-light 96
+   :max-reachable-node-full 111
+   :max-reachable-jvm-light 94
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
@@ -100,12 +100,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W2)
    :max-test-files 154
-   :max-test-sexprs 335310
-   :max-test-prod-sexpr-ratio 1.03745
+   :max-test-sexprs 335062
+   :max-test-prod-sexpr-ratio 1.03725
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.42570})
+   :min-defspec-share 0.42670})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

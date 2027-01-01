@@ -898,7 +898,7 @@
   [{:keys [method path origin body-bytes]}]
   (let [m (str/upper-case (str (or method "")))
         clean-path (first (str/split (str (or path "")) #"\?"))
-        sz (long (or body-bytes 0))]
+        sz (schema/long0 body-bytes)]
     (cond
       (not (loopback-origin? origin))
       {:ok? false

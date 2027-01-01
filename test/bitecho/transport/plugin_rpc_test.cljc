@@ -17,6 +17,7 @@
             [bitecho.light-node.cli :as light-cli]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.shell.server-shared :as server-shared]
+            [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
             [bitecho.transport.sci-plugin :as sci-plugin]
@@ -441,18 +442,18 @@
           _ (is (not (contains? (get-in s4 [:plugins "echo-calc"]) :applied-req-ids)))
           ;; Single-authority idempotency in rpc/pipeline
           p0 (:gateway (prpc/register-reloaded-plugins-in-gateway (pipeline/init-pipeline-state {:role :light-node}) s4))
-          [p1 pfx1] (pipeline/admit-call p0 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
-                                             :req-id "req-1" :payload {:n 10} :now-ms 1010 :current-epoch 1})
+          [p1 pfx1] (env2-h/admit-call p0 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                           :req-id "req-1" :payload {:n 10} :now-ms 1010 :current-epoch 1})
           pexec1 (first (filter #(= :fx/host (:fx/type %)) pfx1))
           [p2 _] (pipeline/complete-execution p1 {:lease-id (:lease-id pexec1)
                                                   :lease-generation (:lease-generation pexec1)
                                                   :service-generation (:service-generation pexec1)
                                                   :ok? true :result {:saved 10} :now-ms 1012 :current-epoch 1})
-          [_ pfx-dup] (pipeline/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
-                                               :req-id "req-1" :payload {:n 10} :now-ms 1020 :current-epoch 1})
+          [_ pfx-dup] (env2-h/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                             :req-id "req-1" :payload {:n 10} :now-ms 1020 :current-epoch 1})
           cached-fx (first (filter #(and (= :fx/send (:fx/type %)) (true? (:idempotent-replay? %))) pfx-dup))
-          [_ pfx-mis] (pipeline/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
-                                               :req-id "req-1" :payload {:n 999} :now-ms 1025 :current-epoch 1})
+          [_ pfx-mis] (env2-h/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                             :req-id "req-1" :payload {:n 999} :now-ms 1025 :current-epoch 1})
           ;; Caller 2 using same req-id does not collide; stale generation ignored; oversized output rejected
           [s5 fx5] (prpc/transition-plugin-registry
                     s4 {:type :admit-invoke :sender pk-caller-2 :member-subnets #{"bitecho.org/dev"}
@@ -615,7 +616,7 @@
       (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id}))))
       (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg}))))
       (is (= :plugin-caller-revoked
-             (:error (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg :revoked-ids #{v0-hex}}))))))
+             (:error (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg :revocation-ids #{v0-hex}}))))))
 
   (testing "verify-signed-pointer-for-plugin-install checks signature, target, expiry, PQC requirement, and rotation"
     (let [ed-kp (crypto/generate-keypair)

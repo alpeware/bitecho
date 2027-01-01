@@ -368,7 +368,7 @@
          req-bytes (:max-unsealed-bytes opts)
          lim-snaps (min max-range-snapshots (max 1 (long (or req-snaps max-range-snapshots))))
          lim-bytes (min max-range-unsealed-bytes (max 1 (long (or req-bytes max-range-unsealed-bytes))))
-         glob-used (max 0 (long (or global-used-bytes 0)))
+         glob-used (max 0 (schema/long0 global-used-bytes))
          eff-kem (or kem-provider (pqc/default-mlkem768-provider))
          batch-ok? (true? (:batch-verified? cached-witness-batch))
          batch-root (:merkle-root cached-witness-batch)
@@ -395,7 +395,7 @@
            (let [snap (get store-map cur-cid)]
              (if-not (map? snap)
                (arch-fail :telemetry-chain-broken {:reason :missing-snapshot :snapshot-cid cur-cid})
-               (let [u-bytes (long (or (:unsealed-bytes snap) 0))
+               (let [u-bytes (schema/long0 (:unsealed-bytes snap))
                      next-total (+ total-bytes u-bytes)]
                  (cond
                    (or (> next-total lim-bytes)
@@ -417,7 +417,7 @@
                        (let [unsealed (unseal-telemetry-snapshot snap reader {:kem-provider eff-kem})]
                          (if-not (:ok? unsealed)
                            unsealed
-                           (let [actual-len (long (or (:unsealed-bytes unsealed) 0))
+                           (let [actual-len (schema/long0 (:unsealed-bytes unsealed))
                                  actual-next (+ total-bytes actual-len)]
                              (if (or (> actual-next lim-bytes)
                                      (> (+ glob-used actual-next) global-max-unsealed-bytes))
@@ -471,7 +471,7 @@
    :subnet-id (sb/normalize-subnet-id subnet-id)
    :key-epoch (long key-epoch)
    :write-order [:keystore-enc-edn :state-fressian]
-   :charges (long (or charges 0))})
+   :charges (schema/long0 charges)})
 
 (defn reconcile-archival-write-crash
   "Non-blocking crash recovery for keybox-first persistence (`BIP-050 §3.2`, `Prism seq 43 L3`):

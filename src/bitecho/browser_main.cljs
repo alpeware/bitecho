@@ -4314,7 +4314,7 @@
                                  :current-cid (:currentCid opts) :pointer-url pointer-url :pinned-version (:pinVersion opts)
                                  :trusted-deploy-authorities (:trustedAuthorities opts) :poll-interval-ms poll-ms}
                           (schema/non-blank-str? crl-url) (assoc :crl-url crl-url)
-                          (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
+                          (seq (:revokedAuthorities opts)) (assoc :deploy-authority-revocations (set (:revokedAuthorities opts)))
                           (some? persisted-pol) (assoc :persisted-policy persisted-pol))
                         (partition 3 [:requirePqcIdentity :require-pqc-identity? boolean
                                       :enforceDeployQuorum :enforce-deploy-quorum? boolean

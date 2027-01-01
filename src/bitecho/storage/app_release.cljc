@@ -464,13 +464,13 @@
    (let [lkg (norm-lc (:lkg-release-cid opts))
          ok-lkg (when (schema/valid-cid64-lc? lkg) lkg)]
      {:phase :idle
-      :generation (long (or (:generation opts) 0))
+      :generation (schema/long0 (:generation opts))
       :genesis-anchor-cid (norm-lc (:genesis-anchor-cid opts))
       :trusted-signers (set (map norm-lc (:trusted-signers opts)))
       :threshold (long (or (:threshold opts) 2))
       :require-pqc-identity? (boolean (:require-pqc-identity? opts))
       :max-bytes (:max-bytes opts)
-      :current-seq (long (or (:current-seq opts) 0))
+      :current-seq (schema/long0 (:current-seq opts))
       :active-release nil
       :lkg-release-cid ok-lkg
       :lkg-release nil
@@ -555,7 +555,7 @@
                      (assoc :last-error (:error val-res))
                      (ar-record-diagnose diag))
                  [diag]])
-              (let [next-gen (max (inc cur-gen) (long (or ev-gen 0)))
+              (let [next-gen (max (inc cur-gen) (schema/long0 ev-gen))
                     rcid (:release-cid val-res)
                     new-seq (:seq val-res)
                     pin-lkg? (or (nil? (:lkg-release-cid st)) (true? (:pin-as-lkg? event)))
@@ -608,7 +608,7 @@
 
       (= etype :check-retention)
       (let [mb (:max-bytes event)
-            active-bytes (long (or (get-in st [:active-release :bytes-at-rest]) 0))]
+            active-bytes (schema/long0 (get-in st [:active-release :bytes-at-rest]))]
         (if (and (some? mb) (< (long mb) (* 2 active-bytes)))
           (let [diag {:fx/type :fx/diagnose
                       :kind :retention-bound-exceeded
@@ -861,7 +861,7 @@
                  {:context :pointer
                   :allow-v0? false
                   :pqc-only? true
-                  :revoked-ids revoked
+                  :revocation-ids revoked
                   :dsa-provider dsa-prov
                   :allowed-signer-algs single-signer-pqc-algs
                   :forbid-multisig-proof? true})]
@@ -922,8 +922,8 @@
   [state]
   (into #{} (keep schema/normalize-hex
                   (mapcat safe-seq-or-set
-                          [(:revoked-deploy-authorities state)
-                           (get-in state [:config :revoked-deploy-authorities])]))))
+                          [(:deploy-authority-revocations state)
+                           (get-in state [:config :deploy-authority-revocations])]))))
 
 (defn- effective-min-config-seq-floor
   [state]
@@ -1018,7 +1018,7 @@
    - Fails closed with `:crl-not-yet-effective` when `:effective-epoch` exceeds known current epoch.
    - Requires monotonic `:crl-seq` (`> (:crl-seq state 0)`).
    - Verifies CRL signature/proof against non-revoked `:trusted-deploy-authorities` using PQC-only active quorum (>= 2).
-   - Irreversibly unions `:revoked` into `:revoked-deploy-authorities` and monotonically ratchets
+   - Irreversibly unions `:revoked` into `:deploy-authority-revocations` and monotonically ratchets
      `:min-config-seq-floor` upward (`max`)."
   ([state crl]
    (apply-deploy-authority-crl state crl nil))
@@ -1138,7 +1138,7 @@
              {:ok? true
               :state (assoc state
                             :crl-seq next-crl-seq
-                            :revoked-deploy-authorities new-revoked
+                            :deploy-authority-revocations new-revoked
                             :verified-pqc-deploy-authorities verified-pqc
                             :min-config-seq-floor next-floor)})))))))
 
@@ -1148,7 +1148,7 @@
   {:schema "bitecho.updater-policy/v1"
    :crl-seq (schema/safe-long (:crl-seq state) 0)
    :min-config-seq-floor (effective-min-config-seq-floor state)
-   :revoked-deploy-authorities (vec (sort (effective-revoked-authorities state)))})
+   :deploy-authority-revocations (vec (sort (effective-revoked-authorities state)))})
 
 (defn parse-persisted-updater-policy
   "Pure fail-closed parser for persisted `updater-policy.edn` maps.
@@ -1163,21 +1163,21 @@
           valid-crl-seq? (and has-crl-seq? (valid-long? (:crl-seq m)))
           has-floor? (contains? m :min-config-seq-floor)
           valid-floor? (and has-floor? (valid-long? (:min-config-seq-floor m)))
-          has-revoked? (contains? m :revoked-deploy-authorities)
+          has-revoked? (contains? m :deploy-authority-revocations)
           valid-revoked? (and has-revoked?
-                              (or (set? (:revoked-deploy-authorities m))
-                                  (sequential? (:revoked-deploy-authorities m))))
+                              (or (set? (:deploy-authority-revocations m))
+                                  (sequential? (:deploy-authority-revocations m))))
           corrupt (cond-> []
                     (and has-crl-seq? (some? (:crl-seq m)) (not valid-crl-seq?)) (conj :crl-seq)
                     (and has-floor? (some? (:min-config-seq-floor m)) (not valid-floor?)) (conj :min-config-seq-floor)
-                    (and has-revoked? (some? (:revoked-deploy-authorities m)) (not valid-revoked?)) (conj :revoked-deploy-authorities))
+                    (and has-revoked? (some? (:deploy-authority-revocations m)) (not valid-revoked?)) (conj :deploy-authority-revocations))
           any-valid? (or valid-crl-seq? valid-floor? valid-revoked?)]
       (when (or any-valid? (empty? corrupt))
         (cond-> {:crl-seq (if valid-crl-seq? (max 0 (long (:crl-seq m))) 0)
                  :min-config-seq-floor (if valid-floor? (max 0 (long (:min-config-seq-floor m))) 0)
-                 :revoked-deploy-authorities (if valid-revoked?
-                                               (into #{} (keep schema/normalize-hex (:revoked-deploy-authorities m)))
-                                               #{})}
+                 :deploy-authority-revocations (if valid-revoked?
+                                                 (into #{} (keep schema/normalize-hex (:deploy-authority-revocations m)))
+                                                 #{})}
           (seq corrupt) (assoc :corrupt-fields corrupt))))))
 
 (defn route-control-plane-envelope
@@ -1567,7 +1567,7 @@
         eff-revoked (into #{}
                           (keep schema/normalize-hex
                                 (concat (safe-seq-or-set revoked-deploy-authorities)
-                                        (safe-seq-or-set (:revoked-deploy-authorities pol)))))]
+                                        (safe-seq-or-set (:deploy-authority-revocations pol)))))]
     (cond-> {:node-id (str (or node-id "light-node"))
              :artifact-role (keyword (or artifact-role :light-node))
              :phase :watching
@@ -1602,7 +1602,7 @@
              :last-applied-seq init-seq
              :min-config-seq-floor eff-floor
              :crl-seq eff-crl-seq
-             :revoked-deploy-authorities eff-revoked
+             :deploy-authority-revocations eff-revoked
              :pending-update nil
              :quarantined-cids (set (keep schema/normalize-hex (or quarantined-cids #{})))
              :trusted-deploy-authorities (set (keep schema/normalize-hex (or trusted-deploy-authorities #{})))
@@ -1951,7 +1951,7 @@
                                  (:state res) ep :crl-applied
                                  {:crl-seq (:crl-seq (:state res))
                                   :min-config-seq-floor (:min-config-seq-floor (:state res))
-                                  :revoked-count (count (:revoked-deploy-authorities (:state res)))})
+                                  :revoked-count (count (:deploy-authority-revocations (:state res)))})
                   persist-eff {:fx/type :fx/persist :op :async :kind :updater-policy
                                :policy (extract-persisted-updater-policy st1)}]
               [st1 (into (vec (:effects res))
@@ -2591,7 +2591,7 @@
 (defn build-updater-init-config
   "Normalizes Node light-node, Node full-node, and JVM updater options into the map
    consumed by `init-light-updater-state`."
-  [{:keys [node-id artifact-role force-http? poll-interval-ms crl-url revoked-deploy-authorities] :as opts}]
+  [{:keys [node-id artifact-role force-http? poll-interval-ms crl-url deploy-authority-revocations] :as opts}]
   (let [base (merge (select-keys opts [:current-version :current-cid :pointer-url :trusted-deploy-authorities :pinned-version])
                     {:node-id (if (keyword? node-id) (name node-id) (str (or node-id "node")))
                      :artifact-role (or artifact-role :light-node)
@@ -2605,7 +2605,7 @@
                     [:prefer-manifest-first? :require-pqc-identity? :enforce-deploy-quorum?])]
     (cond-> (merge base pass bools)
       (schema/non-blank-str? crl-url) (assoc :crl-url crl-url)
-      (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities)))))
+      (seq deploy-authority-revocations) (assoc :deploy-authority-revocations (set deploy-authority-revocations)))))
 
 (defn build-updater-init-config-from-opts
   "Extracts updater config keys directly from a node config/CLI `opts` map merged with `overrides`."
@@ -2621,7 +2621,7 @@
           (remove (comp nil? val))
           (select-keys opts [:last-applied-seq :require-pqc-identity? :enforce-deploy-quorum?
                              :deploy-channel :deploy-grace-until-epoch :max-config-seq-floor-jump
-                             :revoked-deploy-authorities :min-config-seq-floor :relay-origins
+                             :deploy-authority-revocations :min-config-seq-floor :relay-origins
                              :force-http? :pinned-version :poll-interval-ms :crl-url :pointer-url
                              :prefer-manifest-first? :proxy-url]))
     overrides)))
