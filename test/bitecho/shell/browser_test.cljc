@@ -2973,14 +2973,14 @@
                   {:st st'
                    :now-ms next-now
                    :ok? (and ok?
-                             (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-p2p-peer :downgrade-to-mesh} (:op %))) effs))})
+                             (every? #(or (= :fx/diagnose (:fx/type %)) (= :close (:op %))) effs))})
 
                 :reconnect-teardown
                 (let [open-before (count (filter #(= :open (:phase %)) (vals (:peers st))))
                       [st' effs] (browser/transition-p2p-liveness st {:type :reconnect-teardown :now-ms now-ms})
                       open-after (count (filter #(= :open (:phase %)) (vals (:peers st'))))
-                      close-effs (count (filter #(= :close-p2p-peer (:op %)) effs))
-                      down-effs (count (filter #(= :downgrade-to-mesh (:op %)) effs))]
+                      close-effs (count (filter #(= :p2p-peer (:target %)) effs))
+                      down-effs (count (filter #(= :downgrade-to-mesh (or (:mode %) (:target %))) effs))]
                   {:st st'
                    :now-ms (+ now-ms 100)
                    :ok? (and ok?
@@ -3035,8 +3035,8 @@
       (is (empty? effs3))
       (is (= :closed (get-in s4 [:peers "peer-vector" :phase])))
       (is (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers])))
-      (is (some #(= :close-p2p-peer (:op %)) effs4))
-      (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-1" (:session-id %))) effs4))
+      (is (some #(= :p2p-peer (:target %)) effs4))
+      (is (some #(and (= :downgrade-to-mesh (or (:mode %) (:target %))) (= "sess-1" (:session-id %))) effs4))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
 
   (testing "Inbound :p2p-rx clears unacked stall timer so healthy traffic never false-triggers failover"
@@ -3080,7 +3080,7 @@
           [s5 _] (browser/transition-p2p-liveness s4 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 4000})
           [s6 stall-effs] (browser/transition-p2p-liveness s5 {:type :tick :now-ms 20000})]
       (is (= 1 gen1))
-      (is (some #(= :close-p2p-peer (:op %)) td-effs))
+      (is (some #(= :p2p-peer (:target %)) td-effs))
       (is (= 3 gen-redial) "Post-teardown re-dial must advance past bumped liveness generation (2 -> 3)")
       (is (empty? open-effs))
       (is (= :open (get-in s3 [:peers "peer-x" :phase])))
@@ -3088,7 +3088,7 @@
       (is (= 1 (get-in s4 [:diagnostics :ignored-stale])))
       (is (= :closed (get-in s6 [:peers "peer-x" :phase])))
       (is (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers])))
-      (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-2" (:session-id %))) stall-effs)))))
+      (is (some #(and (= :downgrade-to-mesh (or (:mode %) (:target %))) (= "sess-2" (:session-id %))) stall-effs)))))
 
 ;; Graduated from bip055_pr2_artifact_browser_assets_test.cljc (Wave 9B)
 (def ^:private sample-cid "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9")
@@ -3446,12 +3446,12 @@
                          drv (driver/create-driver {:k k-sfx} sh (fn [st ev] [st (:effects ev)]))
                          _ (driver/dispatch-driver-event!
                             drv {:op :browser/dispatch-fx
-                                 :effects [{:fx/type :fx/persist :op :save :barrier? false :durable {:v k-sfx}}
-                                           {:fx/type :fx/send :op :fetch-pointer :url "https://bitecho.org/p"}
-                                           {:fx/type :fx/host :op :stage-light-bundle :cid k-sfx}]})
+                                 :effects [{:fx/type :fx/persist :op :async :barrier? false :durable {:v k-sfx}}
+                                           {:fx/type :fx/http :op :request :pool :control :url "https://bitecho.org/p"}
+                                           {:fx/type :fx/host :op :stage-bundle :cid k-sfx}]})
                          _ (driver/dispatch-driver-event!
                             drv {:op :browser/dispatch-fx
-                                 :effects [{:fx/type :fx/persist :op :save-root :barrier? true :durable {:v "blocked"}}]})
+                                 :effects [{:fx/type :fx/persist :op :barrier :barrier? true :durable {:v "blocked"}}]})
                          sh-st @(:state-atom sh)
                          drv-st (driver/driver-state drv)]
                      (and (= 1 (count @persisted))

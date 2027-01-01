@@ -144,13 +144,13 @@
   (testing "Default-deny, dev-subnet gate, unsandboxed gate, env scrubbing & harness argv"
     (let [launch-ev {:type :mealy-rpc-request :req-id "r1" :authenticated-sender alice-pk :member-subnets ["bitecho.org/dev"] :op :mealy/launch :now-ms 1000
                      :payload {:session-id valid-sid-1 :model "gemini-2.5-pro" :harness :mock :workspace-dir "/home/simonpure/src/alpeware/hive"}}
-          reply-of #(first (filter (fn [f] (= :mealy-rpc-reply (:op f))) (second %)))
+          reply-of #(first (filter (fn [f] (= :mealy-rpc-reply (:kind f))) (second %)))
           [st-off fx-off] (mealy-rpc/transition (mealy-rpc/init-state {}) launch-ev)
           [st-sub fx-sub] (mealy-rpc/transition (enabled-state) (assoc launch-ev :member-subnets ["bitecho.org/welcome-01"]))
           r-unsb (reply-of (mealy-rpc/transition (enabled-state {:sandbox-mode :none :allow-unsandboxed? false}) (assoc-in launch-ev [:payload :harness] :agy)))
           clean-env (mealy-rpc/scrub-child-env {"PATH" "/usr/bin:/bin" "HOME" "/home/simonpure" "XDG_RUNTIME_DIR" "/run/user/1000" "DBUS_SESSION_BUS_ADDRESS" "unix:path=/run/user/1000/bus" "BITECHO_KEYSTORE_PASS" "s" "GEMINI_API_KEY" "k" "AWS_SECRET_ACCESS_KEY" "a"})]
-      (is (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-off))) (get-in st-off [:diagnostics :denied])]))
-      (is (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:op %)) fx-sub))) (get-in st-sub [:diagnostics :subnet-denied])]))
+      (is (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-off))) (get-in st-off [:diagnostics :denied])]))
+      (is (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-sub))) (get-in st-sub [:diagnostics :subnet-denied])]))
       (is (= :mealy-unsandboxed-opt-in-required (:error r-unsb)))
       (is (= ["/usr/bin:/bin" "/home/simonpure" "/run/user/1000" nil nil nil]
              (mapv #(get clean-env %) ["PATH" "HOME" "XDG_RUNTIME_DIR" "BITECHO_KEYSTORE_PASS" "GEMINI_API_KEY" "AWS_SECRET_ACCESS_KEY"])))
@@ -163,9 +163,9 @@
           [st1 fxs1] (mealy-rpc/transition (enabled-state {:max-sessions-per-owner 1 :max-message-bytes 32 :max-reply-bytes 256})
                                            {:type :mealy-rpc-request :req-id "r-launch" :authenticated-sender alice-pk :member-subnets ["bitecho.org/dev"] :op :mealy/launch :now-ms 10000
                                             :payload {:session-id valid-sid-1 :model "gemini-2.5-pro" :harness :mock :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          reply-of #(first (filter (fn [f] (= :mealy-rpc-reply (:op f))) %))
+          reply-of #(first (filter (fn [f] (= :mealy-rpc-reply (:kind f))) %))
           [st2 fxs2] (mealy-rpc/transition st1 {:type :mealy-rpc-request :req-id "c1" :authenticated-sender alice-pk :member-subnets ["bitecho.org/dev"] :op :mealy/chat :now-ms 12000 :payload {:session-id valid-sid-1 :message "run check"}})
-          spawn-fx (first (filter #(= :execute-mealy-turn (:op %)) fxs2))
+          spawn-fx (first (filter #(= :execute-mealy-turn (:action %)) fxs2))
           [st3 fxs3] (mealy-rpc/transition st2 {:type :mealy-turn-completed :session-id valid-sid-1 :generation (:generation spawn-fx) :turn-id (:turn-id spawn-fx) :now-ms 13000 :ok? true :reply (str "passphrase=hunter2 " (apply str (repeat 400 "z"))) :trace {:privkey_hex "deadbeef" :note "token=secret123"}})
           [_ fxs-tr] (mealy-rpc/transition st3 {:type :mealy-rpc-request :req-id "tr1" :authenticated-sender alice-pk :member-subnets ["bitecho.org/dev"] :op :mealy/traces :now-ms 13500 :payload {:session-id valid-sid-1 :since-seq "evil" :limit "bad"}})
           traces (get-in (reply-of fxs-tr) [:result :traces])]
@@ -196,8 +196,8 @@
              [(:enable-mealy-rpc? parsed) (:mealy-allow-unsandboxed? parsed) (:mealy-workspace-roots parsed) (:mealy-dev-members parsed)]))
       (is (true? (get-in rt [:mealy-rpc :state :enabled?])))
       (is (= [["bitecho.org/dev"] []] [(hub-ops/verified-member-subnets-for-peer st1 alice-pk) (hub-ops/verified-member-subnets-for-peer st1 bob-pk)]))
-      (is (some #(= :execute-peer-rpc (:op %)) fx-ok))
-      (is (not (some #(= :execute-peer-rpc (:op %)) fx-no)))
+      (is (some #(= :execute-peer-rpc (:kind %)) fx-ok))
+      (is (not (some #(= :execute-peer-rpc (:kind %)) fx-no)))
       (is (contains? mcp-bridge/read-only-ctl-cmds "rpc-responses"))
       (is (= [true true valid-sid-1 false] [(hub-common/fx-reply disp "ok") (hub-common/fx-reply disp "found") (get-in (hub-common/fx-reply disp) ["response" :result :session-id]) (contains? (get-in (hub-common/fx-reply disp) ["response" :result]) :privkey_hex)])))))
 

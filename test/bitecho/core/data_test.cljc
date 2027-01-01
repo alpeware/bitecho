@@ -94,7 +94,7 @@
                            (false? (data/has-blob? s3 (:blob/cid blob2)))
                            (true? (data/has-blob? s3 (:blob/cid blob3)))
                            (false? (:hit? read-pinned))
-                           (= :fetch-blob (:op eff))
+                           (= :get (:op eff))
                            (= (:blob/cid blob1) (:cid eff))
                            (true? (:pinned? eff))
                            (= 1 (get-in read-pinned [:store :diagnostics :cache-misses]))

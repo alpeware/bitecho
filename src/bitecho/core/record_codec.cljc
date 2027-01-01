@@ -234,7 +234,8 @@
          {:ok? true
           :pointer (assoc (:canon prep)
                           :crypto-effect {:fx/type :fx/crypto
-                                          :op :sign-and-emit
+                                          :op :sign
+                                          :mode :sign-and-emit
                                           :sender (:pointer/authority (:canon prep))
                                           :signature-field :pointer/sig
                                           :envelope (:canon prep)

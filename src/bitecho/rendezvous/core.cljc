@@ -112,7 +112,7 @@
             signing-payload (dissoc (into {} unsigned-ack) :signature)
             signed-ack (if (or (nil? raw-sk) (= :defer-crypto raw-sk))
                          (assoc unsigned-ack
-                                :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                                 :sender (:callee offer-ctx) :domain "bitecho-rendezvous-ack-v1"
                                                 :signature-field :signature
                                                 :envelope unsigned-ack :signing-payload signing-payload})
@@ -134,7 +134,7 @@
         signing-payload (dissoc (into {} unsigned-ack) :signature)]
     (if (or (nil? privkey) (= :defer-crypto privkey))
       (assoc unsigned-ack
-             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                              :sender callee :domain "bitecho-rendezvous-ack-v1"
                              :signature-field :signature
                              :envelope unsigned-ack :signing-payload signing-payload})

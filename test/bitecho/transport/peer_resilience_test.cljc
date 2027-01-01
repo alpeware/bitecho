@@ -930,12 +930,12 @@
                                                 :confidentiality/min-key-epoch 2}}))
           ;; 1. First subscribe to encrypted subnet with missing key -> emits :http/fetch-keybox-bundle
           [st1 f1] (hub-identity/exec-subscribe-subnets st0 {"subnets" [sub] "now_ms" 1000000})
-          fx1 (filter #(= :http/fetch-keybox-bundle (:op %)) f1)
+          fx1 (filter #(= :fetch-keybox-bundle (:action %)) f1)
           ;; 2. Rapid re-subscribes exhausting 3-per-60s burst cap -> 4th MUST be rate-limited!
           [st2 _] (hub-identity/exec-subscribe-subnets st1 {"subnets" [sub] "now_ms" 1001000})
           [st3 _] (hub-identity/exec-subscribe-subnets st2 {"subnets" [sub] "now_ms" 1002000})
           [st4 f4] (hub-identity/exec-subscribe-subnets st3 {"subnets" [sub] "now_ms" 1003000})
-          fx4 (filter #(= :http/fetch-keybox-bundle (:op %)) f4)
+          fx4 (filter #(= :fetch-keybox-bundle (:action %)) f4)
           ;; 3. exec-status surfaces BOTH subnet_keybox_status and p2p_legs cleanly
           st-resp (:payload (first (second (hub-ops/exec-status st4 1004000 {:p2p-ring-peers ["axiom"]
                                                                              :kem-keys-present? true}))))]
@@ -1304,8 +1304,8 @@
                   (and (true? expects?)
                        (= :closed (get-in st2 [:peers "peer-a" :phase]))
                        (= 1 (long (get-in st2 [:diagnostics :asymmetric-stall-failovers] 0)))
-                       (some #(= :close-p2p-peer (:op %)) effs2)
-                       (some #(= :downgrade-to-mesh (:op %)) effs2)
+                       (some #(= :p2p-peer (:target %)) effs2)
+                       (some #(= :downgrade-to-mesh (or (:mode %) (:target %))) effs2)
                        (some #(= :p2p-asymmetric-stall-failover (:reason %)) effs2)))))
 
 (deftest test-deterministic-redial-jitter-and-60s-ceiling

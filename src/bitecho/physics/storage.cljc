@@ -188,7 +188,7 @@
                       (inc-local-diag st1 :archive-entry-evicted evict-count)
                       st1)
                 base-fx [{:fx/type :fx/cas :op :put :cid norm-cid :size-bytes sz}
-                         {:fx/type :fx/persist :op :pointer-put :subnet subnet :path path :cid norm-cid}]]
+                         {:fx/type :fx/persist :op :async :kind :pointer :subnet subnet :path path :cid norm-cid}]]
             {:ok? true
              :cid norm-cid
              :state st2

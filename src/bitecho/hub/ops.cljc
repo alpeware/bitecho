@@ -550,11 +550,11 @@
                            (true? (get (common/fx-reply res) "ok")))
                   (hub-storage/extract-publishable-pointer-artifact (or (:state res) state) eff-verb res))]
     (cond-> base-effs
-      (and (seq envs) (not (has-eff? :net/send-envelopes)))
-      (conj {:fx/type :fx/send :op :net/send-envelopes :envelopes envs})
+      (and (seq envs) (not (has-eff? :envelope)))
+      (conj {:fx/type :fx/send :op :envelope :envelopes envs})
 
-      (and pub-art (not (has-eff? :http/replicate-pointer)))
-      (conj {:fx/type :fx/send :op :http/replicate-pointer
+      (and pub-art (not (has-eff? :request)))
+      (conj {:fx/type :fx/http :op :request :pool :bulk :action :replicate-pointer
              :verb eff-verb
              :artifact pub-art}))))
 
@@ -1033,7 +1033,7 @@
                          (and commit-ptr? (pos? (long (or burn 0))) (some? (get-in next-state [:account :spendable])))
                          (update-in [:account :spendable] #(max 0 (- (long %) (long burn)))))
             cache-effs (into (mapv (fn [b]
-                                     {:fx/type :fx/cas :op :put-cache-blob
+                                     {:fx/type :fx/cas :op :put :tier :hot
                                       :cid (:blob/cid b)
                                       :bytes (:blob/bytes b)})
                                    all-blobs)
@@ -1105,7 +1105,7 @@
                                            "files_count" (count (:files plan))
                                            "total_bytes" (:total-bytes plan)
                                            "_vcs_plan" plan}
-                                          [{:fx/type :fx/exec :op :vcs-materialize-checkout
+                                          [{:fx/type :fx/host :op :spawn :action :vcs-materialize-checkout
                                             :plan plan
                                             :dest-dir out-dir}])))
 
@@ -1121,7 +1121,7 @@
                                            "out" out
                                            "total_bytes" (:total-bytes exp)
                                            "stream" (:stream exp)}
-                                          [{:fx/type :fx/exec :op :vcs-export-git
+                                          [{:fx/type :fx/host :op :spawn :action :vcs-export-git
                                             :out out
                                             :stream (:stream exp)}])))
 
@@ -1704,13 +1704,13 @@
                                    :genesis-cid (or (:genesis-cid opts) (:network-genesis-cid state))
                                    :require-pqc? (boolean (or (opt-st :require-pqc?) (opt-st :require-pqc-identity?)))}))
              state1 (assoc state :peer-rpc-state rpc-st')
-             exec-fx (some #(when (= :execute-peer-rpc (:op %)) %) fx)
-             cached-fx (some #(when (= :return-cached-devops-response (:op %)) %) fx)
+             exec-fx (some #(when (= :execute-peer-rpc (:kind %)) %) fx)
+             cached-fx (some #(when (= :return-cached-devops-response (:kind %)) %) fx)
              diag-fx (first (filter fx/diagnose? fx))
              base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
              respond (fn [m]
                        (let [[st-r fx-r] (exec-peer-rpc-respond state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m) crypto-mode opts)]
-                         [st-r (into [] (keep #(when (= :net-envelope (:op %)) (:envelope %))) fx-r)]))]
+                         [st-r (into [] (keep #(when (= :envelope (:op %)) (:envelope %))) fx-r)]))]
          (cond
            cached-fx
            (let [cached (:cached-response cached-fx)

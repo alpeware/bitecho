@@ -111,7 +111,7 @@
       (= etype :start)
       (let [next-gen (inc cur-gen)
             close-effs (if (:resources st)
-                         [{:fx/type :fx/stream :op :close-resources :resources (:resources st) :generation cur-gen}]
+                         [{:fx/type :fx/stream :op :close :target :resources :resources (:resources st) :generation cur-gen}]
                          [])]
         [(assoc st
                 :phase :starting
@@ -135,7 +135,7 @@
                   :generation cur-gen
                   :detail (:detail event)}
             close-effs (if (:resources st)
-                         [{:fx/type :fx/stream :op :close-resources :resources (:resources st) :generation cur-gen}]
+                         [{:fx/type :fx/stream :op :close :target :resources :resources (:resources st) :generation cur-gen}]
                          [])
             st' (-> st
                     (assoc :phase :failed
@@ -146,7 +146,7 @@
 
       (= etype :stop)
       (let [close-effs (if (:resources st)
-                         [{:fx/type :fx/stream :op :close-resources :resources (:resources st) :generation cur-gen}]
+                         [{:fx/type :fx/stream :op :close :target :resources :resources (:resources st) :generation cur-gen}]
                          [])]
         [(assoc st
                 :phase :stopped
@@ -1310,7 +1310,7 @@
                      :evicted-pair-id evicted
                      :pair-id pair-id
                      :max-draining cap}
-                    {:fx/type :fx/stream :op :force-destroy-pair
+                    {:fx/type :fx/stream :op :close :target :pair
                      :pair-id evicted}]})
        {:draining-order next-order
         :evicted-pair-id nil
@@ -1381,93 +1381,58 @@
             peer-ck (side-closed-key peer)
             side-fk (side-finished-key side)
             peer-fk (side-finished-key peer)
-            cancel-eff {:fx/type :fx/timer :op :cancel-drain-timeout
-                        :pair-id pair-id
-                        :generation curr-gen}
+            cancel-eff {:fx/type :fx/timer :op :cancel :timer-id :drain-timeout :pair-id pair-id :generation curr-gen}
             clear-effs (if (:drain-timer-active? st)
-                         [cancel-eff {:fx/type :fx/timer :op :clear-drain-timeout :pair-id pair-id :generation curr-gen}]
-                         [])]
+                         [cancel-eff (assoc cancel-eff :timer-id :clear-drain-timeout)]
+                         [])
+            close-fx #(hash-map :fx/type :fx/stream :op :close :mode %1 :side %2)
+            sched-fx #(hash-map :fx/type :fx/timer :op :set :timer-id :drain-timeout :pair-id pair-id :side %1 :timeout-ms %2 :generation curr-gen)]
         (case (:type event)
           :socket-finish
           (let [st1 (assoc st side-fk true)]
             (if (and (get st1 peer-ck) (not (get st1 side-ck)))
-              [(assoc st1
-                      :phase :closed
-                      side-ck true
-                      :drain-timer-active? false)
-               (conj clear-effs {:fx/type :fx/stream :op :destroy-socket :side side})]
+              [(assoc st1 :phase :closed side-ck true :drain-timer-active? false)
+               (conj clear-effs (close-fx :destroy side))]
               [st1 []]))
 
           :socket-close
-          (let [peer-fin? (or (boolean (:peer-writable-finished? event))
-                              (boolean (get st peer-fk)))
-                st1 (-> st
-                        (assoc side-ck true)
-                        (cond-> peer-fin? (assoc peer-fk true)))
+          (let [peer-fin? (or (boolean (:peer-writable-finished? event)) (boolean (get st peer-fk)))
+                st1 (cond-> (assoc st side-ck true) peer-fin? (assoc peer-fk true))
                 peer-closed? (boolean (get st1 peer-ck))]
             (cond
               peer-closed?
-              [(assoc st1 :phase :closed :drain-timer-active? false)
-               clear-effs]
+              [(assoc st1 :phase :closed :drain-timer-active? false) clear-effs]
 
               (boolean (:had-error? event))
-              [(assoc st1
-                      :phase :closed
-                      peer-ck true
-                      :drain-timer-active? false)
-               (conj clear-effs {:fx/type :fx/stream :op :destroy-socket :side peer})]
+              [(assoc st1 :phase :closed peer-ck true :drain-timer-active? false)
+               (conj clear-effs (close-fx :destroy peer))]
 
-              ;; BIP-021 §2.6.1: clean close (even when peer-fin? is true!) routes through :draining
-              ;; so in-flight TLS close_notify / final bytes flush cleanly without premature TCP RST.
               :else
-              [(assoc st1
-                      :phase :draining
-                      :drain-timer-active? true)
-               [{:fx/type :fx/stream :op :end-socket :side peer}
-                {:fx/type :fx/timer :op :schedule-drain-timeout
-                 :pair-id pair-id
-                 :side peer
-                 :timeout-ms (:drain-timeout-ms st1)
-                 :generation curr-gen}]]))
+              [(assoc st1 :phase :draining :drain-timer-active? true)
+               [(close-fx :end peer) (sched-fx peer (:drain-timeout-ms st1))]]))
 
           :drain-progress
           (if (and (= :draining (:phase st)) (not (get st side-ck)))
             (let [elapsed (long (or (:elapsed-ms event) 0))
                   hard-cap (long (:max-drain-ms st max-passthrough-drain-ms))]
               (if (> elapsed hard-cap)
-                [(assoc st
-                        :phase :closed
-                        side-ck true
-                        :drain-timer-active? false)
+                [(assoc st :phase :closed side-ck true :drain-timer-active? false)
                  [cancel-eff
                   {:fx/type :fx/diagnose :reason :passthrough-drain-timeout :side side :elapsed-ms elapsed}
-                  {:fx/type :fx/stream :op :destroy-socket :side side}]]
+                  (close-fx :destroy side)]]
                 [(assoc st :drain-timer-active? true)
-                 [cancel-eff
-                  {:fx/type :fx/timer :op :schedule-drain-timeout
-                   :pair-id pair-id
-                   :side side
-                   :timeout-ms (:drain-timeout-ms st)
-                   :generation curr-gen}]]))
+                 [cancel-eff (sched-fx side (:drain-timeout-ms st))]]))
             [st []])
 
           :socket-error
-          (let [reason (if (= side :client)
-                         :passthrough-client-error
-                         :passthrough-backend-error)
-                diag (cond-> {:fx/type :fx/diagnose :reason reason}
-                       (:detail event) (assoc :detail (:detail event)))
+          (let [reason (if (= side :client) :passthrough-client-error :passthrough-backend-error)
+                diag (cond-> {:fx/type :fx/diagnose :reason reason} (:detail event) (assoc :detail (:detail event)))
                 already-closed? (= :closed (:phase st))
                 effs (cond-> [diag]
                        (:drain-timer-active? st) (into clear-effs)
-                       (not (get st peer-ck)) (conj {:fx/type :fx/stream :op :destroy-socket :side peer})
-                       (and (not already-closed?) (not (get st side-ck))) (conj {:fx/type :fx/stream :op :destroy-socket :side side}))]
-            [(assoc st
-                    :phase :closed
-                    :client-closed? true
-                    :backend-closed? true
-                    :drain-timer-active? false)
-             effs])
+                       (not (get st peer-ck)) (conj (close-fx :destroy peer))
+                       (and (not already-closed?) (not (get st side-ck))) (conj (close-fx :destroy side)))]
+            [(assoc st :phase :closed :client-closed? true :backend-closed? true :drain-timer-active? false) effs])
 
           :drain-timeout
           (if (and (= :draining (:phase st)) (not (get st side-ck)))
@@ -1477,7 +1442,7 @@
                     :drain-timer-active? false)
              [cancel-eff
               {:fx/type :fx/diagnose :reason :passthrough-drain-timeout :side side}
-              {:fx/type :fx/stream :op :destroy-socket :side side}]]
+              {:fx/type :fx/stream :op :close :mode :destroy :side side}]]
             [(assoc st :drain-timer-active? false) []])
 
           [st [{:fx/type :fx/diagnose :reason :unknown-passthrough-event :event-type (:type event)}]])))))
@@ -1601,7 +1566,7 @@
                            (assoc-in [:peers peer] next-ps))]
             (recur next-q
                    next-ps
-                   (conj effs {:fx/type :fx/send :op :dispatch-peer-replication
+                   (conj effs {:fx/type :fx/send :op :envelope :action :dispatch-peer-replication
                                :peer peer
                                :req-id req-id
                                :item item})))
@@ -1628,7 +1593,7 @@
                    (assoc-in [:peers peer] ps'))]
         {:accepted? true
          :queue q'
-         :effects [{:fx/type :fx/send :op :dispatch-peer-replication
+         :effects [{:fx/type :fx/send :op :envelope :action :dispatch-peer-replication
                     :peer peer
                     :req-id req-id
                     :item item}]})
@@ -1843,7 +1808,7 @@
        :queue (-> q0
                   (assoc-in [:in-flight cid] item)
                   (add-waiter))
-       :effects [{:fx/type :fx/cas :op :write-cold-blob :cid cid :item item}]}
+       :effects [{:fx/type :fx/cas :op :put :tier :cold :cid cid :item item}]}
 
       (< (count pending) max-pend)
       {:accepted? true
@@ -1884,7 +1849,7 @@
                          (assoc :pending (vec (rest (:pending cur-q))))
                          (update :pending-cids disj next-cid)
                          (assoc-in [:in-flight next-cid] next-item))]
-          (recur next-q (conj effs {:fx/type :fx/cas :op :write-cold-blob :cid next-cid :item next-item})))
+          (recur next-q (conj effs {:fx/type :fx/cas :op :put :tier :cold :cid next-cid :item next-item})))
         {:queue cur-q
          :completed-waiters waiters
          :effects effs}))))

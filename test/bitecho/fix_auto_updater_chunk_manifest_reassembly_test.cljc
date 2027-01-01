@@ -131,7 +131,7 @@
                 :trusted-deploy-authorities #{pub-hex}})
           [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
           _ (is (= :fetching-https (:phase st1)))
-          _ (is (some #(= :fetch-bundle-blob (:op %)) effs1))
+          _ (is (some #(= :fetch-bundle-blob (:action %)) effs1))
           ;; Relay returns the chunk manifest JSON bytes
           [st2 effs2] (app-rel/reduce-light-update-tick st1 {:type :blob-fetched
                                                              :cid (:total-sha fix)
@@ -139,7 +139,7 @@
                                                              :generation (:generation st1)})]
       (is (= :fetching-manifest-chunks (:phase st2)))
       (is (some #(= :light-update-chunk-manifest-detected (:reason %)) effs2))
-      (let [chunk0-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs2))]
+      (let [chunk0-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs2))]
         (is (= (:cid (first (:chunks fix))) (:cid chunk0-eff)))
         ;; Feed all 3 chunks sequentially
         (let [[st-final effs-final]
@@ -150,8 +150,8 @@
                                                               :generation (:generation st)}))
                       [st2 effs2]
                       (:chunks fix))
-              stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs-final))
-              swap-eff (first (filter #(= :atomic-swap-and-restart-light-node (:op %)) effs-final))]
+              stage-eff (first (filter #(= :stage-bundle (:op %)) effs-final))
+              swap-eff (first (filter #(= :atomic-swap-and-restart-light-node (:action %)) effs-final))]
           (is (= :health-checking (:phase st-final)))
           (is (some? stage-eff))
           (is (some? swap-eff))
@@ -196,7 +196,7 @@
                                                              :status 404
                                                              :reason :http-404
                                                              :generation (:generation st2)})
-          man-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
+          man-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs3))]
       (is (= :fetching-https (:phase st3)))
       (is (some #(= :light-update-manifest-fallback (:reason %)) effs3))
       (is (= (:manifest-blob-cid fix) (:cid man-eff)))
@@ -213,7 +213,7 @@
                                                                         :generation (:generation st)}))
                                 [st4 []]
                                 (:chunks fix))
-            stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs5))]
+            stage-eff (first (filter #(= :stage-bundle (:op %)) effs5))]
         (is (= :health-checking (:phase st5)))
         (is (= (:total-sha fix) (:cid stage-eff)))
         (is (bytes-equal? (:full-bytes fix) (:bytes stage-eff)))))))
@@ -244,7 +244,7 @@
                                                                      :generation (:generation st1)})]
         (is (= :watching (:phase st-bad)))
         (is (nil? (:manifest-assembly st-bad)))
-        (is (not-any? #(= :stage-light-bundle (:op %)) effs-bad))
+        (is (not-any? #(= :stage-bundle (:op %)) effs-bad))
         (is (some #(= :light-update-manifest-invalid (:reason %)) effs-bad))
         (is (pos? (get-in st-bad [:diagnostics :light-update-manifest-invalid] 0)))))
 
@@ -262,7 +262,7 @@
                                                                :cid (:cid ch0)
                                                                :bytes bad-ch0
                                                                :generation (:generation st2)})
-            fo-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
+            fo-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs3))]
         (is (= :fetching-manifest-chunks (:phase st3)))
         (is (some #(= :light-update-manifest-chunk-mismatch (:reason %)) effs3))
         (is (some #(= :light-update-relay-failover (:reason %)) effs3))
@@ -274,7 +274,7 @@
                                                                      :generation (:generation st3)})]
           (is (= :watching (:phase st-ex)))
           (is (nil? (:manifest-assembly st-ex)))
-          (is (not-any? #(= :stage-light-bundle (:op %)) effs-ex))
+          (is (not-any? #(= :stage-bundle (:op %)) effs-ex))
           (is (some #(= :light-update-blob-fetch-failed (:reason %)) effs-ex)))
         ;; Branch B: ns2 returns authentic chunk 0 -> chunk 1 -> stages cleanly!
         (let [[st4 _] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
@@ -285,7 +285,7 @@
                                                                  :cid (:cid ch1)
                                                                  :bytes (:bytes ch1)
                                                                  :generation (:generation st4)})
-              stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs5))]
+              stage-eff (first (filter #(= :stage-bundle (:op %)) effs5))]
           (is (= :health-checking (:phase st5)))
           (is (bytes-equal? (:full-bytes fix-good) (:bytes stage-eff))))))))
 
@@ -342,9 +342,9 @@
                                                [st-t effs-t] (app-rel/reduce-light-update-tick
                                                               st-r {:type :http-retry-timer-fired
                                                                     :generation (:generation st-r)})
-                                               refetch (first (filter #(= :fetch-bundle-blob (:op %)) effs-t))]
+                                               refetch (first (filter #(= :fetch-bundle-blob (:action %)) effs-t))]
                                            [st-t (and (= :fetching-manifest-chunks (:phase st-r))
-                                                      (some #(= :schedule-http-retry (:op %)) effs-r)
+                                                      (some #(= :http-retry (:timer-id %)) effs-r)
                                                       (= (:cid ch0) (:cid refetch)))])
                                          [st2b true])
                       [st-end effs-end] (reduce (fn [[st _] ch]
@@ -355,7 +355,7 @@
                                                        :generation (:generation st)}))
                                                 [st2c []]
                                                 (:chunks fix))
-                      stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs-end))]
+                      stage-eff (first (filter #(= :stage-bundle (:op %)) effs-end))]
                   (and stale-ok?
                        retry-ok?
                        (= :health-checking (:phase st-end))

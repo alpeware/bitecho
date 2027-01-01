@@ -20,7 +20,7 @@
   (let [m (reduce-kv assoc {} unsigned-transfer)]
     (if (or (nil? privkey) (= :defer-crypto privkey))
       (map->Transfer
-       (assoc m :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+       (assoc m :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                 :sender (:sender m) :signature-field :signature
                                 :signature-format :bytes-vec
                                 :envelope m :signing-payload m}))
@@ -44,7 +44,9 @@
         (merge (reduce-kv assoc {} base-tx)
                {:signature []
                 :crypto-effect {:fx/type :fx/crypto
-                                :op :sign-mldsa65
+                                :op :sign
+                                :alg :mldsa65
+                                :mode :mldsa65
                                 :context :tx
                                 :principal-id principal-id
                                 :principal-proof-bytes? true

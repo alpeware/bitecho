@@ -557,8 +557,8 @@
 (defn- exec-jvm-cas!
   [default-state-dir fx]
   (case (:op fx)
-    :put-chunk (write-cache-blob! (or (:state-dir fx) default-state-dir) (:cid fx) (:bytes fx))
-    :delete-chunk (delete-cache-blob! (or (:state-dir fx) default-state-dir) (:cid fx))
+    :put (write-cache-blob! (or (:state-dir fx) default-state-dir) (:cid fx) (:bytes fx))
+    :delete (delete-cache-blob! (or (:state-dir fx) default-state-dir) (:cid fx))
     nil))
 
 (defn execute-cache-effects!
@@ -586,9 +586,9 @@
                                  (try (.getUsableSpace (io/file state-dir)) (catch Exception _ nil)))
                     :min-free (or (:min-free-disk-bytes opts) 0)}
                    {:put-blob! (fn [sd cid bs]
-                                 (jvm-shell/exec-cas-op! cas-jsh {:op :put-chunk :state-dir sd :cid cid :bytes bs}))
+                                 (jvm-shell/exec-cas-op! cas-jsh {:op :put :state-dir sd :cid cid :bytes bs}))
                     :delete-blob! (fn [sd cid]
-                                    (jvm-shell/exec-cas-op! cas-jsh {:op :delete-chunk :state-dir sd :cid cid}))
+                                    (jvm-shell/exec-cas-op! cas-jsh {:op :delete :state-dir sd :cid cid}))
                     :save-index! (fn [sd idx] (try (save-cache-index! sd idx) (catch Exception _ nil)))
                     :on-diag! (fn [r]
                                 (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics r] inc0)
@@ -2745,7 +2745,7 @@
     :on-cas #(exec-jvm-cas! state-dir %)
     :on-async-persist (fn [sf _ fx] (save-light-state-async! sf (:durable fx)))
     :on-http-request (fn [req _]
-                       (when (= :http/fetch-keybox-bundle (:op req))
+                       (when (= :fetch-keybox-bundle (:action req))
                          (try (fetch-keybox-bundle-jvm! req identity state-atom state-file (:event-out req) (:relay-url req))
                               (catch Exception _ nil))))
     :on-telemetry #(when-let [c (or (get-in % [:diagnostic :code]) (:code %) (:op %))] (rec-diag! c))}))
@@ -2757,7 +2757,7 @@
       (let [plan (driver/swap-transition!
                   state-atom
                   #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (jvm-now-ms)})] [(:state p) p]))]
-        (run! #(when (= :http/fetch-keybox-bundle (:op %))
+        (run! #(when (= :fetch-keybox-bundle (:action %))
                  (driver/dispatch-canonical-op! jsh (assoc % :event-out event-out :relay-url effective-relay-url) (fn [_] nil)))
               (:effects plan)))
       (catch Exception _ nil))))

@@ -505,14 +505,18 @@
   "BIP-062 Wave 2: Pure handler-map builder for canonical `kernel-exec/step-and-exec!`
    over bounded wire-ingress effects (`:http/fetch-keybox-bundle` + allowlisted external effects)."
   [io identity state-atom state-file event-out relay-url]
-  (let [fetch-fn (:fetch-keybox-bundle! io)]
+  (let [fetch-fn (:fetch-keybox-bundle! io)
+        handle-kb! (fn [eff]
+                     (if fetch-fn
+                       (fetch-fn eff identity state-atom state-file event-out relay-url)
+                       (inc-diag! state-atom :keybox-fetch-handler-missing))
+                     nil)]
     (assoc (zipmap (keys known-external-wire-effects) (repeat (constantly nil)))
-           :http/fetch-keybox-bundle
+           :http/fetch-keybox-bundle handle-kb!
+           [:fx/http :request]
            (fn [eff]
-             (if fetch-fn
-               (fetch-fn eff identity state-atom state-file event-out relay-url)
-               (inc-diag! state-atom :keybox-fetch-handler-missing))
-             nil))))
+             (when (= :fetch-keybox-bundle (:action eff))
+               (handle-kb! eff))))))
 
 (defn wire-effect-exec-opts
   "BIP-062 Wave 2: Rule 5 `:on-diagnose!` options for canonical `kernel-exec/step-and-exec!`
@@ -638,7 +642,7 @@
                                                        :generation cur-gen
                                                        :now-ms (now-fn)
                                                        :active? true})
-        should-fetch? (boolean (some #(= :fetch-quorum-sync (:op %)) tick-effs))]
+        should-fetch? (boolean (some #(or (= :fetch-quorum-sync (:call-op %)) (= :fetch-quorum-sync (:op %))) tick-effs))]
     (when-let [fd-fn (:check-fd-pressure! io)]
       (fd-fn state-atom event-out))
     (reset! sync-atom tick-st)
@@ -673,7 +677,7 @@
                                  :stall-duration-ms (:stall-duration-ms %) :diagnose %}
                                 conn-opts)
                                (sync-conn-diag! io state-atom conn-atom))
-                            :emit-event #(when event-out (event-out (:event %)))})
+                            :event #(when event-out (event-out (:event %)))})
                           (let [out (assoc res
                                            :stalled? (:stalled? sync-state)
                                            :stall-duration-ms (:stall-duration-ms sync-state))]
@@ -724,7 +728,7 @@
                     ((:apply-conn-event! io) conn-atom {:type :auto-sync-failed :error error} conn-opts)
                     (sync-conn-diag! io state-atom conn-atom))
                   (doseq [eff effects]
-                    (when (and (= :emit-event (:op eff)) event-out)
+                    (when (and (= :event (:op eff)) event-out)
                       (event-out (:event eff))))
                   (when on-done (on-done res))
                   res)))]
@@ -3124,7 +3128,7 @@
                                           :blob-res blob-res}
                                          extra-res))))
         fail-diag! (fn [reason diag-extra base-res res-extra]
-                     (let [diag (merge {:fx/type :fx/diagnose :reason reason :op :blob-put-chunk} diag-extra)]
+                     (let [diag (merge {:fx/type :fx/diagnose :reason reason :rpc-op :blob-put-chunk} diag-extra)]
                        (record-diag! diag)
                        (on-done (merge base-res res-extra {:diagnose diag}))))]
     (cond
@@ -4495,17 +4499,17 @@
         op (:op lc-ev)
         [nlc lfx] (cond
                     (nil? lc-ev) [(assoc blc :generation ng) []]
-                    (and (some #(= :ignore-stale (:op %)) cfx) (#{:dial-start :reconnect :persist-start} op))
+                    (and (some #(= :ignore-stale (:code %)) cfx) (#{:dial-start :reconnect :persist-start} op))
                     [(-> blc (assoc :generation ng) (update :ignored-stale inc0) (update :dropped inc0))
-                     [{:fx/type :fx/diagnose :code :stale-generation-ignored :op op :expected-generation cg :actual-generation (:generation ev)}]]
+                     [{:fx/type :fx/diagnose :code :stale-generation-ignored :event-op op :expected-generation cg :actual-generation (:generation ev)}]]
                     :else
                     (let [[l1 f1] (kernel-exec/transition-shell-lifecycle
                                    (if (and (= :dial-open op) (> ng cg)) (assoc blc :generation ng) blc) lc-ev)]
                       [(assoc l1 :generation ng)
-                       (mapv #(if (= [:fx/stream :dial] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
+                       (mapv #(if (= [:fx/stream :open] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
         lds (filter fx-diag? lfx)
         fc (reduce conn-core/push-diagnostic (assoc nc :shell-lifecycle nlc) lds)]
-    [(if (and (seq lds) (some #(or (fx/diagnose? %) (= :ignore-stale (:op %))) cfx))
+    [(if (and (seq lds) (some fx/diagnose? cfx))
        (assoc fc :last-diagnostic (:last-diagnostic nc))
        fc)
      [cfx lfx]]))
@@ -4533,17 +4537,17 @@
   [close-node! opts]
   {:stream (fn [fx enq!]
              (case (:op fx)
-               :dial (when-let [f (:on-dial! opts)] (f fx))
-               :close-node (when (and (:node fx) (fn? close-node!)) (close-node! (:node fx)))
-               (enq! [{:fx/type :fx/diagnose :code :unknown-stream-op :op (:op fx) :raw fx}])))
+               :open (when-let [f (:on-dial! opts)] (f fx))
+               :close (when (and (:node fx) (fn? close-node!)) (close-node! (:node fx)))
+               (enq! [{:fx/type :fx/diagnose :code :unknown-stream-op :event-op (:op fx) :raw fx}])))
    :telemetry (fn [fx enq!]
                 (case (:op fx)
-                  (:lifecycle-phase :persist-committed) (when-let [f (:on-lifecycle-emit! opts)] (f fx))
-                  (enq! [{:fx/type :fx/diagnose :code :unknown-emit-op :op (:op fx) :raw fx}])))
+                  :event (when-let [f (:on-lifecycle-emit! opts)] (f fx))
+                  (enq! [{:fx/type :fx/diagnose :code :unknown-emit-op :event-op (:op fx) :raw fx}])))
    :persist (fn [fx enq!]
               (case (:op fx)
-                :save (when-let [f (:on-persist! opts)] (f fx))
-                (enq! [{:fx/type :fx/diagnose :code :unknown-persist-op :op (:op fx) :raw fx}])))})
+                :async (when-let [f (:on-persist! opts)] (f fx))
+                (enq! [{:fx/type :fx/diagnose :code :unknown-persist-op :event-op (:op fx) :raw fx}])))})
 
 (defn make-light-node-apply-conn-event!
   "Returns a light-node `apply-conn-event!` fn bound to `peer-id` and `close-node!`
@@ -5505,7 +5509,7 @@
         f1 (:follow-up-events
             (kernel-exec/exec-effects!
              cache-effects
-             {:cache-put
+             {:put
               (fn [{:keys [cid blob bytes size-bytes media-type tier]}]
                 (let [cid (schema/normalize-cid64 cid)
                       bs (or (:blob/bytes blob) bytes)]
@@ -5518,7 +5522,7 @@
                          :media-type (or media-type (:blob/media-type blob) "application/octet-stream")
                          :tier (or tier (cache/classify-tier cid pinned active))}]}))))
               :cache-evict evict!
-              :cache-delete evict!}))
+              :delete evict!}))
         idx1 (reduce #(if (map? %2) (cache/record-put %1 %2) (cache/record-evict %1 %2))
                      (or idx0 (cache/init-cache-index))
                      f1)
@@ -5532,7 +5536,7 @@
             (kernel-exec/exec-effects!
              (:effects ev-res)
              {:cache-evict del!
-              :cache-delete del!
+              :delete del!
               :diagnose #(when-let [r (:reason %)]
                            (when on-diag! (on-diag! r))
                            {:follow-up-events [r]})}))]
@@ -6936,9 +6940,11 @@
         [kind eff] (first (:follow-up-events
                            (kernel-exec/exec-effects!
                             (hub-ops/plan-command-effects @state-atom eff-domain-verb cmd-map res)
-                            {:net/send-envelopes #(when (and send-envs-fn (seq (:envelopes %))) (send-envs-fn (:envelopes %)))
-                             :http/replicate-pointer #(hash-map :follow-up-events [[:replicate %]])
-                             :http/post-directory #(hash-map :follow-up-events [[:post-dir %]])})))]
+                            {:envelope #(when (and send-envs-fn (seq (:envelopes %))) (send-envs-fn (:envelopes %)))
+                             :request #(case (:action %)
+                                         :replicate-pointer {:follow-up-events [[:replicate %]]}
+                                         :post-directory {:follow-up-events [[:post-dir %]]}
+                                         nil)})))]
     (case kind
       :replicate
       (replicate-pointer!

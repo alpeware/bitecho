@@ -306,7 +306,7 @@
   (let [reply-payload (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) fx)]
     (if-not (get reply-payload "ok")
       [st fx]
-      (let [envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) fx)
+      (let [envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :envelope (:op %))) (:envelope %))) fx)
             env (pick-fn envs)
             env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))
             hexes (when include-all? (mapv #(basalt/bytes->hex (fressian/encode-canonical %)) envs))
@@ -413,7 +413,7 @@
     []
     (vec
      (keep (fn [eff]
-             (when (= :anchor-to-parent (:op eff))
+             (when (or (= :anchor-to-parent (:call-op eff)) (= :anchor-to-parent (:op eff)))
                (let [parent-sid (str (or (:parent-subnet eff) "global"))
                      payload (common/freeze-payload (merge {:type :anchor-to-parent} eff))
                      burn-amt (max 100 (common/effective-signaling-burn-floor state))]

@@ -1435,7 +1435,7 @@
                                                         (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
                                                         (name bounty-cap-type))))
                                              (into (cond-> [(common/send-fx lock-env)
-                                                            {:fx/type :fx/send :op :http/replicate-pointer
+                                                            {:fx/type :fx/http :op :request :pool :bulk :action :replicate-pointer
                                                              :verb (or (get effective-map "cmd") "bounty-create")
                                                              :subnet-id subnet
                                                              :path cap-path
@@ -1639,7 +1639,7 @@
                                           "capability_seq" (:pointer/seq ref-cap-ptr)))
                                  (into (cond-> [(common/send-fx rel-env)]
                                          ref-cap-rep-env (conj (common/send-fx ref-cap-rep-env))
-                                         refreshed-cap (conj {:fx/type :fx/send :op :http/replicate-pointer
+                                         refreshed-cap (conj {:fx/type :fx/http :op :request :pool :bulk :action :replicate-pointer
                                                               :verb "bounty-settle"
                                                               :subnet-id subnet
                                                               :path cap-path

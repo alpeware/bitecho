@@ -1029,7 +1029,7 @@
                  target (gen/not-empty gen/string-alphanumeric)]
                 (let [st {:durable {:epoch 1} :ephemeral {}}
                       [next-st [fx0 :as fx]] (kernel/apply-verb st {:op :cap/invoke :cap-id cap-id :target target})]
-                  (= [st 1 :fx/emit :emit-event {:type :cap/invoked :cap-id cap-id :target target}]
+                  (= [st 1 :fx/emit :event {:type :cap/invoked :cap-id cap-id :target target}]
                      [next-st (count fx) (:fx/type fx0) (:op fx0) (select-keys (:event fx0) [:type :cap-id :target])]))))
 
 (defspec ^{:fast true

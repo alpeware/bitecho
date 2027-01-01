@@ -195,8 +195,8 @@
       (is (false? (:ok? r)))
       (is (= :insufficient-balance-at-relay (:error r)))
       (is (not (relay/should-replicate-to-peers? r {:replicated? false})))
-      (is (not-any? #(= :forward-to-validators (:op %)) (:effects r)))
-      (is (not-any? #(= :forward-to-agents (:op %)) (:effects r)))
+      (is (not-any? #(= :validators (:to %)) (:effects r)))
+      (is (not-any? #(= :agents (:to %)) (:effects r)))
       (is (some #(= :insufficient-balance-at-relay (:reason %)) (:effects r)))))
 
   (testing "U7-1b: Same-epoch pending-burn reservation blocks 100-ECH sender from firing 3x concurrent 100-ECH bursts"
@@ -256,8 +256,8 @@
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
           (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (get-in env [:event :type])))
           (is (contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:error r)))
-          (is (not-any? #(= :forward-to-validators (:op %)) (:effects r)))
-          (is (not-any? #(= :forward-to-agents (:op %)) (:effects r)))
+          (is (not-any? #(= :validators (:to %)) (:effects r)))
+          (is (not-any? #(= :agents (:to %)) (:effects r)))
           (is (some #(contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:reason %)) (:effects r)))))))
 
   (testing "U7-2b: Live light-node/consensus event types forward strictly validator-only with ZERO broadcast-ring or inbox pollution (while directed :receive-offer-header routes to callee inbox, never broadcast)"
@@ -301,8 +301,8 @@
           (is (false? (relay/should-replicate-to-peers? r {:replicated? false})))
           (is (empty? (get-in (:state r) [:broadcasts])))
           (is (empty? (get-in (:state r) [:inboxes])))
-          (is (some #(= :forward-to-validators (:op %)) (:effects r)))
-          (is (not-any? #(= :forward-to-agents (:op %)) (:effects r)))))))
+          (is (some #(= :validators (:to %)) (:effects r)))
+          (is (not-any? #(= :agents (:to %)) (:effects r)))))))
 
   (testing "U7-2c (Axiom M1): relay/allowed-relay-event-types is a strict superset of non-DataChannel-only core-mesh/allowed-agent-events"
     (let [dc-only-events #{:receive-summary :receive-pull-request :artifact-blob-chunk-req}
@@ -1332,8 +1332,8 @@
           (is (false? (:ok? r)) (str "Stranger spoke on private subnet: " priv-sub))
           (is (= :subnet-speak-denied (:error r)) (pr-str r))
           (is (= 0 (count (get-in (:state r) [:broadcasts]))))
-          (is (not (some #(= :forward-to-agents (:op %)) (:effects r))))
-          (is (not (some #(= :forward-to-validators (:op %)) (:effects r))))
+          (is (not (some #(= :agents (:to %)) (:effects r))))
+          (is (not (some #(= :validators (:to %)) (:effects r))))
           (is (= 1 (long (get-in (:state r) [:diagnostics :subnet-speak-denied] 0)))))))
 
     (testing "Positive control 1: stranger CAN still speak on public lobby bitecho.org/welcome-01"

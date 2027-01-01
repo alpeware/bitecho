@@ -866,7 +866,7 @@
                                                   :sent-ms now :deadline-ms (+ now tout)})
                         (bump-diag :sent)
                         (bump-diag (if (= route :http) :http-routed :wire-routed)))]
-            [st' [{:fx/type :fx/send :op :transmit-rpc :route (or route :wire) :gen cur-gen :req-id rid :rpc-op op}]])))
+            [st' [{:fx/type :fx/send :op :envelope :action :transmit-rpc :route (or route :wire) :gen cur-gen :req-id rid :rpc-op op}]])))
 
       :recv-res
       (let [raw-gen (:gen event)
@@ -882,21 +882,19 @@
           :else
           (let [entry (get-in st [:pending rid])]
             [(-> st (update :pending dissoc rid) (bump-diag :completed))
-             [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
+             [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
 
       :tick-timeout
       (let [now (long (or (:now-ms event) 0))
             expired (filter (fn [[_ v]] (>= now (long (:deadline-ms v)))) (:pending st))]
         (if (empty? expired)
           [st []]
-          (let [expired-ids (mapv first expired)]
-            [(-> (reduce (fn [s rid] (update s :pending dissoc rid)) st expired-ids)
-                 (bump-diag :timed-out (count expired-ids)))
-             (vec (mapcat (fn [[rid entry]]
-                            [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry)
-                              :gen (:gen entry) :res (make-rpc-res rid false {} :rpc-timeout)}
-                             (diag :rpc-timeout {:req-id rid :op (:op entry)})])
-                          expired))])))
+          [(-> (reduce (fn [s [rid _]] (update s :pending dissoc rid)) st expired) (bump-diag :timed-out (count expired)))
+           (vec (mapcat (fn [[rid entry]]
+                          [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
+                            :gen (:gen entry) :res (make-rpc-res rid false {} :rpc-timeout)}
+                           (diag :rpc-timeout {:req-id rid :op (:op entry)})])
+                        expired))]))
 
       :transport-reset
       (let [reason (or (:reason event) :transport-reset)
@@ -904,7 +902,7 @@
             next-gen (inc cur-gen)]
         [(-> st (assoc :generation next-gen :pending {}) (bump-diag :reset-failed (count pending-entries)))
          (vec (mapcat (fn [[rid entry]]
-                        [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry)
+                        [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
                           :gen cur-gen :res (make-rpc-res rid false {} reason)}
                          (diag :rpc-transport-reset {:req-id rid :op (:op entry) :old-gen cur-gen :new-gen next-gen})])
                       pending-entries))])

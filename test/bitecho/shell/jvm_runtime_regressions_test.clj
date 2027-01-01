@@ -1396,7 +1396,7 @@
                                (:requests res))
                        ;; H1 end-to-end proof: real relay/reduce-relay accepts the signed envelope & emits :forward-to-validators
                        (true? (:ok? relay-res))
-                       (boolean (some #(= :forward-to-validators (:op %)) (:effects relay-res)))
+                       (boolean (some #(= :validators (:to %)) (:effects relay-res)))
                        (false? (:ok? empty-res))
                        (= :faucet-validator-forward-unconfigured (get-in empty-res [:diagnose :reason]))
                        (false? (:ok? no-signer-res))

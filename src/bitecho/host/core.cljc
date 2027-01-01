@@ -464,7 +464,10 @@
 ;; =============================================================================
 
 (defn- host-audit-fx [audit-res]
-  {:fx/type :fx/emit :op :audit-record :record (:record audit-res)})
+  {:fx/type :fx/emit :op :event :kind :audit-record :record (:record audit-res)})
+
+(defn- host-fx [op action extra]
+  (assoc extra :fx/type :fx/host :op op :action action))
 
 (defn init-host-state
   "Initializes single-authority generation-tagged host lifecycle state (`Rule 4`)."
@@ -516,17 +519,14 @@
               st' (assoc host-state
                          :pre-update-rootfs-snapshot snap-id
                          :active-rootfs-snapshot snap-id)]
-          [st' [{:fx/type :fx/host :op :create-btrfs-snapshot
-                 :subvolume "@rootfs"
-                 :snapshot-id snap-id
-                 :state-subvolume (:state-subvolume host-state)}]])
+          [st' [{:fx/type :fx/host :op :snapshot-fs :action :create-btrfs-snapshot
+                 :subvolume "@rootfs" :snapshot-id snap-id :state-subvolume (:state-subvolume host-state)}]])
 
         :apply-host-update
         (let [st' (assoc host-state
                          :phase :updating
                          :pending-packages-cid (:target-packages-cid event))]
-          [st' [{:fx/type :fx/host :op :apply-binpkgs
-                 :packages-cid (:target-packages-cid event)}]])
+          [st' [(host-fx :spawn :apply-binpkgs {:packages-cid (:target-packages-cid event)})]])
 
         (:gate-failed :host-update-failed)
         (let [snap-id (:pre-update-rootfs-snapshot host-state)
@@ -550,9 +550,7 @@
                       (dissoc :pending-packages-cid)
                       (update :generation inc)
                       (fx/record-diag :host-update-rolled-back))]
-          [st' [{:fx/type :fx/host :op :restore-rootfs-snapshot
-                 :snapshot-id snap-id
-                 :rollback-state-subvolume? false}
+          [st' [(host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
                 diag
                 (host-audit-fx audit-res)]])
 
@@ -579,9 +577,7 @@
                              :last-error reason)
                       (update :generation inc)
                       (fx/record-diag :stage3-pivot-aborted-rollback))]
-          [st' [{:fx/type :fx/host :op :restore-pre-migration-snapshot
-                 :snapshot-id snap-id
-                 :rollback-state-subvolume? false}
+          [st' [(host-fx :snapshot-fs :restore-pre-migration-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
                 diag
                 (host-audit-fx audit-res)]])
 
@@ -637,9 +633,7 @@
                          :stage-gate-tripped? false
                          :phase :steady
                          :last-error nil)]
-          [st' [{:fx/type :fx/host :op :kexec-reboot
-                 :kernel-version kernel-version
-                 :downtime-ms dt}
+          [st' [(host-fx :kill :kexec-reboot {:kernel-version kernel-version :downtime-ms dt})
                 (host-audit-fx audit-res)]])
         (let [fails (inc (long (:kexec-consecutive-failures host-state 0)))
               tripped? (>= fails 2)
@@ -672,7 +666,7 @@
                       (fx/record-diag :kexec-fallback-cold-reboot)
                       (cond-> tripped?
                         (fx/record-diag :kexec-consecutive-failures-gate-tripped)))]
-          [st' (cond-> [{:fx/type :fx/host :op :cold-reboot :kernel-version kernel-version}
+          [st' (cond-> [(host-fx :kill :cold-reboot {:kernel-version kernel-version})
                         fallback-diag]
                  gate-diag (conj gate-diag)
                  true (conj (host-audit-fx audit-res)))])))))
@@ -784,12 +778,10 @@
                        :last-error cause)
                 (update :generation inc)
                 (fx/record-diag :unified-rollout-combined-rollback))
-        effs (cond-> [{:fx/type :fx/host :op :revert-config-pointer :pointer (:pointer lkg)}
-                      {:fx/type :fx/host :op :restore-rootfs-snapshot
-                       :snapshot-id snap-id
-                       :rollback-state-subvolume? false}]
+        effs (cond-> [(host-fx :spawn :revert-config-pointer {:pointer (:pointer lkg)})
+                      (host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})]
                restore-node-bundle?
-               (conj {:fx/type :fx/host :op :restore-lkg-node-bundle :code-cid (:code-cid lkg)})
+               (conj (host-fx :activate-bundle :restore-lkg-node-bundle {:code-cid (:code-cid lkg)}))
                true
                (conj diag (host-audit-fx audit-res)))]
     [st' effs]))
@@ -848,13 +840,10 @@
                              :phase :applying-host
                              :last-known-good lkg
                              :pending-rollout pending)]
-              [st' [{:fx/type :fx/host :op :take-rootfs-snapshot
-                     :subvolume "@rootfs"
-                     :snapshot-id snap-id
-                     :state-subvolume (:state-subvolume watcher-state)}
-                    {:fx/type :fx/host :op :apply-host-binpkgs
-                     :host-target (:host-target v)
-                     :binhost-channel (binhost-channel-path (:arch watcher-state))}]])))
+              [st' [(host-fx :snapshot-fs :take-rootfs-snapshot
+                             {:subvolume "@rootfs" :snapshot-id snap-id :state-subvolume (:state-subvolume watcher-state)})
+                    (host-fx :spawn :apply-host-binpkgs
+                             {:host-target (:host-target v) :binhost-channel (binhost-channel-path (:arch watcher-state))})]])))
 
         :host-layer-applied
         (let [pending (:pending-rollout watcher-state)
@@ -866,13 +855,10 @@
                   st' (assoc watcher-state
                              :phase :applying-node
                              :current-host-target (:host-target pending))]
-              [st' [{:fx/type :fx/host :op :swap-full-node-bundle
-                     :code-cid (:code-cid pending)}
+              [st' [(host-fx :activate-bundle :swap-full-node-bundle {:code-cid (:code-cid pending)})
                     (if reboot?
-                      {:fx/type :fx/host :op :kexec-reboot
-                       :kernel-version (get-in pending [:host-target :kernel-version])}
-                      {:fx/type :fx/host :op :exit-75-respawn
-                       :node-id (:node-id watcher-state)})]])
+                      (host-fx :kill :kexec-reboot {:kernel-version (get-in pending [:host-target :kernel-version])})
+                      (host-fx :kill :exit-75-respawn {:node-id (:node-id watcher-state)}))]])
             (execute-combined-rollback
              watcher-state
              ep

@@ -177,7 +177,7 @@
       defer?
       (assoc cmd
              :sender pub
-             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                              :sender pub
                              :signing-payload {:type frame-type :message-id message-id}
                              :signature-field :signature})
@@ -5603,9 +5603,9 @@
       (cond
         (some? ft) cmd
         (= :diagnose t) (assoc cmd :fx/type :fx/diagnose :code (or (:code cmd) (:reason cmd) :chain-diagnostic))
-        (and (keyword? t) (string/starts-with? (name t) "send-")) (assoc (dissoc cmd :type) :fx/type :fx/send :op t)
-        (= :app-event t) (assoc (dissoc cmd :type) :fx/type :fx/emit :channel :app :op :app-event)
-        (= :submit-transcript t) (assoc (dissoc cmd :type) :fx/type :fx/exec :op :submit-transcript)
+        (and (keyword? t) (string/starts-with? (name t) "send-")) (assoc (dissoc cmd :type) :fx/type :fx/send :op :envelope :action t)
+        (= :app-event t) (assoc (dissoc cmd :type) :fx/type :fx/emit :channel :app :op :event :kind :app-event)
+        (= :submit-transcript t) (assoc (dissoc cmd :type) :fx/type :fx/emit :op :event :topic :stdout :kind :submit-transcript)
         :else cmd))))
 
 (def mount-chain

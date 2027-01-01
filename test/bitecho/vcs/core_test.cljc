@@ -236,7 +236,7 @@
                                   (and (= (:record-table state) (:record-table s')) (= :fx/diagnose (:fx/type (first fx))))
                                   true))]
               {:state s' :log (conj log ev) :ok? (and ok? step-ok?) :step-n (inc step-n)
-               :last-receipt (if (and (= cmd :valid-advance) (= :accept-pointer-move (:op (first fx)))) (:receipt ev) last-receipt)}))
+               :last-receipt (if (and (= cmd :valid-advance) (= :accept-pointer-move (:kind (first fx)))) (:receipt ev) last-receipt)}))
           {:state init-s :log [] :ok? true :step-n 1 :last-receipt nil}
           cmds)]
      (and ok? (= state (reduce (fn [st ev] (first (circle/gate-step st ev))) init-s log))))))
@@ -340,13 +340,13 @@
       (is (= :invalid-generation (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation "bad" :pointer-path "a" :seq 1}))))))
       (is (= :invalid-pointer-seq (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation 1 :pointer-path "a" :seq "bad" :target-cid c1}))))))
       (is (= :invalid-gate-config (:code (first (second (circle/gate-step s1 {:type :gate/apply-config-update :generation 1 :config (assoc genesis-cfg :config-seq "bad")}))))))
-      (is (= :accept-pointer-move (:op (first fx2))))
+      (is (= :accept-pointer-move (:kind (first fx2))))
       (is (= c1 (:target (record/resolve-record (:record-table s2) "vcs/gate" main-path))))
       (is (= [:accept-rollback-move lkg-anchor 1 :rollback-cap-exceeded :stale-pointer-seq]
-             [(:op (first fx3)) (:target (record/resolve-record (:record-table s3) "vcs/gate" main-path)) (:consecutive-unratified-rollbacks s3) (:code (first fx4)) (:code (first fx5))]))
+             [(:kind (first fx3)) (:target (record/resolve-record (:record-table s3) "vcs/gate" main-path)) (:consecutive-unratified-rollbacks s3) (:code (first fx4)) (:code (first fx5))]))
       (is (= [:accept-pointer-move 1 (:ratified-targets s3) :rollback-cap-exceeded :unratified-rollback-target]
-             [(:op (first fx-ung)) (:consecutive-unratified-rollbacks s-ung) (:ratified-targets s-ung) (:code (first fx-cap)) (:code (first fx-ung-rb))]))
-      (is (= :accept-config-update (:op (first fx-rot))))
+             [(:kind (first fx-ung)) (:consecutive-unratified-rollbacks s-ung) (:ratified-targets s-ung) (:code (first fx-cap)) (:code (first fx-ung-rb))]))
+      (is (= :accept-config-update (:kind (first fx-rot))))
       (is (contains? (:revoked-signers s-rot) (:pk revoked-seat)))
       (is (= [:stage2-target-cid-mismatch :revoked-signer-reactivation-rejected :invalid-gate-config :insufficient-w4ms-quorum]
              (mapv #(:code (first %)) [fx-forged fx-react fx-tiny fx-rev-sig])))
@@ -457,7 +457,7 @@
       (is (some #(= ["commit-1" :vcs/tree-cid tcid 100] %) (:datoms d-commit)))
       (is (= :vcs-invalid-lifecycle-entity (:error (vcs-checkout/project-vcs-lifecycle-datoms {:entity/type :entity/unknown :entity/id "x" :tx 1}))))
       (is (true? (hub-common/fx-reply r-chk "ok")))
-      (is (some #(= :vcs-materialize-checkout (:op %)) (:effects r-chk)))
+      (is (some #(= :vcs-materialize-checkout (:action %)) (:effects r-chk)))
       (is (true? (hub-common/fx-reply r-git "ok")))
       (is (str/includes? (hub-common/fx-reply r-git "stream") "README.md"))
       (is (= "vcs-unknown-subcommand" (hub-common/fx-reply (hub-dispatch/handle-command st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid-hub]) priv-bytes "bitecho.org/dev") "error")))

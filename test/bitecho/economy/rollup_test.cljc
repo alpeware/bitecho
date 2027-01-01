@@ -475,7 +475,7 @@
       (is (= 1 (count (get-in (first fx-list) [:payload :pointers]))))
       (is (some #(= :remote-pointer-equivocation (:code %)) fx-eq))
       (is (= (get-in s-eq [:diagnostics :dropped]) (reduce + 0 (vals (get-in s-eq [:diagnostics :causes])))))
-      (is (= [:fx/cas :get-chunk] [(:fx/type (first fx-missing)) (:op (first fx-missing))]))
+      (is (= [:fx/cas :get] [(:fx/type (first fx-missing)) (:op (first fx-missing))]))
       (is (= [:fx/cas other-cid] [(:fx/type (first fx-mismatch)) (:cid (first fx-mismatch))]))
       (is (some #(= :fx/stream (:fx/type %)) fx-o1))
       (is (= 296 (:padded-wire-bytes (first fx-s))))

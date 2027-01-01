@@ -421,7 +421,7 @@
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/htlc] (:ledger res))
          [{:fx/type :fx/emit
-           :op :emit-event
+           :op :event
            :event (assoc (ok-ev-fn event res) :type ok-ev-type)}]]
         [state [{:fx/type :fx/diagnose
                  :code (:error res)

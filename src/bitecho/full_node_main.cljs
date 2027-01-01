@@ -607,7 +607,7 @@
                     (complete-queue! {:ok? false :error :blob-fs-async-write-failed :detail msg})))))))
 
 (def ^:private cold-blob-write-handlers
-  {:write-cold-blob #(run-cold-blob-write-io! (:item %))
+  {:put #(run-cold-blob-write-io! (:item %))
    :diagnose (fn [eff]
                (when (= :cold-blob-write-queue-full (:reason eff))
                  (inc-diag! :cold-blob-write-queue-full))
@@ -1162,7 +1162,7 @@
        (inc-diag! :peer-artifact-replicate-perm-rejected))
      (apply-shell-event! (:shell-atom rt) (assoc eff :fx/type :fx/diagnose)))
 
-   :dispatch-peer-replication
+   :envelope
    (fn [{:keys [peer req-id item]}]
      (let [{:keys [peer-info endpoint headers payload-buf]} item]
        (post-to-peer!
@@ -1222,36 +1222,38 @@
     (when-not (:skip-disk-write? event)
       (doseq [b (vals (into {}
                             (map (juxt #(schema/normalize-cid (:blob/cid %)) identity))
-                            (cond-> (keep #(when (= :eager-push-blob (:op %)) (:blob %)) (:effects res))
+                            (cond-> (keep #(when (= :eager-push-blob (:action %)) (:blob %)) (:effects res))
                               (and (:applied? res) (= :put-blob (:type event)) (:blob event))
                               (conj (:blob event)))))]
         (write-disk-blob! (:state-dir rt) b (:shell-atom rt) {:verified-cid? true})))
-    (kernel-exec/exec-effects!
-     (:effects res)
-     {:diagnose #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))
-      :eager-push-blob
-      (fn [eff]
-        (let [b (:blob eff)]
-          (when-not (:from-peer? event)
-            (replicate-artifact-to-peers! rt :blob (u8->buf (:blob/bytes b))
-                                          {"Content-Type" (or (:blob/media-type b) "application/octet-stream")
-                                           "X-Bitecho-Blob-Cid" (:blob/cid b)}))))
-      :replicate-pointer
-      (fn [eff]
-        (let [ptr (:pointer eff)]
-          (save-pointers-snapshot! (:state-dir rt) (subnet-st rt) (:shell-atom rt) {:subnet-atom (:subnet-atom rt)})
-          (when (:tls-ctx-atom rt)
-            (server-shared/maybe-hot-reload-tls!
-             rt ptr
-             {:load-cert-key! load-tls-cert-key-from-disk-or-subnet!
-              :apply-cert-key! (fn [cert-pem key-pem]
-                                 (reset! (:tls-ctx-atom rt) (.createSecureContext node-tls #js {:cert cert-pem :key key-pem}))
-                                 (reset! (:tls-pem-atom rt) {:cert-pem cert-pem :key-pem key-pem}))
-              :on-error! #(apply-shell-event! (:shell-atom rt) (fx/typed-diag-fx :tls-hot-reload-failed {:detail (.-message %)}))}))
-          (when-not (:from-peer? event)
-            (replicate-artifact-to-peers! rt :pointer (.from js/Buffer (pr-str ptr) "utf8") {"Content-Type" "application/edn"}))))
-      :policy-updated
-      (fn [_] (save-pointers-snapshot! (:state-dir rt) (subnet-st rt) (:shell-atom rt) {:force? true :subnet-atom (:subnet-atom rt)}))})
+    (let [sh! #(apply-shell-event! (:shell-atom rt) %)
+          save-ptrs! #(save-pointers-snapshot! (:state-dir rt) (subnet-st rt) (:shell-atom rt) (assoc % :subnet-atom (:subnet-atom rt)))]
+      (kernel-exec/exec-effects!
+       (:effects res)
+       {:diagnose #(sh! (assoc % :fx/type :fx/diagnose))
+        :envelope
+        (fn [{:keys [action blob pointer]}]
+          (case action
+            :eager-push-blob
+            (when-not (:from-peer? event)
+              (replicate-artifact-to-peers! rt :blob (u8->buf (:blob/bytes blob))
+                                            {"Content-Type" (or (:blob/media-type blob) "application/octet-stream")
+                                             "X-Bitecho-Blob-Cid" (:blob/cid blob)}))
+            :replicate-pointer
+            (when pointer
+              (save-ptrs! {})
+              (when (:tls-ctx-atom rt)
+                (server-shared/maybe-hot-reload-tls!
+                 rt pointer
+                 {:load-cert-key! load-tls-cert-key-from-disk-or-subnet!
+                  :apply-cert-key! (fn [cert-pem key-pem]
+                                     (reset! (:tls-ctx-atom rt) (.createSecureContext node-tls #js {:cert cert-pem :key key-pem}))
+                                     (reset! (:tls-pem-atom rt) {:cert-pem cert-pem :key-pem key-pem}))
+                  :on-error! #(sh! (fx/typed-diag-fx :tls-hot-reload-failed {:detail (.-message %)}))}))
+              (when-not (:from-peer? event)
+                (replicate-artifact-to-peers! rt :pointer (.from js/Buffer (pr-str pointer) "utf8") {"Content-Type" "application/edn"})))
+            nil))
+        :event (fn [_] (save-ptrs! {:force? true}))}))
     res))
 
 ;; =============================================================================
@@ -1615,19 +1617,16 @@
         hyst (status-core/evaluate-attribution-gap-hysteresis
               (boolean (:attr-gap-hysteresis-high? @runtime-metrics-atom)) (:unattributed-ab-pct mem-acct))
         _ (step-rtm! {:type :set-attr-gap-hysteresis :high? (:high? hyst)})
-        _ (when (:emit-diag? hyst)
-            (doseq [eff (:effects mem-acct)]
-              (log-diagnostic! eff)))
-        _ (doseq [ms (:missing-sources mem-acct)]
-            (record-missing! ms))
+        _ (when (:emit-diag? hyst) (run! log-diagnostic! (:effects mem-acct)))
+        _ (run! record-missing! (:missing-sources mem-acct))
         all-missing (vec (distinct (array-seq missing-sources)))
         telem-missing-cnt (schema/long0 (when-let [sra (:state-root-atom rt)]
                                           (a-get sra :shell/telemetry :diagnostics :telemetry-source-missing)) (count all-missing))
         cfg (:config rt)
-        live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))] @sa)
+        live-st (some-> (or (:state-atom vnode) (:state-atom rt)) deref)
         val-keys (or (:validator-keys cfg)
                      (get-in cfg [:validator :validator-keys])
-                     (when-let [sa (get-in rt [:validator-node :state-atom])] (:validator-keys @sa)))]
+                     (:validator-keys (some-> rt :validator-node :state-atom deref)))]
     (server-shared/build-full-node-statusz-payload
      {:runtime "nodejs"
       :version config/version
@@ -2291,7 +2290,7 @@
                    :send-node! api/send!
                    :record-sent! (fn [a pk _ mid] (apply-mesh-conn-event! a pk {:type :record-sent-msg :msg-id mid}))
                    :on-send-failed! (fn [a pk err] (apply-mesh-conn-event! a pk {:type :send-failed :error err}))}))]
-      (kernel-exec/exec-effects! [eff] {:forward-to-agents fwd!} {:default-handler fwd!}))))
+      (kernel-exec/exec-effects! [eff] {:envelope fwd!} {:default-handler fwd!}))))
 
 (defn- forward-relay-to-validator-mesh!
   ([rt eff]
@@ -3338,22 +3337,20 @@
                         (kernel-exec/exec-effects!
                          (:effects cap-res)
                          {:diagnose #(apply-shell-event! shell-atom {:type :drop :reason (:reason %) :detail (str (:evicted-pair-id %))})
-                          :force-destroy-pair #(when-let [f (get-in @runtime-metrics-atom [:passthrough-registry :active-pairs (:pair-id %)])] (f))})))
+                          :close #(when-let [f (get-in @runtime-metrics-atom [:passthrough-registry :active-pairs (:pair-id %)])] (f))})))
                     (when (= next-phase :closed) (cleanup-pair!))
                     (kernel-exec/exec-effects!
                      effs
-                     {:clear-drain-timeout (fn [_] (clear-timer!))
-                      :cancel-drain-timeout (fn [_] (clear-timer!))
-                      :end-socket
+                     {:cancel (fn [_] (clear-timer!))
+                      :close
                       #(let [^js s (sock-for (:side %))]
-                         (when (and s (not (.-destroyed s)) (not (.-writableEnded s)))
-                           (try (.end s) (catch :default e (diag-cleanup-err! "end-socket" e)))))
-                      :destroy-socket
-                      #(let [^js s (sock-for (:side %))]
-                         (when (and s (not (.-destroyed s)))
-                           (try (.removeAllListeners s "drain") (catch :default e (diag-cleanup-err! "rm-drain-destroy" e)))
-                           (try (.destroy s) (catch :default e (diag-cleanup-err! "destroy-socket" e)))))
-                      :schedule-drain-timeout
+                         (case (:mode %)
+                           :end (when (and s (not (.-destroyed s)) (not (.-writableEnded s)))
+                                  (try (.end s) (catch :default e (diag-cleanup-err! "end-socket" e))))
+                           (when (and s (not (.-destroyed s)))
+                             (try (.removeAllListeners s "drain") (catch :default e (diag-cleanup-err! "rm-drain-destroy" e)))
+                             (try (.destroy s) (catch :default e (diag-cleanup-err! "destroy-socket" e))))))
+                      :set
                       (fn [{:keys [side timeout-ms]}]
                         (clear-timer!)
                         (let [ms (schema/long0 timeout-ms core-infra/default-passthrough-drain-timeout-ms)
@@ -4052,9 +4049,7 @@
           evt (core-mesh/command->network-event cmd (:pubkey-hex identity))
           frozen (fressian/encode-wire evt)]
       (server-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!)
-      (when (and (or (= (:op cmd) :send-gossip)
-                     (= (:type cmd) :send-gossip)
-                     (= (:type evt) :receive-gossip))
+      (when (and (or (= (:action cmd) :send-gossip) (= (:type evt) :receive-gossip))
                  agent-conns)
         (forward-gossip-to-agents! agent-conns frozen nil)))
     (catch :default e
@@ -4084,13 +4079,14 @@
                         {:ok? false :error :sc4-vote-barrier-missing}))
                   {:ok? true})))
             handlers
-            {:fx/emit (fn [_] nil)
+            {:fx/emit (constantly nil)
              :fx/send #(send-net-out-cmd! ctx %)
              :fx/diagnose (fn [eff]
                             (when (= :validator-event-error (:code eff)) (step-rtm! {:type :validator-event-error}))
                             (log-diagnostic! eff))
-             [:fx/exec :submit-transcript]
-             #(hash-map :follow-up-events [(assoc (dissoc % :fx/type :op) :type :submit-transcript)])}]
+             [:fx/emit :event]
+             #(when (= :submit-transcript (:kind %))
+                {:follow-up-events [(assoc (dissoc % :fx/type :op :topic :kind) :type :submit-transcript)]})}]
         (kernel-exec/step-and-exec!
          ka #(kernel/step-validator-root %1 %2 step-opts) event handlers
          {:max-depth 256
@@ -4859,7 +4855,7 @@
                                          (and (nil? err) (try (true? (aget (js/JSON.parse (str stdout)) "ok")) (catch :default _ false))))
                           :on-trust-fail! #(do (inc-diag! %) (log-diag! % :node-id nid :preserve_active true :preserve_lkg true))
                           :on-applied! (fn [cid]
-                                         (log-diagnostic! {:fx/type :fx/emit :op :auto-update-applied :node-id nid :cid cid :restarting true})
+                                         (log-diagnostic! {:fx/type :fx/emit :op :event :kind :auto-update-applied :node-id nid :cid cid :restarting true})
                                          (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
                           :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))})})))))
 
@@ -4968,7 +4964,7 @@
                (when (seq open-peers)
                  (let [nonce (str "ls-" (.now js/Date) "-" (:generation @ledger-sync-atom))
                        effs (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
-                       start-eff (first (filter #(= :send-ledger-sync-request (:op %)) effs))]
+                       start-eff (first (filter #(= :ledger-sync (:call-op %)) effs))]
                    (when start-eff
                      (let [gen (:generation start-eff)
                            req-bytes (server-shared/encode-peer-mesh-frame
@@ -4981,7 +4977,7 @@
                         (fn []
                           (kernel-exec/exec-effects!
                            (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))
-                           {:reconcile-ledger
+                           {:event
                             #(kernel-exec/exec-effects!
                               (kernel-exec/swap-transition! state-atom (fn [s] (sm/reconcile-quorum-ledger-sync s (:responses %) (:nonce %))))
                               {:fx/diagnose log-diagnostic!})

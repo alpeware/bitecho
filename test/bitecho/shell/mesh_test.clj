@@ -1084,7 +1084,7 @@
                                                   (some? (:node event))
                                                   (not= (:node event) (:node conn)))
                             stale? (or stale-gen? superseded-node?)
-                            newly-closed (keep (fn [eff] (when (= :close-node (:op eff)) (:node eff))) effects)
+                            newly-closed (keep (fn [eff] (when (= :close (:op eff)) (:node eff))) effects)
                             new-closed (into closed-nodes newly-closed)
                             new-installed (if (and (not stale?)
                                                    (#{:dial-started :accept-started} evt-type)
@@ -1106,7 +1106,7 @@
                                         (= (:last-rx-at conn) (:last-rx-at new-conn))
                                         (= (:ignored-stale new-conn) (inc (:ignored-stale conn 0)))
                                         (= :fx/diagnose (:fx/type (first effects)))
-                                        (= :ignore-stale (:op (first effects)))
+                                        (= :ignore-stale (:code (first effects)))
                                         (= (:generation (first effects))
                                            (or (:generation event) (:generation conn 0))))
                                    true)
@@ -1161,7 +1161,7 @@
                       rebound-res (core-mesh/rebind-agent-conn-sender @conns-atom anon-key-2 sender-pk cid-num now2)
                       [new-conns-map effects] rebound-res
                       _ (doseq [eff effects]
-                          (when (= :close-node (:op eff))
+                          (when (= :close (:op eff))
                             (swap! closed-nodes conj (:node eff))))
                       _ (reset! conns-atom new-conns-map)
                       rebound2 (get @conns-atom sender-pk)]
@@ -1183,8 +1183,8 @@
                               (= true (:ok? after-stale-msg))
                               (= cid-num (:channel-id after-stale-msg))
                               (= 2 (:ignored-stale after-stale-msg))
-                              (= :ignore-stale (:op (first eff-close)))
-                              (= :ignore-stale (:op (first eff-msg)))))))))
+                              (= :ignore-stale (:code (first eff-close)))
+                              (= :ignore-stale (:code (first eff-msg)))))))))
 
 (deftest test-http-connz-endpoint
   (testing "GET /connz and GET /statusz return structured EDN diagnostics and counters for peers and agents"
@@ -1760,7 +1760,7 @@
                         (try
                           (async/>!! (ch-k node) ev)
                           (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
-                            (is (= :send-gossip (or (:op cmd) (:type cmd))))
+                            (is (= :send-gossip (or (:action cmd) (:op cmd) (:type cmd))))
                             (is (= [[:persist marker true]] (take 1 @events))))
                           (finally (mesh/stop-node node)))))))]
     (testing "R9: events-in (:tick) persists state BEFORE outbound command reaches :net-out"
@@ -2256,10 +2256,10 @@
           diags (atom [])
           ring (atom [])]
       (kernel-exec/exec-conn-effects!
-       [{:effect :close-node :node {:id :n1}}
-        {:effect :diagnose :reason :test-diag}
-        {:effect :ignore-stale :reason :stale-gen}
-        {:effect :unknown-noop}]
+       [{:fx/type :fx/stream :op :close :node {:id :n1}}
+        {:fx/type :fx/diagnose :reason :test-diag}
+        {:fx/type :fx/diagnose :code :ignore-stale :reason :stale-gen}
+        {:fx/type :fx/unknown :op :unknown-noop}]
        {:close-node! #(swap! closed conj %)
         :on-diagnose! #(swap! diags conj %)
         :diagnostics-atom ring})
@@ -3891,7 +3891,7 @@
                                                        :now-ms (+ t0 (* idx 100))})]
                                   {:state st'
                                    :actions (conj actions (:action dec))
-                                   :records (into records (filter #(= :obs-record (:op %)) effs))}))
+                                   :records (into records (filter #(= :obs-record (:kind %)) effs))}))
                               {:state st-auth :actions [] :records []}
                               (range 6))
           ;; 3. While banned, authenticated peer traffic STILL passes (fail-open)
@@ -4002,7 +4002,7 @@
                                    {:type :pointer-seen
                                     :pointer ptr
                                     :epoch 100})
-                      fetch-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs1))
+                      fetch-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs1))
           ;; Blob fetched
                       [st2 effs2] (app-release/reduce-light-update-tick
                                    st1
@@ -4035,7 +4035,7 @@
                              (and (= :watching (:phase st3))
                                   (= v-cur (:current-version st3))
                                   (= cur-cid (:current-cid st3))
-                                  (some #(= :restore-lkg-light-bundle (:op %)) effs3)))))))))
+                                  (some #(= :restore-lkg-light-bundle (:action %)) effs3)))))))))
 
 (deftest s-d38-1-instrumentation-transparency-and-budget-test
   (testing "S-D38-1 (P-OBS-1): Step instrumentation is transparent, pure, never throws into step, and enforces byte/record caps"
@@ -4171,7 +4171,7 @@
                                            :now-ms (+ 1000 (* i 50))})]
                       {:state st'
                        :actions (conj actions (:action dec))
-                       :obs-count (+ obs-count (count (filter #(= :obs-record (:op %)) effs)))}))
+                       :obs-count (+ obs-count (count (filter #(= :obs-record (:kind %)) effs)))}))
                   {:state st0 :actions [] :obs-count 0}
                   (range 20))
           ;; Legitimate validator traffic unaffected
@@ -4344,14 +4344,14 @@
           st-pin0 (app-release/init-light-updater-state (assoc base-opts :pinned-version "0.23.15"))
           [st-pin1 effs-pin1] (app-release/reduce-light-update-tick st-pin0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})]
       ;; Proxy propagated
-      (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:op %)) effs1)))))
+      (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:action %)) effs1)))))
       ;; Happy path transitions
       (is (= "0.23.16" (:current-version st3)))
       (is (= v16-cid (:current-cid st3)))
-      (is (some #(= :stage-light-bundle (:op %)) effs2))
-      (is (some #(= :obs-record (:op %)) effs1))
-      (is (some #(= :obs-record (:op %)) effs2))
-      (is (some #(= :obs-record (:op %)) effs3))
+      (is (some #(= :stage-bundle (:op %)) effs2))
+      (is (some #(= :obs-record (:kind %)) effs1))
+      (is (some #(= :obs-record (:kind %)) effs2))
+      (is (some #(= :obs-record (:kind %)) effs3))
       ;; CID mismatch refused
       (is (= "0.23.15" (:current-version st-bad)))
       (is (some #(= :light-update-hash-mismatch (:reason %)) effs-bad))
@@ -4359,12 +4359,12 @@
       (is (= :watching (:phase st-rb)))
       (is (= "0.23.15" (:current-version st-rb)))
       (is (= v15-cid (:current-cid st-rb)))
-      (is (some #(= :restore-lkg-light-bundle (:op %)) effs-rb))
+      (is (some #(= :restore-lkg-light-bundle (:action %)) effs-rb))
       ;; Pinned node stays put
       (is (= "0.23.15" (:current-version st-pin1)))
       (is (= :watching (:phase st-pin1)))
-      (is (not (some #(= :fetch-bundle-blob (:op %)) effs-pin1)))
-      (is (some #(= :obs-record (:op %)) effs-pin1)))))
+      (is (not (some #(= :fetch-bundle-blob (:action %)) effs-pin1)))
+      (is (some #(= :obs-record (:kind %)) effs-pin1)))))
 
 (defn- make-streamlet-committee
   [prefix n]
@@ -4720,7 +4720,7 @@
                               cmds)
                       start-cnt (count (filter #(= :start (:type %)) cmds))]
                   (and (= start-cnt (:generation state))
-                       (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-node :emit} (:op %))) effects)))))
+                       (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close :event} (:op %))) effects)))))
 
 (defspec ^{:doc "Verifies BIP-041 pre-cutover DNS parity diff and seq+1 revert-pointer freshness gate."}
   prop-bip041-parity-diff-and-revert-renewal 30
@@ -5605,7 +5605,7 @@
           (= old-cfg (:final-cluster-config-hash sim-res))
           (every? #(= old-code (:active-code-cid %)) (vals (:final-nodes sim-res)))
           (every? #(= old-cfg (:active-config-hash %)) (vals (:final-nodes sim-res)))
-          (some #(= :regression-seed-capture (:op %)) (:effects sim-res))))))
+          (some #(= :regression-seed-capture (:kind %)) (:effects sim-res))))))
 
 (defspec ^{:doc "BIP-009 Prop 6 (P-DEPLOY-5, P-DEPLOY-8): Every deployment transition appends a signed hash-chained audit record, and reconstruct-cluster-history-from-audit-trail reconstructs exact node state at any query epoch."}
   prop-every-deploy-step-emits-audit-record 50
@@ -5749,7 +5749,7 @@
                    {:seed 20261119
                     :fault-schedule {:fault-type :byzantine-wrong-code-hash
                                      :stage :canary}})
-          reg-eff (first (filter #(= :regression-seed-capture (:op %)) (:effects sim-res)))]
+          reg-eff (first (filter #(= :regression-seed-capture (:kind %)) (:effects sim-res)))]
       (is (true? (:halted? sim-res)))
       (is (true? (:rolled-back? sim-res)))
       (is (true? (:quorum-preserved? sim-res)))
@@ -5827,7 +5827,7 @@
                                (async/>!! (:events-in node) {:type :tick})
                                (let [[c _] (async/alts!! [(:net-out node) (async/timeout 3000)])
                                      f (io/file dir (snap/snapshot-filename nid ep))]
-                                 (and (= :send-vote (or (:op c) (:type c)))
+                                 (and (= :send-vote (or (:action c) (:op c) (:type c)))
                                       (.exists f) (pos? (.length f))
                                       (= ep (:last-executed-finalized-epoch (mesh/load-latest-epoch-snapshot sdir nid)))
                                       (every? (:voted-epochs (jvm-shell/load-durable-state vfile)) want-vf))))]
@@ -5872,7 +5872,7 @@
                           (and (some? runtime) (satisfies? fx/IShell jvm-shell) (identical? (:state-atom node) (:state-atom runtime))
                                (do (async/>!! (:events-in node) {:type :tick})
                                    (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 3000)])]
-                                     (and (= :send-vote (or (:op cmd) (:type cmd)))
+                                     (and (= :send-vote (or (:action cmd) (:op cmd) (:type cmd)))
                                           (contains? (:voted-epochs (jvm-shell/load-durable-state vfile)) ep1))))
                                (do (reset! phase :fail-ep2)
                                    (with-redefs [jvm-shell/write-atomic-fsync! (fn [_ _] (throw (ex-info "disk fail" {:code :enospc})))]

@@ -860,12 +860,12 @@
                       (let [bind-hex (when mldsa65-pk-sig (normalize-hex-id mldsa65-pk-sig))
                             env0 (cond-> (assoc base-env :mldsa65-pk raw-dsa-pk)
                                    bind-hex (assoc :mldsa65-pk-sig bind-hex))
-                            extras (cond-> [{:op :sign-mldsa65 :signature-field :mldsa65-sig :payload canon-bytes}]
+                            extras (cond-> [{:op :sign :alg :mldsa65 :mode :mldsa65 :signature-field :mldsa65-sig :payload canon-bytes}]
                                      (nil? bind-hex) (conj {:op :sign :signature-field :mldsa65-pk-sig
                                                             :signing-payload (pqc/mldsa65-pk-binding-bytes norm64 raw-dsa-pk)}))]
                         {:ok? true
                          :envelope (assoc env0
-                                          :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                          :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                                           :sender norm-sender :signature-field :signature
                                                           :envelope env0 :signing-payload (canonical-sig-tuple base-env)
                                                           :extra-signs extras})})
@@ -906,7 +906,7 @@
                     (= :defer-crypto privkey)
                     {:ok? true
                      :envelope (assoc base-env
-                                      :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                      :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                                       :sender norm-sender :signature-field :signature
                                                       :envelope base-env :signing-payload (canonical-sig-tuple base-env)})}
 

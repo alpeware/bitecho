@@ -356,7 +356,7 @@
                 :detail-window-start-ms cur-start
                 :detail-emitted-in-window (inc cur-emitted)
                 :next-obs-seq (inc obs-seq))
-         {:fx/type :fx/emit :op :obs-record :record rec}])
+         {:fx/type :fx/emit :op :event :kind :obs-record :record rec}])
       [(assoc st
               :detail-window-start-ms cur-start
               :detail-emitted-in-window cur-emitted)

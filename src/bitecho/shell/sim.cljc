@@ -57,11 +57,12 @@
   [sim-atom fx enqueue-events!]
   (case (:fx/type fx)
     (:fx/stream :fx/send) (swap! sim-atom update :sent-stream-frames conj fx)
+    :fx/http (driver/shell-http-request! sim-atom fx enqueue-events! 16)
     :fx/cas (driver/shell-cas-op! sim-atom fx)
     :fx/persist (sim-persist! sim-atom fx enqueue-events! (boolean (:barrier? fx)))
     :fx/crypto (driver/shell-crypto-op! sim-atom fx enqueue-events!)
     :fx/timer (swap! sim-atom update :timers conj fx)
-    (:fx/host :fx/exec) (driver/shell-host-control! sim-atom fx enqueue-events!)
+    :fx/host (driver/shell-host-control! sim-atom fx enqueue-events!)
     (:fx/emit :fx/diagnose) (swap! sim-atom update :telemetry conj fx)
     nil))
 

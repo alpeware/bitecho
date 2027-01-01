@@ -463,7 +463,7 @@
           :store st'
           :effects []})
        (let [pinned? (boolean (and entry (pos? (long (:pins entry 0)))))
-             eff (cond-> {:fx/type :fx/cas :op :fetch-blob
+             eff (cond-> {:fx/type :fx/cas :op :get :tier :cold
                           :cid norm-cid
                           :pinned? pinned?}
                    (:subnet opts) (assoc :subnet (:subnet opts)))

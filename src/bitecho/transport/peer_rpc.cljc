@@ -973,7 +973,7 @@
             [(-> st
                  (assoc-in [:policy :peers pk] grant)
                  (update :generation inc))
-             [{:fx/type :fx/emit :op :audit :event :peer-rpc-grant-updated :peer pk :tier (:sci-tier grant)}]]))
+             [{:fx/type :fx/emit :op :event :kind :audit :event :peer-rpc-grant-updated :peer pk :tier (:sci-tier grant)}]]))
 
         :revoke-peer
         (let [pk (normalize-pubkey (:peer event))]
@@ -982,7 +982,7 @@
             [(-> st
                  (update-in [:policy :peers] dissoc pk)
                  (update :generation inc))
-             [{:fx/type :fx/emit :op :audit :event :peer-rpc-grant-revoked :peer pk}]]))
+             [{:fx/type :fx/emit :op :event :kind :audit :event :peer-rpc-grant-revoked :peer pk}]]))
 
         :record-devops-response
         (let [now-ms (long (or (:now-ms event) 0))
@@ -1017,7 +1017,7 @@
               auth-res (authorize-peer-rpc (:policy st) event)
               mk-diag (fn [reason extra] (fx/typed-diag-fx reason (assoc extra :sender sender :req-id req-id)))
               mk-audit (fn [ok? err extra]
-                         {:fx/type :fx/emit :op :audit
+                         {:fx/type :fx/emit :op :event :kind :audit
                           :record (make-audit-record
                                    (merge {:sender sender :op (or (:op auth-res) norm-op) :tier (:sci-tier auth-res)
                                            :req-id req-id :ok? ok? :error err :now-ms now-ms
@@ -1086,7 +1086,7 @@
                             (mk-audit false :rpc-idempotency-payload-mismatch {:op norm-op})]]
                           [(bump-peer-diag st-dup :replayed)
                            [(mk-diag :devops-admin-idempotency-replay {:op norm-op :idempotency-key idem-key :duplicate? true})
-                            {:fx/type :fx/emit :op :return-cached-devops-response :req-id req-id :sender sender
+                            {:fx/type :fx/emit :op :reply :kind :return-cached-devops-response :req-id req-id :sender sender
                              :rpc-op norm-op :idempotency-key idem-key :cache-key cache-key
                              :duplicate? true :cached-response (:cached-response dup-res)}
                             (mk-audit true :devops-admin-idempotency-replay {:op norm-op})]]))
@@ -1118,7 +1118,7 @@
                                                               {:ts-ms now-ms :op norm-op :peer sender :req-id req-id
                                                                :idempotency-key idem-key :payload-sha256 payload-sha}))
                                (bump-peer-diag :allowed))
-                           [{:fx/type :fx/exec :op :execute-peer-rpc :req-id req-id :sender sender :rpc-op norm-op
+                           [{:fx/type :fx/emit :op :event :topic :stdout :kind :execute-peer-rpc :req-id req-id :sender sender :rpc-op norm-op
                              :sci-tier (:sci-tier auth-res) :bounds (:bounds auth-res)
                              :grant-source (:grant-source auth-res) :devops-plan plan
                              :idempotency-key idem-key :payload-sha256 payload-sha :cache-key cache-key}]]))))))
@@ -1136,7 +1136,7 @@
                        (assoc :seen-window (if (plugin-op? norm-op) seen-base (or (:window win-chk) seen-base))
                               :rate-bucket rb')
                        (bump-peer-diag :allowed))
-                   [{:fx/type :fx/exec :op :execute-peer-rpc :req-id req-id :sender sender
+                   [{:fx/type :fx/emit :op :event :topic :stdout :kind :execute-peer-rpc :req-id req-id :sender sender
                      :rpc-op (:op auth-res) :sci-tier (:sci-tier auth-res)
                      :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]])))))
 

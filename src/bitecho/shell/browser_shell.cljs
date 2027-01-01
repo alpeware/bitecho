@@ -172,16 +172,18 @@
         (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-stream-send-hook-failed (ex-message ex)))))
       (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
 
+    :fx/http (driver/shell-http-request! browser-atom fx enqueue-events! 6)
+
     :fx/cas
     (if-let [f (:on-cas @browser-atom)]
       (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex)) nil))
       (do
         (case (:op fx)
-          :put-chunk (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
-          :delete-chunk (swap! browser-atom
-                               #(-> %
-                                    (update :cas dissoc (:cid fx))
-                                    (update :cas-order (fn [ord] (vec (remove #{(:cid fx)} (or ord [])))))))
+          (:put :put-chunk) (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
+          (:delete :delete-chunk) (swap! browser-atom
+                                         #(-> %
+                                              (update :cas dissoc (:cid fx))
+                                              (update :cas-order (fn [ord] (vec (remove #{(:cid fx)} (or ord [])))))))
           (swap! browser-atom update :cas-ops schema/conj-bounded fx))
         nil))
 
@@ -194,7 +196,7 @@
         (try (f fx) (catch :default ex (record-diagnose! browser-atom :on-timer-hook-failed (ex-message ex)))))
       (swap! browser-atom update :timers schema/conj-bounded fx))
 
-    (:fx/host :fx/exec) (driver/shell-host-control! browser-atom fx enqueue-events!)
+    :fx/host (driver/shell-host-control! browser-atom fx enqueue-events!)
 
     (:fx/emit :fx/diagnose)
     (do

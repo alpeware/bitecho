@@ -102,7 +102,7 @@
                  stale-delta (gen/choose 1 10)]
                 (let [c0 (assoc (conn-core/init-conn-state) :generation cur-gen :phase :open :ok? true)
                       [c1 effs] (conn-core/transition-conn c0 {:type :on-close :generation (max 0 (- cur-gen stale-delta)) :error "old"})]
-                  (and (= :open (:phase c1)) (true? (:ok? c1)) (= 1 (:ignored-stale c1)) (= :ignore-stale (:op (first effs)))))))
+                  (and (= :open (:phase c1)) (true? (:ok? c1)) (= 1 (:ignored-stale c1)) (= :ignore-stale (:code (first effs)))))))
 
 (defspec ^{:doc "Caretaker monotonic attenuation and self stop."}
   prop-caretaker-monotonic-attenuation-and-self-stop 40
@@ -595,11 +595,12 @@
                                        :on-http-request (fn [req _] (swap! http-seen conj req))}))
                       step-fn (fn [st ev]
                                 (case (:op ev)
-                                  :send-http [st [{:fx/type :fx/send
-                                                   :op (if op-bulk? :fetch-bundle-blob :fetch-pointer)
+                                  :send-http [st [{:fx/type :fx/http
+                                                   :op :request
+                                                   :pool (if op-bulk? :bulk-replication :control)
                                                    :url "https://ns1.bitecho.org/test"}]]
                                   :save-async [(assoc-in st [:durable :epoch] ep)
-                                               [{:fx/type :fx/persist :op :save :barrier? false
+                                               [{:fx/type :fx/persist :op :async :barrier? false
                                                  :durable (assoc (:durable st) :epoch ep)}]]
                                   [st []]))
                       drv (driver/create-driver {:epoch 0} shell step-fn)

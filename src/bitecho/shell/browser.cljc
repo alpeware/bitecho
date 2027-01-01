@@ -1379,7 +1379,7 @@
            active (core-record/collect-state-pinned-cids st-snap (:external-pinned-cids opts))]
        (kernel-exec/exec-effects!
         cache-effects
-        {:cache-put
+        {:put
          (fn [eff]
            (let [cid (schema/normalize-cid64 (:cid eff))
                  blob (:blob eff)
@@ -1403,7 +1403,7 @@
          (reset! *browser-cache-index* (:cache-index ev-res))
          (kernel-exec/exec-effects!
           (:effects ev-res)
-          {:cache-delete #(delete-blob! (:cid %))
+          {:delete #(delete-blob! (:cid %))
            :diagnose #(record-browser-cache-diagnostic! (:reason %) node-atom %)}))
        ;; Bound live in-memory :blobs so RAM stays flat
        (when node-atom
@@ -2715,8 +2715,8 @@
         stale-drop #(vector (fx/record-diag st0 :ignored-stale)
                             [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation %)}])
         failover-fx (fn [pk s-id gen down-r diag-r extra]
-                      [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id s-id :generation gen}
-                       {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id s-id :reason down-r}
+                      [{:fx/type :fx/stream :op :close :target :p2p-peer :peer-pk pk :session-id s-id :generation gen}
+                       {:fx/type :fx/stream :op :close :mode :downgrade-to-mesh :peer-pk pk :session-id s-id :reason down-r}
                        (merge {:fx/type :fx/diagnose :reason diag-r :peer-pk pk :session-id s-id} extra)])]
     (case (:type event)
       :p2p-open

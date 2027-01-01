@@ -116,7 +116,8 @@
                                        (assoc env
                                               :crypto-effect
                                               (cond-> {:fx/type :fx/crypto
-                                                       :op :sign-envelope-v2
+                                                       :op :sign
+                                                       :mode :envelope-v2
                                                        :sender (if raw-bind? (:sender env) (:agent-pubkey env))
                                                        :event (if raw-bind? env (:event env))
                                                        :opts (select-keys opts [:net :net-uri :network-uri :subnet-id :epoch :to :allow-v0?])}
@@ -588,17 +589,11 @@
                                         (cond-> (assoc cmd-opts :genesis-cid gcid :scope eff-scope :generation eff-gen)
                                           (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)))
                               new-light (dissoc (kernel/light-state k1) :kernel)
-                              reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)
-                              crypto-fx (filter #(= :fx/crypto (:fx/type %)) kfx)]
-                          (if (some? reply)
+                              reply-fx (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:op %)) (= :reply (:channel %))) %) kfx)]
+                          (if (some? reply-fx)
                             (assoc
                              (hub-common/project-canonical-fx-extras
-                              (hub-common/fx-res
-                               new-light
-                               {:reply (:response reply)
-                                :envelopes (vec (or (:net-envelopes reply) []))
-                                :stdout (vec (or (:stdout-events reply) []))
-                                :extra (into (vec (or (:effects reply) [])) crypto-fx)})
+                              {:state new-light :effects kfx}
                               kfx)
                              :kernel k1)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)

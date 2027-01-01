@@ -902,7 +902,7 @@
               sctx-after (make-ctx inst1)
               [_ fx-after] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-2") sctx-after)]
           (is (and (:ok? init-res) (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations inst0))
-                   (some #(= :fx/exec (:fx/type %)) fx-before) (:applied? sub-rev-res) (= :revoked (:status sub-rev-res))
+                   (some #(= :fx/host (:fx/type %)) fx-before) (:applied? sub-rev-res) (= :revoked (:status sub-rev-res))
                    (contains? (get-in inst1 [:grant-revocations :revoked-ids]) gid)
                    (contains? (:revoked-dac-ids (subnet/pointer-verify-ctx inst1 (:pid holder) 1000)) gid)
                    (= 1 (get-in inst2 [:diagnostics :grant-revocation-ignored-stale]))

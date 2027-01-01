@@ -1420,7 +1420,7 @@
              updated (shell-mesh/record-ignored-stale-rpc! agent-conns [:anon 42] :query-chain-state 3)]
          (is (= 1 (:ignored-stale updated)))
          (is (= 1 (get-in @agent-conns [[:anon 42] :ignored-stale])))
-         (is (= :ignore-stale (get-in @agent-conns [[:anon 42] :last-diagnostic :op])))
+         (is (= :ignore-stale (get-in @agent-conns [[:anon 42] :last-diagnostic :code])))
          (is (= :stale-agent-rpc (get-in @agent-conns [[:anon 42] :last-diagnostic :reason])))))))
 
 ;; =============================================================================

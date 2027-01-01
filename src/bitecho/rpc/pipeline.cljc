@@ -577,7 +577,7 @@
 
 (defn- wal-fx
   [lease-id rec]
-  {:fx/type :fx/persist :op :wal-append-fsync :lease-id lease-id :record rec})
+  {:fx/type :fx/persist :op :barrier :kind :wal :lease-id lease-id :record rec})
 
 (defn- release-wal-fx
   [lease-id reason now-ms]
@@ -1118,7 +1118,7 @@
                              pmodel (:pricing-model svc)
                              ttl-ms (long (:reserve-ttl-ms svc))]
                          (if (= :free smode)
-                           ;; Stage 8 (Free): immediate :executing lease + :fx/exec + :fx/timer
+                           ;; Stage 8 (Free): immediate :executing lease + :fx/host + :fx/timer
                            (let [lease {:lease-id lease-id
                                         :phase :executing
                                         :idemp-key idemp-key
@@ -1138,7 +1138,9 @@
                                   (assoc :lease-seq next-lseq)
                                   (assoc-in [:active-leases lease-id] lease)
                                   (assoc-in [:active-by-idemp idemp-key] lease-id))
-                              [{:fx/type :fx/exec
+                              [{:fx/type :fx/host
+                                :op :spawn
+                                :action :execute-service
                                 :executor-id (:executor-id svc)
                                 :free? true
                                 :lease-id lease-id
@@ -1146,7 +1148,7 @@
                                 :service-generation svc-gen
                                 :sender sender
                                 :service-id sid
-                                :op op
+                                :rpc-op op
                                 :req-id req-id
                                 :payload canon-payload
                                 :payload-sha256 payload-sha}
@@ -1323,7 +1325,7 @@
 
 (defn complete-wal-write
   "Two-phase WAL barrier completion (`H1`):
-   - `:reserve` + `:ok? true` -> transitions lease `:wal-reserve-pending -> :executing` and emits `:fx/exec` + `:fx/timer`.
+   - `:reserve` + `:ok? true` -> transitions lease `:wal-reserve-pending -> :executing` and emits `:fx/host` + `:fx/timer`.
    - `:reserve` + `:ok? false` -> rolls back lease & bucket cleanly, emits `:wal-write-failed` + `:fx/send` error.
    - `:commit` + `:ok? true` -> commits RAM `:committed-receipts` & `:channel-hwm`, releases lease & bucket, emits `:fx/send` receipt.
    - `:commit` + `:ok? false` -> rolls back staged commit WITHOUT touching RAM `:committed-receipts` / `:channel-hwm`!"
@@ -1343,7 +1345,7 @@
           [(-> state
                (assoc-in [:active-leases lease-id :phase] :executing)
                (update :wal-record-count (fnil inc 0)))
-           [(merge {:fx/type :fx/exec :free? false :lease-id lease-id}
+           [(merge {:fx/type :fx/host :op :spawn :action :execute-service :free? false :lease-id lease-id}
                    (select-keys lease [:executor-id :lease-generation :service-generation
                                        :sender :service-id :op :req-id :payload :payload-sha256]))
             {:fx/type :fx/timer
@@ -1526,7 +1528,8 @@
                               (update :wal-record-count (fnil inc 0)))
                           (conj fx
                                 {:fx/type :fx/persist
-                                 :op :wal-append-fsync
+                                 :op :barrier
+                                 :kind :wal
                                  :record {:kind :escrow-settled :idemp-key idemp-k}}
                                 (fx/diag-fx :rpc-escrow-auto-unpinned :info
                                             {:idemp-key idemp-k :claim-deadline-epoch dl :current-epoch cur-ep}))]

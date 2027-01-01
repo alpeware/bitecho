@@ -589,11 +589,11 @@
                         [_ fx] (kernel/step-one w4b-k0 {:op :light/command :genesis-cid kernel/zero-genesis-cid
                                                         :light-state w4b-st :cmd-map {"cmd" v}
                                                         :subnet-id "devnet.bitecho.org"})
-                        reply (some #(when (= :light/command-result (:op %)) %) fx)]
+                        reply (some #(when (= :reply (:op %)) %) fx)]
                     (and (keyword? route)
                          (contains? hub-ns-set (namespace route))
                          (some? reply)
-                         (not= "unknown-command" (get-in reply [:payload :response "error"]))
+                         (not= "unknown-command" (get-in reply [:payload "error"]))
                          (not (some #(and (= :fx/diagnose (:fx/type %)) (keyword? (:code %))
                                           (.endsWith (name (:code %)) "-hub-op"))
                                     fx))))))
@@ -613,11 +613,11 @@
                         res (hub-dispatch/handle-command w4b-st {"cmd" v} nil)
                         [k1 fx] (kernel/step-one w4b-k0 {:op :light/command :genesis-cid kernel/zero-genesis-cid
                                                          :light-state w4b-st :cmd-map {"cmd" v}})
-                        reply (some #(when (= :light/command-result (:op %)) %) fx)
+                        reply (some #(when (= :reply (:op %)) %) fx)
                         exp {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch"}]
                     (and (= exp (select-keys (hub-common/fx-reply res) ["ok" "error" "failure_type"]))
                          (= 1 (get-in res [:state :diagnostics :protocol-mismatch]))
                          (boolean (some #(= :protocol-mismatch (:reason %)) (:effects res)))
-                         (= exp (select-keys (get-in reply [:payload :response]) ["ok" "error" "failure_type"]))
+                         (= exp (select-keys (:payload reply) ["ok" "error" "failure_type"]))
                          (= 1 (get-in k1 [:durable :light :diagnostics :protocol-mismatch]))
                          (boolean (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx)))))))

@@ -405,7 +405,7 @@
                               (= sink-kw :disk) (plan-disk-rotation batch-bytes))]
                      (-> acc
                          (assoc-in [:sinks sink-kw] s1)
-                         (update :effects conj {:fx/type :fx/emit :op :write-sink
+                         (update :effects conj {:fx/type :fx/emit :op :sink
                                                 :sink sink-kw
                                                 :records (if (= sink-kw :indexeddb)
                                                            (mapv indexeddb-record-schema stamped)

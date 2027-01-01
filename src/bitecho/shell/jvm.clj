@@ -214,7 +214,7 @@
         outcome (promise)]
     (jvm-persist!
      a
-     {:fx/type :fx/persist :op :save-root :gen 1 :seq (:barrier-seq st0) :durable durable'}
+     {:fx/type :fx/persist :op :barrier :gen 1 :seq (:barrier-seq st0) :durable durable'}
      (fn [[ev]]
        (when ev
          (if (= :persist/saved (:op ev))

@@ -92,7 +92,7 @@
          diag (some #(when (= :fx/diagnose (:fx/type %)) %) fx1)]
      (and (false? (:ok? plan-default)) (= :devops-admin-disabled (:error plan-default))
           (false? (:ok? plan-false)) (= :devops-admin-disabled (:error plan-false))
-          (nil? (some #(when (= :execute-peer-rpc (:op %)) %) fx1))
+          (nil? (some #(when (= :execute-peer-rpc (:kind %)) %) fx1))
           (= :devops-admin-disabled (:reason diag))
           (= 1 (get-in st1 [:diagnostics :devops-admin-disabled]))
           (= :devops-admin-disabled (get-in st1 [:diagnostics :last-error]))))))
@@ -139,8 +139,8 @@
                  in-ring? (contains? (:devops-admin-idempotency st) k)
                  ring-full? (>= (count (:devops-admin-idempotency st)) max-cap)
                  [st1 fx1] (peer-rpc/reduce-peer-rpc-server st {:type :admit-req :req-id req-id :authenticated-sender peer :op op :payload payload :now-ms t :req-ts-ms t})
-                 exec-fx (some #(when (= :execute-peer-rpc (:op %)) %) fx1)
-                 cached-fx (some #(when (= :return-cached-devops-response (:op %)) %) fx1)
+                 exec-fx (some #(when (= :execute-peer-rpc (:kind %)) %) fx1)
+                 cached-fx (some #(when (= :return-cached-devops-response (:kind %)) %) fx1)
                  diag-fx (some #(when (= :fx/diagnose (:fx/type %)) %) fx1)
                  bounded? (and (<= (count (:devops-admin-idempotency st1)) max-cap)
                                (<= (count (:devops-admin-idempotency-order st1)) max-cap))]
@@ -218,14 +218,14 @@
       (is (= :devops-admin (:sci-tier (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 400}))))
       (is (= :peer-rpc-grant-expired (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 501}))))
       (is (= [:execute-peer-rpc :peer-rpc-replay-detected :peer-rpc-stale-timestamp :execute-peer-rpc :peer-rpc-rate-limited]
-             [(:op (first fx1)) (:reason (first fx2)) (:reason (first fx3)) (:op (first fx4)) (:reason (first fx5))]))
+             [(:kind (first fx1)) (:reason (first fx2)) (:reason (first fx3)) (:kind (first fx4)) (:reason (first fx5))]))
       (is (not (str/includes? (str (get-in (second fx2) [:record :expr-preview])) "super-secret-xyz")))
       (is (= [2 2 1] [(get-in st5 [:diagnostics :allowed]) (get-in st5 [:diagnostics :replayed]) (get-in st5 [:diagnostics :rate-limited])]))
-      (is (= :execute-peer-rpc (:op (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g1" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 5000)}))))))
+      (is (= :execute-peer-rpc (:kind (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g1" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 5000)}))))))
       (is (= :peer-rpc-grant-expired (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g2" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 61000)}))))))
       (is (= :peer-rpc-op-denied (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt2 {:type :admit-req :req-id "g3" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 6000)}))))))
       (doseq [fx [fxa-stale fxa-rep fxa-rl]]
-        (let [rec (some #(when (= :audit (:op %)) (:record %)) fx)]
+        (let [rec (some #(when (= :audit (:kind %)) (:record %)) fx)]
           (is (= ["https://app.bitecho.org" "diag:read"] [(:app-origin rec) (:capability-scope rec)]))))))
 
   (testing "Closed devops plans, argv builders, idempotency ring & v2 wire framing"
@@ -413,7 +413,7 @@
           send-stub (fn [st _ _] [st []])
           captured (atom [])
           dummy-grant {:bitecho/type :grant-v1 :grant/id "g-w1-1" :grant/kind :peer-rpc}
-          send-opts {:send-fn (fn [s cmd _] (swap! captured conj (get cmd "payload_hex")) [s [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
+          send-opts {:send-fn (fn [s cmd _] (swap! captured conj (get cmd "payload_hex")) [s [{:fx/type :fx/emit :channel :reply :op :reply :payload {"ok" true}}]])
                      :correlate-ops {:ensure-fn (constantly {:pending {} :generation 1}) :sync-fn (fn [s _] s) :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}}]
       (is (true? (get-in st-on [:peer-rpc-state :policy :enable-peer-devops-admin?])))
       (is (false? (get-in st-off [:peer-rpc-state :policy :enable-peer-devops-admin?])))

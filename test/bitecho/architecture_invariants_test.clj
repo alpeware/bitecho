@@ -25,9 +25,11 @@
      by `snapshot/core.cljc` verified against JVM (`shell/mesh.clj`) and Node.js
      (`shell/kernel_exec.cljc` + `full_node_main.cljs`).
    - Rule 1 `clojure.test.check` `defspec`s proving scanner anti-gaming invariants."
-  (:require [bitecho.fx :as fx]
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.homoiconic-compression-ratchet-test :as ratchet]
             [bitecho.kernel :as kernel]
+            [bitecho.rpc.correlate :as correlate]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.jvm :as jvm-shell]
@@ -60,7 +62,7 @@
    :max-mutable-cells 78
    :max-effect-executors-broad 6
    :max-legacy-effect-shapes 18
-   :max-fx-op-pairs 128
+   :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 235
@@ -102,9 +104,9 @@
    ;; BIP-081 W1 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
    :max-relocation-neutral-p4-sexprs 263111
    :max-fx-host-families 9
-   :max-fx-ops-per-family 29
+   :max-fx-ops-per-family 5
    :max-registered-topics 10
-   :max-host-control-non-host-ops 10
+   :max-host-control-non-host-ops 0
    :max-shim-registry-count 25
    :max-unregistered-shims 0
    :max-overdue-shims 0
@@ -1307,8 +1309,8 @@
   [forms]
   (let [ks (extract-handled-fx-keywords forms)]
     (cond-> #{}
-      (or (ks :write-snapshot) (ks :write-snapshot!)) (conj [:fx/persist :write-snapshot])
-      (or (ks :prune-snapshots) (ks :prune-snapshots!)) (conj [:fx/persist :prune-snapshots])
+      (or (ks :async) (ks :write-snapshot) (ks :write-snapshot!)) (conj [:fx/persist :async])
+      (or (ks :prune) (ks :prune-snapshots) (ks :prune-snapshots!)) (conj [:fx/persist :prune])
       (or (ks :fx/diagnose) (ks :on-diagnose!)) (conj [:fx/diagnose nil]))))
 
 (defn compute-snapshot-effect-coverage
@@ -1974,16 +1976,16 @@
                             "(ns bitecho.other (:require [bitecho.unrelated :as u]))\n(defn h [x] (u/prove x))"])))))
 
 (defspec ^{:fast true
-           :doc "Prism 369 Core-to-Shell snapshot coverage detects when a shell drops :write-snapshot or :prune-snapshots."}
+           :doc "Prism 369 Core-to-Shell snapshot coverage detects when a shell drops :async or :prune."}
   prop-snapshot-effect-coverage-detects-missing-handler 40
   (prop/for-all [include-prune? gen/boolean]
                 (let [cov (compute-snapshot-effect-coverage
-                           (parse-src "(defn step [] [{:fx/type :fx/persist :op :write-snapshot} {:fx/type :fx/persist :op :prune-snapshots} {:fx/type :fx/diagnose :reason :x}])")
+                           (parse-src "(defn step [] [{:fx/type :fx/persist :op :async} {:fx/type :fx/persist :op :prune} {:fx/type :fx/diagnose :reason :x}])")
                            (parse-src (if include-prune?
                                         "(defn run [] {:prune-snapshots! identity :on-diagnose! identity})"
                                         "(defn run [] {:write-snapshot! identity :on-diagnose! identity})"))
                            (parse-src "(defn run [] {:write-snapshot! identity :prune-snapshots! identity :on-diagnose! identity})"))]
-                  (= [#{} #{[:fx/persist (if include-prune? :write-snapshot :prune-snapshots)]}]
+                  (= [#{} #{[:fx/persist (if include-prune? :async :prune)]}]
                      [(:node-unhandled cov) (:jvm-unhandled cov)]))))
 
 (defspec ^{:fast true
@@ -2210,7 +2212,7 @@
                       [_ rpc-fx] (transport-rpc/reduce-rpc-client
                                   nil {:type :send-req :req-id "r-prism-417" :op :ping :route :http :now-ms 1000 :timeout-ms 5000})
                       rpc-diags (atom [])
-                      rpc-res (driver/exec-effects! rpc-fx {:transmit-rpc (fn [_] nil)}
+                      rpc-res (driver/exec-effects! rpc-fx {:envelope (fn [_] nil)}
                                                     {:on-diagnose! #(swap! rpc-diags conj %)})]
                   (and (or (not= before @(:state-atom sh))
                            (seq @enq))
@@ -2298,12 +2300,37 @@
     (testing "Permanent zero-regression guards, snapshot coverage & core->shell allowlist"
       (doseq [k [:effect-destructures :effect-maps-and-assocs :legacy-type-diagnose :legacy-kind-maps]]
         (is (zero? (get-in m [:legacy-effect-shapes-breakdown k])) (str k " MUST remain 0")))
-      (is (contains? (:jvm-handled snap-cov) [:fx/persist :write-snapshot]))
+      (is (contains? (:jvm-handled snap-cov) [:fx/persist :async]))
       (is (contains? (:jvm-handled snap-cov) [:fx/diagnose nil]))
-      (is (contains? (:node-handled snap-cov) [:fx/persist :write-snapshot]))
-      (is (contains? (:node-handled snap-cov) [:fx/persist :prune-snapshots]))
+      (is (contains? (:node-handled snap-cov) [:fx/persist :async]))
+      (is (contains? (:node-handled snap-cov) [:fx/persist :prune]))
       (is (<= (count (:node-unhandled snap-cov)) (:max-node-unhandled-snapshot-ops ratchets-v3)))
       (is (<= (count (:jvm-unhandled snap-cov)) (:max-jvm-unhandled-snapshot-ops ratchets-v3)))
       (is (= ["src/bitecho/rpc/pipeline.cljc"] (:wal-replay-implementations m)))
       (is (empty? (get-in m [:fx-emitter-consumer-coverage :unregistered-types])))
-      (is (every? pre-existing-core-shell-requires (:core-shell-requires m))))))
+      (is (every? pre-existing-core-shell-requires (:core-shell-requires m)))
+      ;; BIP-081 W4 (CC-2): Orthogonal <=30-op :fx/* catalog & :fx/exec / :light/command-result deletion
+      (is (not (contains? schema/effect-registry :fx/exec)))
+      (is (contains? schema/effect-registry :fx/http))
+      (is (<= (count driver/canonical-op-handlers) 30))
+      (is (not-any? #(contains? driver/canonical-op-handlers %) [:light/command-result :execute-peer-rpc :reconcile-ledger :run-auto-sync])))))
+
+(defspec ^{:fast true
+           :doc "BIP-081 W4 (CC-2): :fx/exec is deleted; :fx/http is canonical; P7 Call + :fx/emit :reply preserve wire bytes & :durable state."}
+  prop-w4-orthogonal-fx-and-differential-wire-equivalence 40
+  (prop/for-all [op (gen/elements [:execute-peer-rpc :reconcile-ledger :run-auto-sync])
+                 rpc-op (gen/elements [:fetch-pointer :fetch-crl :ledger-sync :quorum-sync])
+                 now-ms (gen/choose 1000 9999999)]
+                (let [bad (fx/normalize-effect {:fx/type :fx/exec :op op})
+                      good (fx/normalize-effect {:fx/type :fx/http :op :request :pool :control :url "https://ns1.bitecho.org/statusz"})
+                      [t1 sfx] (correlate/transition (correlate/init-correlate-state {:max-pending 8}) {:type :call/send :peer-key "p1" :req-id "r1" :op rpc-op :now-ms now-ms})
+                      [t2 mfx] (correlate/transition t1 {:type :call/reply :peer-key "p1" :req-id "r1" :generation (:generation (first sfx)) :ok? true})
+                      env {:type :p7-call :req-id "r1" :call-op rpc-op}
+                      k0 (kernel/init-runtime-state {:light {:pubkey "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}})
+                      [k1 kfx] (kernel/dispatch-light-command-deferred k0 {"cmd" "status"} {:now-ms now-ms})]
+                  (and (= [:fx/diagnose :unknown-effect-kind :fx/http :request rpc-op true (:durable k0)]
+                          [(:fx/type bad) (:code bad) (:fx/type good) (:op good) (:op (first mfx)) (empty? (:pending t2)) (:durable k1)])
+                       (java.util.Arrays/equals ^bytes (fressian/encode-canonical env)
+                                                ^bytes (fressian/encode-canonical (:envelope (fx/normalize-effect {:fx/type :fx/send :op :envelope :envelope env}))))
+                       (some #(= :reply (:op %)) kfx)
+                       (not-any? #(= :light/command-result (:op %)) kfx)))))

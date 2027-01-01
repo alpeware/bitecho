@@ -1090,7 +1090,8 @@
    emitted by `cancel-pending-for-service` (`Axiom L1` / `Lumen L1`)."
   [reply-routes effects]
   (apply dissoc (or reply-routes {})
-         (keep #(when (and (= :send-peer-rpc-res (:op %))
+         (keep #(when (and (= :reply (:op %))
+                           (= :send-peer-rpc-res (:kind %))
                            (= :plugin-cancelled-by-lifecycle (get-in % [:response :error])))
                   [(norm-pk (:sender %)) (:rpc-op %) (:req-id %)])
                effects)))
@@ -1111,7 +1112,7 @@
 (defn- make-plugin-audit
   [m]
   (-> (select-keys m [:service-id :version :generation :caller :req-id :payload-sha256 :result-sha256 :error])
-      (assoc :fx/type :fx/emit :op :audit :rpc-op (:op m) :event :plugin-rpc-invocation :ok? (boolean (:ok? m))
+      (assoc :fx/type :fx/emit :op :event :kind :audit :rpc-op (:op m) :event :plugin-rpc-invocation :ok? (boolean (:ok? m))
              :steps (long (or (:steps m) 0)) :alloc-bytes (long (or (:alloc-bytes m) 0))
              :duration-ms (long (or (:duration-ms m) 0)) :ts-ms (long (or (:now-ms m) 0)))))
 
@@ -1121,8 +1122,9 @@
    :req-id (:req-id rec)
    :payload (:payload rec)
    :payload-sha256 (:payload-sha256 rec)
-   :fx/type :fx/exec
-   :op :execute-plugin-invoke
+   :fx/type :fx/host
+   :op :spawn
+   :action :execute-plugin-invoke
    :rpc-op (:op rec)
    :service-id svc
    :generation cur-gen
@@ -1141,7 +1143,8 @@
                   (seq (:queue p)) (into (:queue p)))
         cancel-fx (mapv (fn [rec]
                           {:fx/type :fx/emit
-                           :op :send-peer-rpc-res
+                           :op :reply
+                           :kind :send-peer-rpc-res
                            :service-id svc
                            :rpc-op (:op rec)
                            :sender (:sender rec)
@@ -1246,7 +1249,7 @@
                       st' (-> st-c
                               (assoc-in [:plugins svc] entry)
                               (bump-service-generation svc))]
-                  [st' (into [{:fx/type :fx/persist :op :persist-plugin-pins
+                  [st' (into [{:fx/type :fx/persist :op :async :kind :plugin-pins
                                :installed-service-id svc
                                :pins (build-durable-pins (:plugins st'))}]
                              cancel-fx)])))))
@@ -1271,7 +1274,7 @@
                                                     :active (:lkg p) :pricing-override (:lkg-pricing-override p)
                                                     :lkg nil :lkg-pricing-override nil :in-flight nil :queue []))
                   st' (bump-service-generation st1 svc)]
-              [st' (into [{:fx/type :fx/persist :op :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}] cancel-fx)])))
+              [st' (into [{:fx/type :fx/persist :op :async :kind :plugin-pins :pins (build-durable-pins (:plugins st'))}] cancel-fx)])))
 
         :describe-plugins
         (let [pk (norm-pk (:sender event))]
@@ -1301,7 +1304,7 @@
                                   :version (get-in p [:active :manifest :version])
                                   :ops (get-in p [:active :manifest :ops])})))))
                         (:plugins st))]
-              [st [{:fx/type :fx/emit :op :send-plugin-describe :sender pk :plugins visible}]])))
+              [st [{:fx/type :fx/emit :op :reply :kind :send-plugin-describe :sender pk :plugins visible}]])))
 
         :admit-invoke
         (let [op (:op event)
@@ -1459,7 +1462,8 @@
                         output-too-big? (inc-diag :plugin-output-too-large)
                         next-st-too-big? (inc-diag :plugin-state-too-large))
                   fx (cond-> [{:fx/type :fx/emit
-                               :op :send-peer-rpc-res
+                               :op :reply
+                               :kind :send-peer-rpc-res
                                :service-id svc
                                :rpc-op op
                                :sender pk

@@ -70,15 +70,15 @@
       {:fx/type :fx/stream :op :close :stream-id "s1"}
       {:fx/type :fx/cas :op :get :cid "abcd"}
       {:fx/type :fx/cas :op :put :cid "abcd" :bytes [1 2]}
-      {:fx/type :fx/persist :op :wal-append-fsync :record {:k 1}}
+      {:fx/type :fx/persist :op :barrier :record {:k 1}}
       {:fx/type :fx/crypto :op :sign :req-id "r1"}
       {:fx/type :fx/timer :op :set :id "t1" :delay-ms 100}
       {:fx/type :fx/timer :op :cancel :id "t1"}
       {:fx/type :fx/exec :op :execute-plugin-invoke :service-id "svc/1"}
       {:fx/type :fx/exec :op :execute-mealy-turn :session-id "m1"}
       {:fx/type :fx/host :op :swap-bundle :cid "cd8a"}
-      {:fx/type :fx/emit :op :emit-event :channel :event :event {:type :ready}}
-      {:fx/type :fx/emit :op :rpc-reply :channel :reply :payload {:ok true}}
+      {:fx/type :fx/emit :op :event :channel :stdout :event {:type :ready}}
+      {:fx/type :fx/emit :op :reply :channel :reply :payload {:ok true}}
       {:fx/type :fx/telemetry :op :emit-event :event {:x 1}}
       {:fx/type :fx/telemetry :op :diagnose :diagnostic {:code :bad-sig}}
       {:effect :totally-unknown-legacy-fx :foo 1}
@@ -121,8 +121,8 @@
 
 (deftest schema-effect-registry-single-source-test
   (testing "BIP-060 W2-A: schema/effect-registry defines all 10 canonical :fx/* families with :doc/:req/:opt and matches fx/effect-families"
-    (is (= #{:fx/send :fx/stream :fx/cas :fx/persist :fx/crypto
-             :fx/timer :fx/exec :fx/host :fx/emit :fx/diagnose}
+    (is (= #{:fx/send :fx/stream :fx/http :fx/cas :fx/persist :fx/crypto
+             :fx/timer :fx/host :fx/emit :fx/diagnose}
            (set (keys schema/effect-registry))))
     (is (= schema/effect-families fx/effect-families))
     (doseq [[k spec] schema/effect-registry]
@@ -162,7 +162,7 @@
                         (if (= :fail (:op ev))
                           [slice [{:fx/type :fx/diagnose :code :sub-failed :severity :error}]]
                           [(update slice :n (fnil inc 0))
-                           [{:fx/type :fx/emit :op :emit-event :channel :event :event {:n (inc (or (:n slice) 0))}}]]))
+                           [{:fx/type :fx/emit :op :event :channel :stdout :event {:n (inc (or (:n slice) 0))}}]]))
           mounted (fx/mount [:durable :counter-slice] sub-reducer {:init-fn (constantly {:n 0})})
           res (tc/quick-check
                80
@@ -432,10 +432,10 @@
   (prop/for-all [c-seq (gen/choose 0 1000)
                  gen-n (gen/choose 1 100)
                  sid (gen/elements ["s1" "s2" "s3"])]
-                (let [emit-fx {:fx/type :fx/emit :op :emit-event :event {:type :cap/invoked}}
+                (let [emit-fx {:fx/type :fx/emit :op :event :event {:type :cap/invoked}}
                       diag-fx {:fx/type :fx/diagnose :op :diagnose :code :bad-sig}
-                      rel-fx {:fx/type :fx/persist :op :release-sends :seq c-seq :committed-seq c-seq :sends []}
-                      cancel-fx {:fx/type :fx/exec :op :cancel-datalog-session :session-id sid :generation gen-n}
+                      rel-fx {:fx/type :fx/persist :op :async :seq c-seq :committed-seq c-seq :sends []}
+                      cancel-fx {:fx/type :fx/host :op :kill :action :cancel-datalog-session :session-id sid :generation gen-n}
                       canonical-batch [emit-fx diag-fx rel-fx cancel-fx]
                       ishell-batch (fx/to-ishell-effects canonical-batch)
                       tel-norm (fx/normalize-effect {:fx/type :fx/telemetry :op :emit-event :event {:x 1}})]
@@ -692,7 +692,7 @@
       (is (empty? (:active-leases st-nog)))
       (is (some? wal-res-fx))
       (is (= :reserve (get-in wal-res-fx [:record :kind])))
-      (is (not-any? #(= :fx/exec (:fx/type %)) fx2))
+      (is (not-any? #(= :fx/host (:fx/type %)) fx2))
 
       ;; Inject reserve WAL write failure -> rolls back cleanly, bucket lease released!
       (let [[st-rf fx-rf] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? false :error :disk-full})]
@@ -703,7 +703,7 @@
 
       ;; Now succeed reserve WAL fsync -> transitions to :executing & emits :fx/exec!
       (let [[st3 fx3] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? true})
-            exec-fx (first (filter #(= :fx/exec (:fx/type %)) fx3))
+            exec-fx (first (filter #(= :fx/host (:fx/type %)) fx3))
             ;; Concurrent in-flight duplicate retry -> :rpc-request-in-flight (never nil!)
             [_ fx-inflight] (pipeline/admit-call st3 call1 ctx)
             ;; Stale-generation completion MUST NOT release live lease!
@@ -816,7 +816,7 @@
                           (let [[sa fxa] (pipeline/admit-call st {:sender (:spki-hex caller) :service-id "devops"
                                                                   :op :devops/status :req-id rid :payload {:n rid}
                                                                   :now-ms 1000 :current-epoch 10} {})
-                                ex (first (filter #(= :fx/exec (:fx/type %)) fxa))
+                                ex (first (filter #(= :fx/host (:fx/type %)) fxa))
                                 [sb _] (pipeline/complete-execution
                                         sa {:lease-id (:lease-id ex) :lease-generation (:lease-generation ex)
                                             :service-generation (:service-generation ex)
@@ -852,7 +852,7 @@
           [s2 fx2] (pipeline/admit-call st1 c1 {})
           lid (get-in (first (filter #(= :fx/persist (:fx/type %)) fx2)) [:record :lease :lease-id])
           [s3 fx3] (pipeline/complete-wal-write s2 {:lease-id lid :kind :reserve :ok? true})
-          ex (first (filter #(= :fx/exec (:fx/type %)) fx3))
+          ex (first (filter #(= :fx/host (:fx/type %)) fx3))
           [s4 _] (pipeline/complete-execution s3 {:lease-id lid :lease-generation (:lease-generation ex)
                                                   :service-generation (:service-generation ex)
                                                   :now-ms 1100 :current-epoch 10 :claim-deadline-epoch 100
@@ -1038,7 +1038,7 @@
                        {})
           lid (get-in (first (filter #(= :fx/persist (:fx/type %)) fx2a)) [:lease-id])
           [gw2 fx2] (pipeline/complete-wal-write gw2a {:lease-id lid :kind :reserve :ok? true})
-          ex (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+          ex (first (filter #(= :fx/host (:fx/type %)) fx2))]
       (is (= 100 (:channel-raw-cap meta-h3)))
       (is (= 40 (:channel-spent meta-h3)))
       ;; H3: 100 - max(40, 40) = 60 >= 40 -> ADMITTED! (Previously 60 - 40 = 20 < 40 -> wrongly rejected!)
@@ -1085,9 +1085,9 @@
           w-res2 (first (filter #(= :fx/persist (:fx/type %)) fx-a2))
           lid2 (:lease-id w-res2)
           [s4 fx-r1] (pipeline/complete-wal-write s3 {:lease-id lid1 :kind :reserve :ok? true})
-          ex1 (first (filter #(= :fx/exec (:fx/type %)) fx-r1))
+          ex1 (first (filter #(= :fx/host (:fx/type %)) fx-r1))
           [s5 fx-r2] (pipeline/complete-wal-write s4 {:lease-id lid2 :kind :reserve :ok? true})
-          ex2 (first (filter #(= :fx/exec (:fx/type %)) fx-r2))
+          ex2 (first (filter #(= :fx/host (:fx/type %)) fx-r2))
           ;; Both complete execution BEFORE either commit WAL fsync acks!
           [s6 fx-e1] (pipeline/complete-execution s5 {:lease-id lid1 :lease-generation (:lease-generation ex1)
                                                       :service-generation (:service-generation ex1)
@@ -1130,7 +1130,7 @@
           [p2 fxp2] (pipeline/admit-call p1 pc1 {})
           plid (get-in (first (filter #(= :fx/persist (:fx/type %)) fxp2)) [:lease-id])
           [p3 fxp3] (pipeline/complete-wal-write p2 {:lease-id plid :kind :reserve :ok? true})
-          pex (first (filter #(= :fx/exec (:fx/type %)) fxp3))
+          pex (first (filter #(= :fx/host (:fx/type %)) fxp3))
           [p4 _] (pipeline/complete-execution p3 {:lease-id plid :lease-generation (:lease-generation pex)
                                                   :service-generation (:service-generation pex)
                                                   :now-ms 1100 :current-epoch 10 :ok? true :result {:ok true}
@@ -1205,7 +1205,7 @@
           ;; Nexus H3: :window-ttl transient failure DOES NOT poison H4 retry!
           [sw1 fxw1] (pipeline/admit-call st4 {:sender (:spki-hex caller) :service-id "svc.win" :op :ping
                                                :req-id "w-retry" :payload {:v 1} :now-ms 1000 :current-epoch 10} {})
-          w-ex (first (filter #(= :fx/exec (:fx/type %)) fxw1))
+          w-ex (first (filter #(= :fx/host (:fx/type %)) fxw1))
           ;; Nexus M2: nil :service-generation rejected leaving live lease untouched!
           [sw-nil fx-nilgen] (pipeline/complete-execution sw1 {:lease-id (:lease-id w-ex)
                                                                :lease-generation (:lease-generation w-ex)
@@ -1255,7 +1255,7 @@
       (is (= sw1 sw-nil))
       (is (some #(= :rpc-stale-generation-callback (:code %)) fx-nilgen))
       (is (= 1 (count (:active-leases sw3))))
-      (is (some #(= :fx/exec (:fx/type %)) fxw3))
+      (is (some #(= :fx/host (:fx/type %)) fxw3))
       (is (some #(= :devops-idempotency-ring-full (:code %)) fx-dr2))
       (is (some #(= :rpc-escrow-pin-table-full (:code %)) fx-ec2))
       (is (some #(= :rpc-invalid-price (:code %)) fx-neg-sp))
@@ -1854,7 +1854,7 @@
     (testing "v2-ok? resolves ev-type, gossip-msg, raw-inner-payload, and inner-type from (:envelope inbound)"
       (let [w (wrap-g "gossip-p6a-1" (fressian/encode-wire {:bitecho/type :p2p-broadcast :type :p2p-broadcast :subnet-id "devnet.bitecho.org" :body "hello-p6a"}))
             res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w)) :now-ms 1796942000000})]
-        (is (and (true? (:ok? w)) (true? (:ok? res)) (some #(= :forward-to-validators (:op %)) (:effects res))) (pr-str res))))
+        (is (and (true? (:ok? w)) (true? (:ok? res)) (some #(= :validators (:to %)) (:effects res))) (pr-str res))))
 
     (testing "Outer and inner wire bytes exceeding Fressian depth bounds fail closed with :diagnose + diagnostics bump"
       (let [bomb (fressian/encode-wire (nested-vec 70))
@@ -2403,11 +2403,11 @@
                        (:ok? (env2/decode-envelope-v2-wire ub {:verify? false}))
                        (= pid (:verified-sender (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes s) {})))
                        (boolean (some #(= :rpc-caller-auth-invalid (:code %)) (second (pipeline/admit-call st0 (assoc c :rotation-registry rot) {}))))
-                       (boolean (some #(= :wal-append-fsync (:op %)) (second (pipeline/admit-call st0 c {:rotation-registry rot}))))
+                       (boolean (some #(= :barrier (:op %)) (second (pipeline/admit-call st0 c {:rotation-registry rot}))))
                        (loop [h 0 bs (env2/canonical-envelope-v2-bytes gs)]
                          (let [r (relay/reduce-relay (relay/init-relay-state {:min-signaling-burn 0 :zero-burn-subnets #{"bitecho.org/welcome-01"} :network-uri env2/default-net-uri}) {:type :relay-submit :envelope bs :now-ms (+ 1000 h)})]
                            (if (< h max-hops)
-                             (let [fbs (:wire-bytes (first (filter #(= :forward-to-validators (:op %)) (:effects r)))) df (when fbs (env2/decode-envelope-v2-wire fbs {:net-uri env2/default-net-uri}))]
+                             (let [fbs (:wire-bytes (first (filter #(= :validators (:to %)) (:effects r)))) df (when fbs (env2/decode-envelope-v2-wire fbs {:net-uri env2/default-net-uri}))]
                                (if (and (:ok? r) (:ok? df) (= (inc h) (get-in df [:envelope :hop]))) (recur (inc h) fbs) false))
                              (and (not (:ok? r)) (= :env2-hop-limit-exceeded (:error r)) (boolean (some #(= :env2-hop-limit-exceeded (:reason %)) (:effects r))) (= 1 (get-in r [:state :diagnostics :env2-hop-limit-exceeded]))))))))))
 

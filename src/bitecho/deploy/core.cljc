@@ -287,7 +287,7 @@
   (update state :diagnostics (fn [d] (assoc (or d {}) k (inc (long (get d k 0)))))))
 
 (defn- deploy-audit-fx [audit-res]
-  {:fx/type :fx/emit :op :audit-record :record (:record audit-res)})
+  {:fx/type :fx/emit :op :event :kind :audit-record :record (:record audit-res)})
 
 (defn stage-config-pointer
   "Pure function (`P-DEPLOY-1` + Wave 16A): validates authority/2-of-3 quorum/CRL/floor and stages
@@ -921,7 +921,7 @@
                         :reason :rollout-gate-failed-auto-rollback
                         :stage cur-stage
                         :cause (:reason verdict)}
-                  reg-eff {:fx/type :fx/emit :op :regression-seed-capture
+                  reg-eff {:fx/type :fx/emit :op :event :kind :regression-seed-capture
                            :seed seed
                            :stage cur-stage
                            :cause (:reason verdict)
@@ -1004,7 +1004,7 @@
                 deliv (long (:messages-delivered curr-st 0))
                 deliv-ratio (if (pos? bcast) (/ (double deliv) (double bcast)) 1.0)
                 quorum-ok? (>= min-healthy-nodes quorum-thresh)
-                reg-eff (first (filter #(= :regression-seed-capture (:op %)) all-effs))]
+                reg-eff (first (filter #(and (= :event (:op %)) (= :regression-seed-capture (:kind %))) all-effs))]
             {:ok? (and quorum-ok? (= 1.0 deliv-ratio))
              :completed? (= :completed (:phase curr-st))
              :halted? (boolean (:halted? curr-st false))

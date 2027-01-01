@@ -100,6 +100,9 @@
 (defn- diag-conserved? [d]
   (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))
 
+(defn- find-reply [fx]
+  (some #(when (= :reply (:op %)) %) fx))
+
 (defn- fresh-light-state
   []
   (let [kp (crypto/generate-keypair)
@@ -211,11 +214,9 @@
                                   (map #(hash-map "cmd" % "subnet_id" child) ["anchor-subnet" "epoch-tick" "verify-subnet-anchor"])))]
       (doseq [cmd cmd-cases]
         (let [[_ fx] (kernel-light-cmd k0 state cmd privkey {})
-              reply (first (filter #(and (= :fx/emit (:fx/type %))
-                                         (= :light/command-result (:op %)))
-                                   fx))]
-          (is (some? reply) (str "Expected :light/command-result emit for " (pr-str cmd)))
-          (is (not= "unknown-command" (get-in reply [:payload :response "error"]))
+              reply (find-reply fx)]
+          (is (some? reply) (str "Expected :reply emit for " (pr-str cmd)))
+          (is (not= "unknown-command" (get-in reply [:payload "error"]))
               (str "Verb MUST be natively routed, not unknown-command: " (pr-str cmd))))))))
 
 (deftest wave8c-offer-action-and-now-ms-parity-test
@@ -224,7 +225,7 @@
           cmd {"cmd" "offer" "action" "invalid-xyz"}
           direct (hub-dispatch/handle-command state cmd privkey)
           [k1 fx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid test-genesis-cid}) state cmd privkey {})
-          resp (get-in (first (filter #(= :light/command-result (:op %)) fx)) [:payload :response])]
+          resp (:payload (find-reply fx))]
       (is (= (hub-common/fx-reply direct) resp))
       (is (= false (get resp "ok")))
       (is (= "invalid-offer-action" (get resp "error")))
@@ -237,7 +238,7 @@
                   {:op :light/command :genesis-cid test-genesis-cid :light-state state
                    :cmd-map {"cmd" "broadcast" "text" "deterministic-ts-check" "burn" 100}
                    :subnet-id "devnet.bitecho.org" :now-ms 1797999999999})
-          resp (get-in (first (filter #(= :light/command-result (:op %)) fx)) [:payload :response])]
+          resp (:payload (find-reply fx))]
       (is (true? (get resp "ok")))
       (is (true? (get resp "pending_delivery")))
       (is (= 0 (:ts-ms (hub-common/fx-fanout-intent fx)))
@@ -253,7 +254,7 @@
                               :cmd-map {"cmd" "custom-non-routed-verb-8c"}
                               :dispatch-fn (fn [st _ _ _] (vswap! calls inc) {:state st :response {"ok" true}})})
           [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {})
-          resp-unk (get-in (first (filter #(= :light/command-result (:op %)) fx-unk)) [:payload :response])]
+          resp-unk (:payload (find-reply fx-unk))]
       (is (= 0 @calls) "Impure :dispatch-fn MUST NEVER be invoked")
       (is (= (:durable k0) (:durable k-imp)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :impure-event-fn-rejected (:code %))) fx-imp))
@@ -505,7 +506,7 @@
       (let [[st-ok fx-ok] (kernel-exec/transition-shell-lifecycle
                            st-mismatch {:op :persist-ack :generation (:generation st-mismatch) :req-id "req-expected"})]
         (is (nil? (:pending-persist st-ok)))
-        (is (some #(= :persist-committed (:op %)) fx-ok))
+        (is (some #(= :persist-committed (:kind %)) fx-ok))
         ;; Second ack with nil :pending-persist MUST also fail closed
         (let [[st-dup fx-dup] (kernel-exec/transition-shell-lifecycle
                                st-ok {:op :persist-ack :generation (:generation st-ok) :req-id "req-expected"})
@@ -636,10 +637,10 @@
                         :cmd-map cmd
 
                         :subnet-id "devnet.bitecho.org"})
-              reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
+              reply (find-reply fx)
               direct (hub-dispatch/handle-command state cmd privkey)]
-          (is (some? reply) (str "Expected :light/command-result emit for " (get cmd "cmd")))
-          (is (= (hub-common/fx-reply direct) (get-in reply [:payload :response]))
+          (is (some? reply) (str "Expected :reply emit for " (get cmd "cmd")))
+          (is (= (hub-common/fx-reply direct) (:payload reply))
               (str "Response parity mismatch for " (get cmd "cmd")))
           (is (map? (get-in k1 [:durable :light]))))))
     (testing "Unknown verb fails closed with :protocol-mismatch diagnostic and ok=false response"
@@ -651,11 +652,11 @@
                      :genesis-cid test-genesis-cid
                      :light-state state
                      :cmd-map {"cmd" "nonexistent-op-999"}})
-            reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
+            reply (find-reply fx)
             diag (first (filter #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx))]
         (is (some? diag))
-        (is (= false (get-in reply [:payload :response "ok"])))
-        (is (= "unknown-command" (get-in reply [:payload :response "error"])))))))
+        (is (= false (get-in reply [:payload "ok"])))
+        (is (= "unknown-command" (get-in reply [:payload "error"])))))))
 
 ;; =============================================================================
 ;; 3. Static Acyclicity, Live 4-Shell Wiring & Metrics Ratchet (JVM)
@@ -911,9 +912,9 @@
                        :cmd-map cmd
 
                        :subnet-id "devnet.bitecho.org"})
-              reply (first (filter #(= :light/command-result (:op %)) fx))
+              reply (find-reply fx)
               direct (hub-dispatch/handle-command state cmd privkey)]
-          (is (= (strip-legacy-diag (hub-common/fx-reply direct)) (strip-legacy-diag (get-in reply [:payload :response])))
+          (is (= (strip-legacy-diag (hub-common/fx-reply direct)) (strip-legacy-diag (:payload reply)))
               (str "Response parity mismatch on " (get cmd "cmd")))))
       ;; Negative untrusted ingress test on newly routed ops verb
       (let [[_ fx] (kernel/step-one
@@ -1007,7 +1008,7 @@
           reply (env2/fulfill-deferred-value
                  priv
                  (some #(when (and (= :fx/emit (:fx/type %))
-                                   (= :response (:op %)))
+                                   (= :reply (:op %)))
                           (:payload %))
                        (:effects k-res)))]
       (is (true? (get reply "ok")))
@@ -1042,7 +1043,7 @@
 
                    :cmd {"to" "alice"}
                    :opts {:exec-offer (fn [s _ _]
-                                        [s [{:fx/type :fx/emit :channel :reply :op :response
+                                        [s [{:fx/type :fx/emit :channel :reply :op :reply
                                              :payload {"ok" true
                                                        "private_key" "leak1"
                                                        :ephemeral-priv "leak2"}}
@@ -1082,7 +1083,7 @@
                {"cmd" "export-send"}
                nil
                {:exec-send (fn [st _ _]
-                             [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])})]
+                             [st [{:fx/type :fx/emit :channel :reply :op :reply :payload {"ok" true}}]])})]
       (is (true? (hub-common/fx-reply res "ok")))
       (is (not (contains? (hub-common/fx-reply res) "envelope_hex"))))))
 
@@ -1125,8 +1126,8 @@
                                                                 "subnet_id" "bitecho.org/dev"
                                                                 "path" path}
                                                           :subnet-uri "bitecho.org/dev"}])
-                      put-reply (first (filter #(= :response (:op %)) (:effects k-put)))
-                      get-reply (first (filter #(= :response (:op %)) (:effects k-get)))
+                      put-reply (find-reply (:effects k-put))
+                      get-reply (find-reply (:effects k-get))
                       k-diag (get-in k-get [:state :diagnostics])]
                   (and (true? (hub-common/fx-reply legacy-res "ok"))
                        (= (dissoc (hub-common/fx-reply legacy-res) "blob") (dissoc (hub-common/fx-reply hub-direct) "blob"))
@@ -1313,7 +1314,7 @@
                                                 :genesis-cid test-genesis-cid
                                                 :action :prepare-broadcast
                                                 :cmd cmd}]))
-                      prep-reply (first (filter #(= :response (:op %)) (:effects k-prep)))
+                      prep-reply (find-reply (:effects k-prep))
                       wire-msg (let [env (first (hub-common/fx-envelopes hub-prep))
                                      pbytes (get-in env [:event :message :payload])]
                                  (assoc (fressian/decode-wire pbytes) :sender (:pubkey-hex alice)))
@@ -1500,7 +1501,7 @@
                                               :genesis-cid test-genesis-cid
                                               :action :exec-transfer
                                               :cmd cmd}]))
-                      tx-reply (first (filter #(= :response (:op %)) (:effects k-tx)))
+                      tx-reply (find-reply (:effects k-tx))
                       env (first (hub-common/fx-envelopes hub-tx))
                       wire-msg (fressian/decode-wire (get-in env [:event :message :payload]))
                       bad-wire-msg (assoc-in wire-msg [:transfer :network-uri] "mainnet.bitecho.org")
@@ -1530,7 +1531,7 @@
                                   :genesis-cid test-genesis-cid
                                   :action :exec-transfer
                                   :cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" 100}}])
-          reply (first (filter #(= :response (:op %)) (:effects k-res)))
+          reply (find-reply (:effects k-res))
           d (get-in k-res [:state :diagnostics])]
       (is (false? (get-in reply [:payload "ok"])))
       (is (= "keystore-locked" (get-in reply [:payload "error"])))
@@ -1794,8 +1795,8 @@
                 ce (:crypto-effect res)]
             (is (= 0 @ed-calls))
             (is (= :fx/crypto (:fx/type ce)))
-            (is (= :sign-and-emit (:op ce)))
-            (is (= :sign-and-emit (:op ce)))))))))
+            (is (= :sign-and-emit (:mode ce)))
+            (is (= :sign-and-emit (:mode ce)))))))))
 
 ;; =============================================================================
 ;; 2. Generative Property Test: Zero Double-Signing & Exact-Once Counting
@@ -2188,9 +2189,7 @@
 
                                  :subnet-id "devnet.bitecho.org"
                                  :now-ms 1700000000000})
-                      reply (first (filter #(and (= :fx/emit (:fx/type %))
-                                                 (= :light/command-result (:op %)))
-                                           kfx))]
+                      reply (find-reply kfx)]
                   (and (some? reply)
                        (not= "unknown-command" (get-in reply [:payload :response "error"]))
                        (= (dissoc (:durable k0) :light) (dissoc (:durable k1) :light))
@@ -2648,7 +2647,7 @@
                       (reduce
                        (fn [[s ok?] i]
                          (let [[s' fx] (peer-rpc/reduce-peer-rpc-server s (make-ev (str "r-" i) now-ms))]
-                           [s' (and ok? (= :execute-peer-rpc (:op (first fx))))]))
+                           [s' (and ok? (= :execute-peer-rpc (:kind (first fx))))]))
                        [st0 true]
                        (range max-pm))
                       ;; 2. Replay of "r-0" must be rejected by util.window with :peer-rpc-replay-detected
@@ -2661,7 +2660,7 @@
                        (nil? (get-in st-burst [:diagnostics :peer-rpc-wallclock-fallback]))
                        (= :peer-rpc-replay-detected (:reason (first fx-rep)))
                        (= :peer-rpc-rate-limited (:reason (first fx-rl)))
-                       (= :execute-peer-rpc (:op (first fx-after)))
+                       (= :execute-peer-rpc (:kind (first fx-after)))
                        (nil? (get-in st-refill [:diagnostics :peer-rpc-wallclock-fallback]))
                        (<= (count (get-in st-refill [:seen-window :seen :entries])) 64)
                        (<= (count (get-in st-refill [:rate-bucket :tokens :entries])) 16)))))
@@ -2757,7 +2756,7 @@
 
                           :rpc
                           (let [[s1 fx1] (pipeline/admit-call st (mk-rpc sq amt (str "r" sq)) {})
-                                wf (first (filter #(= :wal-append-fsync (:op %)) fx1))]
+                                wf (first (filter #(= :barrier (:op %)) fx1))]
                             (if-not wf
                               (and (> (+ spent amt) raw-cap) (= hb (get-in s1 [:channel-hwm ch-id])) (recur more s1 sq spent hwm))
                               (let [lid (:lease-id wf)
@@ -3737,7 +3736,7 @@
                          :req-id "req-a-live"
                          :payload {:x 42}
                          :now-ms 2000})
-           exec-a (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
+           exec-a (first (filter #(= :execute-plugin-invoke (:action %)) fx1))
                   ;; Churn sibling svc-b through arbitrary lifecycle transitions
            r2 (reduce
                (fn [acc op]
@@ -3768,8 +3767,8 @@
                          :ok? true
                          :data {:z 1 :a 2}
                          :now-ms 2100})
-           res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx3))
-           audit-fx (first (filter #(= :audit (:op %)) fx3))]
+           res-fx (first (filter #(= :send-peer-rpc-res (:kind %)) fx3))
+           audit-fx (first (filter #(= :audit (:kind %)) fx3))]
        (and (some? exec-a)
             (integer? (:service-generation exec-a))
             (some? res-fx)
@@ -3790,7 +3789,7 @@
                         :req-id "paid-1"
                         :payload {:b 2 :a 1}
                         :now-ms 1000})
-          ex1 (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
+          ex1 (first (filter #(= :execute-plugin-invoke (:action %)) fx1))
           ;; Stale :service-generation MUST be rejected leaving live :in-flight untouched!
           [r-stale fx-stale] (prpc/transition-plugin-registry
                               r1 {:type :complete-invoke
@@ -3813,7 +3812,7 @@
                              :ok? true
                              :data {:y 2 :x 1}
                              :now-ms 1020})
-          audit2 (first (filter #(= :audit (:op %)) fx2))]
+          audit2 (first (filter #(= :audit (:kind %)) fx2))]
       (is (= :stale-generation-ignored (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-stale)))))
       (is (some? (get-in r-stale [:plugins "svc-a" :in-flight])))
       (is (not (contains? (get-in r2 [:plugins "svc-a"]) :applied-req-ids)))
@@ -3892,18 +3891,18 @@
                             :payload {:service "bitecho-infra" :idempotency-key "idem-2"}
                             :now-ms 1050
                             :req-ts-ms 1050})]
-      (is (some #(= :execute-peer-rpc (:op %)) fx1))
+      (is (some #(= :execute-peer-rpc (:kind %)) fx1))
       (is (empty? (:devops-admin-idempotency st1)))
       (is (= 1 (count (:devops-inflight st1))))
-      (is (not-any? #(= :return-cached-devops-response (:op %)) fx-inf))
+      (is (not-any? #(= :return-cached-devops-response (:kind %)) fx-inf))
       (is (some #(= :rpc-request-in-flight (:reason %)) fx-inf))
       (is (= (dissoc st1 :diagnostics) (dissoc st-inf :diagnostics)))
       (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-burst-full))
       (is (empty? (:devops-inflight st2)))
       (is (= 1 (count (:devops-admin-idempotency st2))))
-      (is (some #(= :return-cached-devops-response (:op %)) fx-hit))
+      (is (some #(= :return-cached-devops-response (:kind %)) fx-hit))
       (is (some #(= :rpc-idempotency-payload-mismatch (:reason %)) fx-tamp))
-      (is (not-any? #(= :return-cached-devops-response (:op %)) fx-tamp))
+      (is (not-any? #(= :return-cached-devops-response (:kind %)) fx-tamp))
       (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-full))))
 
   (testing "Axiom 2854 L1: canonical DevOps service descriptor enforces :durable-ring and :require-grant? true"
@@ -6536,7 +6535,7 @@
                        {})
           wal-res (first (filter #(= :fx/persist (:fx/type %)) afx0))
           [gw2 afx] (pipeline/complete-wal-write gw2a {:lease-id (:lease-id wal-res) :kind :reserve :ok? true})
-          disp (first (filter #(= :fx/exec (:fx/type %)) afx))
+          disp (first (filter #(= :fx/host (:fx/type %)) afx))
           proof-fn #(some-> (principal/sign-principal-proof p-signer % prov) :proof pipeline/hex-normalize-proof)
           [gw3 cfx0] (pipeline/complete-execution
                       gw2 {:lease-id (:lease-id disp)
@@ -6545,7 +6544,7 @@
                            :ok? true :result {:total 6} :now-ms 1100 :current-epoch 10
                            :provider-sign-fn proof-fn})
           [_ cfx] (pipeline/complete-wal-write gw3 {:lease-id (:lease-id disp) :kind :commit :ok? true})
-          wal-rec (:record (first (filter #(= :wal-append-fsync (:op %)) cfx0)))
+          wal-rec (:record (first (filter #(= :barrier (:op %)) cfx0)))
           wal-str (pr-str wal-rec)
           rcpt (:settlement-receipt (first (filter #(= :fx/send (:fx/type %)) cfx)))]
       (is (some? disp) (pr-str afx))
@@ -6660,7 +6659,7 @@
                  :claim-deadline-epoch 1900
                  :provider-privkey (:private prov-kp)})
           wal-lines (mapv #(pr-str (:record %))
-                          (filter #(= :wal-append-fsync (:op %))
+                          (filter #(= :barrier (:op %))
                                   (concat (:effects admit) (:effects comp))))
           gw-restarted (test-init-dl-pipeline
                         {:provider-principal prov-pk
@@ -6716,7 +6715,7 @@
            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"blank or missing state-dir"
                                  (http-shell/append-service-gateway-wal-effects!
                                   ""
-                                  [{:fx/type :fx/persist :op :wal-append-fsync :record {:kind :release :lease-id "l1"}}]))))
+                                  [{:fx/type :fx/persist :op :barrier :record {:kind :release :lease-id "l1"}}]))))
 
          (testing "Explicit opt-in initializes gateway, persists 0600 fsync WAL, and replays HWM/receipt across restart"
            (let [opt-cfg {:state-dir (.getAbsolutePath tmp-dir)
@@ -7629,7 +7628,7 @@
                        {})
           wal2 (first (filter #(= :fx/persist (:fx/type %)) fx2a))
           [gw2 fx2] (pipeline/complete-wal-write gw2a {:lease-id (:lease-id wal2) :kind :reserve :ok? true})
-          disp (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+          disp (first (filter #(= :fx/host (:fx/type %)) fx2))]
       (is (not (contains? gw0 :provider-privkey)) "init-pipeline-state must never store :provider-privkey")
       (is (not (contains? gw0-legacy-arg :provider-privkey)) "even if passed :provider-privkey, init-pipeline-state must strip it and store only :signing-configured? true")
       (is (true? (:signing-configured? gw0-legacy-arg)))
@@ -8566,9 +8565,9 @@
                        (bytes-equal? direct-v2-bytes (env2/canonical-envelope-v2-bytes sim-dsa-env))
                        (true? (:ok? (env2/verify-envelope-v2 sim-dsa-env {:dsa-provider det-dsa})))
                        (seq crypto-fxs)
-                       (every? #(= :sign-envelope-v2 (:op %)) crypto-fxs)
+                       (every? #(and (= :sign (:op %)) (= :envelope-v2 (:mode %))) crypto-fxs)
                        (seq hd-cfx)
-                       (every? #(= :sign-envelope-v2 (:op %)) hd-cfx)
+                       (every? #(and (= :sign (:op %)) (= :envelope-v2 (:mode %))) hd-cfx)
                        (every? #(= :crypto/done (:op %)) done-evs)
                        (empty? (get-in root2 [:ephemeral :crypto-pending]))
                        (= (count crypto-fxs) (count send-fxs))
@@ -8819,13 +8818,13 @@
                             "import" {"cmd" "import" "hex" ""})
                       [_k1 kfx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
                                                   st-with-sess cmd privkey {})
-                      reply-fx (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) kfx))
+                      reply-fx (find-reply kfx)
                       expected-fx?
                       (case verb
                         ("storage-put" "artifact-put") (boolean (some #(= :fx/cas (:fx/type %)) kfx))
                         "p2p-channel-state" (boolean (some #(and (= :fx/stream (:fx/type %)) (= :close (:op %)) (= sid (:session-id %))) kfx))
-                        ("broadcast" "send") (boolean (some #(and (= :fx/send (:fx/type %)) (= :fanout-intent (:op %)) (map? (:intent %))) kfx))
-                        "p2p-answer" (boolean (some #(and (= :fx/stream (:fx/type %)) (= :p2p-dial (:op %)) (map? (:dial %))) kfx))
+                        ("broadcast" "send") (boolean (some #(and (= :fx/send (:fx/type %)) (= :fanout-intent (:action %)) (map? (:intent %))) kfx))
+                        "p2p-answer" (boolean (some #(and (= :fx/stream (:fx/type %)) (= :p2p (:mode %)) (map? (:dial %))) kfx))
                         true)]
                   (and (some? reply-fx)
                        (not (contains? (:payload reply-fx) :extra))
@@ -8860,16 +8859,16 @@
                            {"cmd" "p2p-channel-state" "session_id" "missing-w3d" "connected" false}])]
                 (let [{:keys [state privkey]} (fresh-light-state)
                       [k1 kfx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid}) state hub-cmd privkey {})
-                      reply-p (:payload (first (filter #(= :light/command-result (:op %)) kfx)))]
+                      reply-p (:payload (find-reply kfx))]
                   (and #?(:clj (not-any? resolve '[bitecho.fx/lift-result bitecho.fx/lift-light-result
                                                    bitecho.fx/lift-commands-result bitecho.fx/lift-effects-result
                                                    bitecho.kernel/mounted-fx->raw-res bitecho.kernel/unwrap-mounted-effect])
                           :cljs true)
                        (map? (get-in k1 [:durable :light]))
-                       (map? (hub-common/fx-reply reply-p))
+                       (map? reply-p)
                        (every? #(and (fx/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
                        (= [:enqueue {:type :submit-transcript :tx 1}]
-                          (core-mesh/classify-validator-fx {:fx/type :fx/exec :op :submit-transcript :tx 1}))
+                          (core-mesh/classify-validator-fx {:fx/type :fx/emit :op :event :kind :submit-transcript :tx 1}))
                        (= :unhandled
                           (first (core-mesh/classify-validator-fx {:fx/type :fx/timer :op :set})))))))
 
@@ -9295,11 +9294,11 @@
                                    req (make-paid-req req-id seq-n {:v (+ val-n seq-n)})
                                    hwm-before (get-in st [:channel-hwm ch-id])
                                    [st1 fx1] (pipeline/admit-call st req)
-                                   res-wal (first (filter #(= :wal-append-fsync (:op %)) fx1))
+                                   res-wal (first (filter #(= :barrier (:op %)) fx1))
                                    lid (:lease-id res-wal)
                                    hwm-after-admit (get-in st1 [:channel-hwm ch-id])
                                    [st2 fx2] (pipeline/complete-wal-write st1 {:lease-id lid :kind :reserve :ok? true})
-                                   exec-fx (first (filter #(= :fx/exec (:fx/type %)) fx2))
+                                   exec-fx (first (filter #(= :fx/host (:fx/type %)) fx2))
                                    hwm-after-res (get-in st2 [:channel-hwm ch-id])
                                    [st3 fx3] (pipeline/complete-execution
                                               st2 {:lease-id lid
@@ -9308,7 +9307,7 @@
                                                    :ok? true :result {:echo seq-n}
                                                    :now-ms (+ 2010 (* 100 seq-n)) :current-epoch 10
                                                    :provider-sign-fn prov-sign-fn})
-                                   com-wal (first (filter #(= :wal-append-fsync (:op %)) fx3))
+                                   com-wal (first (filter #(= :barrier (:op %)) fx3))
                                    hwm-before-save (get-in st3 [:channel-hwm ch-id])
                                    wal-ok? (= :commit mode)
                                    [st4 _] (pipeline/complete-wal-write st3 {:lease-id lid :kind :commit :ok? wal-ok?})
@@ -9350,7 +9349,7 @@
                           free-req {:sender caller-hex :service-id "svc-free" :op :plugin.svc-free/run
                                     :req-id "free-1" :payload {:x val-n} :now-ms 3000 :current-epoch 10}
                           [fp1 ffx1] (pipeline/admit-call gateway free-req)
-                          fexec (first (filter #(= :fx/exec (:fx/type %)) ffx1))
+                          fexec (first (filter #(= :fx/host (:fx/type %)) ffx1))
                           [fp2 _] (pipeline/complete-execution
                                    fp1 {:lease-id (:lease-id fexec)
                                         :lease-generation (:lease-generation fexec)
@@ -9878,7 +9877,7 @@
                         gov-def (hub-sync/build-governance-replicate-envelope state :defer-crypto "global" :propose {:id seq-n} 0 ts)
                         gov-sig (hub-sync/build-governance-replicate-envelope state privkey "global" :propose {:id seq-n} 0 ts)]
                     (and (every? #(= :fx/crypto (get-in % [:crypto-effect :fx/type])) [def-nil ack-def gov-def])
-                         (= :sign-and-emit (get-in def-nil [:crypto-effect :op]))
+                         (= :sign-and-emit (get-in def-nil [:crypto-effect :mode]))
                          (= (:crypto-effect def-nil) (:crypto-effect def-kw))
                          (nil? (:signature def-nil))
                          (every? string? [(:signature signed) (get ack-sig "signature") (:signature gov-sig)]))))))

@@ -305,8 +305,8 @@
             [st4 _] (cap-dl/transition st3 {:type :datalog-worker-halted :session-id "s1" :generation (:generation st3)})
             [st5 _] (cap-dl/transition st4 {:type :start-session :session-id "s2" :proof-bytes 1024 :unsealed-bytes 1024 :now-ms 7100})
             [st6 fx-to] (cap-dl/transition st5 {:type :eval-timeout :session-id "s2" :generation (:generation st5)})]
-        (is (some #(and (= :fx/exec (:fx/type %))
-                        (= :cancel-datalog-session (:op %)))
+        (is (some #(and (= :fx/host (:fx/type %))
+                        (= :cancel-datalog-session (:action %)))
                   fx-bump))
         (is (= 1 (get-in st2 [:datalog :active-slots])) "Slot MUST remain pinned while :reaping")
         (is (some #(= :datalog-reaper-wedged (:code %)) fx-wedge))
@@ -2270,7 +2270,7 @@
       (is (false? (:ok? rollback-blocked)))
       (is (true? (:halt-crash-loop? rollback-blocked)))
       (is (= :mode-b-lkg-rollback-blocked (get-in rollback-blocked [:effects 0 :code])))
-      (is (not (some #(= :restore-lkg-light-bundle (:op %)) deploy-fx)))))
+      (is (not (some #(= :restore-lkg-light-bundle (:action %)) deploy-fx)))))
 
   (testing "Cross-runtime pre-W2 hydrate-startup-state compatibility and storage-rpc-datalog-query! envelope roundtrip"
     (let [kp-client (make-kp)

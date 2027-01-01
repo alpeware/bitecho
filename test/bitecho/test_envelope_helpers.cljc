@@ -345,12 +345,12 @@
   [gw-st req]
   (let [[s1 fx1] (pipeline/admit-call gw-st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
         cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx1))
-        wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx1))
+        wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :barrier (:op %))) fx1))
         diag-fx (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
     (cond
       cached {:ok? true :cached? true :gateway s1 :result (:result cached) :settlement-receipt (:settlement-receipt cached) :effects fx1}
       wal-fx (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id wal-fx) :kind :reserve :ok? true})
-                   ex (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+                   ex (first (filter #(= :fx/host (:fx/type %)) fx2))]
                {:ok? (some? ex) :cached? false :gateway s2 :lease-id (:lease-id ex)
                 :lease-generation (:lease-generation ex) :service-generation (:service-generation ex)
                 :effects (into fx1 fx2)})

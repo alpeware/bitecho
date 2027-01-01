@@ -1879,7 +1879,7 @@
          res (relay/reduce-relay relay-st0 {:type :relay-submit
                                             :envelope env
                                             :now-ms 1700000000000})
-         fwd-effects (filterv #(= :forward-to-validators (:op %)) (:effects res))]
+         fwd-effects (filterv #(= :validators (:to %)) (:effects res))]
      (and (true? (:ok? res))
           (if (= p2p-type :p2p-broadcast)
             (= 1 (count (:broadcasts (:state res))))

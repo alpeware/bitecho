@@ -188,7 +188,7 @@
                                                      outer-sub)]
                                      (merge rep-payload gossip-env {:p2p-broadcast? true})))
                     cache-eff (when blob
-                                {:fx/type :fx/cas :op :cache-put
+                                {:fx/type :fx/cas :op :put
                                  :cid cid
                                  :blob blob
                                  :size-bytes size-bytes
@@ -302,7 +302,7 @@
                                    (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data plain-data}))
                                  (common/sync-read-index-pointer base-st subnet path :storage pointer))
                 cache-eff (when blob
-                            {:fx/type :fx/cas :op :cache-put
+                            {:fx/type :fx/cas :op :put
                              :cid cid
                              :blob blob
                              :size-bytes (or size-bytes (fressian/count-bytes (:blob/bytes blob)))
@@ -359,7 +359,7 @@
                         (:network-receipt effective-map)
                         {:ok? false :detail "network-replication-unconfirmed"})
             [c-st c-fx] (commit-storage-put-outcome state (:publish-intent pub-meta) receipt)
-            prep-sends (filterv #(and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) clean-prep-fx)]
+            prep-sends (filterv #(and (= :fx/send (:fx/type %)) (= :envelope (:op %))) clean-prep-fx)]
         [c-st (into c-fx prep-sends)]))))
 
 (defn exec-storage-get
@@ -687,9 +687,9 @@
                              (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
                              (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
                              (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))
-                cache-effs (cond-> [{:fx/type :fx/cas :op :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+                cache-effs (cond-> [{:fx/type :fx/cas :op :put :tier :hot :cid cid :bytes (:blob/bytes blob)}]
                              (and chunked? manifest-blob-cid manifest-blob)
-                             (conj {:fx/type :fx/cas :op :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
+                             (conj {:fx/type :fx/cas :op :put :tier :hot :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
             (common/hub-ok next-state
                            (cond-> {"ok" true
                                     "subnet_id" subnet
@@ -1092,12 +1092,12 @@
                                                (some? exp-ms) (assoc "expires_at_ms" exp-ms)
                                                revoked? (assoc "revoked" true))
                                       :envelopes (when rep-envelope [rep-envelope])
-                                      :extra (into (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
+                                      :extra (into (cond-> [{:fx/type :fx/http :op :request :pool :bulk :action :replicate-pointer
                                                              :verb "capability-publish"
                                                              :subnet-id subnet
                                                              :path path
                                                              :cid cid}]
-                                                     rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
+                                                     rep-envelope (conj {:fx/type :fx/send :op :envelope
                                                                          :envelopes [rep-envelope]}))
                                                    (:effects rec-res))}))))))))))))
 

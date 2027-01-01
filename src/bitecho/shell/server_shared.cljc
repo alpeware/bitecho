@@ -167,7 +167,7 @@
    EDN lines. Returns `nil` when no WAL effects exist; fails closed on blank `state-dir`."
   [state-dir effects]
   (let [wal-recs (keep #(when (and (= :fx/persist (:fx/type %))
-                                   (= :wal-append-fsync (:op %)))
+                                   (contains? #{:barrier :wal-append-fsync} (:op %)))
                           (:record %))
                        effects)]
     (when (seq wal-recs)
@@ -282,7 +282,9 @@
      (kernel-exec/exec-effects!
       effs
       (cond-> {}
-        close-fn (assoc :close-resources
+        close-fn (assoc :close
+                        #(when (:resources %) (close-fn (:resources %)))
+                        :close-resources
                         (fn [eff] (ss-try #(close-fn (:resources eff)))))
         on-diagnose-fn (assoc :fx/diagnose on-diagnose-fn
                               :diagnose on-diagnose-fn))
@@ -2552,16 +2554,16 @@
             (do
               (when on-ingest-artifact! (on-ingest-artifact! env now-ms))
               (when (and (not replicated?) on-forward-validator!)
-                (doseq [eff (:effects r) :when (= :forward-to-validators (:op eff))]
+                (doseq [eff (:effects r) :when (and (= :envelope (:op eff)) (= :validators (:to eff)))]
                   (on-forward-validator! eff)))
               (when on-forward-agent!
-                (doseq [eff (:effects r) :when (= :forward-to-agents (:op eff))]
+                (doseq [eff (:effects r) :when (and (= :envelope (:op eff)) (= :agents (:to eff)))]
                   (on-forward-agent! eff)))
               (when (and on-replicate! (relay/should-replicate-to-peers? r {:replicated? replicated?}))
                 (on-replicate!))
               (on-wake-waiters!
                (or (get-in r [:response "recipient"])
-                   (some #(when (= :forward-to-validators (:op %)) (:recipient %)) (:effects r)))
+                   (some #(when (and (= :envelope (:op %)) (= :validators (:to %))) (:recipient %)) (:effects r)))
                (boolean (get-in r [:response "broadcast"])))
               (send-json! 200 (:response r)))
             (send-json! (classify-relay-send-error-status (:error r)) (:response r))))))))

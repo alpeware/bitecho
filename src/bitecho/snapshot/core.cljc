@@ -175,7 +175,7 @@
                                   :filename fname}
                       :pending nil
                       :writes-started (inc (long (:writes-started st 0))))
-        write-eff {:fx/type :fx/persist :op :write-snapshot
+        write-eff {:fx/type :fx/persist :op :async :kind :snapshot
                    :generation next-gen
                    :node-id nid
                    :epoch ep
@@ -254,7 +254,7 @@
               ep (long (or (:epoch event) (:epoch in-flight) 0))
               fname (or (:filename event) (:filename in-flight))
               pending (:pending st)
-              prune-eff {:fx/type :fx/persist :op :prune-snapshots
+              prune-eff {:fx/type :fx/persist :op :prune :kind :snapshots
                          :generation curr-gen
                          :node-id (:node-id st)
                          :current-epoch ep

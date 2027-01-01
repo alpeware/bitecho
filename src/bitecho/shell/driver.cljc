@@ -22,15 +22,13 @@
 (def ^:const default-max-inbound-queue "Default bounded inbound event queue capacity." 256)
 
 (def ^:private outbound-send-tags
-  #{:fx/send :send :broadcast :net-envelope :net/send-envelopes
-    :relay-send :http/replicate-pointer :http/replicate-blob :broadcast-heartbeat})
+  #{:fx/send :fx/http})
 
 (def ^:private reply-emit-ops
-  #{:rpc-reply :mealy-rpc-reply :send-peer-rpc-res :response :complete-rpc
-    :light/command-result :send-plugin-describe})
+  #{:reply})
 
 (def ^:private default-barrier-persist-ops
-  #{:save-root :wal-append-fsync})
+  #{:barrier})
 
 (defn- raw-tag-of [fx]
   (when (map? fx) (or (:fx/type fx) (:effect fx) (:type fx) (:kind fx))))
@@ -235,156 +233,64 @@
 (defn- ishell-host! [shell fx enq!] (fx/host-control! shell fx enq!))
 
 (def canonical-op-handlers
-  "Complete canonical dispatch table mapping every emitted `(:fx/type, :op)` pair
-   across all registered `:fx/*` families to real `bitecho.fx/IShell` handlers."
-  {;; :fx/cas
-   :cache-delete ishell-exec-one!
-   :cache-put ishell-exec-one!
-   :fetch-blob ishell-exec-one!
-   :get-chunk ishell-exec-one!
+  "BIP-081 W4 (CC-2): Orthogonal 28-op dispatch table across the 9 host-mechanic `:fx/*` families
+   (`<= 5` ops/family, `<= 30` ops total; `:fx/exec` and `:light/command-result` deleted;
+   `ishell-host!` bound exclusively to `:fx/host` ops)."
+  {;; :fx/send (1 op)
+   :envelope ishell-exec-one!
+   ;; :fx/stream (3 ops)
+   :listen ishell-exec-one!
+   :open ishell-exec-one!
+   :close ishell-exec-one!
+   ;; :fx/http (2 ops)
+   :request ishell-http-ctrl!
+   :respond ishell-exec-one!
+   ;; :fx/cas (4 ops)
+   :get ishell-exec-one!
    :put ishell-exec-one!
-   :put-cache-blob ishell-exec-one!
-   :put-chunk ishell-exec-one!
-   :write-cold-blob ishell-exec-one!
-   ;; :fx/crypto
+   :delete ishell-exec-one!
+   :stat ishell-exec-one!
+   ;; :fx/persist (5 ops)
+   :barrier ishell-barrier!
+   :async ishell-async-persist!
+   :prune ishell-async-persist!
+   :lock ishell-barrier!
+   :unlock ishell-barrier!
+   ;; :fx/crypto (3 ops)
+   :sign ishell-exec-one!
    :agree ishell-exec-one!
    :prf ishell-exec-one!
-   :sign ishell-exec-one!
-   :sign-and-emit ishell-exec-one!
-   :sign-envelope-v2 ishell-exec-one!
-   :sign-mldsa65 ishell-exec-one!
-   ;; :fx/emit
-   :accept-config-update ishell-exec-one!
-   :accept-offer ishell-exec-one!
-   :accept-pointer-move ishell-exec-one!
-   :accept-rollback-move ishell-exec-one!
-   :audit ishell-exec-one!
-   :audit-record ishell-exec-one!
-   :auto-update-applied ishell-exec-one!
-   :broadcast-channel ishell-exec-one!
-   :complete-rpc ishell-exec-one!
-   :emit ishell-exec-one!
-   :emit-event ishell-exec-one!
-   :gate-synced ishell-exec-one!
-   :leader-elected ishell-exec-one!
-   :lifecycle-phase ishell-exec-one!
-   :mealy-rpc-reply ishell-exec-one!
-   :obs-record ishell-exec-one!
-   :persist-committed ishell-exec-one!
-   :policy-updated ishell-exec-one!
-   :regression-seed-capture ishell-exec-one!
-   :reject-duplicate ishell-exec-one!
-   :response ishell-exec-one!
-   :return-cached-devops-response ishell-exec-one!
-   :rpc-reply ishell-exec-one!
-   :send-peer-rpc-res ishell-exec-one!
-   :send-plugin-describe ishell-exec-one!
-   :stdout-event ishell-exec-one!
-   :write-sink ishell-exec-one!
-   :light/command-result ishell-exec-one!
-   ;; :fx/exec
-   :cancel-datalog-session ishell-host!
-   :execute-mealy-turn ishell-host!
-   :execute-peer-rpc ishell-host!
-   :execute-plugin-invoke ishell-host!
-   :kill-mealy-process ishell-host!
-   :reconcile-ledger ishell-host!
-   :run-auto-sync ishell-host!
-   :submit-vault-spend-dac-issue ishell-host!
-   :vcs-export-git ishell-host!
-   :vcs-materialize-checkout ishell-host!
-   ;; :fx/host
-   :activate-leader ishell-host!
-   :apply-binpkgs ishell-host!
-   :apply-host-binpkgs ishell-host!
-   :atomic-swap-and-restart-light-node ishell-host!
-   :cold-reboot ishell-host!
-   :create-btrfs-snapshot ishell-host!
-   :enter-secondary ishell-host!
-   :exit-75-respawn ishell-host!
-   :kexec-reboot ishell-host!
-   :restore-lkg-light-bundle ishell-host!
-   :restore-lkg-node-bundle ishell-host!
-   :restore-pre-migration-snapshot ishell-host!
-   :restore-rootfs-snapshot ishell-host!
-   :revert-config-pointer ishell-host!
-   :stage-light-bundle ishell-host!
-   :swap-full-node-bundle ishell-host!
-   :take-rootfs-snapshot ishell-host!
-   :caretaker/stop ishell-host!
-   ;; :fx/persist
-   :fs-create-exclusive ishell-barrier!
-   :fs-reclaim-stale ishell-barrier!
-   :fs-release-lock ishell-barrier!
-   :persist-plugin-pins ishell-async-persist!
-   :persist-updater-policy ishell-async-persist!
-   :pointer-put ishell-async-persist!
-   :prune-snapshots ishell-async-persist!
-   :release-sends ishell-exec-one!
-   :save ishell-async-persist!
-   :save-root ishell-barrier!
-   :wal-append-fsync ishell-barrier!
-   :web-lock-request ishell-async-persist!
-   :write-snapshot ishell-async-persist!
-   ;; :fx/send
-   :anchor-to-parent ishell-http-ctrl!
-   :broadcast-dac-revocation ishell-exec-one!
-   :broadcast-heartbeat ishell-exec-one!
-   :dispatch-peer-replication ishell-http-bulk!
-   :eager-push-blob ishell-http-bulk!
-   :fanout-intent ishell-exec-one!
-   :fetch-bundle-blob ishell-http-bulk!
-   :fetch-bundle-mesh-chunks ishell-exec-one!
-   :fetch-crl ishell-http-ctrl!
-   :fetch-pointer ishell-http-ctrl!
-   :fetch-quorum-sync ishell-http-ctrl!
-   :forward-to-agents ishell-exec-one!
-   :forward-to-validators ishell-exec-one!
-   :net-envelope ishell-exec-one!
-   :replicate-pointer ishell-http-bulk!
-   :send-ledger-sync-request ishell-exec-one!
-   :send-transport ishell-exec-one!
-   :transmit-rpc ishell-exec-one!
-   :http/fetch-keybox-bundle ishell-http-ctrl!
-   :http/post-directory ishell-http-ctrl!
-   :http/replicate-pointer ishell-http-bulk!
-   :net/send-envelopes ishell-exec-one!
-   ;; :fx/stream
-   :close ishell-exec-one!
-   :close-node ishell-exec-one!
-   :close-p2p-peer ishell-exec-one!
-   :close-peer ishell-exec-one!
-   :send-frame ishell-exec-one!
-   :close-resources ishell-exec-one!
-   :destroy-socket ishell-exec-one!
-   :dial ishell-exec-one!
-   :downgrade-to-mesh ishell-exec-one!
-   :end-socket ishell-exec-one!
-   :force-destroy-pair ishell-exec-one!
-   :open ishell-exec-one!
-   :p2p-dial ishell-exec-one!
-   :send ishell-exec-one!
-   ;; :fx/timer
-   :cancel-auto-sync-timer ishell-exec-one!
-   :cancel-drain-timeout ishell-exec-one!
-   :cancel-timer ishell-exec-one!
-   :clear-drain-timeout ishell-exec-one!
-   :reschedule-auto-sync ishell-exec-one!
-   :reschedule-timer ishell-exec-one!
-   :schedule-drain-timeout ishell-exec-one!
-   :schedule-http-retry ishell-exec-one!})
+   ;; :fx/timer (2 ops)
+   :set ishell-exec-one!
+   :cancel ishell-exec-one!
+   ;; :fx/emit (3 ops)
+   :event ishell-exec-one!
+   :reply ishell-exec-one!
+   :sink ishell-exec-one!
+   ;; :fx/host (5 ops — ONLY family routed to IShell/host-control!)
+   :spawn ishell-host!
+   :kill ishell-host!
+   :stage-bundle ishell-host!
+   :activate-bundle ishell-host!
+   :snapshot-fs ishell-host!})
 
 (defn dispatch-canonical-op!
   "Dispatches a single normalized canonical `:fx/*` effect through `canonical-op-handlers`
    against `shell` (implementing `bitecho.fx/IShell`)."
   [shell fx enqueue-events!]
   (let [nfx (fx/normalize-effect fx)
+        ft (:fx/type nfx)
         h (get canonical-op-handlers (:op nfx))]
     (cond
-      (and (= :fx/persist (:fx/type nfx)) (contains? nfx :barrier?))
+      (and (= :fx/persist ft) (contains? nfx :barrier?))
       (if (:barrier? nfx)
         (fx/write-barrier-fsync! shell nfx enqueue-events!)
         (fx/write-async-atomic! shell nfx enqueue-events!))
+
+      (and (= :fx/http ft) (= :request (:op nfx)))
+      (if (#{:bulk :bulk-replication} (:pool nfx))
+        (ishell-http-bulk! shell nfx enqueue-events!)
+        (ishell-http-ctrl! shell nfx enqueue-events!))
 
       (fn? h) (h shell nfx enqueue-events!)
       :else (fx/exec-effects! shell [nfx] enqueue-events!))))
@@ -413,7 +319,7 @@
     (when-let [f (:on-http-request @state-atom)] (f entry enqueue-events!))))
 
 (defn shell-host-control!
-  "Shared `:fx/host` / `:fx/exec` adapter helper."
+  "Shared `:fx/host` adapter helper (OS/process lifecycle only)."
   [state-atom fx enqueue-events!]
   (swap! state-atom update :host-ops schema/conj-bounded fx)
   (when-let [f (:on-host-control @state-atom)] (f fx enqueue-events!)))
@@ -434,8 +340,8 @@
     (do
       (swap! state-atom
              #(case (:op fx)
-                :put-chunk (assoc-in % [:cas (:cid fx)] (:bytes fx))
-                :delete-chunk (update % :cas dissoc (:cid fx))
+                (:put :put-chunk) (assoc-in % [:cas (:cid fx)] (:bytes fx))
+                (:delete :delete-chunk) (-> % (update :cas dissoc (:cid fx)) (update :cas-ops schema/conj-bounded fx))
                 (update % :cas-ops schema/conj-bounded fx)))
       nil)))
 
@@ -445,12 +351,13 @@
   (case (:fx/type fx)
     (:fx/stream :fx/send) (do (when-let [f (:on-stream-send @state-atom)] (f fx))
                               (swap! state-atom update :sent-stream-frames schema/conj-bounded fx))
+    :fx/http (shell-http-request! state-atom fx enqueue-events! 16)
     :fx/cas (shell-cas-op! state-atom fx)
     :fx/persist (persist-fn state-atom fx enqueue-events! (boolean (if (contains? fx :barrier?) (:barrier? fx) true)))
     :fx/crypto (shell-crypto-op! state-atom fx enqueue-events!)
     :fx/timer (do (when-let [f (:on-timer @state-atom)] (f fx))
                   (swap! state-atom update :timers schema/conj-bounded fx))
-    (:fx/host :fx/exec) (shell-host-control! state-atom fx enqueue-events!)
+    :fx/host (shell-host-control! state-atom fx enqueue-events!)
     (:fx/emit :fx/diagnose) (do (when-let [f (:on-telemetry @state-atom)] (f fx))
                                 (swap! state-atom update :telemetry schema/conj-bounded fx))
     nil))
@@ -776,7 +683,11 @@
            (let [[fx step-r] (swap-transition! root-atom
                                                (fn [st]
                                                  (let [raw (step-fn st (first q))
-                                                       [st' effs] (fx/normalize-step-result st raw)
+                                                       [st' effs] (fx/normalize-step-result
+                                                                   st
+                                                                   (if (and (vector? raw) (= 3 (count raw)))
+                                                                     (subvec raw 0 2)
+                                                                     raw))
                                                        extra (when (vector? raw) (nth raw 2 nil))]
                                                    [st' [effs extra]])))
                  res (exec-effects! fx handlers opts)]
@@ -785,24 +696,24 @@
                     (if (zero? d) step-r first-res)))))))))
 
 (defn exec-conn-effects!
-  "Shared Rule 4/5 connection-transition effect runner (`:close-node`, `:diagnose`, `:ignore-stale`)."
+  "Shared Rule 4/5 connection-transition effect runner (`:close`, `:fx/diagnose`)."
   [effects {:keys [close-node! on-diagnose! diagnose-fn diagnostics-atom]}]
   (let [dfn (or on-diagnose! diagnose-fn)
         diag! #(do (when (fn? dfn) (dfn %))
                    (when (and diagnostics-atom
                               #?(:clj (instance? clojure.lang.IAtom diagnostics-atom)
                                  :cljs (satisfies? IAtom diagnostics-atom)))
-                     (swap! diagnostics-atom (fn [c] (vec (take-last 64 (conj (vec c) %)))))))]
-    (exec-effects! effects {:close-node #(when (and (:node %) close-node!) (close-node! (:node %)))
-                            :fx/diagnose diag! :diagnose diag! :ignore-stale diag!})))
+                     (swap! diagnostics-atom (fn [c] (vec (take-last 64 (conj (vec c) %)))))))
+        close! #(when (and (:node %) close-node!) (close-node! (:node %)))]
+    (exec-effects! effects {:close close! :fx/diagnose diag! :diagnose diag!})))
 
 (defn exec-writer-effects!
-  "Shared snapshot-writer effect runner (`:write-snapshot`, `:prune-snapshots`, `:fx/diagnose`)."
+  "Shared snapshot-writer effect runner (`:async` snapshot write, `:prune` snapshots, `:fx/diagnose`)."
   [effects {:keys [write-snapshot! prune-snapshots! on-diagnose!]}]
   (exec-effects! effects
                  (cond-> {}
-                   (fn? write-snapshot!) (assoc :write-snapshot write-snapshot!)
-                   (fn? prune-snapshots!) (assoc :prune-snapshots prune-snapshots!)
+                   (fn? write-snapshot!) (assoc :async write-snapshot!)
+                   (fn? prune-snapshots!) (assoc :prune prune-snapshots!)
                    (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose! :diagnose on-diagnose!))))
 
 (defn run-writer-step!
@@ -824,22 +735,23 @@
         (recur wst' next-effs ok1 (or wrote? (boolean (some :wrote? follow-up-events))) (inc depth))))))
 
 (defn exec-wal-effects!
-  "Shared gateway WAL effect runner (`:append-wal`, `:fx/diagnose`) backed by `exec-effects!`."
+  "Shared gateway WAL effect runner (`:barrier` WAL append, `:fx/diagnose`) backed by `exec-effects!`."
   [effects {:keys [append-wal! on-diagnose!]}]
   (exec-effects! effects
                  (cond-> {}
-                   (fn? append-wal!) (assoc :append-wal append-wal! [:fx/persist :append-wal] append-wal!)
+                   (fn? append-wal!) (assoc :barrier append-wal! [:fx/persist :barrier] append-wal!
+                                            :append-wal append-wal! [:fx/persist :append-wal] append-wal!)
                    (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose! :diagnose on-diagnose!))
                  (when (fn? on-diagnose!) {:on-diagnose! on-diagnose!})))
 
 (defn exec-mesh-conn-effects!
-  "Shared validator mesh connection effect runner (`:close-node`, `:fx/diagnose`, `:ignore-stale`)
+  "Shared validator mesh connection effect runner (`:close`, `:fx/diagnose`)
    backed by `exec-effects!`."
   [effects {:keys [close-node! on-diagnose!]}]
   (let [c #(when (:node %) (close-node! (:node %)))]
     (exec-effects! effects
                    (cond-> {}
-                     (fn? close-node!) (assoc :close-node c [:fx/stream :close-node] c)
+                     (fn? close-node!) (assoc :close c [:fx/stream :close] c :close-node c [:fx/stream :close-node] c)
                      (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose! :diagnose on-diagnose! :ignore-stale on-diagnose!))
                    (when (fn? on-diagnose!) {:on-diagnose! on-diagnose!}))))
 
@@ -848,43 +760,56 @@
    Node full-node, browser, and JVM updater shells, backed by `exec-effects!`."
   [eff io dispatch!]
   (let [opt (fn [k & args] (when-let [f (get io k)] (apply f args)))
-        http! (:fetch-http! io)]
+        http! (:fetch-http! io)
+        handle-pointer!
+        #(let [u (:pointer-url io)]
+           (http! u {:proxy-url (:proxy-url %) :timeout-ms 15000}
+                  (fn [res]
+                    (let [c (app-rel/classify-updater-pointer-response
+                             {:res res :pointer-url u :trusted-deploy-authorities (:trusted-deploy-authorities io)
+                              :mesh-connected? (boolean (opt :mesh-connected?)) :epoch (opt :read-epoch) :generation (:generation %)})]
+                      (if (:ok? c) (do (opt :on-pointer-ok! c) (dispatch! (:event c))) (opt :on-pointer-error! c))))))
+        handle-crl!
+        #(when (schema/non-blank-str? (:crl-url %))
+           (http! (:crl-url %) {:proxy-url (:proxy-url %) :timeout-ms 15000}
+                  (fn [res]
+                    (let [c (app-rel/classify-updater-crl-response
+                             {:res res :crl-url (:crl-url %) :from-poll? (:from-poll? %) :epoch (opt :read-epoch) :generation (:generation %)})]
+                      (when-not (:ok? c) (opt :on-crl-error! c))
+                      (dispatch! (:event c))))))
+        handle-blob!
+        #(let [u (or (:url %) (app-rel/build-blob-fetch-url (:pointer-url io) (:cid %)))]
+           (http! u {:proxy-url (:proxy-url %) :timeout-ms (if (:range %) 15000 30000) :range (:range %)}
+                  (fn [res]
+                    (let [c (app-rel/classify-updater-blob-response
+                             {:res res :cid (:cid %) :range-vec (:range %) :generation (:generation %) :url u})]
+                      (when (:stage-bytes? c) (opt :set-staged-bytes! (:bytes c)))
+                      (when (:diagnose? c) (opt :on-blob-error! (:diagnose-detail c)))
+                      (dispatch! (:event c))))))]
     (exec-effects!
      [eff]
-     {:fetch-pointer
-      #(let [u (:pointer-url io)]
-         (http! u {:proxy-url (:proxy-url %) :timeout-ms 15000}
-                (fn [res]
-                  (let [c (app-rel/classify-updater-pointer-response
-                           {:res res :pointer-url u :trusted-deploy-authorities (:trusted-deploy-authorities io)
-                            :mesh-connected? (boolean (opt :mesh-connected?)) :epoch (opt :read-epoch) :generation (:generation %)})]
-                    (if (:ok? c) (do (opt :on-pointer-ok! c) (dispatch! (:event c))) (opt :on-pointer-error! c))))))
-      :fetch-crl
-      #(when (schema/non-blank-str? (:crl-url %))
-         (http! (:crl-url %) {:proxy-url (:proxy-url %) :timeout-ms 15000}
-                (fn [res]
-                  (let [c (app-rel/classify-updater-crl-response
-                           {:res res :crl-url (:crl-url %) :from-poll? (:from-poll? %) :epoch (opt :read-epoch) :generation (:generation %)})]
-                    (when-not (:ok? c) (opt :on-crl-error! c))
-                    (dispatch! (:event c))))))
-      :persist-updater-policy #(when (map? (:policy %)) (opt :persist-policy! (:policy %)))
-      :fetch-bundle-mesh-chunks #(opt :fetch-mesh-chunks! % dispatch!)
-      :schedule-http-retry #(opt :schedule-retry! (max 100 (long (or (:delay-ms %) 1000)))
-                                 (fn [] (dispatch! {:type :http-retry-timer-fired :generation (:generation %)})))
-      :fetch-bundle-blob
-      #(let [u (or (:url %) (app-rel/build-blob-fetch-url (:pointer-url io) (:cid %)))]
-         (http! u {:proxy-url (:proxy-url %) :timeout-ms (if (:range %) 15000 30000) :range (:range %)}
-                (fn [res]
-                  (let [c (app-rel/classify-updater-blob-response
-                           {:res res :cid (:cid %) :range-vec (:range %) :generation (:generation %) :url u})]
-                    (when (:stage-bytes? c) (opt :set-staged-bytes! (:bytes c)))
-                    (when (:diagnose? c) (opt :on-blob-error! (:diagnose-detail c)))
-                    (dispatch! (:event c))))))
-      :stage-light-bundle #(opt :stage-bundle! %)
-      :atomic-swap-and-restart-light-node #(opt :atomic-swap! % dispatch!)
-      :restore-lkg-light-bundle #(opt :restore-lkg! %)
-      :diagnose #(opt :on-diagnose! %)
-      :obs-record #(opt :on-obs-record! %)})))
+     {[:fx/send :envelope]
+      #(case (:call-op %)
+         :fetch-pointer (handle-pointer! %)
+         :fetch-crl (handle-crl! %)
+         :fetch-bundle-mesh-chunks (opt :fetch-mesh-chunks! % dispatch!)
+         (opt :fetch-mesh-chunks! % dispatch!))
+      [:fx/http :request]
+      #(case (:action %)
+         :fetch-pointer (handle-pointer! %)
+         :fetch-crl (handle-crl! %)
+         :fetch-bundle-blob (handle-blob! %)
+         (handle-blob! %))
+      [:fx/persist :async] #(when (map? (:policy %)) (opt :persist-policy! (:policy %)))
+      [:fx/timer :set] #(opt :schedule-retry! (max 100 (long (or (:delay-ms %) 1000)))
+                             (fn [] (dispatch! {:type :http-retry-timer-fired :generation (:generation %)})))
+      [:fx/host :stage-bundle] #(opt :stage-bundle! %)
+      [:fx/host :activate-bundle] #(case (:action %)
+                                     :restore-lkg-light-bundle (opt :restore-lkg! %)
+                                     (opt :atomic-swap! % dispatch!))
+      [:fx/emit :event] #(when (= :obs-record (:kind %)) (opt :on-obs-record! %))
+      [:fx/emit :sink] #(opt :on-obs-record! %)
+      :diagnose #(opt :on-diagnose! %)})))
 
 (defn make-shell-exec-handlers
   "Builds a canonical cross-platform `step-and-exec!` handler map delegating all
@@ -974,7 +899,7 @@
 (defn- reject-stale-generation
   [st cur-gen op event err-code]
   [(-> st (update :ignored-stale inc0) (update :dropped inc0))
-   [{:fx/type :fx/diagnose :code err-code :op op
+   [{:fx/type :fx/diagnose :code err-code :event-op op
      :expected-generation cur-gen :actual-generation (:generation event)}]])
 
 (defn transition-shell-lifecycle
@@ -992,33 +917,33 @@
       :dial-start
       (let [ng (inc cur-gen)]
         [(assoc st :phase :dialing :generation ng :last-error nil)
-         [{:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
+         [{:fx/type :fx/stream :op :open :mode :dial :peer-id pid :generation ng}]])
       :reconnect
       (let [ng (inc cur-gen)]
         [(-> st (assoc :phase :dialing :generation ng :last-error nil) (update :close-count inc0))
-         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
-          {:fx/type :fx/stream :op :dial :peer-id pid :generation ng}]])
+         [{:fx/type :fx/stream :op :close :target :node :peer-id pid :generation cur-gen}
+          {:fx/type :fx/stream :op :open :mode :dial :peer-id pid :generation ng}]])
       :dial-open
       (with-gen #(vector (assoc st :phase :open :last-error nil)
-                         [{:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :open :generation cur-gen}]))
+                         [{:fx/type :fx/emit :op :event :topic :stdout :kind :lifecycle-phase :peer-id pid :phase :open :generation cur-gen}]))
       :dial-fail
       (with-gen #(let [err (or (:error event) :dial-failed)]
                    [(-> st (assoc :phase :degraded :last-error err) (update :dial-failures inc0) (update :dropped inc0))
                     [{:fx/type :fx/diagnose :code :shell-dial-failed :error err :peer-id pid :generation cur-gen}]]))
       :close
       (with-gen #(vector (-> st (assoc :phase :closed :last-error (:reason event)) (update :close-count inc0))
-                         [{:fx/type :fx/stream :op :close-node :peer-id pid :generation cur-gen}
-                          {:fx/type :fx/emit :op :lifecycle-phase :peer-id pid :phase :closed :generation cur-gen}]))
+                         [{:fx/type :fx/stream :op :close :target :node :peer-id pid :generation cur-gen}
+                          {:fx/type :fx/emit :op :event :topic :stdout :kind :lifecycle-phase :peer-id pid :phase :closed :generation cur-gen}]))
       :persist-start
       (let [rid (:req-id event)]
         [(assoc st :pending-persist {:req-id rid :generation cur-gen})
-         [{:fx/type :fx/persist :op :save :req-id rid :generation cur-gen}]])
+         [{:fx/type :fx/persist :op :async :req-id rid :generation cur-gen}]])
       :persist-ack
       (with-gen #(let [exp (get-in st [:pending-persist :req-id])
                        act (:req-id event)]
                    (if (and (some? (:pending-persist st)) (= act exp))
                      [(assoc st :pending-persist nil :last-error nil)
-                      [{:fx/type :fx/emit :op :persist-committed :req-id act :generation cur-gen}]]
+                      [{:fx/type :fx/emit :op :event :topic :stdout :kind :persist-committed :req-id act :generation cur-gen}]]
                      [(update st :dropped inc0)
                       [{:fx/type :fx/diagnose :code :persist-ack-req-id-mismatch
                         :expected-req-id exp :actual-req-id act :generation cur-gen}]])))
@@ -1027,7 +952,7 @@
                    [(-> st (assoc :pending-persist nil :last-error err) (update :dropped inc0))
                     [{:fx/type :fx/diagnose :code :shell-persist-failed :error err
                       :req-id (:req-id event) :generation cur-gen}]]))
-      [(update st :dropped inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :op op}]])))
+      [(update st :dropped inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :event-op op}]])))
 
 (defn dial-shell-lifecycle!
   "Advances `:shell-lifecycle` on `node-atom` with `:dial-start` and routes `:fx/diagnose` to `on-diag!`."
@@ -1066,14 +991,14 @@
       (let [diags' (into diags (filter fx/diagnose? effs))
             act (first (remove fx/diagnose? effs))
             step #(lock-core/transition-lock st (assoc % :generation (:generation act) :now-ms now-ms))]
-        (case (:op act)
-          :fs-create-exclusive
+        (case (or (:mode act) (:action act) (:kind act) (:op act))
+          (:create-exclusive :fs-create-exclusive)
           (if (= :created (if (alive? (:pid ctrl-h)) :exists ((:write-exclusive! io) lp (:payload act))))
             (let [[s' e'] (step {:type :create-exclusive-ok})] (recur s' e' diags'))
             (let [h (or ((:read-lock-holder io) lp cp) ctrl-h)
                   [s' e'] (step {:type :create-exclusive-exists :existing-holder h :holder-alive? (alive? (:pid h))})]
               (recur s' e' diags')))
-          :fs-reclaim-stale
+          (:reclaim-stale :fs-reclaim-stale)
           (do (when ((:exists? io) lp) (try ((:delete-file! io) lp) (catch #?(:clj Exception :cljs :default) _ nil)))
               (let [[s' e'] (step (if (= :created ((:write-exclusive! io) lp (:payload act)))
                                     {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid act)}

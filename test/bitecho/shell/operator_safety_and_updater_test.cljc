@@ -57,6 +57,9 @@
 ;; Test Helpers
 ;; =============================================================================
 
+(defn- has-diag? [effs r]
+  (some #(and (= :fx/diagnose (:fx/type %)) (= r (:reason %))) effs))
+
 (defn- gen-kp
   [seed]
   (let [kp (crypto/generate-keypair seed)]
@@ -156,9 +159,7 @@
                          (= :legacy-global-subnet-retired (:error res))
                          (= expected-persisted (:subnet-id st'))
                          (pos? (long (get-in st' [:diagnostics :legacy-global-subnet-rejected] 0)))
-                         (some #(and (= :fx/diagnose (:fx/type %))
-                                     (= :legacy-global-subnet-rejected (:reason %)))
-                               effs))
+                         (has-diag? effs :legacy-global-subnet-rejected))
 
                     blank-or-same?
                     (and (:ok? res)
@@ -172,9 +173,7 @@
                          (true? (:blocked? res))
                          (= expected-persisted (:subnet-id st'))
                          (= 1 (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0)))
-                         (some #(and (= :fx/diagnose (:fx/type %))
-                                     (= :cross-network-subnet-switch-blocked (:reason %)))
-                               effs)
+                         (has-diag? effs :cross-network-subnet-switch-blocked)
                          ;; Persisted sessions/account preserved when blocked
                          (= 1 (count (:sessions st'))))
 
@@ -530,27 +529,26 @@
                        st2 {:type :drain-progress :side :backend :elapsed-ms 30001 :generation 1})]
       (is (= :draining (:phase st1))
           "Clean :socket-close with peer-fin? true must route through :draining (no premature RST)")
-      (is (some #(and (= :end-socket (:op %)) (= :backend (:side %))) effs1))
-      (is (some #(and (= :schedule-drain-timeout (:op %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1))
-      (is (not-any? #(= :destroy-socket (:op %)) effs1))
+      (is (some #(and (= :end (:mode %)) (= :backend (:side %))) effs1))
+      (is (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1))
+      (is (not-any? #(= :destroy (:mode %)) effs1))
 
       ;; Progress resets inactivity timer
       (is (= :draining (:phase st2)))
-      (is (some #(= :cancel-drain-timeout (:op %)) effs2))
-      (is (some #(= :schedule-drain-timeout (:op %)) effs2))
+      (is (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs2))
+      (is (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %))) effs2))
 
       ;; Exceeding 30000ms hard ceiling force-closes with counted :passthrough-drain-timeout
       (is (= :closed (:phase st3)))
-      (is (some #(= :cancel-drain-timeout (:op %)) effs3))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :passthrough-drain-timeout (:reason %))) effs3))
-      (is (some #(= :destroy-socket (:op %)) effs3))))
+      (is (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs3))
+      (is (has-diag? effs3 :passthrough-drain-timeout))
+      (is (some #(= :destroy (:mode %)) effs3))))
 
   (testing "Global max-draining-pairs cap evicts oldest with counted :passthrough-drain-cap-evicted"
     (let [res (core-infra/enforce-draining-pair-cap ["p1" "p2" "p3"] "p4" 3)]
       (is (= ["p2" "p3" "p4"] (:draining-order res)))
       (is (= "p1" (:evicted-pair-id res)))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :passthrough-drain-cap-evicted (:reason %)))
-                (:effects res))))))
+      (is (has-diag? (:effects res) :passthrough-drain-cap-evicted)))))
 
 ;; =============================================================================
 ;; §2.6.2 Pure Sans-IO Chunked Mesh-First Auto-Updater
@@ -608,7 +606,7 @@
                                                              :pointer ptr
                                                              :mesh-connected? true
                                                              :generation 1})
-          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
+          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1))
           ;; 2. Poll tick while :fetching-mesh MUST be suppressed (zero generation livelock!)
           [st1-poll effs1-poll] (app-rel/reduce-light-update-tick st1 {:type :poll-tick :generation (:generation st1)})
           ;; 3. Mesh fetch fails (e.g. probe timeout / :mesh-cid-mismatch) -> counted fallback to :fetching-https
@@ -638,19 +636,19 @@
       ;; Livelock guard
       (is (= (:generation st1) (:generation st1-poll)) "Poll during active fetch must NOT bump generation")
       (is (= :fetching-mesh (:phase st1-poll)))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :update-poll-suppressed (:reason %))) effs1-poll))
+      (is (has-diag? effs1-poll :update-poll-suppressed))
 
       ;; HTTPS fallback
       (is (= :fetching-https (:phase st2)))
       (is (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback])))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-update-mesh-fallback (:reason %))) effs2))
-      (is (some #(= :fetch-bundle-blob (:op %)) effs2))
+      (is (has-diag? effs2 :auto-update-mesh-fallback))
+      (is (some #(= :fetch-bundle-blob (:action %)) effs2))
 
       ;; LKG rollback + CID quarantine
       (is (contains? (:quarantined-cids st4) target-cid))
-      (is (some #(= :restore-lkg-light-bundle (:op %)) effs4))
+      (is (some #(= :restore-lkg-light-bundle (:action %)) effs4))
       (is (= :watching (:phase st5)))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs5))))
+      (is (has-diag? effs5 :light-update-quarantined-cid))))
 
   (testing "Gate 5(a): connected mesh peer serves multi-chunk BIP-017a blob -> reassembled bytes match SHA-256 CID with 0 HTTPS requests"
     (let [signer (make-pqc-deploy-signer "bip021-611")
@@ -675,7 +673,7 @@
                                                              :pointer ptr
                                                              :mesh-connected? true
                                                              :generation 1})
-          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
+          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1))
           ;; Execute pure multi-chunk request/serve/reassemble loop over mock mesh peer
           loop-res (loop [asm (app-rel/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
                           req (app-rel/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
@@ -694,10 +692,10 @@
       (is (= 3 (:chunks-served loop-res)) "400+ KiB blob must be fetched in 3 chunks <= 192 KiB each")
       (is (= target-cid (deploy/sha256-hex (:bytes loop-res))))
       (is (zero? @https-calls) "Gate 5(a): 0 HTTPS requests when mesh peer serves the blob")
-      (is (not-any? #(= :fetch-bundle-blob (:op %)) effs1))
+      (is (not-any? #(= :fetch-bundle-blob (:action %)) effs1))
       (is (= :health-checking (:phase st2)))
-      (is (some #(= :stage-light-bundle (:op %)) effs2))
-      (is (some #(= :atomic-swap-and-restart-light-node (:op %)) effs2))))
+      (is (some #(= :stage-bundle (:op %)) effs2))
+      (is (some #(= :atomic-swap-and-restart-light-node (:action %)) effs2))))
 
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
@@ -776,13 +774,13 @@
       (is (= bad-cid (:last-rollback-cid st-rb)))
       (is (= 1 (:rollback-count st-rb)))
       (is (contains? (:quarantined-cids st-rb) bad-cid))
-      (is (some #(= :restore-lkg-light-bundle (:op %)) effs-rb))
-      (is (some #(= :fetch-pointer (:op %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs-q))
+      (is (some #(= :restore-lkg-light-bundle (:action %)) effs-rb))
+      (is (some #(= :fetch-pointer (:call-op %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
+      (is (has-diag? effs-q :light-update-quarantined-cid))
       (is (= :fetching-https (:phase st-b1)))
-      (is (some #(= :fetch-bundle-blob (:op %)) effs-b1))
+      (is (some #(= :fetch-bundle-blob (:action %)) effs-b1))
       (is (= :health-checking (:phase st-b2)))
-      (is (some #(= :atomic-swap-and-restart-light-node (:op %)) effs-b2))
+      (is (some #(= :atomic-swap-and-restart-light-node (:action %)) effs-b2))
       (is (= :watching (:phase st-b3)))
       (is (= good-cid (:current-cid st-b3)))
       (is (= "0.23.23" (:current-version st-b3))))))
@@ -919,11 +917,9 @@
                               (= :none (:trusted-dac-anchors echo))
                               (= :cleared (:trusted-dac-anchors-provenance echo))
                               (= 1 (long (get-in st1 [:diagnostics :cleared-trusted-dac-anchors] 0)))
-                              (some #(and (= :fx/diagnose (:fx/type %))
-                                          (= :cleared-trusted-dac-anchors (:reason %)))
-                                    effs)
+                              (has-diag? effs :cleared-trusted-dac-anchors)
                               (some #(and (= :fx/emit (:fx/type %))
-                                          (= :stdout-event (:op %))
+                                          (= :event (:op %))
                                           (= "cleared-trusted-dac-anchors" (get-in % [:payload "event"])))
                                     effs))
 
@@ -934,11 +930,9 @@
                                 (= :config (:trusted-dac-anchors-provenance echo))
                                 (= (vec (sort persisted-set)) (:trusted-dac-anchors echo))
                                 (= 1 (long (get-in st1 [:diagnostics :inherited-trusted-dac-anchors] 0)))
-                                (some #(and (= :fx/diagnose (:fx/type %))
-                                            (= :inherited-trusted-dac-anchors (:reason %)))
-                                      effs)
+                                (has-diag? effs :inherited-trusted-dac-anchors)
                                 (some #(and (= :fx/emit (:fx/type %))
-                                            (= :stdout-event (:op %))
+                                            (= :event (:op %))
                                             (= "inherited-trusted-dac-anchors" (get-in % [:payload "event"])))
                                       effs))
                            (and (empty? (:trusted-dac-anchors st1))
@@ -1071,9 +1065,7 @@
                        (empty? (:storage-pointers st1))
                        (empty? (:storage-min-seqs st1))
                        (= 1 (long (get-in st1 [:diagnostics :storage-publish-failed] 0)))
-                       (some #(and (= :fx/diagnose (:fx/type %))
-                                   (= :storage-publish-failed (:reason %)))
-                             (:effects res))))))
+                       (has-diag? (:effects res) :storage-publish-failed)))))
 
 (defspec ^{:doc "Row 7 Property: prepare-storage-put + commit-storage-put-outcome commits ONLY on verified network receipt and fails closed on HTTP/transport error."}
   prop-row7-storage-put-prepare-and-commit-lifecycle 40
@@ -1135,9 +1127,7 @@
                        (true? (get resp "local_only"))
                        (= 1 (get resp "seq"))
                        (= 1 (long (get-in st1 [:diagnostics :storage-put-local-only] 0)))
-                       (some #(and (= :fx/diagnose (:fx/type %))
-                                   (= :storage-put-local-only (:reason %)))
-                             (:effects res))))))
+                       (has-diag? (:effects res) :storage-put-local-only)))))
 
 ;; =============================================================================
 ;; ROW 9: Canonical Send-Path Error Taxonomy (bitecho.errors.core)
@@ -1205,7 +1195,7 @@
       (is (true? (get resp "recoverable")))
       (is (map? (get resp "detail")))
       (is (pos? (long (get-in st1 [:diagnostics :session-not-open] 0))))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :session-not-open (:reason %))) (:effects res)))))
+      (is (has-diag? (:effects res) :session-not-open))))
 
   (testing "exec-broadcast with insufficient balance returns canonical validation error with counted Rule 5 :diagnose"
     (let [kp (crypto/generate-keypair "bip022-row9-bcast-seed")
@@ -1622,13 +1612,10 @@
                                                                        :now-ms next-now
                                                                        :active? true
                                                                        :visibility (:visibility c)})
-                              fetch-effs (filter #(= :fetch-quorum-sync (:op %)) effs)]
+                              fetch-effs (filter #(= :fetch-quorum-sync (:call-op %)) effs)]
                           (if (cond
                                 was-secondary? (empty? fetch-effs)
-                                was-in-flight? (and (empty? fetch-effs)
-                                                    (some #(and (= :fx/diagnose (:fx/type %))
-                                                                (= :auto-sync-tick-skipped-in-flight (:reason %)))
-                                                          effs))
+                                was-in-flight? (and (empty? fetch-effs) (has-diag? effs :auto-sync-tick-skipped-in-flight))
                                 :else (= 1 (count fetch-effs)))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
@@ -1650,7 +1637,7 @@
                               stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                               (= :auto-sync-stalled (:reason %)))
                                                         effs))
-                              emit-ev (first (filter #(= :emit-event (:op %)) effs))]
+                              emit-ev (first (filter #(= :event (:op %)) effs))]
                           (if (and (false? (:in-flight? st'))
                                    (some? emit-ev)
                                    (if should-stall?
@@ -1670,7 +1657,7 @@
                                                                        :now-ms next-now
                                                                        :error (:error c)})]
                           (if (and (false? (:in-flight? st'))
-                                   (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-failed (:reason %))) effs))
+                                   (has-diag? effs :auto-sync-failed))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -1679,7 +1666,7 @@
                                                                        :generation cur-gen
                                                                        :now-ms next-now})]
                           (if (and (false? (:in-flight? st'))
-                                   (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-timeout (:reason %))) effs))
+                                   (has-diag? effs :auto-sync-timeout))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -1698,7 +1685,7 @@
                                                                        :generation cur-gen
                                                                        :now-ms next-now})]
                           (if (or (not= :secondary (:role st))
-                                  (empty? (filter #(= :fetch-quorum-sync (:op %)) effs)))
+                                  (empty? (filter #(= :fetch-quorum-sync (:call-op %)) effs)))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -1710,7 +1697,7 @@
                           (if (and (= (:role c) (:role st'))
                                    (if (and was-sec? (#{:leader :single} (:role c)))
                                      (and (> (:generation st') cur-gen)
-                                          (some #(= :fetch-quorum-sync (:op %)) effs))
+                                          (some #(= :fetch-quorum-sync (:call-op %)) effs))
                                      true))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))))))))
@@ -1745,7 +1732,7 @@
                                      [st' effs] (sync-core/step-auto-sync st ev)
                                      frozen-ms (- t' 10000)
                                      should-stall? (>= frozen-ms threshold-ms)
-                                     emit-ev (first (filter #(= :emit-event (:op %)) effs))
+                                     emit-ev (first (filter #(= :event (:op %)) effs))
                                      stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                                      (= :auto-sync-stalled (:reason %)))
                                                                effs))
@@ -1791,10 +1778,10 @@
                       [st-stale stale-effs] (lock-core/transition-lock st0 {:type :create-exclusive-ok :generation 1 :now-ms 100})
                       stale-ok? (and (= :unlocked (:role st-stale))
                                      (= 1 (get-in st-stale [:diagnostics :stale-lock-callback]))
-                                     (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-lock-callback (:reason %))) stale-effs))
+                                     (has-diag? stale-effs :stale-lock-callback))
                       [st1 eff1] (lock-core/transition-lock st-stale {:type :acquire-requested :now-ms 200})
                       gen1 (:generation st1)
-                      create-req? (some #(= :fs-create-exclusive (:op %)) eff1)]
+                      create-req? (some #(= :create-exclusive (:mode %)) eff1)]
                   (and stale-ok?
                        create-req?
                        (case outcome
@@ -1802,10 +1789,10 @@
                          (let [[st2 eff2] (lock-core/transition-lock st1 {:type :create-exclusive-ok :generation gen1 :now-ms 210})
                                [st3 eff3] (lock-core/transition-lock st2 {:type :release-requested})]
                            (and (= :single (:role st2))
-                                (some #(= :activate-leader (:op %)) eff2)
+                                (some #(= :activate-leader (:action %)) eff2)
                                 (= :unlocked (:role st3))
                                 (> (:generation st3) gen1)
-                                (some #(and (= :fs-release-lock (:op %))
+                                (some #(and (= :unlock (:op %))
                                             (= self-pid (:expected-pid %))
                                             (= "tok-abcd1234" (:expected-token %)))
                                       eff3)))
@@ -1816,14 +1803,12 @@
                                                                           :existing-holder {:pid other-pid :token "other" :timestamp-ms 50}
                                                                           :holder-alive? true
                                                                           :now-ms 210})
-                               rej (first (filter #(= :reject-duplicate (:op %)) eff2))]
+                               rej (first (filter #(= :reject-duplicate (:kind %)) eff2))]
                            (and (= :rejected (:role st2))
-                                (not (some #(= :activate-leader (:op %)) eff2))
+                                (not (some #(= :activate-leader (:action %)) eff2))
                                 (= :duplicate-instance (get-in rej [:error :error]))
                                 (= 1 (get-in st2 [:diagnostics :duplicate-serve-instance-rejected]))
-                                (some #(and (= :fx/diagnose (:fx/type %))
-                                            (= :duplicate-serve-instance-rejected (:reason %)))
-                                      eff2)))
+                                (has-diag? eff2 :duplicate-serve-instance-rejected)))
 
                          :dead-reclaim-ok
                          (let [[st2 eff2] (lock-core/transition-lock st1 {:type :create-exclusive-exists
@@ -1831,7 +1816,7 @@
                                                                           :existing-holder {:pid other-pid :token "dead" :timestamp-ms 50}
                                                                           :holder-alive? false
                                                                           :now-ms 210})
-                               reclaim-eff? (some #(= :fs-reclaim-stale (:op %)) eff2)
+                               reclaim-eff? (some #(= :reclaim-stale (:mode %)) eff2)
                                [st3 eff3] (lock-core/transition-lock st2 {:type :stale-reclaim-ok
                                                                           :generation gen1
                                                                           :stale-pid other-pid
@@ -1840,8 +1825,8 @@
                                 (= :single (:role st3))
                                 (true? (:reclaimed-stale-lock? st3))
                                 (= 1 (get-in st3 [:diagnostics :stale-serve-lock-reclaimed]))
-                                (some #(= :activate-leader (:op %)) eff3)
-                                (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-serve-lock-reclaimed (:reason %))) eff3)))
+                                (some #(= :activate-leader (:action %)) eff3)
+                                (has-diag? eff3 :stale-serve-lock-reclaimed)))
 
                          :race-then-ok
                          (let [[st2 _] (lock-core/transition-lock st1 {:type :create-exclusive-exists
@@ -1855,9 +1840,9 @@
                                [st4 eff4] (lock-core/transition-lock st3 {:type :create-exclusive-ok
                                                                           :generation gen1
                                                                           :now-ms 220})]
-                           (and (some #(= :fs-create-exclusive (:op %)) eff3)
+                           (and (some #(= :create-exclusive (:mode %)) eff3)
                                 (= :single (:role st4))
-                                (some #(= :activate-leader (:op %)) eff4)))
+                                (some #(= :activate-leader (:action %)) eff4)))
 
                          :race-exhausted
                          (let [[st2 _] (lock-core/transition-lock st1 {:type :create-exclusive-exists
@@ -1868,8 +1853,8 @@
                                [st3 _] (lock-core/transition-lock st2 {:type :stale-reclaim-race :generation gen1 :now-ms 215})
                                [st4 eff4] (lock-core/transition-lock st3 {:type :stale-reclaim-race :generation gen1 :now-ms 220})]
                            (and (= :rejected (:role st4))
-                                (some #(= :reject-duplicate (:op %)) eff4)
-                                (not (some #(= :activate-leader (:op %)) eff4)))))))))
+                                (some #(= :reject-duplicate (:kind %)) eff4)
+                                (not (some #(= :activate-leader (:action %)) eff4)))))))))
 
 (defspec ^{:doc "Row 10: Browser Web Locks two-phase leader election and automatic handoff preserves mutual exclusion and emits counted :browser-tab-leader-handoff."}
   browser-web-lock-leader-handoff-prop 50
@@ -1899,17 +1884,17 @@
                                                                       :handoff? true
                                                                       :now-ms 200})]
                   (and (= :leader (:role t1-s2))
-                       (some #(= :activate-leader (:op %)) t1-e2)
+                       (some #(= :activate-leader (:action %)) t1-e2)
                        (= :secondary (:role t2-s2))
                        (= t1 (:leader-tab-id t2-s2))
-                       (some #(= :enter-secondary (:op %)) t2-e2)
-                       (not (some #(= :activate-leader (:op %)) t2-e2))
+                       (some #(= :enter-secondary (:action %)) t2-e2)
+                       (not (some #(= :activate-leader (:action %)) t2-e2))
                        (= :unlocked (:role t1-s3))
                        (= :leader (:role t2-s3))
                        (> (:generation t2-s3) (:generation t2-s2))
                        (= 1 (get-in t2-s3 [:diagnostics :browser-tab-leader-handoff]))
-                       (some #(and (= :fx/diagnose (:fx/type %)) (= :browser-tab-leader-handoff (:reason %))) t2-e3)
-                       (some #(= :activate-leader (:op %)) t2-e3)))))
+                       (has-diag? t2-e3 :browser-tab-leader-handoff)
+                       (some #(= :activate-leader (:action %)) t2-e3)))))
 
 #?(:clj
    (deftest jvm-shell-atomic-serve-lock-and-f-epoch-1-integration-test

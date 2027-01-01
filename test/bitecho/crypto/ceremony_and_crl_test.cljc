@@ -490,7 +490,7 @@
       (is (some? unwrapped))
       (is (= :principal-rotate (:type unwrapped)))
       (is (true? (:ok? relay-res)))
-      (is (some #(= :forward-to-validators (:op %)) (:effects relay-res)))
+      (is (some #(= :validators (:to %)) (:effects relay-res)))
       (is (= (:principal-id bundle)
              (:v1-id (get-in sm-res [:state :rotation-registry :prev->new (get-in bundle [:record :prev-principal-id])]))))))
 
@@ -2060,7 +2060,7 @@
                                        :effective-epoch 250000})
             [st1 crl-effs] (app-release/reduce-light-update-tick st0 {:type :apply-crl :crl crl1 :epoch 250000 :from-poll? true})
             [st-fail fail-effs] (app-release/reduce-light-update-tick st0 {:type :crl-fetch-failed :reason :http-404 :url "https://bitecho.org/config/devnet/deploy-crl.edn" :epoch 250000 :from-poll? true})
-            persist-eff (first (filter #(= :persist-updater-policy (:op %)) crl-effs))
+            persist-eff (first (filter #(= :updater-policy (:kind %)) crl-effs))
             parsed (app-release/parse-persisted-updater-policy (:policy persist-eff))
             ;; Simulate restart with lower CLI floor (50) and empty CLI revoked -> persisted policy wins monotonically!
             st-restarted (app-release/init-light-updater-state
@@ -2073,17 +2073,17 @@
                            :persisted-policy parsed})]
         ;; HIGH-1: when :crl-url is set, :poll-tick emits ONLY :fetch-crl (NOT :fetch-pointer yet!)
         (is (= 1 (count poll-effs)))
-        (is (not-any? #(= :fetch-pointer (:op %)) poll-effs))
-        (is (some #(and (= :fetch-crl (:op %))
+        (is (not-any? #(= :fetch-pointer (:call-op %)) poll-effs))
+        (is (some #(and (= :fetch-crl (:call-op %))
                         (true? (:from-poll? %))
                         (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:crl-url %)))
                   poll-effs))
         ;; After :apply-crl {:from-poll? true}, emits :persist-updater-policy AND :fetch-pointer at same gen
-        (is (some #(= :fetch-pointer (:op %)) crl-effs))
+        (is (some #(= :fetch-pointer (:call-op %)) crl-effs))
         ;; On :crl-fetch-failed {:from-poll? true}, records counted diagnose AND emits :fetch-pointer
         (is (= 1 (get-in st-fail [:diagnostics :causes :light-update-crl-fetch-failed])))
         (is (some #(= :light-update-crl-fetch-failed (:reason %)) fail-effs))
-        (is (some #(= :fetch-pointer (:op %)) fail-effs))
+        (is (some #(= :fetch-pointer (:call-op %)) fail-effs))
         (is (some? persist-eff))
         (is (= "bitecho.updater-policy/v1" (get-in persist-eff [:policy :schema])))
         (is (= 3 (:crl-seq st1)))

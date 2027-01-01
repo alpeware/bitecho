@@ -414,12 +414,12 @@
                   :bounds {:max-output-bytes 256}
                   :caller-policy {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}}
           [s1 fx1] (prpc/transition-plugin-registry (prpc/init-plugin-registry) (install-event b op-pol 1000))
-          _ (is (some #(= :persist-plugin-pins (:op %)) fx1))
+          _ (is (some #(= :plugin-pins (:kind %)) fx1))
           [s2 _] (prpc/transition-plugin-registry s1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
           [s3 fx3] (prpc/transition-plugin-registry
                     s2 {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
                         :op :plugin.echo-calc/set :req-id "req-1" :payload {:n 10} :now-ms 1010})
-          _ (is (= :execute-plugin-invoke (:op (first fx3))))
+          _ (is (= :execute-plugin-invoke (:action (first fx3))))
           ;; In-flight duplicate req-id with different vs same payload
           [s3b fx-diff] (prpc/transition-plugin-registry
                          s3 {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
@@ -436,14 +436,14 @@
                          :sender pk-caller-1 :req-id "req-1" :generation (:generation s3c)
                          :ok? true :data {:saved 10} :next-state {:counter 1}
                          :steps 12 :alloc-bytes 128 :duration-ms 2 :now-ms 1012})
-          _ (is (some #(= :send-peer-rpc-res (:op %)) fx4))
+          _ (is (some #(= :send-peer-rpc-res (:kind %)) fx4))
           _ (is (= {:counter 1} (get-in s4 [:plugins "echo-calc" :kv-state])))
           _ (is (not (contains? (get-in s4 [:plugins "echo-calc"]) :applied-req-ids)))
           ;; Single-authority idempotency in rpc/pipeline
           p0 (:gateway (prpc/register-reloaded-plugins-in-gateway (pipeline/init-pipeline-state {:role :light-node}) s4))
           [p1 pfx1] (pipeline/admit-call p0 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
                                              :req-id "req-1" :payload {:n 10} :now-ms 1010 :current-epoch 1})
-          pexec1 (first (filter #(= :fx/exec (:fx/type %)) pfx1))
+          pexec1 (first (filter #(= :fx/host (:fx/type %)) pfx1))
           [p2 _] (pipeline/complete-execution p1 {:lease-id (:lease-id pexec1)
                                                   :lease-generation (:lease-generation pexec1)
                                                   :service-generation (:service-generation pexec1)
@@ -477,7 +477,7 @@
                              :op :plugin.echo-calc/eval :req-id "flight-3" :payload {:n 3} :now-ms 1053})]
       (is (= {:saved 10} (:result cached-fx)))
       (is (= :rpc-idempotency-payload-mismatch (:code (first (filter fx/diagnose? pfx-mis)))))
-      (is (= :execute-plugin-invoke (:op (first fx5))))
+      (is (= :execute-plugin-invoke (:action (first fx5))))
       (is (= pk-caller-2 (:sender (first fx5))))
       (is (= :stale-generation-ignored (:reason (first (filter fx/diagnose? fx6)))))
       (is (= 1 (get-in s6 [:diagnostics :stale-generation-ignored])))
@@ -485,7 +485,7 @@
       (is (= {:counter 1} (get-in s7 [:plugins "echo-calc" :kv-state])))
       (is (nil? (get-in s9 [:plugins "echo-calc" :in-flight])))
       (is (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis))
-      (is (= :execute-plugin-invoke (:op (first fx-after))))))
+      (is (= :execute-plugin-invoke (:action (first fx-after))))))
 
   (testing "Single-flight queue overflow, atomic rollback on failure, upgrade v1->v2, downgrade reject & .lkg rollback"
     (let [b1 (make-bundle {:version 1 :requested-capabilities #{:cap/kv-scoped}})
@@ -520,7 +520,7 @@
                   :caller-policy {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}}
           [r1 _] (prpc/transition-plugin-registry (prpc/init-plugin-registry {:allow-describe? true}) (install-event b1 op-pol 1000))
           [_ fx-en] (prpc/transition-plugin-registry r1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
-          pins (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx-en)))
+          pins (:pins (first (filter #(= :plugin-pins (:kind %)) fx-en)))
           blobs {(:manifest-cid b1) (:manifest-bytes b1) (:source-cid b1) (:source-bytes b1)}
           reloaded (prpc/reload-durable-pins {:allow-describe? true} pins blobs 2000)
           tampered (prpc/reload-durable-pins {:allow-describe? true} pins
@@ -529,7 +529,7 @@
           r0 {[pk-caller-1 :plugin.echo-calc/eval "q-1"] {:session-id "s1" :op-str "plugin.echo-calc/eval"}
               [pk-caller-1 :plugin.echo-calc/eval "q-2"] {:session-id "s2" :op-str "plugin.echo-calc/eval"}}
           r1-routes (prpc/prune-cancelled-reply-routes
-                     r0 [{:fx/type :fx/emit :op :send-peer-rpc-res :sender pk-caller-1
+                     r0 [{:fx/type :fx/emit :op :reply :kind :send-peer-rpc-res :sender pk-caller-1
                           :rpc-op :plugin.echo-calc/eval :req-id "q-1"
                           :response {:ok? false :error :plugin-cancelled-by-lifecycle}}])]
       (is (true? (get-in reloaded [:registry :allow-describe?])))
@@ -726,7 +726,7 @@
                     r3 (merge {:type :complete-invoke :service-id "echo-calc" :sender pk-caller-1
                                :req-id "live-1" :generation (:generation exec-fx) :now-ms 1015}
                               eval-res))
-          res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx4))
+          res-fx (first (filter #(= :send-peer-rpc-res (:kind %)) fx4))
           [r5 _] (prpc/transition-plugin-registry r4 (install-event b2 op-pol 2000))
           [r6 _] (prpc/transition-plugin-registry r5 {:type :rollback-plugin :service-id "echo-calc" :now-ms 2005})
           [r7 _] (prpc/transition-plugin-registry r6 {:type :disable-plugin :service-id "echo-calc" :now-ms 2010})
@@ -808,7 +808,7 @@
       (is (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth)))))
       (is (= 1 (get-in st-unauth [:diagnostics :denied])))
       (is (= [:execute-peer-rpc :execute-peer-rpc :execute-peer-rpc]
-             (mapv #(:op (first %)) [fx-a1 fx-a2 fx-b1])))
+             (mapv #(:kind (first %)) [fx-a1 fx-a2 fx-b1])))
       (is (= :plugin-describe-disabled (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000}))))
       (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-desc {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000}))))
       (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant)))))

@@ -47,7 +47,7 @@
                    (update :caretaker/audit conj {:event :stop :reason reason}))]
        {:ok? true
         :caretaker ct'
-        :effects [{:fx/type :fx/host :op :caretaker/stop
+        :effects [{:fx/type :fx/host :op :kill :action :caretaker-stop
                    :caretaker-id (:caretaker/id ct)
                    :reason reason}]}))))
 

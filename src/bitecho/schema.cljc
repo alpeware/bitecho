@@ -982,47 +982,67 @@
       {:ok? false :value raw-event :unknown-op? true :missing [] :invalid [] :excess {} :valid-flags []})))
 
 ;; =============================================================================
-;; Canonical 10-Family `:fx/*` Effect-Verb Registry (BIP-060 Wave 2A)
+;; Canonical Orthogonal `:fx/*` Algebra & Typed Topic Registry (BIP-081 W4 / CC-2)
 ;; =============================================================================
 
+(def topic-registry
+  "BIP-081 W4 (CC-2 / §4.6): Typed topic & channel registry for `:fx/emit` (`:event`, `:reply`, `:sink`)."
+  (into {}
+        (map (fn [[k doc]] [k {:doc doc}]))
+        [[:stdout "CLI/daemon stdout, app, and lifecycle events."]
+         [:reply "Synchronous or correlated command/RPC replies."]
+         [:defense "Observability, audit, and defense telemetry sink."]
+         [:http "HTTP transport/response egress channel."]
+         [:publish-intent "Intent publication & broadcast fanout topic."]
+         [:rpc/reply "Correlated P7 RPC reply topic."]
+         [:rpc/error "Correlated P7 RPC error topic."]
+         [:rpc/timeout "Correlated P7 RPC timeout topic."]
+         [:streamlet/vote "Streamlet consensus vote & finality topic."]]))
+
 (def effect-registry
-  "Single-source canonical 10-family `:fx/*` effect-verb registry (`BIP-059` / `BIP-060`)."
+  "Single-source canonical orthogonal `:fx/*` algebra (`BIP-081` W4 CC-2):
+   9 host-mechanic families + `:fx/diagnose` (`<= 5` ops/family, `<= 30` ops total; `:fx/exec` deleted)."
   (into {}
         (map (fn [[k doc & kvs]]
                [k {:doc doc :req {:fx/type [:= k]} :opt (apply hash-map :op :keyword kvs)}]))
-        [[:fx/send "Send framed bytes, envelope, or replication message over network."
-          :to :any :peer :any :envelope :any :payload :any]
-         [:fx/stream "Open, send on, receive from, or close a generation-fenced duplex stream."
-          :stream-id :any :peer :any :node :any :payload :any]
-         [:fx/cas "Content-addressed storage (CAS) blob/chunk get, put, stat, or delete."
-          :cid :string :bytes :any]
-         [:fx/persist "Persist closed-schema durable state/WAL/snapshot (forbids secret keys per SC-4a)."
+        [[:fx/send "Send P6 Envelope or P7 Call over shell-selected transport (`:envelope`)."
+          :to :any :peer :any :envelope :any :envelopes :any :payload :any]
+         [:fx/stream "Session lifecycle only (`:listen`, `:open`, `:close`); sends use `:fx/send`."
+          :stream-id :any :peer :any :node :any :mode :keyword]
+         [:fx/http "Non-protocol HTTP only (`:request`, `:respond`); `:pool #{:control :bulk}`."
+          :url :any :method :keyword :pool :keyword :status :nat-int :body :any]
+         [:fx/cas "Content-addressed storage (`:get`, `:put`, `:delete`, `:stat`); `:tier #{:hot :cold :pinned}`."
+          :cid :string :bytes :any :tier :keyword]
+         [:fx/persist "Persist closed-schema durable state/WAL/snapshot/lock (`:barrier`, `:async`, `:prune`, `:lock`, `:unlock`)."
           :payload :any :record :any :state :any :seq :nat-int]
-         [:fx/crypto "Async or delegated cryptographic sign, agree, or batch verify."
+         [:fx/crypto "Delegated cryptographic operations (`:sign`, `:agree`, `:prf`) via `IKeyProvider`."
           :req-id :any :payload :any :alg :keyword]
-         [:fx/timer "Schedule or cancel a deterministic shell timer."
-          :id :any :delay-ms :nat-int :deadline-ms :nat-int]
-         [:fx/exec "Execute a bounded plugin, Mealy turn, or gateway service invocation."
-          :service-id :any :session-id :any :req-id :any :payload :any]
-         [:fx/host "Host lifecycle operation (kexec, bundle swap, restart, update)."
-          :cid :string :version :any :reason :keyword]
-         [:fx/emit "Emit an event, reply, stdout line, or telemetry record to the shell."
-          :channel :keyword :event :any :payload :any]
+         [:fx/timer "Schedule or cancel a deterministic shell timer (`:set`, `:cancel`)."
+          :id :any :timer-id :any :delay-ms :nat-int :deadline-ms :nat-int]
+         [:fx/host "OS and process lifecycle only (`:spawn`, `:kill`, `:stage-bundle`, `:activate-bundle`, `:snapshot-fs`)."
+          :cid :string :version :any :reason :keyword :action :keyword]
+         [:fx/emit "Egress only (`:event`, `:reply`, `:sink`); `:topic` and `:channel` must be registered."
+          :topic :keyword :channel :keyword :event :any :payload :any]
          [:fx/diagnose "Counted Rule-5 diagnostic effect (never silently dropped)."
           :code :any :reason :any :severity :keyword :detail :any :scope :vector :raw :any]]))
 
 (def effect-families
-  "Canonical BIP-059/060 10-family `:fx/*` effect budget derived from `effect-registry`."
+  "Canonical BIP-081 CC-2 9-host-family + `:fx/diagnose` (`10` total) effect budget derived from `effect-registry`."
   (set (keys effect-registry)))
 
 (defn conform-effect
-  "Validates a canonical `:fx/*` effect map against `effect-registry` and `SC-4a` secret persistence guards."
+  "Validates a canonical `:fx/*` effect map against `effect-registry`, `topic-registry`, and `SC-4a` secret persistence guards."
   [fx]
   (if-not (map? fx)
     {:ok? false :value nil :missing [:fx/type] :invalid [] :forbidden-keys []}
     (let [ft (:fx/type fx)]
       (if-let [spec (get effect-registry ft)]
-        (let [[missing invalid] (check-spec-fields fx (:req spec) (or (:opt spec) {}))
+        (let [[missing invalid0] (check-spec-fields fx (:req spec) (or (:opt spec) {}))
+              invalid (cond-> invalid0
+                        (and (= :fx/emit ft) (keyword? (:topic fx)) (not (contains? topic-registry (:topic fx))))
+                        (conj {:field :topic :reason :unregistered-topic :value (:topic fx)})
+                        (and (= :fx/emit ft) (keyword? (:channel fx)) (not (contains? topic-registry (:channel fx))))
+                        (conj {:field :channel :reason :unregistered-channel :value (:channel fx)}))
               forbidden (if (= :fx/persist ft) (find-forbidden-persist-keys fx) [])]
           (cond-> {:ok? (and (empty? missing) (empty? invalid) (empty? forbidden))
                    :value fx :missing missing :invalid invalid :forbidden-keys forbidden}

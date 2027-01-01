@@ -1958,6 +1958,16 @@
                           :else
                           {:ok? false :error :crypto-sign-failed})))))))))))))
 
+(defn- crypto-sign-mode
+  [fx]
+  (or (:mode fx)
+      (case (:op fx)
+        :sign-envelope-v2 :envelope-v2
+        :sign-mldsa65 :mldsa65
+        :sign-and-emit :sign-and-emit
+        nil)
+      (when (= :mldsa65 (:alg fx)) :mldsa65)))
+
 (defn execute-crypto-effect
   "BIP-061 Wave 2B shared `.cljc` `:fx/crypto` shell executor for `JvmShell`, `NodeShell`,
    `BrowserShell`, and `SimShell`. Executes `:sign-envelope-v2`, `:sign-ed25519`, or `:sign-mldsa65`
@@ -1980,83 +1990,92 @@
      (if (nil? key-provider)
        (fail-ev :keystore-locked)
        (try
-         (case (:op fx)
-           :sign-envelope-v2
-           (let [unsigned-res (cond
-                                (and (map? (:envelope fx)) (= 2 (:v (:envelope fx)))) {:ok? true :envelope (:envelope fx)}
-                                (map? (:event fx)) (agent-event->envelope-v2 (:event fx) (:opts fx))
-                                :else {:ok? false :error :env2-malformed})]
-             (if-not (:ok? unsigned-res)
-               (fail-ev (or (:error unsigned-res) :env2-malformed))
-               (let [sres (sign-envelope-v2-via-key-provider (:envelope unsigned-res) key-provider (:alg fx) dsa-prov)]
-                 (if (:ok? sres)
-                   (assoc base :op :crypto/done :signed-envelope (:envelope sres)
-                          :result {:ok? true :alg (or (:alg sres) (:alg fx) :ed25519) :signed-envelope (:envelope sres)})
-                   (fail-ev (or (:error sres) :crypto-sign-failed))))))
+         (let [op (:op fx)
+               mode (crypto-sign-mode fx)
+               eff-op (if (contains? #{:sign :sign-ed25519 :sign-and-emit :sign-envelope-v2 :sign-mldsa65} op)
+                        (case mode
+                          :envelope-v2 :sign-envelope-v2
+                          :mldsa65 :sign-mldsa65
+                          :sign-and-emit :sign-and-emit
+                          :sign)
+                        op)]
+           (case eff-op
+             :sign-envelope-v2
+             (let [unsigned-res (cond
+                                  (and (map? (:envelope fx)) (= 2 (:v (:envelope fx)))) {:ok? true :envelope (:envelope fx)}
+                                  (map? (:event fx)) (agent-event->envelope-v2 (:event fx) (:opts fx))
+                                  :else {:ok? false :error :env2-malformed})]
+               (if-not (:ok? unsigned-res)
+                 (fail-ev (or (:error unsigned-res) :env2-malformed))
+                 (let [sres (sign-envelope-v2-via-key-provider (:envelope unsigned-res) key-provider (:alg fx) dsa-prov)]
+                   (if (:ok? sres)
+                     (assoc base :op :crypto/done :signed-envelope (:envelope sres)
+                            :result {:ok? true :alg (or (:alg sres) (:alg fx) :ed25519) :signed-envelope (:envelope sres)})
+                     (fail-ev (or (:error sres) :crypto-sign-failed))))))
 
-           (:sign :sign-ed25519 :sign-and-emit)
-           (let [bs (crypto-payload->bytes (or (:signing-payload fx) (:payload fx)) (:domain fx))
-                 emit? (= :sign-and-emit (:op fx))
-                 env (:envelope fx)]
-             (cond
-               (or (not bs) (and emit? (not (map? env)))) (fail-ev :invalid-signing-payload)
-               kp-locked? (fail-ev :keystore-locked)
-               :else
-               (let [sig (kp/sign key-provider bs)]
-                 (if-not (fressian/bytes? sig)
-                   (kp-err sig :crypto-sign-failed)
-                   (let [sig-hex (bytes->lc-hex sig)
-                         signed-env (when emit?
-                                      (-> env (dissoc :crypto-effect)
-                                          (assoc (or (:signature-field fx) :signature)
-                                                 (if (= :bytes-vec (:signature-format fx)) (vec sig) sig-hex))))]
-                     (cond-> (assoc base :op :crypto/done :signature sig
-                                    :result (cond-> {:ok? true :alg :ed25519 :signature sig :sig-hex sig-hex}
-                                              signed-env (assoc :signed-envelope signed-env)))
-                       signed-env (assoc :signed-envelope signed-env)))))))
+             (:sign :sign-and-emit)
+             (let [bs (crypto-payload->bytes (or (:signing-payload fx) (:payload fx)) (:domain fx))
+                   emit? (= :sign-and-emit eff-op)
+                   env (:envelope fx)]
+               (cond
+                 (or (not bs) (and emit? (not (map? env)))) (fail-ev :invalid-signing-payload)
+                 kp-locked? (fail-ev :keystore-locked)
+                 :else
+                 (let [sig (kp/sign key-provider bs)]
+                   (if-not (fressian/bytes? sig)
+                     (kp-err sig :crypto-sign-failed)
+                     (let [sig-hex (bytes->lc-hex sig)
+                           signed-env (when emit?
+                                        (-> env (dissoc :crypto-effect)
+                                            (assoc (or (:signature-field fx) :signature)
+                                                   (if (= :bytes-vec (:signature-format fx)) (vec sig) sig-hex))))]
+                       (cond-> (assoc base :op :crypto/done :signature sig
+                                      :result (cond-> {:ok? true :alg :ed25519 :signature sig :sig-hex sig-hex}
+                                                signed-env (assoc :signed-envelope signed-env)))
+                         signed-env (assoc :signed-envelope signed-env)))))))
 
-           :agree
-           (let [raw-peer (or (:peer-pubkey-bytes fx) (:peer-pubkey fx))
-                 peer-bs (cond (fressian/bytes? raw-peer) raw-peer (string? raw-peer) (fressian/hex->bytes raw-peer) :else nil)]
-             (cond
-               (not peer-bs) (fail-ev :invalid-agree-peer)
-               kp-locked? (fail-ev :keystore-locked)
-               :else
-               (let [shared (kp/x25519-agree key-provider peer-bs)]
-                 (if (fressian/bytes? shared)
-                   (assoc base :op :crypto/done :result {:ok? true :shared-secret shared})
-                   (kp-err shared :crypto-agree-failed)))))
+             :agree
+             (let [raw-peer (or (:peer-pubkey-bytes fx) (:peer-pubkey fx))
+                   peer-bs (cond (fressian/bytes? raw-peer) raw-peer (string? raw-peer) (fressian/hex->bytes raw-peer) :else nil)]
+               (cond
+                 (not peer-bs) (fail-ev :invalid-agree-peer)
+                 kp-locked? (fail-ev :keystore-locked)
+                 :else
+                 (let [shared (kp/x25519-agree key-provider peer-bs)]
+                   (if (fressian/bytes? shared)
+                     (assoc base :op :crypto/done :result {:ok? true :shared-secret shared})
+                     (kp-err shared :crypto-agree-failed)))))
 
-           :prf
-           (let [dom (or (:domain fx) (:context fx))]
-             (cond
-               (not (schema/non-blank-str? dom)) (fail-ev :invalid-prf-domain)
-               kp-locked? (fail-ev :keystore-locked)
-               :else
-               (let [dk (kp/derive-domain-key key-provider (str dom))]
-                 (if (fressian/bytes? dk)
-                   (assoc base :op :crypto/done :result {:ok? true :derived-key dk :domain (str dom)})
-                   (kp-err dk :crypto-prf-failed)))))
+             :prf
+             (let [dom (or (:domain fx) (:context fx))]
+               (cond
+                 (not (schema/non-blank-str? dom)) (fail-ev :invalid-prf-domain)
+                 kp-locked? (fail-ev :keystore-locked)
+                 :else
+                 (let [dk (kp/derive-domain-key key-provider (str dom))]
+                   (if (fressian/bytes? dk)
+                     (assoc base :op :crypto/done :result {:ok? true :derived-key dk :domain (str dom)})
+                     (kp-err dk :crypto-prf-failed)))))
 
-           :sign-mldsa65
-           (let [raw-bs (crypto-payload->bytes (:payload fx))
-                 bs (if (and raw-bs (:context fx))
-                      (let [wrapped (principal/wrap-context-bytes (:context fx) raw-bs)]
-                        (when (:ok? wrapped) (:bytes wrapped)))
-                      raw-bs)
-                 done-mldsa (fn [sig] (assoc base :op :crypto/done :signature sig
-                                             :result {:ok? true :alg :mldsa65 :signature sig :sig-hex (bytes->lc-hex sig)}))]
-             (cond
-               (not bs) (fail-ev :invalid-signing-payload)
-               (and (map? key-provider) (fressian/bytes? (or (:signer-sk key-provider) (:mldsa65-sk key-provider))))
-               (let [sres (pqc/mldsa65-sign dsa-prov (or (:signer-sk key-provider) (:mldsa65-sk key-provider)) bs)]
-                 (if (:ok? sres) (done-mldsa (:signature sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
-               (satisfies? kp/IHybridKeyProvider key-provider)
-               (let [sres (kp/sign-hybrid key-provider bs)]
-                 (if (:ok? sres) (done-mldsa (:mldsa65-sig sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
-               :else (fail-ev :keystore-locked)))
+             :sign-mldsa65
+             (let [raw-bs (crypto-payload->bytes (:payload fx))
+                   bs (if (and raw-bs (:context fx))
+                        (let [wrapped (principal/wrap-context-bytes (:context fx) raw-bs)]
+                          (when (:ok? wrapped) (:bytes wrapped)))
+                        raw-bs)
+                   done-mldsa (fn [sig] (assoc base :op :crypto/done :signature sig
+                                               :result {:ok? true :alg :mldsa65 :signature sig :sig-hex (bytes->lc-hex sig)}))]
+               (cond
+                 (not bs) (fail-ev :invalid-signing-payload)
+                 (and (map? key-provider) (fressian/bytes? (or (:signer-sk key-provider) (:mldsa65-sk key-provider))))
+                 (let [sres (pqc/mldsa65-sign dsa-prov (or (:signer-sk key-provider) (:mldsa65-sk key-provider)) bs)]
+                   (if (:ok? sres) (done-mldsa (:signature sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
+                 (satisfies? kp/IHybridKeyProvider key-provider)
+                 (let [sres (kp/sign-hybrid key-provider bs)]
+                   (if (:ok? sres) (done-mldsa (:mldsa65-sig sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
+                 :else (fail-ev :keystore-locked)))
 
-           (fail-ev :crypto-unsupported-op (str (:op fx))))
+             (fail-ev :crypto-unsupported-op (str (:op fx)))))
          (catch #?(:clj Throwable :cljs :default) e
            (fail-ev :crypto-provider-error (schema/err-msg e))))))))
 
@@ -2142,8 +2161,10 @@
                                              (let [pr (principal/sign-principal-proof (assoc ps :context ctx) (:payload es) dp)]
                                                (when (:ok? pr) (:proof pr))))]
                                  (if proof (assoc m sf (hexify proof)) m))
-                               (let [kp-e (if (and pqc-kp (= :sign-mldsa65 op)) pqc-kp kp-eff)
-                                     d (execute-crypto-effect kp-e (cond-> {:fx/type :fx/crypto :op op :signing-payload (:signing-payload es) :domain (:domain es)}
+                               (let [mldsa? (or (= :sign-mldsa65 op) (= :mldsa65 (:alg es)) (= :mldsa65 (:mode es)))
+                                     kp-e (if (and pqc-kp mldsa?) pqc-kp kp-eff)
+                                     d (execute-crypto-effect kp-e (cond-> {:fx/type :fx/crypto :op :sign :signing-payload (:signing-payload es) :domain (:domain es)}
+                                                                     mldsa? (assoc :alg :mldsa65 :mode :mldsa65)
                                                                      (:payload es) (assoc :payload (:payload es))
                                                                      (:context es) (assoc :context (:context es))) opts)]
                                  (if (and (= :crypto/done (:op d)) (:signature d))
@@ -2162,7 +2183,10 @@
                        (let [[c1 m-inner] (reduce-kv (fn [[c acc] k val]
                                                        (cond
                                                          (and has-cfx? (= k :crypto-effect)) [c (dissoc acc :crypto-effect)]
-                                                         (#{:read-index :read-index-ops} k) [c acc]
+                                                         (#{:read-index :read-index-ops :blobs :storage-blobs :storage-read-cache
+                                                            :inbox :seen-ids :seen-window :diagnostics :petnames
+                                                            :directory-cache :keybox-cache :subnet-policies :rotation-registry
+                                                            :revoked-dacs :trusted-dac-anchors} k) [c acc]
                                                          :else (let [[c' val'] (walk c val)]
                                                                  [c' (if (identical? val' val) acc (assoc acc k val'))])))
                                                      [cache v] v)]
@@ -2184,7 +2208,8 @@
                                                       (assoc-in [:event :message :message-id] (:msg-id inner-patch)))
                                       dot-pay (assoc-in [:event :payload] dot-pay)
                                       (= :receive-gossip (get-in m-inner [:event :type])) (update :event sign-gossip-msg))
-                                 [c4 walked-ev] (if (and (= :sign-envelope-v2 (:op cfx)) (map? (:event cfx)))
+                                 cmode (crypto-sign-mode cfx)
+                                 [c4 walked-ev] (if (and (= :envelope-v2 cmode) (map? (:event cfx)))
                                                   (let [[c' ev0] (walk c3 (:event cfx))]
                                                     [c' (sign-gossip-msg
                                                          (cond-> ev0
@@ -2203,21 +2228,21 @@
                                  fx' (cond-> (dissoc cfx-p :deferred-inner-payload :deferred-on-deliver-transfer :extra-signs)
                                        walked-ev (assoc :event walked-ev :envelope nil)
                                        (nil? walked-ev) (assoc :envelope m1)
-                                       (and (= :sign-mldsa65 (:op cfx)) (= :bounty-settle (:type m1)))
+                                       (and (= :mldsa65 cmode) (= :bounty-settle (:type m1)))
                                        (assoc :payload (fressian/encode-canonical
                                                         (reduce-kv assoc (sorted-map)
                                                                    (fressian/strip-untrusted-crypto-tags
                                                                     (dissoc m1 :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof" :protocol-version :dac :envelope-version "envelope-version" "envelope_version")))))
-                                       (and (= :sign-and-emit (:op cfx)) (map? (:event m1)) (nil? (:domain cfx)))
+                                       (and (= :sign-and-emit cmode) (map? (:event m1)) (nil? (:domain cfx)))
                                        (assoc :signing-payload [(or (:agent-pubkey m1) "") (crypto/canonicalize-agent-event (:event m1))]))
-                                 eff-kp (if (and pqc-kp (contains? #{:sign-envelope-v2 :sign-mldsa65} (:op fx'))) pqc-kp kp-eff)
+                                 eff-kp (if (and pqc-kp (contains? #{:envelope-v2 :mldsa65} (crypto-sign-mode fx'))) pqc-kp kp-eff)
                                  done (execute-crypto-effect eff-kp fx' opts)
                                  out (cond
                                        (and (= :crypto/done (:op done)) (map? (:signed-envelope done)))
                                        (with-meta (apply-extra (:signed-envelope done) cfx) (meta v))
                                        (and (= :crypto/done (:op done)) (:signature done))
                                        (let [sig (:signature done) sf (or (:signature-field cfx) :signature)
-                                             bm (if (and (= :sign-mldsa65 (:op cfx)) (or (= :principal-proof sf) (:principal-id cfx)))
+                                             bm (if (and (= :mldsa65 cmode) (or (= :principal-proof sf) (:principal-id cfx)))
                                                   (assoc m1 :principal-proof (mk-pqc-proof eff-kp cfx sig))
                                                   (assoc m1 sf (case (:signature-format cfx) :bytes-vec (vec sig) :bytes sig (bytes->lc-hex sig))))]
                                          (with-meta (apply-extra bm cfx) (meta v)))

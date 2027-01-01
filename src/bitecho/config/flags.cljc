@@ -210,7 +210,7 @@
           :provenance :cleared
           :anchors #{}
           :state st1
-          :effects [diag {:fx/type :fx/emit :op :stdout-event :payload evt}]})
+          :effects [diag {:fx/type :fx/emit :op :event :topic :stdout :payload evt}]})
 
        ;; :omit
        (if (seq inherited)
@@ -233,7 +233,7 @@
             :provenance :config
             :anchors inherited
             :state st1
-            :effects [diag {:fx/type :fx/emit :op :stdout-event :payload evt}]})
+            :effects [diag {:fx/type :fx/emit :op :event :topic :stdout :payload evt}]})
          (let [st1 (-> state
                        (assoc :trusted-dac-anchors #{}
                               :trusted-dac-anchors-provenance :default)

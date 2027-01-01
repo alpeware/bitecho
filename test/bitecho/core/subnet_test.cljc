@@ -210,7 +210,7 @@
       (is (:applied? res-good) "2-of-3 quorum update to subnet/policy must succeed")
       (is (contains? (get-in res-good [:state :policy :subnet/gate :gate/trust-anchors]) nexus-pub))
       (is (:ok? chat-init))
-      (is (some #(= :eager-push-blob (:op %)) (:effects chat-r1)))
+      (is (some #(= :eager-push-blob (:action %)) (:effects chat-r1)))
       (is (:applied? chat-r2))
       (is (= 0 (get-in chat-r2 [:state :burned-ech]))))))
 
@@ -344,7 +344,7 @@
           res-retry (subnet/reduce-subnet (:state res-put) {:type :publish-pointer :sender ns1-pub :pointer policy-ptr :now-ms 1250})]
       (is (false? (:applied? res-missing)))
       (is (= :missing-policy-blob (:error res-missing)))
-      (is (= :fetch-blob (:op (first (:effects res-missing)))))
+      (is (= :get (:op (first (:effects res-missing)))))
       (is (= (:blob/cid next-blob) (:cid (first (:effects res-missing)))))
       (is (= 1 (get-in inst-after-miss [:data :blobs :diagnostics :cache-misses])))
       (is (nil? (data/resolve-pointer (:data inst-after-miss) "bitecho.org/infra" "subnet/policy"))
@@ -485,7 +485,7 @@
       (is (= :fx/diagnose (:fx/type (first (:effects nil-epoch-res)))))
       (is (false? (:applied? miss-res)) "F-B4: :cert Pointer without target Blob must not apply prematurely")
       (is (= :missing-target-blob (:error miss-res)))
-      (is (= :fetch-blob (:op (first (:effects miss-res)))))
+      (is (= :get (:op (first (:effects miss-res)))))
       (is (nil? (data/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert")))
       (is (:applied? ok-res) "Retrying same :cert Pointer at seq 1 after put-blob succeeds semantically"))))
 

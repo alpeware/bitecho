@@ -66,7 +66,7 @@
                     target (assoc :target target))
               effs (cond-> []
                      (contains? #{:dialing :open :starting :running} (:phase st0))
-                     (conj {:fx/type :fx/stream :op :close-node
+                     (conj {:fx/type :fx/stream :op :close :target :node
                             :generation cur-gen
                             :reason :superseded-by-new-generation}))]
           [st' effs])
@@ -85,7 +85,7 @@
               st' (assoc st0 :phase next-phase)
               effs (cond-> []
                      was-active?
-                     (conj {:fx/type :fx/stream :op :close-node
+                     (conj {:fx/type :fx/stream :op :close :target :node
                             :generation cur-gen
                             :reason reason}))]
           [st' effs])

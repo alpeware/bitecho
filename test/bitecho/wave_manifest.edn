@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W3.1"
+{:wave "BIP-081-W4"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -26,5 +26,5 @@
                  "step-atom-pair!"
                  "legacy-sync-privkey-ops"
                  "reject-secret-keys-for-event?"]
- :min-delta-total-sexprs 0
- :note "W3.1 hotfix: preserve structural sharing (identical?) and skip :read-index/:read-index-ops in env2/fulfill-deferred-value + O(1) identical? guard in hub/dispatch/handle-command (BIP-034 Lock 2 / Vector 2517 5x CPU regression fix)."}
+ :min-delta-total-sexprs -50
+ :note "W4 (CC-2): Orthogonalize :fx/* catalog to <=30 canonical [fx-type op] pairs (22 pairs across 9 host-mechanic families + :fx/diagnose, <=5 ops/family), delete :fx/exec and :light/command-result, enforce schema/topic-registry, and skip non-deferred :state subtrees in env2/fulfill-deferred-value."}

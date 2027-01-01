@@ -26,7 +26,7 @@
                   (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})
                         out (hub-dispatch/handle-command st {"cmd" verb} nil)
                         resp (hub-common/fx-reply out)
-                        diag (first (:effects out))
+                        diag (some #(when (= :fx/diagnose (:fx/type %)) %) (:effects out))
                         exp-tier-str (if (keyword? tier) (name tier) tier)]
                     (and (false? (get resp "ok"))
                          (= "keystore-locked" (get resp "error"))

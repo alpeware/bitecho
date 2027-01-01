@@ -290,7 +290,7 @@
     (cond
       pre-proof (grant/normalize-proof-hex pre-proof)
       (and (string? pid) (str/starts-with? pid "echp1"))
-      {:fx/type :fx/crypto :op :sign-mldsa65 :context :tx
+      {:fx/type :fx/crypto :op :sign :alg :mldsa65 :mode :mldsa65 :context :tx
        :principal-id pid :payload (fressian/encode-canonical tuple)}
       :else nil)))
 
@@ -1462,7 +1462,7 @@
                               :agent-id agent-id
                               :dac-id dac-id
                               :revocation-reason rev-reason}]
-                      revocation (conj {:fx/type :fx/send :op :broadcast-dac-revocation
+                      revocation (conj {:fx/type :fx/send :op :envelope :action :broadcast-dac-revocation
                                         :agent-id agent-id
                                         :dac-id dac-id
                                         :revocation revocation}))]

@@ -609,7 +609,7 @@
    (sign-or-defer-envelope envelope signer pubkey signing-payload sig-field nil))
   ([envelope signer pubkey signing-payload sig-field domain]
    (let [deferred (assoc envelope
-                         :crypto-effect (cond-> {:fx/type :fx/crypto :op :sign-and-emit
+                         :crypto-effect (cond-> {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                                  :sender pubkey :signature-field sig-field
                                                  :envelope envelope :signing-payload signing-payload}
                                           (string? domain) (assoc :domain domain)))]
@@ -644,7 +644,8 @@
              deferred (if (and v2-emit? (not= :defer-crypto signer))
                         (assoc base
                                :crypto-effect {:fx/type :fx/crypto
-                                               :op :sign-envelope-v2
+                                               :op :sign
+                                               :mode :envelope-v2
                                                :sender pubkey
                                                :event clean
                                                :opts (select-keys opts [:net :net-uri :network-uri :subnet-id :epoch :to :allow-v0?])})
@@ -803,14 +804,15 @@
   [payload]
   {:fx/type :fx/emit
    :channel :reply
-   :op :response
+   :topic :reply
+   :op :reply
    :payload payload})
 
 (defn send-fx
-  "Builds a canonical `:fx/send` outbound net-envelope effect."
+  "Builds a canonical `:fx/send` outbound envelope effect."
   [envelope]
   {:fx/type :fx/send
-   :op :net-envelope
+   :op :envelope
    :envelope envelope})
 
 (defn stdout-fx
@@ -818,19 +820,21 @@
   [event]
   {:fx/type :fx/emit
    :channel :stdout
-   :op :stdout-event
+   :topic :stdout
+   :op :event
    :event event})
 
 (defn cas-fx
   "Builds a canonical `:fx/cas` effect."
   [m]
-  (assoc m :fx/type :fx/cas :op (or (:op m) :cache-put)))
+  (assoc m :fx/type :fx/cas :op (or (:op m) :put)))
 
 (defn stream-dial-fx
   "Builds a canonical `:fx/stream` P2P dial effect."
   [dial-info]
   {:fx/type :fx/stream
-   :op :p2p-dial
+   :op :open
+   :mode :p2p
    :dial dial-info})
 
 (defn stream-close-fx
@@ -847,7 +851,8 @@
   "Builds a canonical `:fx/send` fanout-intent effect."
   [intent]
   {:fx/type :fx/send
-   :op :fanout-intent
+   :op :envelope
+   :action :fanout-intent
    :intent intent})
 
 (defn hub-ok
@@ -884,23 +889,22 @@
   ([fx k]
    (get (fx-reply fx) k)))
 
+(defn- send-env-fx? [e]
+  (and (= :fx/send (:fx/type e)) (= :envelope (:op e)) (:envelope e)))
+
 (defn fx-envelopes
-  "Extracts outbound net-envelopes from canonical `:fx/send` (`:op :net-envelope`) effects
+  "Extracts outbound envelopes from canonical `:fx/send` (`:op :envelope`) effects
    (accepts a canonical `{:state :effects}` map, `[state fx]` tuple, or `fx` seq)."
   [fx]
-  (let [envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) (->fx fx))]
-    (if (and (empty? envs) (map? fx) (contains? fx :net-envelopes))
-      (vec (:net-envelopes fx))
-      envs)))
+  (let [envs (vec (keep #(when (send-env-fx? %) (:envelope %)) (->fx fx)))]
+    (if (and (empty? envs) (map? fx) (contains? fx :net-envelopes)) (vec (:net-envelopes fx)) envs)))
 
 (defn fx-stdout-events
-  "Extracts stdout event maps from canonical `:fx/emit` (`:channel :stdout`, `:op :stdout-event`) effects
+  "Extracts stdout event maps from canonical `:fx/emit` (`:channel :stdout`, `:op :event`) effects
    (accepts a canonical `{:state :effects}` map, `[state fx]` tuple, or `fx` seq)."
   [fx]
-  (let [evts (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) (->fx fx))]
-    (if (and (empty? evts) (map? fx) (contains? fx :stdout-events))
-      (vec (:stdout-events fx))
-      evts)))
+  (let [evts (vec (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :event (:op %))) (:event %)) (->fx fx)))]
+    (if (and (empty? evts) (map? fx) (contains? fx :stdout-events)) (vec (:stdout-events fx)) evts)))
 
 (defn fx-cas-effects
   "Extracts canonical `:fx/cas` effects from `fx`."
@@ -908,12 +912,9 @@
   (filterv #(= :fx/cas (:fx/type %)) (->fx fx)))
 
 (defn fx-p2p-dials
-  "Extracts P2P dial payloads from canonical `{:fx/type :fx/stream :op :p2p-dial}` effects."
+  "Extracts P2P dial payloads from canonical `{:fx/type :fx/stream :op :open :mode :p2p}` effects."
   [fx]
-  (into []
-        (keep #(when (and (= :fx/stream (:fx/type %)) (= :p2p-dial (:op %)))
-                 (:dial %)))
-        (->fx fx)))
+  (vec (keep #(when (and (= :fx/stream (:fx/type %)) (= :open (:op %)) (= :p2p (:mode %))) (:dial %)) (->fx fx))))
 
 (defn fx-p2p-close-peer
   "Extracts a P2P peer-close map from canonical `{:fx/type :fx/stream :op :close}` effects."
@@ -930,18 +931,17 @@
         (->fx fx)))
 
 (defn fx-fanout-intent
-  "Extracts a fanout intent from canonical `{:fx/type :fx/send :op :fanout-intent}` effects."
+  "Extracts a fanout intent from canonical `{:fx/type :fx/send :op :envelope :action :fanout-intent}` effects."
   [fx]
-  (some #(when (and (= :fx/send (:fx/type %)) (= :fanout-intent (:op %)))
-           (:intent %))
-        (->fx fx)))
+  (some #(when (and (= :fx/send (:fx/type %)) (= :fanout-intent (:action %))) (:intent %)) (->fx fx)))
 
 (defn defense-fx
   "Builds a canonical `:fx/emit` defense-decision metadata effect."
   [decision defense-effects]
   {:fx/type :fx/emit
    :channel :defense
-   :op :response
+   :topic :defense
+   :op :sink
    :decision decision
    :defense-effects (vec (or defense-effects []))})
 
@@ -950,7 +950,8 @@
   [publish-intent extra]
   (merge {:fx/type :fx/emit
           :channel :publish-intent
-          :op :response
+          :topic :publish-intent
+          :op :event
           :publish-intent publish-intent}
          extra))
 
@@ -987,11 +988,9 @@
       (merge (dissoc pub-meta :fx/type :channel :op)))))
 
 (defn fx-extras
-  "Extracts non-reply/stdout/net-envelope effects from a canonical result or `fx` seq."
+  "Extracts non-reply/stdout/envelope effects from a canonical result or `fx` seq."
   [fx]
-  (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
-                     (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
-           (->fx fx)))
+  (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %))) (send-env-fx? %))) (->fx fx)))
 
 (defn fx-res
   "Normalizes a native `[state fx]` tuple (or `st` + `hub-fx` opts) into a canonical
@@ -1009,14 +1008,10 @@
   "Updates a canonical `{:state :effects}` result with `st` and optional `:reply`/`:envelopes`/`:stdout`/`:extra`."
   [res st {:keys [reply envelopes stdout extra]}]
   (let [fx0 (vec (or (:effects res) []))
-        fx1 (if (some? reply)
-              (conj (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) fx0) (reply-fx reply))
-              fx0)
-        fx2 (if (some? envelopes)
-              (into (filterv #(not (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))) fx1) (map send-fx envelopes))
-              fx1)
+        fx1 (if (some? reply) (conj (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) fx0) (reply-fx reply)) fx0)
+        fx2 (if (some? envelopes) (into (filterv #(not (send-env-fx? %)) fx1) (map send-fx envelopes)) fx1)
         fx3 (if (some? stdout)
-              (into (filterv #(not (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %)))) fx2) (map stdout-fx stdout))
+              (into (filterv #(not (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :event (:op %)))) fx2) (map stdout-fx stdout))
               fx2)
         fx4 (if (seq extra) (into fx3 (remove nil? extra)) fx3)]
     (project-canonical-fx-extras (assoc res :state st :effects fx4) fx4)))
@@ -1500,7 +1495,9 @@
                                         :envelope-version "envelope-version" "envelope_version")))
         deferred (assoc event-map
                         :crypto-effect (cond-> {:fx/type :fx/crypto
-                                                :op :sign-mldsa65
+                                                :op :sign
+                                                :alg :mldsa65
+                                                :mode :mldsa65
                                                 :context :tx
                                                 :signature-field :principal-proof
                                                 :envelope event-map

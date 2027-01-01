@@ -865,7 +865,7 @@
             {:state state :effects effects}
             (if (true? bypass-rate-limit?)
               {:state state
-               :effects (conj effects {:fx/type :fx/send :op :http/fetch-keybox-bundle
+               :effects (conj effects {:fx/type :fx/http :op :request :pool :control :action :fetch-keybox-bundle
                                        :subnet-id sub-key
                                        :key-epoch target-ep
                                        :path (sb/keybox-bundle-path sub-key target-ep)
@@ -883,7 +883,7 @@
                               (common/bump-diag :keybox-fetch-rate-limited rl-delta)))]
                 (if (:admitted? admit-res)
                   {:state st'
-                   :effects (conj effects {:fx/type :fx/send :op :http/fetch-keybox-bundle
+                   :effects (conj effects {:fx/type :fx/http :op :request :pool :control :action :fetch-keybox-bundle
                                            :subnet-id sub-key
                                            :key-epoch target-ep
                                            :path (sb/keybox-bundle-path sub-key target-ep)
@@ -1030,7 +1030,7 @@
                                :subnet-id sub-id
                                :key-epoch known-ep}
                          fetch-eff (when (:admitted? admit-res)
-                                     {:fx/type :fx/send :op :http/fetch-keybox-bundle
+                                     {:fx/type :fx/http :op :request :pool :control :action :fetch-keybox-bundle
                                       :subnet-id norm-sub
                                       :key-epoch target-ep
                                       :path (sb/keybox-bundle-path norm-sub target-ep)
@@ -1939,7 +1939,7 @@
                    next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                    rl-delta (max 0 (- next-rl prev-rl))
                    fetch-effs (if (and (not skip-fetch?) (:admitted? admit-res))
-                                [{:fx/type :fx/send :op :http/fetch-keybox-bundle
+                                [{:fx/type :fx/http :op :request :pool :control :action :fetch-keybox-bundle
                                   :subnet-id eff-sub
                                   :key-epoch key-ep
                                   :path (sb/keybox-bundle-path eff-sub key-ep)

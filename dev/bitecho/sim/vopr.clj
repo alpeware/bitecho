@@ -2175,7 +2175,7 @@
           scenario-12
           (fn []
             (let [[_st' effs] (hub-ops/exec-wait st cmd)
-                  resp-eff (first (filter #(= :response (:op %)) effs))
+                  resp-eff (first (filter #(= :reply (:op %)) effs))
                   evs (get-in resp-eff [:payload "events"])
                   valid? (= 1 (count evs))]
               {:valid? valid? :events-count (count evs)}))
@@ -2184,7 +2184,7 @@
             (with-redefs [hub-ops/exec-wait
                           (fn [s _c]
                             ;; pre-fix: short-circuited on event_id 0 and failed min_seq 5
-                            [s [{:fx/type :fx/emit :channel :reply :op :response
+                            [s [{:fx/type :fx/emit :topic :reply :channel :reply :op :reply
                                  :payload {"ok" true "events" [] "cursor" 0}}]])]
               (sc-fn)))]
       (swap! results assoc :DCT-12 (verify-jepsen-bug :DCT-12 "light-node/ctl-wait-min-seq-short-circuit" scenario-12 mutated-12)))

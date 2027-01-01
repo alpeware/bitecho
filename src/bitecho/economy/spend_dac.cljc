@@ -152,7 +152,7 @@
   (let [prep (prepare-spend-dac-unsigned issuer-pubkey opts)]
     (if (or (nil? issuer-privkey) (= :defer-crypto issuer-privkey))
       (assoc (:base prep)
-             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                              :sender (:issuer (:base prep)) :signature-field :signature
                              :envelope (:base prep) :signing-payload (:payload prep)})
       (finalize-spend-dac-with-sig prep (:sig (principal/prove issuer-privkey (:payload prep)))))))
@@ -252,7 +252,7 @@
                                 :revoked-epoch (long (or epoch (:epoch ledger-state) 0)))
             updated (if (= :defer-crypto issuer-privkey)
                       (assoc base-updated
-                             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
                                              :sender norm-issuer :signature-field :revocation-signature
                                              :envelope base-updated :signing-payload rev-payload})
                       (assoc base-updated :revocation-signature (:sig (principal/prove issuer-privkey rev-payload))))

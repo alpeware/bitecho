@@ -265,7 +265,7 @@
       (let [[st4 app-effects] (hub-fed/approve-offer st3 "off-1")]
         (is (= 1 (count (:pending-offers st4))))
         (is (= 1 (:offers-approved st4)))
-        (is (= :accept-offer (:op (first app-effects))))
+        (is (= :accept-offer (:kind (first app-effects))))
         ;; Deny off-2
         (let [[st5 deny-effects] (hub-fed/deny-offer st4 "off-2" "price-too-low")]
           (is (= 0 (count (:pending-offers st5))))
@@ -297,7 +297,7 @@
         (is (some? (get-in st3 [:supervised-agents "agent-worker-1" :revocation])))
         (is (= 2 (count rev-effects)))
         (is (= :supervised-agent-dac-revoked (:reason (first rev-effects))))
-        (is (= :broadcast-dac-revocation (:op (second rev-effects)))))))
+        (is (= :broadcast-dac-revocation (:action (second rev-effects)))))))
 
   (testing "Team-call subnet creation and presentation dashboard"
     (let [st0 (hub-dispatch/init-anchor-state {:pubkey "302a300506032b65700321003333333333333333333333333333333333333333333333333333333333333333"})

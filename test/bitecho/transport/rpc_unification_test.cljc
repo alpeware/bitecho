@@ -363,7 +363,7 @@
           [st2 effs] (rpc/reduce-rpc-client st1 {:type :recv-res :gen 1 :res decoded-res})]
       (is (and (contains? core-mesh/allowed-agent-events :rpc-req) (contains? core-mesh/ephemeral-agent-rpc-types :rpc-req)
                (= :rpc-req (:type decoded-req)) (true? (:ok? decoded-res)) (= "302a...nexus" (get-in decoded-res [:data :pubkey]))
-               (empty? (:pending st2)) (= 1 (get-in st2 [:diagnostics :completed])) (some #(= :complete-rpc (:op %)) effs))))))
+               (empty? (:pending st2)) (= 1 (get-in st2 [:diagnostics :completed])) (some #(= :complete-rpc (:kind %)) effs))))))
 
 #?(:clj
    (deftest loopback-http-rpc-and-jvm-telemetry-test

@@ -1879,7 +1879,7 @@
                                                       {:type :send-req :req-id (:req-id req) :op (:op req)
                                                        :route route :now-ms (.now js/Date) :timeout-ms (or (:timeout-ms opts) 15000)})]
                                      [(assoc rt :rpc rpc') effs])))
-                                {:transmit-rpc (fn [_] nil)}
+                                {:envelope (fn [_] nil)}
                                 {:on-diagnose! emit-stderr-diagnose!}))
                              sent-gen))]
         (case (:route route-info)
@@ -3367,8 +3367,8 @@
    while counting `:rpc-wal-write-failed`."
   [runtime-atom state-dir gw-fx]
   (let [res (kernel-exec/exec-effects!
-             (filterv #(= :wal-append-fsync (:op %)) (or gw-fx []))
-             {:wal-append-fsync
+             (filterv #(= :barrier (:op %)) (or gw-fx []))
+             {:barrier
               (fn [gf]
                 (let [wres (append-gateway-wal-fsync! state-dir (:record gf))]
                   (when-not (:ok? wres)
@@ -3457,6 +3457,10 @@
   [e]
   (and (fx/diagnose? e) (not= :info (:severity e))))
 
+(defn- first-fx
+  [fxs eff]
+  (first (filter (if (= :diagnose eff) err-fx? #(= eff (:op %))) fxs)))
+
 (defn- core-cur-epoch [st] (long (or (:finalized-epoch st) (:epoch st) 0)))
 (defn- core-pqc-req? [st] (boolean (or (:require-pqc-identity? st) (:require-pqc? st))))
 (defn- core-blob-bytes [st cid] (get-in st [:artifact-blobs cid :blob/bytes] (get-in st [:blobs cid :blob/bytes])))
@@ -3499,7 +3503,7 @@
                                               (and extra-src ok-ev?) (assoc (:source-cid extra-src) (:source-str extra-src))))
                                  routes' (plugin-rpc/prune-cancelled-reply-routes (get-in rt [:plugin-rpc :reply-routes]) fx)
                                  gw0 (or (:service-gateway rt) (pipeline/init-pipeline-state {:role :light-node}))
-                                 inst-svc (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx))) svc
+                                 inst-svc (or (:installed-service-id (first-fx fx :async)) svc
                                               (first (remove (set (keys (:plugins cur))) (keys (:plugins nxt)))))
                                  ev-t (:type ev')
                                  rel-gw #(pipeline/release-service-leases gw0 svc :plugin-cancelled-by-lifecycle now-ms)
@@ -3542,12 +3546,12 @@
                       (when extra-src
                         (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
                         (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
-                      (kernel-exec/exec-effects! (filterv #(= :persist-plugin-pins (:op %)) fx)
-                                                 {:persist-plugin-pins #(persist-plugin-pins-node! state-dir (:pins %))}))
+                      (kernel-exec/exec-effects! (filterv #(= :async (:op %)) fx)
+                                                 {:async #(persist-plugin-pins-node! state-dir (:pins %))}))
                     (if diag
                       (err-done (name (or (:reason diag) (:code diag))) {"detail" (:detail diag)})
                       (done-fn {"ok" true "subcommand" sub
-                                "service_id" (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx))) svc)
+                                "service_id" (or (:installed-service-id (first-fx fx :async)) svc)
                                 "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
             (case sub
               "list" (done-fn {"ok" true "plugins" (mapv (fn [[k p]]
@@ -3663,7 +3667,6 @@
                                                  (fn [p] (% (or p (pipeline/init-pipeline-state {:role :light-node})))))
           ack-wal! (fn [lid k res]
                      (step-pipe! #(pipeline/complete-wal-write % {:lease-id lid :kind k :ok? (:ok? res) :error (:error res)})))
-          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) err-fx? #(= eff (:op %))) fxs)))
           first-t (fn [fxs t] (first (filter #(= t (:fx/type %)) fxs)))]
       (if (= op-kw :plugin/describe)
         (let [fx (kernel-exec/step-atom-in!
@@ -3672,7 +3675,7 @@
                     (or % (plugin-rpc/init-plugin-registry))
                     {:type :describe-plugins :sender sender :member-subnets member-subs
                      :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids :now-ms now-ms}))
-              desc-fx (first-fx fx :send-plugin-describe)]
+              desc-fx (first-fx fx :reply)]
           (if desc-fx
             (reply-for! sid-wire req-id op-str true {:plugins (:plugins desc-fx)} nil nil)
             (reply-for! sid-wire req-id op-str false nil (or (:reason (first-fx fx :diagnose)) :plugin-describe-disabled) nil)))
@@ -3708,11 +3711,11 @@
                                              :require-pqc-identity? (core-pqc-req? core-st)}
                                             (select-keys ch-meta [:channel-raw-cap :channel-spent])))
                                  {:rotation-registry rot-reg})))
-              res-wal-fx (first-fx pipe-admit-fx :wal-append-fsync)
+              res-wal-fx (first-fx pipe-admit-fx :barrier)
               wal-admit-res (if res-wal-fx (flush-gateway-wal-effects! runtime-atom state-dir pipe-admit-fx) {:ok? true})
               res-ack-fx (when res-wal-fx (ack-wal! (:lease-id res-wal-fx) :reserve wal-admit-res))
               pipe-cached-fx (let [s (first-t pipe-admit-fx :fx/send)] (when (true? (:idempotent-replay? s)) s))
-              pipe-exec-fx (or (first-t pipe-admit-fx :fx/exec) (first-t res-ack-fx :fx/exec))
+              pipe-exec-fx (or (first-t pipe-admit-fx :fx/host) (first-t res-ack-fx :fx/host))
               pipe-diag-fx (first-fx pipe-admit-fx :diagnose)
               release-pipe! (fn [err-kw flush?]
                               (when-let [lid (:lease-id pipe-exec-fx)]
@@ -3764,7 +3767,7 @@
                         [fx dg]])))]
               (when wire-dac-diag
                 (emit-stderr-diagnose! wire-dac-diag))
-              (let [exec-fx (first-fx fx :execute-plugin-invoke)
+              (let [exec-fx (first-fx fx :spawn)
                     diag-fx (first-fx fx :diagnose)]
                 (cond
                   exec-fx
@@ -3816,7 +3819,7 @@
                                                              :req-id e-req :generation e-gen
                                                              :service-generation e-sgen :now-ms (.now js/Date)}
                                                             eval-res))
-                                     res-fx (first-fx cfx :send-peer-rpc-res)
+                                     res-fx (first-fx cfx :reply)
                                      res-accepted? (boolean res-fx)
                                      resp (:response res-fx)
                                      rinfo (get-in rt [:plugin-rpc :reply-routes rkey])
@@ -3833,10 +3836,10 @@
                                     res-accepted? (update-in [:plugin-rpc :reply-routes] dissoc rkey))
                                   [cfx rinfo gcfx]])))
                             wal-comp-res (if (seq gcfx) (flush-gateway-wal-effects! runtime-atom state-dir gcfx) {:ok? true})
-                            com-ack-fx (when (= :commit (get-in (first-fx gcfx :wal-append-fsync) [:record :kind]))
+                            com-ack-fx (when (= :commit (get-in (first-fx gcfx :barrier) [:record :kind]))
                                          (ack-wal! (:lease-id rt-info) :commit wal-comp-res))
                             gw-send-fx (or (first-t com-ack-fx :fx/send) (first-t gcfx :fx/send))
-                            resp (:response (first-fx cfx :send-peer-rpc-res))
+                            resp (:response (first-fx cfx :reply))
                             target-sid (or (:session-id rt-info) (when initial? sid-wire))]
                         (when (and resp (not-any? #(= :rpc-late-commit-dropped (:code %)) gcfx))
                           (if-not target-sid
@@ -3845,7 +3848,7 @@
                                    (if (and (:ok? wal-comp-res) (not= false (:ok? gw-send-fx)))
                                      [(boolean (:ok? resp)) (:data resp) (:error resp) (:settlement-receipt gw-send-fx)]
                                      [false nil (or (:error gw-send-fx) :rpc-wal-write-failed) nil]))))
-                        (recur (first-fx cfx :execute-plugin-invoke) false))))
+                        (recur (first-fx cfx :spawn) false))))
 
                   diag-fx
                   (do
@@ -3895,7 +3898,7 @@
         (fn exec-fx! [fxs]
           (kernel-exec/exec-effects!
            fxs
-           {:mealy-rpc-reply
+           {:reply
             (fn [fx]
               (send-reply-fn!
                (cond-> {"cmd" "rpc-respond" "session_id" sid-wire "req_id" (:req-id fx)
@@ -3903,12 +3906,12 @@
                         "ok" (boolean (:ok? fx)) "now_ms" (.now js/Date)}
                  (:ok? fx) (assoc "result" (:result fx))
                  (not (:ok? fx)) (assoc "error" (when (:error fx) (name (:error fx)))))))
-            :kill-mealy-process
+            :kill
             (fn [fx]
               (let [pid (get-in @runtime-atom [:mealy-rpc :procs (:session-id fx)])]
                 (swap! runtime-atom update-in [:mealy-rpc :procs] dissoc (:session-id fx))
                 (kill-mealy-proc-group! pid)))
-            :execute-mealy-turn
+            :spawn
             (fn [{:keys [session-id generation turn-id harness model workspace-dir argv timeout-ms] :as fx}]
               (let [start-ms (.now js/Date)
                     finish-turn!
@@ -4230,8 +4233,8 @@
                       (when-let [rurl (when-not (:no-poll? opts) (light-rt/resolve-effective-relay-url opts bootstrap nil))]
                         (when (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys) (:kem-member-keys identity))
                           (let [effs (kernel-exec/swap-transition! state-atom #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (.now js/Date)})] [(:state p) (:effects p)]))]
-                            (kernel-exec/exec-effects! (filterv #(= :http/fetch-keybox-bundle (:op %)) effs)
-                                                       {:http/fetch-keybox-bundle #(ln-shared/try-nil (fn [] (fetch-keybox-bundle-node! % identity state-atom state-file event-out rurl)))})))
+                            (kernel-exec/exec-effects! (filterv #(= :fetch-keybox-bundle (:action %)) effs)
+                                                       {:request #(ln-shared/try-nil (fn [] (fetch-keybox-bundle-node! % identity state-atom state-file event-out rurl)))})))
                         (let [sm (cursor runtime-atom [:control :since-mseq]) sb (cursor runtime-atom [:control :since-bseq])
                               pg (cursor runtime-atom [:control :polling?]) pe (cursor runtime-atom [:control :poll-consec-errs])
                               pk (or (:pubkey-hex identity) (:pubkey identity))

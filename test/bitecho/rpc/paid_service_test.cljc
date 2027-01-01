@@ -120,10 +120,10 @@
 (defn- admit-and-wal-reserve
   [st ev]
   (let [[s1 fx1] (pipeline/admit-call st ev {})
-        wal-res (first (filter #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx1))]
+        wal-res (first (filter #(and (= :fx/persist (:fx/type %)) (= :barrier (:op %))) fx1))]
     (if wal-res
       (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id wal-res) :kind :reserve :ok? true})]
-        {:state s2 :wal wal-res :exec (first (filter #(= :fx/exec (:fx/type %)) fx2)) :fx (into fx1 fx2)})
+        {:state s2 :wal wal-res :exec (first (filter #(= :fx/host (:fx/type %)) fx2)) :fx (into fx1 fx2)})
       {:state s1 :fx fx1})))
 
 (defn- complete-and-wal-commit
@@ -295,7 +295,7 @@
           diag-codes (fn [fx] (set (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) fx)))
           admit-diags (fn [st e] (diag-codes (second (pipeline/admit-call st e {}))))
           verify-r (fn [r] (pipeline/verify-settlement-receipt r {:provider-pubkey prov-hex}))]
-      (is (and (some #(= :fx/exec (:fx/type %)) fx-free) (not (some #(= :wal-append-fsync (:op %)) fx-free))))
+      (is (and (some #(= :fx/host (:fx/type %)) fx-free) (not (some #(= :barrier (:op %)) fx-free))))
       (doseq [[codes exp] [[(diag-codes fx-nil) :rpc-unauthenticated-sender]
                            [(diag-codes fx-tx) :rpc-invalid-settlement-mode]
                            [(diag-codes fx-sub) :rpc-burn-floor-violated]
@@ -391,7 +391,7 @@
           meta-replay (pipeline/replay-wal-lines {:provider-principal prov-hex}
                                                  [(pr-str {:kind :compaction-meta :generation 7 :lease-seq 42})] 1000)
           [st-settled fx-settled] (pipeline/tick-and-prune st2 {:now-ms 2000 :current-epoch 535})
-          wal-set (first (filter #(= :wal-append-fsync (:op %)) fx-settled))
+          wal-set (first (filter #(= :barrier (:op %)) fx-settled))
           settled-replay (pipeline/replay-wal-lines {:provider-principal prov-hex :signing-configured? true}
                                                     [(pr-str (:record wal1)) (pr-str (:record wal2)) (pr-str (:record wal-set))]
                                                     2000)
@@ -500,7 +500,7 @@
           [_ p-fx] (plugin-rpc/transition-plugin-registry
                     reg2 {:type :admit-invoke :sender caller-hex :member-subnets #{"bitecho.org/dev"}
                           :op :plugin.echo-calc/eval :req-id "e2e-1" :payload payload :now-ms 2001})
-          exec-fx (first (filter #(= :execute-plugin-invoke (:op %)) p-fx))
+          exec-fx (first (filter #(= :execute-plugin-invoke (:action %)) p-fx))
           eval-res (sci-plugin/eval-plugin-invocation
                     {:source (:source-str b1) :handler-symbol "handle" :bounds (:bounds exec-fx)
                      :granted-capabilities #{:cap/none} :ctx {:caller caller-hex :op :plugin.echo-calc/eval} :payload (:payload exec-fx)})
@@ -539,7 +539,7 @@
                                                 :channel-id "ch-json" :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
                                                 :payment json-pay} {})
           ;; Boot reload preserves operator pricing override; :burn rollback preserves nil recipient & :lkg-pricing-override
-          pins2 (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx-en)))
+          pins2 (:pins (first (filter #(= :plugin-pins (:kind %)) fx-en)))
           blobs {(:manifest-cid b1) (:manifest-bytes b1) (:source-cid b1) (:source-bytes b1)}
           reloaded (plugin-rpc/reload-durable-pins {:allow-paid-billing? true} pins2 #(get blobs %) 2000)
           gw-reloaded (plugin-rpc/register-reloaded-plugins-in-gateway
@@ -565,15 +565,15 @@
               (:descriptor-hash spec-b1) {:price-ech 25 :settlement-mode :burn}]
              [(:error v-def) (:price-ech spec-clamped) (:settlement-mode spec-clamped) (:reserve-ttl-ms spec-clamped)
               (:code (first (filter #(= :fx/diagnose (:fx/type %)) fx-no-recip)))
-              (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx-inst)))
+              (:installed-service-id (first (filter #(= :plugin-pins (:kind %)) fx-inst)))
               (pipeline/lease-alive? gw1 (:lease-id disp) 2002)
               (:result send-fx)
               (mapv #(% (:settlement-receipt send-fx)) [:actual-charge-ech :burn-ech :provider-credit-ech])
               (:ok? (pipeline/verify-settlement-receipt (:settlement-receipt send-fx) {:provider-pubkey prov-hex}))
               (get-in gw2 [:channel-hwm "ch-e2e" :spent])
               (empty? (:active-leases gwc2))
-              (boolean (some #(= :wal-append-fsync (:op %)) fx-m2-next))
-              (boolean (some #(= :wal-append-fsync (:op %)) fx-json))
+              (boolean (some #(= :barrier (:op %)) fx-m2-next))
+              (boolean (some #(= :barrier (:op %)) fx-json))
               (get-in gw-reloaded [:gateway :registry :services "echo-calc" :price-ech])
               (get-in gw-reloaded [:gateway :registry :services "echo-calc" :settlement-mode])
               (get-in gw-b1 [:gateway :registry :services "echo-calc" :recipient-principal])
@@ -857,7 +857,7 @@
                                                           (assoc rpc-ctx :verified-sender caller-pk :now-ms 1000 :complete-now-ms 90000))]
          (is (and (true? (:ok? ok-res)) (= 500 (get-in ok-res [:settlement-receipt :epoch]))
                   (= 100 (get-in ok-res [:settlement-receipt :actual-charge-ech]))))
-         (is (some #(= :wal-append-fsync (:op %)) @wal-log))
+         (is (some #(= :barrier (:op %)) @wal-log))
          (is (and (false? (get-in exp-http [:rpc-res :ok?]))
                   (= :rpc-quote-expired (get-in exp-http [:rpc-res :error]))
                   (= 402 (:status exp-http))))

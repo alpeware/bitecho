@@ -62,7 +62,7 @@
                                  :req-epoch req-ep
                                  :now-ms now-ms
                                  :req-ts-ms req-ts})]
-                  (and (= :execute-peer-rpc (:op (first fx)))
+                  (and (= :execute-peer-rpc (:kind (first fx)))
                        (= 1 (get-in st1 [:diagnostics :allowed]))
                        (nil? (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback]))
                        (not-any? #(= :peer-rpc-wallclock-fallback (:reason %)) fx)))))
@@ -99,7 +99,7 @@
     (let [now-ms 1798400000000
           st0 (make-server-state-with-peer {})
           base {:type :admit-req :authenticated-sender pk-peer :op :peer-diag :current-epoch 500 :now-ms now-ms}]
-      (is (= :execute-peer-rpc (:op (first (second (peer-rpc/reduce-peer-rpc-server st0 (assoc base :req-id "legacy-ok-1" :req-ts-ms (- now-ms 5000))))))))
+      (is (= :execute-peer-rpc (:kind (first (second (peer-rpc/reduce-peer-rpc-server st0 (assoc base :req-id "legacy-ok-1" :req-ts-ms (- now-ms 5000))))))))
       (is (= :peer-rpc-stale-timestamp (:reason (first (second (peer-rpc/reduce-peer-rpc-server st0 (assoc base :req-id "legacy-stale-2" :req-ts-ms (- now-ms 600000)))))))))))
 
 (deftest peer-rpc-grant-expiry-epoch-primary-test
@@ -119,7 +119,7 @@
                       st1 {:type :admit-req :req-id "g-ep-exp" :authenticated-sender pk-peer
                            :op :peer-diag :current-epoch 1001 :req-epoch 1001
                            :now-ms now-ms :req-ts-ms now-ms})]
-      (is (= :execute-peer-rpc (:op (first fx-ok))))
+      (is (= :execute-peer-rpc (:kind (first fx-ok))))
       (is (= :peer-rpc-grant-expired (:reason (first fx-exp)))))))
 
 (deftest peer-rpc-frame-builders-and-hub-ops-epoch-wiring-test
@@ -138,7 +138,7 @@
                          :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}
           send-fn (fn [st cmd _]
                     (reset! sent-wire (get cmd "payload_hex"))
-                    [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
+                    [st [{:fx/type :fx/emit :channel :reply :op :reply :payload {"ok" true}}]])
           out (hub-ops/exec-peer-rpc-send
                state {"session_id" "s1" "op" "peer-diag"} nil
                {:send-fn send-fn :correlate-ops correlate-ops})
@@ -157,7 +157,7 @@
                  :peer-rpc-state (make-server-state-with-peer {})
                  :sessions {"s1" {:state "open" :peer pk-peer}}}
           send-fn (fn [st _ _]
-                    [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
+                    [st [{:fx/type :fx/emit :channel :reply :op :reply :payload {"ok" true}}]])
           [st' _] (hub-ops/handle-peer-rpc-frame-in-session
                    state "s1" pk-peer 1 frame nil nil {:now-ms now-ms} {:send-fn send-fn})]
       (is (= 1 (get-in st' [:peer-rpc-state :diagnostics :allowed])))

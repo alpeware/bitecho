@@ -278,8 +278,8 @@
                                                   :generation (:generation st)})]
                                 (recur st' (inc idx) (into effs-acc effs')))))]
                       (and (= :watching (:phase final-st))
-                           (not-any? #(= :stage-light-bundle (:op %)) all-effs)
-                           (not-any? #(= :atomic-swap-and-restart-light-node (:op %)) all-effs)
+                           (not-any? #(= :stage-bundle (:op %)) all-effs)
+                           (not-any? #(= :atomic-swap-and-restart-light-node (:action %)) all-effs)
                            (some #(and (= :fx/diagnose (:fx/type %))
                                        (= :light-update-hash-mismatch (:reason %)))
                                  all-effs)))))))
@@ -311,9 +311,9 @@
                                                                          :cid target-cid
                                                                          :reason fail-reason
                                                                          :generation (:generation st1)})
-                      fetch-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs2))]
+                      fetch-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs2))]
                   (and (= :fetching-mesh (:phase st1))
-                       (some #(= :fetch-bundle-mesh-chunks (:op %)) effs1)
+                       (some #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1)
                        (= :fetching-https (:phase st2))
                        (= (inc (long (:generation st1))) (long (:generation st2)))
                        (= 1 (get-in st2 [:diagnostics :causes :auto-update-mesh-fallback]))
@@ -366,7 +366,7 @@
                                  steps 0]
                             (if (or (= :watching (:phase st)) (> steps 30))
                               [st effs-acc]
-                              (let [[st' e'] (if (some #(= :schedule-http-retry (:op %)) effs-acc)
+                              (let [[st' e'] (if (some #(= :http-retry (:timer-id %)) effs-acc)
                                                (let [[sa ea] (app-rel/reduce-light-update-tick st {:type :http-retry-timer-fired :generation (:generation st)})
                                                      [sb eb] (app-rel/reduce-light-update-tick sa {:type :blob-fetch-failed :status primary-fail-status :reason "relay-down" :generation (:generation sa)})]
                                                  [sb (into ea eb)])
@@ -398,7 +398,7 @@
                                                                                   :status primary-fail-status
                                                                                   :reason "primary-down"
                                                                                   :generation (:generation st)})
-                                    [sb eb] (if (some #(= :schedule-http-retry (:op %)) ea)
+                                    [sb eb] (if (some #(= :http-retry (:timer-id %)) ea)
                                               (app-rel/reduce-light-update-tick sa {:type :http-retry-timer-fired :generation (:generation sa)})
                                               [sa []])]
                                 (recur sb (into (into effs-acc ea) eb) (inc steps)))))
@@ -433,8 +433,8 @@
                                        (= :light-update-relay-failover (:reason %)))
                                  effs-fo)
                            (= :health-checking (:phase st-done))
-                           (some #(= :stage-light-bundle (:op %)) effs-done)
-                           (some #(= :atomic-swap-and-restart-light-node (:op %)) effs-done)))))))
+                           (some #(= :stage-bundle (:op %)) effs-done)
+                           (some #(= :atomic-swap-and-restart-light-node (:action %)) effs-done)))))))
 
 ;; =============================================================================
 ;; 5. Rule 1 Generative Property 5: Zero Silent Drops Invariant (Rule 5)
@@ -567,7 +567,7 @@
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-relay-failover (:reason %))) effs5))
       (is (= :health-checking (:phase st6))
           "Quoted vs weak/unquoted CID ETag across relays must NOT false-reject identical content")
-      (is (some #(= :stage-light-bundle (:op %)) effs6)))))
+      (is (some #(= :stage-bundle (:op %)) effs6)))))
 
 (deftest force-http-and-build-blob-fetch-urls-test
   (testing ":force-http? true bypasses :fetching-mesh even when :mesh-connected? true"
@@ -581,8 +581,8 @@
                                                              :mesh-connected? true
                                                              :generation 1})]
       (is (= :fetching-https (:phase st1)))
-      (is (not-any? #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
-      (is (some #(= :fetch-bundle-blob (:op %)) effs1))))
+      (is (not-any? #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1))
+      (is (some #(= :fetch-bundle-blob (:action %)) effs1))))
 
   (testing "build-blob-fetch-urls deduplicates origins and preserves pointer-url first"
     (let [cid (deploy/sha256-hex (fressian/utf8->bytes "urls-test"))
@@ -845,7 +845,7 @@
                        :relay-origins []
                        :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
                  [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
-                 fetch1 (first (filter #(= :fetch-bundle-blob (:op %)) effs1))
+                 fetch1 (first (filter #(= :fetch-bundle-blob (:action %)) effs1))
                  ;; Step 1: Full GET aborts at 512 KiB -> JVM fetch-bytes! MUST preserve partial prefix!
                  r1 (fetch-fn client (:url fetch1) 10000 nil)
                  [st2 effs2] (app-rel/reduce-light-update-tick st1 (cond-> {:type :blob-fetch-failed
@@ -860,7 +860,7 @@
                                                                      (:etag r1) (assoc :etag (:etag r1))))
                  ;; Step 2: Retry timer fires -> Range: bytes=524288-655359
                  [st3 effs3] (app-rel/reduce-light-update-tick st2 {:type :http-retry-timer-fired :generation (:generation st2)})
-                 fetch2 (first (filter #(= :fetch-bundle-blob (:op %)) effs3))
+                 fetch2 (first (filter #(= :fetch-bundle-blob (:action %)) effs3))
                  r2 (fetch-fn client (:url fetch2) 10000 {:range (:range fetch2)})
                  cr (app-rel/parse-content-range (:content-range r2))
                  [st4 effs4] (app-rel/reduce-light-update-tick st3 {:type :http-range-chunk-fetched
@@ -871,7 +871,7 @@
                                                                     :bytes (:bytes r2)
                                                                     :etag (:etag r2)
                                                                     :generation (:generation st3)})
-                 stage-eff (first (filter #(= :stage-light-bundle (:op %)) effs4))]
+                 stage-eff (first (filter #(= :stage-bundle (:op %)) effs4))]
              (is (false? (:ok? r1)))
              (is (true? (:aborted-mid-body? r1)))
              (is (= abort-at (:received-bytes r1)))
@@ -1080,17 +1080,17 @@
                   :on-diagnose! #(rec! :diag (:reason %))
                   :on-obs-record! #(rec! :obs (get-in % [:record :data :transition]))}
           dispatch! #(swap! events conj %)]
-      (doseq [eff [{:effect :fetch-pointer :generation 1}
-                   {:effect :fetch-crl :crl-url "https://bitecho.org/crl.edn" :from-poll? true :generation 1}
-                   {:effect :persist-updater-policy :policy {:crl-seq 1}}
-                   {:effect :fetch-bundle-mesh-chunks :cid cid :generation 2}
-                   {:effect :schedule-http-retry :delay-ms 50 :generation 2}
-                   {:effect :fetch-bundle-blob :cid cid :generation 2}
-                   {:effect :stage-light-bundle :cid cid}
-                   {:effect :atomic-swap-and-restart-light-node :cid cid :generation 2}
-                   {:effect :restore-lkg-light-bundle :lkg-cid cid}
-                   {:effect :diagnose :reason :test-diag}
-                   {:effect :obs-record :record {:data {:transition :staged}}}]]
+      (doseq [eff [{:fx/type :fx/send :op :envelope :call-op :fetch-pointer :generation 1}
+                   {:fx/type :fx/send :op :envelope :call-op :fetch-crl :crl-url "https://bitecho.org/crl.edn" :from-poll? true :generation 1}
+                   {:fx/type :fx/persist :op :async :kind :updater-policy :policy {:crl-seq 1}}
+                   {:fx/type :fx/send :op :envelope :call-op :fetch-bundle-mesh-chunks :cid cid :generation 2}
+                   {:fx/type :fx/timer :op :set :timer-id :http-retry :delay-ms 50 :generation 2}
+                   {:fx/type :fx/http :op :request :pool :bulk :action :fetch-bundle-blob :cid cid :generation 2}
+                   {:fx/type :fx/host :op :stage-bundle :cid cid}
+                   {:fx/type :fx/host :op :activate-bundle :action :atomic-swap-and-restart-light-node :cid cid :generation 2}
+                   {:fx/type :fx/host :op :activate-bundle :action :restore-lkg-light-bundle :lkg-cid cid}
+                   {:fx/type :fx/diagnose :reason :test-diag}
+                   {:fx/type :fx/emit :op :event :kind :obs-record :record {:data {:transition :staged}}}]]
         (kernel-exec/dispatch-updater-effect! eff io-map dispatch!))
       (is (= [:pointer-seen :apply-crl :http-retry-timer-fired :blob-fetched] (mapv :type @events)))
       (is (= bs @staged))

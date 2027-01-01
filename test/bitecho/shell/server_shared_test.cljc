@@ -1055,12 +1055,12 @@
     (is (thrown-with-msg?
          #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
          #"state-dir"
-         (server-shared/format-service-gateway-wal-payload "" [{:fx/type :fx/persist :op :wal-append-fsync :record {:a 1}}])))
+         (server-shared/format-service-gateway-wal-payload "" [{:fx/type :fx/persist :op :barrier :record {:a 1}}])))
     (let [s (server-shared/format-service-gateway-wal-payload
              "/tmp/x"
-             [{:fx/type :fx/persist :op :wal-append-fsync :record {:a 1}}
+             [{:fx/type :fx/persist :op :barrier :record {:a 1}}
               {:fx/type :noop}
-              {:fx/type :fx/persist :op :wal-append-fsync :record {:b 2}}])]
+              {:fx/type :fx/persist :op :barrier :record {:b 2}}])]
       (is (= "{:a 1}\n{:b 2}\n" s)))))
 
 (def ^:private gen-token
@@ -2427,8 +2427,8 @@
                       closed-nodes (atom [])
                       diag-log (atom [])
                       _ (kernel-exec/exec-conn-effects!
-                         [{:effect :close-node :node :n1}
-                          {:effect :diagnose :reason :test-diag}]
+                         [{:fx/type :fx/stream :op :close :node :n1}
+                          {:fx/type :fx/diagnose :reason :test-diag}]
                          {:close-node! #(swap! closed-nodes conj %)
                           :diagnostics-atom diag-log})
                       ;; record-conn-diagnostic!
@@ -8621,9 +8621,9 @@
                                                           (not peer-already-closed?)
                                                           (not peer-already-fin?))
                                                    (and (= :draining (:phase st'))
-                                                        (some #(and (= :end-socket (:op %)) (= peer (:side %))) effs)
-                                                        (some #(and (= :schedule-drain-timeout (:op %)) (= peer (:side %))) effs)
-                                                        (not (some #(= :destroy-socket (:op %)) effs)))
+                                                        (some #(and (= :end (:mode %)) (= peer (:side %))) effs)
+                                                        (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %)) (= peer (:side %))) effs)
+                                                        (not (some #(= :destroy (:mode %)) effs)))
                                                    true)]
                            {:st st'
                             :all-effs (into all-effs effs)
@@ -8645,7 +8645,7 @@
                                                (not (:drain-timer-active? final-st)))
                                           true)
                       timeout-diag-ok? (if (= :draining (:phase st))
-                                         (and (some #(= :destroy-socket (:op %)) final-effs)
+                                         (and (some #(= :destroy (:mode %)) final-effs)
                                               (some #(and (= :fx/diagnose (:fx/type %))
                                                           (= :passthrough-drain-timeout (:reason %)))
                                                     final-effs))
@@ -9327,9 +9327,9 @@
                :pinned-cids #{}
                :pointers {}
                :diagnostics {}}
-          effs [{:effect :cache-put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
-                {:effect :cache-put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
-                {:effect :cache-put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
+          effs [{:fx/type :fx/cas :op :put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
+                {:fx/type :fx/cas :op :put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
+                {:fx/type :fx/cas :op :put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
           node-atom (atom st0)
           _ (browser/execute-browser-cache-effects! effs node-atom {:max-cache-bytes 4500})
           st1 @node-atom
@@ -9374,9 +9374,9 @@
                                 :pinned-cids #{}
                                 :pointers {}
                                 :diagnostics {}})
-                 effs [{:effect :cache-put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
-                       {:effect :cache-put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
-                       {:effect :cache-put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
+                 effs [{:fx/type :fx/cas :op :put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
+                       {:fx/type :fx/cas :op :put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
+                       {:fx/type :fx/cas :op :put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
                  _ (jvm-ln/execute-cache-effects! (.getAbsolutePath tmp-dir) effs st-atom {:max-cache-bytes 4500})
                  st1 @st-atom
                  idx (get-in @jvm-ln/jvm-light-runtime-atom [:telemetry :cache-index])
@@ -9430,9 +9430,9 @@
                       :pinned-cids #{}
                       :pointers {}
                       :diagnostics {}}
-                 effs [{:effect :cache-put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
-                       {:effect :cache-put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
-                       {:effect :cache-put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
+                 effs [{:fx/type :fx/cas :op :put :cid c1 :bytes b1 :size-bytes 2048 :media-type "application/octet-stream"}
+                       {:fx/type :fx/cas :op :put :cid c2 :bytes b2 :size-bytes 2048 :media-type "application/octet-stream"}
+                       {:fx/type :fx/cas :op :put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
                  st1 (node-main/execute-cache-effects-sync! state-file st0 effs {:max-cache-bytes 4500})
                  idx (:cache-index @node-main/light-runtime-telemetry-atom)
                  retained-cids (set (keys (:entries idx)))
@@ -9821,7 +9821,7 @@
                      (:privkey-bytes agent))
             dir-fx (first (hub-common/fx-extras reg-res))
             pop-sent (:pop dir-fx)]
-        (is (= :http/post-directory (:op dir-fx)))
+        (is (= :post-directory (:action dir-fx)))
         (is (map? (get pop-sent "kem_keys")))
         (is (true? (hub-identity/verify-directory-pop pop-sent)))))))
 
@@ -9888,7 +9888,7 @@
                               :keybox-keyring kr0
                               :kem-member-keys member-keys))
            r-miss (hub-dispatch/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
-           fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r-miss)))
+           fetch-eff (first (filter #(= :fetch-keybox-bundle (:action %)) (:effects r-miss)))
            r-commit (hub-dispatch/commit-keybox-bundle-fetch-outcome
                      (:state r-miss)
                      fetch-eff
@@ -10485,7 +10485,7 @@
         (is (= 4 @swaps))
         (is (= 3 (:generation c3)))
         (is (= 3 (get-in c3 [:shell-lifecycle :generation])))
-        (is (some #(= :ignore-stale (:op %)) (:diagnostics c3))))))
+        (is (some #(= :ignore-stale (:code %)) (:diagnostics c3))))))
 
   (testing "apply-conn-event! with nil opts records :fx/diagnose instead of dropping silently"
     (let [conn-atom (atom {:generation 0 :phase :idle
@@ -10648,7 +10648,7 @@
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                 :trusted-deploy-authorities #{pid}})
           [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
-          fetch1 (first (filter #(= :fetch-bundle-blob (:op %)) effs1))]
+          fetch1 (first (filter #(= :fetch-bundle-blob (:action %)) effs1))]
       (is (= :fetching-https (:phase st1)))
       (is (true? (get-in st1 [:pending-update :fetching-manifest-blob?])))
       (is (= man-cid (:cid fetch1)))
@@ -10665,7 +10665,7 @@
                                                                :status 404
                                                                :reason :http-404
                                                                :generation (:generation st2)})
-            fb-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
+            fb-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs3))]
         (is (= :fetching-https (:phase st3)))
         (is (not (true? (get-in st3 [:pending-update :fetching-manifest-blob?]))))
         (is (= target-cid (:cid fb-eff))))
@@ -10686,7 +10686,7 @@
             [stm2 effsm2] (app-rel/reduce-light-update-tick stm1 {:type :mesh-fetch-failed
                                                                   :reason :mesh-timeout
                                                                   :generation (:generation stm1)})
-            fetch-m (first (filter #(= :fetch-bundle-blob (:op %)) effsm2))]
+            fetch-m (first (filter #(= :fetch-bundle-blob (:action %)) effsm2))]
         (is (= :fetching-https (:phase stm2)))
         (is (true? (get-in stm2 [:pending-update :fetching-manifest-blob?])))
         (is (= man-cid (:cid fetch-m)))

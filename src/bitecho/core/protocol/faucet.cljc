@@ -1721,7 +1721,7 @@
                               :auth-mode (:auth-mode auth-res)
                               :vault-spend-dac-issue-payload vault-payload
                               :signed-spend-dac signed-dac
-                              :effects (into [{:fx/type :fx/exec :op :submit-vault-spend-dac-issue
+                              :effects (into [{:fx/type :fx/emit :op :event :topic :stdout :kind :submit-vault-spend-dac-issue
                                                :payload vault-payload}]
                                              (concat bucket-effects (:effects ptr-res)))
                               :state (:state ptr-res)}
@@ -1781,7 +1781,7 @@
   ([sd-res validator-urls]
    (build-validator-spend-dac-forward sd-res validator-urls nil))
   ([sd-res validator-urls signer]
-   (let [payload (or (some #(when (= :submit-vault-spend-dac-issue (:op %)) (:payload %))
+   (let [payload (or (some #(when (or (= :submit-vault-spend-dac-issue (:kind %)) (= :submit-vault-spend-dac-issue (:op %))) (:payload %))
                            (:effects sd-res))
                      (:vault-spend-dac-issue-payload sd-res))
          urls (->> validator-urls

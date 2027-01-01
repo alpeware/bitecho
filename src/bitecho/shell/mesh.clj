@@ -319,7 +319,7 @@
    when a stale or reaped agent RPC is rejected (BIP-033 Item 11 / Gate 5b)."
   [agent-conns conn-key event-type generation]
   (when agent-conns
-    (let [eff {:fx/type :fx/diagnose :op :ignore-stale
+    (let [eff {:fx/type :fx/diagnose :code :ignore-stale
                :reason :stale-agent-rpc
                :conn-key conn-key
                :event-type event-type

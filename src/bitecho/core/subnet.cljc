@@ -291,9 +291,9 @@
                              :else (boolean (:adopted-incumbent? st1)))
         effects (cond-> []
                   leader-changed?
-                  (conj {:fx/type :fx/emit :op :leader-elected :leader-id leader :term new-term})
+                  (conj {:fx/type :fx/emit :op :event :kind :leader-elected :leader-id leader :term new-term})
                   (= etype :tick)
-                  (conj {:fx/type :fx/send :op :broadcast-heartbeat
+                  (conj {:fx/type :fx/send :op :envelope :action :broadcast-heartbeat
                          :from (:node-id st1)
                          :term new-term
                          :leader-id leader}))]
@@ -819,7 +819,7 @@
                                             :last-child-epoch (long (:child-epoch sr))
                                             :last-anchor-cid (get-in anchor [:blob :blob/cid])
                                             :last-merkle-root (:merkle-root sr)})
-        eff {:fx/type :fx/send :op :anchor-to-parent :child-subnet sid :parent-subnet parent-sid
+        eff {:fx/type :fx/send :op :envelope :call-op :anchor-to-parent :child-subnet sid :parent-subnet parent-sid
              :blob (:blob anchor) :pointer (:pointer anchor) :state-root sr}]
     {:state inst' :applied? true :anchor anchor :effects [eff]}))
 
@@ -943,7 +943,7 @@
                   (let [res (data/put-data-blob (:data inst1) (:blob event) now-ms)
                         eager? (= :eager-push (get-in policy [:subnet/replication :replication/blobs]))
                         rep-effs (if (and (:ok? res) eager?)
-                                   [{:fx/type :fx/send :op :eager-push-blob
+                                   [{:fx/type :fx/send :op :envelope :action :eager-push-blob
                                      :subnet sid
                                      :cid (:cid res)
                                      :blob (:blob event)}]
@@ -1064,7 +1064,7 @@
                                             (assoc-in [:witness-state norm-wsub :seen-buckets] (:seen-witness-buckets witness-v)))]
                                 (if-not is-policy-path?
                                   (let [ptr-rep (get-in policy [:subnet/replication :replication/pointers])
-                                        rep-eff {:fx/type :fx/send :op :replicate-pointer
+                                        rep-eff {:fx/type :fx/send :op :envelope :action :replicate-pointer
                                                  :engine ptr-rep
                                                  :subnet sid
                                                  :pointer valid-ptr}
@@ -1158,7 +1158,7 @@
                                                             updated-le (assoc :leader-election updated-le)
                                                             (pos? evicted-cnt) (update-in [:diagnostics :revoked-trust-anchors-evicted] (fnil + 0) evicted-cnt))
                                                    :applied? true
-                                                   :effects [{:fx/type :fx/emit :op :policy-updated :subnet sid :seq (:pointer/seq valid-ptr)}]}))))))))))))))))
+                                                   :effects [{:fx/type :fx/emit :op :event :kind :policy-updated :subnet sid :seq (:pointer/seq valid-ptr)}]}))))))))))))))))
 
                   :anchor-subnet
                   (let [anc-cfg (get-in policy [:subnet/anchoring])

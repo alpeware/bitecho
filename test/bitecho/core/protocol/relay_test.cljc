@@ -268,7 +268,7 @@
       (is (empty? (get-in (:state res) [:inboxes])))
       (is (empty? (get-in (:state res) [:broadcasts])))
       (is (= 1 (count (:effects res))))
-      (is (= :forward-to-validators (:op (first (:effects res))))))))
+      (is (= :validators (:to (first (:effects res))))))))
 
 (deftest test-broadcast-ttl-eviction
   (testing "F-Relay-6: Broadcasts older than 24h TTL are evicted on submit and filtered on poll"

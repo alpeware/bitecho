@@ -64,7 +64,7 @@
     (if (and (contains? event :generation)
              (some? (:generation event))
              (< (:generation event) (:generation conn 0)))
-      (let [eff {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (:generation event)}]
+      (let [eff {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (:generation event)}]
         [(-> conn
              (update :ignored-stale (fnil inc 0))
              (push-diagnostic eff))
@@ -74,7 +74,7 @@
         (let [next-gen (long (or (:generation event) (inc (:generation conn 0))))
               node-to-close (:node conn)
               effects (if node-to-close
-                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :generation next-gen
@@ -99,7 +99,7 @@
                                     :error (or (:error fn-info) "listener-disabled")})
                                  failed-nodes)
               effects (cond-> (if (and node-to-close (not= node-to-close (:node event)))
-                                [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
+                                [{:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)}]
                                 [])
                         (seq diag-effects) (into diag-effects))
               new-conn (-> (assoc conn
@@ -123,7 +123,7 @@
               node-to-close (or (:node event) (:node conn))
               diag-eff {:fx/type :fx/diagnose :reason :dial-failed :error err}
               effects (cond-> []
-                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -144,7 +144,7 @@
               node-to-close (:node conn)
               diag-eff {:fx/type :fx/diagnose :reason :on-close :error err}
               effects (cond-> []
-                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -186,7 +186,7 @@
               node-to-close (:node conn)
               diag-eff {:fx/type :fx/diagnose :reason :send-failed :error err}
               effects (cond-> []
-                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -264,7 +264,7 @@
         :shutdown
         (let [node-to-close (:node conn)
               effects (if node-to-close
-                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :phase :down
@@ -364,7 +364,7 @@
                                     [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])))))
              stdout-evs (into (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
                                            (hub-common/fx-stdout-events reconciled-res)))
-                                    (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout-event (:op %))) (:payload %))
+                                    (keep #(when (and (= :fx/emit (:fx/type %)) (= :event (:op %)) (= :stdout (:topic %))) (:payload %))
                                           (:effects dac-rec)))
                               (hub-common/fx-stdout-events gen-rec))]
          (merge (hub-common/fx-res st {:stdout stdout-evs :extra (hub-common/fx-extras gen-rec)})

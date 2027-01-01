@@ -45,7 +45,7 @@
                              "message" "hello after restart"
                              "now_ms" 1797720000000}
                             {:now-ms 1797720000000})
-                      fetch-fx (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects prep))
+                      fetch-fx (filter #(= :fetch-keybox-bundle (:action %)) (:effects prep))
                       diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects prep))]
                   (and (= :missing-key (:status resolved))
                        (= ep (:key-epoch resolved))

@@ -288,8 +288,8 @@
 (defn- reply-effect
   [req-id op ok? payload-or-error]
   (if ok?
-    {:fx/type :fx/emit :op :mealy-rpc-reply :req-id req-id :rpc-op op :ok? true :result payload-or-error}
-    {:fx/type :fx/emit :op :mealy-rpc-reply :req-id req-id :rpc-op op :ok? false :error payload-or-error}))
+    {:fx/type :fx/emit :op :reply :kind :mealy-rpc-reply :req-id req-id :rpc-op op :ok? true :result payload-or-error}
+    {:fx/type :fx/emit :op :reply :kind :mealy-rpc-reply :req-id req-id :rpc-op op :ok? false :error payload-or-error}))
 
 (defn- deny
   [st req-id op reason diag-key & [detail]]
@@ -404,8 +404,9 @@
                     (assoc-in [:sessions sid :in-flight-turn-id] turn-id)
                     (assoc-in [:sessions sid :in-flight-req-id] req-id)
                     (fx/record-diag :allowed))]
-        [st2 [{:fx/type :fx/exec
-               :op :execute-mealy-turn
+        [st2 [{:fx/type :fx/host
+               :op :spawn
+               :action :execute-mealy-turn
                :session-id sid
                :generation (:generation sess)
                :turn-id turn-id
@@ -453,7 +454,7 @@
       (let [st2 (-> st
                     (update :sessions dissoc sid)
                     (fx/record-diag :allowed))]
-        [st2 [{:fx/type :fx/exec :op :kill-mealy-process :session-id sid :generation (:generation sess)}
+        [st2 [{:fx/type :fx/host :op :kill :action :kill-mealy-process :session-id sid :generation (:generation sess)}
               (reply-effect req-id :mealy/stop true {:session-id sid :stopped? true})]]))))
 
 (defn- handle-list
@@ -525,7 +526,7 @@
                     (update :sessions #(apply dissoc % exp-ids))
                     (update-in [:diagnostics :reaped] (fnil + 0) (count exp-ids)))
             fxs (mapv (fn [[sid s]]
-                        {:fx/type :fx/exec :op :kill-mealy-process :session-id sid :generation (:generation s) :reason :expired})
+                        {:fx/type :fx/host :op :kill :action :kill-mealy-process :session-id sid :generation (:generation s) :reason :expired})
                       expired)]
         [st2 fxs]))))
 

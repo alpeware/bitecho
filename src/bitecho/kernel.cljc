@@ -553,12 +553,13 @@
   [state event]
   [state [{:fx/type :fx/diagnose
            :code :unknown-protocol-verb
-           :op (:op event)}]])
+           :event-op (:op event)}]])
 
 (defmethod apply-verb :node/status
   [state _event]
   [state [{:fx/type :fx/emit
-           :op :rpc-reply
+           :op :reply
+           :channel :reply
            :payload {:durable-keys (vec (sort (keys (:durable state))))
                      :diagnostics (:diagnostics state)}}]])
 
@@ -578,12 +579,13 @@
         blob (when (and ps lookup-cid) (get-in ps [:blobs lookup-cid]))]
     (if (and blob cid-matches-ptr?)
       [state [{:fx/type :fx/emit
-               :op :rpc-reply
+               :op :reply
+               :channel :reply
                :payload {:cid (:cid blob)
                          :pointer ptr
                          :size-bytes (:size-bytes blob)}}]]
       [state [{:fx/type :fx/cas
-               :op :get-chunk
+               :op :get
                :cid (or cid (:cid ptr))
                :subnet-uri sub
                :path path}]])))
@@ -623,7 +625,7 @@
           fail-put (fn [code extra]
                      [state [(merge {:fx/type :fx/diagnose
                                      :code code
-                                     :op :storage/put
+                                     :event-op :storage/put
                                      :subnet-uri sub
                                      :path path}
                                     extra)]])]
@@ -706,12 +708,12 @@
     (let [chk (phys-storage/validate-chunk (:cid event) (:bytes event))]
       (if (:ok? chk)
         [state [{:fx/type :fx/cas
-                 :op :put-chunk
+                 :op :put
                  :cid (:cid chk)
                  :bytes (:bytes event)}]]
         [state [{:fx/type :fx/diagnose
                  :code (:error chk)
-                 :op :storage/put
+                 :event-op :storage/put
                  :cid (:cid event)}]]))))
 
 (defmethod apply-verb :storage/list
@@ -725,7 +727,8 @@
                                  (or (nil? prefix) (str/starts-with? (str p) (str prefix))))))
                   (mapv (fn [[[s p] entry]] (assoc entry :subnet s :path p))))]
     [state [{:fx/type :fx/emit
-             :op :rpc-reply
+             :op :reply
+             :channel :reply
              :payload {:pointers ptrs
                        :pinned-count (count (:pinned-cids ps))}}]]))
 
@@ -759,8 +762,8 @@
                   :plaintext-bytes payload})]
         [(assoc-in state [:ephemeral :physics/streams] (:state res))
          (normalize-physics-effects (:effects res))])
-      [state [{:fx/type :fx/stream
-               :op :send
+      [state [{:fx/type :fx/send
+               :op :envelope
                :stream-id sid
                :topic (:topic event)
                :payload payload}]])))
@@ -784,7 +787,8 @@
 (defmethod apply-verb :cap/invoke
   [state event]
   [state [{:fx/type :fx/emit
-           :op :emit-event
+           :op :event
+           :topic :stdout
            :event {:type :cap/invoked
                    :cap-id (:cap-id event)
                    :target (:target event)}}]])
@@ -800,7 +804,7 @@
       (let [durable-data (if (contains? payload :durable) (:durable payload) payload)]
         [(assoc state :durable durable-data)
          [{:fx/type :fx/persist
-           :op :save-root
+           :op :barrier
            :seq (or (:seq event) 0)
            :durable durable-data}]]))))
 
@@ -833,7 +837,7 @@
       (contains? #{:wire :rpc :mcp} (:ingress event))
       [state [{:fx/type :fx/diagnose
                :code :crypto-sign-untrusted-ingress
-               :op :crypto/sign
+               :event-op :crypto/sign
                :ingress (:ingress event)}]]
 
       (not (contains? supported-crypto-sign-ops crypto-op))
@@ -905,12 +909,13 @@
             fx (cond-> []
                  (map? signed-env)
                  (conj {:fx/type :fx/send
-                        :op :net-envelope
+                        :op :envelope
                         :req-id req-id
                         :envelope signed-env})
                  true
                  (conj {:fx/type :fx/emit
-                        :op :emit-event
+                        :op :event
+                        :topic :stdout
                         :event {:type :crypto/done
                                 :req-id req-id}}))]
         [next-st fx]))))
@@ -963,13 +968,14 @@
   (if-not (bridge-principal-authorized? state event (:maker event))
     [state [{:fx/type :fx/diagnose
              :code :bridge-unauthorized-principal
-             :op (:op event)}]]
+             :event-op (:op event)}]]
     (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (init-fx-ledger))
           res (op-fn fx-ledger event)]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
          [{:fx/type :fx/emit
-           :op :emit-event
+           :op :event
+           :topic :stdout
            :event {:type ok-ev-type
                    :maker (:maker event)
                    :asset-id (:asset-id event)
@@ -991,7 +997,7 @@
   (if-not (bridge-principal-authorized? state event (:taker event))
     [state [{:fx/type :fx/diagnose
              :code :bridge-unauthorized-principal
-             :op :bridge/swap}]]
+             :event-op :bridge/swap}]]
     (let [cfg (get-in state [:durable :bridge/config])
           fx-ledger (or (get-in state [:durable :bridge/fx]) (init-fx-ledger))
           ;; Authoritative state/config fields override event-supplied trust fields (Axiom M1)
@@ -1021,7 +1027,8 @@
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
          [{:fx/type :fx/emit
-           :op :emit-event
+           :op :event
+           :topic :stdout
            :event {:type :bridge/swapped
                    :quote-id (:quote-id res)
                    :in-amt (:in-amt res)
@@ -1038,7 +1045,7 @@
   (if (contains? #{:wire :rpc :mcp} (:ingress event))
     [state [{:fx/type :fx/diagnose
              :code diag-code
-             :op (:op event)
+             :event-op (:op event)
              :action (:action event)
              :ingress (:ingress event)}]]
     (mount-fn state event)))
@@ -1080,7 +1087,7 @@
   (if (not= :boot (:ingress event))
     [state [{:fx/type :fx/diagnose
              :code :unauthorized-policy-seed
-             :op :hub.storage/seed-policies
+             :event-op :hub.storage/seed-policies
              :ingress (:ingress event)}]]
     (let [from-src (when (map? (:source-state event))
                      (hub-storage/seed-kernel-policies-from-state (:source-state event)))
@@ -1089,11 +1096,11 @@
         [(seed-subnet-policies state merged)
          [{:fx/type :fx/emit
            :channel :reply
-           :op :response
+           :op :reply
            :payload {:ok? true :seeded-subnets (vec (sort (keys merged)))}}]]
         [state [{:fx/type :fx/diagnose
                  :code :empty-subnet-policies-seed
-                 :op :hub.storage/seed-policies}]]))))
+                 :event-op :hub.storage/seed-policies}]]))))
 
 (def ^:private light-command-hub-routes
   "BIP-060 Wave 4B: Single-source direct hub routes derived from `schema/cli-verb-catalog`."
@@ -1150,7 +1157,7 @@
     (if (contains? #{:wire :rpc :mcp} (:ingress event))
       [state [{:fx/type :fx/diagnose
                :code :light-command-untrusted-ingress
-               :op :light/command
+               :event-op :light/command
                :cmd cmd-name
                :ingress (:ingress event)}]]
       (let [light-st (or (get-in state [:durable :light]) (:light-state event) {})
@@ -1165,69 +1172,53 @@
               (dispatch-mounted-hub-light-command
                route light-st cmd-map
                (:subnet-id event) eff-opts (:now-ms event))
-              [(hub-common/bump-diag light-st :protocol-mismatch)
+              [(fx/record-diag light-st :protocol-mismatch)
                [(hub-common/reply-fx {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name})
                 {:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]])
             new-light-st (dissoc (or raw-light-st light-st) :kernel)
             safe-hub-fx (hub-common/strip-secret-keys (vec (or raw-hub-fx [])))
-            defer-crypto? true
             safe-resp (hub-common/fx-reply safe-hub-fx)
             safe-envs (hub-common/fx-envelopes safe-hub-fx)
-            safe-stdout (hub-common/fx-stdout-events safe-hub-fx)
-            safe-extra-fx (filterv (fn [f]
-                                     (let [ft (:fx/type f)]
-                                       (not (or (and (= :fx/emit ft) (= :reply (:channel f)))
-                                                (and (= :fx/send ft) (= :net-envelope (:op f)))
-                                                (and (= :fx/emit ft) (= :stdout (:channel f)) (= :stdout-event (:op f)))))))
-                                   safe-hub-fx)
-            forwarded-fx (filterv (fn [f]
-                                    (let [ft (:fx/type f)]
-                                      (and (not (and (= :fx/emit ft) (= :reply (:channel f))))
-                                           (not (and defer-crypto?
-                                                     (= :fx/send ft)
-                                                     (= :net-envelope (:op f)))))))
-                                  safe-hub-fx)
+            forwarded-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) safe-hub-fx)
             eff-gen (long (or (:generation event) 1))
             [state-with-pending deferred-crypto-fx]
-            (if-not defer-crypto?
-              [state []]
-              (reduce-kv
-               (fn [[st acc-fx] idx env]
-                 (if (and (map? env) (map? (:event env)) (or (map? (:crypto-effect env)) (not= 2 (:v env))))
-                   (let [rid (str "crypto-" eff-gen "-" idx "-" (name (or (:type (:event env)) :env)))
-                         pending (get-in st [:ephemeral :crypto-pending])]
-                     (if (and (not (contains? pending rid))
-                              (>= (count pending) max-crypto-pending))
-                       [st (conj acc-fx {:fx/type :fx/diagnose
-                                         :code :crypto-pending-overflow
-                                         :req-id rid
-                                         :limit max-crypto-pending})]
-                       (let [entry {:req-id rid
-                                    :generation eff-gen
-                                    :scope :crypto
-                                    :crypto-op :sign-envelope-v2
-                                    :event (:event env)
-                                    :on-done {:action :send}}
-                             cfx {:fx/type :fx/crypto
-                                  :op :sign-envelope-v2
-                                  :req-id rid
-                                  :genesis-cid (:genesis-cid event)
-                                  :scope :crypto
+            (reduce-kv
+             (fn [[st acc-fx] idx env]
+               (if (and (map? env) (map? (:event env)) (or (map? (:crypto-effect env)) (not= 2 (:v env))))
+                 (let [rid (str "crypto-" eff-gen "-" idx "-" (name (or (:type (:event env)) :env)))
+                       pending (get-in st [:ephemeral :crypto-pending])]
+                   (if (and (not (contains? pending rid))
+                            (>= (count pending) max-crypto-pending))
+                     [st (conj acc-fx {:fx/type :fx/diagnose
+                                       :code :crypto-pending-overflow
+                                       :req-id rid
+                                       :limit max-crypto-pending})]
+                     (let [entry {:req-id rid
                                   :generation eff-gen
+                                  :scope :crypto
+                                  :crypto-op :sign
+                                  :mode :envelope-v2
                                   :event (:event env)
-                                  :opts (select-keys eff-opts [:net :network-uri :subnet-id :allow-v0?])}]
-                         [(assoc-in st [:ephemeral :crypto-pending rid] entry)
-                          (conj acc-fx cfx)])))
-                   [st acc-fx]))
-               [state []]
-               safe-envs))
+                                  :on-done {:action :send}}
+                           cfx {:fx/type :fx/crypto
+                                :op :sign
+                                :mode :envelope-v2
+                                :req-id rid
+                                :genesis-cid (:genesis-cid event)
+                                :scope :crypto
+                                :generation eff-gen
+                                :event (:event env)
+                                :opts (select-keys eff-opts [:net :network-uri :subnet-id :allow-v0?])}]
+                       [(assoc-in st [:ephemeral :crypto-pending rid] entry)
+                        (conj acc-fx cfx)])))
+                 [st acc-fx]))
+             [state []]
+             safe-envs)
             reply-fx {:fx/type :fx/emit
                       :channel :reply
-                      :op :light/command-result
-                      :payload {:response safe-resp
-                                :net-envelopes safe-envs
-                                :stdout-events safe-stdout
-                                :effects safe-extra-fx}}]
+                      :topic :reply
+                      :op :reply
+                      :payload safe-resp}]
         [(assoc-in state-with-pending [:durable :light] new-light-st)
          (into [reply-fx] (concat forwarded-fx deferred-crypto-fx))]))))
 
@@ -1334,7 +1325,8 @@
                                   :last-error nil)]
             [(assoc-in state [:ephemeral :conns peer-id] next-entry)
              [{:fx/type :fx/emit
-               :op :emit-event
+               :op :event
+               :topic :stdout
                :event {:type :conn/opened
                        :peer-id peer-id
                        :generation (:generation entry)}}]])
@@ -1667,8 +1659,8 @@
         (if-not (:ok? san)
           (diag (:code san) {:forbidden-keys (:forbidden-keys san)})
           [state
-           [{:fx/type :fx/persist :op :save-root :durable (:durable san)}
-            {:fx/type :fx/stream :op :send :stream-id (or stream-id "bft-mesh")
+           [{:fx/type :fx/persist :op :barrier :durable (:durable san)}
+            {:fx/type :fx/send :op :envelope :stream-id (or stream-id "bft-mesh")
              :topic :streamlet/vote :payload vote-envelope}]])))))
 
 (defn- parse-binding-id
@@ -1775,7 +1767,7 @@
    before network transmission."
   [cmd]
   (boolean (and (map? cmd)
-                (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))]
+                (let [op (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))]
                   (contains? #{:send-vote :send-propose} op)))))
 
 (defn vote-command-epoch
@@ -1783,7 +1775,7 @@
    (`:send-vote` or `:send-propose`), or returns `nil` for non-vote commands."
   [cmd]
   (when (map? cmd)
-    (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))
+    (let [op (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))
           ep (case op
                :send-vote (get-in cmd [:vote :epoch])
                :send-propose (get-in cmd [:block :epoch])

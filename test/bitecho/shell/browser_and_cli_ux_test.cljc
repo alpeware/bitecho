@@ -918,7 +918,7 @@
                               :private-key (:private-key id)}}]
     (testing "browser/exec-browser-cli forwards :effects (:http/post-directory) and :cmd on put --name / get --name"
       (let [put-res (browser/exec-browser-cli node-state "put --name bitecho.org/alice" (:privkey-bytes id))
-            dir-eff (first (filter #(= :http/post-directory (:op %)) (:effects put-res)))
+            dir-eff (first (filter #(= :post-directory (:action %)) (:effects put-res)))
             get-res (browser/exec-browser-cli node-state "get --name bitecho.org/alice" (:privkey-bytes id))]
         (is (true? (:ok? put-res)))
         (is (= "directory-register" (:cmd put-res)))
@@ -930,7 +930,7 @@
 
     (testing "browser-cli/dispatch-browser-cli forwards :effects (:http/post-directory) and :cmd"
       (let [put-res (browser-cli/dispatch-browser-cli node-state "directory-register" {"name" "bitecho.org/alice"} (:privkey-bytes id))
-            dir-eff (first (filter #(= :http/post-directory (:op %)) (:effects put-res)))
+            dir-eff (first (filter #(= :post-directory (:action %)) (:effects put-res)))
             get-res (browser-cli/dispatch-browser-cli node-state "directory-lookup" {"name" "bitecho.org/alice"} (:privkey-bytes id))]
         (is (true? (:ok? put-res)))
         (is (= "directory-register" (:cmd put-res)))
@@ -1716,7 +1716,7 @@
         ;; Lower :seq -> strict downgrade refusal with :light-update-non-monotonic-seq
                     (< ptr-seq last-seq)
                     (and (= :watching (:phase st1))
-                         (not (some #(= :fetch-bundle-blob (:op %)) effs1))
+                         (not (some #(= :fetch-bundle-blob (:action %)) effs1))
                          (= 1 (get-in st1 [:diagnostics :light-update-non-monotonic-seq]))
                          (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :light-update-non-monotonic-seq (:reason %)))
@@ -1725,13 +1725,13 @@
         ;; Equal :seq + same CID -> clean no-op (zero fetch, zero diagnose)
                     (and (= ptr-seq last-seq) same-cid?)
                     (and (= :watching (:phase st1))
-                         (not (some #(= :fetch-bundle-blob (:op %)) effs1))
+                         (not (some #(= :fetch-bundle-blob (:action %)) effs1))
                          (not (some #(= :fx/diagnose (:fx/type %)) effs1)))
 
         ;; Equal :seq + different CID -> sequence reuse refused
                     (and (= ptr-seq last-seq) (not same-cid?))
                     (and (= :watching (:phase st1))
-                         (not (some #(= :fetch-bundle-blob (:op %)) effs1))
+                         (not (some #(= :fetch-bundle-blob (:action %)) effs1))
                          (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :light-update-non-monotonic-seq (:reason %)))
                                effs1))
@@ -1741,13 +1741,13 @@
                     (and (= :watching (:phase st1))
                          (= ptr-seq (:last-applied-seq st1))
                          (= ptr-seq (:active-config-seq st1))
-                         (not (some #(= :fetch-bundle-blob (:op %)) effs1))
+                         (not (some #(= :fetch-bundle-blob (:action %)) effs1))
                          (not (some #(= :fx/diagnose (:fx/type %)) effs1)))
 
         ;; Higher :seq + distinct 64-char CID -> triggers update REGARDLESS of semver!
                     :else
                     (and (= :fetching-https (:phase st1))
-                         (some #(and (= :fetch-bundle-blob (:op %))
+                         (some #(and (= :fetch-bundle-blob (:action %))
                                      (= new-cid (:cid %)))
                                effs1))))))
 
@@ -1771,7 +1771,7 @@
           [st-up effs-up] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-up :generation 1})
           [st-down effs-down] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-down :generation 1})]
       (is (= :fetching-https (:phase st-up)))
-      (is (some #(= :fetch-bundle-blob (:op %)) effs-up))
+      (is (some #(= :fetch-bundle-blob (:action %)) effs-up))
       (is (= :watching (:phase st-down)))
       (is (some #(= :light-update-non-monotonic-version (:reason %)) effs-down)))))
 

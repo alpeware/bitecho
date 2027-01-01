@@ -155,7 +155,7 @@
           priv (:private kp)
           ;; 1. Deferred signing from light-node.core (no private key inside reducer)
           deferred-env (hub-sync/build-chain-state-query-envelope pub-hex :defer-crypto {:epoch 7 :nonce "n-7"})
-          _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :op])))
+          _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :mode])))
           _ (is (nil? (:signature deferred-env)))
           ;; Fulfill :sign-and-emit at the shell boundary
           signed-env (crypto/sign-and-emit boundary (assoc deferred-env :private-key priv))
@@ -560,7 +560,7 @@
          (is (empty? eff1))
          (is (= :open (:phase c2)))
          (is (= 1 (:ignored-stale c3)))
-         (is (= :ignore-stale (:op (first eff3))))
+         (is (= :ignore-stale (:code (first eff3))))
          (is (= :serve (:mode parsed-serve)))
          (is (= :connect (:transport parsed-serve)))
          (is (= "http://127.0.0.1:8888" (:proxy parsed-serve)))

@@ -140,7 +140,7 @@
   [state]
   (let [san (browser/sanitize-state-for-persistence state)]
     (kernel-exec/dispatch-canonical-op! (:shell browser-driver)
-                                        {:fx/type :fx/persist :op :save :barrier? false :durable san}
+                                        {:fx/type :fx/persist :op :async :barrier? false :durable san}
                                         nil)
     san))
 
@@ -1681,12 +1681,13 @@
       (swap! node-atom assoc :p2p-liveness next-st)
       (kernel-exec/exec-effects!
        effs
-       {:close-p2p-peer #(close-browser-p2p-peer! node-atom %)
-        :downgrade-to-mesh
-        #(when-let [sid (:session-id %)]
-           (set-p2p-channel-state node-atom sid false
-                                  (cond-> {:error (or (:reason %) "p2p-failover")}
-                                    (some? (:generation %)) (assoc :generation (:generation %)))))
+       {:close
+        #(if (= :downgrade-to-mesh (:mode %))
+           (when-let [sid (:session-id %)]
+             (set-p2p-channel-state node-atom sid false
+                                    (cond-> {:error (or (:reason %) "p2p-failover")}
+                                      (:generation %) (assoc :generation (:generation %)))))
+           (close-browser-p2p-peer! node-atom %))
         :diagnose
         #(let [reason (or (:reason %) :p2p-liveness-diagnose)]
            (inc-ls-diag! node-atom reason)
@@ -1880,7 +1881,7 @@
 (defn run-browser-wire-keybox-fx!
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on Browser via `shell/driver.cljc`."
   [node-atom effs]
-  (let [keybox-effs (filterv #(= :http/fetch-keybox-bundle (:op %)) effs)]
+  (let [keybox-effs (filterv #(= :fetch-keybox-bundle (:action %)) effs)]
     (when (and node-atom @node-atom (seq keybox-effs))
       (when-not (map? (:kem-member-keys @node-atom))
         (hydrate-browser-kem-member-keys! node-atom))
@@ -1903,7 +1904,7 @@
                     (:follow-up-events
                      (kernel-exec/exec-effects!
                       keybox-effs
-                      {:http/fetch-keybox-bundle
+                      {:request
                        (fn [eff]
                          (let [sub (:subnet-id eff)
                                enc-sub (js/encodeURIComponent (str sub))
@@ -2647,15 +2648,15 @@
                   (cond-> (update n :light-state fx/record-diag reason)
                     alias-reason (update :light-state fx/record-diag alias-reason)))))))
 
-   :emit-event
+   :event
    (fn [_] (when (deref-safe node-atom) (notify-ui-listeners!)))
 
-   :cancel-timer
+   :cancel
    (fn [_]
      (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
      (swap! browser-runtime-atom assoc-in [:auto-sync :timer] nil))
 
-   :reschedule-timer
+   :set
    (fn [eff]
      (when-let [interval-ms (:interval-ms eff)]
        (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
@@ -2675,7 +2676,7 @@
            (.call (aget new-timer "unref") new-timer))
          (swap! browser-runtime-atom assoc-in [:auto-sync :timer] new-timer))))
 
-   :fetch-quorum-sync
+   :envelope
    (fn [eff]
      (when (deref-safe node-atom)
        (let [gen (:generation eff)
@@ -2757,15 +2758,13 @@
                          node-atom
                          {:type :online :generation (get-in @node-atom [:auto-sync :generation] gen)
                           :now-ms (.now js/Date)})))]
-      (when (exists? js/document)
-        (when-let [add-fn (aget js/document "addEventListener")]
-          (.call add-fn js/document "visibilitychange" vis-fn)))
-      (when (exists? js/window)
-        (when-let [add-fn (aget js/window "addEventListener")]
-          (.call add-fn js/window "online" online-fn)))
+      (when-let [add-fn (and (exists? js/document) (aget js/document "addEventListener"))]
+        (.call add-fn js/document "visibilitychange" vis-fn))
+      (when-let [add-fn (and (exists? js/window) (aget js/window "addEventListener"))]
+        (.call add-fn js/window "online" online-fn))
       (swap! browser-runtime-atom update :auto-sync assoc :vis-fn vis-fn :online-fn online-fn)
       (kernel-exec/exec-effects!
-       [{:fx/type :fx/timer :op :reschedule-timer
+       [{:fx/type :fx/timer :op :set :timer-id :auto-sync
          :interval-ms (sync-core/effective-interval-ms st0)
          :generation gen}]
        (browser-auto-sync-handlers node-atom)))))
@@ -2778,14 +2777,12 @@
                    node-atom
                    {:type :role-change
                     :generation (get-in @node-atom [:auto-sync :generation] 1)
-                    :role (if (= :activate-leader (:op eff)) :leader :secondary)})
+                    :role (if (= :activate-leader (:action eff)) :leader :secondary)})
                   (notify-ui-listeners!)))]
     {:diagnose #(when (deref-safe node-atom) (inc-ls-diag! node-atom (or (:reason %) :tab-lock-diagnostic)))
-     :broadcast-channel #(when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]
-                           (when-let [post-fn (aget ch "postMessage")]
-                             (.call post-fn ch (clj->js (:message %)))))
-     :activate-leader role!
-     :enter-secondary role!}))
+     :event #(when-let [ch (and (= :broadcast-channel (:kind %)) (get-in @browser-runtime-atom [:tab-lock :channel]))]
+               (some-> (aget ch "postMessage") (.call ch (clj->js (:message %)))))
+     :spawn role!}))
 
 (defn- transition-tab-lock!
   "Applies a `lock-core/transition-lock` event onto `node-atom` and executes effects."
@@ -4042,36 +4039,33 @@
 
 (defn- handle-cli-http-result!
   [node-atom exec-res resp cmd-map verb resolve {:keys [local-only? check-conflicting? record-ptr?]}]
-  (let [dir-eff (first (:follow-up-events
-                        (kernel-exec/exec-effects!
-                         (:effects exec-res)
-                         {:http/post-directory (fn [e] {:follow-up-events [e]})})))
-        handled? (some? dir-eff)]
-    (when dir-eff
-      (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve))
-    (when-not handled?
-      (cond
-        (and (= "directory-lookup" (:cmd exec-res))
-             (not (true? (get resp "ok")))
-             (exists? js/fetch)
-             (not local-only?))
-        (fetch-remote-directory-fallback! node-atom cmd-map resp resolve)
+  (if-let [dir-eff (first (:follow-up-events
+                           (kernel-exec/exec-effects!
+                            (:effects exec-res)
+                            {:request #(when (= :post-directory (:action %)) {:follow-up-events [%]})})))]
+    (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve)
+    (cond
+      (and (= "directory-lookup" (:cmd exec-res))
+           (not (true? (get resp "ok")))
+           (exists? js/fetch)
+           (not local-only?))
+      (fetch-remote-directory-fallback! node-atom cmd-map resp resolve)
 
-        (and (= "artifact-get" verb)
-             (not (true? (get resp "ok")))
-             (or (not check-conflicting?) (not= "conflicting-artifact-targets" (get resp "error")))
-             (exists? js/fetch)
-             (not (get cmd-map "local_only")))
-        (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
+      (and (= "artifact-get" verb)
+           (not (true? (get resp "ok")))
+           (or (not check-conflicting?) (not= "conflicting-artifact-targets" (get resp "error")))
+           (exists? js/fetch)
+           (not (get cmd-map "local_only")))
+      (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
 
-        :else
-        (do
-          (when (and record-ptr?
-                     (= "artifact-get" verb)
-                     (true? (get resp "ok"))
-                     (true? (get resp "signature_verified")))
-            (record-verified-app-pointer! (get resp "authority") (get resp "path") (get resp "cid")))
-          (res-js resolve resp))))))
+      :else
+      (do
+        (when (and record-ptr?
+                   (= "artifact-get" verb)
+                   (true? (get resp "ok"))
+                   (true? (get resp "signature_verified")))
+          (record-verified-app-pointer! (get resp "authority") (get resp "path") (get resp "cid")))
+        (res-js resolve resp)))))
 
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
@@ -4091,16 +4085,11 @@
                            (sequential? cmd-or-args) (vec cmd-or-args)
                            (map? cmd-or-args) cmd-or-args
                            :else (js->clj cmd-or-args))
-               status-cmd? (or (= input-clj "status")
-                               (= (get input-clj "cmd") "status")
-                               (= (:cmd input-clj) "status")
-                               (let [p (cli/parse-cli-command input-clj)]
-                                 (and (:ok? p) (= "status" (:verb p)))))
-               statusz-cmd? (or (= input-clj "statusz")
-                                (= (get input-clj "cmd") "statusz")
-                                (= (:cmd input-clj) "statusz")
-                                (let [p (cli/parse-cli-command input-clj)]
-                                  (and (:ok? p) (= "statusz" (:verb p)))))
+               cmd-is? (fn [v]
+                         (or (= input-clj v) (= (get input-clj "cmd") v) (= (:cmd input-clj) v)
+                             (let [p (cli/parse-cli-command input-clj)] (and (:ok? p) (= v (:verb p))))))
+               status-cmd? (cmd-is? "status")
+               statusz-cmd? (cmd-is? "statusz")
                live-fold-cmd? (or (= input-clj "tracker-live-fold")
                                   (= (get input-clj "cmd") "tracker-live-fold")
                                   (= (:cmd input-clj) "tracker-live-fold"))]

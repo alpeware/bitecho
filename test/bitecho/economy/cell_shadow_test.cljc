@@ -1968,8 +1968,8 @@
                                                         :genesis-cid sample-genesis
                                                         :subnet-uri sub
                                                         :prefix "docs/"})
-                       get-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-get)
-                       list-payload (some #(when (= :rpc-reply (:op %)) (:payload %)) fx-list)]
+                       get-payload (some #(when (= :reply (:op %)) (:payload %)) fx-get)
+                       list-payload (some #(when (= :reply (:op %)) (:payload %)) fx-list)]
                    (and (:ok? run)
                         (not (contains? ps1 :pointers))
                         (not (contains? ps1 :pointer-chains))

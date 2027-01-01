@@ -161,7 +161,7 @@
 
 (defn- fx-by [fx pred] (first (filter pred fx)))
 (defn- fx-type [fx t] (fx-by fx #(= t (:fx/type %))))
-(defn- fx-wal [fx] (fx-by fx #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %)))))
+(defn- fx-wal [fx] (fx-by fx #(and (= :fx/persist (:fx/type %)) (contains? #{:barrier :wal-append-fsync} (:op %)))))
 
 (defn step-payment-ledger
   "Pure single-authority atomic reducer over unified `pipeline` payment state:
@@ -213,7 +213,7 @@
             [pgw' fx] (pipeline/admit-call pgw call-req call-ctx)
             send-fx (fx-type fx :fx/send)
             pers-fx (fx-wal fx)
-            exec-fx (fx-type fx :fx/exec)
+            exec-fx (fx-type fx :fx/host)
             dfx (fx-type fx :fx/diagnose)
             lid (or (:lease-id pers-fx) (:lease-id exec-fx))
             lease (when lid (get-in pgw' [:active-leases lid]))]
@@ -237,7 +237,7 @@
       (let [[pgw' fx] (pipeline/complete-wal-write l0 req)
             send-fx (fx-type fx :fx/send)
             dfx (fx-type fx :fx/diagnose)
-            ok? (boolean (or (fx-type fx :fx/exec) (:ok? send-fx)))]
+            ok? (boolean (or (fx-type fx :fx/host) (:ok? send-fx)))]
         [pgw'
          (cond-> {:ok? ok? :effects fx}
            send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))

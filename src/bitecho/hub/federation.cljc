@@ -37,7 +37,7 @@
   "Propagates any child-to-parent :anchor-to-parent effects across registered subnets in `mux`."
   [mux effects now-ms]
   (reduce (fn [{:keys [mux effs]} eff]
-            (if (= :anchor-to-parent (:op eff))
+            (if (or (= :anchor-to-parent (:call-op eff)) (= :anchor-to-parent (:op eff)))
               (let [parent-id (str (:parent-subnet eff))
                     parent-inst (get-in mux [:subnets parent-id])]
                 (if-not (and parent-inst (:bitecho.subnet/unified? parent-inst))
@@ -161,7 +161,7 @@
                              (common/hub-ok instance {"ok" false "error" "missing-handle-command-fn" "subnet" sub-id}))
                tagged-fx (mapv (fn [f]
                                  (if (and (= :fx/send (:fx/type f))
-                                          (= :net-envelope (:op f))
+                                          (= :envelope (:op f))
                                           (map? (:envelope f))
                                           (or (nil? (:subnet-id (:envelope f)))
                                               (= "global" (:subnet-id (:envelope f)))))
@@ -349,7 +349,7 @@
             new-state (-> state
                           (assoc :pending-offers new-pending)
                           (update :offers-approved (fnil inc 0)))
-            effect {:fx/type :fx/emit :op :accept-offer
+            effect {:fx/type :fx/emit :op :event :kind :accept-offer
                     :offer-id offer-id
                     :peer-id (:peer-id matching)
                     :accepted-at (or (:epoch state) 0)

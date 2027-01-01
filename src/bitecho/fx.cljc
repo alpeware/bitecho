@@ -81,7 +81,7 @@
     "Executes an HTTP request on a partitioned `:pool` (`:control` vs `:bulk-replication`,
      preserving `maxSockets: 2`).")
   (host-control! [shell fx enqueue-events!]
-    "Executes a `:fx/host` or `:fx/exec` host-control operation.")
+    "Executes a `:fx/host` host-control operation (OS/process lifecycle only).")
   (shell-capabilities [shell]
     "Returns a capability map describing host support (e.g. `:durable-barrier?`, `:http-pools`)."))
 
@@ -116,11 +116,11 @@
           (let [fx (normalize-effect raw)
                 op (:op fx)]
             (case (:fx/type fx)
-              :fx/send (assoc fx :fx/type :fx/stream :op (or op :send))
-              :fx/emit (assoc fx :op (or op :emit-event))
+              :fx/send (assoc fx :fx/type :fx/stream :op (or op :envelope))
+              :fx/http (assoc fx :fx/type :fx/emit :op (or op :request))
+              :fx/emit (assoc fx :op (or op :event))
               :fx/diagnose (assoc fx :op (or op :diagnose))
-              :fx/exec (assoc fx :fx/type :fx/emit :op (or op :exec))
-              :fx/host (assoc fx :fx/type :fx/emit :op (or op :host))
+              :fx/host (assoc fx :fx/type :fx/emit :op (or op :spawn))
               fx)))
         (or effects [])))
 

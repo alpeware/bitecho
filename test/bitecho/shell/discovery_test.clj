@@ -296,7 +296,7 @@
                                (range peer-count))]
                   (and (map? (:disco c0))
                        (= 1 (:ignored-stale c2))
-                       (some #(= :ignore-stale (:op %)) stale-effs)
+                       (some #(= :ignore-stale (:code %)) stale-effs)
                        (<= (count (get-in c-final [:disco :hwm])) 4)))))
 
 (defspec ^{:doc "BIP-042 Stage 1 dial-path: plan-dial-targets prioritizes discovered transports, deduplicates fallbacks, and strictly filters :tcp/:udp on :browser with counted :diagnose."}

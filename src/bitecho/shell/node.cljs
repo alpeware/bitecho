@@ -256,7 +256,7 @@
     (fx/exec-effects!
      node-shell
      [{:fx/type :fx/persist
-       :op :save-root
+       :op :barrier
        :gen 1
        :seq bseq
        :durable merged-durable}]

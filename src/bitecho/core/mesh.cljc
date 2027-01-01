@@ -402,7 +402,7 @@
   "Translates an outgoing :net-out command or canonical `:fx/send` effect to a peer's incoming network event."
   [cmd sender-pubkey-hex]
   (let [fx-send? (= :fx/send (:fx/type cmd))
-        t (if fx-send? (:op cmd) (:type cmd))
+        t (if fx-send? (or (:action cmd) (:op cmd)) (:type cmd))
         name-str (name t)
         receive-type (if (str/starts-with? name-str "send-")
                        (keyword (str "receive-" (subs name-str 5)))
@@ -411,7 +411,7 @@
                 (assoc :type receive-type
                        :sender sender-pubkey-hex)
                 (dissoc :targets :target))
-      fx-send? (dissoc :fx/type :op))))
+      fx-send? (dissoc :fx/type :op :action))))
 
 (defn extract-command-target-hexes
   "Extracts a vector of distinct target peer pubkey hex strings from a network command."
@@ -948,7 +948,7 @@
                               (some? (:node event))
                               (not= (:node event) (:node conn)))]
     (if (or stale-gen? superseded-node?)
-      (let [eff (cond-> {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (or (:generation event) (:generation conn 0))}
+      (let [eff (cond-> {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (or (:generation event) (:generation conn 0))}
                   (:peer event) (assoc :peer (:peer event)))]
         [(-> conn
              (update :ignored-stale (fnil inc 0))
@@ -961,7 +961,7 @@
               old-node (:node conn)
               new-node (:node event)
               effects (if (and old-node (not= old-node new-node))
-                        [{:fx/type :fx/stream :op :close-node :node old-node :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close :target :node :node old-node :generation (:generation conn 0)}]
                         [])
               cid (:channel-id event)
               phase (if (= (:type event) :accept-started)
@@ -987,7 +987,7 @@
               new-node (or (:node event) old-node)
               cid (if (contains? event :channel-id) (:channel-id event) (:channel-id conn))
               effects (if (and old-node new-node (not= old-node new-node))
-                        [{:fx/type :fx/stream :op :close-node :node old-node :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close :target :node :node old-node :generation (:generation conn 0)}]
                         [])
               open? (some? cid)
               new-conn (assoc conn
@@ -1045,7 +1045,7 @@
               diag-eff (cond-> {:fx/type :fx/diagnose :reason (:type event) :error err}
                          (:peer event) (assoc :peer (:peer event)))
               effects (cond-> []
-                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed :ok? false :node nil :channel-id nil :error err :last-error err)
@@ -1056,7 +1056,7 @@
         (:shutdown :reap)
         (let [node-to-close (:node conn)
               effects (if node-to-close
-                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close :target :node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :phase :down
@@ -1186,7 +1186,7 @@
         existing (get conns-map sender-hex)
         l0 (fn [m k] (long (or (get m k) 0)))]
     (if (or (nil? anon-conn) (nil? (:node anon-conn)) (#{:down :failed} (:phase anon-conn)))
-      (let [eff {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (l0 anon-conn :generation)}
+      (let [eff {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (l0 anon-conn :generation)}
             new-map (cond
                       existing
                       (-> (dissoc conns-map anon-key)
@@ -1200,7 +1200,7 @@
         [new-map [eff]])
       (let [superseded? (and existing (or (nil? (:node existing)) (not= (:node existing) (:node anon-conn))))
             effects (if (and superseded? (:node existing))
-                      [{:fx/type :fx/stream :op :close-node :node (:node existing) :generation (:generation existing 0)}]
+                      [{:fx/type :fx/stream :op :close :target :node :node (:node existing) :generation (:generation existing 0)}]
                       [])
             ord-of #(or (:sent-msg-order %) (vec (conn-sent-msg-ids %)))
             cap-v #(if (> (count %1) %2) (subvec %1 (- (count %1) %2)) %1)
@@ -1411,7 +1411,7 @@
       (let [next-gen (inc cur-gen)
             nonce (str (or (:nonce event) (str "ledger-sync-" next-gen)))]
         [(assoc sync-st :phase :syncing :generation next-gen :nonce nonce :responses {} :last-error nil)
-         [{:fx/type :fx/send :op :send-ledger-sync-request :generation next-gen :nonce nonce}]])
+         [{:fx/type :fx/send :op :envelope :call-op :ledger-sync :generation next-gen :nonce nonce}]])
 
       :response
       (let [resp (:response event)
@@ -1424,7 +1424,7 @@
       (if stale?
         (drop-diag :stale-ledger-sync-complete {:phase phase})
         [(-> sync-st (assoc :phase :idle) (update :reconciled-count (fnil inc 0)))
-         [{:fx/type :fx/exec :op :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
+         [{:fx/type :fx/emit :op :event :topic :stdout :kind :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
 
       :sync-error
       (let [err (str (or (:error event) "ledger-sync-error"))]
@@ -1590,7 +1590,7 @@
 (defn is-network-command?
   "Determines if a given command or canonical `:fx/send` effect is meant for external network peers."
   [cmd]
-  (let [t (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))]
+  (let [t (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))]
     (or (= :fx/send (:fx/type cmd))
         (= :network-out t)
         (and (keyword? t) (str/starts-with? (name t) "send-")))))
@@ -1599,12 +1599,12 @@
   "Returns true iff `eff` is an application event effect (`:fx/emit` `:app-event` or legacy `:type :app-event`)."
   [eff]
   (boolean (and (map? eff)
-                (or (and (= :fx/emit (:fx/type eff)) (= :app-event (:op eff)))
+                (or (and (= :fx/emit (:fx/type eff)) (= :app-event (or (:kind eff) (:op eff))))
                     (= :app-event (:type eff))))))
 
 (defn classify-validator-fx
   "Classifies a validator step effect into `[kind payload]` (`:ignore`, `:diagnose`,
-   `:network`, `:enqueue`, or `:unhandled`). Handles `:fx/exec` `:submit-transcript`
+   `:network`, `:enqueue`, or `:unhandled`). Handles `:fx/emit` `:submit-transcript`
    explicitly instead of letting arbitrary `:fx/*` effects fall through."
   [eff]
   (let [ft (:fx/type eff)]
@@ -1612,8 +1612,8 @@
       (app-event-command? eff) [:ignore nil]
       (= :fx/diagnose ft) [:diagnose eff]
       (is-network-command? eff) [:network eff]
-      (and (= :fx/exec ft) (= :submit-transcript (:op eff)))
-      [:enqueue (assoc (dissoc eff :fx/type :op) :type :submit-transcript)]
+      (and (= :fx/emit ft) (= :submit-transcript (:kind eff)))
+      [:enqueue (assoc (dissoc eff :fx/type :op :topic :kind) :type :submit-transcript)]
       (some? ft) [:unhandled eff]
       :else [:enqueue eff])))
 
