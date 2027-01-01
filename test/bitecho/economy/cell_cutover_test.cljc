@@ -290,20 +290,20 @@
                  ln-id (jvm-ln/load-or-create-light-identity! (.getAbsolutePath tmp-dir) {:ephemeral-keystore? true})
                  ln-signer (ln-shared/identity->mldsa65-signer ln-id)
                  srv-signer (driver/identity->server-mldsa65-signer id-res)]
-             (is (true? (:ok? id-res)))
-             (is (= :ephemeral-memory (:keystore-security-tier id-res)))
-             (is (= :ephemeral-memory (kp/security-tier (:key-provider id-res))))
-             (is (str/starts-with? (str (:principal-id id-res)) "echp1"))
-             (is (= "mldsa65" (:sig-alg id-res)))
-             (is (some? (:mldsa65-pk-hex id-res)))
-             (is (some? (:mldsa65-privkey-bytes id-res)))
-             (is (map? (:mldsa65-keypair id-res)))
-             (is (map? (:kem-keys id-res)))
-             (is (map? (:kem-member-keys id-res)))
-             (is (some? (:mldsa65-pk-hex @(:live-mldsa65-atom id-res))))
-             (is (some? (:kem-member-keys @(:live-kem-keys-atom id-res))))
-             (is (= :mldsa65 (:signer-alg ln-signer)))
-             (is (= :mldsa65 (:signer-alg srv-signer)))
+             (is (and (true? (:ok? id-res))
+                      (= :ephemeral-memory (:keystore-security-tier id-res))
+                      (= :ephemeral-memory (kp/security-tier (:key-provider id-res)))
+                      (str/starts-with? (str (:principal-id id-res)) "echp1")
+                      (= "mldsa65" (:sig-alg id-res))
+                      (some? (:mldsa65-pk-hex id-res))
+                      (some? (:mldsa65-privkey-bytes id-res))
+                      (map? (:mldsa65-keypair id-res))
+                      (map? (:kem-keys id-res))
+                      (map? (:kem-member-keys id-res))
+                      (some? (:mldsa65-pk-hex @(:live-mldsa65-atom id-res)))
+                      (some? (:kem-member-keys @(:live-kem-keys-atom id-res)))
+                      (= :mldsa65 (:signer-alg ln-signer))
+                      (= :mldsa65 (:signer-alg srv-signer))))
              (let [wrapped (core-mesh/wrap-agent-event-detailed
                             {:type :query-chain-state :epoch 1}
                             (:pubkey-hex ln-id)
@@ -331,9 +331,9 @@
              fn-src (slurp "src/bitecho/full_node_main.cljs")
              kp-src (slurp "src/bitecho/crypto/key_provider.cljc")
              id-src (slurp "src/bitecho/shell/identity.clj")]
-         (is (str/includes? ln-src "kernel-exec/load-or-create-keystore-identity!"))
-         (is (str/includes? fn-src "kernel-exec/load-or-create-keystore-identity!"))
-         (is (str/includes? kp-src "generate-ephemeral-pqc-and-kem"))
+         (is (and (str/includes? ln-src "kernel-exec/load-or-create-keystore-identity!")
+                  (str/includes? fn-src "kernel-exec/load-or-create-keystore-identity!")
+                  (str/includes? kp-src "generate-ephemeral-pqc-and-kem")))
          (is (str/includes? id-src "kp/generate-ephemeral-pqc-and-kem"))))))
 
 (defspec ^{:doc "G-C2b-2 Prop: Direct consensus HTLC lock & claim update :cells directly with zero [:durable :bridge/htlc :htlcs]."}
@@ -539,10 +539,10 @@
           _ (is (= 0 (get-in (sz-of sm0) ["totals_by_origin" "htlc"])))
           sm-staged (:state (sm/handle-event sm0 lock-unwrapped))
           staged-lock (some #(when (= :htlc-lock (:type %)) %) (:pending-receipts sm-staged))]
-      (is (some? staged-lock))
-      (is (nil? (:rng staged-lock)))
-      (is (nil? (:envelope-version staged-lock)))
-      (is (true? (sm/validate-gossiped-receipt? sm0 staged-lock)))
+      (is (and (some? staged-lock)
+               (nil? (:rng staged-lock))
+               (nil? (:envelope-version staged-lock))
+               (true? (sm/validate-gossiped-receipt? sm0 staged-lock))))
       (let [sm-direct1 (:state (sm/handle-event (make-shadow-sm-state init-bals 10 reg) lock-unwrapped))
             sz-mid (sz-of sm-direct1)
             claim-res (hub-dispatch/handle-command (mk-ln bob 11 500)
@@ -594,9 +594,9 @@
 (deftest ^:fast test-lc1b2-cli-ctl-flags-allowlists-and-inventory
   (testing "L-C1B-2 Rule 6: htlc-lock/htlc-claim/htlc-refund registered in CLI, flag validator, browser-cli, mesh, relay, and env2 allowlists"
     (doseq [ev [:htlc-lock :htlc-claim :htlc-refund]]
-      (is (contains? core-mesh/allowed-agent-events ev))
-      (is (contains? core-mesh/allowed-network-events ev))
-      (is (contains? relay/validator-only-relay-event-types ev))
+      (is (and (contains? core-mesh/allowed-agent-events ev)
+               (contains? core-mesh/allowed-network-events ev)
+               (contains? relay/validator-only-relay-event-types ev)))
       (is (contains? env2/v2-generic-agent-event-types ev)))
     (doseq [verb ["htlc-lock" "htlc-claim" "htlc-refund"]]
       (is (contains? cli/all-recognized-cli-verbs-set verb))
@@ -617,14 +617,14 @@
     (let [m-lock (cli/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
           m-claim (cli/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
           m-ref (cli/build-cmd-map "htlc-refund" ["--htlc-id" "h1"])]
-      (is (= "htlc-lock" (get m-lock "cmd")))
-      (is (= "h1" (get m-lock "htlc_id")))
-      (is (= "bob" (get m-lock "receiver")))
-      (is (= 200 (get m-lock "amount")))
-      (is (= 50 (get m-lock "timelock_epoch")))
-      (is (= "htlc-claim" (get m-claim "cmd")))
-      (is (= "deadbeef" (get m-claim "preimage")))
-      (is (= "htlc-refund" (get m-ref "cmd")))
+      (is (and (= "htlc-lock" (get m-lock "cmd"))
+               (= "h1" (get m-lock "htlc_id"))
+               (= "bob" (get m-lock "receiver"))
+               (= 200 (get m-lock "amount"))
+               (= 50 (get m-lock "timelock_epoch"))
+               (= "htlc-claim" (get m-claim "cmd"))
+               (= "deadbeef" (get m-claim "preimage"))
+               (= "htlc-refund" (get m-ref "cmd"))))
       (is (= "h1" (get m-ref "htlc_id"))))))
 
 ;; =============================================================================

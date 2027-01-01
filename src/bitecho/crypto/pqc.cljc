@@ -1366,7 +1366,7 @@
                :cljs (.subarray dsa-pk 22 mldsa65-spki-pk-bytes))))
         :else nil))))
 
-(def ^:private pid-domain-bytes (fressian/utf8->bytes "bitecho-pid-v1|"))
+(def ^:private pqc-pid-domain-bytes (fressian/utf8->bytes "bitecho-pid-v1|"))
 
 (defn compute-account-id
   "Computes a canonical fixed-width 64-hex account/authority digest unified onto Wave 1
@@ -1382,14 +1382,14 @@
       (when (and ed-raw dsa-raw)
         (let [tag #?(:clj (byte-array [(unchecked-byte 0x02)])
                      :cljs (js/Uint8Array. #js [0x02]))
-              buf (fressian/concat-bytes (fressian/concat-bytes (fressian/concat-bytes pid-domain-bytes tag) ed-raw) dsa-raw)]
+              buf (fressian/concat-bytes (fressian/concat-bytes (fressian/concat-bytes pqc-pid-domain-bytes tag) ed-raw) dsa-raw)]
           (fressian/bytes->hex (sha256-fn buf)))))
 
     (and (map? pk-or-map) (= :mldsa65 (:sig-alg pk-or-map)))
     (when-let [dsa-raw (strip-mldsa65-raw1952 (:mldsa65-pk pk-or-map))]
       (let [tag #?(:clj (byte-array [(unchecked-byte 0x03)])
                    :cljs (js/Uint8Array. #js [0x03]))
-            buf (fressian/concat-bytes (fressian/concat-bytes pid-domain-bytes tag) dsa-raw)]
+            buf (fressian/concat-bytes (fressian/concat-bytes pqc-pid-domain-bytes tag) dsa-raw)]
         (fressian/bytes->hex (sha256-fn buf))))
 
     (and (map? pk-or-map) (fressian/bytes? (:ed25519-pk pk-or-map)))

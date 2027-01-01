@@ -201,7 +201,7 @@
   ([passphrase salt-bytes]
    (derive-passphrase-kek passphrase salt-bytes {}))
   ([passphrase salt-bytes {:keys [iterations] :or {iterations min-kdf-iterations}}]
-   (let [pw-str (str (or passphrase ""))
+   (let [pw-str (str passphrase)
          iters (max 1 (long (or iterations min-kdf-iterations)))
          salt (if (string? salt-bytes) (fressian/hex->bytes salt-bytes) salt-bytes)]
      #?(:clj
@@ -322,7 +322,7 @@
   [ident pqc-opts]
   (let [exp-pid (or (:principal-id pqc-opts) (:principal-id ident))
         rotated? (and (string? exp-pid) (not (str/blank? exp-pid))
-                      (str/starts-with? (str/lower-case (str/trim exp-pid)) "echp1"))
+                      (str/starts-with? (schema/lower-trim exp-pid) "echp1"))
         prov (:key-provider ident)
         raw-sk (or (:privkey-bytes ident) (get-in ident [:keypair :private-key]) (get-in ident [:keypair :private]))]
     (when (and (not rotated?) (not (:disable-derived-mldsa65? ident)) (or prov raw-sk))
@@ -921,17 +921,17 @@
          m-hex (:mlkem768-seed-hex meta-m)
          stored-seq (:kem-seq meta-m)
          stored-digest (:kem-keys-pub-sha256 meta-m)
-         any-present? (or (not (str/blank? (str (or x-hex ""))))
-                          (not (str/blank? (str (or m-hex ""))))
+         any-present? (or (not (str/blank? (str x-hex)))
+                          (not (str/blank? (str m-hex)))
                           (some? stored-seq)
-                          (not (str/blank? (str (or stored-digest "")))))]
+                          (not (str/blank? (str stored-digest))))]
      (if-not any-present?
        {:ok? true :present? false}
        (let [x-bytes (try (fressian/hex->bytes (str x-hex)) (catch #?(:clj Exception :cljs :default) _ nil))
              m-bytes (try (fressian/hex->bytes (str m-hex)) (catch #?(:clj Exception :cljs :default) _ nil))]
          (cond
-           (or (str/blank? (str (or x-hex "")))
-               (str/blank? (str (or m-hex "")))
+           (or (str/blank? (str x-hex))
+               (str/blank? (str m-hex))
                (nil? x-bytes) (not= 32 (fressian/count-bytes x-bytes))
                (nil? m-bytes) (not= 64 (fressian/count-bytes m-bytes)))
            {:ok? false :error :invalid-kem-seeds}
@@ -1131,7 +1131,7 @@
                                                      (when-let [pk (public-key key-provider)]
                                                        (pubkey-hex->spki-hex pk)))]
                                       (when (schema/non-blank-str? raw-id)
-                                        (str/lower-case (str/trim raw-id))))
+                                        (schema/lower-trim raw-id)))
                       mkeys (cond-> (:member-keys fresh)
                               eff-member-id (assoc :member-id eff-member-id))]
                   {:ok? true
@@ -1147,7 +1147,7 @@
 
 (defn- normalize-archival-subnet-id [s]
   (when (schema/non-blank-str? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn load-archival-keyboxes
   "Extracts verified archival epoch master keys from an already-opened `keystore.enc.edn` map.
@@ -1174,7 +1174,7 @@
 
                                                 (and (string? hex-k) (= 64 (count (str/trim hex-k)))
                                                      (re-matches #"[0-9a-fA-F]{64}" (str/trim hex-k)))
-                                                (fressian/hex->bytes (str/lower-case (str/trim hex-k)))
+                                                (fressian/hex->bytes (schema/lower-trim hex-k))
 
                                                 :else nil)]
                                 (if (and ep-n (pos? ep-n) (fressian/bytes? raw-bytes) (= 32 (fressian/count-bytes raw-bytes)))
@@ -1214,7 +1214,7 @@
           (let [prev-meta (or (:metadata opened) {})
                 mk-hex (str/lower-case (fressian/bytes->hex epoch-master-key))
                 entry (cond-> {:epoch-master-key-hex mk-hex}
-                        (string? bundle-cid) (assoc :bundle-cid (str/lower-case (str/trim bundle-cid))))
+                        (string? bundle-cid) (assoc :bundle-cid (schema/lower-trim bundle-cid)))
                 next-meta (assoc-in prev-meta [:archival-keyboxes norm-sub ep-n] entry)
                 iters (long (or iterations
                                 (get-in keystore-map [:kdf :iterations])

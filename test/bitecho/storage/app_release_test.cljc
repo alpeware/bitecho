@@ -178,11 +178,11 @@
           b2 (ar/canonical-release-bytes r2)
           cid1 (ar/release-cid r1)
           cid2 (ar/release-cid r2)]
-      (is (= (fressian/bytes->utf8 b1) (fressian/bytes->utf8 b2)))
-      (is (= cid1 cid2))
-      (is (= 64 (count cid1)))
-      (is (re-matches #"^[0-9a-f]{64}$" cid1))
-      (is (= cid1 (crypto/sha256-hex (str ar/release-domain-tag (fressian/bytes->utf8 b1)))))
+      (is (and (= (fressian/bytes->utf8 b1) (fressian/bytes->utf8 b2))
+               (= cid1 cid2)
+               (= 64 (count cid1))
+               (re-matches #"^[0-9a-f]{64}$" cid1)
+               (= cid1 (crypto/sha256-hex (str ar/release-domain-tag (fressian/bytes->utf8 b1))))))
       ;; Different domain tag must yield a different CID than chunk-manifest/v1
       (is (not= cid1 (cc/manifest-cid r1))))))
 
@@ -201,10 +201,10 @@
                   rcid
                   (mapv (fn [kp] {:owner-pubkey (kp-hex kp) :privkey (:private kp)}) signer-kps))
             res3 (ar/verify-release-quorum-envelope rel env3 opts)]
-        (is (true? (:ok? res2)))
-        (is (= 2 (count (:signers res2))))
-        (is (empty? (:effects res2)))
-        (is (true? (:ok? res3)))
+        (is (and (true? (:ok? res2))
+                 (= 2 (count (:signers res2)))
+                 (empty? (:effects res2))
+                 (true? (:ok? res3))))
         (is (= 3 (count (:signers res3))))))
 
     (testing "Below threshold (0 or 1 signature) fails closed with :release-sig-invalid"
@@ -212,10 +212,10 @@
             env1 (ar/sign-release-envelope rcid (kp-hex (first signer-kps)) (:private (first signer-kps)))
             res0 (ar/verify-release-quorum-envelope rel env0 opts)
             res1 (ar/verify-release-quorum-envelope rel env1 opts)]
-        (is (false? (:ok? res0)))
-        (is (= :release-sig-invalid (:error res0)))
-        (is (= :release-sig-invalid (get-in res0 [:effects 0 :kind])))
-        (is (false? (:ok? res1)))
+        (is (and (false? (:ok? res0))
+                 (= :release-sig-invalid (:error res0))
+                 (= :release-sig-invalid (get-in res0 [:effects 0 :kind]))
+                 (false? (:ok? res1))))
         (is (= :release-sig-invalid (:error res1)))))
 
     (testing "Duplicate signer keys fail closed with :release-sig-invalid"
@@ -302,11 +302,11 @@
                                                              :release (:release wrong-gen-fix)
                                                              :envelope (:envelope wrong-gen-fix)
                                                              :blobs (:blobs wrong-gen-fix)})]
-        (is (nil? (:active-release st-no-gen)))
-        (is (= :release-genesis-missing (:kind (first effs-no-gen))))
-        (is (= 1 (get-in st-no-gen [:diagnostics :causes :release-genesis-missing])))
-        (is (nil? (:active-release st-wrong)))
-        (is (= :release-genesis-missing (:kind (first effs-wrong))))
+        (is (and (nil? (:active-release st-no-gen))
+                 (= :release-genesis-missing (:kind (first effs-no-gen)))
+                 (= 1 (get-in st-no-gen [:diagnostics :causes :release-genesis-missing]))
+                 (nil? (:active-release st-wrong))
+                 (= :release-genesis-missing (:kind (first effs-wrong)))))
         (is (= 1 (get-in st-wrong [:diagnostics :causes :release-genesis-missing])))))
 
     (testing "Activating seq 1 succeeds and pins LKG; seq <= current-seq and gen < current-gen reject with zero mutation"
@@ -315,13 +315,13 @@
                                                    :release (:release fix1)
                                                    :envelope (:envelope fix1)
                                                    :blobs (:blobs fix1)})]
-        (is (= :active (:phase st1)))
-        (is (= 1 (:current-seq st1)))
-        (is (= 1 (:generation st1)))
-        (is (= (:release-cid fix1) (get-in st1 [:active-release :release-cid])))
-        (is (= (:release-cid fix1) (:lkg-release-cid st1)))
-        (is (some #(= :persist-release-floor (:type %)) effs1))
-        (is (= 0 (get-in st1 [:diagnostics :dropped])))
+        (is (and (= :active (:phase st1))
+                 (= 1 (:current-seq st1))
+                 (= 1 (:generation st1))
+                 (= (:release-cid fix1) (get-in st1 [:active-release :release-cid]))
+                 (= (:release-cid fix1) (:lkg-release-cid st1))
+                 (some #(= :persist-release-floor (:type %)) effs1)
+                 (= 0 (get-in st1 [:diagnostics :dropped]))))
 
         (let [chk-rej (fn [ev exp-kind]
                         (let [[st' effs'] (ar/transition st1 (assoc ev :type :apply-release))]
@@ -458,11 +458,11 @@
       (let [resp-hive-idx (ar/resolve-app-asset-response st2 "/app/" all-blobs)
             resp-chat (ar/resolve-app-asset-response st2 "/app/chat.js" all-blobs)
             resp-trace (ar/resolve-app-asset-response st2 "/app/trace-viz.html" all-blobs)]
-        (is (true? (:ok? resp-hive-idx)))
-        (is (= "hive-v1" (get-in resp-hive-idx [:headers "X-Bitecho-Release-Profile"])))
-        (is (= "same-origin" (get-in resp-hive-idx [:headers "Cross-Origin-Opener-Policy"])))
-        (is (= "credentialless" (get-in resp-hive-idx [:headers "Cross-Origin-Embedder-Policy"])))
-        (is (true? (:ok? resp-chat)))
+        (is (and (true? (:ok? resp-hive-idx))
+                 (= "hive-v1" (get-in resp-hive-idx [:headers "X-Bitecho-Release-Profile"]))
+                 (= "same-origin" (get-in resp-hive-idx [:headers "Cross-Origin-Opener-Policy"]))
+                 (= "credentialless" (get-in resp-hive-idx [:headers "Cross-Origin-Embedder-Policy"]))
+                 (true? (:ok? resp-chat))))
         (is (true? (:ok? resp-trace))))
 
       ;; Assert rewind to seq 1 rejected
@@ -477,9 +477,9 @@
             rb-idx (ar/resolve-app-asset-response st3 "/app/" all-blobs)
             rb-sri (ar/resolve-app-asset-response st3 "/app/bitecho-browser.js.sri" all-blobs)
             rb-legacy (ar/resolve-app-asset-response st3 "/app/legacy.js" all-blobs)]
-        (is (true? (:ok? rb-idx)))
-        (is (true? (:ok? rb-sri)))
-        (is (true? (:ok? rb-legacy)))
+        (is (and (true? (:ok? rb-idx))
+                 (true? (:ok? rb-sri))
+                 (true? (:ok? rb-legacy))))
         (is (= (fressian/bytes->utf8 (:body orig-idx))
                (fressian/bytes->utf8 (:body rb-idx))))
         (is (= (fressian/bytes->utf8 (:body orig-sri))
@@ -684,16 +684,16 @@
           commercial-res (witness/verify-trusted-root-manifest
                           (assoc commercial-op :manifest/sha256 (witness/trusted-root-manifest-digest commercial-op))
                           {:commercial-operators #{"corp-indexer-1"}})]
-      (is (true? (:ok? ok-res)))
-      (is (= (:manifest/sha256 m) (:digest ok-res)))
-      (is (false? (:ok? bad-digest)))
-      (is (= :trusted-root-manifest-unavailable (:error bad-digest)))
-      (is (= :trusted-root-manifest-unavailable (get-in bad-digest [:effects 0 :code])))
-      (is (false? (:ok? nil-res)))
-      (is (= :trusted-root-manifest-unavailable (:error nil-res)))
-      (is (false? (:ok? colliding-res)))
-      (is (= :untrusted-witness-committee (:error colliding-res)))
-      (is (false? (:ok? commercial-res)))
+      (is (and (true? (:ok? ok-res))
+               (= (:manifest/sha256 m) (:digest ok-res))
+               (false? (:ok? bad-digest))
+               (= :trusted-root-manifest-unavailable (:error bad-digest))
+               (= :trusted-root-manifest-unavailable (get-in bad-digest [:effects 0 :code]))
+               (false? (:ok? nil-res))
+               (= :trusted-root-manifest-unavailable (:error nil-res))
+               (false? (:ok? colliding-res))
+               (= :untrusted-witness-committee (:error colliding-res))
+               (false? (:ok? commercial-res))))
       (is (= :untrusted-witness-committee (:error commercial-res)))))
 
   (testing "Prism L1: verify-pupd1-trust-root-update rejects digest mismatch or :release-generation regression with :pupd1-trust-root-mismatch"
@@ -710,17 +710,17 @@
           sunset-ep (witness/verify-pupd1-trust-root-update cur next-ok {:expected-digest (:manifest/sha256 next-ok)
                                                                          :elapsed-days-since-pin 12
                                                                          :elapsed-epochs-since-pin 100001})]
-      (is (true? (:ok? ok-upd)))
-      (is (= 6 (:release-generation ok-upd)))
-      (is (false? (:ok? bad-dig)))
-      (is (= :pupd1-trust-root-mismatch (:error bad-dig)))
-      (is (= :pupd1-trust-root-mismatch (get-in bad-dig [:effects 0 :code])))
-      (is (false? (:ok? bad-gen)))
-      (is (= :pupd1-trust-root-mismatch (:error bad-gen)))
-      (is (= :pupd1-trust-root-mismatch (get-in bad-gen [:effects 0 :code])))
-      (is (false? (:ok? sunset-days)))
-      (is (= :mode-b-witness-pin-sunset-expired (:error sunset-days)))
-      (is (false? (:ok? sunset-ep)))
+      (is (and (true? (:ok? ok-upd))
+               (= 6 (:release-generation ok-upd))
+               (false? (:ok? bad-dig))
+               (= :pupd1-trust-root-mismatch (:error bad-dig))
+               (= :pupd1-trust-root-mismatch (get-in bad-dig [:effects 0 :code]))
+               (false? (:ok? bad-gen))
+               (= :pupd1-trust-root-mismatch (:error bad-gen))
+               (= :pupd1-trust-root-mismatch (get-in bad-gen [:effects 0 :code]))
+               (false? (:ok? sunset-days))
+               (= :mode-b-witness-pin-sunset-expired (:error sunset-days))
+               (false? (:ok? sunset-ep))))
       (is (= :mode-b-witness-pin-sunset-expired (:error sunset-ep))))))
 
 (deftest s-bip050-r5-generative-floor-release-gen-and-lkg-recovery-test
@@ -795,11 +795,11 @@
                                                                  :marker-mode "0600"
                                                                  :marker-fsynced? false
                                                                  :chain-state-qc {:verified? true :finalized-epoch 500}})]
-      (is (false? (:ok? no-qc)))
-      (is (= :mode-b-lkg-recovery-qc-missing (:error no-qc)))
-      (is (false? (:ok? bad-mode)))
-      (is (= :lkg-recovery-marker-unhygienic (:error bad-mode)))
-      (is (false? (:ok? no-fsync)))
+      (is (and (false? (:ok? no-qc))
+               (= :mode-b-lkg-recovery-qc-missing (:error no-qc))
+               (false? (:ok? bad-mode))
+               (= :lkg-recovery-marker-unhygienic (:error bad-mode))
+               (false? (:ok? no-fsync))))
       (is (= :lkg-recovery-marker-unhygienic (:error no-fsync))))))
 
 (deftest s-bip050-r5-rate-limited-free-rebootstrap-test
@@ -827,10 +827,10 @@
           r3 (witness/plan-mode-b-floor-reseed (:tracker r2) "peer-z" 3000 2)
           r4 (witness/plan-mode-b-floor-reseed (:tracker r3) "peer-z" 4000 2)
           r5 (witness/plan-mode-b-floor-reseed (:tracker r4) "peer-z" 5000 2)]
-      (is (true? (:ok? r4)))
-      (is (= :mode-b-floor-reseed (get-in r4 [:effects 0 :code])))
-      (is (false? (:ok? r5)))
-      (is (= :mode-b-floor-reseed-rate-limited (:error r5)))
+      (is (and (true? (:ok? r4))
+               (= :mode-b-floor-reseed (get-in r4 [:effects 0 :code]))
+               (false? (:ok? r5))
+               (= :mode-b-floor-reseed-rate-limited (:error r5))))
       (is (= :mode-b-floor-reseed-rate-limited (get-in r5 [:effects 0 :code]))))))
 
 (deftest s-bip050-r4-persistence-exclusions-and-cli-flag-inventory-test
@@ -861,11 +861,11 @@
                   {:getenv (constantly nil)
                    :default-state-dir "/tmp/bitecho-test"
                    :default-verb "serve"})]
-      (is (some? flag-spec))
-      (is (= :boolean (:type flag-spec)))
-      (is (true? (:security-relevant? flag-spec)))
-      (is (contains? (set cli/known-command-flags) "--lkg-recovery"))
-      (is (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] schema/ctl-allowed-flags-set))))
+      (is (and (some? flag-spec)
+               (= :boolean (:type flag-spec))
+               (true? (:security-relevant? flag-spec))
+               (contains? (set cli/known-command-flags) "--lkg-recovery")
+               (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] schema/ctl-allowed-flags-set)))))
       (is (true? (:lkg-recovery? parsed))))))
 
 (deftest s-bip050-wave1a-hardening-l1-l2-l3-test
@@ -879,9 +879,9 @@
                                                                   :marker-mode "0600"
                                                                   :marker-fsynced? nil
                                                                   :chain-state-qc {:verified? true :finalized-epoch 500}})]
-      (is (false? (:ok? nil-mode)))
-      (is (= :lkg-recovery-marker-unhygienic (:error nil-mode)))
-      (is (false? (:ok? nil-fsync)))
+      (is (and (false? (:ok? nil-mode))
+               (= :lkg-recovery-marker-unhygienic (:error nil-mode))
+               (false? (:ok? nil-fsync))))
       (is (= :lkg-recovery-marker-unhygienic (:error nil-fsync)))))
 
   (testing "Axiom L2: verify-trusted-root-manifest pins sunset <=90d/<=100k, threshold<=members, genesis committee & required :manifest/sha256"
@@ -892,10 +892,10 @@
           bad-thresh (with-resign (assoc-in m [:trusted-witness-committee :threshold] 4))
           bad-gen (with-resign (assoc-in m [:genesis-validator-committee :members] []))
           no-sha (dissoc m :manifest/sha256)]
-      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-days))))
-      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-ep))))
-      (is (= :untrusted-witness-committee (:error (witness/verify-trusted-root-manifest bad-thresh))))
-      (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest bad-gen))))
+      (is (and (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-days)))
+               (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest over-ep)))
+               (= :untrusted-witness-committee (:error (witness/verify-trusted-root-manifest bad-thresh)))
+               (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest bad-gen)))))
       (is (= :trusted-root-manifest-unavailable (:error (witness/verify-trusted-root-manifest no-sha))))))
 
   (testing "Axiom L3: plan-mode-b-floor-reseed ignores limit relaxation, drops future timestamps & bounds peer tracker"
@@ -972,22 +972,22 @@
           down-check (witness/plan-pupd1-pre-swap-trust-root-check m2 (str "x='" downgraded "'") {})
           sunset-check (witness/plan-pupd1-pre-swap-trust-root-check
                         m1 good-bundle {:elapsed-days-since-pin 91})]
-      (is (true? (:ok? good-check)))
-      (is (= 3 (:release-generation good-check)))
-      (is (true? (:preserve-lkg? good-check)))
-      (is (true? (:ok? same-dup-check)))
-      (is (= 3 (:release-generation same-dup-check)))
-      (is (false? (:ok? miss-check)))
-      (is (= :pupd1-trust-root-mismatch (:error miss-check)))
-      (is (true? (:preserve-active? miss-check)))
-      (is (true? (:preserve-lkg? miss-check)))
-      (is (false? (:ok? dup-check)))
-      (is (= :pupd1-trust-root-mismatch (:error dup-check)))
-      (is (false? (:ok? corr-check)))
-      (is (= :pupd1-trust-root-mismatch (:error corr-check)))
-      (is (false? (:ok? down-check)))
-      (is (= :pupd1-trust-root-mismatch (:error down-check)))
-      (is (false? (:ok? sunset-check)))
+      (is (and (true? (:ok? good-check))
+               (= 3 (:release-generation good-check))
+               (true? (:preserve-lkg? good-check))
+               (true? (:ok? same-dup-check))
+               (= 3 (:release-generation same-dup-check))
+               (false? (:ok? miss-check))
+               (= :pupd1-trust-root-mismatch (:error miss-check))
+               (true? (:preserve-active? miss-check))
+               (true? (:preserve-lkg? miss-check))
+               (false? (:ok? dup-check))
+               (= :pupd1-trust-root-mismatch (:error dup-check))
+               (false? (:ok? corr-check))
+               (= :pupd1-trust-root-mismatch (:error corr-check))
+               (false? (:ok? down-check))
+               (= :pupd1-trust-root-mismatch (:error down-check))
+               (false? (:ok? sunset-check))))
       (is (= :mode-b-witness-pin-sunset-expired (:error sunset-check))))))
 
 (defn- build-bound-browser-release

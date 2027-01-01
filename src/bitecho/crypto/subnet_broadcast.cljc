@@ -98,11 +98,11 @@
   "Normalizes a subnet ID string by trimming and lowercasing."
   [s]
   (when (schema/non-blank-str? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn- normalize-hex-id [s]
   (when (schema/non-blank-str? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn- valid-even-hex? [s]
   (and (string? s)
@@ -125,7 +125,7 @@
    Principal ID or canonical 88-char SPKI DER Ed25519 hex (blocking 64-vs-88 duplicates)."
   [pk]
   (let [raw-s (cond
-                (string? pk) (str/lower-case (str/trim pk))
+                (string? pk) (schema/lower-trim pk)
                 (fressian/bytes? pk) (str/lower-case (basalt/bytes->hex pk))
                 :else nil)]
     (when (string? raw-s)
@@ -165,7 +165,7 @@
   [pk]
   (let [bs (cond
              (fressian/bytes? pk) pk
-             (valid-even-hex? pk) (try (basalt/hex->bytes (str/lower-case (str/trim pk)))
+             (valid-even-hex? pk) (try (basalt/hex->bytes (schema/lower-trim pk))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
     (if-not (fressian/bytes? bs)
@@ -187,7 +187,7 @@
   [ek]
   (let [bs (cond
              (fressian/bytes? ek) ek
-             (valid-even-hex? ek) (try (basalt/hex->bytes (str/lower-case (str/trim ek)))
+             (valid-even-hex? ek) (try (basalt/hex->bytes (schema/lower-trim ek))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
     (if-not (fressian/bytes? bs)
@@ -539,14 +539,14 @@
     ["bitecho-bcast-enc-sig-v1"
      (normalize-subnet-id (safe-get envelope :subnet-id))
      (schema/safe-long (safe-get envelope :key-epoch) 0)
-     (str (or (safe-get envelope :suite-id) ""))
+     (str (safe-get envelope :suite-id))
      (normalize-hex-id (safe-get envelope :sender))
      (schema/safe-long (safe-get envelope :seq) 0)
      (normalize-hex-id (safe-get envelope :msg-salt-hex))
      (or ct-hash "")
      (schema/safe-long (safe-get envelope :burn-amount) 0)
      (schema/safe-long (safe-get envelope :epoch) 0)
-     (str (or dac-id ""))]))
+     (str dac-id)]))
 
 (defn sign-encrypted-broadcast-envelope
   "Signs an outer `:p2p-encrypted-broadcast` envelope via `principal/prove` (returns lowercase hex)."
@@ -1053,7 +1053,7 @@
      (schema/safe-long (safe-get bundle :min-key-epoch) 0)
      (or (safe-kw (safe-get bundle :reason)) :scheduled)
      (schema/safe-long (safe-get bundle :revoked-before-epoch) 0)
-     (str/lower-case (str (or (safe-get bundle :prev-bundle-cid) "")))
+     (str/lower-case (str (safe-get bundle :prev-bundle-cid)))
      (schema/safe-long (safe-get bundle :issued-epoch) 0)
      (or (safe-kw (safe-get bundle :stewards-mode)) :governance-multisig)
      boxes-cid]))
@@ -1831,12 +1831,12 @@
                 (let [d (first rem)
                       prev-cid (when prev (normalize-hex-id (safe-get prev :descriptor-cid)))
                       c-cid (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical (dissoc d :descriptor-cid)))))
-                      d-min (long (or (safe-get d :min-key-epoch) 0))
-                      prev-min (if prev (long (or (safe-get prev :min-key-epoch) 0)) 1)
+                      d-min (schema/long0 (safe-get d :min-key-epoch))
+                      prev-min (if prev (schema/long0 (safe-get prev :min-key-epoch)) 1)
                       v-from (long (or (safe-get d :valid-from-epoch) -1))
                       v-until (long (or (safe-get d :valid-until-epoch) -1))
                       d-ep (long (or (safe-get d :committee-epoch) -1))
-                      q-th (long (or (safe-get d :quorum-threshold) 0))
+                      q-th (schema/long0 (safe-get d :quorum-threshold))
                       dtuple (archival-desc-tuple d)
                       out-ok? (when prev
                                 (:ok? (principal/verify-threshold

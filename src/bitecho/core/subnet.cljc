@@ -168,8 +168,8 @@
         raw-all (or (:all-nodes opts) (when node-id #{node-id}) #{})
         all-nodes (set raw-all)
         peer-ids (disj all-nodes node-id)
-        hb-interval (long (or (:heartbeat-interval-ms opts) 2000))
-        hb-timeout (long (or (:heartbeat-timeout-ms opts) 6000))
+        hb-interval (schema/long0 (:heartbeat-interval-ms opts) 2000)
+        hb-timeout (schema/long0 (:heartbeat-timeout-ms opts) 6000)
         peers (into {} (map (fn [pid] [pid {:last-seen-ms nil :connected? false}]) peer-ids))
         healthy (if node-id #{node-id} #{})
         leader (when (and (= 1 (count all-nodes)) node-id) node-id)]
@@ -336,8 +336,7 @@
 (defn- gc-expired-self-owner-blobs
   "Purely evicts stale unreferenced `:self-path-owner-blob` entries past TTL from `state`."
   [state policy now-ms]
-  (let [ttl-ms (long (or (get-in policy [:subnet/storage :self-owner-blob-ttl-ms])
-                         default-self-owner-blob-ttl-ms))
+  (let [ttl-ms (schema/long0 (get-in policy [:subnet/storage :self-owner-blob-ttl-ms]) default-self-owner-blob-ttl-ms)
         tracked (or (:self-owner-blobs state) {})
         now (schema/long0 now-ms)]
     (if (or (empty? tracked) (<= now 0))
@@ -357,8 +356,8 @@
                       (-> st
                           (update :self-owner-blobs dissoc cid)
                           (update-in [:data :blobs :entries] dissoc cid)
-                          (update-in [:data :blobs :unpinned-bytes] #(max 0 (- (long (or % 0)) sz)))
-                          (cond-> hot? (update-in [:data :blobs :hot-bytes] #(max 0 (- (long (or % 0)) sz))))
+                          (update-in [:data :blobs :unpinned-bytes] #(max 0 (- (schema/long0 %) sz)))
+                          (cond-> hot? (update-in [:data :blobs :hot-bytes] #(max 0 (- (schema/long0 %) sz))))
                           (fx/record-diag :self-path-owner-blob-gc-evicted))))
                   state
                   expired-cids))))))
@@ -400,10 +399,8 @@
               self-storage-blob? (or (= "application/x-bitecho-e2ee-fressian" media-type)
                                      (= "application/x-bitecho-capability" media-type)
                                      (true? (:self-path-owner? event)))
-              max-bytes (long (or (get-in policy [:subnet/storage :max-chunk-bytes])
-                                  default-self-owner-max-blob-bytes))
-              max-per-sender (long (or (get-in policy [:subnet/storage :max-unreferenced-blobs-per-sender])
-                                       default-self-owner-max-unreferenced-per-sender))
+              max-bytes (schema/long0 (get-in policy [:subnet/storage :max-chunk-bytes]) default-self-owner-max-blob-bytes)
+              max-per-sender (schema/long0 (get-in policy [:subnet/storage :max-unreferenced-blobs-per-sender]) default-self-owner-max-unreferenced-per-sender)
               blob-len (if (and (map? blob) (:blob/bytes blob))
                          (fressian/count-bytes (:blob/bytes blob))
                          -1)
@@ -463,7 +460,7 @@
                                (mapcat (fn [rule] (map schema/normalize-hex (get-in rule [:principal :signers] #{})))
                                        matching-rules))
             eff-anchors (into (set anchors) rule-signers)
-            cur-ep (or (:epoch event) (:current-epoch event))
+            cur-ep (schema/kget event :epoch :current-epoch)
             revoked (effective-revoked-ids state)]
         (when (and path-ok?
                    (data/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
@@ -485,12 +482,12 @@
                      (get pointers [(str sid) spath]))
              target (:pointer/target ptr)
              entry (when target (get entries target))
-             bs (when entry (or (:blob/bytes entry) (:bytes entry)))
+             bs (when entry (schema/kget entry :blob/bytes :bytes))
              decoded (when (fressian/bytes? bs)
                        (:value (fressian/decode-wire-bounded bs)))]
          (if (and (map? decoded) (seq (:signers decoded)))
            (assoc acc spath {:signers (set (keep normalize-principal-or-pubkey (:signers decoded)))
-                             :threshold (long (or (:threshold decoded) 2))})
+                             :threshold (schema/long0 (:threshold decoded) 2)})
            acc)))
      {}
      paths)))
@@ -526,7 +523,7 @@
       (= mode :permissionless)
       (if (= admission :min-stake)
         (let [stake (long (get-in state [:stakes sender] (or (:stake event) 0)))
-              min-s (long (or (:gate/min-stake gate) 1))]
+              min-s (schema/long0 (:gate/min-stake gate) 1)]
           (if (>= stake min-s)
             {:admitted? true :member sender}
             {:admitted? false :error :insufficient-stake}))
@@ -573,7 +570,7 @@
 
         :min-stake
         (let [stake (long (get-in state [:stakes sender] (or (:stake event) 0)))
-              min-s (long (or (:gate/min-stake gate) 1))]
+              min-s (schema/long0 (:gate/min-stake gate) 1)]
           (if (and sender (>= stake min-s))
             {:admitted? true :member sender}
             {:admitted? false :error :insufficient-stake}))
@@ -633,7 +630,7 @@
          le (:leader-election instance)
          anchors (set (map schema/normalize-hex (or (:gate/trust-anchors gate) #{})))
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
-         cur-ep (or (:epoch event) (:current-epoch event))
+         cur-ep (schema/kget event :epoch :current-epoch)
          revoked (effective-revoked-ids instance)
          rot-reg (:rotation-registry instance)
          circle-signers (resolve-circle-signers-map instance)
@@ -749,8 +746,8 @@
    (verify-subnet-anchor pointer blob parent-ctx nil))
   ([pointer blob parent-ctx prev-anchor-entry]
    (let [target (schema/normalize-hex (:pointer/target pointer))
-         blob-cid (when (map? blob) (schema/normalize-hex (or (:blob/cid blob) (:cid blob))))
-         blob-bs (when (map? blob) (or (:bytes blob) (:blob/bytes blob)))]
+         blob-cid (when (map? blob) (schema/normalize-hex (schema/kget blob :blob/cid :cid)))
+         blob-bs (when (map? blob) (schema/kget blob :bytes :blob/bytes))]
      (cond
        (or (nil? target) (nil? blob-cid) (not (fressian/bytes? blob-bs))
            (not= target blob-cid)
@@ -850,7 +847,7 @@
         {:state instance :applied? false :effects []})
 
       :grant-revocation
-      (let [norm-rev (grant/normalize-wire-grant-v1 (or (:revocation event) (:grant-revocation event)))
+      (let [norm-rev (grant/normalize-wire-grant-v1 (schema/kget event :revocation :grant-revocation))
             pinned (set (keep schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
             net-uri (or (:network-uri event) (:network-uri instance) (:subnet/network-uri policy))
             gen-cid (or (:genesis-cid event) (:network-genesis-cid instance))
@@ -1084,7 +1081,7 @@
                                         anc-trigger (or (:trigger anc-cfg) (:anchoring/trigger anc-cfg) (:anchoring/cadence anc-cfg))
                                         creds (or (:anchoring-creds inst2) anc-cfg)
                                         anc-res (when (and (= anc-trigger :on-change)
-                                                           (or (:authority-privkey creds) (:quorum-signers creds))
+                                                           (schema/kget creds :authority-privkey :quorum-signers)
                                                            (not= (data/compute-merkle-root inst2 sid now-ms)
                                                                  (get-in inst2 [:anchoring-state :last-merkle-root])))
                                                   (apply-subnet-anchor
@@ -1175,7 +1172,7 @@
                   :anchor-subnet
                   (let [anc-cfg (get-in policy [:subnet/anchoring])
                         creds (merge anc-cfg (:anchoring-creds inst1) event)]
-                    (if-not (or (:authority-privkey creds) (:quorum-signers creds))
+                    (if-not (schema/kget creds :authority-privkey :quorum-signers)
                       {:state inst1 :applied? false :error :missing-anchoring-credentials
                        :effects [{:fx/type :fx/diagnose :reason :missing-anchoring-credentials :subnet sid}]}
                       (apply-subnet-anchor
@@ -1194,7 +1191,7 @@
                                    1
                                    (long (or (:interval-epochs event) (:interval-epochs anc-cfg) (:anchoring/interval-epochs anc-cfg) 1)))]
                     (if (and (contains? #{:epoch-tick :epoch :on-change} cadence)
-                             (or (:authority-privkey creds) (:quorum-signers creds))
+                             (schema/kget creds :authority-privkey :quorum-signers)
                              (>= (- next-epoch last-ep) interval)
                              (not= (data/compute-merkle-root inst1 sid now-ms)
                                    (get-in inst1 [:anchoring-state :last-merkle-root])))
@@ -1231,7 +1228,7 @@
   ([pop-m opts]
    (try
      (let [allow-v0? (not (boolean (:require-pqc-identity? opts)))
-           lc-trim #(str/lower-case (str/trim (str %)))
+           lc-trim #(schema/lower-trim (str %))
            norm-pk (fn [raw]
                      (let [v1 (when (and (string? raw) (str/starts-with? (lc-trim raw) "echp1"))
                                 (let [r (principal/normalize-id raw {:allow-v0? false})]
@@ -1245,7 +1242,7 @@
            raw-prev (:prev-pubkey pop-m)
            [prev-pub prev-v1?] (norm-pk raw-prev)
            rot-sig (:rotation-signature pop-m)
-           rot-pproof (or (:rotation-principal-proof pop-m) (get pop-m "rotation_principal_proof"))
+           rot-pproof (schema/kget pop-m :rotation-principal-proof "rotation_principal_proof")
            suites-str (when-let [s (seq (:crypto-suites pop-m))]
                         (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
            canon-str (canonical-directory-pop-string domain nick agent-pub hs ep prev-pub suites-str)
@@ -1261,7 +1258,7 @@
                                         (if use-pproof? {:context :pointer :allow-v0? allow-v0?} {}))]
                                (and (true? (:ok? ver))
                                     (or (not use-pproof?) allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))))))
-           pproof (or (:principal-proof pop-m) (get pop-m "principal_proof"))]
+           pproof (schema/kget pop-m :principal-proof "principal_proof")]
        (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m))
          false
          (if (or raw-prev rot-sig rot-pproof)
@@ -1270,7 +1267,7 @@
            true)))
      (catch #?(:clj Exception :cljs :default) _ false))))
 
-(defn- normalize-spki-hex
+(defn- subnet-norm-spki-hex
   "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
   [s]
   (when-let [h (schema/normalize-hex s)]
@@ -1286,7 +1283,7 @@
    that passes both `data/verify-pointer` and `subnet/verify-directory-pointer` (P5.3, B7)."
   [directory-privkey directory-pubkey pop-map {:keys [subnet issued-epoch expires-epoch mailbox] seq-num :seq}]
   (when (verify-directory-pop-payload pop-map)
-    (let [norm-dir (normalize-spki-hex directory-pubkey)
+    (let [norm-dir (subnet-norm-spki-hex directory-pubkey)
           domain (str/lower-case (str/trim (or (:domain pop-map) "bitecho.org")))
           nick (str/lower-case (str/trim (str (:nickname pop-map))))
           agent-pub (schema/normalize-hex (:pubkey pop-map))
@@ -1337,10 +1334,10 @@
   ([pointer blob trusted-directory-pubkey current-epoch opts]
    (let [norm-dir (cond
                     (and (string? trusted-directory-pubkey)
-                         (str/starts-with? (str/lower-case (str/trim trusted-directory-pubkey)) "echp1"))
+                         (str/starts-with? (schema/lower-trim trusted-directory-pubkey) "echp1"))
                     (let [r (principal/normalize-id trusted-directory-pubkey {:allow-v0? false})]
                       (when (:ok? r) (:principal-id r)))
-                    :else (normalize-spki-hex trusted-directory-pubkey))
+                    :else (subnet-norm-spki-hex trusted-directory-pubkey))
          put-res (data/put-blob (data/init-blob-store) blob)
          ctx (cond-> {:subnet (:pointer/subnet pointer)
                       :path-acl [{:pattern "dir/*"

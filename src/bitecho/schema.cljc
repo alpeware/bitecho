@@ -21,6 +21,8 @@
   [x]
   (boolean (and (string? x) (re-matches #"^[0-9a-f]{64}$" x))))
 
+(def inc0 "Increments an optional integer, defaulting `nil` to `0`." (fnil inc 0))
+
 (defn long0
   "Coerces `x` to `long` with default `0` (or `default-val` when 2-arity is used)."
   ([x] (long (or x 0)))
@@ -36,6 +38,8 @@
   [x]
   (when (non-blank-str? x)
     (str/trim x)))
+
+(defn lower-trim "Trims and lowercases string `s`." [s] (str/lower-case (str/trim s)))
 
 (defn normalize-hex
   "Trims and lowercases a non-blank hex string (or encodes raw bytes to lowercase hex), returning `nil` otherwise."
@@ -779,7 +783,99 @@
     :req {:op [:= :conn/shutdown]
           :genesis-cid :genesis-cid}
     :opt {:peer-id :string
-          :reason :keyword}}})
+          :reason :keyword}}
+
+   :relay/tick
+   {:doc "BIP-081 W6 (CC-3a): Pure kernel relay-client poll tick; gates HTTP via WebRTC-first and signs PoP via deferred :fx/crypto."
+    :strict-cli? true
+    :req {:op [:= :relay/tick]
+          :genesis-cid :genesis-cid}
+    :opt {:relay-urls :vector
+          :pubkey :string
+          :now-ms :nat-int
+          :nonce :string
+          :poll-epoch :nat-int
+          :subnets :vector
+          :conn-phase :keyword
+          :open-mesh-peers :nat-int
+          :instance-role :keyword
+          :force-boot-catchup? :boolean}}
+
+   :relay/poll-ok
+   {:doc "BIP-081 W6 (CC-3a): Ingest verified relay poll batch via admit :wire profile, advance durable cursors monotonically, and emit deferred :fx/crypto ack."
+    :strict-cli? true
+    :req {:op [:= :relay/poll-ok]
+          :genesis-cid :genesis-cid}
+    :opt {:relay-url :string
+          :pubkey :string
+          :messages :vector
+          :broadcasts :vector
+          :last-broadcast-seq :nat-int
+          :now-ms :nat-int
+          :poll-epoch :nat-int
+          :nonce :string
+          :peek? :boolean}}
+
+   :relay/ack-ok
+   {:doc "BIP-081 W6 (CC-3a): Record completed relay ack cursor monotonically and clear in-flight ack state."
+    :strict-cli? true
+    :req {:op [:= :relay/ack-ok]
+          :genesis-cid :genesis-cid}
+    :opt {:ack-seq :nat-int
+          :ack-broadcast-seq :nat-int
+          :now-ms :nat-int}}
+
+   :relay/failed
+   {:doc "BIP-081 W6 (CC-3a): Handle relay poll/ack failure/timeout, rotate active relay index, and emit counted :fx/diagnose."
+    :strict-cli? true
+    :req {:op [:= :relay/failed]
+          :genesis-cid :genesis-cid}
+    :opt {:relay-url :string
+          :error :string
+          :phase :keyword
+          :status-code :nat-int
+          :retry-after-ms :nat-int
+          :now-ms :nat-int}}
+
+   :sync/tick
+   {:doc "BIP-081 W6 (CC-3a): WebRTC-first quorum chain-state query tick with counted HTTP relay fallback."
+    :strict-cli? true
+    :req {:op [:= :sync/tick]
+          :genesis-cid :genesis-cid}
+    :opt {:open-peers :vector
+          :relay-url :string
+          :relay-only? :boolean
+          :pubkey :string
+          :nonce :string
+          :now-ms :nat-int
+          :timeout-ms :nat-int}}
+
+   :sync/quorum-ok
+   {:doc "BIP-081 W6 (CC-3a): Verify quorum chain-state snapshots via principal/verify-threshold and emit :finalized-epoch-stalled on stall."
+    :strict-cli? true
+    :req {:op [:= :sync/quorum-ok]
+          :genesis-cid :genesis-cid}
+    :opt {:snapshots :vector
+          :validators :vector
+          :threshold :nat-int
+          :expected-nonce :string
+          :expected-pubkey :string
+          :now-ms :nat-int
+          :stall-threshold-ms :nat-int
+          :transport :keyword}}
+
+   :sync/failed
+   {:doc "BIP-081 W6 (CC-3a): Handle quorum sync failure, falling back from WebRTC wire to HTTP relay or emitting :finalized-epoch-stalled."
+    :strict-cli? true
+    :req {:op [:= :sync/failed]
+          :genesis-cid :genesis-cid}
+    :opt {:transport :keyword
+          :error :string
+          :relay-url :string
+          :pubkey :string
+          :nonce :string
+          :now-ms :nat-int
+          :stall-threshold-ms :nat-int}}})
 
 (def ^:private cli-verb-schema-ops
   {"get" :storage/get "storage-get" :storage/get "artifact-get" :storage/get

@@ -22,8 +22,6 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(def ^:private inc0 (fnil inc 0))
-
 (def default-max-hot-bytes
   "Default maximum hot in-memory Blob byte budget (128 MiB general default)."
   (* 128 1024 1024))
@@ -93,13 +91,12 @@
     :unpinned-bytes 0
     :pinned-app-bytes 0
     :access-seq 0
-    :max-hot-bytes (long (or (:max-hot-bytes opts) default-max-hot-bytes))
+    :max-hot-bytes (schema/long0 (:max-hot-bytes opts) default-max-hot-bytes)
     :hot-evict-low-water-ratio (double (or (:hot-evict-low-water-ratio opts) 0.85))
-    :scan-resistant-admission? (boolean (or (:scan-resistant-admission? opts)
-                                            (:cold-on-first-write? opts)))
+    :scan-resistant-admission? (boolean (schema/kget opts :scan-resistant-admission? :cold-on-first-write?))
     :max-hot-blob-bytes (when-let [m (:max-hot-blob-bytes opts)] (long m))
-    :max-unpinned-bytes (long (or (:max-unpinned-bytes opts) default-max-unpinned-bytes))
-    :max-pinned-app-bytes (long (or (:max-pinned-app-bytes opts) default-pinned-app-max-bytes))
+    :max-unpinned-bytes (schema/long0 (:max-unpinned-bytes opts) default-max-unpinned-bytes)
+    :max-pinned-app-bytes (schema/long0 (:max-pinned-app-bytes opts) default-pinned-app-max-bytes)
     :diagnostics {:cid-mismatch 0
                   :cache-misses 0
                   :dangling-pointers 0
@@ -150,10 +147,10 @@
                   was-hot? (some? (:bytes victim))]
               (recur (-> st
                          (update :entries dissoc victim-cid)
-                         (update :committed-bytes #(max 0 (- (long (or % 0)) sz)))
-                         (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz)))
+                         (update :committed-bytes #(max 0 (- (schema/long0 %) sz)))
+                         (update :unpinned-bytes #(max 0 (- (schema/long0 %) sz)))
                          (cond-> was-hot?
-                           (update :hot-bytes #(max 0 (- (long (or % 0)) sz))))
+                           (update :hot-bytes #(max 0 (- (schema/long0 %) sz))))
                          (fx/record-diag :evicted-unpinned))))
             st))))))
 
@@ -200,9 +197,9 @@
                            :size sz}]
                  (recur (-> st
                             (assoc-in [:entries victim-cid :bytes] nil)
-                            (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
+                            (update :hot-bytes #(max 0 (- (schema/long0 %) sz)))
                             (cond-> was-app-pinned?
-                              (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
+                              (update :pinned-app-bytes #(max 0 (- (schema/long0 %) sz))))
                             (fx/record-diag :evicted-hot)
                             (fx/record-diag :blob-hot-evicted))
                         (conj effs diag)))
@@ -233,9 +230,9 @@
              st' (-> store
                      (assoc-in [:entries cid :bytes] nil)
                      (assoc-in [:entries cid :cold?] true)
-                     (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
+                     (update :hot-bytes #(max 0 (- (schema/long0 %) sz)))
                      (cond-> was-app-pinned?
-                       (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
+                       (update :pinned-app-bytes #(max 0 (- (schema/long0 %) sz))))
                      (fx/record-diag :blob-demoted-cold))]
          {:demoted? true :cid cid :freed-bytes sz :store st'})))))
 
@@ -253,7 +250,7 @@
        (let [diag {:fx/type :fx/diagnose :reason :malformed-blob}
              st' (fx/record-diag store :cid-mismatch)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
-       (let [norm-cid (str/lower-case (str/trim raw-cid))
+       (let [norm-cid (schema/lower-trim raw-cid)
              actual-cid (compute-cid bs)]
          (if (not= norm-cid actual-cid)
            (let [diag {:fx/type :fx/diagnose
@@ -294,8 +291,7 @@
                                          (pos? (long max-entry))
                                          (> sz (long max-entry))
                                          (not app-pinned?))
-                     scan-resist? (boolean (or (:scan-resistant-admission? store)
-                                               (:cold-on-first-write? store)))
+                     scan-resist? (boolean (schema/kget store :scan-resistant-admission? :cold-on-first-write?))
                      ;; BIP-025 §4.3: 2-hit scan-resistant admission — first write of unpinned
                      ;; blob stores cold so one-shot pass-through traffic does not evict warm working set;
                      ;; second hit promotes to hot RAM.
@@ -327,9 +323,9 @@
                            st1 (-> store
                                    (assoc :access-seq next-seq)
                                    (assoc-in [:entries norm-cid] entry)
-                                   (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
+                                   (update :committed-bytes #(max 0 (+ (schema/long0 %) delta-sz)))
                                    (cond-> (zero? pins)
-                                     (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz))))
+                                     (update :unpinned-bytes #(max 0 (+ (schema/long0 %) delta-sz))))
                                    (fx/record-diag :blob-stored-cold))
                            st2 (evict-unpinned-lru st1 norm-cid)]
                        {:ok? true :cid norm-cid :store st2 :effects [diag]}))
@@ -344,11 +340,11 @@
                                  (assoc :access-seq next-seq)
                                  (assoc-in [:entries norm-cid] entry)
                                  (update :hot-bytes (fnil + 0) sz)
-                                 (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
+                                 (update :committed-bytes #(max 0 (+ (schema/long0 %) delta-sz)))
                                  (cond-> app-pinned?
                                    (update :pinned-app-bytes (fnil + 0) sz))
                                  (cond-> (zero? pins)
-                                   (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz)))))
+                                   (update :unpinned-bytes #(max 0 (+ (schema/long0 %) delta-sz)))))
                          st2 (evict-unpinned-lru st1 norm-cid)
                          [st3 evict-effs] (evict-hot-lru st2 norm-cid)]
                      {:ok? true :cid norm-cid :store st3 :effects evict-effs})))))))))))
@@ -360,10 +356,10 @@
   [store cid]
   (if (or (nil? cid) (str/blank? (str cid)))
     {:ok? false :error :invalid-cid :store store :effects []}
-    (let [norm-cid (str/lower-case (str/trim (str cid)))
+    (let [norm-cid (schema/lower-trim (str cid))
           existing (get-in store [:entries norm-cid])
           sz (schema/long0 (:size existing))
-          max-app (long (or (:max-pinned-app-bytes store) default-pinned-app-max-bytes))
+          max-app (schema/long0 (:max-pinned-app-bytes store) default-pinned-app-max-bytes)
           curr-app (schema/long0 (:pinned-app-bytes store))
           already-app? (boolean (:app-pinned? existing))]
       (cond
@@ -388,7 +384,7 @@
                         (assoc-in [:entries norm-cid :pins] (inc prev-pins))
                         (update :pinned-app-bytes (fnil + 0) sz)
                         (cond-> (zero? prev-pins)
-                          (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz)))))
+                          (update :unpinned-bytes #(max 0 (- (schema/long0 %) sz)))))
                     (assoc-in store [:entries norm-cid]
                               {:cid norm-cid
                                :media-type "application/octet-stream"
@@ -404,7 +400,7 @@
   [store cid]
   (if (or (nil? cid) (str/blank? (str cid)))
     store
-    (let [norm-cid (str/lower-case (str/trim (str cid)))
+    (let [norm-cid (schema/lower-trim (str cid))
           existing (get-in store [:entries norm-cid])]
       (if existing
         (let [prev-pins (long (:pins existing 0))
@@ -412,7 +408,7 @@
           (-> store
               (assoc-in [:entries norm-cid :pins] (inc prev-pins))
               (cond-> (zero? prev-pins)
-                (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz))))))
+                (update :unpinned-bytes #(max 0 (- (schema/long0 %) sz))))))
         (assoc-in store [:entries norm-cid]
                   {:cid norm-cid
                    :media-type "application/octet-stream"
@@ -427,7 +423,7 @@
   [store cid]
   (if (or (nil? cid) (str/blank? (str cid)))
     store
-    (let [norm-cid (str/lower-case (str/trim (str cid)))
+    (let [norm-cid (schema/lower-trim (str cid))
           existing (get-in store [:entries norm-cid])]
       (if-not existing
         store
@@ -449,7 +445,7 @@
   ([store cid]
    (get-blob store cid nil))
   ([store cid opts]
-   (let [norm-cid (when cid (str/lower-case (str/trim (str cid))))
+   (let [norm-cid (when cid (schema/lower-trim (str cid)))
          entry (when norm-cid (get-in store [:entries norm-cid]))]
      (if (and entry (some? (:bytes entry)))
        (let [next-seq (inc (long (:access-seq store 0)))
@@ -477,7 +473,7 @@
 ;; 2. Pointer Schema, Path-Prefix ACL, Proofs, Fencing & Tombstones
 ;; =============================================================================
 
-(def ^:private normalize-pubkey-hex
+(def ^:private data-norm-pk
   #(or (principal/canonical-raw32-hex %)
        (schema/normalize-hex %)))
 
@@ -643,7 +639,7 @@
           iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
           exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
           max-spend (long (or (:max-spend-per-epoch dac) (get dac "max_spend_per_epoch") 0))
-          raw-scopes (or (:scopes dac) (get dac "scopes"))
+          raw-scopes (schema/kget dac :scopes "scopes")
           sorted-scopes (when (sequential? raw-scopes)
                           (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))]
       (when (and anchor-pk agent-pk (seq sorted-scopes))
@@ -702,13 +698,13 @@
                 {:ok? false :error :unauthorized-pointer-authority})
 
               :self-path-owner
-              (let [owner (normalize-pubkey-hex (:owner match-info))
-                    norm-auth (normalize-pubkey-hex auth)
+              (let [owner (data-norm-pk (:owner match-info))
+                    norm-auth (data-norm-pk auth)
                     admitted (:admitted-members ctx)]
                 (if (and owner norm-auth
                          (match-id? norm-auth owner)
                          (or (nil? admitted)
-                             (some #(match-id? norm-auth (normalize-pubkey-hex %)) admitted)))
+                             (some #(match-id? norm-auth (data-norm-pk %)) admitted)))
                   {:ok? true :principal-type :self-path-owner}
                   {:ok? false :error :unauthorized-pointer-authority}))
 
@@ -732,14 +728,14 @@
                   (not (contains? leaders auth))
                   {:ok? false :error :unauthorized-pointer-authority}
 
-                  (and curr-leader (= (long term) (long (or (:min-leader-term ctx) term))) (not= auth curr-leader))
+                  (and curr-leader (= (long term) (schema/long0 (:min-leader-term ctx) term)) (not= auth curr-leader))
                   {:ok? false :error :not-active-leader}
 
                   :else
                   {:ok? true :principal-type :leader}))
 
               :allowlist
-              (let [explicit-signers (or (:signers p-entry) (:pubkeys p-entry))
+              (let [explicit-signers (schema/kget p-entry :signers :pubkeys)
                     allowed (set (map schema/normalize-hex (or explicit-signers #{})))
                     allowed-spki (set (keep normalize-spki-hex allowed))
                     norm-auth-spki (normalize-spki-hex auth)]
@@ -755,7 +751,7 @@
                   {:ok? true
                    :principal-type :allowlist
                    :signers allowed-spki
-                   :threshold (max 1 (long (or (:threshold p-entry) 1)))}
+                   :threshold (max 1 (schema/long0 (:threshold p-entry) 1))}
 
                   :else
                   {:ok? false :error :unauthorized-pointer-authority}))
@@ -780,7 +776,7 @@
               :quorum
               (let [norm-id (fn [pk]
                               (cond
-                                (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                                (and (string? pk) (str/starts-with? (schema/lower-trim pk) "echp1"))
                                 (let [r (principal/normalize-id pk {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r)))
                                 :else (normalize-spki-hex pk)))
@@ -808,7 +804,7 @@
               :directory-entity
               (let [norm-id (fn [pk]
                               (cond
-                                (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                                (and (string? pk) (str/starts-with? (schema/lower-trim pk) "echp1"))
                                 (let [r (principal/normalize-id pk {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r)))
                                 :else (normalize-spki-hex pk)))
@@ -843,7 +839,7 @@
                     gtype (:governance/type gov)
                     cold-pk (schema/normalize-hex (:cold-pubkey gov))
                     anchors (set (map schema/normalize-hex (or (:signers gov) (:signers p-entry) #{})))
-                    threshold (long (or (:threshold gov) 2))]
+                    threshold (schema/long0 (:threshold gov) 2)]
                 (case gtype
                   :cold-key
                   (if (and cold-pk (= auth cold-pk))
@@ -917,7 +913,7 @@
               allow-v0? (not (boolean (:require-pqc-identity? ctx)))
               norm-signer (fn [pk]
                             (cond
-                              (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                              (and (string? pk) (str/starts-with? (schema/lower-trim pk) "echp1"))
                               (let [r (principal/normalize-id pk {:allow-v0? false})]
                                 (when (:ok? r) (:principal-id r)))
                               :else (normalize-spki-hex pk)))
@@ -953,7 +949,7 @@
               pop-sigs (or (:incoming-pop-signatures proof) {})
               incoming-ok? (every? (fn [pk]
                                      (let [sid (norm-signer pk)
-                                           sig (or (get pop-sigs sid) (get pop-sigs pk))
+                                           sig (schema/kget pop-sigs sid pk)
                                            pt ["bitecho-pointer-incoming-pop-v2"
                                                (str (:pointer/subnet pointer))
                                                path
@@ -1003,7 +999,7 @@
         :quorum
         (let [sigs (:signatures proof)
               allow-v0? (not (boolean (:require-pqc-identity? ctx)))
-              threshold (long (or (:threshold acl-res) 2))
+              threshold (schema/long0 (:threshold acl-res) 2)
               tuple ["bitecho-pointer-quorum-v1"
                      (str (:pointer/subnet pointer))
                      (str (:pointer/path pointer))
@@ -1059,7 +1055,7 @@
             {:ok? false :error :invalid-cert-proof}
             (let [blob-entry (when (and target (:blobs ctx))
                                (get-in (:blobs ctx) [:entries target]))
-                  blob-bs (or (when blob-entry (or (:bytes blob-entry) (:blob/bytes blob-entry)))
+                  blob-bs (or (when blob-entry (schema/kget blob-entry :bytes :blob/bytes))
                               (get-in ctx [:blob :blob/bytes])
                               (get-in ctx [:blob :bytes]))]
               (if-not (fressian/bytes? blob-bs)
@@ -1160,7 +1156,7 @@
             :else
             (let [blob-entry (when (and target (:blobs ctx))
                                (get-in (:blobs ctx) [:entries target]))
-                  blob-bs (or (when blob-entry (or (:bytes blob-entry) (:blob/bytes blob-entry)))
+                  blob-bs (or (when blob-entry (schema/kget blob-entry :bytes :blob/bytes))
                               (get-in ctx [:blob :blob/bytes])
                               (get-in ctx [:blob :bytes]))]
               (if-not (fressian/bytes? blob-bs)
@@ -1314,9 +1310,9 @@
                                             (some (fn [[k v]]
                                                     (when (and (= norm-auth64 (kp/normalize-pubkey-hex k))
                                                                (string? v) (not (str/blank? v)))
-                                                      (str/lower-case (str/trim v))))
+                                                      (schema/lower-trim v)))
                                                   (:trusted-mldsa65-pubkeys ctx)))
-                               principal-proof (or (:pointer/principal-proof pointer) (:principal-proof pointer))
+                               principal-proof (schema/kget pointer :pointer/principal-proof :principal-proof)
                                require-pqc-id? (boolean (:require-pqc-identity? ctx))
                                pqc-sig-alg? (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))]
                            (cond
@@ -1384,7 +1380,7 @@
                              :else
                              (let [dsa-pk-hex (when (= :hybrid-ed25519-mldsa65 sig-alg)
                                                 (when (string? (:pointer/mldsa65-pk pointer))
-                                                  (str/lower-case (str/trim (:pointer/mldsa65-pk pointer)))))
+                                                  (schema/lower-trim (:pointer/mldsa65-pk pointer))))
                                    pin-mismatch? (and pinned-dsa (not= pinned-dsa dsa-pk-hex))]
                                (if pin-mismatch?
                                  {:ok? false
@@ -1522,7 +1518,7 @@
 
 (defn- bump-data-diag
   [state k]
-  (assoc state :diagnostics (update (or (:diagnostics state) {}) k inc0)))
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) k schema/inc0)))
 
 (defn apply-pointer
   "Verifies and applies a Pointer to `state` keyed by `[subnet path]`, delegating ordering,
@@ -1570,7 +1566,7 @@
                 st' (bump-data-diag state :rejected-pointers)]
             {:ok? false :applied? false :error :remote-pointer-equivocation :state st' :effects [diag]})
 
-          (or (:stale? rec-res) (:idempotent? rec-res))
+          (schema/kget rec-res :stale? :idempotent?)
           {:ok? true
            :applied? false
            :stale? true
@@ -1610,9 +1606,9 @@
          ptr (record/state-resolve-pointer data-st subnet path)]
      (when (and ptr (some? (:pointer/target ptr)))
        (let [now-ms (if (map? time-or-opts) (:now-ms time-or-opts) time-or-opts)
-             anchor-epoch (when (map? time-or-opts) (or (:anchor-epoch time-or-opts) (:current-epoch time-or-opts)))
+             anchor-epoch (when (map? time-or-opts) (schema/kget time-or-opts :anchor-epoch :current-epoch))
              exp (:pointer/expires ptr)
-             issued-ep (or (:pointer/issued-epoch ptr) (:pointer/epoch ptr))
+             issued-ep (schema/kget ptr :pointer/issued-epoch :pointer/epoch)
              exp-ep (:pointer/expires-epoch ptr)
              acme-path? (str/starts-with? (str (:pointer/path ptr)) "acme/challenge/")
              epoch-primary? (and (not acme-path?)

@@ -36,8 +36,7 @@
     :authenticated-peer
     :unauthenticated-ingress})
 
-(def ^:private inc0 (fnil inc 0))
-(defn- inc-ctr [st k] (update-in st [:counters k] inc0))
+(defn- inc-ctr [st k] (update-in st [:counters k] schema/inc0))
 (defn- pol-long [p k d] (long (get p k d)))
 
 (def default-defense-policy
@@ -81,7 +80,7 @@
 (defn effective-max-relay-hops
   "Clamps configured `:max-relay-hops` to `[0, HARD-MAX-RELAY-HOPS]` (Axiom N2)."
   [policy]
-  (let [raw (long (or (:max-relay-hops policy) HARD-MAX-RELAY-HOPS))]
+  (let [raw (schema/long0 (:max-relay-hops policy) HARD-MAX-RELAY-HOPS)]
     (min HARD-MAX-RELAY-HOPS (max 0 raw))))
 
 (defn normalize-traffic-class
@@ -152,15 +151,15 @@
            (apply-defense-policy-pointer policy))
        []])))
 
-(defn- normalize-pk
+(defn- defense-norm-pk
   [pk]
   (when (schema/non-blank-str? pk)
-    (str/lower-case (str/trim pk))))
+    (schema/lower-trim pk)))
 
 (defn- exempt-request?
   [policy {:keys [authenticated? source-pubkey]} effective-class source-hash]
-  (let [pk (normalize-pk source-pubkey)
-        allow-pks (set (keep normalize-pk (:allowlist-pubkeys policy)))
+  (let [pk (defense-norm-pk source-pubkey)
+        allow-pks (set (keep defense-norm-pk (:allowlist-pubkeys policy)))
         allow-hashes (set (:allowlist-source-hashes policy))]
     (or (and (true? authenticated?)
              (contains? consensus-fail-open-classes effective-class))
@@ -169,7 +168,7 @@
 
 (defn- refill-tokens
   [bucket now-ms capacity refill-per-sec bytes-cap bytes-refill]
-  (let [last-ms (long (or (:last-refill-ms bucket) now-ms))
+  (let [last-ms (schema/long0 (:last-refill-ms bucket) now-ms)
         elapsed-ms (max 0 (- now-ms last-ms))
         elapsed-sec (/ (double elapsed-ms) 1000.0)
         tokens (min (double capacity)
@@ -429,7 +428,7 @@
                                                                :strikes new-total :ban-until-ms new-ban :last-refill-ms now-ms})]
                     [(-> defense-state
                          (assoc-in [:sources bucket-key] src-upd)
-                         (update-in [:counters :strikes-by-class explicit-viol] inc0))
+                         (update-in [:counters :strikes-by-class explicit-viol] schema/inc0))
                      new-total
                      new-ban])
                   [defense-state (:strikes lanes) ban-until])
@@ -518,9 +517,9 @@
                                       :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
                                auth-probe-admitted? (assoc :auth-probe-admitted? true))
                     st1 (-> st-put
-                            (update-in [:counters counter-kw] inc0)
+                            (update-in [:counters counter-kw] schema/inc0)
                             (cond-> violation
-                              (update-in [:counters :strikes-by-class violation] inc0))
+                              (update-in [:counters :strikes-by-class violation] schema/inc0))
                             (cond-> auth-probe-admitted?
                               (bump-defense-diag :dtls-auth-probe-admitted))
                             (cond-> (not= action :allow)
@@ -665,9 +664,9 @@
                     [st-s (assoc dec-s :action (if (= :allow (:action dec-s)) :drop (:action dec-s)) :violation :invalid-sig)
                      (into (vec effs-ip) effs-s)])
                   ;; Step 4: Pubkey-keyed defense + hop ceiling + self-loop + unanchored target scope
-                  (let [sender-pk (normalize-pk (:sender msg))
-                        target-pk (normalize-pk (:target-pubkey msg))
-                        self-pk (normalize-pk self-pubkey)
+                  (let [sender-pk (defense-norm-pk (:sender msg))
+                        target-pk (defense-norm-pk (:target-pubkey msg))
+                        self-pk (defense-norm-pk self-pubkey)
                         hop-count (schema/long0 (:hop-count msg))
                         max-hops (effective-max-relay-hops policy)
                         loop-or-hop? (or (> hop-count max-hops)
@@ -675,7 +674,7 @@
                                          (and sender-pk target-pk (= sender-pk target-pk))
                                          (and self-pk sender-pk (= self-pk sender-pk) (pos? hop-count)))
                         allowed-targets (when-let [at (:unanchored-allowed-targets policy)]
-                                          (set (keep normalize-pk at)))
+                                          (set (keep defense-norm-pk at)))
                         unpermitted-target? (and (= effective-class :zero-burn-relay-unanchored)
                                                  (some? allowed-targets)
                                                  (not (contains? allowed-targets target-pk)))
@@ -774,8 +773,7 @@
       :pressure-state eff-pressure
       :phase2 {:cookie_required (boolean (or (:pre-auth-cookie-force? policy)
                                              (not= :nominal eff-pressure)))
-               :enforce (boolean (or (:pre-auth-cookie-enforce? policy)
-                                     (:pre-auth-cookie-force? policy)))
+               :enforce (boolean (schema/kget policy :pre-auth-cookie-enforce? :pre-auth-cookie-force?))
                :backoff_ms (schema/long0 (:pressure-backoff-ms defense-state))
                :pre_auth_challenged (long (:pre-auth-challenged c 0))
                :pre_auth_verified (long (:pre-auth-verified c 0))
@@ -945,9 +943,9 @@
                               :violation violation
                               :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
                     st1 (-> st-put
-                            (update-in [:counters counter-kw] inc0)
+                            (update-in [:counters counter-kw] schema/inc0)
                             (cond-> violation
-                              (update-in [:counters :strikes-by-class violation] inc0))
+                              (update-in [:counters :strikes-by-class violation] schema/inc0))
                             (cond-> (not= action :allow)
                               (bump-defense-diag :dtls-ingress-connect-rejected)))
                     [st2 obs-eff] (if (not= action :allow)
@@ -1029,7 +1027,7 @@
                           :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
                 st1 (-> st-put
                         (inc-ctr :dtls-unauth-idle-reap-strikes)
-                        (update-in [:counters :strikes-by-class :dtls-unauth-idle-reap] inc0)
+                        (update-in [:counters :strikes-by-class :dtls-unauth-idle-reap] schema/inc0)
                         (bump-defense-diag :dtls-unauth-idle-reap-strike)
                         (cond-> (= action :ban)
                           (-> (inc-ctr :banned)
@@ -1381,7 +1379,7 @@
            (let [st' (-> st
                          (assoc-in [:entries skey] {:last-emit-ms last-emit
                                                     :suppressed (inc prior-suppressed)})
-                         (update :total-suppressed inc0))]
+                         (update :total-suppressed schema/inc0))]
              [st' {:emit? false
                    :diag-out nil
                    :suppressed-count (inc prior-suppressed)}])
@@ -1409,7 +1407,7 @@
    :elevated 250
    :shedding 1000})
 
-(defn- constant-time-str=
+(defn- defense-ct-str=
   "Constant-time equality check over ASCII hex strings (JVM + CLJS safe)."
   [a b]
   (if (and (string? a) (string? b) (= (count a) (count b)))
@@ -1427,7 +1425,7 @@
   ([secret ip bucket] (compute-cookie-for-bucket secret ip bucket nil))
   ([secret ip bucket ch1-hash-hex]
    (let [ch1 (when (schema/non-blank-str? ch1-hash-hex)
-               (str/lower-case (str/trim ch1-hash-hex)))
+               (schema/lower-trim ch1-hash-hex))
          payload (cond-> ["bip030-pre-auth-cookie-v1" (str secret) (long bucket) (extract-transport-ip ip)]
                    ch1 (conj ch1))]
      (subs (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical payload))) 0 32))))
@@ -1452,15 +1450,15 @@
   ([secret transport-ip cookie now-ms window-ms]
    (verify-pre-auth-cookie secret transport-ip cookie now-ms window-ms nil))
   ([secret transport-ip cookie now-ms window-ms ch1-hash-hex]
-   (let [c (when (string? cookie) (str/lower-case (str/trim cookie)))]
+   (let [c (when (string? cookie) (schema/lower-trim cookie))]
      (if (and c (= 32 (count c)))
        (let [win (max 1000 (long (or window-ms default-pre-auth-cookie-window-ms)))
              bucket (quot (max 0 (schema/long0 now-ms)) win)
              cur-c (compute-cookie-for-bucket secret transport-ip bucket ch1-hash-hex)
              prev-c (when (pos? bucket)
                       (compute-cookie-for-bucket secret transport-ip (dec bucket) ch1-hash-hex))]
-         (boolean (or (constant-time-str= c cur-c)
-                      (and prev-c (constant-time-str= c prev-c)))))
+         (boolean (or (defense-ct-str= c cur-c)
+                      (and prev-c (defense-ct-str= c prev-c)))))
        false))))
 
 (defn compute-adaptive-pressure
@@ -1564,15 +1562,14 @@
   [defense-state {:keys [transport-ip cookie ch1-hash-hex now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
         tier (or (:pressure-state defense-state) :nominal)
-        enforce? (boolean (or (:pre-auth-cookie-enforce? policy)
-                              (:pre-auth-cookie-force? policy)))
+        enforce? (boolean (schema/kget policy :pre-auth-cookie-enforce? :pre-auth-cookie-force?))
         require-cookie? (or (boolean (:pre-auth-cookie-force? policy))
                             (not= :nominal tier))]
     (if-not require-cookie?
       [defense-state {:action :allow :cookie-required? false :enforced? enforce?} []]
       (let [ip (extract-transport-ip transport-ip)
             now (schema/long0 now-ms)
-            raw-secret (or (:cookie-secret policy) (:hmac-secret policy))
+            raw-secret (schema/kget policy :cookie-secret :hmac-secret)
             secret (when (schema/non-blank-str? raw-secret) raw-secret)
             win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]
         (if-not secret
@@ -1597,7 +1594,7 @@
                            :else :dtls-pre-auth-cookie-challenged)
                   counter-k (if (and enforce? supplied?) :pre-auth-rejected :pre-auth-challenged)
                   st' (-> defense-state
-                          (update-in [:counters counter-k] inc0)
+                          (update-in [:counters counter-k] schema/inc0)
                           (fx/record-diag reason))]
               [st'
                (cond-> {:action (if enforce? :challenge :allow)
@@ -1605,7 +1602,7 @@
                         :cookie-required? true
                         :enforced? enforce?
                         :reason reason
-                        :backoff-ms (long (or (:pressure-backoff-ms defense-state) 250))}
+                        :backoff-ms (schema/long0 (:pressure-backoff-ms defense-state) 250)}
                  (not enforce?) (assoc :shadow-challenge? true))
                [{:fx/type :fx/diagnose
                  :reason reason

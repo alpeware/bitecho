@@ -65,7 +65,7 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 235
+   :max-dup-names-ge2 147
    :max-re-export-aliases 20
    :max-diag-writes 480
    :max-dropped-effect-calls 0
@@ -93,7 +93,7 @@
    :max-core-shell-requires 0
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
-   :max-core-io-calls 735
+   :max-core-io-calls 728
    :min-type-table-field-readers 6
    :max-admission-stacks 0
    :max-quorum-counters-outside-verify-threshold 0
@@ -101,19 +101,19 @@
    :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 262953
+   ;; BIP-081 W1/W5/W6 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 260698
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
    :max-host-control-non-host-ops 0
-   :max-shim-registry-count 24
+   :max-shim-registry-count 23
    :max-unregistered-shims 0
    :max-overdue-shims 0
    :max-bespoke-admission-impls 0
-   :min-reachable-callers-admit 16
+   :min-reachable-callers-admit 17
    :min-reachable-callers-authorized 3
-   :min-reachable-callers-verify-threshold 22
+   :min-reachable-callers-verify-threshold 23
    :min-reachable-callers-prove 71
    :min-reachable-callers-correlate 3
    :min-reachable-callers-registry 25

@@ -117,10 +117,10 @@
       (is (= ['bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
               'bitecho.shell.browser-test]
              (:namespaces res)))
-      (is (= {:index 2 :total 4} (:shard res)))
-      (is (true? (:list? res)))
-      (is (true? (:fast? res)))
-      (is (true? (:skip-integration? res)))
+      (is (and (= {:index 2 :total 4} (:shard res))
+               (true? (:list? res))
+               (true? (:fast? res))
+               (true? (:skip-integration? res))))
       (is (empty? (:diagnostics res)))))
 
   (testing "Unknown flag fails closed with counted :diagnose"
@@ -130,15 +130,15 @@
       (is (= [{:reason :unknown-flag :flag "--bogus-flag"}] (:diagnostics res)))))
 
   (testing "Versioned exclusion list explicitly covers knossos/soak/socket/fuzz bottlenecks"
-    (is (some? (plan/exclusion-reason 'bitecho.shell.epoch-soak-test)))
-    (is (some? (plan/exclusion-reason 'bitecho.shell.http-relay-test)))
-    (is (some? (plan/exclusion-reason 'bitecho.node-bundle-test)))
-    (is (some? (plan/exclusion-reason 'bitecho.sim.vopr-test)))
-    (is (some? (plan/exclusion-reason 'bitecho.stress.release-proof-test)))
-    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.economy.account-fuzz-test)))
-    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.state-machine-fuzz-test)))
-    (is (= :fuzz-heavy (plan/exclusion-reason 'bitecho.streamlet.fuzz-test)))
-    (is (nil? (plan/exclusion-reason 'bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test)))
+    (is (and (some? (plan/exclusion-reason 'bitecho.shell.epoch-soak-test))
+             (some? (plan/exclusion-reason 'bitecho.shell.http-relay-test))
+             (some? (plan/exclusion-reason 'bitecho.node-bundle-test))
+             (some? (plan/exclusion-reason 'bitecho.sim.vopr-test))
+             (some? (plan/exclusion-reason 'bitecho.stress.release-proof-test))
+             (= :fuzz-heavy (plan/exclusion-reason 'bitecho.economy.account-fuzz-test))
+             (= :fuzz-heavy (plan/exclusion-reason 'bitecho.state-machine-fuzz-test))
+             (= :fuzz-heavy (plan/exclusion-reason 'bitecho.streamlet.fuzz-test))
+             (nil? (plan/exclusion-reason 'bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test))))
     (is (nil? (plan/exclusion-reason 'bitecho.shell.browser-test)))))
 
 (deftest test-cljs-fast-runner-discovery-selection-and-codegen
@@ -155,10 +155,10 @@
       (is (= ['bitecho.bip052-wave1-vcs-patch-and-gate-test
               'bitecho.fast-test-plan-test]
              (:namespaces sel-fast)))
-      (is (= 1 (:excluded-count sel-fast)))
-      (is (= ['bitecho.shell.epoch-soak-test] (:namespaces sel-explicit)))
-      (is (re-find #"\(ns bitecho\.cljs-targeted-runner" src))
-      (is (re-find #"\[bitecho\.fast-test-plan-test\]" src))
+      (is (and (= 1 (:excluded-count sel-fast))
+               (= ['bitecho.shell.epoch-soak-test] (:namespaces sel-explicit))
+               (re-find #"\(ns bitecho\.cljs-targeted-runner" src)
+               (re-find #"\[bitecho\.fast-test-plan-test\]" src)))
       (is (not (re-find #"shell\.epoch-soak-test" src))))))
 
 (defspec ^{:doc "Property: Repeated -n / --ns flags deduplicate namespaces preserving first-seen order."}
@@ -202,14 +202,14 @@
           invalid-diag-res (plan/validate-target-selection invalid-no-diag {:list? false :fast? true})
           ok-res (plan/validate-target-selection (assoc empty-sel :namespaces ['bitecho.alpha-test])
                                                  {:list? false})]
-      (is (false? (:ok? err-res)))
-      (is (= :empty-test-selection (:error err-res)))
-      (is (= :empty-test-selection (:reason (first (:diagnostics err-res)))))
-      (is (false? (:ok? invalid-list-res)))
-      (is (= :invalid-shard (:error invalid-list-res)))
-      (is (= :invalid-shard (:reason (first (:diagnostics invalid-list-res)))))
-      (is (false? (:ok? invalid-diag-res)))
-      (is (= :invalid-fast-args (:error invalid-diag-res)))
-      (is (= :invalid-fast-args (:reason (first (:diagnostics invalid-diag-res)))))
-      (is (true? (:ok? list-res)))
+      (is (and (false? (:ok? err-res))
+               (= :empty-test-selection (:error err-res))
+               (= :empty-test-selection (:reason (first (:diagnostics err-res))))
+               (false? (:ok? invalid-list-res))
+               (= :invalid-shard (:error invalid-list-res))
+               (= :invalid-shard (:reason (first (:diagnostics invalid-list-res))))
+               (false? (:ok? invalid-diag-res))
+               (= :invalid-fast-args (:error invalid-diag-res))
+               (= :invalid-fast-args (:reason (first (:diagnostics invalid-diag-res))))
+               (true? (:ok? list-res))))
       (is (true? (:ok? ok-res))))))

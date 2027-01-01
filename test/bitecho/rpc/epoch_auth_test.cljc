@@ -186,9 +186,9 @@
                   :current-epoch 900
                   :now-ms now-ms}
           app-ep (data/apply-pointer st0 ptr-ep ctx-ep)]
-      (is (true? (:ok? app-ep)))
-      (is (true? (:applied? app-ep)))
-      (is (not-any? #(= :pointer-wallclock-fallback (:reason %)) (:effects app-ep)))
+      (is (and (true? (:ok? app-ep))
+               (true? (:applied? app-ep))
+               (not-any? #(= :pointer-wallclock-fallback (:reason %)) (:effects app-ep))))
       ;; resolve-pointer with anchor-epoch 950 and skewed +600s now-ms MUST return pointer
       (is (some? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 950 :now-ms (+ now-ms 600000)})))
       ;; resolve-pointer with anchor-epoch 1000 (>= expires-epoch) MUST return nil
@@ -227,9 +227,9 @@
                   :pointer/expires-epoch 4600
                   :pointer/issued-epoch 4100
                   :pointer/sig "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"})]
-      (is (= 4500 (:pointer/expires-epoch p-json)))
-      (is (= 4000 (:pointer/issued-epoch p-json)))
-      (is (= 4600 (:pointer/expires-epoch p-edn)))
+      (is (and (= 4500 (:pointer/expires-epoch p-json))
+               (= 4000 (:pointer/issued-epoch p-json))
+               (= 4600 (:pointer/expires-epoch p-edn))))
       (is (= 4100 (:pointer/issued-epoch p-edn))))))
 
 (deftest transport-disco-and-storage-epoch-freshness-and-fallback-diag-test
@@ -275,10 +275,10 @@
                         d0 {:type :descriptor-received
                             :peer-pk pk-hex :blob blob-leg :pointer ptr-leg
                             :current-epoch 550 :skew-epochs 30 :now-ms now-ms :seed-id "s1"})]
-        (is (true? (:ok? unp-ep)))
-        (is (not (:wallclock-fallback? unp-ep)))
-        (is (true? (:ok? unp-leg)))
-        (is (true? (:wallclock-fallback? unp-leg)))
+        (is (and (true? (:ok? unp-ep))
+                 (not (:wallclock-fallback? unp-ep))
+                 (true? (:ok? unp-leg))
+                 (true? (:wallclock-fallback? unp-leg))))
         (is (some #(= :transport-expiry-wallclock-fallback (:reason %)) fx-leg))))))
 
 ;; =============================================================================
@@ -508,9 +508,9 @@
           r-a2 (relay/reduce-relay (:state r-a1) {:type :relay-poll :pubkey (:pub client-a) :since-seq 0 :poll-epoch 1000 :nonce "shared-n" :signature sig-a :now-ms 1})
           r-b1 (relay/reduce-relay (:state r-a2) {:type :relay-poll :pubkey (:pub client-b) :since-seq 0 :poll-epoch 1000 :nonce "shared-n" :signature sig-b :now-ms 1})
           r-ns2 (relay/reduce-relay (assoc (:state r-a2) :relay-id "ns2") {:type :relay-poll :pubkey (:pub client-a) :since-seq 0 :poll-epoch 1000 :nonce "shared-n" :signature sig-a :now-ms 1})]
-      (is (true? (:ok? r-a1)))
-      (is (= :poll-replay-rejected (:error r-a2)))
-      (is (true? (:ok? r-b1)))
+      (is (and (true? (:ok? r-a1))
+               (= :poll-replay-rejected (:error r-a2))
+               (true? (:ok? r-b1))))
       (is (true? (:ok? r-ns2)))))
 
   (testing "Malformed / negative / huge BigInt poll-epoch fails closed without throwing"
@@ -518,9 +518,9 @@
           r-str (relay/verify-poll-request st0 {:pubkey (:pub client-a) :poll-epoch "abc" :nonce "m1" :signature "00"})
           r-neg (relay/verify-poll-request st0 {:pubkey (:pub client-a) :poll-epoch -5 :nonce "m2" :signature "00"})
           r-zero (relay/verify-poll-request st0 {:pubkey (:pub client-a) :poll-epoch 0 :nonce "m3" :signature "00"})]
-      (is (= :poll-auth-failed (:error r-str)))
-      (is (= :poll-auth-failed (:error r-neg)))
-      (is (= :poll-auth-failed (:error r-zero)))
+      (is (and (= :poll-auth-failed (:error r-str))
+               (= :poll-auth-failed (:error r-neg))
+               (= :poll-auth-failed (:error r-zero))))
       #?(:clj
          (let [r-huge (relay/verify-poll-request st0 {:pubkey (:pub client-a)
                                                       :poll-epoch 999999999999999999999999999N
@@ -703,10 +703,10 @@
                       :epoch-str (get v2-hdrs "X-Bitecho-Blob-Epoch")
                       :cid sample-cid
                       :server-epoch 0})]
-      (is (false? (:ok? downgrade-attempt)))
-      (is (= :invalid-blob-signature (:error downgrade-attempt)))
-      (is (false? (:ok? cold-boot)))
-      (is (= :server-epoch-unsynced (:error cold-boot)))
+      (is (and (false? (:ok? downgrade-attempt))
+               (= :invalid-blob-signature (:error downgrade-attempt))
+               (false? (:ok? cold-boot))
+               (= :server-epoch-unsynced (:error cold-boot))))
       (is (true? (:retryable? cold-boot)))))
 
   (testing "Read auth: forged v1 signature NEVER validates as v2, v2 without epoch fails closed as retired, and cold-boot fails closed"
@@ -738,12 +738,12 @@
                       :nonce "n-v2"
                       :method "GET" :path "/artifact/v1/list" :subnet "bitecho.org/dev"
                       :now-ms now-ms :server-epoch 0})]
-      (is (false? (:ok? v1-as-v2)))
-      (is (= :invalid-read-signature (:error v1-as-v2)))
-      (is (false? (:ok? v2-as-v1)))
-      (is (= :legacy-wallclock-auth-retired (:error v2-as-v1)))
-      (is (false? (:ok? cold-boot)))
-      (is (= :server-epoch-unsynced (:error cold-boot)))
+      (is (and (false? (:ok? v1-as-v2))
+               (= :invalid-read-signature (:error v1-as-v2))
+               (false? (:ok? v2-as-v1))
+               (= :legacy-wallclock-auth-retired (:error v2-as-v1))
+               (false? (:ok? cold-boot))
+               (= :server-epoch-unsynced (:error cold-boot))))
       (is (true? (:retryable? cold-boot))))))
 
 (deftest n-minus-1-legacy-v1-dual-accept-and-counted-rule5-diagnostics-test
@@ -764,11 +764,11 @@
                      :method "GET" :path "/artifact/v1/pointer" :subnet "bitecho.org/dev"
                      :now-ms now-ms
                      :server-epoch 336000})]
-      (is (false? (:ok? blob-res)))
-      (is (= :legacy-wallclock-auth-retired (:error blob-res)))
-      (is (= :fx/diagnose (get-in blob-res [:diagnose :fx/type])))
-      (is (false? (:ok? read-res)))
-      (is (= :legacy-wallclock-auth-retired (:error read-res)))
+      (is (and (false? (:ok? blob-res))
+               (= :legacy-wallclock-auth-retired (:error blob-res))
+               (= :fx/diagnose (get-in blob-res [:diagnose :fx/type]))
+               (false? (:ok? read-res))
+               (= :legacy-wallclock-auth-retired (:error read-res))))
       (is (= :fx/diagnose (get-in read-res [:diagnose :fx/type]))))))
 
 (deftest malformed-and-out-of-range-epoch-headers-fail-closed-test
@@ -795,9 +795,9 @@
                    :method "GET" :path "/artifact/v1/pointer" :subnet "bitecho.org/dev"
                    :now-ms now-ms
                    :server-epoch 336000})]
-          (is (false? (:ok? br)))
-          (is (= :invalid-blob-epoch (:error br)))
-          (is (false? (:ok? rr)))
+          (is (and (false? (:ok? br))
+                   (= :invalid-blob-epoch (:error br))
+                   (false? (:ok? rr))))
           (is (= :invalid-read-epoch (:error rr))))))))
 
 (defspec ^{:doc "Wave 10B-r2: should-fallback-http-auth-v1? NEVER falls back on non-403 statuses or Wave 10+ epoch/skew/sig/nonce/acl errors."}
@@ -832,11 +832,11 @@
                     :timestamp-ms now-ms :nonce "v2-no-ep"})
           b-no-ep (infra/sign-http-blob-auth
                    (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms {})]
-      (is (= "336200" (get r-hdrs "X-Bitecho-Read-Epoch")))
-      (is (nil? (get r-hdrs "X-Bitecho-Read-Ts")))
-      (is (= "336200" (get b-hdrs "X-Bitecho-Blob-Epoch")))
-      (is (nil? (get b-hdrs "X-Bitecho-Blob-Ts")))
-      (is (empty? r-no-ep))
+      (is (and (= "336200" (get r-hdrs "X-Bitecho-Read-Epoch"))
+               (nil? (get r-hdrs "X-Bitecho-Read-Ts"))
+               (= "336200" (get b-hdrs "X-Bitecho-Blob-Epoch"))
+               (nil? (get b-hdrs "X-Bitecho-Blob-Ts"))
+               (empty? r-no-ep)))
       (is (empty? b-no-ep)))))
 
 (deftest read-nonce-behind-head-epoch-and-cold-boot-503-acl-test
@@ -883,15 +883,15 @@
                  :read-auth-error :invalid-read-epoch
                  :current-epoch 336200
                  :enforce-read-acl? true})]
-      (is (false? (:admitted? r503)))
-      (is (= 503 (:status r503)))
-      (is (= :server-epoch-unsynced (:error r503)))
-      (is (true? (:retryable? r503)))
-      (is (false? (:admitted? b503)))
-      (is (= 503 (:status b503)))
-      (is (= :server-epoch-unsynced (:error b503)))
-      (is (false? (:admitted? r403)))
-      (is (= 403 (:status r403)))
+      (is (and (false? (:admitted? r503))
+               (= 503 (:status r503))
+               (= :server-epoch-unsynced (:error r503))
+               (true? (:retryable? r503))
+               (false? (:admitted? b503))
+               (= 503 (:status b503))
+               (= :server-epoch-unsynced (:error b503))
+               (false? (:admitted? r403))
+               (= 403 (:status r403))))
       (is (= :invalid-read-epoch (:auth-error r403))))))
 
 ;; =============================================================================
@@ -1165,11 +1165,11 @@
                         "require_trace_consent" false
                         "current_epoch" 4500
                         "now_ms" 1}))]
-      (is (true? (get pub-resp "ok")))
-      (is (= 4500 (get pub-resp "expires_epoch")))
-      (is (= 1 (get q-ok-resp "count")))
-      (is (= 4500 (get-in q-ok-resp ["capabilities" 0 "expires_epoch"])))
-      (is (= 0 (get q-exp-resp "count")))
+      (is (and (true? (get pub-resp "ok"))
+               (= 4500 (get pub-resp "expires_epoch"))
+               (= 1 (get q-ok-resp "count"))
+               (= 4500 (get-in q-ok-resp ["capabilities" 0 "expires_epoch"]))
+               (= 0 (get q-exp-resp "count"))))
       (is (= 1 (get-in q-exp-resp ["denied_counts" :capability-expired]))))))
 
 (defspec ^{:doc "Site #6: resolve-faucet-day-bucket is strictly invariant under +/-24h wall-clock drift when epoch is provided (0 fallback diagnostics), and emits counted :faucet-day-bucket-wallclock-fallback when epoch is nil."}
@@ -1235,8 +1235,8 @@
                    :holder-pop-sig (get b2 "holder_pop_sig")
                    :invite-code (get b2 "invite_code")}
           res-nil (faucet/reduce-faucet-spend-dac-issue (:state ch2) req-nil 1003000)]
-      (is (true? (:ok? res-ep)))
-      (is (zero? (long (or (get-in res-ep [:state :diagnostics :faucet-day-bucket-wallclock-fallback]) 0))))
-      (is (true? (:ok? res-nil)))
-      (is (= 1 (get-in res-nil [:state :diagnostics :faucet-day-bucket-wallclock-fallback])))
+      (is (and (true? (:ok? res-ep))
+               (zero? (long (or (get-in res-ep [:state :diagnostics :faucet-day-bucket-wallclock-fallback]) 0)))
+               (true? (:ok? res-nil))
+               (= 1 (get-in res-nil [:state :diagnostics :faucet-day-bucket-wallclock-fallback]))))
       (is (some #(= :faucet-day-bucket-wallclock-fallback (:reason %)) (:effects res-nil))))))

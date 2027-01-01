@@ -57,11 +57,11 @@
                                            :seq 6
                                            :deps ["hash3"]
                                            :signature "sig123"})]
-      (is (= "pubkey1" (:sender transfer)))
-      (is (= "pubkey2" (:receiver transfer)))
-      (is (= 50 (:amount transfer)))
-      (is (= 6 (:seq transfer)))
-      (is (= ["hash3"] (:deps transfer)))
+      (is (and (= "pubkey1" (:sender transfer))
+               (= "pubkey2" (:receiver transfer))
+               (= 50 (:amount transfer))
+               (= 6 (:seq transfer))
+               (= ["hash3"] (:deps transfer))))
       (is (= "sig123" (:signature transfer))))))
 
 (deftest validate-transfer-test
@@ -197,11 +197,11 @@
           transfer (account/create-transfer sender-privkey unsigned-transfer)
           updated-ledger (account/apply-transfer ledger transfer)
           transfer-hash (account/transfer-hash transfer)]
-      (is (= 60 (:balance (get updated-ledger sender-pubkey))))
-      (is (= 6 (:seq (get updated-ledger sender-pubkey))))
-      (is (= [transfer-hash] (:deps (get updated-ledger sender-pubkey))))
-      (is (= 40 (:balance (get updated-ledger receiver-pubkey))))
-      (is (= 0 (:seq (get updated-ledger receiver-pubkey))))
+      (is (and (= 60 (:balance (get updated-ledger sender-pubkey)))
+               (= 6 (:seq (get updated-ledger sender-pubkey)))
+               (= [transfer-hash] (:deps (get updated-ledger sender-pubkey)))
+               (= 40 (:balance (get updated-ledger receiver-pubkey)))
+               (= 0 (:seq (get updated-ledger receiver-pubkey)))))
       (is (= [] (:deps (get updated-ledger receiver-pubkey))))))
 
   (testing "Invalid apply-transfer (bad signature)"
@@ -235,9 +235,9 @@
                              :deps ["hash1"]}
           transfer (account/create-transfer sender-privkey unsigned-transfer)
           updated-ledger (account/apply-transfer ledger transfer)]
-      (is (= 60 (:balance (get updated-ledger sender-pubkey))))
-      (is (= 90 (:balance (get updated-ledger receiver-pubkey))))
-      (is (= 2 (:seq (get updated-ledger receiver-pubkey))))
+      (is (and (= 60 (:balance (get updated-ledger sender-pubkey)))
+               (= 90 (:balance (get updated-ledger receiver-pubkey)))
+               (= 2 (:seq (get updated-ledger receiver-pubkey)))))
       (is (= ["hash2"] (:deps (get updated-ledger receiver-pubkey))))))
 
   (testing "Valid apply-transfer to self (self-transfer)"
@@ -283,9 +283,9 @@
 
       (testing "apply-transfer applies transfer with hex sender correctly"
         (let [updated-ledger (account/apply-transfer ledger tx)]
-          (is (= 350 (:balance (get updated-ledger sender-pubhex))))
-          (is (= 250 (:balance (get updated-ledger receiver-pubhex))))
-          (is (= 11 (:seq (get updated-ledger sender-pubhex))))
+          (is (and (= 350 (:balance (get updated-ledger sender-pubhex)))
+                   (= 250 (:balance (get updated-ledger receiver-pubhex)))
+                   (= 11 (:seq (get updated-ledger sender-pubhex)))))
           (is (= [expected-hash] (:deps (get updated-ledger sender-pubhex))))))
 
       (testing "validate-transfer rejects tampered amounts"
@@ -428,9 +428,9 @@
              (escrow/canonical-escrow-verdict-str eid-a "PASS"))))
 
     (testing "Valid escrow-bound PASS verdict verifies cleanly ONLY for exact escrow, deliverable, verdict, and signer"
-      (is (string? sig-a))
-      (is (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a)))
-      (is (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" sig-a-no-dhash)))
+      (is (and (string? sig-a)
+               (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a))
+               (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" sig-a-no-dhash))))
       ;; Cross-escrow PASS replay MUST fail closed
       (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-b dhash-1 "PASS" sig-a)))
       (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-b "PASS" sig-a-no-dhash)))
@@ -445,15 +445,15 @@
       (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex other-verifier) eid-a dhash-1 "PASS" sig-a))))
 
     (testing "Fail-closed rejection on blank escrow-id, blank verdict, or delimiter smuggling"
-      (is (nil? (escrow/canonical-escrow-verdict-str "" dhash-1 "PASS")))
-      (is (nil? (escrow/canonical-escrow-verdict-str "   " dhash-1 "PASS")))
-      (is (nil? (escrow/canonical-escrow-verdict-str nil dhash-1 "PASS")))
-      (is (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 "")))
-      (is (nil? (escrow/canonical-escrow-verdict-str (str eid-a "|extra") dhash-1 "PASS")))
-      (is (nil? (escrow/canonical-escrow-verdict-str eid-a (str dhash-1 "|extra") "PASS")))
-      (is (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 "PASS|extra")))
-      (is (nil? (escrow/canonical-escrow-verdict-str (str eid-a "\nfoo") dhash-1 "PASS")))
-      (is (nil? (escrow/sign-escrow-verdict (:privkey-bytes verifier) "" dhash-1 "PASS")))
+      (is (and (nil? (escrow/canonical-escrow-verdict-str "" dhash-1 "PASS"))
+               (nil? (escrow/canonical-escrow-verdict-str "   " dhash-1 "PASS"))
+               (nil? (escrow/canonical-escrow-verdict-str nil dhash-1 "PASS"))
+               (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 ""))
+               (nil? (escrow/canonical-escrow-verdict-str (str eid-a "|extra") dhash-1 "PASS"))
+               (nil? (escrow/canonical-escrow-verdict-str eid-a (str dhash-1 "|extra") "PASS"))
+               (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 "PASS|extra"))
+               (nil? (escrow/canonical-escrow-verdict-str (str eid-a "\nfoo") dhash-1 "PASS"))
+               (nil? (escrow/sign-escrow-verdict (:privkey-bytes verifier) "" dhash-1 "PASS"))))
       (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) "" dhash-1 "PASS" bare-pass-sig))))))
 
 (deftest sci-puzzle-verdict-sandbox-and-assert-verdict-replay-protection-test
@@ -498,11 +498,11 @@
                                        "  [])")
             mismatch-res (puzzle/eval-puzzle explicit-mismatch-src {:sig sig-a-pass} (assoc base-env :escrow-id eid-b))]
         (is (true? (:valid? res-a)) (pr-str res-a))
-        (is (= [{:type :release :receiver (:pubkey-hex receiver) :amount 1000}] (:conditions res-a)))
-        (is (false? (:valid? replay-b)))
-        (is (false? (:valid? fail-res)))
-        (is (false? (:valid? bare-res)))
-        (is (false? (:valid? no-eid-res)))
+        (is (and (= [{:type :release :receiver (:pubkey-hex receiver) :amount 1000}] (:conditions res-a))
+                 (false? (:valid? replay-b))
+                 (false? (:valid? fail-res))
+                 (false? (:valid? bare-res))
+                 (false? (:valid? no-eid-res))))
         (is (false? (:valid? mismatch-res)))))
 
     (testing ":assert-verdict condition enforces bound escrow-id, deliverable-hash, and PASS default (even if signed FAIL submitted)"
@@ -514,14 +514,14 @@
             refund-ok (puzzle/eval-puzzle refund-cond-src {:verdict "FAIL" :sig sig-a-fail} (assoc base-env :escrow-id eid-a))
             refund-replay-b (puzzle/eval-puzzle refund-cond-src {:verdict "FAIL" :sig sig-a-fail} (assoc base-env :escrow-id eid-b))]
         (is (true? (:valid? ok-res)) (pr-str ok-res))
-        (is (false? (:valid? replay-b)))
-        (is (= :invalid-verdict-condition (:error replay-b)))
-        (is (false? (:valid? fail-swap)))
-        (is (= :invalid-verdict-condition (:error fail-swap)))
-        (is (false? (:valid? bare-res)))
-        (is (= :invalid-verdict-condition (:error bare-res)))
-        (is (false? (:valid? no-eid-res)))
-        (is (= :invalid-verdict-condition (:error no-eid-res)))
+        (is (and (false? (:valid? replay-b))
+                 (= :invalid-verdict-condition (:error replay-b))
+                 (false? (:valid? fail-swap))
+                 (= :invalid-verdict-condition (:error fail-swap))
+                 (false? (:valid? bare-res))
+                 (= :invalid-verdict-condition (:error bare-res))
+                 (false? (:valid? no-eid-res))
+                 (= :invalid-verdict-condition (:error no-eid-res))))
         (is (true? (:valid? refund-ok)) (pr-str refund-ok))
         (is (false? (:valid? refund-replay-b)))
         (is (= :invalid-verdict-condition (:error refund-replay-b)))))
@@ -544,9 +544,9 @@
                             :current-epoch 15
                             :solution {:verdict "PASS" :sig sig-a-pass}})]
         (is (true? (:ok? settle-ok)) (pr-str settle-ok))
-        (is (= 995 (:payout-ech settle-ok)))
-        (is (= 5 (:take-burned-ech settle-ok)))
-        (is (false? (:ok? settle-replay)))
+        (is (and (= 995 (:payout-ech settle-ok))
+                 (= 5 (:take-burned-ech settle-ok))
+                 (false? (:ok? settle-replay))))
         (is (= :invalid-verdict-condition (:error settle-replay)))))))
 
 (deftest light-node-release-intent-verdict-replay-binding-test
@@ -700,12 +700,12 @@
           resp (hub-common/fx-reply res)
           st' (:state res)]
       (is (true? (get resp "ok")) (pr-str resp))
-      (is (= "consensus-vault" (get resp "mode")))
-      (is (= "vault-faucet-01" (get resp "vault_id")))
-      (is (= pub (get resp "receiver")))
-      (is (= 1200 (get resp "amount")))
-      (is (= 1 (count (hub-common/fx-envelopes res))))
-      (is (= 1200 (get-in st' [:faucet-spend-dacs "vdac-faucet-test-1" :drawn])))
+      (is (and (= "consensus-vault" (get resp "mode"))
+               (= "vault-faucet-01" (get resp "vault_id"))
+               (= pub (get resp "receiver"))
+               (= 1200 (get resp "amount"))
+               (= 1 (count (hub-common/fx-envelopes res)))
+               (= 1200 (get-in st' [:faucet-spend-dacs "vdac-faucet-test-1" :drawn]))))
       (let [st-resp (hub-common/fx-reply (hub-dispatch/handle-command st' {"cmd" "status"} priv))
             faucet-entry (first (get st-resp "faucet_spend_dacs"))]
         (is (= 1200 (get faucet-entry "drawn")))
@@ -718,9 +718,9 @@
                                             "vault_id" "vault-wrong-99"
                                             "amount" 100}
                                            priv)]
-      (is (false? (hub-common/fx-reply res "ok")))
-      (is (= "faucet-vault-id-mismatch" (hub-common/fx-reply res "error")))
-      (is (empty? (hub-common/fx-envelopes res)))
+      (is (and (false? (hub-common/fx-reply res "ok"))
+               (= "faucet-vault-id-mismatch" (hub-common/fx-reply res "error"))
+               (empty? (hub-common/fx-envelopes res))))
       (is (= 1 (get-in res [:state :diagnostics :faucet-vault-id-mismatch])))))
   (testing "Rotated echp1 account attaches :principal-proof on :vault-spend-dac-spend (M2)"
     (let [{:keys [state priv]} (make-test-node-with-faucet 0 5000)
@@ -755,13 +755,13 @@
                                             priv)
           resp1 (hub-common/fx-reply res1)
           st1 (:state res1)]
-      (is (false? (get resp1 "ok")))
-      (is (= "faucet-draw-submitted-retry-after-sync" (get resp1 "error")))
-      (is (true? (get resp1 "faucet_draw_submitted")))
-      (is (true? (get resp1 "retry_after_sync")))
-      (is (= 100 (get resp1 "shortfall")))
-      (is (= 101 (get resp1 "gross_amount")))
-      (is (>= (get resp1 "estimated_net_credit") 100))
+      (is (and (false? (get resp1 "ok"))
+               (= "faucet-draw-submitted-retry-after-sync" (get resp1 "error"))
+               (true? (get resp1 "faucet_draw_submitted"))
+               (true? (get resp1 "retry_after_sync"))
+               (= 100 (get resp1 "shortfall"))
+               (= 101 (get resp1 "gross_amount"))
+               (>= (get resp1 "estimated_net_credit") 100)))
       (is (= 1 (count (hub-common/fx-envelopes res1)))
           "Must emit ONLY [:vault-spend-dac-spend] — never same-block gossip-env")
       (is (= :vault-spend-dac-spend (get-in (first (hub-common/fx-envelopes res1)) [:event :type])))
@@ -788,10 +788,10 @@
           resp (hub-common/fx-reply res)
           st' (:state res)]
       (is (false? (get resp "ok")) (pr-str resp))
-      (is (= "insufficient-funds" (get resp "error")))
-      (is (= 502 (get resp "required_gross_draw")))
-      (is (empty? (hub-common/fx-envelopes res)))
-      (is (= 0 (get-in st' [:account :spendable])))
+      (is (and (= "insufficient-funds" (get resp "error"))
+               (= 502 (get resp "required_gross_draw"))
+               (empty? (hub-common/fx-envelopes res))
+               (= 0 (get-in st' [:account :spendable]))))
       (is (= 1 (get-in st' [:diagnostics :insufficient-funds]))))))
 
 (defspec ^{:doc "Sequence of offers and explicit draws never exceeds faucet Spend-DAC cap or drives spendable negative"}
@@ -832,10 +832,10 @@
           r-attach (cli/build-cmd-map "put" ["--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
           r-list (cli/build-cmd-map "list" ["--dacs"])
           r-spend (cli/build-cmd-map "spend" ["--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
-      (is (= "spend-dac-issue" (get r-issue "cmd")))
-      (is (= "put" (get r-issue "canonical_cmd")))
-      (is (= "v-1" (get r-issue "vault_id")))
-      (is (= 500 (get r-issue "cap")))
+      (is (and (= "spend-dac-issue" (get r-issue "cmd"))
+               (= "put" (get r-issue "canonical_cmd"))
+               (= "v-1" (get r-issue "vault_id"))
+               (= 500 (get r-issue "cap"))))
 
       (is (= "spend-dac-revoke" (get r-revoke "cmd")))
       (is (= "v-1" (get r-revoke "vault_id")))
@@ -846,9 +846,9 @@
       (is (= "spend-dac-list" (get r-list "cmd")))
       (is (= "list" (get r-list "canonical_cmd")))
 
-      (is (= "spend-dac-spend" (get r-spend "cmd")))
-      (is (= "spend" (get r-spend "canonical_cmd")))
-      (is (= "v-1" (get r-spend "vault_id")))
+      (is (and (= "spend-dac-spend" (get r-spend "cmd"))
+               (= "spend" (get r-spend "canonical_cmd"))
+               (= "v-1" (get r-spend "vault_id"))))
       (is (= 100 (get r-spend "amount"))))))
 
 #?(:clj
@@ -898,9 +898,9 @@
          (try
            (spit tmp-dac json-dac)
            (spit tmp-rev rev-json)
-           (let [enriched-att (#'jvm-ln/enrich-artifact-cmd-map "dac-attach" {"cmd" "dac-attach" "dac_file" (.getAbsolutePath tmp-dac)})
+           (let [enriched-att (#'jvm-ln/jvm-enrich-artifact-cmd-map "dac-attach" {"cmd" "dac-attach" "dac_file" (.getAbsolutePath tmp-dac)})
                  res-file-att (hub-dispatch/handle-command st0 enriched-att (:privkey-bytes agent))
-                 enriched-rev (#'jvm-ln/enrich-artifact-cmd-map "dac-revoke" {"cmd" "dac-revoke" "revocation_file" (.getAbsolutePath tmp-rev)})
+                 enriched-rev (#'jvm-ln/jvm-enrich-artifact-cmd-map "dac-revoke" {"cmd" "dac-revoke" "revocation_file" (.getAbsolutePath tmp-rev)})
                  res-file-rev (hub-dispatch/handle-command (:state res-file-att) enriched-rev (:privkey-bytes agent))]
              (is (true? (hub-common/fx-reply res-file-att "ok")) (pr-str (hub-common/fx-reply res-file-att)))
              (is (true? (hub-common/fx-reply res-file-rev "ok")) (pr-str (hub-common/fx-reply res-file-rev)))
@@ -909,10 +909,10 @@
              (.delete tmp-dac)
              (.delete tmp-rev)))
          (is (true? (hub-common/fx-reply res-ok "ok")) (pr-str (hub-common/fx-reply res-ok)))
-         (is (= (:dac-id anchor-dac) (hub-common/fx-reply res-ok "dac_id")))
-         (is (false? (hub-common/fx-reply res-wrong "ok")))
-         (is (= "wrong-dac-schema-use-spend-dac" (hub-common/fx-reply res-wrong "error")))
-         (is (false? (hub-common/fx-reply res-bad "ok")))
+         (is (and (= (:dac-id anchor-dac) (hub-common/fx-reply res-ok "dac_id"))
+                  (false? (hub-common/fx-reply res-wrong "ok"))
+                  (= "wrong-dac-schema-use-spend-dac" (hub-common/fx-reply res-wrong "error"))
+                  (false? (hub-common/fx-reply res-bad "ok"))))
          (is (true? (hub-common/fx-reply res-rev-ok "ok")) (pr-str (hub-common/fx-reply res-rev-ok)))
          (is (nil? (:dac (:state res-rev-ok))))))))
 
@@ -930,10 +930,10 @@
       (is (true? (hub-common/fx-reply r-iss "ok")))
       (is (= "local-only" (hub-common/fx-reply r-iss "mode")))
       ;; Axiom M1: bare spend-dac-issue defaults to default-faucet-allowed-ops (never unrestricted nil)
-      (is (seq (hub-common/fx-reply r-iss "allowed_ops")))
-      (is (empty? (hub-common/fx-envelopes r-iss)))
-      (is (true? (hub-common/fx-reply r-rev "ok")))
-      (is (= "local-only" (hub-common/fx-reply r-rev "mode")))
+      (is (and (seq (hub-common/fx-reply r-iss "allowed_ops"))
+               (empty? (hub-common/fx-envelopes r-iss))
+               (true? (hub-common/fx-reply r-rev "ok"))
+               (= "local-only" (hub-common/fx-reply r-rev "mode"))))
       (is (empty? (hub-common/fx-envelopes r-rev)))))
 
   (testing "with --vault-id, exec-spend-dac-{issue,spend,revoke} emit signed consensus envelopes accepted by vault.cljc"
@@ -1005,19 +1005,19 @@
           "post-revocation spend must fail closed")
 
       ;; Lumen H1 + H2 + H3: valid-network-event?, sm/handle-event, cross-epoch closing-ep != cur-ep, and [:bootstrap :network-uri]
-      (is (true? (core-mesh/valid-network-event? iss-inner)))
-      (is (true? (core-mesh/valid-network-event? spd-inner)))
-      (is (true? (core-mesh/valid-network-event? rev-inner)))
+      (is (and (true? (core-mesh/valid-network-event? iss-inner))
+               (true? (core-mesh/valid-network-event? spd-inner))
+               (true? (core-mesh/valid-network-event? rev-inner))))
       (let [sm0 (assoc v-st0 :epoch 14) ;; closing/validator epoch 14 != client cur-ep 10/12 (within <=5 skew, Lumen H2+M1!)
             sm1 (:state (sm/handle-event sm0 iss-inner))
             sm2 (:state (sm/handle-event sm1 spd-inner))
             ;; Lumen M1: backdated spend past DAC expiry (validator at epoch 60, spend signed at epoch 12) MUST fail closed!
             sm-backdated (:state (sm/handle-event (assoc sm1 :epoch 60) spd-inner))
             sm3 (:state (sm/handle-event sm2 rev-inner))]
-        (is (some? (get-in sm1 [:vault-spend-dacs "vdac-1"])))
-        (is (< (:balance (cell-shadow/get-vault sm2 vid)) 100000))
-        (is (= 100000 (:balance (cell-shadow/get-vault sm-backdated vid))))
-        (is (pos? (get-in sm-backdated [:diagnostics :vault-dac-expired-at-admission] 0)))
+        (is (and (some? (get-in sm1 [:vault-spend-dacs "vdac-1"]))
+                 (< (:balance (cell-shadow/get-vault sm2 vid)) 100000)
+                 (= 100000 (:balance (cell-shadow/get-vault sm-backdated vid)))
+                 (pos? (get-in sm-backdated [:diagnostics :vault-dac-expired-at-admission] 0))))
         (is (true? (get-in sm3 [:vault-spend-dacs "vdac-1" :revoked?]))))
       ;; Lumen H3 + L1 + L2: [:bootstrap :network-uri] fallback + auto-incrementing default nonce avoids receipt-id collisions
       (let [st-bs (assoc st-holder :network-uri nil :bootstrap {:network-uri "devnet.bitecho.org"})
@@ -1036,10 +1036,10 @@
           dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
                                          {:dac-id "dac-n4-1" :holder (:pubkey-hex holder) :cap 1000 :issued-epoch 1 :expiry-epoch 100})]
       ;; Omitting opts / current-epoch / trusted-dac-anchors MUST fail closed
-      (is (false? (rpc/valid-rpc-voucher? dac)))
-      (is (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50})))
-      (is (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{}})))
-      (is (false? (rpc/valid-rpc-voucher? dac {:trusted-dac-anchors #{(:pubkey-hex issuer)}})))
+      (is (and (false? (rpc/valid-rpc-voucher? dac))
+               (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50}))
+               (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{}}))
+               (false? (rpc/valid-rpc-voucher? dac {:trusted-dac-anchors #{(:pubkey-hex issuer)}}))))
       ;; Providing both valid epoch and trusted anchor succeeds
       (is (true? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{(:pubkey-hex issuer)}})))))
 
@@ -1072,9 +1072,9 @@
           r1 (rpc/enforce-rpc-voucher-policy :http req-ok opts)
           r-replay (rpc/enforce-rpc-voucher-policy :http req-ok opts)
           r-wrong-op (rpc/enforce-rpc-voucher-policy :http req-wrong-op opts)]
-      (is (true? (:ok? r1)))
-      (is (false? (:ok? r-replay)))
-      (is (= :voucher-replay (:error r-replay)))
+      (is (and (true? (:ok? r1))
+               (false? (:ok? r-replay))
+               (= :voucher-replay (:error r-replay))))
       (is (false? (:ok? r-wrong-op))))))
 
 (defspec ^{:doc "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"}
@@ -1140,11 +1140,11 @@
                               (:event %))
                            envs)]
       (is (true? (get res "ok")) (pr-str res))
-      (is (= "consensus-vault" (get res "mode")))
-      (is (= "submitted" (get res "status")))
-      (is (some? create-env))
-      (is (= "v-gate3" (:vault-id create-env)))
-      (is (map? st1))
+      (is (and (= "consensus-vault" (get res "mode"))
+               (= "submitted" (get res "status"))
+               (some? create-env)
+               (= "v-gate3" (:vault-id create-env))
+               (map? st1)))
       ;; Feed into sm/handle-event (non-consensus mode) -> vault created & payer debited
       (let [sm0 {:epoch 100
                  :network-uri "devnet.bitecho.org"
@@ -1155,9 +1155,9 @@
             sm1 (:state (sm/handle-event sm0 create-env))
             ;; Bounded epoch skew check: created-epoch 100 rejected at validator epoch 120
             sm-skew (:state (sm/handle-event (assoc sm0 :epoch 120) create-env))]
-        (is (= 10000 (:balance (cell-shadow/get-vault sm1 "v-gate3"))))
-        (is (= 40000 (get-in sm1 [:ledger (:pubkey-hex owner) :balance])))
-        (is (nil? (cell-shadow/get-vault sm-skew "v-gate3")))
+        (is (and (= 10000 (:balance (cell-shadow/get-vault sm1 "v-gate3")))
+                 (= 40000 (get-in sm1 [:ledger (:pubkey-hex owner) :balance]))
+                 (nil? (cell-shadow/get-vault sm-skew "v-gate3"))))
         (is (pos? (long (or (get-in sm-skew [:diagnostics :vault-create-epoch-skew-rejected]) 0))))))))
 
 (deftest bip038-gate3-snapshot-sync-vault-spend-dacs-test
@@ -1202,9 +1202,9 @@
       (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
       (is (false? (:ok? v-tampered)))
       (is (true? (:ok? q-res)) (pr-str q-res))
-      (is (= 1 (count (get list-res "vault_spend_dacs"))))
-      (is (= "vdac-sync-1" (get-in list-res ["vault_spend_dacs" 0 "dac_id"])))
-      (is (false? (get-in list-res ["vault_spend_dacs" 0 "revoked"])))
+      (is (and (= 1 (count (get list-res "vault_spend_dacs")))
+               (= "vdac-sync-1" (get-in list-res ["vault_spend_dacs" 0 "dac_id"]))
+               (false? (get-in list-res ["vault_spend_dacs" 0 "revoked"]))))
       ;; Revocation on validator propagates to holder on next snapshot
       (let [rev-st (-> val-st
                        (assoc-in [:vault-spend-dacs "vdac-sync-1" :revoked?] true)
@@ -1539,13 +1539,13 @@
                                (vault/spend-via-vault-dac
                                 st-cut2 {:dac-id "dac-cut" :receiver (:pubkey-hex recip) :amount 100
                                          :epoch 10 :nonce "cut-n1" :signature s-sig2}))]
-           (is (false? (:ok? r-lock-fail)))
-           (is (seq (:effects r-lock-fail)))
-           (is (= 100000 (get-in (:state r-lock-fail) [:ledger (:pubkey-hex owner) :balance])))
-           (is (true? (:ok? (vault/verify-8-bucket-conservation (:state r-lock-fail)))))
-           (is (false? (:ok? r-relock-fail)))
-           (is (seq (:effects r-relock-fail)))
-           (is (nil? (get-in (:state r-relock-fail) [:ledger (:pubkey-hex recip) :balance])))
+           (is (and (false? (:ok? r-lock-fail))
+                    (seq (:effects r-lock-fail))
+                    (= 100000 (get-in (:state r-lock-fail) [:ledger (:pubkey-hex owner) :balance]))
+                    (true? (:ok? (vault/verify-8-bucket-conservation (:state r-lock-fail))))
+                    (false? (:ok? r-relock-fail))
+                    (seq (:effects r-relock-fail))
+                    (nil? (get-in (:state r-relock-fail) [:ledger (:pubkey-hex recip) :balance]))))
            (is (true? (:ok? (vault/verify-8-bucket-conservation (:state r-relock-fail))))))))))
 
 ;; Graduated from test/bitecho/bip058_w3_faucet_split_and_genesis_test.cljc (Wave 9B)
@@ -1621,41 +1621,41 @@
 
 (deftest bip058-faucet-constants-and-defaults-test
   (testing "Normative BIP-058 §5/§8 faucet constants and init-faucet-state defaults"
-    (is (= 10000 faucet/bip058-faucet-min-claim-ech))
-    (is (= 25000 faucet/bip058-faucet-default-claim-ech))
-    (is (= 50000 faucet/bip058-faucet-max-claim-ech))
-    (is (= 2500000 faucet/bip058-faucet-default-daily-cap-ech))
-    (is (= 24 faucet/bip058-faucet-default-epochs-per-day))
+    (is (and (= 10000 faucet/bip058-faucet-min-claim-ech)
+             (= 25000 faucet/bip058-faucet-default-claim-ech)
+             (= 50000 faucet/bip058-faucet-max-claim-ech)
+             (= 2500000 faucet/bip058-faucet-default-daily-cap-ech)
+             (= 24 faucet/bip058-faucet-default-epochs-per-day)))
     (let [st (faucet/init-faucet-state)]
-      (is (= 25000 (:drip-amount-ech st)))
-      (is (= 2500000 (:daily-drip-cap-ech st)))
-      (is (= 2500000 (:daily-spend-dac-cap-ech st)))
-      (is (= 24 (:epochs-per-day st)))
-      (is (= 0 (:total-issued-ech st)))
-      (is (= {} (:daily-dripped st)))
+      (is (and (= 25000 (:drip-amount-ech st))
+               (= 2500000 (:daily-drip-cap-ech st))
+               (= 2500000 (:daily-spend-dac-cap-ech st))
+               (= 24 (:epochs-per-day st))
+               (= 0 (:total-issued-ech st))
+               (= {} (:daily-dripped st))))
       (is (= {} (:daily-spend-dac-issued st))))
     (let [custom (faucet/init-faucet-state {:drip-amount-ech 40000
                                             :daily-drip-cap-ech 1000000
                                             :daily-spend-dac-cap-ech 500000
                                             :epochs-per-day 12})]
-      (is (= 40000 (:drip-amount-ech custom)))
-      (is (= 1000000 (:daily-drip-cap-ech custom)))
-      (is (= 500000 (:daily-spend-dac-cap-ech custom)))
+      (is (and (= 40000 (:drip-amount-ech custom))
+               (= 1000000 (:daily-drip-cap-ech custom))
+               (= 500000 (:daily-spend-dac-cap-ech custom))))
       (is (= 12 (:epochs-per-day custom))))))
 
 (deftest bip058-faucet-exact-rollover-boundary-vectors-test
   (testing "Prism seq 125: Exact deterministic day-bucket rollover boundaries (epoch mode & ms fallback)"
     ;; Epoch mode (24 epochs/day):
-    (is (= 0 (faucet/compute-faucet-day-bucket 0 0 24)))
-    (is (= 0 (faucet/compute-faucet-day-bucket 23 999999999 24)))
-    (is (= 1 (faucet/compute-faucet-day-bucket 24 0 24)))
-    (is (= 1 (faucet/compute-faucet-day-bucket 47 0 24)))
-    (is (= 2 (faucet/compute-faucet-day-bucket 48 0 24)))
+    (is (and (= 0 (faucet/compute-faucet-day-bucket 0 0 24))
+             (= 0 (faucet/compute-faucet-day-bucket 23 999999999 24))
+             (= 1 (faucet/compute-faucet-day-bucket 24 0 24))
+             (= 1 (faucet/compute-faucet-day-bucket 47 0 24))
+             (= 2 (faucet/compute-faucet-day-bucket 48 0 24))))
     ;; Fallback now-ms mode (86,400,000 ms/day when epoch is nil):
-    (is (= 0 (faucet/compute-faucet-day-bucket nil 0 24)))
-    (is (= 0 (faucet/compute-faucet-day-bucket nil 86399999 24)))
-    (is (= 1 (faucet/compute-faucet-day-bucket nil 86400000 24)))
-    (is (= 1 (faucet/compute-faucet-day-bucket nil 172799999 24)))
+    (is (and (= 0 (faucet/compute-faucet-day-bucket nil 0 24))
+             (= 0 (faucet/compute-faucet-day-bucket nil 86399999 24))
+             (= 1 (faucet/compute-faucet-day-bucket nil 86400000 24))
+             (= 1 (faucet/compute-faucet-day-bucket nil 172799999 24))))
     (is (= 2 (faucet/compute-faucet-day-bucket nil 172800000 24))))
 
   (testing "Liquid drip (direct & blinded): daily cap enforces fail-closed at epoch 23 and resets at exact epoch 24"
@@ -1676,19 +1676,19 @@
           r3 (valid-direct-claim! (:state r2) "e23-3" 12000 23)
           ;; Day 1 (exact boundary epoch 24): daily counter resets cleanly -> claim 4 succeeds!
           r4 (valid-direct-claim! (:state r3) "e24-1" 13000 24)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (= 50000 (get-in r2 [:state :daily-dripped 0])))
-      (is (= 50000 (get-in r2 [:state :total-issued-ech])))
-      (is (false? (:ok? r3)))
-      (is (= :faucet-daily-cap-exceeded (:error r3)))
-      (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (= 50000 (get-in r2 [:state :daily-dripped 0]))
+               (= 50000 (get-in r2 [:state :total-issued-ech]))
+               (false? (:ok? r3))
+               (= :faucet-daily-cap-exceeded (:error r3))
+               (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded]))))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
-      (is (= 50000 (get-in r3 [:state :total-issued-ech])))
-      (is (true? (:ok? r4)))
-      (is (= 25000 (get-in r4 [:state :daily-dripped 1])))
+      (is (and (= 50000 (get-in r3 [:state :total-issued-ech]))
+               (true? (:ok? r4))
+               (= 25000 (get-in r4 [:state :daily-dripped 1]))))
       (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
 
   (testing "Liquid drip fallback now-ms rollover boundary (epoch absent): rejects at 86399999ms, resets at 86400000ms"
@@ -1705,12 +1705,12 @@
           r2 (valid-direct-claim! (:state r1) "ms-2" 86399899 nil)
           ;; Exact Day 1 boundary at 86,399,900 + 100 = 86,400,000 -> accepted!
           r3 (valid-direct-claim! (:state r2) "ms-3" 86399900 nil)]
-      (is (true? (:ok? r1)))
-      (is (= 25000 (get-in r1 [:state :daily-dripped 0])))
-      (is (false? (:ok? r2)))
-      (is (= :faucet-daily-cap-exceeded (:error r2)))
-      (is (true? (:ok? r3)))
-      (is (= 25000 (get-in r3 [:state :daily-dripped 1])))
+      (is (and (true? (:ok? r1))
+               (= 25000 (get-in r1 [:state :daily-dripped 0]))
+               (false? (:ok? r2))
+               (= :faucet-daily-cap-exceeded (:error r2))
+               (true? (:ok? r3))
+               (= 25000 (get-in r3 [:state :daily-dripped 1]))))
       (is (= 50000 (get-in r3 [:state :total-issued-ech])))))
 
   (testing "Spend-DAC faucet claim: enforces daily cap at epoch 23, resets at epoch 24, tracks total-issued-ech"
@@ -1729,19 +1729,19 @@
           r2 (valid-spend-dac-claim! (:state r1) "sd-2" 11000 23 25000)
           r3 (valid-spend-dac-claim! (:state r2) "sd-3" 12000 23 25000)
           r4 (valid-spend-dac-claim! (:state r3) "sd-4" 13000 24 25000)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (= 50000 (get-in r2 [:state :daily-spend-dac-issued 0])))
-      (is (= 50000 (get-in r2 [:state :total-issued-ech])))
-      (is (false? (:ok? r3)))
-      (is (= :faucet-daily-cap-exceeded (:error r3)))
-      (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (= 50000 (get-in r2 [:state :daily-spend-dac-issued 0]))
+               (= 50000 (get-in r2 [:state :total-issued-ech]))
+               (false? (:ok? r3))
+               (= :faucet-daily-cap-exceeded (:error r3))
+               (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded]))))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
-      (is (= 50000 (get-in r3 [:state :total-issued-ech])))
-      (is (true? (:ok? r4)))
-      (is (= 25000 (get-in r4 [:state :daily-spend-dac-issued 1])))
+      (is (and (= 50000 (get-in r3 [:state :total-issued-ech]))
+               (true? (:ok? r4))
+               (= 25000 (get-in r4 [:state :daily-spend-dac-issued 1]))))
       (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
 
   (testing "Enforcing BIP-058 [10k..50k] bounds fail-closed on liquid and Spend-DAC claims"
@@ -1770,15 +1770,15 @@
           rsd-low (valid-spend-dac-claim! st-sd "bsd-low" 10000 1 9999)
           rsd-high (valid-spend-dac-claim! st-sd "bsd-high" 11000 1 50001)
           rsd-ok (valid-spend-dac-claim! (:state rsd-high) "bsd-ok" 12000 1 25000)]
-      (is (false? (:ok? rl)))
-      (is (= :faucet-bip058-claim-out-of-bounds (:error rl)))
-      (is (= 1 (get-in rl [:state :diagnostics :faucet-bip058-claim-out-of-bounds])))
-      (is (false? (:ok? rh)))
-      (is (= :faucet-bip058-claim-out-of-bounds (:error rh)))
-      (is (false? (:ok? rsd-low)))
-      (is (= :faucet-bip058-claim-out-of-bounds (:error rsd-low)))
-      (is (false? (:ok? rsd-high)))
-      (is (= :faucet-bip058-claim-out-of-bounds (:error rsd-high)))
+      (is (and (false? (:ok? rl))
+               (= :faucet-bip058-claim-out-of-bounds (:error rl))
+               (= 1 (get-in rl [:state :diagnostics :faucet-bip058-claim-out-of-bounds]))
+               (false? (:ok? rh))
+               (= :faucet-bip058-claim-out-of-bounds (:error rh))
+               (false? (:ok? rsd-low))
+               (= :faucet-bip058-claim-out-of-bounds (:error rsd-low))
+               (false? (:ok? rsd-high))
+               (= :faucet-bip058-claim-out-of-bounds (:error rsd-high))))
       (is (true? (:ok? rsd-ok))))))
 
 (defspec ^{:doc "BIP-058 §5: validate-bip058-faucet-policy accepts iff claim in [10k..50k], daily-cap >= claim, and epochs-per-day >= 1; failures emit :diagnose."}

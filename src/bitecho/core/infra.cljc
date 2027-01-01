@@ -24,8 +24,7 @@
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets])))
 
-(def ^:private inc0 (fnil inc 0))
-(defn- norm-lower-str [x] (when (and (some? x) (not (str/blank? (str x)))) (str/lower-case (str/trim (str x)))))
+(defn- norm-lower-str [x] (when (and (some? x) (not (str/blank? (str x)))) (schema/lower-trim (str x))))
 
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
@@ -50,10 +49,10 @@
   [state diag]
   (let [reason (or (:reason diag) (:error diag) :unknown)]
     (-> state
-        (update-in [:diagnostics-counts reason] inc0)
+        (update-in [:diagnostics-counts reason] schema/inc0)
         (update :diagnostics (fn [ds]
                                (if (map? ds)
-                                 (update-in ds [reason :count] inc0)
+                                 (update-in ds [reason :count] schema/inc0)
                                  (vec (take-last 64 (conj (vec ds) diag)))))))))
 
 (defn purge-stale-snapshot-signers
@@ -104,7 +103,7 @@
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
             st' (-> st
-                    (update :ignored-stale inc0)
+                    (update :ignored-stale schema/inc0)
                     (record-shell-diagnostic diag))]
         [st' [diag]])
 
@@ -161,7 +160,7 @@
                           :generation cur-gen}
                    (:detail event) (assoc :detail (:detail event)))
             st' (-> st
-                    (update :dropped inc0)
+                    (update :dropped schema/inc0)
                     (record-shell-diagnostic diag))]
         [st' [diag]])
 
@@ -260,7 +259,7 @@
   [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids hosted-subnets publish-policy]}]
   (let [sid (or subnet-id "bitecho.org/infra")
         hosted (into #{(str sid)} (map str (or hosted-subnets default-hosted-subnets)))
-        norm-k #(str/lower-case (str/trim (str %)))
+        norm-k #(schema/lower-trim (str %))
         anchors (into #{} (map norm-k) trust-anchors)
         cold-pk (when (schema/non-blank-str? cold-pubkey) (norm-k cold-pubkey))
         dom-pk (when (schema/non-blank-str? domain-pubkey) (norm-k domain-pubkey))
@@ -322,7 +321,7 @@
                       :subnet/replication {:replication/pointers :leader-election
                                            :replication/blobs :eager-push}}
                (seq denied-cids)
-               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))
+               (assoc :subnet/denied-cids (set (map #(schema/lower-trim (str %)) denied-cids))))
         pol (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))]
     (if (map? publish-policy)
       (apply-publish-policy-hook pol publish-policy)
@@ -595,7 +594,7 @@
       (or (nil? cur) (str/blank? (str cur)))
       (assoc hdrs existing-key "Accept-Encoding")
 
-      (some #(= "accept-encoding" (str/lower-case (str/trim %)))
+      (some #(= "accept-encoding" (schema/lower-trim %))
             (str/split (str cur) #","))
       hdrs
 
@@ -793,7 +792,7 @@
   [{:keys [method path metering-mode replicated? peer-auth-verified? public-blob-cids
            public-web-pointer-target? authenticated-keybox-target? allow-unauthenticated-blob-get?]}]
   (let [mode (if (or (= metering-mode :enforce) (= metering-mode "enforce")) :enforce :shadow)
-        m-str (str/upper-case (if (keyword? method) (name method) (str (or method ""))))]
+        m-str (str/upper-case (if (keyword? method) (name method) (str method)))]
     (cond
       (not= mode :enforce)
       {:admitted? true :mode :shadow}
@@ -914,72 +913,68 @@
 ;; 5. Artifact Pointer & Blob Normalization
 ;; =============================================================================
 
-(defn- mget
-  [m & ks]
-  (some #(get m %) ks))
-
 (defn normalize-artifact-proof
   "Normalizes an artifact pointer proof map (EDN or JSON keys)."
   [proof]
   (if-not (map? proof)
     {:proof/type :self}
-    (let [raw-type (or (mget proof :proof/type "proof/type" :type "type") :self)
+    (let [raw-type (or (schema/kget proof :proof/type "proof/type" :type "type") :self)
           ptype (if (keyword? raw-type) raw-type (keyword (str/replace (str/trim (str raw-type)) #"^:+" "")))
-          sigs (mget proof :signatures "signatures")
-          agent-pk (mget proof :agent-pubkey "agent_pubkey" "agent-pubkey")
-          pop-sig (mget proof :pop-sig "pop_sig" "pop-sig")
-          c-sub (mget proof :child-subnet "child-subnet" "child_subnet" :proof/child-subnet "proof/child-subnet")
-          m-root (mget proof :merkle-root "merkle-root" "merkle_root" :proof/merkle-root "proof/merkle-root")
-          c-ep (mget proof :child-epoch "child-epoch" "child_epoch" :proof/child-epoch "proof/child-epoch")
+          sigs (schema/kget proof :signatures "signatures")
+          agent-pk (schema/kget proof :agent-pubkey "agent_pubkey" "agent-pubkey")
+          pop-sig (schema/kget proof :pop-sig "pop_sig" "pop-sig")
+          c-sub (schema/kget proof :child-subnet "child-subnet" "child_subnet" :proof/child-subnet "proof/child-subnet")
+          m-root (schema/kget proof :merkle-root "merkle-root" "merkle_root" :proof/merkle-root "proof/merkle-root")
+          c-ep (schema/kget proof :child-epoch "child-epoch" "child_epoch" :proof/child-epoch "proof/child-epoch")
           has-prev? (some #(contains? proof %) [:prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"])
-          dac (mget proof :dac "dac")]
+          dac (schema/kget proof :dac "dac")]
       (cond-> {:proof/type ptype}
-        sigs (assoc :signatures (into {} (map (fn [[k v]] [(str/lower-case (str/trim (if (keyword? k) (name k) (str k)))) (str/lower-case (str/trim (str v)))])) sigs))
-        agent-pk (assoc :agent-pubkey (str/lower-case (str/trim (str agent-pk))))
-        pop-sig (assoc :pop-sig (str/lower-case (str/trim (str pop-sig))))
+        sigs (assoc :signatures (into {} (map (fn [[k v]] [(str/lower-case (str/trim (if (keyword? k) (name k) (str k)))) (schema/lower-trim (str v))])) sigs))
+        agent-pk (assoc :agent-pubkey (schema/lower-trim (str agent-pk)))
+        pop-sig (assoc :pop-sig (schema/lower-trim (str pop-sig)))
         c-sub (assoc :child-subnet (str c-sub))
         m-root (assoc :merkle-root (str m-root))
         (or (some? c-ep) (some #(contains? proof %) ["child-epoch" "child_epoch" "proof/child-epoch"]))
         (assoc :child-epoch (schema/parse-long-safe c-ep 0))
-        has-prev? (assoc :prev-anchor-cid (mget proof :prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"))
+        has-prev? (assoc :prev-anchor-cid (schema/kget proof :prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"))
         dac (assoc :dac dac)))))
 
 (defn normalize-artifact-pointer
   "Normalizes an EDN or JSON artifact pointer map into canonical `:pointer/*` keys."
   [raw-p]
-  (let [p (or (when (map? raw-p) (let [inner (mget raw-p :pointer "pointer")] (when (map? inner) inner))) raw-p)]
+  (let [p (or (when (map? raw-p) (let [inner (schema/kget raw-p :pointer "pointer")] (when (map? inner) inner))) raw-p)]
     (when (map? p)
-      (let [auth (mget p :pointer/authority "pointer/authority" :authority "authority" :pointer/authority-pubkey "authority_pubkey")
-            sub (or (mget p :pointer/subnet "pointer/subnet" :subnet "subnet" :subnet-id "subnet_id") "bitecho.org/infra")
-            path (mget p :pointer/path "pointer/path" :path "path")
-            seq-num (schema/parse-long-safe (or (mget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
-            term-raw (mget p :pointer/leader-term "pointer/leader-term" :leader-term "leader_term" "leader-term")
-            exp-raw (mget p :pointer/expires "pointer/expires" :expires "expires")
-            exp-ep-raw (mget p :pointer/expires-epoch "pointer/expires-epoch" :expires-epoch "expires_epoch" "expires-epoch")
-            issued-ep-raw (mget p :pointer/issued-epoch "pointer/issued-epoch" :issued-epoch "issued_epoch" "issued-epoch")
-            ts-raw (mget p :pointer/timestamp "pointer/timestamp" :timestamp "timestamp")
-            target (norm-lower-str (mget p :pointer/target "pointer/target" :target "target" :cid "cid"))
-            sig (mget p :pointer/sig "pointer/sig" :sig "sig" :pointer/signature "signature")
-            proof (normalize-artifact-proof (mget p :pointer/proof "pointer/proof" :proof "proof"))
-            mode-raw (mget p :pointer/mode "pointer/mode" :mode "mode")
+      (let [auth (schema/kget p :pointer/authority "pointer/authority" :authority "authority" :pointer/authority-pubkey "authority_pubkey")
+            sub (or (schema/kget p :pointer/subnet "pointer/subnet" :subnet "subnet" :subnet-id "subnet_id") "bitecho.org/infra")
+            path (schema/kget p :pointer/path "pointer/path" :path "path")
+            seq-num (schema/parse-long-safe (or (schema/kget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
+            term-raw (schema/kget p :pointer/leader-term "pointer/leader-term" :leader-term "leader_term" "leader-term")
+            exp-raw (schema/kget p :pointer/expires "pointer/expires" :expires "expires")
+            exp-ep-raw (schema/kget p :pointer/expires-epoch "pointer/expires-epoch" :expires-epoch "expires_epoch" "expires-epoch")
+            issued-ep-raw (schema/kget p :pointer/issued-epoch "pointer/issued-epoch" :issued-epoch "issued_epoch" "issued-epoch")
+            ts-raw (schema/kget p :pointer/timestamp "pointer/timestamp" :timestamp "timestamp")
+            target (norm-lower-str (schema/kget p :pointer/target "pointer/target" :target "target" :cid "cid"))
+            sig (schema/kget p :pointer/sig "pointer/sig" :sig "sig" :pointer/signature "signature")
+            proof (normalize-artifact-proof (schema/kget p :pointer/proof "pointer/proof" :proof "proof"))
+            mode-raw (schema/kget p :pointer/mode "pointer/mode" :mode "mode")
             mode (when (some? mode-raw) (keyword (str/lower-case (str/trim (if (keyword? mode-raw) (name mode-raw) (str mode-raw))))))
-            prev-cid (norm-lower-str (mget p :pointer/prev-cid "pointer/prev-cid" :prev-cid "prev-cid"))
-            anchor-cid (norm-lower-str (mget p :pointer/anchor-cid "pointer/anchor-cid" :anchor-cid "anchor-cid"))
-            depth-raw (mget p :pointer/chain-depth "pointer/chain-depth" :chain-depth "chain-depth")
-            sig-alg-raw (mget p :pointer/sig-alg "pointer/sig-alg" :sig-alg "sig_alg" "sig-alg")
+            prev-cid (norm-lower-str (schema/kget p :pointer/prev-cid "pointer/prev-cid" :prev-cid "prev-cid"))
+            anchor-cid (norm-lower-str (schema/kget p :pointer/anchor-cid "pointer/anchor-cid" :anchor-cid "anchor-cid"))
+            depth-raw (schema/kget p :pointer/chain-depth "pointer/chain-depth" :chain-depth "chain-depth")
+            sig-alg-raw (schema/kget p :pointer/sig-alg "pointer/sig-alg" :sig-alg "sig_alg" "sig-alg")
             sig-alg (when (some? sig-alg-raw)
                       (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw) (name sig-alg-raw) (str/replace (str sig-alg-raw) #"^:+" ""))))]
                         (when-not (str/blank? s) (keyword s))))
-            dsa-pk (norm-lower-str (mget p :pointer/mldsa65-pk "pointer/mldsa65-pk" :mldsa65-pk "mldsa65_pk" "mldsa65-pk"))
-            dsa-sig (norm-lower-str (mget p :pointer/mldsa65-sig "pointer/mldsa65-sig" :mldsa65-sig "mldsa65_sig" "mldsa65-sig"))
-            dsa-pk-sig (norm-lower-str (mget p :pointer/mldsa65-pk-sig "pointer/mldsa65-pk-sig" :mldsa65-pk-sig "mldsa65_pk_sig" "mldsa65-pk-sig"))]
-        (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
+            dsa-pk (norm-lower-str (schema/kget p :pointer/mldsa65-pk "pointer/mldsa65-pk" :mldsa65-pk "mldsa65_pk" "mldsa65-pk"))
+            dsa-sig (norm-lower-str (schema/kget p :pointer/mldsa65-sig "pointer/mldsa65-sig" :mldsa65-sig "mldsa65_sig" "mldsa65-sig"))
+            dsa-pk-sig (norm-lower-str (schema/kget p :pointer/mldsa65-pk-sig "pointer/mldsa65-pk-sig" :mldsa65-pk-sig "mldsa65_pk_sig" "mldsa65-pk-sig"))]
+        (cond-> {:pointer/authority (when auth (schema/lower-trim (str auth)))
                  :pointer/subnet (str sub)
                  :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
                  :pointer/seq (long seq-num)
                  :pointer/target target
                  :pointer/proof proof
-                 :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
+                 :pointer/sig (when sig (schema/lower-trim (str sig)))}
           (some? term-raw) (assoc :pointer/leader-term (schema/parse-long-safe term-raw 1))
           (some? exp-raw) (assoc :pointer/expires (schema/parse-long-safe exp-raw 0))
           (some? exp-ep-raw) (assoc :pointer/expires-epoch (schema/parse-long-safe exp-ep-raw 0))
@@ -1002,7 +997,7 @@
    `:cert`, `:acme-key-auth`, `:dac`)."
   [ptr]
   (let [target (:pointer/target ptr)
-        path (str (or (:pointer/path ptr) ""))
+        path (str (:pointer/path ptr))
         ptype (get-in ptr [:pointer/proof :proof/type])]
     (boolean
      (and (some? target)
@@ -1016,7 +1011,7 @@
   "Normalizes an EDN/JSON/raw artifact blob map and verifies optional declared CID."
   [raw-b]
   (let [b (if (and (map? raw-b) (or (map? (:blob raw-b)) (map? (get raw-b "blob"))))
-            (or (:blob raw-b) (get raw-b "blob"))
+            (schema/kget raw-b :blob "blob")
             raw-b)]
     (when (map? b)
       (let [media (str (or (:blob/media-type b) (get b "blob/media-type")
@@ -1041,8 +1036,8 @@
             declared-cid (or (:blob/cid b) (get b "blob/cid") (:cid b) (get b "cid"))]
         (when blob
           (if (and (string? declared-cid) (not (str/blank? declared-cid))
-                   (not= (str/lower-case (str/trim declared-cid)) (:blob/cid blob)))
-            {:ok? false :error :blob-cid-mismatch :expected (str/lower-case (str/trim declared-cid)) :actual (:blob/cid blob)}
+                   (not= (schema/lower-trim declared-cid) (:blob/cid blob)))
+            {:ok? false :error :blob-cid-mismatch :expected (schema/lower-trim declared-cid) :actual (:blob/cid blob)}
             {:ok? true :blob blob}))))))
 
 ;; =============================================================================
@@ -1073,7 +1068,7 @@
                    (or (true? (:ok parsed-body))
                        (true? (get parsed-body "ok"))))
         raw-cid (when (map? parsed-body)
-                  (or (:cid parsed-body) (get parsed-body "cid")))
+                  (schema/kget parsed-body :cid "cid"))
         norm-returned (when (string? raw-cid) (schema/normalize-cid raw-cid))]
     (cond
       (some? transport-error)
@@ -1090,7 +1085,7 @@
                                 (= status 408)
                                 (= status 429)
                                 (and (integer? status) (>= status 500))))
-       :detail (or (when (map? parsed-body) (or (:error parsed-body) (get parsed-body "error")))
+       :detail (or (when (map? parsed-body) (schema/kget parsed-body :error "error"))
                    (when (integer? status) (str "http-" status))
                    "missing-http-status")}
 
@@ -1099,7 +1094,7 @@
        :error :invalid-response-body
        :status status
        :retryable? false
-       :detail (or (when (map? parsed-body) (or (:error parsed-body) (get parsed-body "error")))
+       :detail (or (when (map? parsed-body) (schema/kget parsed-body :error "error"))
                    "missing-ok-true")}
 
       (and norm-expected (not= norm-expected norm-returned))
@@ -1153,11 +1148,11 @@
    Coerces missing/negative values safely to `0` (BIP-018-SOAK-F1)."
   [raw]
   (let [clamp-nonneg (fn [v] (if (number? v) (max 0 (long v)) 0))
-        rss (clamp-nonneg (or (:rss-bytes raw) (:rss raw) (get raw "rss")))
-        heap-used (clamp-nonneg (or (:heap-used-bytes raw) (:heapUsed raw) (get raw "heapUsed")))
-        heap-total (clamp-nonneg (or (:heap-total-bytes raw) (:heapTotal raw) (get raw "heapTotal")))
-        external (clamp-nonneg (or (:external-bytes raw) (:external raw) (get raw "external")))
-        array-buffers (clamp-nonneg (or (:array-buffers-bytes raw) (:arrayBuffers raw) (get raw "arrayBuffers")))
+        rss (clamp-nonneg (schema/kget raw :rss-bytes :rss "rss"))
+        heap-used (clamp-nonneg (schema/kget raw :heap-used-bytes :heapUsed "heapUsed"))
+        heap-total (clamp-nonneg (schema/kget raw :heap-total-bytes :heapTotal "heapTotal"))
+        external (clamp-nonneg (schema/kget raw :external-bytes :external "external"))
+        array-buffers (clamp-nonneg (schema/kget raw :array-buffers-bytes :arrayBuffers "arrayBuffers"))
         off-heap (max 0 (- rss heap-total))]
     {:rss-bytes rss
      :heap-used-bytes heap-used
@@ -1195,13 +1190,13 @@
   ([] (init-offheap-gc-state {}))
   ([opts]
    {:last-gc-ms 0
-    :base-cooldown-ms (long (or (:cooldown-ms opts) default-offheap-gc-cooldown-ms))
-    :effective-cooldown-ms (long (or (:cooldown-ms opts) default-offheap-gc-cooldown-ms))
-    :max-cooldown-ms (long (or (:max-cooldown-ms opts) max-offheap-gc-cooldown-ms))
-    :max-array-buffers-bytes (long (or (:max-array-buffers-bytes opts) default-offheap-gc-max-array-buffers-bytes))
-    :low-water-array-buffers-bytes (long (or (:low-water-array-buffers-bytes opts) default-offheap-gc-low-water-array-buffers-bytes))
-    :max-external-bytes (long (or (:max-external-bytes opts) default-offheap-gc-max-external-bytes))
-    :low-water-external-bytes (long (or (:low-water-external-bytes opts) default-offheap-gc-low-water-external-bytes))
+    :base-cooldown-ms (schema/long0 (:cooldown-ms opts) default-offheap-gc-cooldown-ms)
+    :effective-cooldown-ms (schema/long0 (:cooldown-ms opts) default-offheap-gc-cooldown-ms)
+    :max-cooldown-ms (schema/long0 (:max-cooldown-ms opts) max-offheap-gc-cooldown-ms)
+    :max-array-buffers-bytes (schema/long0 (:max-array-buffers-bytes opts) default-offheap-gc-max-array-buffers-bytes)
+    :low-water-array-buffers-bytes (schema/long0 (:low-water-array-buffers-bytes opts) default-offheap-gc-low-water-array-buffers-bytes)
+    :max-external-bytes (schema/long0 (:max-external-bytes opts) default-offheap-gc-max-external-bytes)
+    :low-water-external-bytes (schema/long0 (:low-water-external-bytes opts) default-offheap-gc-low-water-external-bytes)
     :consecutive-ineffective 0
     :triggered-count 0
     :ineffective-backoff-count 0
@@ -1254,9 +1249,9 @@
                        :effective-cooldown-ms next-cd
                        :last-gc-pause-ms pause
                        :consecutive-ineffective (if ineffective? (inc (long (:consecutive-ineffective st 0))) 0))
-                (update :triggered-count inc0)
+                (update :triggered-count schema/inc0)
                 (cond-> ineffective?
-                  (update :ineffective-backoff-count inc0)))
+                  (update :ineffective-backoff-count schema/inc0)))
         trig-diag {:fx/type :fx/diagnose
                    :reason :offheap-gc-triggered
                    :array-buffers-bytes (:array-buffers-bytes pre-m)
@@ -1321,7 +1316,7 @@
    `:443` passthrough `(client-sock, backend-sock)` pair."
   ([] (init-passthrough-pair nil))
   ([opts]
-   {:generation (long (or (:generation opts) 1))
+   {:generation (schema/long0 (:generation opts) 1)
     :pair-id (:pair-id opts)
     :phase :spliced
     :client-closed? false
@@ -1329,8 +1324,8 @@
     :client-writable-finished? false
     :backend-writable-finished? false
     :drain-timer-active? false
-    :drain-timeout-ms (long (or (:drain-timeout-ms opts) default-passthrough-drain-timeout-ms))
-    :max-drain-ms (long (or (:max-drain-ms opts) max-passthrough-drain-ms))
+    :drain-timeout-ms (schema/long0 (:drain-timeout-ms opts) default-passthrough-drain-timeout-ms)
+    :max-drain-ms (schema/long0 (:max-drain-ms opts) max-passthrough-drain-ms)
     :ignored-stale 0}))
 
 (defn- other-passthrough-side
@@ -1374,7 +1369,7 @@
                   :event-type (:type event)
                   :event-generation ev-gen
                   :current-generation curr-gen}]
-        [(update st :ignored-stale inc0) [diag]])
+        [(update st :ignored-stale schema/inc0) [diag]])
       (let [side (if (= :backend (:side event)) :backend :client)
             peer (other-passthrough-side side)
             side-ck (side-closed-key side)
@@ -1536,11 +1531,11 @@
   "Initializes a pure single-authority bounded per-peer artifact replication queue (Rules 2, 4, 5)."
   ([] (init-peer-replication-queue nil))
   ([opts]
-   {:max-in-flight-per-peer (max 1 (long (or (:max-in-flight-per-peer opts) 1)))
-    :max-queued-per-peer (max 1 (long (or (:max-queued-per-peer opts) 64)))
-    :default-backoff-ms (max 250 (long (or (:default-backoff-ms opts) 2000)))
-    :perm-4xx-backoff-ms (max 1000 (long (or (:perm-4xx-backoff-ms opts) 30000)))
-    :max-backoff-ms (max 5000 (long (or (:max-backoff-ms opts) 60000)))
+   {:max-in-flight-per-peer (max 1 (schema/long0 (:max-in-flight-per-peer opts) 1))
+    :max-queued-per-peer (max 1 (schema/long0 (:max-queued-per-peer opts) 64))
+    :default-backoff-ms (max 250 (schema/long0 (:default-backoff-ms opts) 2000))
+    :perm-4xx-backoff-ms (max 1000 (schema/long0 (:perm-4xx-backoff-ms opts) 30000))
+    :max-backoff-ms (max 5000 (schema/long0 (:max-backoff-ms opts) 60000))
     :next-req-id 1
     :peers {}}))
 
@@ -1631,9 +1626,9 @@
                                  (some? error)))
         prev-errs (schema/long0 (:consecutive-errors ps1))
         next-errs (if (or perm-4xx? transient-fail?) (inc prev-errs) 0)
-        default-b (long (or (:default-backoff-ms q) 2000))
-        perm-b (long (or (:perm-4xx-backoff-ms q) 30000))
-        max-b (long (or (:max-backoff-ms q) 60000))
+        default-b (schema/long0 (:default-backoff-ms q) 2000)
+        perm-b (schema/long0 (:perm-4xx-backoff-ms q) 30000)
+        max-b (schema/long0 (:max-backoff-ms q) 60000)
         backoff-ms (cond
                      perm-4xx?
                      (max perm-b (schema/long0 retry-after-ms))
@@ -1770,8 +1765,8 @@
    waiter coalescing (Lumen 692 M1 / Vector 1891 M1)."
   ([] (init-cold-blob-write-queue nil))
   ([opts]
-   {:max-in-flight (max 1 (long (or (:max-in-flight opts) 2)))
-    :max-pending (max 1 (long (or (:max-pending opts) 64)))
+   {:max-in-flight (max 1 (schema/long0 (:max-in-flight opts) 2))
+    :max-pending (max 1 (schema/long0 (:max-pending opts) 64))
     :in-flight {}
     :pending []
     :pending-cids #{}
@@ -2079,7 +2074,7 @@
    (`X-Bitecho-Pubkey`, `X-Bitecho-Blob-Epoch`, `X-Bitecho-Blob-Sig`)."
   [pubkey-hex epoch sig-bytes]
   (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
+    {"X-Bitecho-Pubkey" (schema/lower-trim (str pubkey-hex))
      "X-Bitecho-Blob-Epoch" (str (long epoch))
      "X-Bitecho-Blob-Sig" sig-hex}))
 
@@ -2124,8 +2119,8 @@
    Missing `epoch-str` (retired v1 wall-clock auth) fails closed with
    `:legacy-wallclock-auth-retired` and a counted `:fx/diagnose` map."
   [{:keys [pubkey sig-hex epoch-str cid server-epoch max-skew-epochs]}]
-  (let [pk (when (string? pubkey) (str/lower-case (str/trim pubkey)))
-        sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
+  (let [pk (when (string? pubkey) (schema/lower-trim pubkey))
+        sig (when (string? sig-hex) (schema/lower-trim sig-hex))
         norm-cid (schema/normalize-cid cid)
         fail (make-http-auth-fail {:fx/type :fx/diagnose :reason :http-blob-auth-failed :cid norm-cid})]
     (cond
@@ -2175,7 +2170,7 @@
   (boolean
    (when (schema/non-blank-str? artifact-path)
      (let [norm-sub (when (schema/non-blank-str? subnet-id)
-                      (str/lower-case (str/trim subnet-id)))
+                      (schema/lower-trim subnet-id))
            clean (sanitize-web-subpath artifact-path)]
        (and (some? clean)
             (or (= norm-sub "bitecho.org/infra")
@@ -2412,10 +2407,10 @@
    (when (and (true? read-auth-ok?)
               (string? admitted-subnet)
               (not (str/blank? admitted-subnet)))
-     (let [norm-sub (str/lower-case (str/trim admitted-subnet))]
+     (let [norm-sub (schema/lower-trim admitted-subnet)]
        (some (fn [{:keys [subnet path]}]
                (and (string? subnet)
-                    (= norm-sub (str/lower-case (str/trim subnet)))
+                    (= norm-sub (schema/lower-trim subnet))
                     (keybox-bundle-artifact-path? path)))
              matching-ptrs)))))
 
@@ -2425,10 +2420,10 @@
   [method path subnet epoch nonce]
   ["bitecho-http-read-auth-v2"
    (str/upper-case (str (or method "GET")))
-   (str (or path ""))
-   (str/lower-case (str/trim (str (or subnet ""))))
+   (str path)
+   (schema/lower-trim (str subnet))
    (long epoch)
-   (str (or nonce ""))])
+   (str nonce)])
 
 (defn http-read-auth-v2-signing-bytes
   "Canonical signing bytes for Wave 10B v2 epoch-bound HTTP `/artifact/v1/*` read requests."
@@ -2440,9 +2435,9 @@
    (`X-Bitecho-Pubkey`, `X-Bitecho-Read-Epoch`, `X-Bitecho-Read-Nonce`, `X-Bitecho-Read-Sig`)."
   [pubkey-hex epoch nonce sig-bytes]
   (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
+    {"X-Bitecho-Pubkey" (schema/lower-trim (str pubkey-hex))
      "X-Bitecho-Read-Epoch" (str (long epoch))
-     "X-Bitecho-Read-Nonce" (str (or nonce ""))
+     "X-Bitecho-Read-Nonce" (str nonce)
      "X-Bitecho-Read-Sig" sig-hex}))
 
 (defn sign-http-read-auth
@@ -2451,7 +2446,7 @@
    Strictly v2 epoch-bound (`X-Bitecho-Read-Epoch`, domain `bitecho-http-read-auth-v2`).
    Returns `{}` when `:epoch` is absent or non-positive (v1 wall-clock auth is retired)."
   [signer pubkey-hex {:keys [method path subnet epoch nonce]}]
-  (let [n (str (or nonce ""))
+  (let [n (str nonce)
         ep (positive-bounded-epoch epoch)]
     (if ep
       (let [payload (http-read-auth-v2-signing-payload method path subnet ep n)
@@ -2469,9 +2464,9 @@
    `:legacy-wallclock-auth-retired` and a counted `:fx/diagnose` map."
   [{:keys [pubkey sig-hex epoch-str nonce method path subnet server-epoch max-skew-epochs]}]
   (let [pk (schema/normalize-ed25519-pubkey-hex pubkey)
-        sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
+        sig (when (string? sig-hex) (schema/lower-trim sig-hex))
         n (when (and (some? nonce) (not (str/blank? (str nonce)))) (str/trim (str nonce)))
-        fail (make-http-auth-fail {:fx/type :fx/diagnose :reason :http-read-auth-failed :path (str (or path "")) :subnet (str (or subnet ""))})]
+        fail (make-http-auth-fail {:fx/type :fx/diagnose :reason :http-read-auth-failed :path (str path) :subnet (str subnet)})]
     (cond
       (nil? pk) (fail :missing-read-pubkey)
       (or (nil? sig) (str/blank? sig)) (fail :missing-read-signature)
@@ -2535,7 +2530,7 @@
   [state diag-key]
   (if (map? state)
     (let [diags (if (map? (:diagnostics state)) (:diagnostics state) {})]
-      (assoc state :diagnostics (update diags diag-key inc0)))
+      (assoc state :diagnostics (update diags diag-key schema/inc0)))
     state))
 
 (defn self-storage-path-owner?
@@ -2613,8 +2608,8 @@
               :else
               (let [diag {:fx/type :fx/diagnose
                           :reason :subnet-read-denied
-                          :subnet (str (or subnet-id ""))
-                          :path (str (or artifact-path ""))
+                          :subnet (str subnet-id)
+                          :path (str artifact-path)
                           :cid norm-cid
                           :reader reader-pubkey
                           :auth-error read-auth-error}]
@@ -2663,12 +2658,12 @@
                                                       relay-st subnet nil nil current-epoch))))
                                   ptrs))
         norm-req-sub (when (schema/non-blank-str? requested-subnet)
-                       (str/lower-case (str/trim requested-subnet)))
+                       (schema/lower-trim requested-subnet))
         candidate-subnets (if (seq ptrs)
                             (let [ptr-subs (into #{}
                                                  (keep (fn [{:keys [subnet]}]
                                                          (when (schema/non-blank-str? subnet)
-                                                           (str/lower-case (str/trim subnet)))))
+                                                           (schema/lower-trim subnet))))
                                                  ptrs)]
                               (if norm-req-sub
                                 (if (contains? ptr-subs norm-req-sub)
@@ -2676,7 +2671,7 @@
                                   #{})
                                 ptr-subs))
                             (let [dsub (or (when (schema/non-blank-str? default-subnet)
-                                             (str/lower-case (str/trim default-subnet)))
+                                             (schema/lower-trim default-subnet))
                                            "bitecho.org/infra")]
                               #{dsub}))]
     (cond
@@ -2694,7 +2689,7 @@
                              (and (true? read-auth-ok?)
                                   (some (fn [{:keys [subnet path pointer]}]
                                           (let [s (when (schema/non-blank-str? subnet)
-                                                    (str/lower-case (str/trim subnet)))]
+                                                    (schema/lower-trim subnet))]
                                             (and s
                                                  (contains? candidate-subnets s)
                                                  (self-storage-path-owner? path reader-pubkey rotation-registry pointer))))
@@ -2765,8 +2760,8 @@
    (plan-idle-agent-reap agent-conns now-ms nil))
   ([agent-conns now-ms opts]
    (let [now (schema/long0 now-ms)
-         anon-max (max 1 (long (or (:anon-idle-ms opts) default-anon-agent-idle-ms)))
-         auth-max (max 1 (long (or (:auth-idle-ms opts) default-auth-agent-idle-ms)))
+         anon-max (max 1 (schema/long0 (:anon-idle-ms opts) default-anon-agent-idle-ms))
+         auth-max (max 1 (schema/long0 (:auth-idle-ms opts) default-auth-agent-idle-ms))
          entries (for [[k c] (or agent-conns {})
                        :when (and (map? c)
                                   (not= :down (:phase c))
@@ -2838,7 +2833,7 @@
         pub (or (:pubkey-hex peer-id) (:default-sender rt))]
     (when (and priv (schema/non-blank-str? pub))
       {:auth-priv priv
-       :auth-pub (str/lower-case (str/trim pub))})))
+       :auth-pub (schema/lower-trim pub)})))
 
 (defn hydrate-infra-subnet-instance
   "Pure Sans-IO helper shared by `start-infra-node!` across full-node shells.
@@ -2870,9 +2865,8 @@
         sid (or (:subnet/id default-pol) "bitecho.org/infra")
         persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
                             (get-in snap [:pointers [sid "subnet/policy"]]))
-        persisted-floor (long (or (when (and snap (= sid (:subnet-id snap)))
-                                    (:policy-seq-floor snap))
-                                  0))
+        persisted-floor (schema/long0 (when (and snap (= sid (:subnet-id snap)))
+                                        (:policy-seq-floor snap)))
         policy-boot (wave-c/evaluate-policy-boot
                      {:infra-enabled? (boolean (:strict-policy-boot? config))
                       :persisted-policy persisted-pol-ptr

@@ -137,12 +137,12 @@
             res-7 (relay/submit-envelope (:state res-bob) {:envelope wire-7
                                                            :from-validator? true
                                                            :now-ms (+ t0 62000)})]
-        (is (every? :ok? results))
-        (is (false? (:ok? res-6)))
-        (is (= :welcome-rate-limited (:error res-6)))
-        (is (= 1 (get-in (:state res-6) [:diagnostics :welcome-rate-limited])))
-        (is (some #(= :welcome-rate-limited (:reason %)) (:effects res-6)))
-        (is (true? (:ok? res-bob)))
+        (is (and (every? :ok? results)
+                 (false? (:ok? res-6))
+                 (= :welcome-rate-limited (:error res-6))
+                 (= 1 (get-in (:state res-6) [:diagnostics :welcome-rate-limited]))
+                 (some #(= :welcome-rate-limited (:reason %)) (:effects res-6))
+                 (true? (:ok? res-bob))))
         (is (true? (:ok? res-7)))))
 
     (testing "Authority :muted-pubkeys blocks sender regardless of 88-hex SPKI vs 64-hex raw encoding"
@@ -151,9 +151,9 @@
             res (relay/submit-envelope st-muted {:envelope wire
                                                  :from-validator? true
                                                  :now-ms t0})]
-        (is (false? (:ok? res)))
-        (is (= :welcome-sender-muted (:error res)))
-        (is (= 1 (get-in (:state res) [:diagnostics :welcome-sender-muted])))
+        (is (and (false? (:ok? res))
+                 (= :welcome-sender-muted (:error res))
+                 (= 1 (get-in (:state res) [:diagnostics :welcome-sender-muted]))))
         (is (some #(= :welcome-sender-muted (:reason %)) (:effects res)))))
 
     (testing "Missing, non-positive, or backward-skewed :now-ms never crashes or wedges rate limiter"

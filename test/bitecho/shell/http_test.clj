@@ -66,9 +66,9 @@
                         (.build))
                 resp (.send client req (HttpResponse$BodyHandlers/ofString))
                 body (json/read-str (.body resp))]
-            (is (= 403 (.statusCode resp)))
-            (is (false? (get body "ok")))
-            (is (= "unauthorized-replication" (get body "error")))
+            (is (and (= 403 (.statusCode resp))
+                     (false? (get body "ok"))
+                     (= "unauthorized-replication" (get body "error"))))
             (is (= 1 (get-in @relay-atom [:diagnostics :unauthorized-replication])))))
 
         (testing "2. Spoofed X-Bitecho-Relay-Replicated on /relay/v1/send with bogus auth returns 403 and counts diagnostic"
@@ -81,9 +81,9 @@
                         (.build))
                 resp (.send client req (HttpResponse$BodyHandlers/ofString))
                 body (json/read-str (.body resp))]
-            (is (= 403 (.statusCode resp)))
-            (is (false? (get body "ok")))
-            (is (= "unauthorized-replication" (get body "error")))
+            (is (and (= 403 (.statusCode resp))
+                     (false? (get body "ok"))
+                     (= "unauthorized-replication" (get body "error"))))
             (is (= 2 (get-in @relay-atom [:diagnostics :unauthorized-replication])))))
 
         (testing "3. Legitimate intra-ring replication with valid HMAC on /relay/v1/send succeeds with 200"
@@ -218,14 +218,14 @@
                                (HttpResponse$BodyHandlers/ofString))
                   r-chat (.send client (-> (HttpRequest/newBuilder (URI/create (str base-url "/app/chat.js"))) (.GET) (.build))
                                 (HttpResponse$BodyHandlers/ofString))]
-              (is (= 200 (.statusCode r-idx)))
-              (is (= idx-html (.body r-idx)))
-              (is (= "same-origin" (.orElse (.firstValue (.headers r-idx) "Cross-Origin-Opener-Policy") nil)))
-              (is (= "credentialless" (.orElse (.firstValue (.headers r-idx) "Cross-Origin-Embedder-Policy") nil)))
-              (is (= "no-cache" (.orElse (.firstValue (.headers r-idx) "Cache-Control") nil)))
-              (is (= "hive-http-test" (.orElse (.firstValue (.headers r-idx) "X-Bitecho-Release-Profile") nil)))
-              (is (= rcid (.orElse (.firstValue (.headers r-idx) "X-Bitecho-Release-Cid") nil)))
-              (is (= 200 (.statusCode r-chat)))
+              (is (and (= 200 (.statusCode r-idx))
+                       (= idx-html (.body r-idx))
+                       (= "same-origin" (.orElse (.firstValue (.headers r-idx) "Cross-Origin-Opener-Policy") nil))
+                       (= "credentialless" (.orElse (.firstValue (.headers r-idx) "Cross-Origin-Embedder-Policy") nil))
+                       (= "no-cache" (.orElse (.firstValue (.headers r-idx) "Cache-Control") nil))
+                       (= "hive-http-test" (.orElse (.firstValue (.headers r-idx) "X-Bitecho-Release-Profile") nil))
+                       (= rcid (.orElse (.firstValue (.headers r-idx) "X-Bitecho-Release-Cid") nil))
+                       (= 200 (.statusCode r-chat))))
               (is (= chat-js (.body r-chat)))))))
       (finally
         ((:stop-fn srv))

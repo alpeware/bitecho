@@ -446,7 +446,7 @@
             (fsync-dir-best-effort! identity-dir)
             (when (fn? on-keystore-saved!) (on-keystore-saved!))
             (let [receipt {:bundle-cid (when (string? bundle-cid)
-                                         (str/lower-case (str/trim bundle-cid)))
+                                         (schema/lower-trim bundle-cid))
                            :settled-epoch (schema/long0 settled-epoch)
                            :key-epoch (:key-epoch store-res)
                            :subnet-id (:subnet-id store-res)}]

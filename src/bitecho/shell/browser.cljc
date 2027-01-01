@@ -52,7 +52,6 @@
 ;; =============================================================================
 
 (declare decode-browser-wire-bounded)
-(def ^:private inc0 (fnil inc 0))
 
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
@@ -135,7 +134,7 @@
 
 (defn- bump-conn-diag
   [conn k]
-  (update conn :diagnostics #(update (or % {}) k inc0)))
+  (update conn :diagnostics #(update (or % {}) k schema/inc0)))
 
 (defn- close-transport-effect
   [transport channel cause]
@@ -232,7 +231,7 @@
         :dial-failed
         (let [err (or (:error event) "dial-failed")]
           [(-> conn (assoc :phase :closed :channel nil :transport nil)
-               (update :diagnostics #(-> % (assoc :phase :closed :last-error err) (update :dial-failures inc0)))
+               (update :diagnostics #(-> % (assoc :phase :closed :last-error err) (update :dial-failures schema/inc0)))
                (rec-diag :dial-failed :closed err nil))
            (with-close (close-transport-effect (:transport conn) (:channel conn) err)
              (diag-fx :dial-failed {:error err}))])
@@ -248,7 +247,7 @@
         (let [cause (or (:cause event) "closed")
               next-gen (if (and (some? event-gen) (> (long event-gen) (long curr-gen))) (long event-gen) (long curr-gen))]
           [(-> conn (assoc :phase :closed :generation next-gen :channel nil :transport nil)
-               (update :diagnostics #(-> % (assoc :phase :closed :generation next-gen :last-error cause) (update :close-count inc0)))
+               (update :diagnostics #(-> % (assoc :phase :closed :generation next-gen :last-error cause) (update :close-count schema/inc0)))
                (rec-diag :closed :closed cause {:generation next-gen}))
            [(cond-> {:type :close-transport :transport (:transport conn) :cause cause}
               (some? (:channel conn)) (assoc :channel (:channel conn)))
@@ -328,7 +327,7 @@
    :visibility-state (or (:visibility-state opts) "visible")
    :event-seq 0
    :recent-events []
-   :max-events (max 1 (long (or (:max-events opts) max-diagnostic-events)))})
+   :max-events (max 1 (schema/long0 (:max-events opts) max-diagnostic-events))})
 
 (defn transition-mesh-peer
   "Pure single-authority multi-peer reducer:
@@ -671,7 +670,7 @@
         sustain-ms (scl (:sustained-open-ms st0) default-redial-sustained-open-ms 1000 max-safe-redial-long)
         dial-to-ms (when (some? (:dial-timeout-ms st0)) (scl (:dial-timeout-ms st0) default-redial-dial-timeout-ms 1000 max-safe-redial-long))
         cur-tgen (scl (:timer-generation st0) 1 1 max-safe-redial-long)
-        bump #(update %1 :diagnostics (fn [d] (update (or d {}) %2 inc0)))
+        bump #(update %1 :diagnostics (fn [d] (update (or d {}) %2 schema/inc0)))
         dfx #(sanitize-redial-diag-map (merge {:fx/type :fx/diagnose :kind %1} %2))
         mk-peer #(hash-map :peer-id %1 :status %2 :generation 0 :attempts 0 :backoff-ms base-bo
                            :next-retry-ms 0 :cooldown-until-ms 0 :opened-at-ms nil :dial-started-at-ms nil)
@@ -1221,12 +1220,12 @@
   ([reason detail] (record-browser-cache-diagnostic! reason nil detail))
   ([reason state-atom _detail]
    (when (keyword? reason)
-     (swap! *browser-cache-diagnostics* update reason inc0)
+     (swap! *browser-cache-diagnostics* update reason schema/inc0)
      (when state-atom
        (swap! state-atom
               (fn [st]
                 (if (contains? st :light-state)
-                  (update-in st [:light-state :diagnostics reason] inc0)
+                  (update-in st [:light-state :diagnostics reason] schema/inc0)
                   (fx/record-diag st reason))))))))
 
 #?(:cljs
@@ -1600,7 +1599,7 @@
                             :event-gen (:generation event)
                             :reason "dial-conn-already-closed"}
                       effs (cond-> [diag] stale-close (conj stale-close))]
-                  [(update-in st [:light-state :diagnostics :ignored-stale] inc0)
+                  [(update-in st [:light-state :diagnostics :ignored-stale] schema/inc0)
                    effs])
 
                 :else
@@ -1746,7 +1745,7 @@
         now-ms #(#?(:cljs .now :clj System/currentTimeMillis) #?@(:cljs [js/Date]))
         on-diagnose (:on-diagnose opts)
         exec-eff! (fn [eff]
-                    (case (or (:fx/type eff) (:type eff))
+                    (case (schema/kget eff :fx/type :type)
                       :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
                       (:fx/diagnose :diagnose) (when on-diagnose (on-diagnose eff))
                       nil))
@@ -2008,7 +2007,7 @@
   "Initializes single-authority generation-tagged browser auto-sync state (BIP-021 §2.5.2, Rule 4)."
   ([] (init-auto-sync-state nil))
   ([opts]
-   {:generation (long (or (:generation opts) 1))
+   {:generation (schema/long0 (:generation opts) 1)
     :visibility (keyword (or (:visibility opts) :visible))
     :auto-sync-in-flight? false
     :last-error nil
@@ -2192,7 +2191,7 @@
                  :p2p-dial p2p-dial :envelopes (hub-common/fx-envelopes res) :stdout (hub-common/fx-stdout-events res)
                  :cache-effects (or cache-effects []) :effects (hub-common/fx-extras res)}))))))
 
-(defn- parse-semver-tuple
+(defn- browser-semver-tuple
   [v]
   (when (schema/non-blank-str? v)
     (when-let [parts (seq (str/split (first (str/split (str/replace (str/trim v) #"^v" "") #"[-+]")) #"\."))]
@@ -2217,15 +2216,15 @@
          remote-cid (when (map? remote-version-or-config)
                       (schema/kget remote-version-or-config :browser-target-cid :target-cid))
          local-cid (when (map? st) (:local-bundle-cid st))
-         local-tuple (or (parse-semver-tuple (str local-version)) [0 0 0])
-         remote-tuple (or (parse-semver-tuple (str remote-ver)) local-tuple)
+         local-tuple (or (browser-semver-tuple (str local-version)) [0 0 0])
+         remote-tuple (or (browser-semver-tuple (str remote-ver)) local-tuple)
          ver-stale? (neg? (compare local-tuple remote-tuple))
          cid-stale? (boolean (and (string? remote-cid)
                                   (not (str/blank? remote-cid))
                                   (string? local-cid)
                                   (not (str/blank? local-cid))
-                                  (not= (str/lower-case (str/trim local-cid))
-                                        (str/lower-case (str/trim remote-cid)))))
+                                  (not= (schema/lower-trim local-cid)
+                                        (schema/lower-trim remote-cid))))
          stale? (or ver-stale? cid-stale?)]
      (if-not stale?
        {:ok? true
@@ -2349,7 +2348,7 @@
        :reason :webrtc-primary-active
        :next-state (-> st
                        (assoc :last-webrtc-open? true)
-                       (update :paused-ticks inc0))
+                       (update :paused-ticks schema/inc0))
        :diagnose nil}
 
       webrtc-open?
@@ -2498,7 +2497,7 @@
             cause-str (normalize-statusz-cause (:cause diag))
             target (:target-peer-id diag)]
         (-> diags
-            (update reason inc0)
+            (update reason schema/inc0)
             (assoc :last_statusz_fallback
                    {:cause cause-str
                     :target_peer_id (when (some? target) (str target))})))
@@ -2746,7 +2745,7 @@
         :else [(assoc-in st0 [:peers pid] (assoc prev :last-rx-ms now-ms :unacked-count 0 :unacked-since-ms nil)) []])
 
       :p2p-ice-state
-      (let [ice-s (str/lower-case (str (or (:state event) "")))]
+      (let [ice-s (str/lower-case (str (:state event)))]
         (cond
           (p2p-stale-event? prev ev-gen) (stale-drop prev)
           (nil? prev) [st0 []]
@@ -2763,8 +2762,8 @@
           :else [st0 []]))
 
       :tick
-      (let [stall-ms (long (or (:stall-timeout-ms event) default-p2p-stall-timeout-ms))
-            grace-ms (long (or (:ice-grace-ms event) default-p2p-ice-disconnect-grace-ms))]
+      (let [stall-ms (schema/long0 (:stall-timeout-ms event) default-p2p-stall-timeout-ms)
+            grace-ms (schema/long0 (:ice-grace-ms event) default-p2p-ice-disconnect-grace-ms)]
         (reduce-kv
          (fn [[acc-st acc-effs] pk p]
            (if-not (= :open (:phase p))
@@ -2909,7 +2908,7 @@
                   :reason :invalid-nickname
                   :nickname (str raw-nick)}}
       (let [norm-nick (hub-identity/normalize-directory-path parsed-nick)
-            norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
+            norm-dom (schema/lower-trim (or parsed-dom "bitecho.org"))
             path (str "/directory/v1/" norm-dom "/" norm-nick)
             explicit-base (some-> (schema/kget cmd-map "base_url" "baseUrl" :base-url "relay_url" "relay-url" :relay-url)
                                   str str/trim not-empty)
@@ -2939,7 +2938,7 @@
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)
         norm-nick (when (hub-identity/valid-directory-path? parsed-nick)
                     (hub-identity/normalize-directory-path parsed-nick))
-        norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
+        norm-dom (schema/lower-trim (or parsed-dom "bitecho.org"))
         mk (fn [ok? st resp effs]
              (assoc (hub-common/fx-res st {:reply resp :extra effs})
                     :ok? ok?))]
@@ -3012,7 +3011,7 @@
        {:ok? true :bound? false :live live-mldsa65}
 
        :else
-       (let [exp-raw (str/lower-case (str/trim expected-principal-id))]
+       (let [exp-raw (schema/lower-trim expected-principal-id)]
          (if-not (str/starts-with? exp-raw "echp1")
            (let [v0-chk (principal/normalize-id exp-raw {:allow-v0? true})]
              (if (and (:ok? v0-chk) (= :v0 (:version v0-chk)))
@@ -3087,7 +3086,7 @@
          :diagnose (:diagnose chk)
          :node (-> node
                    (dissoc :live-mldsa65)
-                   (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] inc0)
+                   (update-in [:light-state :diagnostics :live-mldsa65-principal-divergence] schema/inc0)
                    (assoc-in [:light-state :last-live-mldsa65-error] (name (:error chk))))}))))
 
 ;; =============================================================================
@@ -3209,7 +3208,7 @@
                  :signer-sk sk-bytes
                  :principal-id (or (:principal-id chk) (:principal-id live) exp-pid)}
           (schema/non-blank-str? (:mldsa65-pk-sig live))
-          (assoc :mldsa65-pk-sig (str/lower-case (str/trim (:mldsa65-pk-sig live)))))))))
+          (assoc :mldsa65-pk-sig (schema/lower-trim (:mldsa65-pk-sig live))))))))
 
 (defn build-browser-env2-opts
   "Builds canonical Envelope v2 wrap opts for browser outbound paths.
@@ -3226,15 +3225,15 @@
 (defn bump-browser-env2-counter
   "Increments a counted Envelope v2 diagnostic counter in `[:light-state :diagnostics]`."
   [node counter-k]
-  (update-in node [:light-state :diagnostics counter-k] inc0))
+  (update-in node [:light-state :diagnostics counter-k] schema/inc0))
 
 (defn- browser-identity-aliases
   [id alias-reg]
   (when (schema/non-blank-str? id)
-    (let [norm (str/lower-case (str/trim id))
+    (let [norm (schema/lower-trim id)
           r (or (get-in alias-reg [:aliases norm])
                 (when (map? alias-reg) (principal/resolve-authoritative-id alias-reg norm)))
-          root (when (schema/non-blank-str? r) (str/lower-case (str/trim r)))
+          root (when (schema/non-blank-str? r) (schema/lower-trim r))
           ids (if root [norm root] [norm])]
       (into (set ids) (mapcat #(principal/identity-alias-set % alias-reg) ids)))))
 
@@ -3257,7 +3256,7 @@
                 (map? sess)
                 (= "open" (:state sess))
                 (string? (:peer sess))
-                (= sender-pk (str/lower-case (str/trim (:peer sess))))
+                (= sender-pk (schema/lower-trim (:peer sess)))
                 (contains? #{:offered :offer-received :connecting :open :closed nil}
                            (get-in sess [:p2p :phase])))))
 
@@ -3458,7 +3457,7 @@
 (defn browser-artifact-base-url
   "Normalizes a browser relay URL to its artifact/storage root origin."
   [relay-url]
-  (-> (if (str/blank? (str (or relay-url "")))
+  (-> (if (str/blank? (str relay-url))
         "https://bitecho.org"
         (str/trim (str relay-url)))
       (str/replace #"/relay/v1/?$" "")
@@ -3497,8 +3496,8 @@
      :pointer {:pointer/subnet (or (schema/kget matched "subnet" :subnet) sub-id)
                :pointer/path (schema/kget matched "path" :path)
                :pointer/authority (schema/kget matched "authority" :authority)
-               :pointer/seq (long (or (schema/kget matched "seq" :seq) 1))
-               :pointer/leader-term (long (or (schema/kget matched "leader_term" :leader_term) 1))
+               :pointer/seq (schema/long0 (schema/kget matched "seq" :seq) 1)
+               :pointer/leader-term (schema/long0 (schema/kget matched "leader_term" :leader_term) 1)
                :pointer/target cid
                :pointer/proof {:proof/type :self}
                :pointer/sig (schema/kget matched "sig" :sig)}}))
@@ -3603,11 +3602,11 @@
                   (when (and (map? p)
                              (= (:path parsed) (:pointer/path p))
                              (= (str/lower-case (:authority parsed))
-                                (str/lower-case (str (or (:pointer/authority p) ""))))
+                                (str/lower-case (str (:pointer/authority p))))
                              (true? (:ok? (verify-ptr-fn p))))
                     {:authority (:pointer/authority p)
                      :path (:pointer/path p)
-                     :target-cid (str/lower-case (str (or (:pointer/target p) "")))
+                     :target-cid (str/lower-case (str (:pointer/target p)))
                      :sig-ok? true}))
                 all-ptrs))
         live-exact (some #(when (= norm-cid (:target-cid %)) %) live-matches)]
@@ -3756,7 +3755,7 @@
                        (when (map? eff-signer0) (:mldsa65-pk-sig eff-signer0))
                        (when (map? node) (get-in node [:live-mldsa65 :mldsa65-pk-sig])))
         eff-signer (if (and (map? eff-signer0) (schema/non-blank-str? eff-pk-sig))
-                     (assoc eff-signer0 :mldsa65-pk-sig (str/lower-case (str/trim eff-pk-sig)))
+                     (assoc eff-signer0 :mldsa65-pk-sig (schema/lower-trim eff-pk-sig))
                      eff-signer0)]
     (cond-> (merge {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
                    (into {} (keep #(when (contains? policy %) [% (boolean (get policy %))])
@@ -3797,7 +3796,7 @@
                  :relay-url (:relay-url node)
                  :user-disconnected? user-disconnected?})
         src (if has-mesh-peers? mesh-summary diag)
-        g0 #(or (get src %) 0)
+        g0 #(get src % 0)
         eff-gen (schema/long0 (if has-mesh-peers? (:generation mesh-summary) (:generation conn)))
         eff-last-err (:last-error src)
         eff-dropped (g0 :dropped)
@@ -4131,7 +4130,7 @@
 (defn parse-chunked-artifact-opts
   "Pure parser & validator for `get-chunked-artifact-v11` manifest CID and options."
   [manifest-cid opts-clj default-mirrors]
-  (let [raw-cid (str/lower-case (str/trim (str (or manifest-cid ""))))
+  (let [raw-cid (schema/lower-trim (str manifest-cid))
         mirrors (vec (or (schema/kget opts-clj :relay-urls "relayUrls" "relay_urls" :mirrors "mirrors" :base-urls "baseUrls") default-mirrors))
         concurrency (long (or (schema/kget opts-clj :concurrency "concurrency") chunk-const/default-fetch-concurrency))
         max-bytes (schema/kget opts-clj :max-bytes "maxBytes")

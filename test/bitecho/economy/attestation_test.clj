@@ -37,10 +37,10 @@
         roles [{:message-id "msg-10" :role :delivery}]
         transcript (attestation/create-transcript 1 pub-a pub-b roles [(:private kp-a) (:private kp-b)])]
     (testing "Creates a valid mutually signed transcript"
-      (is (some? (:sig-a transcript)))
-      (is (some? (:sig-b transcript)))
-      (is (true? (attestation/verify-transcript transcript)))
-      (is (true? (attestation/mutually-signed? transcript)))
+      (is (and (some? (:sig-a transcript))
+               (some? (:sig-b transcript))
+               (true? (attestation/verify-transcript transcript))
+               (true? (attestation/mutually-signed? transcript))))
       (is (false? (attestation/half-signed? transcript))))
 
     (testing "Fails verification when digest is tampered"
@@ -61,26 +61,26 @@
         roles [{:message-id "msg-20" :role :ready}]
         half-transcript (attestation/create-transcript 1 pub-a pub-b roles (:private kp-a))]
     (testing "Creates a valid half-signed fallback transcript"
-      (is (some? (:sig-a half-transcript)))
-      (is (nil? (:sig-b half-transcript)))
-      (is (true? (attestation/verify-transcript half-transcript)))
-      (is (true? (attestation/half-signed? half-transcript)))
+      (is (and (some? (:sig-a half-transcript))
+               (nil? (:sig-b half-transcript))
+               (true? (attestation/verify-transcript half-transcript))
+               (true? (attestation/half-signed? half-transcript))))
       (is (false? (attestation/mutually-signed? half-transcript))))
 
     (testing "Co-signing a half-signed transcript makes it mutually signed"
       (let [cosigned (attestation/cosign-transcript half-transcript (:private kp-b))]
-        (is (some? (:sig-b cosigned)))
-        (is (true? (attestation/verify-transcript cosigned)))
-        (is (true? (attestation/mutually-signed? cosigned)))
+        (is (and (some? (:sig-b cosigned))
+                 (true? (attestation/verify-transcript cosigned))
+                 (true? (attestation/mutually-signed? cosigned))))
         (is (false? (attestation/half-signed? cosigned)))))))
 
 (deftest calculate-node-weight-test
   (testing "Calculates node weight using w_i = participation_i * min(4.0, stake_i / S_min) with continuous linear scaling"
     (is (= 50.0 (attestation/calculate-node-weight 100 500 1000))
         "Continuous linear scaling: stake = 500, S_min = 1000, ratio = 0.5")
-    (is (= 100.0 (attestation/calculate-node-weight 100 1000 1000)))
-    (is (= 200.0 (attestation/calculate-node-weight 100 2000 1000)))
-    (is (= 400.0 (attestation/calculate-node-weight 100 4000 1000)))
+    (is (and (= 100.0 (attestation/calculate-node-weight 100 1000 1000))
+             (= 200.0 (attestation/calculate-node-weight 100 2000 1000))
+             (= 400.0 (attestation/calculate-node-weight 100 4000 1000))))
     (is (= 400.0 (attestation/calculate-node-weight 100 8000 1000))
         "Caps stake multiplier at 4.0"))
 
@@ -96,10 +96,10 @@
         "At 4x default S_min multiplier is 4.0"))
 
   (testing "Zero and boundary inputs return 0.0 without division by zero errors"
-    (is (= 0.0 (attestation/calculate-node-weight 0 5000 1000)))
-    (is (= 0.0 (attestation/calculate-node-weight 100 0 1000)))
-    (is (= 0.0 (attestation/calculate-node-weight 100 5000 0)))
-    (is (= 0.0 (attestation/calculate-node-weight 100 5000 -100)))
+    (is (and (= 0.0 (attestation/calculate-node-weight 0 5000 1000))
+             (= 0.0 (attestation/calculate-node-weight 100 0 1000))
+             (= 0.0 (attestation/calculate-node-weight 100 5000 0))
+             (= 0.0 (attestation/calculate-node-weight 100 5000 -100))))
     (is (= 0.0 (attestation/calculate-node-weight -10 5000 1000)))))
 
 (defspec ^{:doc "Property: compute-exchange-digest is deterministic and bilaterally symmetric"}
@@ -257,10 +257,10 @@
         frozen-ids ["msg-b" "msg-a" "msg-c"]
         signed-log (attestation/sign-frozen-log epoch pub-hex frozen-ids priv)]
     (testing "Produces a map with normalized peer, sorted frozen-ids, and hex signature"
-      (is (= epoch (:epoch signed-log)))
-      (is (= pub-hex (:peer signed-log)))
-      (is (= ["msg-a" "msg-b" "msg-c"] (:frozen-ids signed-log)))
-      (is (string? (:signature signed-log)))
+      (is (and (= epoch (:epoch signed-log))
+               (= pub-hex (:peer signed-log))
+               (= ["msg-a" "msg-b" "msg-c"] (:frozen-ids signed-log))
+               (string? (:signature signed-log))))
       (is (re-matches #"^[0-9a-fA-F]+$" (:signature signed-log))))
 
     (testing "Valid signed frozen log passes verify-frozen-log"
@@ -285,9 +285,9 @@
         (is (false? (attestation/verify-frozen-log (assoc signed-log :signature corrupted-sig))))))
 
     (testing "Rejects malformed inputs gracefully"
-      (is (false? (attestation/verify-frozen-log nil)))
-      (is (false? (attestation/verify-frozen-log {})))
-      (is (false? (attestation/verify-frozen-log (dissoc signed-log :signature))))
+      (is (and (false? (attestation/verify-frozen-log nil))
+               (false? (attestation/verify-frozen-log {}))
+               (false? (attestation/verify-frozen-log (dissoc signed-log :signature)))))
       (is (false? (attestation/verify-frozen-log (assoc signed-log :epoch "not-an-int")))))))
 
 (defspec ^{:doc "Property: Cryptographic frozen log signatures strictly verify and fail on any tampering"}

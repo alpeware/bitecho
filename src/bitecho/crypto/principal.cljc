@@ -60,8 +60,6 @@
 ;; 2. Portable Byte Utilities (Zero External IO)
 ;; =============================================================================
 
-(def ^:private concat-bytes #(apply fressian/concat-bytes %))
-
 (defn- bytes-prefix=?
   [bs prefix]
   (let [plen (fressian/count-bytes prefix)]
@@ -221,7 +219,7 @@
                                  (bit-and (unsigned-bit-shift-right n 8) 0xFF)
                                  (bit-and n 0xFF)])]
               {:ok? true
-               :bytes (concat-bytes (cons hdr sorted-list))
+               :bytes (apply fressian/concat-bytes (cons hdr sorted-list))
                :sorted-member-pids (mapv #(:principal-id (bech32m/principal->bech32m %)) sorted-list)})))))))
 
 (defn derive-principal-id
@@ -248,7 +246,7 @@
                          (cond
                            (not (:ok? ed)) ed
                            (not (:ok? dsa)) dsa
-                           :else {:ok? true :bytes (concat-bytes [(:bytes ed) (:bytes dsa)])})))
+                           :else {:ok? true :bytes (apply fressian/concat-bytes [(:bytes ed) (:bytes dsa)])})))
 
                      :multisig-mldsa65
                      (if-not (map? pk-or-desc)
@@ -256,7 +254,7 @@
                        (encode-multisig-canonical-bytes pk-or-desc)))]
          (if-not (:ok? canon)
            canon
-           (let [digest (sha256-fn (concat-bytes [pid-domain-bytes (u8-bytes [tag]) (:bytes canon)]))
+           (let [digest (sha256-fn (apply fressian/concat-bytes [pid-domain-bytes (u8-bytes [tag]) (:bytes canon)]))
                  enc (bech32m/principal->bech32m digest)]
              (if-not (:ok? enc)
                enc
@@ -358,8 +356,8 @@
 
      :else
      {:ok? true
-      :bytes (concat-bytes [(fressian/utf8->bytes (str context-domain-prefix (name context) "|"))
-                            msg-bytes])})))
+      :bytes (apply fressian/concat-bytes [(fressian/utf8->bytes (str context-domain-prefix (name context) "|"))
+                                           msg-bytes])})))
 
 (defn signing-bytes
   "Canonical P2 domain-separated Fressian encoding of `[domain-tag value]` (2-arity)
@@ -567,7 +565,7 @@
                (case alg
                  :ed25519
                  (let [raw-ed (:bytes (strip-ed25519-spki (:signer-pk proof)))
-                       spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])
+                       spki-ed (apply fressian/concat-bytes [ed25519-spki-prefix-bytes raw-ed])
                        sig-bytes (coerce-sig-bytes (:sig proof))]
                    (if (and sig-bytes
                             (crypto/verify spki-ed eff-msg sig-bytes))
@@ -586,7 +584,7 @@
 
                  :hybrid-ed25519-mldsa65
                  (let [raw-ed (:bytes (strip-ed25519-spki (:ed25519-pk (:signer-pk proof))))
-                       spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])
+                       spki-ed (apply fressian/concat-bytes [ed25519-spki-prefix-bytes raw-ed])
                        raw-dsa (:bytes (strip-mldsa65-spki (:mldsa65-pk (:signer-pk proof))))
                        raw-sig (:sig proof)
                        sig-map (when (map? raw-sig)

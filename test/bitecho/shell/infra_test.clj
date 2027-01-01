@@ -15,14 +15,14 @@
 (deftest test-devnet-6-config-invariants
   (testing "devnet-6-config contains 6 canonical nodes and quorum threshold 4"
     (let [cfg (config/devnet-6-config)]
-      (is (= 6 (:validator-count cfg)))
-      (is (= 4 (:quorum-threshold cfg)))
-      (is (= #{:node1 :node2 :node3 :ns1 :ns2 :ns3} (:nodes cfg)))
-      (is (= 5 (:echo-sample-size cfg)))
-      (is (= 4 (:echo-threshold cfg)))
-      (is (= 5 (:ready-sample-size cfg)))
-      (is (= 2 (:ready-threshold cfg)))
-      (is (= 5 (:delivery-sample-size cfg)))
+      (is (and (= 6 (:validator-count cfg))
+               (= 4 (:quorum-threshold cfg))
+               (= #{:node1 :node2 :node3 :ns1 :ns2 :ns3} (:nodes cfg))
+               (= 5 (:echo-sample-size cfg))
+               (= 4 (:echo-threshold cfg))
+               (= 5 (:ready-sample-size cfg))
+               (= 2 (:ready-threshold cfg))
+               (= 5 (:delivery-sample-size cfg))))
       (is (= 4 (:delivery-threshold cfg))))))
 
 (deftest test-infra-port-calculation
@@ -88,12 +88,12 @@
               status (infra/runtime-status rt)
               diag (first (filter #(= :validator-epoch-regressive (:reason %))
                                   (:diagnostics status)))]
-          (is (false? (:ok? reg-res)))
-          (is (= :validator-epoch-regressive (:error reg-res)))
-          (is (= 55 (:epoch reg-res)))
-          (is (= 1 (get-in status [:diagnostics-counts :validator-epoch-regressive])))
-          (is (some? diag))
-          (is (= 55 (:current diag)))
+          (is (and (false? (:ok? reg-res))
+                   (= :validator-epoch-regressive (:error reg-res))
+                   (= 55 (:epoch reg-res))
+                   (= 1 (get-in status [:diagnostics-counts :validator-epoch-regressive]))
+                   (some? diag)
+                   (= 55 (:current diag))))
           (is (= 10 (:proposed diag))))
 
         (finally
@@ -118,12 +118,12 @@
                                                    :port 5000}}}}}
           stack (main/start-infra-node! cfg)]
       (try
-        (is (some? (:runtime stack)))
-        (is (some? (:validator stack)))
-        (is (= :ns1 (:node-id stack)))
-        (is (= :ns1 (:node-id (:validator stack))))
-        (is (= (:pubkey stack) (:pubkey-hex (:identity (:validator stack)))))
-        (is (fn? (:stop! stack)))
-        (is (fn? (get-in stack [:runtime :epoch-fn])))
+        (is (and (some? (:runtime stack))
+                 (some? (:validator stack))
+                 (= :ns1 (:node-id stack))
+                 (= :ns1 (:node-id (:validator stack)))
+                 (= (:pubkey stack) (:pubkey-hex (:identity (:validator stack))))
+                 (fn? (:stop! stack))
+                 (fn? (get-in stack [:runtime :epoch-fn]))))
         (finally
           ((:stop! stack)))))))

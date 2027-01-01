@@ -629,7 +629,7 @@
                 :cas-dir (:cas-dir opts)
                 :relay-urls relay-urls
                 :subnet-id (:subnet-id opts)
-                :subnet (or (:subnet opts) (:subnet-id opts))
+                :subnet (schema/kget opts :subnet :subnet-id)
                 :path (:path opts)
                 :authority (:authority opts)
                 :cache-dir (:cache-dir opts)

@@ -71,7 +71,7 @@
   ([state cmd-map crypto-mode]
    (exec-register-home-set state cmd-map crypto-mode nil))
   ([state cmd-map crypto-mode opts]
-   (let [p-b (long (or (get cmd-map "price") 0))
+   (let [p-b (long (get cmd-map "price" 0))
          p-b-max (long (or (get cmd-map "price_max") p-b 0))
          explicit-nodes (seq (remove str/blank? (map str (get cmd-map "home_nodes"))))
          known-nodes (keys (get-in state [:bootstrap :nodes]))
@@ -105,8 +105,8 @@
    Recreates the exact base format with optional |<suites-csv> and optional |<dac-id> appended."
   [offer-map]
   (let [og #(some offer-map %)
-        caller (str (or (og [:caller "caller"]) ""))
-        callee (str (or (og [:callee "callee"]) ""))
+        caller (str (og [:caller "caller"]))
+        callee (str (og [:callee "callee"]))
         eph-pub (str (or (og [:caller-ephemeral-pub "caller_ephemeral_pub" "caller-ephemeral-pub"
                               :caller-x25519 "caller_x25519" "caller-x25519"]) ""))
         sid (str (or (og [:session-id "session_id" "session-id"])
@@ -193,12 +193,12 @@
 
 (defn- rdv-header-payload [caller callee offer-hash ep burn topic hn dac-id suites]
   (cond-> {:caller caller :callee callee :offer-hash offer-hash :epoch (long ep)
-           :burn (long burn) :topic (str (or topic "")) :home-node hn :dac-id (or dac-id "")}
+           :burn (long burn) :topic (str topic) :home-node hn :dac-id (or dac-id "")}
     (seq suites) (assoc :crypto-suites (mapv #(if (keyword? %) (name %) (str %)) suites))))
 
 (defn- rdv-ack-payload [caller callee offer-hash x25519 ep ack-sig sel-suite]
   (cond-> {:caller caller :callee callee :offer-hash offer-hash :callee-x25519 x25519
-           :epoch (long ep) :ack-sig (str (or ack-sig ""))}
+           :epoch (long ep) :ack-sig (str ack-sig)}
     (and (string? sel-suite) (not (str/blank? sel-suite))) (assoc :selected-suite sel-suite)))
 
 (defn- rdv-reveal-payload [sid caller callee offer-hash x25519 ep]
@@ -284,7 +284,7 @@
           (let [callee (:pubkey resolved)
                 pname (:petname resolved)
                 burn-amt parsed-burn
-                topic (str (or (some cmd-map ["topic" :topic]) ""))
+                topic (str (some cmd-map ["topic" :topic]))
                 default-home (or (first (keys (get-in state [:bootstrap :nodes]))) :node1)
                 home-node (name (or (some cmd-map ["home_node" "home-node" :home_node :home-node]) default-home))
                 text (some cmd-map ["text" :text])
@@ -814,7 +814,7 @@
                                 :envelopes [gossip-env]
                                 :stdout [event]})))))))))
 
-(defn- effective-session-wire-epoch [state session] (or (:epoch session) (:epoch state) 0))
+(defn- session-wire-epoch [state session] (or (:epoch session) (:epoch state) 0))
 
 (defn- exec-p2p-signal
   [state cmd-map _crypto-mode answer?]
@@ -859,7 +859,7 @@
                 ice-ufrag (str (or (kget "ice_ufrag" "ice-ufrag" :ice-ufrag) (get-in state [:ice-creds :ufrag]) "ufrag"))
                 ice-pwd (str (or (kget "ice_pwd" "ice-pwd" :ice-pwd) (get-in state [:ice-creds :pwd]) "pwd"))
                 fp (str (or (get cmd-map "fingerprint") (:fingerprint cmd-map) (:fingerprint state) ""))
-                epoch (effective-session-wire-epoch state session)
+                epoch (session-wire-epoch state session)
                 now-ms (long (or (kget "now_ms" "now-ms" :now-ms) (:now_ms cmd-map) 0))
                 signal-seq (or (when-let [s (or (kget "signal_seq" "signal-seq" :signal-seq) (:signal_seq cmd-map))] (long s))
                                (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0)) now-ms)))
@@ -1206,7 +1206,7 @@
                     msg-payload {:protocol-version common/current-wire-version :wire-format common/current-wire-format
                                  :subnet-id sub-id :bitecho/type :sealed-message :session-id session-id
                                  :sender (:pubkey state) :recipient (:peer session)
-                                 :epoch (effective-session-wire-epoch state session) :seq seq-num
+                                 :epoch (session-wire-epoch state session) :seq seq-num
                                  :suite suite :nonce (basalt/bytes->hex (:nonce sealed)) :ciphertext ct-hex}
                     raw-gossip-env (common/build-gossip-envelope (:pubkey state) crypto-mode (common/freeze-payload msg-payload) burn-amt sub-id)
                     gossip-env (cond-> raw-gossip-env
@@ -2105,7 +2105,7 @@
         (let [{:keys [caller callee offer-hash home-node]} msg
               epoch (long (:epoch msg))
               burn (long (:burn msg))
-              topic (str (or (:topic msg) ""))
+              topic (str (:topic msg))
               wire-dac (or (:dac msg) (get msg "dac"))
               dac-check (when wire-dac
                           (hub-econ/verify-dac wire-dac {:expected-agent-pubkey caller

@@ -9,6 +9,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -129,10 +130,10 @@
           (let [st-a (if (map? state-after) state-after {})
                 st-b (if (map? state-before) state-before {})
                 node-id (str (or (:node-id cfg) (:node-id st-a) (:node-id st-b) "unknown"))
-                seq-num (long (or (:seq cfg) 1))
+                seq-num (schema/long0 (:seq cfg) 1)
                 head-ep (long (or (:head-epoch st-a) (:epoch st-a) (:head-epoch st-b) (:epoch st-b) 0))
                 fin-ep (long (or (:finalized-epoch st-a) (:finalized-epoch st-b) head-ep))
-                max-bytes (long (or (:max-bytes-per-record cfg) 2048))
+                max-bytes (schema/long0 (:max-bytes-per-record cfg) 2048)
                 delta (bounded-delta-summary st-b st-a (quot max-bytes 2))
                 raw-rec {:schema "bitecho-obs-record-v1"
                          :node-id node-id
@@ -142,7 +143,7 @@
                          :epoch head-ep
                          :step step
                          :level level
-                         :duration-ms (max 0 (long (or timing-ms 0)))
+                         :duration-ms (max 0 (schema/long0 timing-ms))
                          :delta-summary delta
                          :data (if (map? (:data cfg)) (:data cfg) {})
                          :truncated? false}]
@@ -156,7 +157,7 @@
   [step-fn state event opts]
   (let [result (step-fn state event)
         cfg (merge default-observability-config (when (map? opts) opts))
-        base-seq (long (or (:seq cfg) 1))]
+        base-seq (schema/long0 (:seq cfg) 1)]
     (if-not (true? (:enabled? cfg))
       {:result result
        :records []
@@ -169,12 +170,12 @@
                             (map? result) result
                             :else state)
               eff-count (count (when (map? result) (or (:effects result) (:fx result))))
-              timing-ms (long (or (:duration-ms cfg) 0))
+              timing-ms (schema/long0 (:duration-ms cfg))
               rec (decide-log-record state state-after timing-ms
                                      (cond-> (assoc cfg :seq base-seq)
                                        (pos? eff-count) (assoc-in [:data :effects-count] eff-count)))
               extra (vec (or (:extra-records cfg) []))
-              max-recs (max 1 (long (or (:max-records-per-step cfg) 8)))
+              max-recs (max 1 (schema/long0 (:max-records-per-step cfg) 8))
               all-recs (cond-> []
                          rec (conj rec)
                          (seq extra) (into extra))
@@ -247,7 +248,7 @@
   "Pure Sans-IO UTC calendar date converter (`epoch-ms -> \"YYYY-MM-DD\"`) using integer
    civil-from-days arithmetic (identical across JVM & CLJS, zero host timezone/locale drift)."
   [epoch-ms]
-  (let [ms (max 0 (long (or epoch-ms 0)))
+  (let [ms (max 0 (schema/long0 epoch-ms))
         z (+ (quot ms utc-day-ms) 719468)
         era (quot (if (>= z 0) z (- z 146096)) 146097)
         doe (- z (* era 146097))
@@ -279,12 +280,12 @@
    :store "records"
    :db "bitecho-observability"
    :node-id (str (or (:node-id rec) "browser"))
-   :seq (long (or (:seq rec) 0))
+   :seq (schema/long0 (:seq rec))
    :head-epoch (long (or (:head-epoch rec) (:epoch rec) 0))
    :finalized-epoch (long (or (:finalized-epoch rec) (:epoch rec) 0))
    :step (keyword (or (:step rec) :step))
    :level (keyword (or (:level rec) :info))
-   :duration-ms (long (or (:duration-ms rec) 0))
+   :duration-ms (schema/long0 (:duration-ms rec))
    :delta-summary (or (:delta-summary rec) {})
    :data (or (:data rec) {})})
 
@@ -307,12 +308,12 @@
 (defn plan-disk-rotation
   "Pure P-OBS-2 disk rotation policy enforcing the 50 MiB total cap (5 x 10 MiB files)."
   [disk-state record-bytes]
-  (let [file-cap (long (or (:file-size-bytes disk-state) default-disk-file-bytes))
-        max-files (long (or (:max-files disk-state) default-disk-max-files))
-        total-cap (long (or (:max-bytes disk-state) default-disk-max-total-bytes))
-        rec-b (max 0 (long (or record-bytes 0)))
+  (let [file-cap (schema/long0 (:file-size-bytes disk-state) default-disk-file-bytes)
+        max-files (schema/long0 (:max-files disk-state) default-disk-max-files)
+        total-cap (schema/long0 (:max-bytes disk-state) default-disk-max-total-bytes)
+        rec-b (max 0 (schema/long0 record-bytes))
         files (vec (or (:files disk-state) []))
-        active-b (long (or (:active-bytes disk-state) 0))
+        active-b (schema/long0 (:active-bytes disk-state))
         next-active (+ active-b rec-b)]
     (if (< next-active file-cap)
       (let [cur-total (reduce + 0 (conj (map :bytes files) next-active))]
@@ -320,7 +321,7 @@
                :active-bytes next-active
                :total-bytes (min total-cap cur-total)
                :rotated? false))
-      (let [next-idx (inc (long (or (:rotation-seq disk-state) 0)))
+      (let [next-idx (inc (schema/long0 (:rotation-seq disk-state)))
             rotated-files (conj files {:file (str "obs-" next-idx ".log")
                                        :bytes (min file-cap next-active)})
             trimmed (if (> (count rotated-files) max-files)
@@ -448,10 +449,10 @@
   {:schema "bitecho-obs-collector-v1"
    :collector :nodejs-runtime
    :node-id (str (or node-id "unknown"))
-   :rss-bytes (long (or rss-bytes 0))
-   :heap-used-bytes (long (or heap-used-bytes 0))
-   :heap-total-bytes (long (or heap-total-bytes 0))
-   :external-bytes (long (or external-bytes 0))
+   :rss-bytes (schema/long0 rss-bytes)
+   :heap-used-bytes (schema/long0 heap-used-bytes)
+   :heap-total-bytes (schema/long0 heap-total-bytes)
+   :external-bytes (schema/long0 external-bytes)
    :event-loop-lag-ms (double (or event-loop-lag-ms 0.0))
    :gc-pause-ms (double (or gc-pause-ms 0.0))})
 
@@ -461,10 +462,10 @@
   {:schema "bitecho-obs-collector-v1"
    :collector :relay
    :node-id (str (or node-id "unknown"))
-   :poll-queue-depth (long (or poll-queue-depth 0))
-   :fanout-count (long (or fanout-count 0))
-   :active-waiters (long (or active-waiters 0))
-   :dropped (long (or dropped 0))})
+   :poll-queue-depth (schema/long0 poll-queue-depth)
+   :fanout-count (schema/long0 fanout-count)
+   :active-waiters (schema/long0 active-waiters)
+   :dropped (schema/long0 dropped)})
 
 (defn collect-supervisor-event
   "Builds a P-OBS-3 / P-OBS-4 supervisor lifecycle record carrying preserved crash-context."
@@ -507,8 +508,8 @@
   [{:keys [node-id version bundle-sha256 uptime-ms restart-count restart-causes
            head-epoch finalized-epoch attest-root service-counters defense-counters
            crash-context-cid downtime-events daily-rollups runtime-summary]}]
-  (let [head (long (or head-epoch 0))
-        fin (long (or finalized-epoch 0))
+  (let [head (schema/long0 head-epoch)
+        fin (schema/long0 finalized-epoch)
         gap (if (and (pos? head) (pos? fin)) (max 0 (- head fin)) 0)
         clean-rollups (when (seq daily-rollups)
                         (->> (strip-raw-ip-fields daily-rollups)
@@ -519,8 +520,8 @@
         base (cond-> {:schema "bitecho-telemetry-digest-v1"
                       :subnet "bitecho.org/observability"
                       :node-id (str (or node-id "unknown"))
-                      :uptime-ms (max 0 (long (or uptime-ms 0)))
-                      :restart-count (max 0 (long (or restart-count 0)))
+                      :uptime-ms (max 0 (schema/long0 uptime-ms))
+                      :restart-count (max 0 (schema/long0 restart-count))
                       :restart-causes (vec (take 16 (or restart-causes [])))
                       :head-epoch head
                       :finalized-epoch fin
@@ -574,7 +575,7 @@
 (defn- clamp-interval
   [ev win-start now-ts]
   (let [s0 (long (or (:started-ms ev) (:start-ms ev) 0))
-        e0 (long (or (:ended-ms ev) (:end-ms ev) (+ s0 (long (or (:duration-ms ev) 0)))))
+        e0 (long (or (:ended-ms ev) (:end-ms ev) (+ s0 (schema/long0 (:duration-ms ev)))))
         s (if win-start (max s0 win-start) s0)
         e (if now-ts (min e0 now-ts) e0)]
     (when (> e s)
@@ -678,15 +679,15 @@
                            digests)
         all-events (if win-start
                      (filter (fn [ev]
-                               (let [ended (or (:ended-ms ev) (:started-ms ev))]
+                               (let [ended (schema/kget ev :ended-ms :started-ms)]
                                  (or (nil? ended) (>= (long ended) win-start))))
                              raw-events)
                      raw-events)
         ;; Per-node diagnostic totals (kept for fleet churn visibility)
-        deploy-ms (reduce + 0 (map #(long (or (:duration-ms %) 0))
+        deploy-ms (reduce + 0 (map #(schema/long0 (:duration-ms %))
                                    (filter #(contains? deploy-attributable-causes (keyword (:cause %)))
                                            all-events)))
-        node-service-ms (reduce + 0 (map #(long (or (:duration-ms %) 0))
+        node-service-ms (reduce + 0 (map #(schema/long0 (:duration-ms %))
                                          (remove #(contains? deploy-attributable-causes (keyword (:cause %)))
                                                  all-events)))
         unexplained (count (filter #(or (nil? (:cause %)) (= :unknown (keyword (:cause %)))) all-events))
@@ -725,19 +726,19 @@
         tot-avail (max 0.0 (- 1.0 (/ (double (+ deploy-ms node-service-ms)) (double win-ms))))
         budget-ms (* 0.000001 (double win-ms))
         budget-rem-ms (- budget-ms (double service-breach-ms))
-        head-max (if (seq digests) (apply max (map #(long (or (:head-epoch %) 0)) digests)) 0)
-        fin-max (if (seq digests) (apply max (map #(long (or (:finalized-epoch %) 0)) digests)) 0)
+        head-max (if (seq digests) (apply max (map #(schema/long0 (:head-epoch %)) digests)) 0)
+        fin-max (if (seq digests) (apply max (map #(schema/long0 (:finalized-epoch %)) digests)) 0)
         max-fin-lag (if (seq digests)
                       (apply max (map (fn [d]
-                                        (let [h (long (or (:head-epoch d) 0))
-                                              f (long (or (:finalized-epoch d) 0))]
+                                        (let [h (schema/long0 (:head-epoch d))
+                                              f (schema/long0 (:finalized-epoch d))]
                                           (if (and (pos? h) (pos? f)) (max 0 (- h f)) 0)))
                                       digests))
                       0)
         nodes-reporting (vec (sort (distinct (keep :node-id digests))))
         versions (vec (sort-by (juxt #(str (:version %)) #(str (:bundle-sha256 %)))
                                (distinct (keep (fn [d]
-                                                 (when (or (:version d) (:bundle-sha256 d))
+                                                 (when (schema/kget d :version :bundle-sha256)
                                                    {:version (:version d) :bundle-sha256 (:bundle-sha256 d)}))
                                                digests))))
         version-converged? (<= (count versions) 1)
@@ -789,11 +790,11 @@
    `:max-stall-ms`, `:first-sample-ms`, `:last-sample-ms`). Retains up to `max-days` (default 35)
    most recent UTC days sorted ascending by `:day-utc`."
   [rollups {:keys [now-ms dt-ms stalled? stall-closed-duration-ms restart-cause restart-duration-ms max-days]}]
-  (let [ts (max 0 (long (or now-ms 0)))
+  (let [ts (max 0 (schema/long0 now-ms))
         day (epoch-ms->day-utc ts)
         cap (max 1 (long (or max-days default-daily-rollup-retention-days)))
-        dt (max 0 (min 120000 (long (or dt-ms 0))))
-        r-dur (max 0 (min utc-day-ms (long (or restart-duration-ms 0))))
+        dt (max 0 (min 120000 (schema/long0 dt-ms)))
+        r-dur (max 0 (min utc-day-ms (schema/long0 restart-duration-ms)))
         r-cause (when restart-cause (keyword restart-cause))
         deploy-add (if (and (pos? r-dur) (contains? deploy-attributable-causes r-cause)) r-dur 0)
         crash-add (if (and (pos? r-dur) (not (contains? deploy-attributable-causes r-cause))) r-dur 0)
@@ -806,14 +807,14 @@
                        {}
                        (or rollups []))
         prev (get by-day day)
-        first-ms (if prev (min (long (or (:first-sample-ms prev) ts)) ts) ts)
-        last-ms (if prev (max (long (or (:last-sample-ms prev) ts)) ts) ts)
-        obs-ms (min utc-day-ms (+ (long (or (:observed-ms prev) 0)) dt))
-        stall-ms (min utc-day-ms (+ (long (or (:stall-ms prev) 0)) stall-add))
-        deploy-ms (min utc-day-ms (+ (long (or (:deploy-ms prev) 0)) deploy-add))
-        crash-ms (min utc-day-ms (+ (long (or (:crash-ms prev) 0)) crash-add))
-        stall-cnt (+ (long (or (:stall-count prev) 0)) (if (some? closed-dur) 1 0))
-        max-stall (max (long (or (:max-stall-ms prev) 0)) (long (or closed-dur 0)))
+        first-ms (if prev (min (schema/long0 (:first-sample-ms prev) ts) ts) ts)
+        last-ms (if prev (max (schema/long0 (:last-sample-ms prev) ts) ts) ts)
+        obs-ms (min utc-day-ms (+ (schema/long0 (:observed-ms prev)) dt))
+        stall-ms (min utc-day-ms (+ (schema/long0 (:stall-ms prev)) stall-add))
+        deploy-ms (min utc-day-ms (+ (schema/long0 (:deploy-ms prev)) deploy-add))
+        crash-ms (min utc-day-ms (+ (schema/long0 (:crash-ms prev)) crash-add))
+        stall-cnt (+ (schema/long0 (:stall-count prev)) (if (some? closed-dur) 1 0))
+        max-stall (max (schema/long0 (:max-stall-ms prev)) (schema/long0 closed-dur))
         updated {:day-utc day
                  :observed-ms obs-ms
                  :stall-ms stall-ms
@@ -833,7 +834,7 @@
    and preserves/updates bounded 35-day `:daily-rollups` across restarts."
   [prev-ledger {:keys [node-id now-ms]}]
   (let [nid (str (or node-id (:node-id prev-ledger) "unknown"))
-        ts (max 0 (long (or now-ms 0)))]
+        ts (max 0 (schema/long0 now-ms))]
     (if-not (map? prev-ledger)
       {:schema "bitecho-telemetry-lifecycle-v1"
        :node-id nid
@@ -866,7 +867,7 @@
                                                    :restart-duration-ms dur-ms})]
         {:schema "bitecho-telemetry-lifecycle-v1"
          :node-id nid
-         :restart-count (inc (max 0 (long (or (:restart-count prev-ledger) 0))))
+         :restart-count (inc (max 0 (schema/long0 (:restart-count prev-ledger))))
          :restart-causes (bounded-tail (conj (vec prev-causes) cause) 16)
          :downtime-events (bounded-tail (conj (vec prev-events) ev) 64)
          :daily-rollups next-rollups
@@ -883,7 +884,7 @@
   "Pure D39.5 transition on graceful shutdown (`SIGTERM`/`SIGINT`), marking the exit
    so the next startup classifies the restart as deploy-attributable rather than a crash."
   [ledger {:keys [now-ms cause]}]
-  (let [ts (max 0 (long (or now-ms 0)))]
+  (let [ts (max 0 (schema/long0 now-ms))]
     (assoc (or ledger {})
            :clean-shutdown-ms ts
            :clean-shutdown-cause (keyword (or cause :planned-deploy))
@@ -898,11 +899,11 @@
   [ledger {:keys [node-id now-ms head-epoch finalized-epoch max-healthy-lag] :as opts}]
   (let [base (or ledger (record-startup-event nil {:node-id node-id :now-ms now-ms}))
         nid (str (or node-id (:node-id base) "unknown"))
-        ts (max 0 (long (or now-ms 0)))
-        prev-hb (long (or (:last-heartbeat-ms base) ts))
+        ts (max 0 (schema/long0 now-ms))
+        prev-hb (schema/long0 (:last-heartbeat-ms base) ts)
         dt-ms (max 0 (min 120000 (- ts prev-hb)))
-        head (long (or head-epoch 0))
-        fin (long (or finalized-epoch 0))
+        head (schema/long0 head-epoch)
+        fin (schema/long0 finalized-epoch)
         max-lag (max 1 (long (or max-healthy-lag 10)))
         eff-max-frozen (if (contains? opts :max-frozen-ms)
                          (:max-frozen-ms opts)
@@ -978,14 +979,14 @@
         (keep (fn [d]
                 (let [rollups (or (:daily-rollups d) [])
                       slices (keep (fn [r]
-                                     (let [r-start (long (or (:first-sample-ms r) 0))
-                                           r-end (long (or (:last-sample-ms r) r-start))
-                                           r-obs (min utc-day-ms (max 0 (long (or (:observed-ms r) 0))))
-                                           r-stall (min utc-day-ms (max 0 (long (or (:stall-ms r) 0))))
-                                           r-dep (min utc-day-ms (max 0 (long (or (:deploy-ms r) 0))))
-                                           r-crash (min utc-day-ms (max 0 (long (or (:crash-ms r) 0))))
-                                           r-cnt (max 0 (long (or (:stall-count r) 0)))
-                                           r-max (max 0 (long (or (:max-stall-ms r) 0)))
+                                     (let [r-start (schema/long0 (:first-sample-ms r))
+                                           r-end (schema/long0 (:last-sample-ms r) r-start)
+                                           r-obs (min utc-day-ms (max 0 (schema/long0 (:observed-ms r))))
+                                           r-stall (min utc-day-ms (max 0 (schema/long0 (:stall-ms r))))
+                                           r-dep (min utc-day-ms (max 0 (schema/long0 (:deploy-ms r))))
+                                           r-crash (min utc-day-ms (max 0 (schema/long0 (:crash-ms r))))
+                                           r-cnt (max 0 (schema/long0 (:stall-count r)))
+                                           r-max (max 0 (schema/long0 (:max-stall-ms r)))
                                            lo (max r-start win-start)
                                            hi (min r-end (long now-ts))
                                            span (max 0 (- r-end r-start))
@@ -1051,7 +1052,7 @@
    `:daily-rollups` with honest `:observed-ms` and `:coverage-ratio` (never inventing
    unobserved history; `:availability` is `nil` when `:observed-ms == 0`)."
   [digests {:keys [now-ms]}]
-  (let [ts (long (or now-ms 0))
+  (let [ts (schema/long0 now-ms)
         d-list (vec (or digests []))]
     {:computed-at-ms ts
      :digest-count (count d-list)
@@ -1064,7 +1065,7 @@
    zero raw IPs) indexing every reporting fleet node's digest path, epochs, version, and
    retained `:daily-rollups` day count."
   [digests {:keys [now-ms subnet]}]
-  (let [ts (long (or now-ms 0))
+  (let [ts (schema/long0 now-ms)
         sub (str (or subnet "bitecho.org/infra"))
         entries (->> (or digests [])
                      (filter map?)
@@ -1074,8 +1075,8 @@
                                   rollups (or (:daily-rollups d) [])]
                               (cond-> {:node-id nid
                                        :digest-path (:digest-path paths)
-                                       :head-epoch (long (or (:head-epoch d) 0))
-                                       :finalized-epoch (long (or (:finalized-epoch d) 0))
+                                       :head-epoch (schema/long0 (:head-epoch d))
+                                       :finalized-epoch (schema/long0 (:finalized-epoch d))
                                        :daily-rollup-days (count rollups)}
                                 (:version d) (assoc :version (str (:version d)))
                                 (:bundle-sha256 d) (assoc :bundle-sha256 (str (:bundle-sha256 d)))))))
@@ -1130,7 +1131,7 @@
   [pressure-state]
   (let [kw (cond
              (keyword? pressure-state) pressure-state
-             (string? pressure-state) (keyword (str/lower-case (str/trim pressure-state)))
+             (string? pressure-state) (keyword (schema/lower-trim pressure-state))
              :else :nominal)]
     (if (contains? #{:nominal :elevated :shedding} kw) kw :nominal)))
 
@@ -1148,10 +1149,10 @@
    emits counted `:diagnose` on pressure backoff."
   [{:keys [force? last-saved-ms now-ms min-interval-ms pressure-state current-epoch last-saved-epoch] :as opts}]
   (let [tier (normalize-pressure-tier pressure-state)
-        last-ms (long (or last-saved-ms 0))
+        last-ms (schema/long0 last-saved-ms)
         base-ms (-> (long (or min-interval-ms default-validator-snapshot-interval-ms)) (max 1000) (min max-validator-snapshot-interval-ms))
         eff-ms (effective-validator-snapshot-interval-ms opts)
-        elapsed (- (long (or now-ms 0)) last-ms)
+        elapsed (- (schema/long0 now-ms) last-ms)
         clean-epoch? (and (not force?)
                           (pos? last-ms)
                           (number? current-epoch)
@@ -1178,12 +1179,12 @@
    (`force?`/first save immediate; 5s nominal coalescing; bounded backoff under pressure)."
   [{:keys [force? last-saved-ms now-ms pressure-state nominal-interval-ms elevated-interval-ms shedding-interval-ms]}]
   (let [tier (normalize-pressure-tier pressure-state)
-        last-ms (long (or last-saved-ms 0))
+        last-ms (schema/long0 last-saved-ms)
         nom-ms (-> (long (or nominal-interval-ms default-nominal-pointer-snapshot-debounce-ms)) (max 0) (min max-pointer-snapshot-backoff-ms))
         elev-ms (-> (long (or elevated-interval-ms default-elevated-pointer-snapshot-backoff-ms)) (max 1000) (min max-pointer-snapshot-backoff-ms))
         shed-ms (-> (long (or shedding-interval-ms default-shedding-pointer-snapshot-backoff-ms)) (max elev-ms) (min max-pointer-snapshot-backoff-ms))
         eff-ms (case tier :shedding shed-ms :elevated elev-ms nom-ms)
-        elapsed (max 0 (- (long (or now-ms 0)) last-ms))
+        elapsed (max 0 (- (schema/long0 now-ms) last-ms))
         immediate? (or (boolean force?) (<= last-ms 0) (zero? eff-ms) (>= elapsed eff-ms))
         delay-ms (if immediate? 0 (max 1 (- eff-ms elapsed)))
         backed-off? (and (not immediate?) (not= tier :nominal))
@@ -1248,9 +1249,9 @@
   ([timestamps now-ms]
    (record-windowed-drop timestamps now-ms nil))
   ([timestamps now-ms opts]
-   (let [ts (long (or now-ms 0))
-         win-ms (max 1 (long (or (:window-ms opts) default-drop-window-ms)))
-         max-n (max 1 (long (or (:max-entries opts) default-drop-window-max-entries)))
+   (let [ts (schema/long0 now-ms)
+         win-ms (max 1 (schema/long0 (:window-ms opts) default-drop-window-ms))
+         max-n (max 1 (schema/long0 (:max-entries opts) default-drop-window-max-entries))
          cutoff (- ts win-ms)
          kept (into []
                     (filter #(>= (long %) cutoff))
@@ -1265,7 +1266,7 @@
    (if (or (empty? timestamps) (nil? now-ms) (not (pos? (long now-ms))))
      0
      (let [ts (long now-ms)
-           win-ms (max 1 (long (or (:window-ms opts) default-drop-window-ms)))
+           win-ms (max 1 (schema/long0 (:window-ms opts) default-drop-window-ms))
            cutoff (- ts win-ms)]
        (reduce (fn [acc t]
                  (let [tl (long t)]
@@ -1281,7 +1282,7 @@
   ([prev-tick-ms now-ms]
    (detect-sleep-wake-gap prev-tick-ms now-ms nil))
   ([prev-tick-ms now-ms opts]
-   (let [thresh (max 1 (long (or (:threshold-ms opts) default-sleep-wake-gap-ms)))]
+   (let [thresh (max 1 (schema/long0 (:threshold-ms opts) default-sleep-wake-gap-ms))]
      (if (and (some? prev-tick-ms) (some? now-ms))
        (let [gap (- (long now-ms) (long prev-tick-ms))]
          (if (> gap thresh)

@@ -20,6 +20,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.index.datalog :as read-index]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
@@ -32,11 +33,6 @@
 ;; =============================================================================
 ;; 1. Unified Single-Authority Payment Ledger (`bitecho.rpc.pipeline` only)
 ;; =============================================================================
-
-(defn- diag-fx
-  [code detail]
-  (merge {:fx/type :fx/diagnose :reason code :code code :severity :error}
-         detail))
 
 (defn- ensure-pipeline-st
   [st]
@@ -53,7 +49,7 @@
 (defn- extract-voucher-seq
   [voucher]
   (when (map? voucher)
-    (let [raw (or (:seq voucher) (get voucher "seq"))]
+    (let [raw (schema/kget voucher :seq "seq")]
       (when (schema/pos-int-val? raw)
         (long raw)))))
 
@@ -97,7 +93,7 @@
   (let [st (ensure-pipeline-st ledger-st)
         amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)
         fail (fn [code detail extra]
-               [st (merge {:ok? false :error code :diagnose (diag-fx code detail)} extra)])]
+               [st (merge {:ok? false :error code :diagnose (fx/diag-fx code detail)} extra)])]
     (if (neg? amt)
       (fail :invalid-charge-amount {:op op :charge-amount charge-amount} nil)
       (let [vchk (verify-cross-stack-voucher-balance
@@ -115,7 +111,7 @@
                :channel-cap (:cap vchk)
                :core-spent (or core-spent 0)
                :seq (extract-voucher-seq voucher)
-               :nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))
+               :nonce (str (or (when (map? voucher) (schema/kget voucher :nonce "nonce")) req-id ""))
                :expiry-epoch (:expiry-epoch vchk)
                :current-epoch (:current-epoch opts)
                :now-ms now-ms}))))))
@@ -233,7 +229,7 @@
           :else
           [pgw'
            {:ok? false :error (or (:code dfx) :rpc-payment-rejected)
-            :diagnose (or dfx (diag-fx :rpc-payment-rejected {})) :effects fx}]))
+            :diagnose (or dfx (fx/diag-fx :rpc-payment-rejected {})) :effects fx}]))
 
       :complete-wal-write
       (let [[pgw' fx] (pipeline/complete-wal-write l0 req)
@@ -244,7 +240,7 @@
          (cond-> {:ok? ok? :effects fx}
            send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
            (not ok?) (assoc :error (or (:error send-fx) (:code dfx) :wal-write-failed)
-                            :diagnose (or dfx (diag-fx :wal-write-failed {:kind (:kind req)}))))])
+                            :diagnose (or dfx (fx/diag-fx :wal-write-failed {:kind (:kind req)}))))])
 
       :complete-gateway
       (let [lid (:lease-id req)
@@ -267,9 +263,9 @@
            (cond-> {:ok? (boolean (or commit-pending? (:ok? send-fx))) :wal-commit-pending? commit-pending? :effects fx}
              send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
              (and (not commit-pending?) (not (:ok? send-fx)))
-             (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (diag-fx :datalog-query-failed {}))))]))
+             (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (fx/diag-fx :datalog-query-failed {}))))]))
 
-      [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (diag-fx :unknown-payment-ledger-op {:op op})}])))
+      [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (fx/diag-fx :unknown-payment-ledger-op {:op op})}])))
 
 ;; =============================================================================
 ;; 2. Shared Pure Helpers for Server Context Handlers
@@ -319,7 +315,7 @@
                          (when need-reserve?
                            (ledger-step-fn {:op :release-storage :reserve-id (:reserve-id res-res)}))
                          (throw e)))]
-            (if (or (:ok? wres) (:applied? wres))
+            (if (schema/kget wres :ok? :applied?)
               (let [_ (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? true)))
                     cres (when need-reserve?
                            (ledger-step-fn {:op :commit-storage :reserve-id (:reserve-id res-res) :opts voucher-opts}))]
@@ -400,7 +396,7 @@
                                                    :now-ms (now-fn)}
                                              :opts v-opts})]
                                      (if (and (map? r) (not (:ok? r)))
-                                       (assoc r :diagnose (or (:diagnose r) (diag-fx :voucher-commit-failed {:op op :error (:error r)})))
+                                       (assoc r :diagnose (or (:diagnose r) (fx/diag-fx :voucher-commit-failed {:op op :error (:error r)})))
                                        r))))
         has-gw? (and unified-pl?
                      (some? (registry/lookup-service (:registry (read-pl)) service-gw/native-datalog-service-id)))
@@ -452,7 +448,7 @@
           (fn [p auth-ctx]
             (let [raw-bytes (cond
                               (fressian/bytes? (:bytes p)) (:bytes p)
-                              (string? (or (:bytes-hex p) (:bytes_hex p))) (basalt/hex->bytes (or (:bytes-hex p) (:bytes_hex p)))
+                              (string? (schema/kget p :bytes-hex :bytes_hex)) (basalt/hex->bytes (schema/kget p :bytes-hex :bytes_hex))
                               (string? (:text p)) (fressian/utf8->bytes (:text p)))
                   verified-sender (:sender auth-ctx)]
               (cond
@@ -483,7 +479,7 @@
 
           :blob-get-chunk
           (fn [p auth-ctx]
-            (let [raw-cid (or (:cid p) (get p "cid"))
+            (let [raw-cid (schema/kget p :cid "cid")
                   cid (or (schema/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
                   raw-off (:offset p)
                   raw-len (:length p)
@@ -491,7 +487,7 @@
                   len-valid? (or (nil? raw-len) (schema/nat-int-val? raw-len))]
               (if-not (and off-valid? len-valid?)
                 {:ok? false :error :invalid-chunk-range
-                 :diagnose (diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
+                 :diagnose (fx/diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
                 (let [offset (if (some? raw-off) (long raw-off) 0)
                       length (if (some? raw-len) (long raw-len) transport-rpc/max-blob-chunk-bytes)
                       resolved (when (and (fn? resolve-cid-blob-fn) cid) (resolve-cid-blob-fn cid))
@@ -598,7 +594,7 @@
           (fn [p]
             (if (fn? pointer-get-fn)
               (pointer-get-fn p subnet-st sid-default)
-              (let [path (or (:path p) (get p "path"))
+              (let [path (schema/kget p :path "path")
                     sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) sid-default ""))
                     ptr (when (and (map? subnet-st) path)
                           (or (record/state-resolve-pointer (:data subnet-st) sid path)
@@ -611,8 +607,8 @@
           (fn [p]
             (if (fn? pointer-list-fn)
               (pointer-list-fn p subnet-st sid-default)
-              (let [prefix (str (or (:prefix p) ""))
-                    req-sid (or (:subnet-id p) (:subnet_id p))
+              (let [prefix (str (:prefix p))
+                    req-sid (schema/kget p :subnet-id :subnet_id)
                     ptrs (let [dp (when (map? (:data subnet-st)) (record/state-all-pointers (:data subnet-st)))]
                            (if (seq dp) dp (record/state-all-pointers subnet-st)))
                     matched (->> ptrs
@@ -641,7 +637,7 @@
           :datalog-query
           (fn [p auth-ctx]
             (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
-                            (when (or (:where p) (:subnet-id p)) p))
+                            (when (schema/kget p :where :subnet-id) p))
                   parsed (cap-dl/parse-datalog-rpc-query raw-q)
                   eff-role (or node-role :relay)
                   now-ms (let [raw-t (:now-ms auth-ctx)]
@@ -658,7 +654,7 @@
                                    (if (and (:ok? wr) (or (nil? kind) (:ok? cwr)))
                                      (or cwr {:ok? true})
                                      {:ok? false :error :rpc-wal-write-failed
-                                      :diagnose (or (:diagnose cwr) (diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
+                                      :diagnose (or (:diagnose cwr) (fx/diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
                   gw-adm (when (and has-gw? (or gw-payment gw-grant))
                            (let [norm-pm (when gw-payment (pipeline/normalize-wire-payment gw-payment))
                                  ar (step-ledger!
@@ -779,7 +775,7 @@
                                            (dq/q (:db ri) q {:allow-partial? true
                                                              :allow-full-scan? paid?
                                                              :now-ms-fn now-fn
-                                                             :timeout-ms (long (or (get-in config [:datalog-limits :max-eval-ms]) 5000))})
+                                                             :timeout-ms (schema/long0 (get-in config [:datalog-limits :max-eval-ms]) 5000)})
                                            (catch #?(:clj Exception :cljs :default) _
                                              {:ok? false :error :invalid-datalog-query})))]
                               (if (:ok? qres)

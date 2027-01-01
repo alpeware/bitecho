@@ -632,9 +632,9 @@
           g-d-before (registry/service-generation r2 "core.datalog")
           g-a-before (registry/service-generation r2 "plugin.alpha")
           [r3 fx-dis] (registry/disable-service r2 "plugin.alpha")]
-      (is (= g-d-before (registry/service-generation r3 "core.datalog")))
-      (is (> (registry/service-generation r3 "plugin.alpha") g-a-before))
-      (is (some #(= :fx/diagnose (:fx/type %)) fx-dis))
+      (is (and (= g-d-before (registry/service-generation r3 "core.datalog"))
+               (> (registry/service-generation r3 "plugin.alpha") g-a-before)
+               (some #(= :fx/diagnose (:fx/type %)) fx-dis)))
       ;; Role gate rejects :validator for core.datalog
       (is (false? (registry/op-allowed-for-role? (registry/lookup-service r3 "core.datalog") :validator)))
       (is (true? (registry/op-allowed-for-role? (registry/lookup-service r3 "core.datalog") :node)))
@@ -697,9 +697,9 @@
 
       ;; Inject reserve WAL write failure -> rolls back cleanly, bucket lease released!
       (let [[st-rf fx-rf] (pipeline/complete-wal-write st2 {:lease-id lid :kind :reserve :ok? false :error :disk-full})]
-        (is (empty? (:active-leases st-rf)))
-        (is (empty? (:active-by-idemp st-rf)))
-        (is (zero? (ureg/entry-count (get-in st-rf [:buckets :leases]))))
+        (is (and (empty? (:active-leases st-rf))
+                 (empty? (:active-by-idemp st-rf))
+                 (zero? (ureg/entry-count (get-in st-rf [:buckets :leases])))))
         (is (some #(= :wal-write-failed (:code %)) fx-rf)))
 
       ;; Now succeed reserve WAL fsync -> transitions to :executing & emits :fx/exec!
@@ -732,9 +732,9 @@
 
         ;; Inject commit WAL failure -> RAM stays clean, zero double-commit!
         (let [[st-cf fx-cf] (pipeline/complete-wal-write st4 {:lease-id lid :kind :commit :ok? false :error :io-err})]
-          (is (empty? (:committed-receipts st-cf)))
-          (is (empty? (:channel-hwm st-cf)))
-          (is (empty? (:active-leases st-cf)))
+          (is (and (empty? (:committed-receipts st-cf))
+                   (empty? (:channel-hwm st-cf))
+                   (empty? (:active-leases st-cf))))
           (is (some #(= :wal-write-failed (:code %)) fx-cf)))
 
         ;; Succeed commit WAL fsync -> RAM commits, :fx/send emitted with receipt!
@@ -768,9 +768,9 @@
                    (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx6)
                    (some #(= :rpc-idempotency-payload-mismatch (:code %)) fx-tamp)))
           ;; Reboot trimmed torn tail and replayed cached receipt with 0 extra charge!
-          (is (false? (:paid-admission-halted? (:state boot))))
-          (is (some #(= :rpc-wal-torn-tail-trimmed (:code %)) (:diagnostics boot)))
-          (is (= 1 (:replay-hits-count boot-replay)))
+          (is (and (false? (:paid-admission-halted? (:state boot)))
+                   (some #(= :rpc-wal-torn-tail-trimmed (:code %)) (:diagnostics boot))
+                   (= 1 (:replay-hits-count boot-replay))))
           (is (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %) (some? (:settlement-receipt %)))
                     fx-boot-replay))
           ;; Interior corruption halts paid admission fail-closed!

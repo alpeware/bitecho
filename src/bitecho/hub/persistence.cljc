@@ -77,7 +77,7 @@
                                                  (let [ep (:key-epoch v)
                                                        mep (:min-key-epoch v)]
                                                    (when (and (integer? ep) (pos? (long ep)))
-                                                     [(str/lower-case (str/trim k))
+                                                     [(schema/lower-trim k)
                                                       {:key-epoch (long ep)
                                                        :min-key-epoch (max 1 (long (if (integer? mep) mep 1)))}])))))
                                        kbe)))))
@@ -126,7 +126,7 @@
                       (reduce-kv
                        (fn [a k v]
                          (let [raw-cid (or (when (map? v) (:blob/cid v)) (when (string? k) k))
-                               norm-cid (when (string? raw-cid) (str/lower-case (str/trim raw-cid)))
+                               norm-cid (when (string? raw-cid) (schema/lower-trim raw-cid))
                                bs (cond
                                     (and (map? v) (fressian/bytes? (:blob/bytes v))) (:blob/bytes v)
                                     (fressian/bytes? v) v
@@ -167,7 +167,7 @@
   "Returns true if an `:inbox` entry is a legacy duplicated broadcast entry (`:type` = `\"broadcast\"` or `:broadcast`)."
   [entry]
   (and (map? entry)
-       (let [t (or (:type entry) (get entry "type"))]
+       (let [t (schema/kget entry :type "type")]
          (or (= t "broadcast") (= t :broadcast)))))
 
 (defn- strip-broadcast-inbox
@@ -231,8 +231,8 @@
    preventing guaranteed-to-fail 3s in-band DataChannel fallback attempts and double-counted
    sync failure diagnostics."
   [opts]
-  (let [relay-only? (boolean (or (:relay-only? opts) (:relay-only opts)))
-        transport (or (:transport opts) (get opts "transport"))]
+  (let [relay-only? (boolean (schema/kget opts :relay-only? :relay-only))
+        transport (schema/kget opts :transport "transport")]
     (not (or relay-only?
              (= transport "http-relay")
              (= transport :http-relay)
@@ -465,9 +465,9 @@
    Private keys are never stored in the returned state map."
   [identity-pub-map opts]
   (let [canon-pid #(principal/canonical-principal-id % {:allow-v0? true})
-        dir-pk (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
+        dir-pk (schema/kget opts :directory-pubkey :trusted-directory-pubkey)
         boot-dir-pk (get-in opts [:bootstrap :directory-pubkey])
-        st {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
+        st {:pubkey (schema/kget identity-pub-map :pubkey-hex :pubkey)
             :keystore-security-tier (or (:keystore-security-tier identity-pub-map)
                                         (:keystore-security-tier opts)
                                         :ephemeral-memory)

@@ -172,8 +172,8 @@
          k-dropped (schema/long0 (:dropped kdiag))
          state light-st
          inbox-items (or (:inbox state) [])
-         inbox-direct (count (filter (fn [m] (= (or (:type m) (get m "type")) :direct)) inbox-items))
-         inbox-broadcast-items (filter (fn [m] (or (= (or (:type m) (get m "type")) :broadcast)
+         inbox-direct (count (filter (fn [m] (= (schema/kget m :type "type") :direct)) inbox-items))
+         inbox-broadcast-items (filter (fn [m] (or (= (schema/kget m :type "type") :broadcast)
                                                    (true? (:broadcast? m))))
                                        inbox-items)
          inbox-broadcast (count inbox-broadcast-items)
@@ -193,7 +193,7 @@
          delivery-telemetry-resp {"sent" (schema/long0 (:sent dt))
                                   "acked" (schema/long0 (:acked dt))
                                   "unacked_aged" unacked-aged
-                                  "unacked_age_threshold_ms" (long (or (:unacked-age-threshold-ms state) default-unacked-age-threshold-ms))
+                                  "unacked_age_threshold_ms" (schema/long0 (:unacked-age-threshold-ms state) default-unacked-age-threshold-ms)
                                   "evicted_by_reason" (m-dt :evicted-by-reason)
                                   "received_but_not_emitted" (m-dt :received-but-not-emitted)
                                   "fanout" (m-dt :fanout)
@@ -385,7 +385,7 @@
       :else
       (let [raw-sol (schema/kget cmd-map "solution" :solution)
             solution (if (some? raw-sol) (common/parse-structured-arg raw-sol) {})
-            amount (long (or (schema/kget cmd-map "amount" :amount) 1000))
+            amount (schema/long0 (schema/kget cmd-map "amount" :amount) 1000)
             raw-payer (schema/kget cmd-map "payer" :payer)
             payer (if raw-payer
                     (or (:pubkey (common/resolve-counterparty state raw-payer)) raw-payer)
@@ -398,7 +398,7 @@
             src-cid (puzzle/puzzle-cid (str src))
             puzzle-hash (or (schema/kget cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash) src-cid)
             d-hash (or raw-dh puzzle-hash)
-            to-epoch (long (or (schema/kget cmd-map "timeout_epoch" "timeout-epoch" "expires_epoch" "expires-epoch" :timeout_epoch :timeout-epoch) 100))
+            to-epoch (schema/long0 (schema/kget cmd-map "timeout_epoch" "timeout-epoch" "expires_epoch" "expires-epoch" :timeout_epoch :timeout-epoch) 100)
             epoch (long (or (schema/kget cmd-map "epoch" :epoch) (:epoch state) 1))
             intent-id (str (or (schema/kget cmd-map "intent_id" "intent-id" "escrow_id" "escrow-id" :intent_id :intent-id) "eval-intent"))
             env-ctx {:amount amount :receiver receiver :payer payer :deliverable-hash d-hash
@@ -461,7 +461,7 @@
 (defn- infer-statusz-peer-id-from-url
   [url]
   (when (schema/non-blank-str? url)
-    (let [raw (str/lower-case (str/trim url))
+    (let [raw (schema/lower-trim url)
           no-scheme (str/replace raw #"^https?://" "")
           host (first (str/split no-scheme #"[/:?#]"))
           label (first (str/split (or host "") #"\."))]
@@ -496,7 +496,7 @@
         nodes (normalize-bootstrap-node-maps raw-nodes)
         find-by-id (fn [id-str]
                      (when (schema/non-blank-str? id-str)
-                       (let [want (str/lower-case (str/trim id-str))]
+                       (let [want (schema/lower-trim id-str)]
                          (first (filter #(= want (:node-id %)) nodes)))))
         explicit-peer (:node-id prep)
         url-peer (infer-statusz-peer-id-from-url (:http-url prep))
@@ -565,7 +565,7 @@
 (defn migrate-light-state-schema
   "Pure schema migration (`BIP-037` Wave 4 §A3)."
   [state]
-  (let [v (long (or (:state-schema-version state) 1))]
+  (let [v (schema/long0 (:state-schema-version state) 1)]
     (cond-> (or state {})
       (< v 2) (assoc :state-schema-version current-state-schema-version)
       (nil? (:events-cursor state)) (assoc :events-cursor {:seq 0 :offset 0}))))
@@ -668,8 +668,7 @@
                   (get cmd-map "query")
                   (:datalog cmd-map)
                   (:query cmd-map))
-        mode-b-resp (or (get cmd-map "mode_b_response")
-                        (:mode-b-response cmd-map))]
+        mode-b-resp (schema/kget cmd-map "mode_b_response" :mode-b-response)]
     (if (map? mode-b-resp)
       (let [parsed-raw (if (string? raw-q)
                          (cap-dl/parse-datalog-rpc-query raw-q)
@@ -771,9 +770,9 @@
   (let [raw-sub (or (schema/kget cmd-map "subnet_id" "subnet" :subnet-id :subnet) (:subnet-id state) "devnet.bitecho.org")
         norm-sub (sb/normalize-subnet-id raw-sub)
         raw-head (schema/kget cmd-map "head_cid" :head-cid)
-        head-cid (when (string? raw-head) (str/lower-case (str/trim raw-head)))
+        head-cid (when (string? raw-head) (schema/lower-trim raw-head))
         raw-rpk (schema/kget cmd-map "reader_pubkey" :reader-pubkey)
-        norm-rpk (when (string? raw-rpk) (str/lower-case (str/trim raw-rpk)))
+        norm-rpk (when (string? raw-rpk) (schema/lower-trim raw-rpk))
         reader (or (schema/kget cmd-map "reader" :reader)
                    (get-in state [:kem-member-keys :reader])
                    (:kem-member-keys state))
@@ -865,14 +864,14 @@
 (defn vcs-blob-bytes
   "Purely extracts raw blob bytes for `cid` from hot `:artifact-blobs`, `:blobs`, or `:storage-blobs`."
   [state cid]
-  (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))
+  (let [norm-cid (when (string? cid) (schema/lower-trim cid))
         raw (when norm-cid
               (or (get-in state [:artifact-blobs norm-cid])
                   (get-in state [:blobs norm-cid])
                   (get-in state [:storage-blobs norm-cid])))]
     (cond
       (nil? raw) nil
-      (map? raw) (or (:blob/bytes raw) (:bytes raw))
+      (map? raw) (schema/kget raw :blob/bytes :bytes)
       :else raw)))
 
 (def ^:private vcs-flag-specs
@@ -965,7 +964,7 @@
 
               :else
               (let [my-pub (common/normalize-pubkey-hex (:pubkey state))
-                    ts (long (or (some #(common/parse-long-safe % nil) [now-ms (:now-ms parsed) (:now-ms state)]) 0))
+                    ts (schema/long0 (some #(common/parse-long-safe % nil) [now-ms (:now-ms parsed) (:now-ms state)]))
                     replicas (when (sequential? (:artifact-replicas state)) (mapv str (:artifact-replicas state)))
                     ptr-prep (when (and (not local-only?) crypto-mode)
                                (rc/prepare-record-pointer-unsigned
@@ -997,7 +996,7 @@
   (let [{:keys [op-name subnet path pointer tree-cid tree-blob file-blobs upload-blobs
                 base-tree-cid files-count total-bytes burn local-only?]
          ptr-seq :seq} write-intent
-        net-envelopes (or (:envelopes write-intent) (:net-envelopes write-intent))
+        net-envelopes (schema/kget write-intent :envelopes :net-envelopes)
         ok? (true? (:ok? outcome))]
     (if-not ok?
       (let [err-k (or (:error-kw outcome) :vcs-upload-failed)
@@ -1074,7 +1073,7 @@
                  (let [r (vcs-fail-response state err-k detail)]
                    [(:state r) (:effects r)]))
          parsed (vcs-checkout/parse-vcs-ctl-command tokens)
-         now-ms (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil)]
+         now-ms (common/parse-long-safe (schema/kget cmd-map "now_ms" :now-ms) nil)]
      (if-not (:ok? parsed)
        (fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
        (let [op (:op parsed)]
@@ -1249,7 +1248,7 @@
       (let [raw-peer (or (get cmd-map "peer") (:peer cmd-map) (get cmd-map "to") (:to cmd-map))
             resolved-pk (when (schema/non-blank-str? raw-peer)
                           (common/normalize-pubkey-hex
-                           (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
+                           (or (get-in state [:petnames (schema/lower-trim raw-peer)])
                                raw-peer)))]
         (when resolved-pk
           (some (fn [[sid sess]]
@@ -1347,7 +1346,7 @@
 (defn- resolve-peer-rpc-epoch
   [state cmd-map opts]
   (long (or (common/parse-long-safe (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch opts)) nil)
-            (common/parse-long-safe (or (:finalized-epoch state) (:epoch state)) nil)
+            (common/parse-long-safe (schema/kget state :finalized-epoch :epoch) nil)
             0)))
 
 (defn- peer-rpc-res
@@ -1466,7 +1465,7 @@
   ([state cmd-map crypto-mode]
    (exec-peer-rpc-respond state cmd-map crypto-mode nil))
   ([state cmd-map crypto-mode opts]
-   (let [gv #(or (get cmd-map %1) (get cmd-map %2))
+   (let [gv #(schema/kget cmd-map %1 %2)
          send-fn (or (:send-fn opts) hub-session/exec-send)
          session-id (resolve-peer-rpc-session-id state cmd-map)
          req-id (gv "req_id" :req-id)
@@ -1532,16 +1531,16 @@
    (exec-peer-rpc-policy state cmd-map nil))
   ([state cmd-map opts]
    (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
-         gv #(or (get cmd-map %1) (get cmd-map %2))
+         gv #(schema/kget cmd-map %1 %2)
          raw-peer (gv "peer" :peer)
          resolved-peer (when (schema/non-blank-str? raw-peer)
-                         (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
+                         (or (get-in state [:petnames (schema/lower-trim raw-peer)])
                              (str/trim raw-peer)))
          revoke? (boolean (gv "revoke" :revoke))
          raw-allow (gv "allow" :allow)
          raw-tier (or (gv "tier" :tier) (gv "sci_tier" :sci-tier))
          tier (when (and (some? raw-tier) (not (str/blank? (str raw-tier))))
-                (keyword (str/lower-case (str/trim (str raw-tier)))))
+                (keyword (schema/lower-trim (str raw-tier))))
          ttl-ms (common/parse-long-safe (gv "ttl_ms" :ttl-ms) nil)
          now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)
                           (common/parse-long-safe (:now-ms state) nil)
@@ -1668,7 +1667,7 @@
 
 (defn- peer-rpc-now-ms
   [transport-opts opts state]
-  (long (or (some #(common/parse-long-safe (:now-ms %) nil) [transport-opts opts state]) 0)))
+  (schema/long0 (some #(common/parse-long-safe (:now-ms %) nil) [transport-opts opts state])))
 
 (defn handle-peer-rpc-frame-in-session
   "Pure Sans-IO inbound E2EE peer-RPC request/response frame handler."
@@ -1689,7 +1688,7 @@
                            (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
                            (merge (select-keys frame [:req-id :op :expr :payload :dac :app-origin :capability-scope])
                                   {:type :admit-req :authenticated-sender sender :inner-sender (:sender frame)
-                                   :grant (or (:grant frame) (:grant-v1 frame))
+                                   :grant (schema/kget frame :grant :grant-v1)
                                    :revocation-ids (into (grant/revocation-ids-for state :all)
                                                          (grant/revocation-ids-for opts :all))
                                    :member-subnets verified-subnets
@@ -1904,7 +1903,7 @@
    scrubbing secret keys via single-source `common/strip-secret-keys`."
   [slice event]
   (let [st0 (if (map? slice) slice {})
-        raw-op (or (:action event) (:op event))
+        raw-op (schema/kget event :action :op)
         op (if (and (keyword? raw-op) (nil? (namespace raw-op)))
              (keyword "hub.ops" (name raw-op))
              raw-op)

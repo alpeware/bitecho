@@ -101,34 +101,34 @@
               r-raw (hub-common/resolve-counterparty st (:raw-hex bob))
               r-pet (hub-common/resolve-counterparty st "bob")
               r-at-pet (hub-common/resolve-counterparty st "@bob")]
-          (is (true? (:ok? r-ech1)))
-          (is (= (:spki-hex bob) (:pubkey r-ech1)))
-          (is (= "bob" (:petname r-ech1)))
+          (is (and (true? (:ok? r-ech1))
+                   (= (:spki-hex bob) (:pubkey r-ech1))
+                   (= "bob" (:petname r-ech1))))
 
           (is (true? (:ok? r-echp1)))
           (is (= (:echp1 bob) (:pubkey r-echp1)))
 
-          (is (true? (:ok? r-spki)))
-          (is (= (:spki-hex bob) (:pubkey r-spki)))
-          (is (= "bob" (:petname r-spki)))
+          (is (and (true? (:ok? r-spki))
+                   (= (:spki-hex bob) (:pubkey r-spki))
+                   (= "bob" (:petname r-spki))))
 
-          (is (true? (:ok? r-raw)))
-          (is (= (:spki-hex bob) (:pubkey r-raw)))
-          (is (= "bob" (:petname r-raw)))
+          (is (and (true? (:ok? r-raw))
+                   (= (:spki-hex bob) (:pubkey r-raw))
+                   (= "bob" (:petname r-raw))))
 
-          (is (true? (:ok? r-pet)))
-          (is (= (:spki-hex bob) (:pubkey r-pet)))
-          (is (= "bob" (:petname r-pet)))
+          (is (and (true? (:ok? r-pet))
+                   (= (:spki-hex bob) (:pubkey r-pet))
+                   (= "bob" (:petname r-pet))))
 
           (is (true? (:ok? r-at-pet)))
           (is (= (:spki-hex bob) (:pubkey r-at-pet)))))
 
       (testing "resolve-counterparty fails closed on blank/nil/invalid targets"
-        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil)))
-        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "")))
-        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "   ")))
-        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "nonexistent-peer")))
-        (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "ech1invalidchecksum")))
+        (is (and (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil))
+                 (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st ""))
+                 (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "   "))
+                 (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "nonexistent-peer"))
+                 (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "ech1invalidchecksum"))))
         (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "echp1invalidchecksum"))))
 
       (testing "exec-transfer succeeds across all 5 valid target formats and fails closed on invalid targets"
@@ -262,11 +262,11 @@
             dummy-hex (basalt/bytes->hex (fressian/utf8->bytes "dummy-poll-envelope"))
             poll-json (str "{\"messages\":[{\"relay_seq\":5,\"envelope_hex\":\"" dummy-hex "\"}]}")
             res (hub-dispatch/handle-command st0 {"cmd" "import-poll" "json" poll-json} nil)]
-        (is (true? (hub-common/fx-reply res "ok")))
-        (is (= 1 (hub-common/fx-reply res "imported_count")))
-        (is (= 5 (hub-common/fx-reply res "last_relay_seq")))
-        (is (not (contains? (hub-common/fx-reply res) "ack_request")))
-        (is (= 1 (get-in res [:state :diagnostics :keystore-locked-ack-skipped])))
+        (is (and (true? (hub-common/fx-reply res "ok"))
+                 (= 1 (hub-common/fx-reply res "imported_count"))
+                 (= 5 (hub-common/fx-reply res "last_relay_seq"))
+                 (not (contains? (hub-common/fx-reply res) "ack_request"))
+                 (= 1 (get-in res [:state :diagnostics :keystore-locked-ack-skipped]))))
         (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :keystore-locked-ack-skipped (:reason %))
                         (= 5 (:max-relay-seq %)))
@@ -329,23 +329,23 @@
               help-params [{"help" true} {:help true} {"help" "true"} {:help "true"} {"help" "1"}]]
         (let [res (browser-cli/dispatch-browser-cli st0 verb help-params nil)]
           (is (true? (:ok? res)) (str verb " with " help-params " must return :ok? true"))
-          (is (= verb (:verb res)))
-          (is (true? (hub-common/fx-reply res "ok")))
-          (is (true? (hub-common/fx-reply res "help")))
-          (is (= verb (hub-common/fx-reply res "verb")))
-          (is (string? (hub-common/fx-reply res "js_method")))
-          (is (empty? (hub-common/fx-envelopes res)))
+          (is (and (= verb (:verb res))
+                   (true? (hub-common/fx-reply res "ok"))
+                   (true? (hub-common/fx-reply res "help"))
+                   (= verb (hub-common/fx-reply res "verb"))
+                   (string? (hub-common/fx-reply res "js_method"))
+                   (empty? (hub-common/fx-envelopes res))))
           (is (= st0 (:state res)))))
 
       (testing "help-flag-truthy? predicate"
-        (is (true? (browser-cli/help-flag-truthy? true)))
-        (is (true? (browser-cli/help-flag-truthy? "true")))
-        (is (true? (browser-cli/help-flag-truthy? "TRUE")))
-        (is (true? (browser-cli/help-flag-truthy? "1")))
-        (is (false? (browser-cli/help-flag-truthy? false)))
-        (is (false? (browser-cli/help-flag-truthy? "false")))
-        (is (false? (browser-cli/help-flag-truthy? "0")))
-        (is (false? (browser-cli/help-flag-truthy? nil)))
+        (is (and (true? (browser-cli/help-flag-truthy? true))
+                 (true? (browser-cli/help-flag-truthy? "true"))
+                 (true? (browser-cli/help-flag-truthy? "TRUE"))
+                 (true? (browser-cli/help-flag-truthy? "1"))
+                 (false? (browser-cli/help-flag-truthy? false))
+                 (false? (browser-cli/help-flag-truthy? "false"))
+                 (false? (browser-cli/help-flag-truthy? "0"))
+                 (false? (browser-cli/help-flag-truthy? nil))))
         (is (false? (browser-cli/help-flag-truthy? ""))))
 
       (testing "Negative test: unlocked transfer with string truthy help flag NEVER executes transfer"
@@ -357,11 +357,11 @@
                       "receiver" (:spki-hex bob)
                       "amount" 100}
                      (:priv alice))]
-            (is (true? (:ok? res)))
-            (is (true? (hub-common/fx-reply res "ok")))
-            (is (true? (hub-common/fx-reply res "help")))
-            (is (= "transfer" (hub-common/fx-reply res "verb")))
-            (is (empty? (hub-common/fx-envelopes res)))
+            (is (and (true? (:ok? res))
+                     (true? (hub-common/fx-reply res "ok"))
+                     (true? (hub-common/fx-reply res "help"))
+                     (= "transfer" (hub-common/fx-reply res "verb"))
+                     (empty? (hub-common/fx-envelopes res))))
             (is (= st0 (:state res))))))
 
       (testing "MED-2 residual (a): nested args {\"args\" {\"help\" true ...}} returns help via dispatch-browser-cli AND handle-command"
@@ -373,16 +373,16 @@
                                                            "receiver" (:spki-hex bob)
                                                            "amount" 100}}
                                                   (:priv alice))]
-          (is (true? (:ok? r-disp)))
-          (is (true? (hub-common/fx-reply r-disp "help")))
-          (is (= "transfer" (hub-common/fx-reply r-disp "verb")))
-          (is (empty? (hub-common/fx-envelopes r-disp)))
-          (is (= st0 (:state r-disp)))
+          (is (and (true? (:ok? r-disp))
+                   (true? (hub-common/fx-reply r-disp "help"))
+                   (= "transfer" (hub-common/fx-reply r-disp "verb"))
+                   (empty? (hub-common/fx-envelopes r-disp))
+                   (= st0 (:state r-disp))))
 
-          (is (true? (hub-common/fx-reply r-core "ok")))
-          (is (true? (hub-common/fx-reply r-core "help")))
-          (is (= "transfer" (hub-common/fx-reply r-core "verb")))
-          (is (empty? (hub-common/fx-envelopes r-core)))
+          (is (and (true? (hub-common/fx-reply r-core "ok"))
+                   (true? (hub-common/fx-reply r-core "help"))
+                   (= "transfer" (hub-common/fx-reply r-core "verb"))
+                   (empty? (hub-common/fx-envelopes r-core))))
           (is (= (:light-state st0) (:state r-core)))))
 
       (testing "MED-2 residual (b): exec-browser-cli string and map with --help unlocked NEVER executes transfer"
@@ -394,19 +394,19 @@
                                                "receiver" (:spki-hex bob)
                                                "amount" 100}
                                               (:priv alice))]
-          (is (true? (:ok? r-str)))
-          (is (true? (hub-common/fx-reply r-str "ok")))
-          (is (true? (hub-common/fx-reply r-str "help")))
-          (is (= "transfer" (hub-common/fx-reply r-str "verb")))
-          (is (empty? (hub-common/fx-envelopes r-str)))
+          (is (and (true? (:ok? r-str))
+                   (true? (hub-common/fx-reply r-str "ok"))
+                   (true? (hub-common/fx-reply r-str "help"))
+                   (= "transfer" (hub-common/fx-reply r-str "verb"))
+                   (empty? (hub-common/fx-envelopes r-str))))
           (is (= (get-in st0 [:light-state :account :spendable])
                  (get-in r-str [:state :light-state :account :spendable])))
 
-          (is (true? (:ok? r-map)))
-          (is (true? (hub-common/fx-reply r-map "ok")))
-          (is (true? (hub-common/fx-reply r-map "help")))
-          (is (= "transfer" (hub-common/fx-reply r-map "verb")))
-          (is (empty? (hub-common/fx-envelopes r-map)))
+          (is (and (true? (:ok? r-map))
+                   (true? (hub-common/fx-reply r-map "ok"))
+                   (true? (hub-common/fx-reply r-map "help"))
+                   (= "transfer" (hub-common/fx-reply r-map "verb"))
+                   (empty? (hub-common/fx-envelopes r-map))))
           (is (= (get-in st0 [:light-state :account :spendable])
                  (get-in r-map [:state :light-state :account :spendable])))))
 
@@ -526,7 +526,7 @@
             orphaned (browser/annotate-browser-keystore-error locked-resp :ephemeral-readonly-orphaned)
             webauthn (browser/annotate-browser-keystore-error locked-resp :webauthn-locked)
             other-err (browser/annotate-browser-keystore-error {"ok" false "error" "insufficient-balance"} :ephemeral-readonly-orphaned)]
-        (is (= "ephemeral-key-lost-readonly" (get orphaned "error")))
-        (is (= "ephemeral-readonly-orphaned" (get orphaned "keystore_security_tier")))
-        (is (= "keystore-locked" (get webauthn "error")))
+        (is (and (= "ephemeral-key-lost-readonly" (get orphaned "error"))
+                 (= "ephemeral-readonly-orphaned" (get orphaned "keystore_security_tier"))
+                 (= "keystore-locked" (get webauthn "error"))))
         (is (= "insufficient-balance" (get other-err "error")))))))

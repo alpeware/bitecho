@@ -699,9 +699,9 @@
           r1 (hub-dispatch/reconcile-startup-subnet-id legacy-state nil nil)
           cur-state (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev" :network-uri "devnet.bitecho.org"})
           r2 (hub-dispatch/reconcile-startup-subnet-id cur-state "global" nil)]
-      (is (false? (:ok? r1)))
-      (is (= :legacy-global-subnet-retired (:error r1)))
-      (is (false? (:ok? r2)))
+      (is (and (false? (:ok? r1))
+               (= :legacy-global-subnet-retired (:error r1))
+               (false? (:ok? r2))))
       (is (= "bitecho.org/dev" (get-in r2 [:state :subnet-id])))))
 
   (testing "wave-c quorum signing bytes parity, default-trusted-deploy-authorities, and hydrate-infra-subnet-instance"
@@ -901,9 +901,9 @@
 
     (testing "Rejects bad chunk CIDs fail-closed"
       (let [res (chunk-const/validate-tree-v1 (assoc-in valid-tree [:leaves 0 :cid] "not-a-64-hex-cid"))]
-        (is (false? (:ok? res)))
-        (is (= :invalid-manifest (:error res)))
-        (is (= "invalid-chunk-cid" (:reason res)))
+        (is (and (false? (:ok? res))
+                 (= :invalid-manifest (:error res))
+                 (= "invalid-chunk-cid" (:reason res))))
         (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
 
     (testing "Rejects mismatched total bytes fail-closed"

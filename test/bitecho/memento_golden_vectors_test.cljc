@@ -61,17 +61,17 @@
           cid (memory-chain/frame-cid frame)
           gen-msg (memory-chain/genesis-message-bytes pub32)
           gen-sig (crypto/sign priv-der gen-msg)]
-      (is (= golden-pub32-hex (fressian/bytes->hex pub32)))
-      (is (= golden-aead-key-hex (fressian/bytes->hex aead-key)))
-      (is (= golden-nonce-seq1-hex (fressian/bytes->hex nonce1)))
-      (is (= golden-aad-seq1-hex (fressian/bytes->hex aad1)))
-      (is (= golden-ciphertext-hex (fressian/bytes->hex ct)))
-      (is (= golden-plaintext-str (fressian/bytes->utf8 opened)))
-      (is (= golden-frame-cid-hex cid))
-      (is (true? (:ok? decoded)))
-      (is (= 1 (:seq decoded)))
-      (is (= mc/zero-cid-hex (:prev-cid decoded)))
-      (is (= golden-genesis-sig-hex (fressian/bytes->hex gen-sig)))
+      (is (and (= golden-pub32-hex (fressian/bytes->hex pub32))
+               (= golden-aead-key-hex (fressian/bytes->hex aead-key))
+               (= golden-nonce-seq1-hex (fressian/bytes->hex nonce1))
+               (= golden-aad-seq1-hex (fressian/bytes->hex aad1))
+               (= golden-ciphertext-hex (fressian/bytes->hex ct))
+               (= golden-plaintext-str (fressian/bytes->utf8 opened))
+               (= golden-frame-cid-hex cid)
+               (true? (:ok? decoded))
+               (= 1 (:seq decoded))
+               (= mc/zero-cid-hex (:prev-cid decoded))
+               (= golden-genesis-sig-hex (fressian/bytes->hex gen-sig))))
       (is (true? (crypto/verify pub-der gen-msg gen-sig))))))
 
 (deftest test-portable-monotonic-epoch-seq-and-lkg-checksum
@@ -101,15 +101,15 @@
           [s-snap-bad effs-snap-bad] (rolodex/transition s1 {:type :load-snapshot
                                                              :snapshot tampered-snap
                                                              :declared-bytes 512})]
-      (is (empty? effs1))
-      (is (= 2 (:rotation-epoch s1)))
-      (is (= :halted (:phase s-stale)))
-      (is (some #(= :epoch-replay-or-stale (:code %)) effs-stale))
-      (is (true? (rolodex/verify-snapshot-checksum good-snap)))
-      (is (false? (rolodex/verify-snapshot-checksum tampered-snap)))
-      (is (empty? effs-snap-ok))
-      (is (= :idle (:phase s-snap-ok)))
-      (is (= :halted (:phase s-snap-bad)))
+      (is (and (empty? effs1)
+               (= 2 (:rotation-epoch s1))
+               (= :halted (:phase s-stale))
+               (some #(= :epoch-replay-or-stale (:code %)) effs-stale)
+               (true? (rolodex/verify-snapshot-checksum good-snap))
+               (false? (rolodex/verify-snapshot-checksum tampered-snap))
+               (empty? effs-snap-ok)
+               (= :idle (:phase s-snap-ok))
+               (= :halted (:phase s-snap-bad))))
       (is (some #(= :lkg-checksum-mismatch (:code %)) effs-snap-bad)))))
 
 (deftest test-bip016-cli-verb-and-flag-parity
@@ -121,9 +121,9 @@
                           "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"]
           flags-set (set cli/known-command-flags)]
       (doseq [v expected-verbs]
-        (is (contains? cli/all-recognized-cli-verbs-set v))
-        (is (contains? browser-cli/browser-cli-verb-inventory v))
-        (is (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support])))
+        (is (and (contains? cli/all-recognized-cli-verbs-set v)
+                 (contains? browser-cli/browser-cli-verb-inventory v)
+                 (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support]))))
         (let [desugared (cli/desugar-cli-cmd-map {"cmd" v})]
           (is (= v (get desugared "cmd")))
           (is (contains? cli/canonical-cli-verbs-set (get desugared "canonical_cmd")))))

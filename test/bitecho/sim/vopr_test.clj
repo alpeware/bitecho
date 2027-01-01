@@ -85,12 +85,12 @@
               d-a (vopr/canonical-world-digest sim-a)
               d-b (vopr/canonical-world-digest sim-b)
               d-c (vopr/canonical-world-digest sim-c)]
-          (is (not= d-a d-root))
-          (is (not= d-b d-root))
-          (is (not= d-c d-root))
-          (is (not= d-a d-b))
-          (is (not= d-a d-c))
-          (is (not= d-b d-c))
+          (is (and (not= d-a d-root)
+                   (not= d-b d-root)
+                   (not= d-c d-root)
+                   (not= d-a d-b)
+                   (not= d-a d-c)
+                   (not= d-b d-c)))
 
           ;; Assert root world was never mutated in-place
           (is (= d-root (vopr/canonical-world-digest root-world))))))))

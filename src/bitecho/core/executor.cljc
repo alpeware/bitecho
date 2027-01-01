@@ -198,7 +198,7 @@
                          :status :ok
                          :behavior-cid actual-cid
                          :fuel-budget budget
-                         :fuel-used (long (or (:steps res) 1))
+                         :fuel-used (schema/long0 (:steps res) 1)
                          :proposal {:valid? true
                                     :conditions (vec (or (:conditions res) []))
                                     :effects []}

@@ -38,25 +38,25 @@
 
 (deftest epoch-duration-aware-defaults-test
   (testing "Known epoch-length-ms scaling points"
-    (is (= 26280 (treasury/effective-bootstrap-sunset-epoch nil 3600000)))
-    (is (= 9460800 (treasury/effective-bootstrap-sunset-epoch nil 10000)))
-    (is (= 7884000 (treasury/effective-bootstrap-sunset-epoch nil 12000)))
-    (is (= 26280 (treasury/effective-bootstrap-sunset-epoch nil nil)))
-    (is (= 9460800 (treasury/effective-bootstrap-sunset-epoch {:epoch-length-ms 10000})))
-    (is (= 9460800 (treasury/effective-bootstrap-sunset-epoch {:tick-interval-ms 10000})))
-    (is (= 7884000 (treasury/effective-bootstrap-sunset-epoch {:config {:epoch-length-ms 12000}})))
-    (is (= 5 (treasury/effective-bootstrap-sunset-epoch 5 10000)))
+    (is (and (= 26280 (treasury/effective-bootstrap-sunset-epoch nil 3600000))
+             (= 9460800 (treasury/effective-bootstrap-sunset-epoch nil 10000))
+             (= 7884000 (treasury/effective-bootstrap-sunset-epoch nil 12000))
+             (= 26280 (treasury/effective-bootstrap-sunset-epoch nil nil))
+             (= 9460800 (treasury/effective-bootstrap-sunset-epoch {:epoch-length-ms 10000}))
+             (= 9460800 (treasury/effective-bootstrap-sunset-epoch {:tick-interval-ms 10000}))
+             (= 7884000 (treasury/effective-bootstrap-sunset-epoch {:config {:epoch-length-ms 12000}}))
+             (= 5 (treasury/effective-bootstrap-sunset-epoch 5 10000))))
     (is (= 100 (treasury/effective-bootstrap-sunset-epoch {:bootstrap-sunset-epoch 100 :epoch-length-ms 10000}))))
 
   (testing "Config presets preserve 1h mainnet default and scale 10s devnet/testnet presets"
-    (is (= 26280 (:bootstrap-sunset-epoch config/default-config)))
-    (is (= 26280 (:bootstrap-sunset-epoch config/mainnet-config)))
-    (is (= 9460800 (:bootstrap-sunset-epoch config/devnet-config)))
-    (is (= 9460800 (:bootstrap-sunset-epoch (config/devnet-6-config))))
-    (is (= 50 (:bootstrap-sunset-epoch (config/devnet-6-config {:bootstrap-sunset-epoch 50}))))
-    (is (= 7884000 (:bootstrap-sunset-epoch (config/devnet-6-config {:epoch-length-ms 12000}))))
-    (is (= 9460800 (:bootstrap-sunset-epoch config/testnet-config)))
-    (is (= 9460800 (:bootstrap-sunset-epoch (config/make-config {:epoch-length-ms 10000}))))
+    (is (and (= 26280 (:bootstrap-sunset-epoch config/default-config))
+             (= 26280 (:bootstrap-sunset-epoch config/mainnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch config/devnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch (config/devnet-6-config)))
+             (= 50 (:bootstrap-sunset-epoch (config/devnet-6-config {:bootstrap-sunset-epoch 50})))
+             (= 7884000 (:bootstrap-sunset-epoch (config/devnet-6-config {:epoch-length-ms 12000})))
+             (= 9460800 (:bootstrap-sunset-epoch config/testnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch (config/make-config {:epoch-length-ms 10000})))))
     (is (= 5 (:bootstrap-sunset-epoch (config/make-config {:epoch-length-ms 10000 :bootstrap-sunset-epoch 5}))))))
 
 (deftest devnet-ep-253600-does-not-burn-custody-test
@@ -92,9 +92,9 @@
                                         :balance 100000
                                         :status :active}}}
             res (vault/apply-bootstrap-sunset v-state 253600)]
-        (is (:ok? res))
-        (is (= 0 (:burned res)))
-        (is (= 100000 (get-in res [:state :vaults "v-boot" :balance])))
+        (is (and (:ok? res)
+                 (= 0 (:burned res))
+                 (= 100000 (get-in res [:state :vaults "v-boot" :balance]))))
         (is (= :active (get-in res [:state :vaults "v-boot" :status])))))))
 
 (defn- make-test-identity []
@@ -129,9 +129,9 @@
     (testing "core/core-mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
       (let [rebound (core-mesh/rebind-restored-state loaded-state active-devnet-cfg ident)
             after-tick (sm/apply-epoch-treasury-boundary rebound 253600)]
-        (is (= 9460800 (:bootstrap-sunset-epoch rebound)))
-        (is (= 9460800 (get-in rebound [:config :bootstrap-sunset-epoch])))
-        (is (= bal (get-in after-tick [:ledger custody-pk :balance])))
+        (is (and (= 9460800 (:bootstrap-sunset-epoch rebound))
+                 (= 9460800 (get-in rebound [:config :bootstrap-sunset-epoch]))
+                 (= bal (get-in after-tick [:ledger custody-pk :balance]))))
         (is (= 0 (:sunset-custody-burned after-tick)))))
 
     (testing "core/core-mesh/rebind-restored-state honors explicit :bootstrap-sunset-epoch override in active config"
@@ -143,9 +143,9 @@
        (testing "shell/core-mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
          (let [rebound (core-mesh/rebind-restored-state loaded-state active-devnet-cfg ident)
                after-tick (sm/apply-epoch-treasury-boundary rebound 253600)]
-           (is (= 9460800 (:bootstrap-sunset-epoch rebound)))
-           (is (= 9460800 (get-in rebound [:config :bootstrap-sunset-epoch])))
-           (is (= bal (get-in after-tick [:ledger custody-pk :balance])))
+           (is (and (= 9460800 (:bootstrap-sunset-epoch rebound))
+                    (= 9460800 (get-in rebound [:config :bootstrap-sunset-epoch]))
+                    (= bal (get-in after-tick [:ledger custody-pk :balance]))))
            (is (= 0 (:sunset-custody-burned after-tick))))))
 
     #?(:clj

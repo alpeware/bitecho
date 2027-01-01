@@ -77,8 +77,8 @@
         (for [[pk rec] (or m {})
               :when (and (some? pk) (map? rec))]
           [(or (kp/normalize-pubkey-hex pk) (str pk))
-           (cond-> {:deleted-ms (long (or (schema/safe-map-get rec :deleted-ms) 0))
-                    :seq (long (or (schema/safe-map-get rec :seq) 0))}
+           (cond-> {:deleted-ms (schema/long0 (schema/safe-map-get rec :deleted-ms))
+                    :seq (schema/long0 (schema/safe-map-get rec :seq))}
              (schema/safe-map-get rec :petname)
              (assoc :petname (str (schema/safe-map-get rec :petname))))])))
 
@@ -95,13 +95,13 @@
         (for [[sid s] (or m {})
               :when (and (some? sid) (map? s))]
           [(str sid)
-           (cond-> {:peer (str (or (schema/safe-map-get s :peer) ""))
+           (cond-> {:peer (str (schema/safe-map-get s :peer))
                     :subnet-id (str (or (schema/safe-map-get s :subnet-id) "global"))
                     :state (str (or (schema/safe-map-get s :state) "unknown"))
-                    :epoch (long (or (schema/safe-map-get s :epoch) 0))
-                    :tx-seq (long (or (schema/safe-map-get s :tx-seq) 0))
-                    :rx-high-seq (long (or (schema/safe-map-get s :rx-high-seq) 0))
-                    :acked-seq (long (or (schema/safe-map-get s :acked-seq) 0))}
+                    :epoch (schema/long0 (schema/safe-map-get s :epoch))
+                    :tx-seq (schema/long0 (schema/safe-map-get s :tx-seq))
+                    :rx-high-seq (schema/long0 (schema/safe-map-get s :rx-high-seq))
+                    :acked-seq (schema/long0 (schema/safe-map-get s :acked-seq))}
              (true? (schema/safe-map-get s :tx-tainted?)) (assoc :tx-tainted? true)
              (true? (schema/safe-map-get s :rekey-required?)) (assoc :rekey-required? true)
              (true? (schema/safe-map-get s :quarantined?)) (assoc :quarantined? true)
@@ -112,10 +112,10 @@
   (let [existing (or (schema/safe-map-get state :session-high-water) {})
         from-sessions (reduce-kv (fn [acc sid s]
                                    (let [prev (schema/safe-map-get existing sid {})
-                                         tx (max (long (or (schema/safe-map-get s :tx-seq) 0))
-                                                 (long (or (schema/safe-map-get prev :tx-seq) 0)))
-                                         rx (max (long (or (schema/safe-map-get s :rx-high-seq) 0))
-                                                 (long (or (schema/safe-map-get prev :rx-high-seq) 0)))]
+                                         tx (max (schema/long0 (schema/safe-map-get s :tx-seq))
+                                                 (schema/long0 (schema/safe-map-get prev :tx-seq)))
+                                         rx (max (schema/long0 (schema/safe-map-get s :rx-high-seq))
+                                                 (schema/long0 (schema/safe-map-get prev :rx-high-seq)))]
                                      (assoc acc sid {:tx-seq tx :rx-high-seq rx})))
                                  (sorted-map)
                                  sessions-map)]
@@ -123,8 +123,8 @@
                  (if (contains? acc (str sid))
                    acc
                    (assoc acc (str sid)
-                          {:tx-seq (long (or (schema/safe-map-get prev :tx-seq) 0))
-                           :rx-high-seq (long (or (schema/safe-map-get prev :rx-high-seq) 0))})))
+                          {:tx-seq (schema/long0 (schema/safe-map-get prev :tx-seq))
+                           :rx-high-seq (schema/long0 (schema/safe-map-get prev :rx-high-seq))})))
                from-sessions
                existing)))
 
@@ -137,12 +137,12 @@
         norm-pk (or (kp/normalize-pubkey-hex (or pubkey (schema/safe-map-get clean-state :pubkey))) "")
         sessions-map (sanitize-sessions (schema/safe-map-get clean-state :sessions))
         subs-vec (vec (sort (distinct (map str (or (schema/safe-map-get clean-state :subscribed-subnets) [])))))
-        pinned-vec (vec (sort (distinct (keep #(when (string? %) (str/lower-case (str/trim %)))
+        pinned-vec (vec (sort (distinct (keep #(when (string? %) (schema/lower-trim %))
                                               (or (schema/safe-map-get clean-state :pinned-cids) #{})))))]
     (cond-> {:schema backup-schema-version
              :pubkey norm-pk
              :node-role (or node-role :light)
-             :seq (max 1 (long (or seq (inc (long (or (schema/safe-map-get clean-state :backup-seq) 0))))))
+             :seq (max 1 (long (or seq (inc (schema/long0 (schema/safe-map-get clean-state :backup-seq))))))
              :created-ms (schema/long0 now-ms)
              :subnet-id (str (or (schema/safe-map-get clean-state :subnet-id) "global"))
              :subscribed-subnets subs-vec
@@ -339,10 +339,10 @@
     (nil? a) b
     (nil? b) a
     :else
-    (let [seq-a (long (or (schema/safe-map-get a :seq) 0))
-          seq-b (long (or (schema/safe-map-get b :seq) 0))
-          ms-a (long (or (schema/safe-map-get a :deleted-ms) 0))
-          ms-b (long (or (schema/safe-map-get b :deleted-ms) 0))]
+    (let [seq-a (schema/long0 (schema/safe-map-get a :seq))
+          seq-b (schema/long0 (schema/safe-map-get b :seq))
+          ms-a (schema/long0 (schema/safe-map-get a :deleted-ms))
+          ms-b (schema/long0 (schema/safe-map-get b :deleted-ms))]
       (cond-> {:seq (max seq-a seq-b)
                :deleted-ms (max ms-a ms-b)}
         (or (schema/safe-map-get b :petname) (schema/safe-map-get a :petname))
@@ -363,8 +363,8 @@
         rt (sanitize-artifact-tombstones restored-tombs)]
     (reduce-kv (fn [acc k ptr]
                  (let [prev (schema/safe-map-get acc k)
-                       prev-seq (long (or (when (map? prev) (schema/safe-map-get prev :pointer/seq)) 0))
-                       next-seq (long (or (when (map? ptr) (schema/safe-map-get ptr :pointer/seq)) 0))]
+                       prev-seq (schema/long0 (when (map? prev) (schema/safe-map-get prev :pointer/seq)))
+                       next-seq (schema/long0 (when (map? ptr) (schema/safe-map-get ptr :pointer/seq)))]
                    (if (or (nil? prev) (>= next-seq prev-seq))
                      (assoc acc k ptr)
                      acc)))
@@ -478,10 +478,10 @@
                  obs (lookup-sid-entry obs-hwm sid)
                  loc-h (lookup-sid-entry local-hwm sid)
                  pay-h (lookup-sid-entry payload-hwm sid)
-                 r-tx (long (or (schema/safe-map-get res-s :tx-seq) 0))
-                 l-tx (long (or (schema/safe-map-get loc-s :tx-seq) 0))
+                 r-tx (schema/long0 (schema/safe-map-get res-s :tx-seq))
+                 l-tx (schema/long0 (schema/safe-map-get loc-s :tx-seq))
                  obs-tx (max (extract-observed-tx-seq obs)
-                             (long (or (schema/safe-map-get loc-h :tx-seq) 0))
+                             (schema/long0 (schema/safe-map-get loc-h :tx-seq))
                              l-tx)
                  merged-s (merge (or loc-s {}) (or res-s {}))
                  incoming-tainted? (or (true? (schema/safe-map-get res-s :tx-tainted?))
@@ -490,11 +490,11 @@
                                        (true? (schema/safe-map-get loc-s :quarantined?)))
                  rollback? (and (some? res-s) (< r-tx obs-tx))
                  quarantine? (or rollback? incoming-tainted?)
-                 fenced-tx (max r-tx obs-tx (long (or (schema/safe-map-get pay-h :tx-seq) 0)))
-                 fenced-rx (max (long (or (schema/safe-map-get res-s :rx-high-seq) 0))
-                                (long (or (schema/safe-map-get loc-s :rx-high-seq) 0))
-                                (long (or (schema/safe-map-get loc-h :rx-high-seq) 0))
-                                (long (or (schema/safe-map-get pay-h :rx-high-seq) 0)))
+                 fenced-tx (max r-tx obs-tx (schema/long0 (schema/safe-map-get pay-h :tx-seq)))
+                 fenced-rx (max (schema/long0 (schema/safe-map-get res-s :rx-high-seq))
+                                (schema/long0 (schema/safe-map-get loc-s :rx-high-seq))
+                                (schema/long0 (schema/safe-map-get loc-h :rx-high-seq))
+                                (schema/long0 (schema/safe-map-get pay-h :rx-high-seq)))
                  final-s (if quarantine?
                            (assoc merged-s
                                   :quarantined? true
@@ -531,8 +531,8 @@
          all-sids)
 
         q-count (count quarantined-ids)
-        restored-seq (max (long (or (schema/safe-map-get base-local :backup-seq) 0))
-                          (long (or (schema/safe-map-get payload :seq) 0)))
+        restored-seq (max (schema/long0 (schema/safe-map-get base-local :backup-seq))
+                          (schema/long0 (schema/safe-map-get payload :seq)))
         tomb-fold (record/fold-tombstones base-local merged-artifact-tombs)
         new-state (cond-> (-> (:state tomb-fold)
                               (assoc :petnames clean-petnames

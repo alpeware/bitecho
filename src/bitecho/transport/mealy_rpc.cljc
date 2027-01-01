@@ -224,7 +224,7 @@
       :else
       (let [h (:harness h-res)
             m (:model m-res)
-            p (str (or prompt ""))]
+            p (str prompt)]
         (case h
           :agy
           {:ok? true :bin "agy" :shell? false
@@ -250,12 +250,6 @@
   "Default maximum UTF-8 byte length of a single `:mealy/chat` reply (Axiom L2)."
   32768)
 
-(defn- clamp-long
-  [v lo hi default-val]
-  (if (integer? v)
-    (max (long lo) (min (long hi) (long v)))
-    (long default-val)))
-
 (defn init-state
   "Creates initial single-authority pure Mealy RPC state map (default-deny, clamped quotas)."
   [& [opts]]
@@ -265,14 +259,14 @@
      :sandbox-mode (or (:sandbox-mode o) :none)
      :allow-unsandboxed? (boolean (:allow-unsandboxed? o))
      :allowed-models (when-let [am (:allowed-models o)] (set (map str am)))
-     :max-sessions (clamp-long (:max-sessions o) 1 32 default-max-sessions)
-     :max-sessions-per-owner (clamp-long (:max-sessions-per-owner o) 1 16 default-max-sessions-per-owner)
-     :max-message-bytes (clamp-long (:max-message-bytes o) 32 262144 default-max-message-bytes)
-     :max-reply-bytes (clamp-long (:max-reply-bytes o) 256 262144 default-max-reply-bytes)
-     :max-traces-per-session (clamp-long (:max-traces-per-session o) 1 1000 default-max-traces-per-session)
-     :max-trace-bytes (clamp-long (:max-trace-bytes o) 256 65536 default-max-trace-bytes)
-     :rate-window-ms (clamp-long (:rate-window-ms o) 1000 600000 default-rate-window-ms)
-     :max-ops-per-owner-per-window (clamp-long (:max-ops-per-owner-per-window o) 1 500 default-max-ops-per-owner-per-window)
+     :max-sessions (peer-rpc/clamp-long (:max-sessions o) 1 32 default-max-sessions)
+     :max-sessions-per-owner (peer-rpc/clamp-long (:max-sessions-per-owner o) 1 16 default-max-sessions-per-owner)
+     :max-message-bytes (peer-rpc/clamp-long (:max-message-bytes o) 32 262144 default-max-message-bytes)
+     :max-reply-bytes (peer-rpc/clamp-long (:max-reply-bytes o) 256 262144 default-max-reply-bytes)
+     :max-traces-per-session (peer-rpc/clamp-long (:max-traces-per-session o) 1 1000 default-max-traces-per-session)
+     :max-trace-bytes (peer-rpc/clamp-long (:max-trace-bytes o) 256 65536 default-max-trace-bytes)
+     :rate-window-ms (peer-rpc/clamp-long (:rate-window-ms o) 1000 600000 default-rate-window-ms)
+     :max-ops-per-owner-per-window (peer-rpc/clamp-long (:max-ops-per-owner-per-window o) 1 500 default-max-ops-per-owner-per-window)
      :generation 1
      :sessions {}
      :owner-rate-windows {}
@@ -331,7 +325,7 @@
         h-res (normalize-harness (or (:harness p) :mock))
         m-res (validate-model (:model p) (:allowed-models st))
         ws-res (validate-workspace-dir (:workspace-dir p) (:workspace-roots st))
-        ttl-ms (clamp-long (:ttl-ms p) min-session-ttl-ms max-session-ttl-ms default-session-ttl-ms)
+        ttl-ms (peer-rpc/clamp-long (:ttl-ms p) min-session-ttl-ms max-session-ttl-ms default-session-ttl-ms)
         owner-count (count (filter #(= authenticated-sender (:owner-pubkey (val %))) (:sessions st)))
         sandbox-ok? (or (= :mock (:harness h-res))
                         (contains? #{:bwrap :container} (:sandbox-mode st))
@@ -382,7 +376,7 @@
         sid (:session-id p)
         msg (:message p)
         sess (get-in st [:sessions sid])
-        timeout-ms (clamp-long (:timeout-ms p) min-turn-timeout-ms max-turn-timeout-ms default-turn-timeout-ms)]
+        timeout-ms (peer-rpc/clamp-long (:timeout-ms p) min-turn-timeout-ms max-turn-timeout-ms default-turn-timeout-ms)]
     (cond
       (nil? sess) (deny st req-id :mealy/chat :mealy-session-not-found nil)
       (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/chat :mealy-session-owner-mismatch :owner-mismatch)
@@ -424,8 +418,8 @@
   (let [p (if (map? payload) payload {})
         sid (:session-id p)
         sess (get-in st [:sessions sid])
-        since-seq (clamp-long (:since-seq p) 0 1000000000 0)
-        lim (clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
+        since-seq (peer-rpc/clamp-long (:since-seq p) 0 1000000000 0)
+        lim (peer-rpc/clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
     (cond
       (nil? sess) (deny st req-id :mealy/traces :mealy-session-not-found nil)
       (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/traces :mealy-session-owner-mismatch :owner-mismatch)

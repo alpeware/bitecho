@@ -152,11 +152,11 @@
                       (:chunks fix))
               stage-eff (first (filter #(= :stage-bundle (:op %)) effs-final))
               swap-eff (first (filter #(= :atomic-swap-and-restart-light-node (:action %)) effs-final))]
-          (is (= :health-checking (:phase st-final)))
-          (is (some? stage-eff))
-          (is (some? swap-eff))
-          (is (= (:total-sha fix) (:cid stage-eff)))
-          (is (bytes-equal? (:full-bytes fix) (:bytes stage-eff)))
+          (is (and (= :health-checking (:phase st-final))
+                   (some? stage-eff)
+                   (some? swap-eff)
+                   (= (:total-sha fix) (:cid stage-eff))
+                   (bytes-equal? (:full-bytes fix) (:bytes stage-eff))))
           ;; Complete health check -> :watching with updated current-cid
           (let [[st-done _] (app-rel/reduce-light-update-tick st-final {:type :health-check-result
                                                                         :healthy? true
@@ -197,9 +197,9 @@
                                                              :reason :http-404
                                                              :generation (:generation st2)})
           man-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs3))]
-      (is (= :fetching-https (:phase st3)))
-      (is (some #(= :light-update-manifest-fallback (:reason %)) effs3))
-      (is (= (:manifest-blob-cid fix) (:cid man-eff)))
+      (is (and (= :fetching-https (:phase st3))
+               (some #(= :light-update-manifest-fallback (:reason %)) effs3)
+               (= (:manifest-blob-cid fix) (:cid man-eff))))
       ;; Deliver manifest blob -> enters :fetching-manifest-chunks
       (let [[st4 _] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
                                                            :cid (:manifest-blob-cid fix)
@@ -242,10 +242,10 @@
                                                                      :cid (:total-sha fix-good)
                                                                      :bytes (:manifest-bytes fix-other)
                                                                      :generation (:generation st1)})]
-        (is (= :watching (:phase st-bad)))
-        (is (nil? (:manifest-assembly st-bad)))
-        (is (not-any? #(= :stage-bundle (:op %)) effs-bad))
-        (is (some #(= :light-update-manifest-invalid (:reason %)) effs-bad))
+        (is (and (= :watching (:phase st-bad))
+                 (nil? (:manifest-assembly st-bad))
+                 (not-any? #(= :stage-bundle (:op %)) effs-bad)
+                 (some #(= :light-update-manifest-invalid (:reason %)) effs-bad)))
         (is (pos? (get-in st-bad [:diagnostics :light-update-manifest-invalid] 0)))))
 
     (testing "Corrupt chunk bytes fail over to healthy relay; all-corrupt exhausts cleanly to :watching"
@@ -263,18 +263,18 @@
                                                                :bytes bad-ch0
                                                                :generation (:generation st2)})
             fo-eff (first (filter #(= :fetch-bundle-blob (:action %)) effs3))]
-        (is (= :fetching-manifest-chunks (:phase st3)))
-        (is (some #(= :light-update-manifest-chunk-mismatch (:reason %)) effs3))
-        (is (some #(= :light-update-relay-failover (:reason %)) effs3))
-        (is (= (:cid ch0) (:cid fo-eff)))
+        (is (and (= :fetching-manifest-chunks (:phase st3))
+                 (some #(= :light-update-manifest-chunk-mismatch (:reason %)) effs3)
+                 (some #(= :light-update-relay-failover (:reason %)) effs3)
+                 (= (:cid ch0) (:cid fo-eff))))
         ;; Branch A: ns2 also corrupt -> exhausts cleanly to :watching
         (let [[st-ex effs-ex] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched
                                                                      :cid (:cid ch0)
                                                                      :bytes bad-ch0
                                                                      :generation (:generation st3)})]
-          (is (= :watching (:phase st-ex)))
-          (is (nil? (:manifest-assembly st-ex)))
-          (is (not-any? #(= :stage-bundle (:op %)) effs-ex))
+          (is (and (= :watching (:phase st-ex))
+                   (nil? (:manifest-assembly st-ex))
+                   (not-any? #(= :stage-bundle (:op %)) effs-ex)))
           (is (some #(= :light-update-blob-fetch-failed (:reason %)) effs-ex)))
         ;; Branch B: ns2 returns authentic chunk 0 -> chunk 1 -> stages cleanly!
         (let [[st4 _] (app-rel/reduce-light-update-tick st3 {:type :blob-fetched

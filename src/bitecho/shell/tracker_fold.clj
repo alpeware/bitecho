@@ -175,8 +175,8 @@
   [parsed out err]
   (if (map? parsed)
     (let [err-code (str/lower-case (str (or (get parsed "error") (get parsed "reason") "")))
-          diag-reason (str/lower-case (str (or (get-in parsed ["diagnose" "reason"]) "")))
-          status (or (get parsed "status") (get parsed "http_status"))]
+          diag-reason (str/lower-case (str (get-in parsed ["diagnose" "reason"])))
+          status (schema/kget parsed "status" "http_status")]
       (and (not (contains? #{401 402 403} status))
            (not (contains? #{"payment-required" "unauthorized" "forbidden" "spend-dac-denied"} err-code))
            (or (= 404 status)
@@ -260,12 +260,12 @@
                       (str "Artifact not found via Storage RPC for " label " at " path))))
             (when (or (not (zero? (long (or (:exit res) -1))))
                       (not (map? parsed))
-                      (not (true? (get parsed "ok"))))
+                      (not= true (get parsed "ok")))
               (throw (ex-info (str "Storage RPC artifact-get failed for " label " at " path ": "
                                    (if (str/blank? err-str) out-str err-str))
                               {:label label :path path :exit (:exit res) :response parsed})))
-            (let [raw-cid (or (get parsed "total_sha256") (get parsed "cid"))
-                  expected-cid (when (string? raw-cid) (str/lower-case (str/trim raw-cid)))]
+            (let [raw-cid (schema/kget parsed "total_sha256" "cid")
+                  expected-cid (when (string? raw-cid) (schema/lower-trim raw-cid))]
               (when-not (and (string? expected-cid) (= 64 (count expected-cid)))
                 (throw (ex-info (str "Missing or invalid CID in Storage RPC receipt for " label " at " path)
                                 {:label label :path path :response parsed})))

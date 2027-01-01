@@ -121,11 +121,11 @@
                                     (swap! http-calls-1 inc)
                                     (cb {"snapshots" []}))}
        #(deliver res1 %))
-      (is (true? (:ok? @res1)))
-      (is (= :wire (:transport @res1)))
-      (is (= 1 @wire-calls-1))
-      (is (= 0 @http-calls-1))
-      (is (nil? (get-in @st1 [:diagnostics :chain-state-http-fallback])))
+      (is (and (true? (:ok? @res1))
+               (= :wire (:transport @res1))
+               (= 1 @wire-calls-1)
+               (= 0 @http-calls-1)
+               (nil? (get-in @st1 [:diagnostics :chain-state-http-fallback]))))
 
       ;; 2. Wire fails -> falls back to HTTP and increments :chain-state-http-fallback
       (let [st2 (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
@@ -186,9 +186,9 @@
                                  (swap! http-calls inc)
                                  (cb {:ok? true :data {"ok" true "source" "http"}}))}
          #(deliver res %))
-        (is (true? (:ok? @res)))
-        (is (= :wire (:transport @res)))
-        (is (= 0 @http-calls))
+        (is (and (true? (:ok? @res))
+                 (= :wire (:transport @res))
+                 (= 0 @http-calls)))
         (is (nil? (get-in @st [:diagnostics :statusz-http-fallback]))))
 
       ;; 2. Wire fails -> HTTP fallback + counted :statusz-http-fallback
@@ -202,10 +202,10 @@
                                  (swap! http-calls inc)
                                  (cb {:ok? true :data {"ok" true "role" "relay" "epoch" 222701}}))}
          #(deliver res %))
-        (is (true? (:ok? @res)))
-        (is (= :http (:transport @res)))
-        (is (true? (:fallback? @res)))
-        (is (= 1 @http-calls))
+        (is (and (true? (:ok? @res))
+                 (= :http (:transport @res))
+                 (true? (:fallback? @res))
+                 (= 1 @http-calls)))
         (is (= 1 (get-in @st [:diagnostics :statusz-http-fallback]))))
 
       ;; 3. Explicit :relay-only? true -> skips wire, no extra fallback diagnostic
@@ -219,8 +219,8 @@
           :fetch-http-statusz! (fn [_url cb]
                                  (cb {:ok? true :data {"ok" true "role" "relay"}}))}
          #(deliver res %))
-        (is (true? (:ok? @res)))
-        (is (= :http (:transport @res)))
-        (is (false? (:fallback? @res)))
-        (is (= 0 @wire-calls))
+        (is (and (true? (:ok? @res))
+                 (= :http (:transport @res))
+                 (false? (:fallback? @res))
+                 (= 0 @wire-calls)))
         (is (= 1 (get-in @st [:diagnostics :statusz-http-fallback])))))))

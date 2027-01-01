@@ -84,10 +84,10 @@
     (testing "apply-principal-rotation migrates [:ledger prev] -> [:ledger new] atomically"
       (let [rot-res (sm/apply-principal-rotation base-state (:rotation-record id) stub-dsa)
             st1 (:state rot-res)]
-        (is (:ok? rot-res))
-        (is (not (contains? (:ledger st1) (:ed-pub-hex id))))
-        (is (= 100000 (get-in st1 [:ledger (:principal-id id) :balance])))
-        (is (= 3 (get-in st1 [:ledger (:principal-id id) :seq])))
+        (is (and (:ok? rot-res)
+                 (not (contains? (:ledger st1) (:ed-pub-hex id)))
+                 (= 100000 (get-in st1 [:ledger (:principal-id id) :balance]))
+                 (= 3 (get-in st1 [:ledger (:principal-id id) :seq]))))
         (is (= ["h3"] (get-in st1 [:ledger (:principal-id id) :deps])))))
 
     (testing "rebind-restored-state (core/mesh & shell/mesh) migrates pre-fix snapshots without double-funding from genesis-ledger"
@@ -134,9 +134,9 @@
       (let [snap-core (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")
             snap-shell (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")]
         (doseq [snap [snap-core snap-shell]]
-          (is (some? snap))
-          (is (= (:ed-pub-hex alice) (:pubkey snap)))
-          (is (= 50000 (:balance snap)))
+          (is (and (some? snap)
+                   (= (:ed-pub-hex alice) (:pubkey snap))
+                   (= 50000 (:balance snap))))
           (is (= 50000 (:spendable snap))))))
 
     (testing "retired Ed25519 transfer sender is REJECTED; ML-DSA-65 transfer to bob's legacy pubkey credits bob's echp1..."
@@ -185,9 +185,9 @@
                  ln-state
                  {"cmd" "transfer" "receiver" bob-pk "amount" 1000 "burn" 500}
                  (:private (:ed-kp alice)))]
-        (is (false? (hub-common/fx-reply res "ok")))
-        (is (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error")))
-        (is (empty? (hub-common/fx-envelopes res)))
+        (is (and (false? (hub-common/fx-reply res "ok"))
+                 (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error"))
+                 (empty? (hub-common/fx-envelopes res))))
         (is (= 1 (get-in res [:state :diagnostics :transfer-missing-mldsa65-keypair])))))
 
     (testing "rotated light-node with ML-DSA-65 keypair in opts produces valid PQC transfer and never stores secret in state"
@@ -327,10 +327,10 @@
                          :maintainer-pubkey (:ed-pub-hex alice)
                          :gross-amount 500
                          :epoch 10}]
-        (is (= 50000 (get-in res-settle [:state :ledger (:principal-id alice) :balance])))
-        (is (= 1 (get-in res-settle [:state :diagnostics :retired-principal-write-rejected])))
-        (is (= 50000 (get-in res-lock [:state :ledger (:principal-id alice) :balance])))
-        (is (= 1 (get-in res-lock [:state :diagnostics :retired-principal-write-rejected])))
+        (is (and (= 50000 (get-in res-settle [:state :ledger (:principal-id alice) :balance]))
+                 (= 1 (get-in res-settle [:state :diagnostics :retired-principal-write-rejected]))
+                 (= 50000 (get-in res-lock [:state :ledger (:principal-id alice) :balance]))
+                 (= 1 (get-in res-lock [:state :diagnostics :retired-principal-write-rejected]))))
         (is (false? (sm/validate-gossiped-receipt? st0 bounty-rcpt)))))
 
     (testing "rotated light-node :settle-intent & :lock-intent with ML-DSA-65 proof succeed end-to-end"
@@ -357,10 +357,10 @@
             lock-ev (assoc (:event (first (hub-common/fx-envelopes ln-lock)))
                            :sender (:ed-pub-hex alice))
             res-lock (sm/handle-event (:state res-settle) lock-ev)]
-        (is (true? (hub-common/fx-reply ln-settle "ok")))
-        (is (= 49000 (get-in res-settle [:state :ledger (:principal-id alice) :balance])))
-        (is (> (get-in res-settle [:state :ledger (:principal-id bob) :balance]) 10000))
-        (is (true? (hub-common/fx-reply ln-lock "ok")))
+        (is (and (true? (hub-common/fx-reply ln-settle "ok"))
+                 (= 49000 (get-in res-settle [:state :ledger (:principal-id alice) :balance]))
+                 (> (get-in res-settle [:state :ledger (:principal-id bob) :balance]) 10000)
+                 (true? (hub-common/fx-reply ln-lock "ok"))))
         (is (= 47000 (get-in res-lock [:state :ledger (:principal-id alice) :balance])))))
 
     (testing "HIGH-1 & HIGH-2: gossip-burn: prefix spoofing and unsigned echp1 receipts are rejected; consensus-mode PQC receipts validate on peer"
@@ -416,15 +416,15 @@
             lock-ev (assoc (:event (first (hub-common/fx-envelopes ln-lock))) :sender (:ed-pub-hex alice))
             staged-lock (sm/handle-event cons-st lock-ev)
             rcpt-lock (first (:pending-receipts (:state staged-lock)))]
-        (is (false? (sm/validate-gossiped-receipt? cons-st spoof-settle)))
-        (is (false? (sm/validate-gossiped-receipt? cons-st spoof-lock)))
-        (is (false? (sm/validate-gossiped-receipt? cons-st unsigned-echp1-settle)))
-        (is (false? (sm/validate-gossiped-receipt? cons-st unsigned-echp1-bounty)))
-        (is (some? rcpt-settle))
-        (is (map? (:principal-proof rcpt-settle)))
-        (is (true? (sm/validate-gossiped-receipt? cons-st rcpt-settle)))
-        (is (some? rcpt-lock))
-        (is (map? (:principal-proof rcpt-lock)))
+        (is (and (false? (sm/validate-gossiped-receipt? cons-st spoof-settle))
+                 (false? (sm/validate-gossiped-receipt? cons-st spoof-lock))
+                 (false? (sm/validate-gossiped-receipt? cons-st unsigned-echp1-settle))
+                 (false? (sm/validate-gossiped-receipt? cons-st unsigned-echp1-bounty))
+                 (some? rcpt-settle)
+                 (map? (:principal-proof rcpt-settle))
+                 (true? (sm/validate-gossiped-receipt? cons-st rcpt-settle))
+                 (some? rcpt-lock)
+                 (map? (:principal-proof rcpt-lock))))
         (is (true? (sm/validate-gossiped-receipt? cons-st rcpt-lock)))))
 
     (testing "r3 Lumen HIGH-1 & HIGH-2: register-home-set, release-intent, refund-intent, bounty-create/settle, and live rotate-principal atom"
@@ -513,27 +513,27 @@
                                  :mldsa65-pk-hex (:mldsa-pk-hex alice)
                                  :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))})
             after-rot (light-rt/identity->pqc-cmd-opts ident-live)]
-        (is (true? (sm/validate-gossiped-receipt? cons-st rhs-rcpt)))
-        (is (true? (hub-common/fx-reply ln-rel1 "ok")))
-        (is (some? rcpt-rel1))
-        (is (map? (:principal-proof rcpt-rel1)))
-        (is (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-rel1)))
-        (is (true? (hub-common/fx-reply ln-ref1 "ok")))
-        (is (some? rcpt-ref1))
-        (is (map? (:principal-proof rcpt-ref1)))
-        (is (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-ref1)))
-        (is (true? (hub-common/fx-reply ln-bc "ok")))
-        (is (some? bc-rcpt))
-        (is (= (:principal-id alice) (:maintainer-pubkey bc-rcpt)))
-        (is (map? (:principal-proof bc-rcpt)))
-        (is (true? (sm/validate-gossiped-receipt? cons-st bc-rcpt)))
-        (is (true? (hub-common/fx-reply ln-bs "ok")))
-        (is (some? bs-rcpt))
-        (is (= (:principal-id alice) (:maintainer-pubkey bs-rcpt)))
-        (is (map? (:principal-proof bs-rcpt)))
-        (is (true? (sm/validate-gossiped-receipt? cons-with-bounty bs-rcpt)))
-        (is (nil? (:principal-id before-rot)))
-        (is (= (:principal-id alice) (:principal-id after-rot)))
+        (is (and (true? (sm/validate-gossiped-receipt? cons-st rhs-rcpt))
+                 (true? (hub-common/fx-reply ln-rel1 "ok"))
+                 (some? rcpt-rel1)
+                 (map? (:principal-proof rcpt-rel1))
+                 (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-rel1))
+                 (true? (hub-common/fx-reply ln-ref1 "ok"))
+                 (some? rcpt-ref1)
+                 (map? (:principal-proof rcpt-ref1))
+                 (true? (sm/validate-gossiped-receipt? cons-locked1 rcpt-ref1))
+                 (true? (hub-common/fx-reply ln-bc "ok"))
+                 (some? bc-rcpt)
+                 (= (:principal-id alice) (:maintainer-pubkey bc-rcpt))
+                 (map? (:principal-proof bc-rcpt))
+                 (true? (sm/validate-gossiped-receipt? cons-st bc-rcpt))
+                 (true? (hub-common/fx-reply ln-bs "ok"))
+                 (some? bs-rcpt)
+                 (= (:principal-id alice) (:maintainer-pubkey bs-rcpt))
+                 (map? (:principal-proof bs-rcpt))
+                 (true? (sm/validate-gossiped-receipt? cons-with-bounty bs-rcpt))
+                 (nil? (:principal-id before-rot))
+                 (= (:principal-id alice) (:principal-id after-rot))))
         (is (= (:mldsa-pk-hex alice) (:mldsa65-pk-hex after-rot)))))
 
     (testing "r3 Axiom seq 2039 HIGH: unsigned gossip-burn cap & strict validator membership reject zero-key drain"
@@ -582,11 +582,11 @@
             deliver-env (first (filter #(= :on-deliver (get-in % [:event :type])) (hub-common/fx-envelopes ln-res)))
             decoded (when deliver-env
                       (fressian/decode (byte-array (map unchecked-byte (get-in deliver-env [:event :payload])))))]
-        (is (true? (hub-common/fx-reply ln-res "ok")))
-        (is (some? deliver-env))
-        (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
-        (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))
-        (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))
+        (is (and (true? (hub-common/fx-reply ln-res "ok"))
+                 (some? deliver-env)
+                 (= (:principal-id alice) (get-in decoded [:transfer :sender]))
+                 (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg]))
+                 (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig]))))
         (let [alice-signer {:signer-alg :mldsa65
                             :signer-pk (:public-key (:mldsa-kp alice))
                             :signer-sk (:private-key (:mldsa-kp alice))

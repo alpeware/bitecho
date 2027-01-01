@@ -12,6 +12,7 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.memento.constants :as mem-const]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -97,14 +98,14 @@
    (str (:network-uri descriptor))
    (str/lower-case (str (:network-genesis-cid descriptor)))
    (str (:path descriptor))
-   (long (or (:version descriptor) 1))
+   (schema/long0 (:version descriptor) 1)
    (normalize-spki-pubkey pubkey)])
 
-(defn- normalize-owner-multisig
+(defn- circle-norm-owner-multisig
   [ms]
   (when (map? ms)
     (let [pks (principal/dedup-spki-pubkeys (:pubkeys ms))
-          th (long (or (:threshold ms) 0))]
+          th (schema/long0 (:threshold ms))]
       {:threshold th :pubkeys pks})))
 
 (defn create-entity-descriptor
@@ -119,7 +120,7 @@
          gen-cid (str/lower-case (str/trim (str (:network-genesis-cid fields))))
          path (str/replace (str/trim (str (:path fields))) #"^/+|/+$" "")
          uri (or (:uri fields) (str net-uri "/" path))
-         owner-ms (normalize-owner-multisig (:owner-multisig fields))
+         owner-ms (circle-norm-owner-multisig (:owner-multisig fields))
          norm-members (into (sorted-map)
                             (keep (fn [[k v]]
                                     (when-let [spki (normalize-spki-pubkey k)]
@@ -136,7 +137,7 @@
                        :subnet-id (or (:subnet-id fields) uri)
                        :parent-path (:parent-path fields)
                        :lease-holder-uri (:lease-holder-uri fields)
-                       :version (long (or (:version fields) 1))
+                       :version (schema/long0 (:version fields) 1)
                        :prev-descriptor-cid (:prev-descriptor-cid fields)
                        :owner-multisig owner-ms
                        :members norm-members
@@ -144,7 +145,7 @@
                        :consent-round-cid (:consent-round-cid fields)
                        :vault-id (:vault-id fields)
                        :custody-bucket (:custody-bucket fields)
-                       :allocation-ech (long (or (:allocation-ech fields) 0))
+                       :allocation-ech (schema/long0 (:allocation-ech fields))
                        :policy (merge {:human-anchor nil
                                        :human-anchor-sunset-epoch default-human-anchor-sunset-epoch
                                        :delegated-path-prefix (str path "/")
@@ -153,8 +154,8 @@
                                       (:policy fields))
                        :retention-policy (:retention-policy fields)
                        :storage-accounting (:storage-accounting fields)
-                       :issued-epoch (long (or (:issued-epoch fields) 0))
-                       :expires-epoch (long (or (:expires-epoch fields) 0))}
+                       :issued-epoch (schema/long0 (:issued-epoch fields))
+                       :expires-epoch (schema/long0 (:expires-epoch fields))}
                 (:canonical-circle fields) (assoc :canonical-circle (:canonical-circle fields))
                 (:home-set fields) (assoc :home-set (:home-set fields)))
          tuple (descriptor-signing-tuple base)
@@ -278,7 +279,7 @@
          prev (:prev-descriptor ctx)
          owner-ms (:owner-multisig desc)
          pks (principal/dedup-spki-pubkeys (:pubkeys owner-ms))
-         th (long (or (:threshold owner-ms) 0))
+         th (schema/long0 (:threshold owner-ms))
          disc (mem-const/validate-pointer-discipline desc)
          hier (valid-hierarchy-and-containment? desc)
          tuple (descriptor-signing-tuple desc)
@@ -286,7 +287,7 @@
          expected-gen (:network-genesis-cid ctx)
          signing-ms (if prev (:owner-multisig prev) owner-ms)
          signing-pks (principal/dedup-spki-pubkeys (:pubkeys signing-ms))
-         signing-th (long (or (:threshold signing-ms) 1))
+         signing-th (schema/long0 (:threshold signing-ms) 1)
          sig-opts {:allow-v0? (not (boolean (:require-pqc-identity? ctx))) :context :dac}
          valid-sig-count (principal/quorum-threshold-count signing-pks tuple (:owner-signatures desc) twin-set ctx)
          prev-pks-set (if prev (set (principal/dedup-spki-pubkeys (get-in prev [:owner-multisig :pubkeys]))) #{})
@@ -313,7 +314,7 @@
 
        ;; F9: Constitutional entity descriptors and rotations MUST carry a valid 64-char hex :consent-round-cid
        (and (or (contains? #{"root" "root/protocol" "root/inc"} (:path desc))
-                (> (long (or (:version desc) 1)) 1)
+                (> (schema/long0 (:version desc) 1) 1)
                 (some? (:consent-round-cid desc)))
             (not (principal/desc-valid-cid-64? (:consent-round-cid desc))))
        (principal/desc-diag-fail :missing-or-invalid-consent-round-cid)
@@ -417,7 +418,7 @@
         delegate (when-let [d (:delegate-link-pubkey round)] (normalize-spki-pubkey d))
         ballots (into {} (keep (fn [[pk v]] (when-let [id (normalize-spki-pubkey pk)] [id v]))) (:ballots round))
         vote-of #(if (map? %) (:vote %) %)
-        quorum (long (or (:quorum-size round) 1))
+        quorum (schema/long0 (:quorum-size round) 1)
         non-twin-consents (count (filter (fn [[pk v]] (and (= :consent (vote-of v)) (not (twin? pk)))) ballots))]
     (cond
       (or (twin? lead) (twin? delegate) (some twin? (keys ballots))) (principal/desc-diag-fail :advisory-twin-cannot-consent)
@@ -425,7 +426,7 @@
       (or (empty? ballots) (not (string? proposal-cid)) (str/blank? proposal-cid)
           (some (fn [[pk v]]
                   (not (verify-circle-sig pk (consent-ballot-signing-tuple proposal-cid pk (vote-of v))
-                                          (when (map? v) (or (:principal-proof v) (:signature v)))
+                                          (when (map? v) (schema/kget v :principal-proof :signature))
                                           {:allow-v0? allow-v0? :context :vote})))
                 ballots))
       (principal/desc-diag-fail :invalid-ballot-signature)
@@ -446,7 +447,7 @@
         c-vault-id (:vault-id circle-desc)
         c-vault (read-v c-vault-id)
         p-vault (read-v parent-vault-id)
-        has-principal? (and c-vault (pos? (long (or (:balance c-vault) 0))))]
+        has-principal? (and c-vault (pos? (schema/long0 (:balance c-vault))))]
     (cond
       (nil? circle-desc) (principal/desc-diag-fail :circle-not-found {:path circle-path})
       (= :sovereign-id (:entity-kind circle-desc)) (principal/desc-diag-fail :sovereign-root-cannot-be-dissolved)
@@ -458,7 +459,7 @@
                                                           :parent-bucket (:custody-bucket p-vault)})
       (not (:ok? c-res)) c-res
       :else
-      (let [principal (long (or (:balance c-vault) 0))
+      (let [principal (schema/long0 (:balance c-vault))
             revoked-leases (into []
                                  (keep (fn [[p d]]
                                          (when (and (= :seat-lease (:entity-kind d))
@@ -469,7 +470,7 @@
                         state
                         revoked-leases)
             st2 (assoc-in st1 [:entity-descriptors circle-path :status] :dissolved)
-            ep (long (or (:epoch state) 0))]
+            ep (schema/long0 (:epoch state))]
         (if has-principal?
           (let [fail (fn [code r vid]
                        {:ok? false :error (or (:error r) code) :state state
@@ -495,9 +496,9 @@
   [descriptor {:keys [new-owner-multisig guardian-signatures current-epoch require-pqc-identity?]}]
   (let [rp (get-in descriptor [:policy :recovery-policy])
         guardians (principal/dedup-spki-pubkeys (:guardians rp))
-        th (long (or (:threshold rp) 0))
-        tl (long (or (:timelock-epochs rp) 0))
-        tuple ["bitecho-recovery-v1" (:uri descriptor) (normalize-owner-multisig new-owner-multisig) (long current-epoch)]
+        th (schema/long0 (:threshold rp))
+        tl (schema/long0 (:timelock-epochs rp))
+        tuple ["bitecho-recovery-v1" (:uri descriptor) (circle-norm-owner-multisig new-owner-multisig) (long current-epoch)]
         valid-g (principal/quorum-threshold-count guardians tuple guardian-signatures #{} {:require-pqc-identity? require-pqc-identity?})]
     (cond
       (or (empty? guardians) (< th 1))
@@ -511,7 +512,7 @@
 
       :else
       {:ok? true
-       :pending-recovery {:new-owner-multisig (normalize-owner-multisig new-owner-multisig)
+       :pending-recovery {:new-owner-multisig (circle-norm-owner-multisig new-owner-multisig)
                           :initiated-epoch (long current-epoch)
                           :executable-epoch (+ (long current-epoch) tl)
                           :status :pending}})))
@@ -521,7 +522,7 @@
   [descriptor pending-recovery]
   ["bitecho-cancel-recovery-v1"
    (str (:uri descriptor))
-   (long (or (:initiated-epoch pending-recovery) 0))])
+   (schema/long0 (:initiated-epoch pending-recovery))])
 
 (defn cancel-recovery
   "Authenticates and cancels a pending timelocked recovery (F15).
@@ -530,7 +531,7 @@
   [descriptor pending-recovery {:keys [owner-signatures advisory-twin-pubkeys require-pqc-identity?]}]
   (let [owner-ms (:owner-multisig descriptor)
         owners (principal/dedup-spki-pubkeys (:pubkeys owner-ms))
-        th (long (or (:threshold owner-ms) 1))
+        th (schema/long0 (:threshold owner-ms) 1)
         valid-sigs (principal/quorum-threshold-count owners (cancel-recovery-signing-tuple descriptor pending-recovery)
                                                      owner-signatures (or advisory-twin-pubkeys #{})
                                                      {:require-pqc-identity? require-pqc-identity?})]
@@ -580,7 +581,7 @@
                       (when-let [r (:rng opts)] (crypto/next-bytes r #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))))
                       (throw (ex-info "missing nonce" {:error :missing-nonce-bytes})))
          ciphertext (crypto/secretbox group-key-bytes nonce-24 plaintext)
-         norm-ms (normalize-owner-multisig (:owner-multisig descriptor))
+         norm-ms (circle-norm-owner-multisig (:owner-multisig descriptor))
          base (cond-> (merge {:bitecho/type :directory/encrypted-entity-envelope :schema-version 2 :visibility :shared-encrypted
                               :blinded-path (or (:blinded-path opts)
                                                 (blinded-subpath (or (:parent-path descriptor) "root") (:path descriptor) group-key-bytes))
@@ -589,7 +590,7 @@
                               :nonce-hex (hex-lower nonce-24) :ciphertext-hex (hex-lower ciphertext)}
                              (select-keys descriptor [:network-uri :network-genesis-cid :version :prev-descriptor-cid :retention-policy]))
                 norm-ms (assoc :owner-multisig norm-ms))
-         signers (or (:owner-signers opts) (:signers opts))
+         signers (schema/kget opts :owner-signers :signers)
          tuple (encrypted-envelope-signing-tuple base)
          owner-sigs (cond
                       (seq signers)
@@ -614,7 +615,7 @@
         exp-gen (:network-genesis-cid ctx)
         ms (or (get-in ctx [:prev-descriptor :owner-multisig])
                (:owner-multisig ctx)
-               (let [env-ms (normalize-owner-multisig (:owner-multisig envelope))]
+               (let [env-ms (circle-norm-owner-multisig (:owner-multisig envelope))]
                  (when (and env-ms (= (sha256-canon-hex env-ms) (:owner-multisig-commitment envelope))) env-ms)))
         owners (when (map? ms) (principal/dedup-spki-pubkeys (:pubkeys ms)))
         th (long (or (when (map? ms) (:threshold ms)) 0))
@@ -695,12 +696,12 @@
                       :schema-version 2
                       :network-uri (str/trim (str (:network-uri fields)))
                       :network-genesis-cid (str/lower-case (str/trim (str (:network-genesis-cid fields))))
-                      :version (long (or (:version fields) 1))
+                      :version (schema/long0 (:version fields) 1)
                       :prev-descriptor-cid (:prev-descriptor-cid fields)
-                      :not-before-epoch (long (or (:not-before-epoch fields) 0))
-                      :epoch-finalized (long (or (:epoch-finalized fields) 0))
-                      :epoch-effective (long (or (:epoch-effective fields) 0))
-                      :quorum-threshold (long (or (:quorum-threshold fields) 1))
+                      :not-before-epoch (schema/long0 (:not-before-epoch fields))
+                      :epoch-finalized (schema/long0 (:epoch-finalized fields))
+                      :epoch-effective (schema/long0 (:epoch-effective fields))
+                      :quorum-threshold (schema/long0 (:quorum-threshold fields) 1)
                       :delegated-operator-circle (:delegated-operator-circle fields)
                       :consent-round-cid (:consent-round-cid fields)
                       :committee norm-comm
@@ -735,10 +736,10 @@
         base {:bitecho/type :cold-root-recovery
               :network-uri (str/trim (str (:network-uri fields)))
               :network-genesis-cid (str/lower-case (str/trim (str (:network-genesis-cid fields))))
-              :recovery-seq (long (or (:recovery-seq fields) 0))
+              :recovery-seq (schema/long0 (:recovery-seq fields))
               :last-known-finalized-block-hash (str/lower-case (str/trim (str (:last-known-finalized-block-hash fields))))
               :committee norm-comm
-              :quorum-threshold (long (or (:quorum-threshold fields) 1))}
+              :quorum-threshold (schema/long0 (:quorum-threshold fields) 1)}
         tuple (cold-root-recovery-signing-tuple base)
         sigs (into (sorted-map)
                    (keep (fn [{:keys [pubkey privkey]}]
@@ -752,7 +753,7 @@
   [bundle ctx]
   (let [root-ms (:root-owner-multisig ctx)
         root-pks (principal/dedup-spki-pubkeys (:pubkeys root-ms))
-        root-th (long (or (:threshold root-ms) 1))
+        root-th (schema/long0 (:threshold root-ms) 1)
         twin-set (or (:advisory-twin-pubkeys ctx) #{})
         tuple (cold-root-recovery-signing-tuple bundle)
         valid-sigs (principal/quorum-threshold-count root-pks tuple (:root-signatures bundle) twin-set ctx)
@@ -783,8 +784,8 @@
    in `:validator-set-history` and emitting a high-severity `:cold-root-recovery-activated` diagnostic."
   [state bundle ctx]
   (let [v-res (verify-cold-root-recovery-bundle bundle ctx)
-        last-fin (long (or (:last-finalized-epoch state) 0))
-        rec-seq (long (or (:recovery-seq bundle) 0))]
+        last-fin (schema/long0 (:last-finalized-epoch state))
+        rec-seq (schema/long0 (:recovery-seq bundle))]
     (cond
       (not (:ok? v-res)) v-res
 
@@ -812,7 +813,7 @@
    canonical Fressian `:cold-root-recovery` bundle, and applies it via `apply-cold-root-recovery`.
    Fails closed with counted `:diagnose` on CID mismatch, decode failure, or invalid signatures."
   [state expected-cid raw-bytes ctx]
-  (let [norm-cid (when (string? expected-cid) (str/lower-case (str/trim expected-cid)))]
+  (let [norm-cid (when (string? expected-cid) (schema/lower-trim expected-cid))]
     (cond
       (not (principal/desc-valid-cid-64? norm-cid))
       (principal/desc-diag-fail :invalid-cold-root-recovery-cid {:cid expected-cid})
@@ -848,12 +849,12 @@
   "Enforces §8.2 G4 per-root, per-asset bridge caps and global conservation:
    sum(wrapped_supply(r, A)) <= locked_escrow(origin(A), A) with automatic circuit-breaking `:diagnose`."
   [bridge-state {:keys [target-root amount]}]
-  (let [amt (long (or amount 0))
+  (let [amt (schema/long0 amount)
         root-cap (long (get-in bridge-state [:per-root-cap target-root] 0))
         curr-root (long (get-in bridge-state [:wrapped-supply target-root] 0))
         next-root (+ curr-root amt)
         total-wrapped (+ amt (reduce + 0 (vals (:wrapped-supply bridge-state))))
-        locked (long (or (:locked-escrow bridge-state) 0))]
+        locked (schema/long0 (:locked-escrow bridge-state))]
     (cond
       (<= amt 0)
       (principal/desc-diag-fail :invalid-bridge-amount)
@@ -889,7 +890,7 @@
   "Computes canonical lowercase 64-hex SHA-256 CID of a VCS gate config map."
   [config-map]
   (let [body {:schema vcs-gate-config-schema
-              :config-seq (long (or (:config-seq config-map) 0))
+              :config-seq (schema/long0 (:config-seq config-map))
               :active-signers (principal/dedup-spki-pubkeys (:active-signers config-map))
               :w4-ms-signers (principal/dedup-spki-pubkeys (:w4-ms-signers config-map))
               :signer-revocations (principal/dedup-spki-pubkeys (:signer-revocations config-map))
@@ -897,7 +898,7 @@
               :lkg-targets (into (sorted-map)
                                  (map (fn [[p cids]]
                                         [p (vec (sort (distinct (keep #(when (principal/desc-valid-cid-64? %)
-                                                                         (str/lower-case (str/trim %)))
+                                                                         (schema/lower-trim %))
                                                                       cids))))]))
                                  (or (:lkg-targets config-map) {}))}]
     (str/lower-case (crypto/sha256-hex (fressian/encode-canonical body)))))
@@ -909,8 +910,8 @@
    (str repo)
    (str pointer-path)
    (long seq)
-   (str/lower-case (str/trim (str target-cid)))
-   (str/lower-case (str/trim (str config-cid)))
+   (schema/lower-trim (str target-cid))
+   (schema/lower-trim (str config-cid))
    (str receipt-id)])
 
 (defn vcs-gate-rollback-signing-payload
@@ -920,8 +921,8 @@
    (str repo)
    (str pointer-path)
    (long seq)
-   (str/lower-case (str/trim (str rollback-target-cid)))
-   (str/lower-case (str/trim (str config-cid)))
+   (schema/lower-trim (str rollback-target-cid))
+   (schema/lower-trim (str config-cid))
    (str receipt-id)])
 
 (defn verify-gate-receipt-persistence-contract
@@ -948,7 +949,7 @@
    :phase :unsynced
    :generation 1
    :genesis-gate-config-cid (when (principal/desc-valid-cid-64? genesis-gate-config-cid)
-                              (str/lower-case (str/trim genesis-gate-config-cid)))
+                              (schema/lower-trim genesis-gate-config-cid))
    :active-config nil
    :record-table (record/mount-record-table)
    :ratified-targets {}
@@ -987,7 +988,7 @@
   [ratified-targets lkg-targets]
   (reduce-kv
    (fn [acc path cids]
-     (let [valid-cids (set (keep #(when (principal/desc-valid-cid-64? %) (str/lower-case (str/trim %))) cids))]
+     (let [valid-cids (set (keep #(when (principal/desc-valid-cid-64? %) (schema/lower-trim %)) cids))]
        (if (seq valid-cids)
          (update acc path (fnil into #{}) valid-cids)
          acc)))
@@ -1005,7 +1006,7 @@
   "Pure single-authority replay reducer `(gate-step s ev) -> [s' effects]` for BIP-052
    `:content-bound-stage2-gate` (Rule 2, Rule 4, Rule 5, `0` atoms)."
   [s ev]
-  (let [cur-gen (long (or (:generation s) 1))
+  (let [cur-gen (schema/long0 (:generation s) 1)
         ev-gen (:generation ev)]
     (cond
       (and (some? ev-gen) (not (integer? ev-gen)))
@@ -1074,7 +1075,7 @@
                          (integer? raw-next-seq))
               (gate-refuse s :invalid-gate-config {:path ptr-path :reason :invalid-config-seq-or-schema})
               (let [next-seq (long raw-next-seq)
-                    cur-seq (long (or (:config-seq active-cfg) 0))
+                    cur-seq (schema/long0 (:config-seq active-cfg))
                     next-cid (vcs-gate-config-cid next-cfg)
                     next-active (principal/dedup-spki-pubkeys (:active-signers next-cfg))
                     next-w4 (principal/dedup-spki-pubkeys (:w4-ms-signers next-cfg))
@@ -1150,7 +1151,7 @@
                   active-cfg (:active-config s)
                   cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
                                (long (get-in s [:pointers ptr-path :seq] 0)))
-                  norm-target (when (principal/desc-valid-cid-64? target-cid) (str/lower-case (str/trim target-cid)))
+                  norm-target (when (principal/desc-valid-cid-64? target-cid) (schema/lower-trim target-cid))
                   gated? (gated-pointer-path? active-cfg ptr-path)
                   rcpt (:receipt ev)
                   rid (:receipt-id rcpt)
@@ -1215,7 +1216,7 @@
                   active-cfg (:active-config s)
                   cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
                                (long (get-in s [:pointers ptr-path :seq] 0)))
-                  norm-rb (when (principal/desc-valid-cid-64? rb-cid) (str/lower-case (str/trim rb-cid)))
+                  norm-rb (when (principal/desc-valid-cid-64? rb-cid) (schema/lower-trim rb-cid))
                   rcpt (:receipt ev)
                   rid (:receipt-id rcpt)
                   repo (or (:repo ev) "bitecho")
@@ -1223,7 +1224,7 @@
                   cur-rev (:signer-revocations s)
                   twins (:advisory-twin-pubkeys s)]
               (cond
-                (>= (long (or (:consecutive-unratified-rollbacks s) 0)) 1)
+                (>= (schema/long0 (:consecutive-unratified-rollbacks s)) 1)
                 (gate-refuse s :rollback-cap-exceeded {:path ptr-path :seq ptr-seq})
 
                 (<= ptr-seq cur-seq)

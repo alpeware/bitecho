@@ -50,27 +50,17 @@
            (do (.append sb (char ch))
                (recur))))))))
 
-(defn- build-received-eml
-  [{:keys [id domain remote-ip helo received-at raw-eml]}]
-  (let [sdf (SimpleDateFormat. "EEE, d MMM yyyy HH:mm:ss Z" Locale/US)
-        date-str (.format sdf (Date. (long received-at)))
-        hdr (str "Received: from " (or helo "unknown") " ([" (or remote-ip "127.0.0.1") "])\r\n"
-                 "        by " (or domain "localhost") " with ESMTP\r\n"
-                 "        id " id "; " date-str "\r\n")]
-    (if (str/starts-with? (str/trim (or raw-eml "")) "Received:")
-      raw-eml
-      (str hdr raw-eml))))
-
 (defn- deliver-mail-to-subnet!
   [subnet-runtime domain remote-ip deliver-eff ^AtomicLong seq-counter]
   (let [received-at (System/currentTimeMillis)
         msg-id (str (UUID/randomUUID))
-        full-eml (build-received-eml {:id msg-id
-                                      :domain domain
-                                      :remote-ip remote-ip
-                                      :helo (:helo deliver-eff)
-                                      :received-at received-at
-                                      :raw-eml (:data-str deliver-eff)})
+        date-str (.format (SimpleDateFormat. "EEE, d MMM yyyy HH:mm:ss Z" Locale/US) (Date. (long received-at)))
+        full-eml (core-infra/build-received-eml {:id msg-id
+                                                 :domain domain
+                                                 :remote-ip remote-ip
+                                                 :helo (:helo deliver-eff)
+                                                 :date-str date-str
+                                                 :raw-eml (:data-str deliver-eff)})
         blob (data/make-blob (fressian/utf8->bytes full-eml) "message/rfc822")
         cid8 (subs (:blob/cid blob) 0 8)
         auth-pub (:default-sender subnet-runtime)

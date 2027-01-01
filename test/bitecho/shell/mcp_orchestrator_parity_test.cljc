@@ -138,9 +138,9 @@
                                           async-exec write-json #(reset! res-call %))
         (mcp/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 3 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "boom"}}}
                                           async-exec write-json #(reset! res-boom %))
-        (is (= mcp/mcp-protocol-version (get-in @res-init ["result" "protocolVersion"])))
-        (is (nil? @res-notif))
-        (is (= false (get-in @res-call ["result" "isError"])))
+        (is (and (= mcp/mcp-protocol-version (get-in @res-init ["result" "protocolVersion"]))
+                 (nil? @res-notif)
+                 (= false (get-in @res-call ["result" "isError"]))))
         (is (= true (get-in @res-boom ["result" "isError"])))))
 
     (testing "mcp/handle-mcp-http-jsonrpc-body-async maps parse errors -> 400, notifications -> 202 nil, valid -> 200"
@@ -150,10 +150,10 @@
                                                 parse-json async-exec write-json #(reset! r202 %))
         (mcp/handle-mcp-http-jsonrpc-body-async "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"
                                                 parse-json async-exec write-json #(reset! r200 %))
-        (is (= 400 (:status @r400)))
-        (is (= -32700 (get-in @r400 [:body "error" "code"])))
-        (is (= {:status 202 :body nil} @r202))
-        (is (= 200 (:status @r200)))
+        (is (and (= 400 (:status @r400))
+                 (= -32700 (get-in @r400 [:body "error" "code"]))
+                 (= {:status 202 :body nil} @r202)
+                 (= 200 (:status @r200))))
         (is (= (count mcp/curated-mcp-tools)
                (count (get-in @r200 [:body "result" "tools"]))))))
 
@@ -163,9 +163,9 @@
         (mcp/handle-mcp-jsonrpc-line-async! "bad" parse-json write-json async-exec #(reset! rm %))
         (mcp/handle-mcp-jsonrpc-line-async! "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bitecho_identity\",\"arguments\":{\"action\":\"status\"}}}"
                                             parse-json write-json async-exec #(reset! rc %))
-        (is (nil? @rb))
-        (is (= -32700 (get-in @rm ["error" "code"])))
-        (is (= 9 (get @rc "id")))
+        (is (and (nil? @rb)
+                 (= -32700 (get-in @rm ["error" "code"]))
+                 (= 9 (get @rc "id"))))
         (is (= false (get-in @rc ["result" "isError"])))))))
 
 #?(:clj
@@ -302,10 +302,10 @@
                          f2 (future (http-req client "POST" (str base "/mcp") body-b {"Content-Type" "application/json"}))
                          r1 @f1
                          r2 @f2]
-                     (is (= 200 (.statusCode r1)))
-                     (is (= 200 (.statusCode r2)))
-                     (is (= false (get-in (json/read-str (.body r1)) ["result" "isError"])))
-                     (is (= false (get-in (json/read-str (.body r2)) ["result" "isError"])))
+                     (is (and (= 200 (.statusCode r1))
+                              (= 200 (.statusCode r2))
+                              (= false (get-in (json/read-str (.body r1)) ["result" "isError"]))
+                              (= false (get-in (json/read-str (.body r2)) ["result" "isError"]))))
                      (is (= 1 @max-in-flight)))))))
            (finally
              (when-let [stop! (:stop! srv)] (stop!))
@@ -329,21 +329,21 @@
            (let [out-lines (->> (str/split-lines (.toString sw))
                                 (remove str/blank?)
                                 (mapv json/read-str))]
-             (is (= 3 (count out-lines)))
-             (is (= -32700 (get-in (nth out-lines 0) ["error" "code"])))
-             (is (= 10 (get (nth out-lines 1) "id")))
-             (is (= 11 (get (nth out-lines 2) "id")))
+             (is (and (= 3 (count out-lines))
+                      (= -32700 (get-in (nth out-lines 0) ["error" "code"]))
+                      (= 10 (get (nth out-lines 1) "id"))
+                      (= 11 (get (nth out-lines 2) "id"))))
              (is (= false (get-in (nth out-lines 2) ["result" "isError"]))))
            (finally
              (doseq [f (reverse (file-seq sd))] (.delete f))))))))
 
 (deftest test-parse-mcp-content-length
   (testing "parse-mcp-content-length handles missing/invalid/valid and clamps >Long/unsafe integers cleanly to 413"
-    (is (= 0 (mcp/parse-mcp-content-length nil)))
-    (is (= 0 (mcp/parse-mcp-content-length "")))
-    (is (= 0 (mcp/parse-mcp-content-length "abc")))
-    (is (= 0 (mcp/parse-mcp-content-length "-10")))
-    (is (= 256 (mcp/parse-mcp-content-length " 256 ")))
+    (is (and (= 0 (mcp/parse-mcp-content-length nil))
+             (= 0 (mcp/parse-mcp-content-length ""))
+             (= 0 (mcp/parse-mcp-content-length "abc"))
+             (= 0 (mcp/parse-mcp-content-length "-10"))
+             (= 256 (mcp/parse-mcp-content-length " 256 "))))
     (is (= mcp/max-mcp-http-body-bytes
            (mcp/parse-mcp-content-length (str mcp/max-mcp-http-body-bytes))))
     (is (> (mcp/parse-mcp-content-length "999999999999999999999999999")
@@ -368,12 +368,12 @@
                         (js/Promise.resolve (clj->js {"ok" true "verb" verb "cmd" cmd})))
                       (fn [& _args]
                         (js/Promise.resolve #js {:ok true :via "verb-fn"})))]
-         (is (fn? ln-mcp))
-         (is (fn? bb-mcp))
-         (is (fn? (aget ln-mcp "tools")))
-         (is (fn? (aget ln-mcp "request")))
-         (is (fn? (aget ln-mcp "requestJson")))
-         (is (fn? adapter))
+         (is (and (fn? ln-mcp)
+                  (fn? bb-mcp)
+                  (fn? (aget ln-mcp "tools"))
+                  (fn? (aget ln-mcp "request"))
+                  (fn? (aget ln-mcp "requestJson"))
+                  (fn? adapter)))
          (async done
                 (-> (.tools adapter)
                     (.then (fn [tools-js]

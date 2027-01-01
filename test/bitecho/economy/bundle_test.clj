@@ -77,9 +77,9 @@
       (is (every? #(= current-epoch (:epoch %)) compacted))
       (let [h1-voucher (first (filter #(= "home-1" (:home-node %)) compacted))
             h2-voucher (first (filter #(= "home-2" (:home-node %)) compacted))]
-        (is (= 3 (:seq h1-voucher)))
-        (is (= 30 (:cumulative-debit h1-voucher)))
-        (is (= 1 (:seq h2-voucher)))
+        (is (and (= 3 (:seq h1-voucher))
+                 (= 30 (:cumulative-debit h1-voucher))
+                 (= 1 (:seq h2-voucher))))
         (is (= 15 (:cumulative-debit h2-voucher))))))
 
   (testing "Safe boundary handling"

@@ -112,9 +112,9 @@
                                           idx/compare-eavt)
             all-attrs (set (map second all-datoms))
             all-vals (set (map #(nth % 2) all-datoms))]
-        (is (= 1 (count sess-rows)))
-        (is (= :open (:session/state (first sess-rows))))
-        (is (empty? (filter forbidden-session-secret-attrs all-attrs)))
+        (is (and (= 1 (count sess-rows))
+                 (= :open (:session/state (first sess-rows)))
+                 (empty? (filter forbidden-session-secret-attrs all-attrs))))
         (is (not-any? #(and (string? %) (str/starts-with? % "SECRET-")) all-vals)))))
 
   (testing "BIP-034 PR 3: hydrate-read-index hydrates directory-cache, governance bounties/bips, and metadata-only sessions from light-node state"
@@ -124,7 +124,7 @@
                            :bips {"BIP-034" {:status :active :author pk1 :title "Datalog"}}}
               :sessions {"s-hyd" {:peer pk1 :state :open :subnet-id "devnet.bitecho.org" :tx-key "NEVER-INDEX"}}}
           ri (didx/hydrate-read-index st)]
-      (is (= 1 (count (didx/query-directory ri {:pubkey pk1}))))
-      (is (= 1 (count (didx/query-bounties ri {:status :open}))))
-      (is (= 1 (count (didx/query-bips ri {:status :active}))))
+      (is (and (= 1 (count (didx/query-directory ri {:pubkey pk1})))
+               (= 1 (count (didx/query-bounties ri {:status :open})))
+               (= 1 (count (didx/query-bips ri {:status :active})))))
       (is (= 1 (count (didx/query-sessions-meta ri {:peer pk1})))))))

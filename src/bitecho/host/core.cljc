@@ -48,7 +48,7 @@
 (defn binhost-package-path
   "Returns the full on-network binhost artifact path for `arch` and `pkg-filename` (`P-HOST-2`)."
   [arch pkg-filename]
-  (str (binhost-channel-path arch) (str/replace (str (or pkg-filename "")) #"^/+" "")))
+  (str (binhost-channel-path arch) (str/replace (str pkg-filename) #"^/+" "")))
 
 (defn gentoo-profile-spec
   "Returns the canonical P-HOST-1 minimal hardened Gentoo profile specification for `arch`."
@@ -125,9 +125,9 @@
   [{:keys [arch atom version filename sha256-cid signer-pubkey]}]
   ["bitecho-gentoo-binpkg-v1"
    (str/lower-case (str/trim (str (or arch "amd64"))))
-   (str (or atom ""))
-   (str (or version ""))
-   (str (or filename ""))
+   (str atom)
+   (str version)
+   (str filename)
    (or (schema/normalize-hex sha256-cid) "")
    (or (schema/normalize-hex signer-pubkey) "")])
 
@@ -271,22 +271,22 @@
 (defn- normalize-os-entry
   [e]
   {:kind :os
-   :atom (str (or (:atom e) ""))
-   :version (str (or (:version e) ""))
+   :atom (str (:atom e))
+   :version (str (:version e))
    :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- normalize-runtime-entry
   [e]
   {:kind :runtime
-   :name (str (or (:name e) ""))
-   :version (str (or (:version e) ""))
+   :name (str (:name e))
+   :version (str (:version e))
    :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- normalize-app-entry
   [e]
   {:kind :app
-   :artifact (str (or (:artifact e) ""))
-   :version (str (or (:version e) ""))
+   :artifact (str (:artifact e))
+   :version (str (:version e))
    :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- compute-layer-subtree-root
@@ -718,7 +718,7 @@
             host-target (:host-target pointer-map)
             host-check (verify-host-target watcher-state host-target binpkg-artifacts)]
         (if-not (:ok? host-check)
-          {:ok? false :cause (or (:cause host-check) (:error host-check))}
+          {:ok? false :cause (schema/kget host-check :cause :error)}
           (let [expected-code-cid (schema/normalize-hex (:code-target-cid ptr))
                 actual-code-cid (when (and code-artifact-bytes (fressian/bytes? code-artifact-bytes))
                                   (deploy/sha256-hex code-artifact-bytes))
@@ -772,7 +772,7 @@
                        :current-host-target (:host-target lkg)
                        :current-code-cid (:code-cid lkg)
                        :current-merkle-root (:merkle-root lkg)
-                       :active-config-seq (long (or (:seq (:pointer lkg)) 0))
+                       :active-config-seq (schema/long0 (:seq (:pointer lkg)))
                        :rootfs-snapshot snap-id
                        :pending-rollout nil
                        :last-error cause)
@@ -868,7 +868,7 @@
         :node-layer-applied
         (let [pending (:pending-rollout watcher-state)
               expected-seq (long (or (get-in pending [:pointer :seq]) -1))
-              att-seq (long (or (:attested-pointer-seq event) expected-seq))
+              att-seq (schema/long0 (:attested-pointer-seq event) expected-seq)
               expected-root (:merkle-root pending)
               att-root (schema/normalize-hex (or (:attested-merkle-root event) expected-root))
               attest-ok? (and (= expected-seq att-seq)

@@ -287,7 +287,7 @@
   ([grant _opts]
    (validate-grant-structure grant false)))
 
-(defn- hex-str?
+(defn- grant-hex-str?
   [x]
   (and (string? x) (pos? (count x)) (boolean (re-matches #"[0-9a-f]+" x))))
 
@@ -303,7 +303,7 @@
        (cond
          (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
          (and (map-entry? x) (hex-proof-keys (key x)) (string? (val x)))
-         [(key x) (str/lower-case (str/trim (val x)))]
+         [(key x) (schema/lower-trim (val x))]
          :else x))
      proof)))
 
@@ -317,13 +317,13 @@
          (case signer-alg
            (:ed25519 :mldsa65)
            (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} ks)
-                (hex-str? signer-pk) (hex-str? sig))
+                (grant-hex-str? signer-pk) (grant-hex-str? sig))
            :hybrid-ed25519-mldsa65
            (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} ks)
                 (map? signer-pk) (every? #{:ed25519-pk :mldsa65-pk} (keys signer-pk))
-                (hex-str? (:ed25519-pk signer-pk)) (hex-str? (:mldsa65-pk signer-pk))
+                (grant-hex-str? (:ed25519-pk signer-pk)) (grant-hex-str? (:mldsa65-pk signer-pk))
                 (map? sig) (every? #{:sig-alg :ed25519-sig :mldsa65-sig} (keys sig))
-                (hex-str? (:ed25519-sig sig)) (hex-str? (:mldsa65-sig sig)))
+                (grant-hex-str? (:ed25519-sig sig)) (grant-hex-str? (:mldsa65-sig sig)))
            :multisig-mldsa65
            (and (every? #{:principal-id :signer-alg :multisig-descriptor :member-proofs :context} ks)
                 (sequential? member-proofs) (seq member-proofs)
@@ -394,7 +394,7 @@
   (cond
     (string? sub) (principal/canonical-principal-id sub {:allow-v0? true})
     (and (map? sub) (= :pubkey (:kind sub)))
-    (principal/canonical-principal-id (or (:id sub) (:pubkey sub)) {:allow-v0? true})
+    (principal/canonical-principal-id (schema/kget sub :id :pubkey) {:allow-v0? true})
     :else nil))
 
 (defn- budget-narrowed?
@@ -581,7 +581,7 @@
      (fail-grant :malformed-dac "malformed-dac")
      (let [raw-exp (or (:expires-epoch dac) (get dac "expires_epoch") (get dac "expires-epoch") 0)
            raw-iss (or (:issued-epoch dac) (get dac "issued_epoch") (get dac "issued-epoch") 0)
-           raw-scopes (or (:scopes dac) (get dac "scopes"))
+           raw-scopes (schema/kget dac :scopes "scopes")
            ops (when (coll? raw-scopes) (coerce-kw-set raw-scopes true))]
        (cond
          (or (not (nonneg-int? raw-exp)) (not (nonneg-int? raw-iss)))
@@ -912,13 +912,13 @@
                raw-anchor (g :anchor-pubkey "anchor_pubkey" "anchor-pubkey" :anchor_pubkey)
                raw-agent (g :agent-pubkey "agent_pubkey" "agent-pubkey" :agent_pubkey)
                raw-id (g :dac-id "dac_id" "dac-id" :dac_id)
-               raw-sig (or (:signature dac) (get dac "signature"))
+               raw-sig (schema/kget dac :signature "signature")
                raw-iss (g :issued-epoch "issued_epoch" "issued-epoch" :issued_epoch)
                raw-exp (g :expires-epoch "expires_epoch" "expires-epoch" :expires_epoch)
                raw-max (if (contains? dac :max-spend-per-epoch)
                          (:max-spend-per-epoch dac)
                          (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
-               raw-scopes (or (:scopes dac) (get dac "scopes"))
+               raw-scopes (schema/kget dac :scopes "scopes")
                valid-agent? #(boolean (or (valid-dac-v1-hex? %) (principal/canonical-principal-id % {:allow-v0? false})))]
            (cond
              (or (some #(or (not (string? %)) (str/blank? %)) [raw-anchor raw-agent raw-id raw-sig])
@@ -1007,11 +1007,6 @@
 ;; =============================================================================
 ;; BIP-059-S5b-1 Wave A: Signed `:grant-revocation-v1` & Non-Vault Grant Builders
 ;; =============================================================================
-
-(defn- valid-sha256-hex?
-  [s]
-  (and (string? s)
-       (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim s))))))
 
 (defn- valid-subnet-field?
   [sub]
@@ -1112,7 +1107,7 @@
          (not= :grant-revocation-v1 t)
          (fail-grant :grant-revocation-unsupported-type nil {:type t})
 
-         (not (valid-sha256-hex? gid))
+         (not (schema/valid-cid64? gid))
          (fail-grant :grant-revocation-invalid-id nil {:grant-id gid})
 
          (not (:ok? issuer-res))
@@ -1121,7 +1116,7 @@
          (or (not (string? net-uri)) (str/blank? net-uri))
          (fail-grant :grant-revocation-missing-network-uri)
 
-         (not (valid-sha256-hex? gen-cid))
+         (not (schema/valid-cid64? gen-cid))
          (fail-grant :grant-revocation-invalid-genesis-cid)
 
          (not (valid-subnet-field? subnet))
@@ -1443,7 +1438,7 @@
 
 (defn- normalize-rev-id
   [domain id]
-  (when-let [s (cond (string? id) (str/lower-case (str/trim id))
+  (when-let [s (cond (string? id) (schema/lower-trim id)
                      (keyword? id) (str/lower-case (name id))
                      (fressian/bytes? id) (str/lower-case (basalt/bytes->hex id)))]
     (when-not (str/blank? s)
@@ -1485,7 +1480,7 @@
    (when-let [nid (normalize-rev-id domain id)]
      (case domain
        :grants (str "grant/" (or (when issuer (principal/canonical-principal-id issuer {:allow-v0? true}))
-                                 (when (schema/non-blank-str? issuer) (str/lower-case (str/trim issuer)))
+                                 (when (schema/non-blank-str? issuer) (schema/lower-trim issuer))
                                  "_") "/" nid)
        :principals (str "grant/principal/" nid)
        :deploy-authorities (str "grant/deploy-authority/" nid)

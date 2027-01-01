@@ -184,17 +184,17 @@
                      :voucher-present? true :voucher-verified? true :voucher-balance 10}
                     enforce-pol)
           esum (rpc/storage-metering-status-summary e2 enforce-pol)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (= 1 (:voucher_auth_ok ssum)))
-      (is (= 1 (:voucher_auth_failed ssum)))
-      (is (= 2 (:would_charge_count ssum)))
-      (is (false? (:ok? er1)))
-      (is (= :storage-voucher-insufficient (:error er1)))
-      (is (true? (:ok? er2)))
-      (is (= 1 (:voucher_auth_ok esum)))
-      (is (= 1 (:voucher_auth_failed esum)))
-      (is (= 1 (:charged_count esum)))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (= 1 (:voucher_auth_ok ssum))
+               (= 1 (:voucher_auth_failed ssum))
+               (= 2 (:would_charge_count ssum))
+               (false? (:ok? er1))
+               (= :storage-voucher-insufficient (:error er1))
+               (true? (:ok? er2))
+               (= 1 (:voucher_auth_ok esum))
+               (= 1 (:voucher_auth_failed esum))
+               (= 1 (:charged_count esum))))
       (is (= 1 (:rejected_unpaid_count esum))))))
 
 (deftest storage-rpc-client-auto-attaches-voucher-with-unique-nonces-test
@@ -319,11 +319,11 @@
                               :verified-sender (:pubkey-hex attacker)})]
       (is (true? (:ok? sel)))
       (is (= "dac-trusted" (:dac-id sel)) "Must unwrap :light-state and skip untrusted issuer anchor")
-      (is (= "br-1" (get-in sel [:voucher :nonce])))
-      (is (true? (:ok? v-holder-ok)))
-      (is (= 500 (:balance v-holder-ok)))
-      (is (false? (:ok? v-holder-mismatch)))
-      (is (= 0 (:balance v-holder-mismatch)))
+      (is (and (= "br-1" (get-in sel [:voucher :nonce]))
+               (true? (:ok? v-holder-ok))
+               (= 500 (:balance v-holder-ok))
+               (false? (:ok? v-holder-mismatch))
+               (= 0 (:balance v-holder-mismatch))))
       (is (= :holder-mismatch (:reason v-holder-mismatch))))))
 
 (deftest resolve-trusted-dac-anchors-fallback-test
@@ -362,13 +362,13 @@
                          :issued-epoch 1
                          :expiry-epoch 500
                          :allowed-ops #{:blob-get-chunk :blob-put-chunk}})]
-      (is (= #{(:pubkey-hex explicit-kp)} explicit-set))
-      (is (not (contains? explicit-set (:pubkey-hex gate-kp))))
-      (is (not (contains? explicit-set circle-nexus)))
-      (is (contains? fallback-set (:pubkey-hex gate-kp)))
-      (is (contains? fallback-set (:pubkey-hex rel-kp)))
-      (is (contains? fallback-set circle-nexus))
-      (is (not (contains? fallback-set (:pubkey-hex stranger-kp))))
+      (is (and (= #{(:pubkey-hex explicit-kp)} explicit-set)
+               (not (contains? explicit-set (:pubkey-hex gate-kp)))
+               (not (contains? explicit-set circle-nexus))
+               (contains? fallback-set (:pubkey-hex gate-kp))
+               (contains? fallback-set (:pubkey-hex rel-kp))
+               (contains? fallback-set circle-nexus)
+               (not (contains? fallback-set (:pubkey-hex stranger-kp)))))
       ;; End-to-end cryptographic verification using fallback-set
       (let [v-ok (rpc/verify-storage-rpc-voucher-balance
                   gate-dac
@@ -382,9 +382,9 @@
                     :trusted-dac-anchors fallback-set
                     :op :blob-get-chunk
                     :verified-sender (:pubkey-hex holder-kp)})]
-        (is (true? (:ok? v-ok)))
-        (is (= 1000 (:balance v-ok)))
-        (is (false? (:ok? v-bad)))
+        (is (and (true? (:ok? v-ok))
+                 (= 1000 (:balance v-ok))
+                 (false? (:ok? v-bad))))
         (is (= :invalid-voucher (:reason v-bad))))
       #?(:clj
          (testing "JVM build-jvm-rpc-ctx uses resolve-trusted-dac-anchors fallback on cold boot and increments :voucher-auth-ok in :shadow"
@@ -398,9 +398,9 @@
                        :storage-metering-mode :shadow
                        :storage-metering-atom meter-atom
                        :voucher-ledger-atom voucher-atom})]
-             (is (contains? (:trusted-dac-anchors ctx) (:pubkey-hex gate-kp)))
-             (is (contains? (:trusted-dac-anchors ctx) circle-nexus))
-             (is (not (contains? (:trusted-dac-anchors ctx) (:pubkey-hex stranger-kp))))
+             (is (and (contains? (:trusted-dac-anchors ctx) (:pubkey-hex gate-kp))
+                      (contains? (:trusted-dac-anchors ctx) circle-nexus)
+                      (not (contains? (:trusted-dac-anchors ctx) (:pubkey-hex stranger-kp)))))
              (let [v-ok (rpc/verify-storage-rpc-voucher-balance
                          gate-dac
                          {:current-epoch 100
@@ -463,10 +463,10 @@
   (testing "FIX-STORAGE-RPC-ENFORCE-CURSOR-AND-COLD-BLOB-READ: atom-instance? recognizes cursor/lens reifications (IDeref+IReset+ISwap), attach-publish-rpc-context captures :storage-rpc-state-snapshot, storage-rpc-get-blob! attaches vouchers, and diagnostics increment on the cursor"
     (let [root (atom {:core {:epoch 100}})
           lens (make-test-cursor root [:core])]
-      (is (true? (ln-shared/atom-instance? (atom {}))))
-      (is (true? (ln-shared/atom-instance? lens)))
-      (is (false? (ln-shared/atom-instance? nil)))
-      (is (false? (ln-shared/atom-instance? {})))
+      (is (and (true? (ln-shared/atom-instance? (atom {})))
+               (true? (ln-shared/atom-instance? lens))
+               (false? (ln-shared/atom-instance? nil))
+               (false? (ln-shared/atom-instance? {}))))
       (is (false? (ln-shared/atom-instance? "not-an-atom"))))
     (let [issuer (make-test-keypair)
           client (make-test-keypair)
@@ -527,9 +527,9 @@
                                 (on-done {:ok? true :rpc-res (:rpc-res res)})))
           ok-box (atom nil)
           miss-box (atom nil)]
-      (is (= 100 (get-in enriched [:storage-rpc-state-snapshot :epoch])))
-      (is (contains? (get-in enriched [:storage-rpc-state-snapshot :spend-dacs]) "dac-cursor-1"))
-      (is (= "dac-cursor-1" (:spend-dac-id enriched)))
+      (is (and (= 100 (get-in enriched [:storage-rpc-state-snapshot :epoch]))
+               (contains? (get-in enriched [:storage-rpc-state-snapshot :spend-dacs]) "dac-cursor-1")
+               (= "dac-cursor-1" (:spend-dac-id enriched))))
       (ln-shared/storage-rpc-get-blob!
        lens
        {:cid expected-cid :subnet "devnet.bitecho.org"}
@@ -601,10 +601,10 @@
 
 (deftest storage-rpc-artifact-put-skips-trailing-legacy-rep-envelope-and-jvm-infra-keys-acl-test
   (testing "FIX-STORAGE-RPC-SPEND-DAC-DEFAULTS-AND-INFRA-PARITY: pure helper suppresses trailing legacy rep-envelope when Storage-RPC already succeeded"
-    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :http})))
-    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :wire})))
-    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :storage-rpc? true})))
-    (is (true? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
+    (is (and (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :http}))
+             (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :wire}))
+             (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :storage-rpc? true}))
+             (true? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]}))))
     (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? false :endpoints ["https://ns1.bitecho.org"]}))))
   #?(:clj
      (testing "JVM shell/infra.clj delegates default-infra-policy to core/infra.cljc which includes keys/* allowlist rule for doc-blog-signers"
@@ -799,10 +799,10 @@
   #?(:clj
      (testing "B1 browser_main.cljs wiring: :holder-id resolution, cold-refresh /statusz epoch fetch, and eager hydrate-browser-live-mldsa65! in init-node"
        (let [bm-src (slurp "src/bitecho/browser_main.cljs")]
-         (is (str/includes? bm-src "browser/resolve-browser-principal-summary"))
-         (is (str/includes? bm-src ":holder-id"))
-         (is (str/includes? bm-src "browser/merge-browser-storage-voucher-dacs"))
-         (is (str/includes? bm-src "/statusz?format=json"))
+         (is (and (str/includes? bm-src "browser/resolve-browser-principal-summary")
+                  (str/includes? bm-src ":holder-id")
+                  (str/includes? bm-src "browser/merge-browser-storage-voucher-dacs")
+                  (str/includes? bm-src "/statusz?format=json")))
          (let [init-idx (.indexOf bm-src "(defn init-node")
                poll-idx (.indexOf bm-src "(defn start-browser-relay-poll!")
                init-body (when (and (>= init-idx 0) (> poll-idx init-idx))
@@ -1059,9 +1059,9 @@
       (is (true? (:ok? @put-res)) (str "Unrotated backupPut must succeed, got: " (pr-str @put-res)))
       (let [stored-ptr (record/state-resolve-pointer (:data @subnet-atom) "bitecho.org/infra" backup-path)]
         (is (map? stored-ptr) "Pointer must be persisted in bitecho.org/infra subnet state")
-        (is (= (:blob/cid backup-blob) (:pointer/target stored-ptr)))
-        (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk stored-ptr)))
-        (is (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig stored-ptr)))
+        (is (and (= (:blob/cid backup-blob) (:pointer/target stored-ptr))
+                 (= (:dsa-pk-hex user) (:pointer/mldsa65-pk stored-ptr))
+                 (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig stored-ptr))))
         ;; self-storage-path-owner? admits unrotated echp1... reader with stored pointer, rejects Alice
         (is (true? (core-infra/self-storage-path-owner? backup-path (:principal-id user) nil stored-ptr)))
         (is (false? (core-infra/self-storage-path-owner? backup-path (:principal-id alice) nil stored-ptr))))
@@ -1211,18 +1211,18 @@
                 :pointer/target (core-data/compute-cid (fressian/utf8->bytes "browser-backup-b4"))
                 :pointer/proof {:proof/type :self}})
           attached (rpc/maybe-attach-pointer-mldsa65-binding ptr rpc-opts)]
-      (is (= (:mldsa65-pk-sig user) (:mldsa65-pk-sig signer)))
-      (is (= (:mldsa65-pk-sig user) (get-in env2-opts [:mldsa65-signer :mldsa65-pk-sig])))
-      (is (= (:mldsa65-pk-sig user) (get-in rpc-opts [:mldsa65-signer :mldsa65-pk-sig])))
-      (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk attached)))
-      (is (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig attached)))
+      (is (and (= (:mldsa65-pk-sig user) (:mldsa65-pk-sig signer))
+               (= (:mldsa65-pk-sig user) (get-in env2-opts [:mldsa65-signer :mldsa65-pk-sig]))
+               (= (:mldsa65-pk-sig user) (get-in rpc-opts [:mldsa65-signer :mldsa65-pk-sig]))
+               (= (:dsa-pk-hex user) (:pointer/mldsa65-pk attached))
+               (= (:mldsa65-pk-sig user) (:pointer/mldsa65-pk-sig attached))))
       (is (true? (rpc/pointer-sender-authorized? attached (:principal-id user) {})))))
   #?(:clj
      (testing "browser.cljc + browser_main.cljs hydrate-browser-live-mldsa65! & run-browser-backup-storage-rpc! compute & cache :mldsa65-pk-sig via pqc/mldsa65-pk-binding-bytes"
        (let [bm-src (slurp "src/bitecho/browser_main.cljs")
              br-src (slurp "src/bitecho/shell/browser.cljc")]
-         (is (str/includes? br-src "mldsa65-pk-binding-bytes"))
-         (is (str/includes? br-src ":mldsa65-pk-sig"))
-         (is (str/includes? bm-src "browser/browser-live-mldsa65-binding-request"))
-         (is (str/includes? bm-src "browser/attach-browser-live-mldsa65-pk-sig"))
+         (is (and (str/includes? br-src "mldsa65-pk-binding-bytes")
+                  (str/includes? br-src ":mldsa65-pk-sig")
+                  (str/includes? bm-src "browser/browser-live-mldsa65-binding-request")
+                  (str/includes? bm-src "browser/attach-browser-live-mldsa65-pk-sig")))
          (is (str/includes? bm-src "ensure-browser-mldsa65-pk-sig!"))))))

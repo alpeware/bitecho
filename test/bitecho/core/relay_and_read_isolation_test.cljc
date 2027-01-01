@@ -192,11 +192,11 @@
                                                                        (:principal-id stranger) 0}}})
           env (env2-h/make-signed-broadcast-gossip stranger "devnet.bitecho.org" 100 "forged-burn-spam")
           r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
-      (is (false? (:ok? r)))
-      (is (= :insufficient-balance-at-relay (:error r)))
-      (is (not (relay/should-replicate-to-peers? r {:replicated? false})))
-      (is (not-any? #(= :validators (:to %)) (:effects r)))
-      (is (not-any? #(= :agents (:to %)) (:effects r)))
+      (is (and (false? (:ok? r))
+               (= :insufficient-balance-at-relay (:error r))
+               (not (relay/should-replicate-to-peers? r {:replicated? false}))
+               (not-any? #(= :validators (:to %)) (:effects r))
+               (not-any? #(= :agents (:to %)) (:effects r))))
       (is (some #(= :insufficient-balance-at-relay (:reason %)) (:effects r)))))
 
   (testing "U7-1b: Same-epoch pending-burn reservation blocks 100-ECH sender from firing 3x concurrent 100-ECH bursts"
@@ -255,9 +255,9 @@
                               {:type :sieve-echo :nonce 1}]))]
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
           (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (get-in env [:event :type])))
-          (is (contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:error r)))
-          (is (not-any? #(= :validators (:to %)) (:effects r)))
-          (is (not-any? #(= :agents (:to %)) (:effects r)))
+          (is (and (contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:error r))
+                   (not-any? #(= :validators (:to %)) (:effects r))
+                   (not-any? #(= :agents (:to %)) (:effects r))))
           (is (some #(contains? #{:unsupported-relay-event-type :env2-v1-wire-retired} (:reason %)) (:effects r)))))))
 
   (testing "U7-2b: Live light-node/consensus event types forward strictly validator-only with ZERO broadcast-ring or inbox pollution (while directed :receive-offer-header routes to callee inbox, never broadcast)"
@@ -287,21 +287,21 @@
             (str "Expected allowlisted event type: " ev-type))
         (is (contains? relay/validator-only-relay-event-types ev-type)
             (str "Expected validator-only event type: " ev-type)))
-      (is (contains? relay/allowed-relay-event-types :receive-offer-header))
-      (is (contains? relay/direct-unicast-relay-event-types :receive-offer-header))
-      (is (true? (:ok? offer-hdr-res)))
-      (is (= "accepted" (hub-common/fx-reply offer-hdr-res "status")))
-      (is (false? (hub-common/fx-reply offer-hdr-res "broadcast")))
-      (is (empty? (get-in (:state offer-hdr-res) [:broadcasts])))
+      (is (and (contains? relay/allowed-relay-event-types :receive-offer-header)
+               (contains? relay/direct-unicast-relay-event-types :receive-offer-header)
+               (true? (:ok? offer-hdr-res))
+               (= "accepted" (hub-common/fx-reply offer-hdr-res "status"))
+               (false? (hub-common/fx-reply offer-hdr-res "broadcast"))
+               (empty? (get-in (:state offer-hdr-res) [:broadcasts]))))
       (doseq [[idx env] (map-indexed vector validator-envs)]
         (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms (+ 11000 idx)})]
           (is (true? (:ok? r)) (pr-str r))
           (is (= "forwarded-validator-only" (hub-common/fx-reply r "status"))
               (str "Must forward validator-only without polluting broadcast/inbox: " env))
-          (is (false? (relay/should-replicate-to-peers? r {:replicated? false})))
-          (is (empty? (get-in (:state r) [:broadcasts])))
-          (is (empty? (get-in (:state r) [:inboxes])))
-          (is (some #(= :validators (:to %)) (:effects r)))
+          (is (and (false? (relay/should-replicate-to-peers? r {:replicated? false}))
+                   (empty? (get-in (:state r) [:broadcasts]))
+                   (empty? (get-in (:state r) [:inboxes]))
+                   (some #(= :validators (:to %)) (:effects r))))
           (is (not-any? #(= :agents (:to %)) (:effects r)))))))
 
   (testing "U7-2c (Axiom M1): relay/allowed-relay-event-types is a strict superset of non-DataChannel-only core-mesh/allowed-agent-events"
@@ -328,9 +328,9 @@
                              (:privkey-bytes id))))
           r-stranger (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip stranger) :now-ms 12000})
           r-member (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip circle-member) :now-ms 12001})]
-      (is (false? (:ok? r-stranger)))
-      (is (= :subnet-speak-denied (:error r-stranger)))
-      (is (true? (:ok? r-member)))
+      (is (and (false? (:ok? r-stranger))
+               (= :subnet-speak-denied (:error r-stranger))
+               (true? (:ok? r-member))))
       (is (= 1 (count (get-in (:state r-member) [:broadcasts])))))))
 
 (deftest u7-3-unsolicited-p2p-stranger-burst-cap-test
@@ -582,12 +582,12 @@
                    :server-epoch (+ ep 500)})
           policies {"bitecho.org/dev" {:read-policy :allowlist
                                        :allowlist #{(:pubkey-hex member)}}}]
-      (is (true? (:ok? ok-v)))
-      (is (= (:pubkey-hex member) (:reader ok-v)))
-      (is (false? (:ok? bad-sub-v)))
-      (is (= :invalid-read-signature (:error bad-sub-v)))
-      (is (false? (:ok? skew-v)))
-      (is (= :read-epoch-skew-exceeded (:error skew-v)))
+      (is (and (true? (:ok? ok-v))
+               (= (:pubkey-hex member) (:reader ok-v))
+               (false? (:ok? bad-sub-v))
+               (= :invalid-read-signature (:error bad-sub-v))
+               (false? (:ok? skew-v))
+               (= :read-epoch-skew-exceeded (:error skew-v))))
       (testing "ACL admits verified member, denies stranger and unauthenticated on private subnet, admits public web paths"
         (is (true? (:admitted? (core-infra/evaluate-artifact-read-acl
                                 {:subnet-id "bitecho.org/dev"
@@ -712,10 +712,10 @@
                         :subnet-policies policies
                         :reader-pubkey (:pubkey-hex stranger)
                         :read-auth-ok? true})]
-          (is (false? (:admitted? unauth)))
-          (is (= 403 (:status unauth)))
-          (is (true? (get-in unauth [:diagnose :unpointed?])))
-          (is (false? (:admitted? str-res)))
+          (is (and (false? (:admitted? unauth))
+                   (= 403 (:status unauth))
+                   (true? (get-in unauth [:diagnose :unpointed?]))
+                   (false? (:admitted? str-res))))
           (is (= 403 (:status str-res)))))
       (testing "Public web pointers and public-blob-cids remain readable without auth"
         (is (true? (:admitted? (core-infra/evaluate-blob-read-acl
@@ -773,12 +773,12 @@
           backup-path (str "storage/" stranger-raw64 "/state-backup-v1")
           backup-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]
       (testing "Circle echp1 seat admitted on cold boot and allowlist admits BOTH 64-char raw hex and 88-char SPKI hex on bitecho.org/infra"
-        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-pid nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-pid nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-spki nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100))))
-        (is (true? (:admitted? (relay/check-subnet-speak-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100))))
-        (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-raw64 nil 100))))
+        (is (and (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-pid nil 100)))
+                 (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-pid nil 100)))
+                 (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-spki nil 100)))
+                 (true? (:admitted? (relay/check-subnet-read-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100)))
+                 (true? (:admitted? (relay/check-subnet-speak-admission st-hex-allow "bitecho.org/infra" member-raw64 nil 100)))
+                 (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-raw64 nil 100)))))
         (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-spki nil 100)))))
       (testing "Authenticated non-Circle user can read their OWN storage/<pk>/* (list/pointer/blob) in either 64-char or 88-char format, while unsigned, other-user, and traversal fail closed 403"
         ;; Signed owner (raw64 & spki88) -> ADMITTED (:self-path-owner)
@@ -817,17 +817,17 @@
                        :artifact-path (str "storage/" stranger-raw64 "/../" other-raw64 "/state-backup-v1")
                        :reader-pubkey stranger-raw64
                        :read-auth-ok? true})]
-          (is (true? (:admitted? r-raw)))
-          (is (= :self-path-owner (:policy r-raw)))
-          (is (true? (:admitted? r-spki)))
-          (is (= :self-path-owner (:policy r-spki)))
-          (is (true? (:admitted? r-blob)))
-          (is (= :self-path-owner (:policy r-blob)))
-          (is (false? (:admitted? r-unauth)))
-          (is (= 403 (:status r-unauth)))
-          (is (false? (:admitted? r-other)))
-          (is (= 403 (:status r-other)))
-          (is (false? (:admitted? r-trav)))
+          (is (and (true? (:admitted? r-raw))
+                   (= :self-path-owner (:policy r-raw))
+                   (true? (:admitted? r-spki))
+                   (= :self-path-owner (:policy r-spki))
+                   (true? (:admitted? r-blob))
+                   (= :self-path-owner (:policy r-blob))
+                   (false? (:admitted? r-unauth))
+                   (= 403 (:status r-unauth))
+                   (false? (:admitted? r-other))
+                   (= 403 (:status r-other))
+                   (false? (:admitted? r-trav))))
           (is (= 403 (:status r-trav))))))))
 
 (deftest fix-wave2b-colocated-bridge-private-broadcast-test
@@ -839,10 +839,10 @@
           bridge-conn {:channel-id 0 :phase :open :ok? true :on-message (fn [_] nil) :node nil :generation 1}
           stranger-conn {:channel-id 0 :phase :open :ok? true :node :fake-dc :generation 1}]
       (testing "agent-conn-admitted-for-broadcast? admits :colocated-bridge-* on private subnets, denies :anon/stranger/non-bridge"
-        (is (true? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns1 bridge-conn "chat/simon-nexus-axiom" {}))))
-        (is (true? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns2 bridge-conn "bitecho.org/team" {}))))
-        (is (false? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? [:anon 1] stranger-conn "chat/simon-nexus-axiom" {}))))
-        (is (false? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? stranger-spki stranger-conn "chat/simon-nexus-axiom" {}))))
+        (is (and (true? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns1 bridge-conn "chat/simon-nexus-axiom" {})))
+                 (true? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns2 bridge-conn "bitecho.org/team" {})))
+                 (false? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? [:anon 1] stranger-conn "chat/simon-nexus-axiom" {})))
+                 (false? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? stranger-spki stranger-conn "chat/simon-nexus-axiom" {})))))
         (is (false? (:admitted? (core-mesh/agent-conn-admitted-for-broadcast? :not-a-bridge bridge-conn "chat/simon-nexus-axiom" {})))))
       (testing "plan-relay-agent-forward still skips :colocated-bridge-* by default (no echo loop)"
         (let [inner-bcast (fressian/encode-wire {:bitecho/type :p2p-broadcast
@@ -1254,9 +1254,9 @@
                          :allowlist #{(:pubkey-hex circle-member)}
                          :current-epoch 200})]
           (is (false? (:ok? r-stranger)) (str "Stranger registered reserved name: " reserved))
-          (is (= 403 (:status r-stranger)))
-          (is (= :directory-name-reserved (:error r-stranger)))
-          (is (= :directory-name-reserved (get-in r-stranger [:diagnose :reason])))
+          (is (and (= 403 (:status r-stranger))
+                   (= :directory-name-reserved (:error r-stranger))
+                   (= :directory-name-reserved (get-in r-stranger [:diagnose :reason]))))
           (is (true? (:ok? r-member)) (str "Allowlisted member blocked on reserved name: " reserved)))))
 
     (testing "Valid signed principal-rotation-record allows owner key migration on existing directory name"
@@ -1331,9 +1331,9 @@
               r (relay/reduce-relay st-cold {:type :relay-submit :envelope env :now-ms 1000})]
           (is (false? (:ok? r)) (str "Stranger spoke on private subnet: " priv-sub))
           (is (= :subnet-speak-denied (:error r)) (pr-str r))
-          (is (= 0 (count (get-in (:state r) [:broadcasts]))))
-          (is (not (some #(= :agents (:to %)) (:effects r))))
-          (is (not (some #(= :validators (:to %)) (:effects r))))
+          (is (and (= 0 (count (get-in (:state r) [:broadcasts])))
+                   (not (some #(= :agents (:to %)) (:effects r)))
+                   (not (some #(= :validators (:to %)) (:effects r)))))
           (is (= 1 (long (get-in (:state r) [:diagnostics :subnet-speak-denied] 0)))))))
 
     (testing "Positive control 1: stranger CAN still speak on public lobby bitecho.org/welcome-01"
@@ -1524,9 +1524,9 @@
                 :key-resolver (fn [_sub _ep]
                                 (reset! resolver-called? true)
                                 master-key)})]
-      (is (false? (:ok? res)))
-      (is (= :broadcast-sig-invalid (:error res)))
-      (is (= :broadcast-sig-invalid (get-in res [:diagnose :reason])))
+      (is (and (false? (:ok? res))
+               (= :broadcast-sig-invalid (:error res))
+               (= :broadcast-sig-invalid (get-in res [:diagnose :reason]))))
       (is (false? @resolver-called?) "Key lookup / AEAD MUST NOT run when outer signature is invalid"))))
 
 ;; =============================================================================
@@ -1565,9 +1565,9 @@
                     :confidentiality/min-key-epoch 3
                     :confidentiality/reject-cleartext? true}
                    {:bitecho/type :p2p-encrypted-broadcast :subnet-id "chat/simon-nexus-axiom" :key-epoch 2})]
-      (is (false? (:ok? r-rej)))
-      (is (= :cleartext-rejected-on-encrypted-subnet (:error r-rej)))
-      (is (false? (:ok? r-stale)))
+      (is (and (false? (:ok? r-rej))
+               (= :cleartext-rejected-on-encrypted-subnet (:error r-rej))
+               (false? (:ok? r-stale))))
       (is (= :encrypted-broadcast-epoch-revoked (:error r-stale))))))
 
 ;; =============================================================================
@@ -1638,25 +1638,25 @@
       (is (true? (:ok? b2)) (pr-str b2))
       (is (true? (:ok? open-a1)) (pr-str open-a1))
       (is (true? (:ok? open-b1)) (pr-str open-b1))
-      (is (= (basalt/bytes->hex mk-e1) (basalt/bytes->hex (:epoch-master-key open-a1))))
-      (is (= (basalt/bytes->hex mk-e1) (basalt/bytes->hex (:epoch-master-key open-b1))))
-      (is (false? (:ok? open-s1)))
-      (is (= :keybox-member-not-found (:error open-s1)))
-      (is (true? (:ok? open-a2)))
-      (is (= (basalt/bytes->hex mk-e2) (basalt/bytes->hex (:epoch-master-key open-a2))))
+      (is (and (= (basalt/bytes->hex mk-e1) (basalt/bytes->hex (:epoch-master-key open-a1)))
+               (= (basalt/bytes->hex mk-e1) (basalt/bytes->hex (:epoch-master-key open-b1)))
+               (false? (:ok? open-s1))
+               (= :keybox-member-not-found (:error open-s1))
+               (true? (:ok? open-a2))
+               (= (basalt/bytes->hex mk-e2) (basalt/bytes->hex (:epoch-master-key open-a2)))))
       (is (false? (:ok? open-b2)) "Revoked member bob MUST NOT decapsulate key-epoch 2")
-      (is (false? (:ok? open-no-opts)))
-      (is (= :keybox-unauthenticated (:error open-no-opts)))
-      (is (false? (:ok? open-unsigned)))
-      (is (= :keybox-unauthenticated (:error open-unsigned)))
-      (is (false? (:ok? open-shortfall)))
-      (is (= :keybox-unauthenticated (:error open-shortfall)))
-      (is (false? (:ok? open-dup-inflated)))
-      (is (= :keybox-unauthenticated (:error open-dup-inflated)))
-      (is (false? (:ok? open-twin)))
-      (is (= :keybox-unauthenticated (:error open-twin)))
-      (is (false? (:ok? open-tampered)))
-      (is (= :keybox-unauthenticated (:error open-tampered)))
+      (is (and (false? (:ok? open-no-opts))
+               (= :keybox-unauthenticated (:error open-no-opts))
+               (false? (:ok? open-unsigned))
+               (= :keybox-unauthenticated (:error open-unsigned))
+               (false? (:ok? open-shortfall))
+               (= :keybox-unauthenticated (:error open-shortfall))
+               (false? (:ok? open-dup-inflated))
+               (= :keybox-unauthenticated (:error open-dup-inflated))
+               (false? (:ok? open-twin))
+               (= :keybox-unauthenticated (:error open-twin))
+               (false? (:ok? open-tampered))
+               (= :keybox-unauthenticated (:error open-tampered))))
         ;; Stale key-epoch 1 message rejected when min-key-epoch = 2
       (let [stale-msg (sb/seal-subnet-broadcast
                        {:subnet-id sub :key-epoch 1 :suite-id sb/mti-cipher-suite
@@ -1706,9 +1706,9 @@
             d0 (sb/init-replay-dedup-state)
             r1 (sb/dedup-encrypted-broadcast d0 env)
             r2 (sb/dedup-encrypted-broadcast (:state r1) env)]
-        (is (false? (:duplicate? r1)))
-        (is (true? (:duplicate? r2)))
-        (is (= 1 (get-in (:state r2) [:diagnostics :broadcast-duplicates-dropped])))
+        (is (and (false? (:duplicate? r1))
+                 (true? (:duplicate? r2))
+                 (= 1 (get-in (:state r2) [:diagnostics :broadcast-duplicates-dropped]))))
         (is (= :broadcast-duplicates-dropped (get-in r2 [:diagnose :reason])))))
 
     (testing "Axiom M2 & Vector L2: malformed non-integer fields never throw, oversized ciphertext-hex rejected pre-decode, bad msg-salt rejected"
@@ -1737,11 +1737,11 @@
                          :seq 4 :text "hi" :epoch 10 :burn-amount 0
                          :epoch-master-key master-key
                          :msg-salt (utf8 "short")})]
-        (is (false? (:ok? r-malformed)))
-        (is (= :malformed-encrypted-broadcast (:error r-malformed)))
-        (is (false? (:ok? r-huge-ct)))
-        (is (= :encrypted-broadcast-too-large (:error r-huge-ct)))
-        (is (false? (:ok? r-bad-salt)))
+        (is (and (false? (:ok? r-malformed))
+                 (= :malformed-encrypted-broadcast (:error r-malformed))
+                 (false? (:ok? r-huge-ct))
+                 (= :encrypted-broadcast-too-large (:error r-huge-ct))
+                 (false? (:ok? r-bad-salt))))
         (is (= :invalid-msg-salt (:error r-bad-salt)))))))
 
 ;; =============================================================================
@@ -1940,14 +1940,14 @@
       (is (true? (:ok? r3)) (pr-str r3))
       (is (= 3 (:min-key-epoch r3)))
       (is (= 2 (:purged-count r3)) "Revocation at E=3 MUST immediately purge both scheduled grace epochs 1 and 2")
-      (is (= 2 (get-in kr3 [:diagnostics :keybox-purged-on-revocation])))
-      (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 1))))
-      (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 2))))
-      (is (true? (:ok? (sb/resolve-decrypt-epoch-key kr3 sub 3))))
-      (is (false? (:ok? r-ed-pqc)))
-      (is (= :pqc-sig-required (:error r-ed-pqc)))
-      (is (false? (:ok? r-circle-owner)))
-      (is (= :keybox-unauthenticated (:error r-circle-owner)))
+      (is (and (= 2 (get-in kr3 [:diagnostics :keybox-purged-on-revocation]))
+               (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 1)))
+               (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 2)))
+               (true? (:ok? (sb/resolve-decrypt-epoch-key kr3 sub 3)))
+               (false? (:ok? r-ed-pqc))
+               (= :pqc-sig-required (:error r-ed-pqc))
+               (false? (:ok? r-circle-owner))
+               (= :keybox-unauthenticated (:error r-circle-owner))))
       (is (true? (:ok? r-room-owner))))))
 
 (deftest test-phase1a-static-kem-keys-fetch-guard-and-subnet-policy-hook
@@ -1974,10 +1974,10 @@
       (is (= 32 (fressian/count-bytes (get-in k1 [:kem-keys :x25519-pub-bytes]))))
       (is (= 1184 (fressian/count-bytes (get-in k1 [:kem-keys :mlkem768-ek-bytes]))))
       (is (true? (:ok? k2)) (pr-str k2))
-      (is (= 2 (get-in k2 [:kem-keys :kem/seq])))
-      (is (false? (:ok? k-stale)))
-      (is (= :stale-kem-seq (:error k-stale)))
-      (is (false? (:ok? k-bad-alg)))
+      (is (and (= 2 (get-in k2 [:kem-keys :kem/seq]))
+               (false? (:ok? k-stale))
+               (= :stale-kem-seq (:error k-stale))
+               (false? (:ok? k-bad-alg))))
       (is (= :pqc-suite-required (:error k-bad-alg)))))
 
   (testing "Lumen seq 859 #2 bounded future-epoch keybox fetch guard (T-ENC-2)"
@@ -1988,13 +1988,13 @@
           a3 (env2-h/admit-keybox (:state a2) "bitecho.org/dev" 99 true 3000)
           kr-lru (reduce (fn [st ep] (:state (env2-h/admit-keybox st "bitecho.org/dev" ep true (+ 5000 ep))))
                          kr0 (range 1 12))]
-      (is (false? (:admitted? r-unverified)))
-      (is (= :broadcast-sig-invalid (:error r-unverified)))
-      (is (true? (:admitted? a1)))
-      (is (true? (:admitted? a2)))
-      (is (false? (:admitted? a3)))
-      (is (= :keybox-fetch-rate-limited (:error a3)))
-      (is (<= (count (:fetch-attempts kr-lru)) 4))
+      (is (and (false? (:admitted? r-unverified))
+               (= :broadcast-sig-invalid (:error r-unverified))
+               (true? (:admitted? a1))
+               (true? (:admitted? a2))
+               (false? (:admitted? a3))
+               (= :keybox-fetch-rate-limited (:error a3))
+               (<= (count (:fetch-attempts kr-lru)) 4)))
       (is (<= (count (:fetch-order kr-lru)) 4))))
 
   (testing "core/subnet/validate-subnet-policy validates optional :subnet/confidentiality fail-closed"
@@ -2039,13 +2039,13 @@
                         :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
           r-ok2 (sb/apply-verified-keybox-bundle (:state r-ok1) b2 alice v-opts)]
       (is (= b1-cid (sb/keybox-bundle-cid b1-extra)) "keybox-bundle-cid must ignore unknown unsigned fields")
-      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-extra v-opts))))
-      (is (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle b1-extra v-opts))))
-      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-str-reason v-opts))))
-      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-upper-sub v-opts))))
-      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-nil-prev v-opts))))
-      (is (false? (:ok? r-poison)))
-      (is (true? (:ok? r-ok1)))
+      (is (and (false? (:ok? (sb/verify-epoch-keybox-bundle b1-extra v-opts)))
+               (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle b1-extra v-opts)))
+               (false? (:ok? (sb/verify-epoch-keybox-bundle b1-str-reason v-opts)))
+               (false? (:ok? (sb/verify-epoch-keybox-bundle b1-upper-sub v-opts)))
+               (false? (:ok? (sb/verify-epoch-keybox-bundle b1-nil-prev v-opts)))
+               (false? (:ok? r-poison))
+               (true? (:ok? r-ok1))))
       (is (true? (:ok? r-ok2)) (pr-str r-ok2))))
 
   (testing "Axiom M2: malformed strings, overflowing BigInts, non-maps, & string sorted-maps NEVER throw"
@@ -2057,30 +2057,30 @@
                         :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{"a"}}
                         :subnet/economy {:economy/mode :none}
                         :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}]
-      (is (= :invalid-confidentiality-policy (:error (sb/validate-confidentiality-policy "bitecho.org/dev" "bad"))))
-      (is (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch "bad"}))))
-      (is (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch big-int}))))
-      (is (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch "bad"})))))
-      (is (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch big-int})))))
-      (is (= :invalid-confidentiality-policy (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality "garbage")))))
-      (is (= :invalid-confidentiality-policy (:error (sb/check-broadcast-confidentiality "bad" {}))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type 123}))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch "bad"}))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch big-int}))))
-      (is (vector? (sb/canonical-keybox-manifest-tuple {:key-epoch "bad" :reason 123 :stewards-mode 456})))
-      (is (nil? (sb/keybox-bundle-cid str-smap)))
-      (is (= :invalid-steward-signer (:error (sb/sign-epoch-keybox-bundle {} "not-coll" "bad-opts"))))
-      (is (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle str-smap "bad-opts"))))
-      (is (= :keybox-seal-failed (:error (sb/seal-epoch-keybox-bundle "bad"))))
-      (is (= :invalid-key-epoch (:error (sb/seal-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int}))))
-      (is (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch "bad"} alice {:allow-unauthenticated-legacy? true}))))
-      (is (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int} alice {:allow-unauthenticated-legacy? true}))))
-      (is (= :keybox-unauthenticated (:error (sb/apply-verified-keybox-bundle kr0 str-smap alice "bad-opts"))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" "bad"))))
-      (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" big-int))))
-      (is (= :malformed-encrypted-broadcast (:error (env2-h/admit-keybox kr0 "bitecho.org/dev" 1 true "bad-now" "bad-opts"))))
-      (is (false? (:duplicate? (sb/dedup-encrypted-broadcast (sb/init-replay-dedup-state) {:seq "bad"}))))
-      (is (= :invalid-key-epoch (:error (sb/seal-subnet-broadcast {:subnet-id "bitecho.org/dev" :sender (:member-id alice) :key-epoch big-int}))))
+      (is (and (= :invalid-confidentiality-policy (:error (sb/validate-confidentiality-policy "bitecho.org/dev" "bad")))
+               (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch "bad"})))
+               (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch big-int})))
+               (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch "bad"}))))
+               (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch big-int}))))
+               (= :invalid-confidentiality-policy (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality "garbage"))))
+               (= :invalid-confidentiality-policy (:error (sb/check-broadcast-confidentiality "bad" {})))
+               (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type 123})))
+               (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch "bad"})))
+               (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch big-int})))
+               (vector? (sb/canonical-keybox-manifest-tuple {:key-epoch "bad" :reason 123 :stewards-mode 456}))
+               (nil? (sb/keybox-bundle-cid str-smap))
+               (= :invalid-steward-signer (:error (sb/sign-epoch-keybox-bundle {} "not-coll" "bad-opts")))
+               (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle str-smap "bad-opts")))
+               (= :keybox-seal-failed (:error (sb/seal-epoch-keybox-bundle "bad")))
+               (= :invalid-key-epoch (:error (sb/seal-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int})))
+               (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch "bad"} alice {:allow-unauthenticated-legacy? true})))
+               (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int} alice {:allow-unauthenticated-legacy? true})))
+               (= :keybox-unauthenticated (:error (sb/apply-verified-keybox-bundle kr0 str-smap alice "bad-opts")))
+               (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" "bad")))
+               (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" big-int)))
+               (= :malformed-encrypted-broadcast (:error (env2-h/admit-keybox kr0 "bitecho.org/dev" 1 true "bad-now" "bad-opts")))
+               (false? (:duplicate? (sb/dedup-encrypted-broadcast (sb/init-replay-dedup-state) {:seq "bad"})))
+               (= :invalid-key-epoch (:error (sb/seal-subnet-broadcast {:subnet-id "bitecho.org/dev" :sender (:member-id alice) :key-epoch big-int})))))
       (is (= :malformed-encrypted-broadcast (:error (sb/open-subnet-broadcast str-smap "bad-opts"))))))
 
   (testing "Axiom L1 & L2: global fetch budget survives LRU eviction, negative caps clamp, multisig seal rejects forged proof"
@@ -2107,14 +2107,14 @@
                      :principal-signer {:multisig-descriptor (:descriptor ms-desc)
                                         :member-signers [m1 m2]}
                      :seq 1 :text "signed-seal" :epoch 10 :burn-amount 0 :epoch-master-key mk})]
-      (is (true? (:admitted? kr-neg)))
-      (is (= 1 (count (get-in kr-neg [:state :fetch-attempts]))))
-      (is (true? (:admitted? after4)))
-      (is (false? (:admitted? denied5)))
-      (is (= :keybox-fetch-rate-limited (:error denied5)))
-      (is (= :global (get-in denied5 [:diagnose :scope])))
-      (is (false? (:ok? r-forged)))
-      (is (= :broadcast-sig-invalid (:error r-forged)))
+      (is (and (true? (:admitted? kr-neg))
+               (= 1 (count (get-in kr-neg [:state :fetch-attempts])))
+               (true? (:admitted? after4))
+               (false? (:admitted? denied5))
+               (= :keybox-fetch-rate-limited (:error denied5))
+               (= :global (get-in denied5 [:diagnose :scope]))
+               (false? (:ok? r-forged))
+               (= :broadcast-sig-invalid (:error r-forged))))
       (is (true? (:ok? r-direct)) (pr-str r-direct))
       (is (= "signed-seal" (get-in (sb/open-subnet-broadcast (:envelope r-direct) {:require-pqc? true :epoch-master-key mk})
                                    [:inner :text]))))))
@@ -2306,21 +2306,21 @@
 
 (deftest test-blocker1-and-blocker2-directory-acl-spki-and-discipline
   (testing "MUT-09: devnet <-> bitecho.org alias is deleted and :strict-network-uri? is true on all networks"
-    (is (false? (config/equivalent-subnet-id? "devnet.bitecho.org" "bitecho.org" "devnet.bitecho.org")))
-    (is (false? (config/equivalent-subnet-id? "bitecho.org" "devnet.bitecho.org" "bitecho.org")))
-    (is (true? (config/equivalent-subnet-id? "bitecho.org" "mainnet.bitecho.org" "bitecho.org")))
-    (is (true? (:strict-network-uri? config/devnet-config)))
-    (is (true? (:strict-network-uri? (config/devnet-6-config))))
-    (is (true? (:strict-network-uri? config/testnet-config)))
+    (is (and (false? (config/equivalent-subnet-id? "devnet.bitecho.org" "bitecho.org" "devnet.bitecho.org"))
+             (false? (config/equivalent-subnet-id? "bitecho.org" "devnet.bitecho.org" "bitecho.org"))
+             (true? (config/equivalent-subnet-id? "bitecho.org" "mainnet.bitecho.org" "bitecho.org"))
+             (true? (:strict-network-uri? config/devnet-config))
+             (true? (:strict-network-uri? (config/devnet-6-config)))
+             (true? (:strict-network-uri? config/testnet-config))))
     (is (true? (:strict-network-uri? config/mainnet-config))))
 
   (testing "Blocker 2: 64-hex and 88-hex SPKI DER pubkeys canonicalize & dedup to a single signer"
     (let [kp (gen-kp)
           spki (:spki-hex kp)
           raw64 (subs spki 24)]
-      (is (= 88 (count spki)))
-      (is (= spki (circle/normalize-spki-pubkey raw64)))
-      (is (= spki (circle/normalize-spki-pubkey (str/upper-case spki))))
+      (is (and (= 88 (count spki))
+               (= spki (circle/normalize-spki-pubkey raw64))
+               (= spki (circle/normalize-spki-pubkey (str/upper-case spki)))))
       (is (= [spki] (principal/dedup-spki-pubkeys [spki raw64 (str/upper-case raw64)])))))
 
   (testing "Blocker 2: dir/* rejects :proof/type :self for both writes and tombstones"
@@ -2586,18 +2586,18 @@
                                                           :signature (sign-dac-spend 100 11)})
           ;; Epoch 26,280 sunset burns ONLY :custody-bucket :bootstrap unspent balance
           sunset-res (vault/apply-bootstrap-sunset (:state rev-res) 26280)]
-      (is (false? (:ok? dust-res)))
-      (is (= :vault-below-min-balance (:error dust-res)))
-      (is (false? (:ok? c3)))
-      (is (= :max-vaults-exceeded (:error c3)))
-      (is (:ok? dac-res))
-      (is (:ok? dac-spend-ok))
-      (is (false? (:ok? dac-spend-over)))
-      (is (= :vault-dac-epoch-cap-exceeded (:error dac-spend-over)))
-      (is (false? (:ok? dac-spend-after-rev)))
-      (is (= :vault-dac-revoked (:error dac-spend-after-rev)))
-      (is (nil? (cell-shadow/get-vault (:state sunset-res) "vault:root")))
-      (is (= 50000 (:balance (cell-shadow/get-vault (:state sunset-res) "vault:leaf"))))
+      (is (and (false? (:ok? dust-res))
+               (= :vault-below-min-balance (:error dust-res))
+               (false? (:ok? c3))
+               (= :max-vaults-exceeded (:error c3))
+               (:ok? dac-res)
+               (:ok? dac-spend-ok)
+               (false? (:ok? dac-spend-over))
+               (= :vault-dac-epoch-cap-exceeded (:error dac-spend-over))
+               (false? (:ok? dac-spend-after-rev))
+               (= :vault-dac-revoked (:error dac-spend-after-rev))
+               (nil? (cell-shadow/get-vault (:state sunset-res) "vault:root"))
+               (= 50000 (:balance (cell-shadow/get-vault (:state sunset-res) "vault:leaf")))))
       (is (:ok? (account/verify-7-bucket-conservation (:state sunset-res)))))))
 
 ;; =============================================================================
@@ -2683,16 +2683,16 @@
                        {:root-owner-multisig root-ms
                         :network-uri "devnet.bitecho.org"
                         :network-genesis-cid test-genesis-cid})]
-      (is (:ok? v-res))
-      (is (false? (:ok? v-early)))
-      (is (= :validator-rotation-lead-too-short (:error v-early)))
+      (is (and (:ok? v-res)
+               (false? (:ok? v-early))
+               (= :validator-rotation-lead-too-short (:error v-early))))
       (is (= (set [(:spki-hex v1) (:spki-hex v2) (:spki-hex v3) (:spki-hex v4)])
              (set (:committee (streamlet/committee-at-epoch history 10)))))
       (is (= (set [(:spki-hex v2) (:spki-hex v3) (:spki-hex v4) (:spki-hex v5)])
              (set (:committee (streamlet/committee-at-epoch history 20)))))
-      (is (false? (:ok? downgrade-res)))
-      (is (= :static-validator-fallback-forbidden (:error downgrade-res)))
-      (is (:ok? rec-applied))
+      (is (and (false? (:ok? downgrade-res))
+               (= :static-validator-fallback-forbidden (:error downgrade-res))
+               (:ok? rec-applied)))
       (is (some #(= :cold-root-recovery-activated (:reason %)) (:effects rec-applied))))))
 
 ;; =============================================================================
@@ -2818,15 +2818,15 @@
           issued-res (faucet/issue-blinded-voucher (:state ok-res) commitment 1000 50)
           voucher (:voucher issued-res)
           redeemed (faucet/redeem-blinded-voucher (:state issued-res) voucher blinding-secret (:spki-hex claimant) 50)]
-      (is (false? (:ok? forged-res)))
-      (is (= :faucet-attestation-required (:error forged-res)))
-      (is (false? (:ok? fmt-none-res)))
-      (is (= :faucet-attestation-fmt-rejected (:error fmt-none-res)))
-      (is (false? (:ok? untrusted-root-res)))
-      (is (= :faucet-attestation-root-untrusted (:error untrusted-root-res)))
-      (is (:ok? ok-res))
-      (is (false? (:ok? sybil-res)))
-      (is (= :faucet-hardware-already-claimed (:error sybil-res)))
+      (is (and (false? (:ok? forged-res))
+               (= :faucet-attestation-required (:error forged-res))
+               (false? (:ok? fmt-none-res))
+               (= :faucet-attestation-fmt-rejected (:error fmt-none-res))
+               (false? (:ok? untrusted-root-res))
+               (= :faucet-attestation-root-untrusted (:error untrusted-root-res))
+               (:ok? ok-res)
+               (false? (:ok? sybil-res))
+               (= :faucet-hardware-already-claimed (:error sybil-res))))
       (is (= [true 1000 true 0 1000]
              [(:ok? issued-res) (:earmarked-voucher-balance (:state issued-res))
               (:ok? redeemed) (:earmarked-voucher-balance (:state redeemed))
@@ -2866,18 +2866,18 @@
           priv-desc (assoc root-desc :path "root/inc/secret-proj" :parent-path "root/inc" :visibility :shared-encrypted :home-set ["https://hidden-relay.example.org"])
           enc-envelope (circle/encrypt-shared-descriptor priv-desc group-key {:nonce-bytes (crypto/random-bytes 24)})
           v-ctx {:network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid}]
-      (is (= test-purpose-cid (:purpose-cid root-desc)))
-      (is (not (contains? root-desc :values-cid)))
-      (is (:ok? (circle/verify-entity-descriptor root-desc (assoc v-ctx :advisory-twin-pubkeys twin-reg))))
-      (is (:ok? (circle/verify-entity-descriptor sov-desc v-ctx)))
-      (is (false? (:ok? (circle/can-org-revoke-entity? root-desc sov-desc))))
-      (is (false? (:ok? (circle/verify-entity-descriptor bad-proto v-ctx))))
-      (is (:ok? consent-ok))
-      (is (= [false :paramount-objection-present] [(:ok? consent-blocked) (:error consent-blocked)]))
-      (is (= [false :advisory-twin-cannot-consent] [(:ok? consent-twin-spoof) (:error consent-twin-spoof)]))
-      (is (str/includes? (:blinded-path enc-envelope) "/enc/"))
-      (is (not (str/includes? (pr-str enc-envelope) "hidden-relay.example.org")))
-      (is (not (contains? enc-envelope :members)))
+      (is (and (= test-purpose-cid (:purpose-cid root-desc))
+               (not (contains? root-desc :values-cid))
+               (:ok? (circle/verify-entity-descriptor root-desc (assoc v-ctx :advisory-twin-pubkeys twin-reg)))
+               (:ok? (circle/verify-entity-descriptor sov-desc v-ctx))
+               (false? (:ok? (circle/can-org-revoke-entity? root-desc sov-desc)))
+               (false? (:ok? (circle/verify-entity-descriptor bad-proto v-ctx)))
+               (:ok? consent-ok)
+               (= [false :paramount-objection-present] [(:ok? consent-blocked) (:error consent-blocked)])
+               (= [false :advisory-twin-cannot-consent] [(:ok? consent-twin-spoof) (:error consent-twin-spoof)])
+               (str/includes? (:blinded-path enc-envelope) "/enc/")
+               (not (str/includes? (pr-str enc-envelope) "hidden-relay.example.org"))
+               (not (contains? enc-envelope :members))))
       (is (= (:members priv-desc) (:members (:descriptor (circle/decrypt-shared-descriptor enc-envelope group-key))))))))
 
 ;; =============================================================================
@@ -2886,9 +2886,9 @@
 
 (deftest test-section8-fractal-isolation
   (testing "§8 Fractal Isolation: generalized root-subnet-id?, epoch-anchored Merkle root, and G4 bridge cap"
-    (is (true? (config/root-subnet-id? "acme.example.org")))
-    (is (false? (config/root-subnet-id? "acme.example.org/child")))
-    (is (false? (config/root-subnet-id? "child-subnet")))
+    (is (and (true? (config/root-subnet-id? "acme.example.org"))
+             (false? (config/root-subnet-id? "acme.example.org/child"))
+             (false? (config/root-subnet-id? "child-subnet"))))
     (let [bridge0 {:asset-id "bitecho.org/ECHO"
                    :origin-root "bitecho.org"
                    :locked-escrow 10000
@@ -2896,9 +2896,9 @@
                    :wrapped-supply {"acme.example.org" 0}}
           b1 (circle/apply-bridge-transfer bridge0 {:target-root "acme.example.org" :amount 3000})
           b2 (circle/apply-bridge-transfer (:state b1) {:target-root "acme.example.org" :amount 2000})]
-      (is (:ok? b1))
-      (is (false? (:ok? b2)))
-      (is (= :bridge-root-cap-exceeded (:error b2)))
+      (is (and (:ok? b1)
+               (false? (:ok? b2))
+               (= :bridge-root-cap-exceeded (:error b2))))
       (is (some #(= :bridge-root-cap-exceeded (:reason %)) (:effects b2))))))
 
 ;; =============================================================================
@@ -2933,14 +2933,14 @@
                                                "domain" "devnet.bitecho.org"
                                                "local_only" true}
                                               (:private kp))]
-      (is (true? (hub-common/fx-reply r-hier "ok")))
-      (is (= "devnet.bitecho.org/root/protocol/dev/nexus" (hub-common/fx-reply r-hier "uri")))
-      (is (= "root/protocol/dev/nexus" (hub-common/fx-reply r-hier "nickname")))
-      (is (true? (hub-common/fx-reply r-qual "ok")))
-      (is (= "devnet.bitecho.org/root/inc/board" (hub-common/fx-reply r-qual "uri")))
-      (is (= "root/inc/board" (hub-common/fx-reply r-qual "nickname")))
-      (is (true? (hub-common/fx-reply r-flat "ok")))
-      (is (= "devnet.bitecho.org/alice" (hub-common/fx-reply r-flat "uri")))
+      (is (and (true? (hub-common/fx-reply r-hier "ok"))
+               (= "devnet.bitecho.org/root/protocol/dev/nexus" (hub-common/fx-reply r-hier "uri"))
+               (= "root/protocol/dev/nexus" (hub-common/fx-reply r-hier "nickname"))
+               (true? (hub-common/fx-reply r-qual "ok"))
+               (= "devnet.bitecho.org/root/inc/board" (hub-common/fx-reply r-qual "uri"))
+               (= "root/inc/board" (hub-common/fx-reply r-qual "nickname"))
+               (true? (hub-common/fx-reply r-flat "ok"))
+               (= "devnet.bitecho.org/alice" (hub-common/fx-reply r-flat "uri"))))
       (is (= "alice" (hub-common/fx-reply r-flat "nickname"))))))
 
 ;; =============================================================================
@@ -3009,9 +3009,9 @@
           r-no-pop (data/verify-pointer ptr2-no-pop rot-ctx)
           r-ok (data/verify-pointer ptr2 (assoc rot-ctx :prev-pointer {:pointer/seq 1}))
           r-replay (data/verify-pointer ptr2 (assoc rot-ctx :prev-pointer {:pointer/seq 2}))]
-      (is (= [false :missing-prior-owner-multisig] [(:ok? r-bare) (:error r-bare)]))
-      (is (= [false :missing-or-invalid-incoming-pop] [(:ok? r-no-pop) (:error r-no-pop)]))
-      (is (:ok? r-ok))
+      (is (and (= [false :missing-prior-owner-multisig] [(:ok? r-bare) (:error r-bare)])
+               (= [false :missing-or-invalid-incoming-pop] [(:ok? r-no-pop) (:error r-no-pop)])
+               (:ok? r-ok)))
       (is (= [false :non-monotonic-pointer-seq] [(:ok? r-replay) (:error r-replay)]))))
 
   (testing "F9, F14 & F15: :consent-round-cid validation, CSPRNG secretbox nonce non-reuse, and authenticated cancel-recovery"
@@ -3144,12 +3144,12 @@
                                                  :client-data-hash-hex
                                                  "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")}
                             20500)]
-      (is (false? (:ok? key-sub-res)))
-      (is (= :faucet-attestation-key-mismatch (:error key-sub-res)))
-      (is (= 1 (get-in key-sub-res [:state :diagnostics :faucet-attestation-key-mismatch])))
-      (is (false? (:ok? cred-mismatch-res)))
-      (is (= :faucet-credential-hash-mismatch (:error cred-mismatch-res)))
-      (is (false? (:ok? cdh-mismatch-res)))
+      (is (and (false? (:ok? key-sub-res))
+               (= :faucet-attestation-key-mismatch (:error key-sub-res))
+               (= 1 (get-in key-sub-res [:state :diagnostics :faucet-attestation-key-mismatch]))
+               (false? (:ok? cred-mismatch-res))
+               (= :faucet-credential-hash-mismatch (:error cred-mismatch-res))
+               (false? (:ok? cdh-mismatch-res))))
       (is (= :faucet-client-data-hash-mismatch (:error cdh-mismatch-res)))))
 
   (testing "F10: Blinded voucher claim via reduce-faucet-claim publishes ONLY unlinkable nullifier record"
@@ -3183,18 +3183,18 @@
                 :attestation (:attestation att)}
                30100)
           redeemed (faucet/redeem-blinded-voucher (:state res) (:blinded-voucher res) secret (:spki-hex claimant) 78)]
-      (is (:ok? res))
-      (is (= :blinded-voucher (:mode res)))
-      (is (map? (:blinded-voucher res)))
-      (is (nil? (:receipt res)))
-      (is (nil? (:receipt-blob res)))
-      (is (contains? (:nullifier-record res) :hardware-nullifier))
-      (is (not (contains? (:nullifier-record res) :claimant)))
-      (is (not (contains? (:nullifier-record res) :credential-id-hash)))
-      (is (= 7500 (:faucet-balance (:state res))))
-      (is (= 2500 (:earmarked-voucher-balance (:state res))))
-      (is (:ok? redeemed))
-      (is (= 0 (:earmarked-voucher-balance (:state redeemed))))
+      (is (and (:ok? res)
+               (= :blinded-voucher (:mode res))
+               (map? (:blinded-voucher res))
+               (nil? (:receipt res))
+               (nil? (:receipt-blob res))
+               (contains? (:nullifier-record res) :hardware-nullifier)
+               (not (contains? (:nullifier-record res) :claimant))
+               (not (contains? (:nullifier-record res) :credential-id-hash))
+               (= 7500 (:faucet-balance (:state res)))
+               (= 2500 (:earmarked-voucher-balance (:state res)))
+               (:ok? redeemed)
+               (= 0 (:earmarked-voucher-balance (:state redeemed)))))
       (is (= 2500 (get-in (:state redeemed) [:ledger (:spki-hex claimant) :balance])))))
 
   (testing "F11: compute-merkle-root :anchor-epoch filters future-issued and expired pointers non-vacuously"
@@ -3225,9 +3225,9 @@
           root-ep10 (data/compute-merkle-root ptrs {:anchor-epoch 10})
           root-ep25 (data/compute-merkle-root ptrs {:anchor-epoch 25})
           root-ep10-repeat (data/compute-merkle-root ptrs {:anchor-epoch 10})]
-      (is (string? root-ep10))
-      (is (string? root-ep25))
-      (is (= root-ep10 root-ep10-repeat))
+      (is (and (string? root-ep10)
+               (string? root-ep25)
+               (= root-ep10 root-ep10-repeat)))
       (is (not= root-ep10 root-ep25))))
 
   (testing "V3: CLI directory-register / lookup / verify preserves hierarchical slash paths"
@@ -3235,11 +3235,11 @@
           reg-dom-cmd (cli/parse-cli-command "directory-register --name devnet.bitecho.org/root/protocol/dev/nexus --local-only")
           lookup-cmd (cli/parse-cli-command "directory-lookup --name root/protocol/dev/nexus --domain devnet.bitecho.org")
           verify-cmd (cli/parse-cli-command "directory-verify --name devnet.bitecho.org/root/protocol/dev/nexus")]
-      (is (= "directory-register" (:cmd reg-cmd)))
-      (is (= "root/protocol/dev/nexus" (get-in reg-cmd [:cmd-map "nickname"])))
-      (is (= "devnet.bitecho.org" (get-in reg-cmd [:cmd-map "domain"])))
-      (is (= "root/protocol/dev/nexus" (get-in reg-dom-cmd [:cmd-map "nickname"])))
-      (is (= "devnet.bitecho.org" (get-in reg-dom-cmd [:cmd-map "domain"])))
-      (is (= "root/protocol/dev/nexus" (get-in lookup-cmd [:cmd-map "nickname"])))
-      (is (= "root/protocol/dev/nexus" (get-in verify-cmd [:cmd-map "nickname"])))
+      (is (and (= "directory-register" (:cmd reg-cmd))
+               (= "root/protocol/dev/nexus" (get-in reg-cmd [:cmd-map "nickname"]))
+               (= "devnet.bitecho.org" (get-in reg-cmd [:cmd-map "domain"]))
+               (= "root/protocol/dev/nexus" (get-in reg-dom-cmd [:cmd-map "nickname"]))
+               (= "devnet.bitecho.org" (get-in reg-dom-cmd [:cmd-map "domain"]))
+               (= "root/protocol/dev/nexus" (get-in lookup-cmd [:cmd-map "nickname"]))
+               (= "root/protocol/dev/nexus" (get-in verify-cmd [:cmd-map "nickname"]))))
       (is (= "devnet.bitecho.org" (get-in verify-cmd [:cmd-map "domain"]))))))

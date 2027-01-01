@@ -307,9 +307,9 @@
                                                 "now_ms" 1001}
                                                (:priv (:kp b)))
           p2p-inner (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes p2p-ans)))]
-      (is (= "bitecho.org/dev" (:subnet-id bob-sess)))
-      (is (= "bitecho.org/dev" (:subnet-id send-inner)))
-      (is (= "bitecho.org/dev" (:subnet-id ack-inner)))
+      (is (and (= "bitecho.org/dev" (:subnet-id bob-sess))
+               (= "bitecho.org/dev" (:subnet-id send-inner))
+               (= "bitecho.org/dev" (:subnet-id ack-inner))))
       (is (= "bitecho.org/dev" (:subnet-id p2p-inner))))))
 
 ;; =============================================================================
@@ -337,30 +337,30 @@
           [st-miss fx-miss] (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg)
           ;; 4. Valid sig + non-map wire-dac (even when requires-dac? is false!)
           [st-nm fx-nm] (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map"))]
-      (is (= 1 (get-in st-mal [:diagnostics :broadcast-malformed])))
-      (is (= 1 (get-in st-mal [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in st-mal [:diagnostics :broadcast-sig-invalid] 0))))
+      (is (and (= 1 (get-in st-mal [:diagnostics :broadcast-malformed]))
+               (= 1 (get-in st-mal [:diagnostics :broadcast-rejected]))
+               (zero? (long (get-in st-mal [:diagnostics :broadcast-sig-invalid] 0)))))
 
-      (is (= 1 (get-in st-bad [:diagnostics :broadcast-sig-invalid])))
-      (is (= 1 (get-in st-bad [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in st-bad [:diagnostics :broadcast-dac-missing] 0))))
-      (is (= "broadcast-sig-invalid" (get (first (hub-common/fx-stdout-events fx-bad)) "reason")))
+      (is (and (= 1 (get-in st-bad [:diagnostics :broadcast-sig-invalid]))
+               (= 1 (get-in st-bad [:diagnostics :broadcast-rejected]))
+               (zero? (long (get-in st-bad [:diagnostics :broadcast-dac-missing] 0)))
+               (= "broadcast-sig-invalid" (get (first (hub-common/fx-stdout-events fx-bad)) "reason"))))
 
-      (is (= 1 (get-in st-miss [:diagnostics :broadcast-dac-missing])))
-      (is (= 1 (get-in st-miss [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in st-miss [:diagnostics :broadcast-sig-invalid] 0))))
-      (is (= "dac-required-missing" (get (first (hub-common/fx-stdout-events fx-miss)) "reason")))
+      (is (and (= 1 (get-in st-miss [:diagnostics :broadcast-dac-missing]))
+               (= 1 (get-in st-miss [:diagnostics :broadcast-rejected]))
+               (zero? (long (get-in st-miss [:diagnostics :broadcast-sig-invalid] 0)))
+               (= "dac-required-missing" (get (first (hub-common/fx-stdout-events fx-miss)) "reason"))))
 
-      (is (= 1 (get-in st-nm [:diagnostics :broadcast-dac-invalid])))
-      (is (= 1 (get-in st-nm [:diagnostics :broadcast-rejected])))
-      (is (zero? (long (get-in st-nm [:diagnostics :broadcast-sig-invalid] 0))))
-      (is (= "broadcast-dac-invalid" (get (first (hub-common/fx-stdout-events fx-nm)) "reason")))
+      (is (and (= 1 (get-in st-nm [:diagnostics :broadcast-dac-invalid]))
+               (= 1 (get-in st-nm [:diagnostics :broadcast-rejected]))
+               (zero? (long (get-in st-nm [:diagnostics :broadcast-sig-invalid] 0)))
+               (= "broadcast-dac-invalid" (get (first (hub-common/fx-stdout-events fx-nm)) "reason"))))
 
       ;; Actionable event types registration
-      (is (contains? hub-common/actionable-event-types "broadcast-rejected"))
-      (is (contains? hub-common/actionable-event-types "subnet-id-reconciled"))
-      (is (contains? hub-common/actionable-event-types "session-replay-detected"))
-      (is (contains? hub-common/actionable-event-types "session-seq-mismatch"))
+      (is (and (contains? hub-common/actionable-event-types "broadcast-rejected")
+               (contains? hub-common/actionable-event-types "subnet-id-reconciled")
+               (contains? hub-common/actionable-event-types "session-replay-detected")
+               (contains? hub-common/actionable-event-types "session-seq-mismatch")))
 
       ;; Status exposes diagnostics
       (let [st-resp (:payload (first (second (hub-ops/exec-status st-miss))))]
@@ -406,18 +406,18 @@
           "Receiver must never decrement rx-high-seq")
       (is (= 2 (count (:inbox (:state b-replay))))
           "Receiver must never deliver replayed/colliding message to inbox")
-      (is (= 1 (get-in (:state b-replay) [:diagnostics :session-replay-detected])))
-      (is (some #(= "session-replay-detected" (get % "event")) (hub-common/fx-stdout-events b-replay)))
-      (is (true? (:replay-rejected? rollback-ack-msg)))
-      (is (= 2 (:rejected-seq rollback-ack-msg)))
-      (is (= 2 (:peer-high-seq rollback-ack-msg)))
-      (is (string? (:accepted-ciphertext-sha256 rollback-ack-msg)))
+      (is (and (= 1 (get-in (:state b-replay) [:diagnostics :session-replay-detected]))
+               (some #(= "session-replay-detected" (get % "event")) (hub-common/fx-stdout-events b-replay))
+               (true? (:replay-rejected? rollback-ack-msg))
+               (= 2 (:rejected-seq rollback-ack-msg))
+               (= 2 (:peer-high-seq rollback-ack-msg))
+               (string? (:accepted-ciphertext-sha256 rollback-ack-msg))))
 
       ;; Sender invariants
       (is (true? (:tx-tainted? a-sess)) "Tainted tx-key must be quarantined")
-      (is (true? (:rekey-required? a-sess)))
-      (is (true? (:reoffer-recommended? a-sess)))
-      (is (= 1 (get-in (:state a-after-ack) [:diagnostics :session-tx-seq-rollback-detected])))
+      (is (and (true? (:rekey-required? a-sess))
+               (true? (:reoffer-recommended? a-sess))
+               (= 1 (get-in (:state a-after-ack) [:diagnostics :session-tx-seq-rollback-detected]))))
       (is (>= (long (get-in (:state a-after-ack) [:diagnostics :session-tx-seq-rollback-evicted] 0)) 1)
           "Colliding outbox entries must be evicted BEFORE (acked? s) purge")
       (is (some #(= "session-seq-mismatch" (get % "event")) (hub-common/fx-stdout-events a-after-ack)))
@@ -448,10 +448,10 @@
           ack-msg (hub-wire/unwrap-wire-message (first (hub-common/fx-envelopes b-stale)))]
       (is (= 1 (get-in (:state b-70) [:diagnostics :session-rx-gap-detected]))
           "Jump from 0/1 to 70 must be recorded as rx gap when rx-high-seq > 0 or gap > 1")
-      (is (= 1 (get-in (:state b-stale) [:diagnostics :session-stale-seq-detected])))
-      (is (= 1 (get-in (:state b-stale) [:diagnostics :session-replay-detected])))
-      (is (true? (:replay-rejected? ack-msg)))
-      (is (= 1 (:rejected-seq ack-msg)))
+      (is (and (= 1 (get-in (:state b-stale) [:diagnostics :session-stale-seq-detected]))
+               (= 1 (get-in (:state b-stale) [:diagnostics :session-replay-detected]))
+               (true? (:replay-rejected? ack-msg))
+               (= 1 (:rejected-seq ack-msg))))
       (is (= 70 (:peer-high-seq ack-msg)))))
 
   (testing "Zero legacy-signature fallback: grafting rollback fields onto legacy-signed ACK is rejected; overflow DoS rejected"
@@ -485,10 +485,10 @@
                                                                       :connection-error "webrtc-ice-failed"})
           st-mesh (:payload (first (second (hub-ops/exec-status live-mesh))))
           st-relay (:payload (first (second (hub-ops/exec-status degraded-relay))))]
-      (is (true? (get st-mesh "connected")))
-      (is (true? (get st-mesh "transport_healthy")))
-      (is (= 2 (get st-mesh "mesh_open_peers")))
-      (is (false? (get st-mesh "relay_fallback_active")))
+      (is (and (true? (get st-mesh "connected"))
+               (true? (get st-mesh "transport_healthy"))
+               (= 2 (get st-mesh "mesh_open_peers"))
+               (false? (get st-mesh "relay_fallback_active"))))
 
       (is (false? (get st-relay "transport_healthy"))
           "Hive DEGRADED honesty: transport_healthy MUST be false when mesh_open_peers == 0")
@@ -509,9 +509,9 @@
           (str "Expected " k " to be in allowed-persistence-keys"))))
 
   (testing "Generation-tagged visibility-aware browser auto-sync policy"
-    (is (= 30000 (browser/auto-sync-interval-ms :visible)))
-    (is (>= (browser/auto-sync-interval-ms :hidden) 180000))
-    (is (= 10000 browser/auto-sync-fetch-timeout-ms))
+    (is (and (= 30000 (browser/auto-sync-interval-ms :visible))
+             (>= (browser/auto-sync-interval-ms :hidden) 180000)
+             (= 10000 browser/auto-sync-fetch-timeout-ms)))
     (is (map? (browser/init-auto-sync-state {:generation 1})))))
 
 ;; =============================================================================
@@ -529,19 +529,19 @@
                        st2 {:type :drain-progress :side :backend :elapsed-ms 30001 :generation 1})]
       (is (= :draining (:phase st1))
           "Clean :socket-close with peer-fin? true must route through :draining (no premature RST)")
-      (is (some #(and (= :end (:mode %)) (= :backend (:side %))) effs1))
-      (is (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1))
-      (is (not-any? #(= :destroy (:mode %)) effs1))
+      (is (and (some #(and (= :end (:mode %)) (= :backend (:side %))) effs1)
+               (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1)
+               (not-any? #(= :destroy (:mode %)) effs1)))
 
       ;; Progress resets inactivity timer
-      (is (= :draining (:phase st2)))
-      (is (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs2))
-      (is (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %))) effs2))
+      (is (and (= :draining (:phase st2))
+               (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs2)
+               (some #(and (= :set (:op %)) (= :drain-timeout (:timer-id %))) effs2)))
 
       ;; Exceeding 30000ms hard ceiling force-closes with counted :passthrough-drain-timeout
-      (is (= :closed (:phase st3)))
-      (is (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs3))
-      (is (has-diag? effs3 :passthrough-drain-timeout))
+      (is (and (= :closed (:phase st3))
+               (some #(and (= :cancel (:op %)) (= :drain-timeout (:timer-id %))) effs3)
+               (has-diag? effs3 :passthrough-drain-timeout)))
       (is (some #(= :destroy (:mode %)) effs3))))
 
   (testing "Global max-draining-pairs cap evicts oldest with counted :passthrough-drain-cap-evicted"
@@ -629,9 +629,9 @@
       (is (= :fetching-mesh (:phase st1)))
       (is (some? mesh-eff))
       (is (<= (:chunk-size-bytes mesh-eff) 262144) "Chunk size must respect WebRTC SCTP 256 KiB cap")
-      (is (<= 2500 (:probe-timeout-ms mesh-eff) 3000))
-      (is (= 5000 (:chunk-timeout-ms mesh-eff)))
-      (is (= (app-rel/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff)))
+      (is (and (<= 2500 (:probe-timeout-ms mesh-eff) 3000)
+               (= 5000 (:chunk-timeout-ms mesh-eff))
+               (= (app-rel/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff))))
 
       ;; Livelock guard
       (is (= (:generation st1) (:generation st1-poll)) "Poll during active fetch must NOT bump generation")
@@ -639,15 +639,15 @@
       (is (has-diag? effs1-poll :update-poll-suppressed))
 
       ;; HTTPS fallback
-      (is (= :fetching-https (:phase st2)))
-      (is (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback])))
-      (is (has-diag? effs2 :auto-update-mesh-fallback))
-      (is (some #(= :fetch-bundle-blob (:action %)) effs2))
+      (is (and (= :fetching-https (:phase st2))
+               (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback]))
+               (has-diag? effs2 :auto-update-mesh-fallback)
+               (some #(= :fetch-bundle-blob (:action %)) effs2)))
 
       ;; LKG rollback + CID quarantine
-      (is (contains? (:quarantined-cids st4) target-cid))
-      (is (some #(= :restore-lkg-light-bundle (:action %)) effs4))
-      (is (= :watching (:phase st5)))
+      (is (and (contains? (:quarantined-cids st4) target-cid)
+               (some #(= :restore-lkg-light-bundle (:action %)) effs4)
+               (= :watching (:phase st5))))
       (is (has-diag? effs5 :light-update-quarantined-cid))))
 
   (testing "Gate 5(a): connected mesh peer serves multi-chunk BIP-017a blob -> reassembled bytes match SHA-256 CID with 0 HTTPS requests"
@@ -692,9 +692,9 @@
       (is (= 3 (:chunks-served loop-res)) "400+ KiB blob must be fetched in 3 chunks <= 192 KiB each")
       (is (= target-cid (deploy/sha256-hex (:bytes loop-res))))
       (is (zero? @https-calls) "Gate 5(a): 0 HTTPS requests when mesh peer serves the blob")
-      (is (not-any? #(= :fetch-bundle-blob (:action %)) effs1))
-      (is (= :health-checking (:phase st2)))
-      (is (some #(= :stage-bundle (:op %)) effs2))
+      (is (and (not-any? #(= :fetch-bundle-blob (:action %)) effs1)
+               (= :health-checking (:phase st2))
+               (some #(= :stage-bundle (:op %)) effs2)))
       (is (some #(= :atomic-swap-and-restart-light-node (:action %)) effs2))))
 
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
@@ -705,12 +705,12 @@
           miss-step (app-rel/reduce-mesh-chunk-response (app-rel/init-mesh-chunk-assembly target-cid) miss-resp)
           bad-resp (app-rel/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
           bad-step (app-rel/reduce-mesh-chunk-response (app-rel/init-mesh-chunk-assembly target-cid) bad-resp)]
-      (is (false? (:ok? miss-resp)))
-      (is (= :not-found (:error miss-resp)))
-      (is (true? (:done? miss-step)))
-      (is (false? (:ok? miss-step)))
-      (is (true? (:done? bad-step)))
-      (is (false? (:ok? bad-step)))
+      (is (and (false? (:ok? miss-resp))
+               (= :not-found (:error miss-resp))
+               (true? (:done? miss-step))
+               (false? (:ok? miss-step))
+               (true? (:done? bad-step))
+               (false? (:ok? bad-step))))
       (is (= :mesh-cid-mismatch (:error bad-step)))))
 
   (testing "Gate 5(a) exact return-map shape of app-rel/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
@@ -726,16 +726,16 @@
       (is (false? (:done? step0)))
       (is (true? (:ok? step0)))
       (is (nil? (:status step0)) "reduce-mesh-chunk-response uses :done?/:ok?, never :status")
-      (is (map? (:state step0)))
-      (is (= 64 (get-in step0 [:next-req :offset])))
-      (is (= 64 (get-in step0 [:next-req :length])))
-      (is (false? (:done? step1)))
-      (is (= 128 (get-in step1 [:next-req :offset])))
-      (is (true? (:done? step2)))
-      (is (true? (:ok? step2)))
-      (is (= target-cid (deploy/sha256-hex (:bytes step2))))
-      (is (true? (:done? err-step)))
-      (is (false? (:ok? err-step)))
+      (is (and (map? (:state step0))
+               (= 64 (get-in step0 [:next-req :offset]))
+               (= 64 (get-in step0 [:next-req :length]))
+               (false? (:done? step1))
+               (= 128 (get-in step1 [:next-req :offset]))
+               (true? (:done? step2))
+               (true? (:ok? step2))
+               (= target-cid (deploy/sha256-hex (:bytes step2)))
+               (true? (:done? err-step))
+               (false? (:ok? err-step))))
       (is (= :not-found (:error err-step)))))
 
   (testing "Gate 5 rollback does NOT wedge :phase — quarantines bad CID A, rejects A, then cleanly applies fixed CID B"
@@ -771,18 +771,18 @@
           [st-b2 effs-b2] (app-rel/reduce-light-update-tick st-b1 {:type :blob-fetched :cid good-cid :bytes good-bytes :generation (:generation st-b1)})
           [st-b3 _] (app-rel/reduce-light-update-tick st-b2 {:type :health-check-result :healthy? true :generation (:generation st-b2)})]
       (is (= :watching (:phase st-rb)) "Rollback must return :phase to :watching so future updates are never wedged")
-      (is (= bad-cid (:last-rollback-cid st-rb)))
-      (is (= 1 (:rollback-count st-rb)))
-      (is (contains? (:quarantined-cids st-rb) bad-cid))
-      (is (some #(= :restore-lkg-light-bundle (:action %)) effs-rb))
+      (is (and (= bad-cid (:last-rollback-cid st-rb))
+               (= 1 (:rollback-count st-rb))
+               (contains? (:quarantined-cids st-rb) bad-cid)
+               (some #(= :restore-lkg-light-bundle (:action %)) effs-rb)))
       (is (some #(= :fetch-pointer (:call-op %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
-      (is (has-diag? effs-q :light-update-quarantined-cid))
-      (is (= :fetching-https (:phase st-b1)))
-      (is (some #(= :fetch-bundle-blob (:action %)) effs-b1))
-      (is (= :health-checking (:phase st-b2)))
-      (is (some #(= :atomic-swap-and-restart-light-node (:action %)) effs-b2))
-      (is (= :watching (:phase st-b3)))
-      (is (= good-cid (:current-cid st-b3)))
+      (is (and (has-diag? effs-q :light-update-quarantined-cid)
+               (= :fetching-https (:phase st-b1))
+               (some #(= :fetch-bundle-blob (:action %)) effs-b1)
+               (= :health-checking (:phase st-b2))
+               (some #(= :atomic-swap-and-restart-light-node (:action %)) effs-b2)
+               (= :watching (:phase st-b3))
+               (= good-cid (:current-cid st-b3))))
       (is (= "0.23.23" (:current-version st-b3))))))
 
 (deftest bip021-browser-ctl-status-nested-mesh-conns-test
@@ -1016,23 +1016,23 @@
              cmd-map (cli/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath out-file)])
              resp (shell-light/handle-serve-line! cmd-map ctx)]
          (try
-           (is (true? (get resp "ok")))
-           (is (= cid (get resp "cid")))
-           (is (= (alength payload-bytes) (get resp "bytes")))
-           (is (= (alength payload-bytes) (get resp "size_bytes")))
-           (is (= (.getAbsolutePath out-file) (get resp "out")))
-           (is (not (contains? resp "hex")))
-           (is (not (contains? resp "data_hex")))
-           (is (not (contains? resp "text")))
-           (is (.exists out-file))
-           (is (= (vec payload-bytes) (vec (Files/readAllBytes (.toPath out-file)))))
+           (is (and (true? (get resp "ok"))
+                    (= cid (get resp "cid"))
+                    (= (alength payload-bytes) (get resp "bytes"))
+                    (= (alength payload-bytes) (get resp "size_bytes"))
+                    (= (.getAbsolutePath out-file) (get resp "out"))
+                    (not (contains? resp "hex"))
+                    (not (contains? resp "data_hex"))
+                    (not (contains? resp "text"))
+                    (.exists out-file)
+                    (= (vec payload-bytes) (vec (Files/readAllBytes (.toPath out-file))))))
 
            ;; Writing to an existing directory path must fail closed with canonical error + counted diagnose
            (let [bad-cmd (cli/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath temp-dir)])
                  bad-resp (shell-light/handle-serve-line! bad-cmd ctx)]
-             (is (false? (get bad-resp "ok")))
-             (is (= "artifact-out-write-failed" (get bad-resp "error")))
-             (is (= "storage" (get bad-resp "category")))
+             (is (and (false? (get bad-resp "ok"))
+                      (= "artifact-out-write-failed" (get bad-resp "error"))
+                      (= "storage" (get bad-resp "category"))))
              (is (pos? (long (get-in @state-atom [:diagnostics :artifact-out-write-failed] 0)))))
            (finally
              (run! io/delete-file (reverse (file-seq temp-dir)))))))))
@@ -1189,12 +1189,12 @@
           res (hub-dispatch/handle-command st0 {"cmd" "send" "session_id" "missing-sess" "text" "hello"} (:private kp))
           resp (hub-common/fx-reply res)
           st1 (:state res)]
-      (is (false? (get resp "ok")))
-      (is (= "session-not-open" (get resp "error")))
-      (is (= "session" (get resp "category")))
-      (is (true? (get resp "recoverable")))
-      (is (map? (get resp "detail")))
-      (is (pos? (long (get-in st1 [:diagnostics :session-not-open] 0))))
+      (is (and (false? (get resp "ok"))
+               (= "session-not-open" (get resp "error"))
+               (= "session" (get resp "category"))
+               (true? (get resp "recoverable"))
+               (map? (get resp "detail"))
+               (pos? (long (get-in st1 [:diagnostics :session-not-open] 0)))))
       (is (has-diag? (:effects res) :session-not-open))))
 
   (testing "exec-broadcast with insufficient balance returns canonical validation error with counted Rule 5 :diagnose"
@@ -1205,10 +1205,10 @@
           res (hub-dispatch/handle-command st0 {"cmd" "broadcast" "subnet_id" "devnet.bitecho.org" "text" "hi" "burn" 500} (:private kp))
           resp (hub-common/fx-reply res)
           st1 (:state res)]
-      (is (false? (get resp "ok")))
-      (is (= "insufficient-balance" (get resp "error")))
-      (is (= "validation" (get resp "category")))
-      (is (false? (get resp "recoverable")))
+      (is (and (false? (get resp "ok"))
+               (= "insufficient-balance" (get resp "error"))
+               (= "validation" (get resp "category"))
+               (false? (get resp "recoverable"))))
       (is (pos? (long (get-in st1 [:diagnostics :insufficient-balance] 0)))))))
 
 ;; =============================================================================
@@ -1241,10 +1241,10 @@
                       {:envelope-v2-emit? false
                        :envelope-v2-encoder (fn [_ev _pk _sk _dac _o]
                                               {:wire-version :v2 :envelope {:v 2 :body {:op :bitecho.env2/agent-event}}})})]
-        (is (false? (:ok? r-false)))
-        (is (= :envelope-v2-emit-retired (:error r-false)))
-        (is (false? (:ok? r-bare)))
-        (is (= :envelope-v2-emit-retired (:error r-bare)))
+        (is (and (false? (:ok? r-false))
+                 (= :envelope-v2-emit-retired (:error r-false))
+                 (false? (:ok? r-bare))
+                 (= :envelope-v2-emit-retired (:error r-bare))))
         (is (= 2 (:v (first (hub-common/fx-envelopes upgraded)))))))))
 
 #?(:clj
@@ -1516,9 +1516,9 @@
                      :mesh-summary {:open-peers [] :relay-fallback-active? false}
                      :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file :lock-id "/tmp/serve.lock" :self-id 99})
                                         :role :single :holder-pid 99)})]
-      (is (false? (get rendered "connected")))
-      (is (= "down" (get rendered "phase")))
-      (is (= 3 (get rendered "generation")))
+      (is (and (false? (get rendered "connected"))
+               (= "down" (get rendered "phase"))
+               (= 3 (get rendered "generation"))))
       (is (= "live-down" (get-in rendered ["diagnostics" "last_error"])))))
 
   (testing "Full Node /statusz contract preserves fleet fields while adding canonical Stage B keys"
@@ -1535,13 +1535,13 @@
                   {:runtime :full-node
                    :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file :lock-id "/var/lib/bitecho/serve.lock" :self-id 1234})
                                       :role :single :holder-pid 1234)})]
-      (is (= "ns1" (:node_id merged)))
-      (is (= "leader" (:role merged)))
-      (is (= 420 (:finalized_epoch merged)))
-      (is (= status-core/status-schema-version (:schema_version merged)))
-      (is (map? (:security_flags merged)))
-      (is (map? (:instance_lock merged)))
-      (is (= "single" (get-in merged [:instance_lock "role"])))
+      (is (and (= "ns1" (:node_id merged))
+               (= "leader" (:role merged))
+               (= 420 (:finalized_epoch merged))
+               (= status-core/status-schema-version (:schema_version merged))
+               (map? (:security_flags merged))
+               (map? (:instance_lock merged))
+               (= "single" (get-in merged [:instance_lock "role"]))))
       (is (map? (:diagnostics merged))))))
 
 ;; =============================================================================
@@ -1913,16 +1913,16 @@
                                                                 :token "tok-reclaim-3"
                                                                 :pid-alive-fn (constantly false)})]
          (try
-           (is (true? (:ok? acq1)))
-           (is (= :single (get-in acq1 [:lock-state :role])))
-           (is (false? (:ok? dup)))
-           (is (= :duplicate-instance (get-in dup [:canonical-error :error])))
-           (is (= :duplicate-serve-instance-rejected (get-in dup [:diagnose :reason])))
-           (is (= "{\"port\":5020,\"pid\":11111}" (slurp ctrl-file)))
-           (is (true? (:ok? reclaim)))
-           (is (true? (:reclaimed-stale-lock? reclaim)))
-           (is (= 11111 (:stale-pid reclaim)))
-           (is (some #(= :stale-serve-lock-reclaimed (:reason %)) (:effects reclaim)))
+           (is (and (true? (:ok? acq1))
+                    (= :single (get-in acq1 [:lock-state :role]))
+                    (false? (:ok? dup))
+                    (= :duplicate-instance (get-in dup [:canonical-error :error]))
+                    (= :duplicate-serve-instance-rejected (get-in dup [:diagnose :reason]))
+                    (= "{\"port\":5020,\"pid\":11111}" (slurp ctrl-file))
+                    (true? (:ok? reclaim))
+                    (true? (:reclaimed-stale-lock? reclaim))
+                    (= 11111 (:stale-pid reclaim))
+                    (some #(= :stale-serve-lock-reclaimed (:reason %)) (:effects reclaim))))
            ;; Wrong token must not unlink owner's lock
            (shell-light/release-serve-lock! dir-path 33333 "wrong-token")
            (is (.exists (io/file dir-path "serve.lock")))
@@ -1959,11 +1959,11 @@
            (reset! clock-atom 80000)
            (shell-light/run-auto-sync-tick! state-atom {} {:pubkey "abcd"} nil conn-opts)
            (let [st-stalled (:payload (first (second (hub-ops/exec-status @state-atom @clock-atom))))]
-             (is (true? (get-in st-stalled ["sync" "stalled"])))
-             (is (true? (get st-stalled "stalled")))
-             (is (= "auto-sync-stalled" (get-in st-stalled ["sync" "last_error"])))
-             (is (>= (get-in st-stalled ["diagnostics" "auto_sync_stalled"]) 1))
-             (is (>= (get-in st-stalled ["diagnostics" "finalized_epoch_stalled"]) 1))
+             (is (and (true? (get-in st-stalled ["sync" "stalled"]))
+                      (true? (get st-stalled "stalled"))
+                      (= "auto-sync-stalled" (get-in st-stalled ["sync" "last_error"]))
+                      (>= (get-in st-stalled ["diagnostics" "auto_sync_stalled"]) 1)
+                      (>= (get-in st-stalled ["diagnostics" "finalized_epoch_stalled"]) 1)))
              (is (true? (get (last @events-atom) "stalled"))))
            ;; Tick 3: epoch advances to 43 -> RECOVERED!
            (reset! epoch-atom 43)
@@ -2439,11 +2439,11 @@
                                                     :reoffer-recommended? true
                                                     :quarantine-reason :stale-backup-tx-seq-rollback}))
           res (hub-dispatch/handle-command state {"cmd" "send" "session_id" "sess-q" "text" "hello"} (:private kp-map))]
-      (is (false? (hub-common/fx-reply res "ok")))
-      (is (= "session-quarantined" (hub-common/fx-reply res "error")))
-      (is (= "session" (hub-common/fx-reply res "category")))
-      (is (true? (hub-common/fx-reply res "recoverable")))
-      (is (true? (get-in (hub-common/fx-reply res) ["detail" "rekey_required"])))
+      (is (and (false? (hub-common/fx-reply res "ok"))
+               (= "session-quarantined" (hub-common/fx-reply res "error"))
+               (= "session" (hub-common/fx-reply res "category"))
+               (true? (hub-common/fx-reply res "recoverable"))
+               (true? (get-in (hub-common/fx-reply res) ["detail" "rekey_required"]))))
       (is (pos? (long (get-in res [:state :diagnostics :session-quarantined] 0)))))))
 
 (deftest test-status-core-surfaces-keystore-security-tier
@@ -2511,22 +2511,22 @@
          ;; 1. Legacy node-identity.edn loaded without passphrase -> fails closed :plaintext-keystore-retired (Gate G-B2b)
          (let [legacy-id (shell-identity/load-or-create-node-identity! state-dir "node-test-1")
                loaded-legacy (shell-identity/load-key-provider-identity! state-dir "node-test-1" {})]
-           (is (false? (:ok? loaded-legacy)))
-           (is (= :plaintext-keystore-retired (:error loaded-legacy)))
-           (is (some #(= :plaintext-keystore-retired (:reason %)) (:diagnostics loaded-legacy)))
+           (is (and (false? (:ok? loaded-legacy))
+                    (= :plaintext-keystore-retired (:error loaded-legacy))
+                    (some #(= :plaintext-keystore-retired (:reason %)) (:diagnostics loaded-legacy))))
 
            ;; 2. Supply passphrase -> seamlessly migrates legacy node-identity.edn to keystore.enc.edn (0600)
            (let [migrated (shell-identity/load-key-provider-identity! state-dir "node-test-1"
                                                                       {:passphrase "correct-horse-battery-staple"
                                                                        :kdf-iterations 100})]
-             (is (= :encrypted-keystore-0600 (:keystore-security-tier migrated)))
-             (is (.exists (io/file state-dir "identity" "keystore.enc.edn")))
-             (is (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics migrated)))
+             (is (and (= :encrypted-keystore-0600 (:keystore-security-tier migrated))
+                      (.exists (io/file state-dir "identity" "keystore.enc.edn"))
+                      (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics migrated))))
              (is (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
                     (kp/public-key (:key-provider migrated))))
-             (is (= (:fingerprint legacy-id) (:fingerprint migrated)))
-             (is (= (:ice-creds legacy-id) (:ice-creds migrated)))
-             (is (= (:cert (:cert-data legacy-id)) (:cert (:cert-data migrated))))
+             (is (and (= (:fingerprint legacy-id) (:fingerprint migrated))
+                      (= (:ice-creds legacy-id) (:ice-creds migrated))
+                      (= (:cert (:cert-data legacy-id)) (:cert (:cert-data migrated)))))
 
              ;; 2b. Second boot from migrated keystore.enc.edn preserves exact DTLS fingerprint, ICE creds, and cert-data (F7)
              (let [second-boot (shell-identity/load-key-provider-identity! state-dir "node-test-1"
@@ -2534,9 +2534,9 @@
                (is (= :encrypted-keystore-0600 (:keystore-security-tier second-boot)))
                (is (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
                       (kp/public-key (:key-provider second-boot))))
-               (is (= (:fingerprint legacy-id) (:fingerprint second-boot)))
-               (is (= (:ice-creds legacy-id) (:ice-creds second-boot)))
-               (is (= (:cert (:cert-data legacy-id)) (:cert (:cert-data second-boot))))
+               (is (and (= (:fingerprint legacy-id) (:fingerprint second-boot))
+                        (= (:ice-creds legacy-id) (:ice-creds second-boot))
+                        (= (:cert (:cert-data legacy-id)) (:cert (:cert-data second-boot)))))
                (is (= (:key (:cert-data legacy-id)) (:key (:cert-data second-boot))))))
 
            ;; 3. Wrong passphrase on existing keystore.enc.edn -> fails closed with :keystore-unlock-failed
@@ -2567,10 +2567,10 @@
                        :http-post-pointer-fn (fn [_ptr]
                                                (swap! pointer-called inc)
                                                {:ok? false :status 503 :error "service-unavailable"})})]
-         (is (= 1 @pointer-called))
-         (is (false? (:ok? res-503)))
-         (is (= :storage-publish-failed (:error res-503)))
-         (is (= 4 (get-in res-503 [:state :backup-seq])))
+         (is (and (= 1 @pointer-called)
+                  (false? (:ok? res-503))
+                  (= :storage-publish-failed (:error res-503))
+                  (= 4 (get-in res-503 [:state :backup-seq]))))
          (is (some #(= :backup-publish-failed (:reason %)) (:effects res-503))))
        ;; F3: Garbage bytes in state.fressian must not crash and must emit :local-state-corrupt-fallback
        (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-stagec-corrupt-" (into-array FileAttribute [])))
@@ -2616,9 +2616,9 @@
                                                  :sender owner-pk
                                                  :now-ms (+ t0 10)
                                                  :blob blob9})]
-        (is (false? (:applied? res-9)))
-        (is (= :self-path-owner-blob-rate-limited (:error res-9)))
-        (is (some #(= :self-path-owner-blob-rate-limited (:reason %)) (:effects res-9)))
+        (is (and (false? (:applied? res-9))
+                 (= :self-path-owner-blob-rate-limited (:error res-9))
+                 (some #(= :self-path-owner-blob-rate-limited (:reason %)) (:effects res-9))))
         (is (= 1 (get-in (:state res-9) [:diagnostics :self-path-owner-blob-rate-limited]))))
 
       ;; After TTL (300,000 ms) passes, GC evicts the 8 stale unreferenced blobs and admits the 9th!
@@ -2627,9 +2627,9 @@
                                                   :sender owner-pk
                                                   :now-ms (+ t0 300050)
                                                   :blob blob-gc})]
-        (is (true? (:applied? res-gc)))
-        (is (= 1 (count (:self-owner-blobs (:state res-gc)))))
-        (is (= 1 (count (get-in (:state res-gc) [:data :blobs :entries]))))
+        (is (and (true? (:applied? res-gc))
+                 (= 1 (count (:self-owner-blobs (:state res-gc))))
+                 (= 1 (count (get-in (:state res-gc) [:data :blobs :entries])))))
         (is (= 8 (get-in (:state res-gc) [:diagnostics :self-path-owner-blob-gc-evicted])))))))
 
 (deftest test-merge-restored-state-keywordized-js-observed-hwm-quarantine
@@ -2642,15 +2642,15 @@
           merged (backup/merge-restored-state {} restored-payload js-keywordized-hwm)
           s1 (get-in merged [:state :sessions "sess-s1-healthy"])
           s2 (get-in merged [:state :sessions "sess-s2-stale"])]
-      (is (= 1 (get-in merged [:summary :quarantined-sessions])))
-      (is (= 1 (get-in merged [:summary :healthy-sessions])))
-      (is (= ["sess-s2-stale"] (get-in merged [:summary :quarantined-session-ids])))
-      (is (true? (:quarantined? s2)))
-      (is (true? (:rekey-required? s2)))
-      (is (true? (:tx-tainted? s2)))
-      (is (= 12 (:tx-seq s2)))
-      (is (not (:quarantined? s1)))
-      (is (= 10 (:tx-seq s1)))
+      (is (and (= 1 (get-in merged [:summary :quarantined-sessions]))
+               (= 1 (get-in merged [:summary :healthy-sessions]))
+               (= ["sess-s2-stale"] (get-in merged [:summary :quarantined-session-ids]))
+               (true? (:quarantined? s2))
+               (true? (:rekey-required? s2))
+               (true? (:tx-tainted? s2))
+               (= 12 (:tx-seq s2))
+               (not (:quarantined? s1))
+               (= 10 (:tx-seq s1))))
       (is (some #(= :session-rollback-quarantined (:reason %)) (:effects merged))))
     ;; Also verify string session-id + snake_case string inner keys (raw JSON parse without keywordization)
     (let [restored-payload {:seq 5
@@ -2658,9 +2658,9 @@
           raw-json-hwm {"sess-s2-stale" {"local_tx_seq" 9}}
           merged (backup/merge-restored-state {} restored-payload raw-json-hwm)
           s2 (get-in merged [:state :sessions "sess-s2-stale"])]
-      (is (= 1 (get-in merged [:summary :quarantined-sessions])))
-      (is (true? (:quarantined? s2)))
-      (is (true? (:rekey-required? s2)))
+      (is (and (= 1 (get-in merged [:summary :quarantined-sessions]))
+               (true? (:quarantined? s2))
+               (true? (:rekey-required? s2))))
       (is (= 9 (:tx-seq s2))))))
 
 (deftest test-key-provider-async-sign-protocol-contract
@@ -2712,10 +2712,10 @@
                     st-atom identity state-file "http://127.0.0.1:9999"
                     {:fetch-backup-fn (fn [_relay _path]
                                         {:ok? true :blob (:blob packed) :pointer (:pointer packed)})})]
-           (is (true? (:ok? res)))
-           (is (= :local-state-corrupt-auto-restored (:reason res)))
-           (is (nil? (:pending-corrupt-auto-restore? @st-atom)))
-           (is (= 1 (get-in @st-atom [:diagnostics :local-state-corrupt-auto-restored])))
+           (is (and (true? (:ok? res))
+                    (= :local-state-corrupt-auto-restored (:reason res))
+                    (nil? (:pending-corrupt-auto-restore? @st-atom))
+                    (= 1 (get-in @st-atom [:diagnostics :local-state-corrupt-auto-restored]))))
            (is (= "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                   (get-in @st-atom [:petnames "alice"]))))
          ;; 2. Auto-restore when no backup exists -> fails cleanly with counted :local-state-corrupt-no-backup
@@ -2725,9 +2725,9 @@
                res2 (shell-light/maybe-auto-restore-corrupt-state!
                      st-atom2 identity nil "http://127.0.0.1:9999"
                      {:fetch-backup-fn (fn [_relay _path] {:ok? false :error :backup-not-found})})]
-           (is (false? (:ok? res2)))
-           (is (= :local-state-corrupt-no-backup (:reason res2)))
-           (is (nil? (:pending-corrupt-auto-restore? @st-atom2)))
+           (is (and (false? (:ok? res2))
+                    (= :local-state-corrupt-no-backup (:reason res2))
+                    (nil? (:pending-corrupt-auto-restore? @st-atom2))))
            (is (= 1 (get-in @st-atom2 [:diagnostics :local-state-corrupt-no-backup]))))))))
 
 (deftest test-backup-unsigned-prepare-and-async-finalize-parity
@@ -2761,20 +2761,20 @@
           fin (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep sig-bytes))
           bad-err (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep {:ok? false :error :async-sign-required}))
           bad-len (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep #?(:clj (byte-array 3) :cljs (js/Uint8Array. 3))))]
-      (is (true? (:ok? sync-packed)))
-      (is (true? (:ok? prep)))
-      (is (some? (:pointer-signing-bytes prep)))
-      (is (true? (:ok? fin)))
-      (is (= (:cid sync-packed) (:cid fin)))
-      (is (= (:path sync-packed) (:path fin)))
-      (is (= (:pointer sync-packed) (:pointer fin)))
+      (is (and (true? (:ok? sync-packed))
+               (true? (:ok? prep))
+               (some? (:pointer-signing-bytes prep))
+               (true? (:ok? fin))
+               (= (:cid sync-packed) (:cid fin))
+               (= (:path sync-packed) (:path fin))
+               (= (:pointer sync-packed) (:pointer fin))))
       (is (true? (:ok? (backup/unpack-encrypted-backup
                         {:key-provider provider
                          :blob (:blob fin)
                          :pointer (:pointer fin)
                          :slot backup/default-backup-slot
                          :min-expected-seq 5}))))
-      (is (false? (:ok? bad-err)))
-      (is (= :async-sign-required (:error bad-err)))
-      (is (false? (:ok? bad-len)))
+      (is (and (false? (:ok? bad-err))
+               (= :async-sign-required (:error bad-err))
+               (false? (:ok? bad-len))))
       (is (= :invalid-pointer-signature (:error bad-len))))))

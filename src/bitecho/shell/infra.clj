@@ -177,17 +177,17 @@
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
 
-(defn- default-shell-diagnose!
+(defn- infra-default-diagnose!
   [eff]
   (when (some? eff) (binding [*out* *err*] (println "[infra-shell-diagnostic]" (pr-str eff)))))
 
 (defn apply-shell-event!
   "Atomically applies `transition-shell` to `shell-atom` and executes `:close-resources`
    and `:diagnose` effects outside `swap!` with a non-silent default `on-diagnose-fn`."
-  ([shell-atom event] (apply-shell-event! shell-atom event nil default-shell-diagnose!))
-  ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn default-shell-diagnose!))
+  ([shell-atom event] (apply-shell-event! shell-atom event nil infra-default-diagnose!))
+  ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn infra-default-diagnose!))
   ([shell-atom event close-fn on-diagnose-fn]
-   (server-shared/apply-shell-event! shell-atom event close-fn (or on-diagnose-fn default-shell-diagnose!))))
+   (server-shared/apply-shell-event! shell-atom event close-fn (or on-diagnose-fn infra-default-diagnose!))))
 
 ;; =============================================================================
 ;; 2. AES-256-GCM TLS Key Bundle Encryption & Shared Secret Resolution (`F-B2`)
@@ -226,7 +226,7 @@
 
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
-  (into #{} (map #(str/lower-case (str/trim %)))
+  (into #{} (map #(schema/lower-trim %))
         [core-infra/k-cold-root-pubkey core-infra/k-nexus-builder-pubkey
          core-infra/k-axiom-steward-pubkey core-infra/k-lumen-researcher-pubkey
          core-infra/k-vector-agent-pubkey core-infra/k-prism-agent-pubkey]))
@@ -438,7 +438,7 @@
   "Directly ingests an in-memory or wire validator chain-state snapshot into rt.
    Guards against regressive finalized epochs per Rule 5."
   [rt snapshot]
-  (let [fin-ep (or (:finalized-epoch snapshot) (get snapshot "finalized_epoch"))
+  (let [fin-ep (schema/kget snapshot :finalized-epoch "finalized_epoch")
         cur-ep (current-runtime-epoch rt)]
     (if (and (integer? fin-ep) (integer? cur-ep) (< (long fin-ep) (long cur-ep)))
       (do
@@ -839,7 +839,7 @@
         gen (:generation @shell-atom)
         resolved-secret (resolve-tls-secret opts)
         multi-node? (> (count (or (:all-nodes opts) #{})) 1)
-        needs-shared-secret? (and multi-node? (or (:tls-manager opts) (:require-tls-secret? opts)))]
+        needs-shared-secret? (and multi-node? (schema/kget opts :tls-manager :require-tls-secret?))]
     (if (and needs-shared-secret? (nil? resolved-secret))
       (do
         (apply-shell-event! shell-atom {:type :failed :generation gen :error :missing-shared-tls-secret})
@@ -958,7 +958,7 @@
                                                     (when (:heartbeat-ticker? opts) (tick-runtime! rt))
                                                     (when (or val-node (some? validator-bootstrap))
                                                       (let [now (System/currentTimeMillis)]
-                                                        (when (>= (- now (long (or (:last-poll @runtime-root-atom) 0))) poll-ms)
+                                                        (when (>= (- now (schema/long0 (:last-poll @runtime-root-atom))) poll-ms)
                                                           (swap! runtime-root-atom assoc :last-poll now)
                                                           (sync-epoch!))))
                                                     (catch Exception _ nil)))
@@ -1123,7 +1123,7 @@
                         (when-let [dc-node (:node conn)]
                           (let [ch-map (get-in @mesh-root-atom [:peer-channels pid])
                                 ch-id (if (= :peer-heartbeat (:type msg))
-                                        (or (:heartbeat-id ch-map) (:control-id ch-map))
+                                        (schema/kget ch-map :heartbeat-id :control-id)
                                         (:control-id ch-map))]
                             (when ch-id
                               (api/send! dc-node (fressian/encode-wire msg) ch-id)))))
@@ -1468,7 +1468,7 @@
   "Reads a specific email by `:id` / `:path` (or `\"latest\"` when `target` is nil/blank/`\"latest\"`)."
   [rt target]
   (let [emails (list-subnet-emails rt)
-        t (when-not (str/blank? (str (or target ""))) (str/trim (str target)))]
+        t (when-not (str/blank? (str target)) (str/trim (str target)))]
     (when (seq emails)
       (if (or (nil? t) (= t "latest"))
         (last emails)
@@ -1478,7 +1478,7 @@
   "Tombstones (`:pointer/target nil`) matching `mail/*` Pointers in `rt` (`\"all\"`, `\"latest\"`, or specific ID)."
   [rt target]
   (let [emails (list-subnet-emails rt)
-        t (when-not (str/blank? (str (or target ""))) (str/trim (str target)))
+        t (when-not (str/blank? (str target)) (str/trim (str target)))
         selected (cond
                    (empty? emails) []
                    (= t "all") emails

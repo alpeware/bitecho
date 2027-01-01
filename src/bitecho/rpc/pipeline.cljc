@@ -61,7 +61,7 @@
 (defn- gw-canonical-principal
   [v]
   (when (some? v)
-    (let [s (str/lower-case (str/trim (str v)))]
+    (let [s (schema/lower-trim (str v))]
       (when-not (str/blank? s)
         (or (principal/canonical-raw32-hex s)
             (principal/canonical-principal-id s {:allow-v0? true})
@@ -210,7 +210,7 @@
     (let [pproof (:principal-proof caller-auth)
           has-proof? (map? pproof)
           sig-hex (:sig caller-auth)
-          pk-hex (or (:holder-pubkey caller-auth) (:holder caller-auth))
+          pk-hex (schema/kget caller-auth :holder-pubkey :holder)
           auth-seq (:seq caller-auth)
           auth-max (:max-price-ech caller-auth)]
       (cond
@@ -468,12 +468,12 @@
 (defn- project-service-base
   [s]
   {:service-id (:service-id s)
-   :version (long (or (:version s) 1))
+   :version (schema/long0 (:version s) 1)
    :ops (vec (or (:ops s) []))
    :pricing-model (or (:pricing-model s) :flat)
    :price-ech (schema/long0 (:price-ech s))
    :settlement-mode (or (:settlement-mode s) :burn)
-   :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))})
+   :reserve-ttl-ms (schema/long0 (:reserve-ttl-ms s) default-reserve-ttl-ms)})
 
 (defn build-rpc-service-capability-metadata
   "BIP-057 Phase 2 (`Lumen #4`): Projects opt-in advertised (`:advertise? true`) service specs
@@ -571,7 +571,7 @@
   "Retention window in epochs for committed Spend-DAC storage voucher nullifiers."
   64)
 
-(defn- send-fx
+(defn- rpc-send-fx
   [lease extra]
   (merge {:fx/type :fx/send} (select-keys lease [:sender :service-id :op :req-id]) extra))
 
@@ -582,12 +582,6 @@
 (defn- release-wal-fx
   [lease-id reason now-ms]
   (wal-fx lease-id {:kind :release :lease-id lease-id :reason reason :now-ms now-ms}))
-
-(defn- norm-cid64
-  [x]
-  (when-let [s (schema/norm-str x)]
-    (let [lc (str/lower-case s)]
-      (when (schema/valid-cid64? lc) lc))))
 
 (defn- pos-or [v d] (long (max 1 (if (schema/pos-int-val? v) v d))))
 
@@ -663,7 +657,7 @@
      :expiry-epoch (max cur-exp rec-exp)}))
 
 (defn- active-reserved-for-channel [state ch-id]
-  (reduce-kv #(if (= ch-id (:channel-id %3)) (+ %1 (long (or (:reserved-ech %3) 0))) %1) 0 (:active-leases state)))
+  (reduce-kv #(if (= ch-id (:channel-id %3)) (+ %1 (schema/long0 (:reserved-ech %3))) %1) 0 (:active-leases state)))
 (defn- active-count-for-channel [state ch-id] (count-vals (:active-leases state) #(= ch-id (:channel-id %))))
 (defn- active-count-for-caller-service [state sender sid rot-reg]
   (count-vals (:active-leases state)
@@ -774,7 +768,7 @@
                 {:op op :dac-id channel-id :required amt :remaining rem-bal}
                 {:remaining rem-bal :required amt})
           (let [next-lseq (inc (schema/long0 (:lease-seq st)))
-                gen-id (long (or (:generation st) 1))
+                gen-id (schema/long0 (:generation st) 1)
                 lid (str "st-lease-" gen-id "-" next-lseq)
                 ch-exp (if (schema/nat-int-val? expiry-epoch) (long expiry-epoch) (+ cur-ep 1000))
                 lease {:lease-id lid
@@ -852,7 +846,7 @@
         amt (if (schema/nat-int-val? charge-amount) (long charge-amount) 0)
         base (if (schema/nat-int-val? core-spent) (long core-spent) 0)
         pruned (prune-nullifiers (:seen-nullifiers-by-epoch st) ep retention-epochs)
-        ep-seen (conj (set (or (get pruned ep) #{})) [channel-id (str (or nonce ""))])
+        ep-seen (conj (set (or (get pruned ep) #{})) [channel-id (str nonce)])
         new-hwm (merge-commit-hwm (get-in st [:channel-hwm channel-id])
                                   {:seq vseq
                                    :actual-charge-ech amt
@@ -1020,7 +1014,7 @@
   ([state req ctx]
    (let [sid (schema/norm-str (:service-id req))
          op (let [o (:op req)] (if (keyword? o) o (when (string? o) (keyword o))))
-         req-id (schema/norm-str (or (:dedup-id req) (:req-id req)))
+         req-id (schema/norm-str (schema/kget req :dedup-id :req-id))
          raw-now-ms (:now-ms req)
          raw-cur-ep (:current-epoch req)
          now-ms-valid? (or (nil? raw-now-ms) (schema/safe-long-int? raw-now-ms))
@@ -1225,8 +1219,8 @@
 
                                (or (not= (str (:service-id q)) sid)
                                    (not= (:op q) op)
-                                   (not= (norm-cid64 (:manifest-cid q)) (norm-cid64 (:manifest-cid svc)))
-                                   (not= (norm-cid64 (:descriptor-hash q)) (norm-cid64 (:descriptor-hash svc)))
+                                   (not= (schema/normalize-hex (:manifest-cid q)) (schema/normalize-hex (:manifest-cid svc)))
+                                   (not= (schema/normalize-hex (:descriptor-hash q)) (schema/normalize-hex (:descriptor-hash svc)))
                                    (not= (:settlement-mode q) smode)
                                    (not= (principal/canonical-principal-id (:recipient-principal q) {:allow-v0? true})
                                          (:recipient-principal svc))
@@ -1341,7 +1335,7 @@
   (let [lease (get-in state [:active-leases lease-id])
         wal-fail #(vector (release-lease-and-bucket state lease-id)
                           [(fx/diag-fx :wal-write-failed {:lease-id lease-id :kind kind :error error})
-                           (send-fx lease {:ok? false :error :wal-write-failed})])]
+                           (rpc-send-fx lease {:ok? false :error :wal-write-failed})])]
     (cond
       (nil? lease)
       [state [(fx/diag-fx :wal-ack-unknown-lease {:lease-id lease-id :kind kind})]]
@@ -1371,7 +1365,7 @@
                  (update-in [:channel-hwm channel-id] merge-commit-hwm staged)
                  (record-committed-receipt (:idemp-key lease) commit-entry)
                  (update :wal-record-count (fnil inc 0)))
-             [(send-fx lease {:ok? true :result result :settlement-receipt signed-rcpt})]])
+             [(rpc-send-fx lease {:ok? true :result result :settlement-receipt signed-rcpt})]])
           ;; Commit WAL failure: RAM :committed-receipts & :channel-hwm stay 100% UNMUTATED!
           (wal-fail)))
 
@@ -1421,7 +1415,7 @@
             paid? (not= :free (:settlement-mode lease))
             err (or error :rpc-handler-failed)
             fx (cond-> [(fx/diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
-                        (send-fx lease {:ok? false :error err})]
+                        (rpc-send-fx lease {:ok? false :error err})]
                  paid? (conj (release-wal-fx lease-id err t)))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
@@ -1437,7 +1431,7 @@
                                     (assoc :window (:window w-res))
                                     (record-window-cache (:idemp-key lease) entry)))
                   st0)]
-        [st' [(send-fx lease {:ok? true :result result})]])
+        [st' [(rpc-send-fx lease {:ok? true :result result})]])
 
       ;; Paid service success -> two-phase WAL commit barrier (`H1`)
       :else
@@ -1447,7 +1441,7 @@
                (update :wal-record-count (fnil inc 0)))
            [(release-wal-fx lease-id :rpc-missing-provider-key t)
             (fx/diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
-            (send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
+            (rpc-send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
           (let [reserved (long (:reserved-ech lease))
                 raw-actual (if (= :flat (:pricing-model lease))
                              reserved

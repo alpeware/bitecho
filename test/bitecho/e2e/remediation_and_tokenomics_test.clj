@@ -173,11 +173,11 @@
       ;; Maintainer balance deducted 1000
       (is (= 9000 (get-in st1 [:ledger m-pk :balance])))
       (let [b-escrow (get-in st1 [:bounty-escrows "bounty-1"])]
-        (is (some? b-escrow))
-        (is (= :locked (:status b-escrow)))
-        (is (= 1000 (:gross-amount b-escrow)))
-        (is (= 5 (:protocol-take b-escrow)))
-        (is (= 845 (:builder-net b-escrow)))
+        (is (and (some? b-escrow)
+                 (= :locked (:status b-escrow))
+                 (= 1000 (:gross-amount b-escrow))
+                 (= 5 (:protocol-take b-escrow))
+                 (= 845 (:builder-net b-escrow))))
         (is (= 150 (:auditor-net b-escrow))))
 
       ;; Settle bounty
@@ -293,9 +293,9 @@
             sess2 (get-in s2 [:sessions "sess-1"])
             s3 (hub-dispatch/record-reoffer-attempt s2 sess2 3000)
             sess3 (get-in s3 [:sessions "sess-1"])]
-        (is (= 3 (:reoffer-attempts sess3)))
-        (is (true? (:p2p-reoffer-exhausted sess3)))
-        (is (pos? (long (get-in s3 [:diagnostics :p2p-reoffer-exhausted] 0))))
+        (is (and (= 3 (:reoffer-attempts sess3))
+                 (true? (:p2p-reoffer-exhausted sess3))
+                 (pos? (long (get-in s3 [:diagnostics :p2p-reoffer-exhausted] 0)))))
         (is (false? (hub-dispatch/should-auto-reoffer? s3 sess3 4000))
             "Auto-reoffer must return false when exhausted after 3 attempts")
 
@@ -355,10 +355,10 @@
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"
     (let [cand (hub-msg/parse-p2p-candidate "https://nexus.ingress.bitecho.org/relay/v1")]
-      (is (= "https" (:transport cand)))
-      (is (= 443 (:port cand)))
-      (is (true? (:zero-burn? cand)))
-      (is (= "https://nexus.ingress.bitecho.org/relay/v1" (:url cand)))
+      (is (and (= "https" (:transport cand))
+               (= 443 (:port cand))
+               (true? (:zero-burn? cand))
+               (= "https://nexus.ingress.bitecho.org/relay/v1" (:url cand))))
       (let [kp (test-keypair)
             pk (env2-h/kp->pk-hex kp)
             peer-kp (test-keypair)
@@ -411,11 +411,11 @@
           res-sha (http/serve-dist-request "/dist/bitecho-light-node.cjs.sha256" ctx)
           res-sea (http/serve-dist-request "/dist/bitecho-light-node-linux-x64" ctx)
           res-sea-sha (http/serve-dist-request "/dist/bitecho-light-node-linux-x64.sha256" ctx)]
-      (is (= 200 (:status res-cjs)))
-      (is (= 200 (:status res-sha)))
-      (is (str/includes? (:body res-sha) "bitecho-light-node.cjs"))
-      (is (= 200 (:status res-sea)))
-      (is (= 200 (:status res-sea-sha)))
+      (is (and (= 200 (:status res-cjs))
+               (= 200 (:status res-sha))
+               (str/includes? (:body res-sha) "bitecho-light-node.cjs")
+               (= 200 (:status res-sea))
+               (= 200 (:status res-sea-sha))))
       (is (str/includes? (:body res-sea-sha) "bitecho-light-node-linux-x64")))))
 
 ;; -----------------------------------------------------------------------------
@@ -437,12 +437,12 @@
                                                  (env2-h/v2-cmd-opts (:private sender-kp)))
           bcast-env (first (hub-common/fx-envelopes bcast-res))
           ingest-res (hub-dispatch/handle-wire-payload st bcast-env (:private kp))]
-      (is (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom")))
-      (is (= #{} (:subscribed-subnets st)))
-      (is (not (contains? (hub-common/effective-subscribed-subnets st) "chat/simon-nexus-axiom")))
-      (is (= #{"devnet.bitecho.org" "global"} (hub-common/effective-subscribed-subnets st)))
-      (is (empty? (:broadcast-inbox (:state ingest-res))))
-      (is (= 1 (get-in (:state ingest-res) [:diagnostics :subnet-mismatch-dropped])))
+      (is (and (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom"))
+               (= #{} (:subscribed-subnets st))
+               (not (contains? (hub-common/effective-subscribed-subnets st) "chat/simon-nexus-axiom"))
+               (= #{"devnet.bitecho.org" "global"} (hub-common/effective-subscribed-subnets st))
+               (empty? (:broadcast-inbox (:state ingest-res)))
+               (= 1 (get-in (:state ingest-res) [:diagnostics :subnet-mismatch-dropped]))))
       ;; Also verify default "global" node drops unsubscribed :p2p-broadcast with :subnet-mismatch-dropped (F-D31-BUG-2)
       (let [st-global (hub-pers/init-light-state id {:subnet-id "global"})
             ingest-global (hub-dispatch/handle-wire-payload st-global bcast-env (:private kp))]
@@ -464,9 +464,9 @@
           poll-req (hub-common/fx-reply poll-cmd-res "poll_request")
           captured-opts (atom nil)
           state-atom (atom st)]
-      (is (= ["devnet.bitecho.org" "global"] (get poll-req "subnet_ids")))
-      (is (= ["devnet.bitecho.org" "global"] (get poll-req "subnets")))
-      (is (not (some #{"chat/simon-nexus-axiom"} (get poll-req "subnet_ids"))))
+      (is (and (= ["devnet.bitecho.org" "global"] (get poll-req "subnet_ids"))
+               (= ["devnet.bitecho.org" "global"] (get poll-req "subnets"))
+               (not (some #{"chat/simon-nexus-axiom"} (get poll-req "subnet_ids")))))
       (with-redefs [light-shell/poll-relay-envelopes! (fn [_url _pk _priv opts]
                                                         (reset! captured-opts opts)
                                                         {"ok" true "messages" [] "broadcasts" []})]
@@ -482,9 +482,9 @@
                                 {:type :broadcast :subnet-id "sub-a" :text "b2"}
                                 {:type :broadcast :subnet-id "sub-b" :text "b3"}]))
           res (:payload (first (second (hub-ops/exec-status st))))]
-      (is (= 4 (get res "inbox_count")))
-      (is (= 1 (get res "inbox_direct_count")))
-      (is (= 3 (get res "inbox_broadcast_count")))
+      (is (and (= 4 (get res "inbox_count"))
+               (= 1 (get res "inbox_direct_count"))
+               (= 3 (get res "inbox_broadcast_count"))))
       (is (= {"sub-a" 2 "sub-b" 1} (get res "inbox_by_subnet"))))))
 
 ;; -----------------------------------------------------------------------------
@@ -501,9 +501,9 @@
           ;; Query with cursor = 1
           [st' fx] (hub-ops/exec-wait st {"cursor" 1})
           res (:payload (first fx))]
-      (is (true? (get res "ok")))
-      (is (= [2 3] (mapv #(get % "eid") (get res "events"))))
-      (is (= 3 (get res "cursor")))
+      (is (and (true? (get res "ok"))
+               (= [2 3] (mapv #(get % "eid") (get res "events")))
+               (= 3 (get res "cursor"))))
       ;; Cursor-based wait is non-destructive (BIP-020 Catch 4) so concurrent watchers don't lose events
       (is (= events (:event-queue st')))))
 
@@ -816,28 +816,28 @@
       (testing "Genesis custody and unseeded node initialization"
         (is (= 0 (or (:balance (get-in init-state [:ledger unseeded-hex])) 0))
             "Unseeded node starts with zero balance")
-        (is (= initial-caller (:balance (get-in init-state [:ledger caller-hex]))))
-        (is (= initial-callee (:balance (get-in init-state [:ledger callee-hex]))))
-        (is (= initial-custody (:balance (get-in init-state [:ledger (:pubkey-hex (:bootstrap actors))]))))
+        (is (and (= initial-caller (:balance (get-in init-state [:ledger caller-hex])))
+                 (= initial-callee (:balance (get-in init-state [:ledger callee-hex])))
+                 (= initial-custody (:balance (get-in init-state [:ledger (:pubkey-hex (:bootstrap actors))])))))
         (assert-epoch-conservation init-state initial-supply initial-custody))
 
       ;; Phase 2: Epoch 0 Burns, Signed Frames, Rendezvous Vouchers (5.6, 5.7a, 5.7b)
       (let [s-ep0 (execute-epoch-0-actions init-state actors)]
         (testing "Epoch 0 signaling burn deducted and vouchers accumulated"
-          (is (= (- initial-caller 200) (:balance (get-in s-ep0 [:ledger caller-hex]))))
-          (is (= 200 (get-in s-ep0 [:epoch-burns 0])))
-          (is (= 1 (get-in s-ep0 [:echo-vote-counts "msg-e2e-1"])))
-          (is (= 2 (count (:pending-vouchers s-ep0))))
+          (is (and (= (- initial-caller 200) (:balance (get-in s-ep0 [:ledger caller-hex])))
+                   (= 200 (get-in s-ep0 [:epoch-burns 0]))
+                   (= 1 (get-in s-ep0 [:echo-vote-counts "msg-e2e-1"]))
+                   (= 2 (count (:pending-vouchers s-ep0)))))
           (assert-epoch-conservation s-ep0 initial-supply initial-custody))
 
         ;; Phase 3: Epoch 1 Boundary (:tick), Settlement, Mint, Custody (5.3, 5.4, 5.5, 5.6, 5.9)
         (let [s-ep1 (execute-epoch-tick s-ep0 (:validator actors) 1)]
           (testing "Epoch 1 tick compacts vouchers, applies demand-gated mint, and draws custody"
             ;; Vouchers settled: Callee B paid 30 to Home Node H
-            (is (= (- initial-callee 30) (:balance (get-in s-ep1 [:ledger callee-hex]))))
-            (is (= 30 (:balance (get-in s-ep1 [:ledger home-hex]))))
-            (is (empty? (:pending-vouchers s-ep1)))
-            (is (contains? (:settled-voucher-tuples s-ep1) [callee-hex home-hex 0]))
+            (is (and (= (- initial-callee 30) (:balance (get-in s-ep1 [:ledger callee-hex])))
+                     (= 30 (:balance (get-in s-ep1 [:ledger home-hex])))
+                     (empty? (:pending-vouchers s-ep1))
+                     (contains? (:settled-voucher-tuples s-ep1) [callee-hex home-hex 0])))
             ;; Treasury: Demand mint M_t calculated from trailing burn 200 (50% k-bps -> 100)
             ;; Split 20/80: validator gets 20, mesh node gets 80
             (is (= 100 (:total-minted s-ep1)))

@@ -31,7 +31,7 @@
 (defn- normalize-pk
   [s]
   (when (string? s)
-    (let [t (str/lower-case (str/trim s))]
+    (let [t (schema/lower-trim s)]
       (when-not (str/blank? t) t))))
 
 (defn- pubkey-hex?
@@ -98,7 +98,7 @@
              (fn [_ k v]
                (let [ks (str/lower-case (if (keyword? k) (name k) (str k)))]
                  (when (and (= ks target) (string? v) (not (str/blank? v)))
-                   (reduced (str/lower-case (str/trim v))))))
+                   (reduced (schema/lower-trim v)))))
              nil
              pnames)))))))
 
@@ -107,7 +107,7 @@
   (when (and pk-norm (map? (:petnames state)))
     (reduce-kv
      (fn [_ k v]
-       (when (and (string? v) (= (str/lower-case (str/trim v)) pk-norm))
+       (when (and (string? v) (= (schema/lower-trim v) pk-norm))
          (reduced (if (keyword? k) (name k) (str k)))))
      nil
      (:petnames state))))
@@ -166,7 +166,7 @@
   [t]
   (let [s (cond
             (keyword? t) (name t)
-            (string? t) (str/lower-case (str/trim t))
+            (string? t) (schema/lower-trim t)
             :else "none")]
     (if (contains? #{"udp" "tcp" "https" "webrtc" "datachannel" "mesh" "none"} s)
       s
@@ -381,7 +381,7 @@
                               (keys known-map)
                               (keys kr-subs))
                       (filter #(and (string? %) (not (str/blank? %))))
-                      (map #(str/lower-case (str/trim %)))
+                      (map #(schema/lower-trim %))
                       distinct
                       sort)]
     (into (sorted-map)
@@ -389,13 +389,12 @@
                  (let [pol (or (schema/safe-map-get pol-map sub) {})
                        known (or (schema/safe-map-get known-map sub) {})
                        kr-sub (or (schema/safe-map-get kr-subs sub) {})
-                       mode (or (:confidentiality/mode pol) (:mode pol))
+                       mode (schema/kget pol :confidentiality/mode :mode)
                        encrypted? (boolean (or (= :encrypted-members mode)
                                                (= "encrypted-members" mode)
                                                (contains? known-map sub)
                                                (contains? kr-subs sub)))
-                       pol-min (or (parse-pos-int (or (:confidentiality/min-key-epoch pol)
-                                                      (:min-key-epoch pol)))
+                       pol-min (or (parse-pos-int (schema/kget pol :confidentiality/min-key-epoch :min-key-epoch))
                                    0)
                        known-min (or (parse-pos-int (:min-key-epoch known)) 0)
                        known-ep (or (parse-pos-int (:key-epoch known)) 0)

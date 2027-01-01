@@ -199,7 +199,7 @@
 (defn- flag->snake-k [flag]
   (str/replace (flag->str-k flag) "-" "_"))
 
-(defn- extract-flag-value
+(defn- cli-extract-flag-value
   [tokens flag default-val]
   (if (map? tokens)
     (or (get tokens (flag->kw flag))
@@ -242,9 +242,9 @@
                   (catch #?(:clj Exception :cljs :default) _ default-val))
     :else default-val))
 
-(defn- extract-long-flag
+(defn- cli-extract-long-flag
   [tokens flag default-val]
-  (if-let [v (extract-flag-value tokens flag nil)]
+  (if-let [v (cli-extract-flag-value tokens flag nil)]
     (parse-ctl-long (str v) default-val)
     default-val))
 
@@ -260,7 +260,7 @@
         (let [v (get tokens matched-k)]
           (cond
             (boolean? v) v
-            (string? v) (let [lv (str/lower-case (str/trim v))]
+            (string? v) (let [lv (schema/lower-trim v)]
                           (cond
                             (= lv "true") true
                             (= lv "false") false
@@ -307,7 +307,7 @@
               (boolean? v) v
               (string? v) (if valued?
                             (not (str/blank? v))
-                            (= "true" (str/lower-case (str/trim v))))
+                            (= "true" (schema/lower-trim v)))
               :else (boolean v)))))
       (if-not valued?
         (true? (explicit-bool-flag tokens norm-flag))
@@ -371,7 +371,7 @@
 (defn extract-relay-urls
   "Extracts comma-separated or sequential `--relay-urls` tokens into a vector of trimmed non-blank strings."
   [tokens]
-  (let [raw (extract-flag-value tokens "--relay-urls" nil)]
+  (let [raw (cli-extract-flag-value tokens "--relay-urls" nil)]
     (cond
       (sequential? raw) (vec (remove str/blank? (map #(str/trim (str %)) raw)))
       (schema/non-blank-str? raw)
@@ -381,7 +381,7 @@
 (defn- assoc-relay-pool-flags
   [m tokens]
   (let [relay-urls (extract-relay-urls tokens)
-        quorum (extract-long-flag tokens "--quorum" nil)]
+        quorum (cli-extract-long-flag tokens "--quorum" nil)]
     (cond-> m
       (seq relay-urls) (assoc "relay_urls" relay-urls)
       (some? quorum) (assoc "quorum" quorum))))
@@ -477,11 +477,11 @@
   [spec tokens]
   (reduce (fn [acc {:keys [key flags type also-keys]}]
             (let [raw (case type
-                        :long (some #(extract-long-flag tokens % nil) flags)
+                        :long (some #(cli-extract-long-flag tokens % nil) flags)
                         :bool (when (some #(has-flag? tokens %) flags) true)
-                        :csv (when-let [s (some #(extract-flag-value tokens % nil) flags)]
+                        :csv (when-let [s (some #(cli-extract-flag-value tokens % nil) flags)]
                                (vec (remove str/blank? (map str/trim (str/split (str s) #",")))))
-                        (some #(extract-flag-value tokens % nil) flags))]
+                        (some #(cli-extract-flag-value tokens % nil) flags))]
               (if (some? raw)
                 (reduce (fn [m k] (assoc m k raw)) (assoc acc key raw) also-keys)
                 acc)))
@@ -501,15 +501,15 @@
                     (keyword? spec) [(name spec) :long (str "--" (str/replace (name spec) "_" "-"))]
                     :else spec)
                   v (case kind
-                      (:str :str-nil) (some #(extract-flag-value tokens % nil) fls)
-                      :long (some #(extract-long-flag tokens % nil) fls)
+                      (:str :str-nil) (some #(cli-extract-flag-value tokens % nil) fls)
+                      :long (some #(cli-extract-long-flag tokens % nil) fls)
                       :bool (when (some #(has-flag? tokens %) fls) true)
                       :ebool (first (keep #(explicit-bool-flag tokens %) fls))
                       :tebool (when (some #(true? (explicit-bool-flag tokens %)) fls) true)
-                      :csv (when-let [s (some #(extract-flag-value tokens % nil) fls)]
+                      :csv (when-let [s (some #(cli-extract-flag-value tokens % nil) fls)]
                              (let [xs (vec (remove str/blank? (map str/trim (str/split (str s) #","))))]
                                (when (seq xs) xs)))
-                      :csv-empty (if-let [s (some #(extract-flag-value tokens % nil) fls)]
+                      :csv-empty (if-let [s (some #(cli-extract-flag-value tokens % nil) fls)]
                                    (mapv str/trim (str/split (str s) #","))
                                    []))]
               (if (or (some? v) (= kind :str-nil))
@@ -624,8 +624,8 @@
 
 (defn- parse-directory-nick-dom
   [tokens include-subnet?]
-  (let [raw-nick (some #(extract-flag-value tokens % nil) ["--nickname" "--name"])
-        raw-dom (some #(extract-flag-value tokens % nil) (if include-subnet? ["--domain" "--subnet-id" "--subnet"] ["--domain"]))
+  (let [raw-nick (some #(cli-extract-flag-value tokens % nil) ["--nickname" "--name"])
+        raw-dom (some #(cli-extract-flag-value tokens % nil) (if include-subnet? ["--domain" "--subnet-id" "--subnet"] ["--domain"]))
         trimmed (when (string? raw-nick) (str/replace (str/trim raw-nick) #"^/+|/+$" ""))
         slash (when trimmed (.indexOf trimmed "/"))
         pref? (and slash (pos? slash) (str/includes? (subs trimmed 0 slash) "."))]
@@ -797,8 +797,8 @@
     (extract-cmd-fields clean-tokens {"cmd" verb} spec)
     (let [{:keys [defaults fields relay-pool? now-flag? canonical-cmd subcommand?]} spec
           now-val (when now-flag?
-                    (or (extract-long-flag clean-tokens "--now-ms" nil)
-                        (extract-long-flag clean-tokens "--now" nil)
+                    (or (cli-extract-long-flag clean-tokens "--now-ms" nil)
+                        (cli-extract-long-flag clean-tokens "--now" nil)
                         #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
           sub (when subcommand? (subcommand-token clean-tokens))
           init (cond-> (merge {"cmd" verb} defaults)
@@ -819,7 +819,7 @@
   (let [clean-tokens (vec (if (and (seq tokens) (= (first tokens) verb))
                             (rest tokens)
                             tokens))
-        fv (fn [& fs] (some #(extract-flag-value clean-tokens % nil) fs))]
+        fv (fn [& fs] (some #(cli-extract-flag-value clean-tokens % nil) fs))]
     (if-let [arg-spec (get cli-arg-specs verb)]
       (eval-cli-arg-spec verb clean-tokens arg-spec)
       (case verb
@@ -834,8 +834,8 @@
               callee (or (fv "--callee" "--peer") to-val)]
           (cond-> (extract-cmd-fields
                    clean-tokens {"cmd" "offer" "callee" callee
-                                 "price" (extract-long-flag clean-tokens "--price" 0)
-                                 "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                                 "price" (cli-extract-long-flag clean-tokens "--price" 0)
+                                 "burn" (cli-extract-long-flag clean-tokens "--burn" 500)}
                    [["home_node" :str "--home-node"] ["wait_open_ms" :long "--wait-open-ms"]
                     ["min_balance" :long "--min-balance"]])
             to-val (assoc "to" to-val)))
@@ -858,15 +858,15 @@
                 t (fv "--text")
                 msg (fv "--message")]
             (cond-> (extract-cmd-fields
-                     clean-tokens {"cmd" "send" "session_id" sid "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                     clean-tokens {"cmd" "send" "session_id" sid "burn" (cli-extract-long-flag clean-tokens "--burn" 500)}
                      [["payload_hex" :str "--payload-hex"] ["min_balance" :long "--min-balance"]])
               to (assoc "to" to)
               t (assoc "text" t)
               msg (assoc "message" msg "text" (or t msg)))))
 
         "rendezvous-policy"
-        (let [allowlist (extract-flag-value clean-tokens "--allowlist" nil)
-              auto-acc (extract-flag-value clean-tokens "--auto-accept" nil)
+        (let [allowlist (cli-extract-flag-value clean-tokens "--allowlist" nil)
+              auto-acc (cli-extract-flag-value clean-tokens "--auto-accept" nil)
               auto-acc-bool (when (has-flag? clean-tokens "--auto-accept")
                               (not (and auto-acc (re-matches #"(?i)false" auto-acc))))]
           (cond-> (extract-cmd-fields
@@ -881,7 +881,7 @@
         (let [sid (fv "--session-id" "--session")
               conn-raw (fv "--connected")
               conn? (if (some? conn-raw)
-                      (not= (str/lower-case (str/trim (str conn-raw))) "false")
+                      (not= (schema/lower-trim (str conn-raw)) "false")
                       (has-flag? clean-tokens "--connected"))]
           (extract-cmd-fields clean-tokens {"cmd" "p2p-channel-state" "session_id" sid "connected" conn?}
                               [["transport" :str "--transport"] ["error" :str "--error"]]))
@@ -904,7 +904,7 @@
             (and dom (not ver?)) (assoc "subnet_id" dom)))
 
         "wait"
-        (let [until-ev (let [v (extract-flag-value clean-tokens "--until-event" nil)]
+        (let [until-ev (let [v (cli-extract-flag-value clean-tokens "--until-event" nil)]
                          (when (and (string? v) (not (str/blank? v)) (not (str/starts-with? v "--"))) v))]
           (cond-> (extract-cmd-fields
                    clean-tokens {"cmd" "wait" "timeout_ms" 30000}
@@ -927,15 +927,15 @@
         (let [to (fv "--to" "--callee")]
           (cond-> (extract-cmd-fields
                    clean-tokens {"cmd" "export-offer" "callee" to
-                                 "price" (extract-long-flag clean-tokens "--price" 0)
-                                 "burn" (extract-long-flag clean-tokens "--burn" 500)}
+                                 "price" (cli-extract-long-flag clean-tokens "--price" 0)
+                                 "burn" (cli-extract-long-flag clean-tokens "--burn" 500)}
                    [["epoch" :long "--epoch"] ["home_node" :str "--home-node"]])
             to (assoc "to" to)))
 
         "export-send"
         (let [to (fv "--to" "--peer" "--session-id" "--session")
               msg (fv "--message" "--text")]
-          (cond-> {"cmd" "export-send" "to" to "message" msg "burn" (extract-long-flag clean-tokens "--burn" 500)}
+          (cond-> {"cmd" "export-send" "to" to "message" msg "burn" (cli-extract-long-flag clean-tokens "--burn" 500)}
             to (assoc "session_id" to)))
 
         "storage-put"
@@ -961,7 +961,7 @@
                                   "puzzle-eval" ["--puzzle-eval" "--puzzle-source"]
                                   "directory-verify" ["--verify-name" "--name"]
                                   nil))
-              remapped-tokens (if-let [v (when src-fl (extract-flag-value clean-tokens src-fl nil))]
+              remapped-tokens (if-let [v (when src-fl (cli-extract-flag-value clean-tokens src-fl nil))]
                                 (cond-> clean-tokens (not (has-flag? clean-tokens dst-fl)) (into [dst-fl v]))
                                 clean-tokens)]
           (cond-> (assoc (build-cmd-map-inner domain-verb remapped-tokens) "canonical_cmd" verb)
@@ -972,8 +972,8 @@
         (assoc (build-cmd-map-inner "wait" clean-tokens) "canonical_cmd" "wait")
 
         ("provision-kem-keys" "rotate-kem-keys")
-        (let [kem-seq (or (some #(extract-long-flag clean-tokens % nil) ["--kem-seq" "--seq"])
-                          (some #(extract-flag-value clean-tokens % nil) ["--kem-seq" "--seq"]))]
+        (let [kem-seq (or (some #(cli-extract-long-flag clean-tokens % nil) ["--kem-seq" "--seq"])
+                          (some #(cli-extract-flag-value clean-tokens % nil) ["--kem-seq" "--seq"]))]
           (cond-> (extract-cmd-fields
                    clean-tokens {"cmd" verb "canonical_cmd" "ctl"
                                  "rotate" (or (= verb "rotate-kem-keys") (has-flag? clean-tokens "--rotate"))}
@@ -1219,7 +1219,7 @@
    All retired legacy/alias top-level verbs fail closed with a structured error naming
    their canonical replacement and `ctl <subverb>` alternative."
   [verb]
-  (let [v (str/lower-case (str/trim (str (or verb ""))))
+  (let [v (schema/lower-trim (str verb))
         canon-list (vec (sort canonical-top-level-cli-verbs-set))]
     (if (contains? canonical-top-level-cli-verbs-set v)
       {:ok? true :verb v}
@@ -1265,9 +1265,9 @@
     "modes" ["one-shot" "serve" "ctl" "wait" "mcp"]
     "flags" public-help-command-flags})
   ([verb]
-   (if (or (nil? verb) (str/blank? (str verb)) (= "help" (str/lower-case (str/trim (str verb)))))
+   (if (or (nil? verb) (str/blank? (str verb)) (= "help" (schema/lower-trim (str verb))))
      (public-help-payload)
-     (let [v (str/lower-case (str/trim (str verb)))
+     (let [v (schema/lower-trim (str verb))
            direct (get verb-help-catalog v)]
        (if direct
          (merge {"ok" true "help" true "verb" v} direct)
@@ -1315,7 +1315,7 @@
   [v]
   (or (true? v)
       (and (string? v)
-           (contains? #{"true" "1"} (str/lower-case (str/trim v))))))
+           (contains? #{"true" "1"} (schema/lower-trim v)))))
 
 (def ^:private help-flag-keys
   ["help" :help "--help" :--help "-h" :-h "h" :h])
@@ -1325,7 +1325,7 @@
    under any of `\"help\"`, `:help`, `\"--help\"`, `:--help`, `\"-h\"`, `:-h`, `\"h\"`, `:h`."
   [m]
   (when (map? m)
-    (let [nested-args (or (get m "args") (:args m))]
+    (let [nested-args (schema/kget m "args" :args)]
       (boolean
        (or (some #(help-flag-truthy? (get m %)) help-flag-keys)
            (and (map? nested-args)
@@ -1339,7 +1339,7 @@
   (cond
     (map? input)
     (let [verb (str (or (get input "cmd") (:cmd input) (get input "verb") (:verb input)))
-          verb (if (str/blank? verb) "get" (str/lower-case (str/trim verb)))]
+          verb (if (str/blank? verb) "get" (schema/lower-trim verb))]
       (if (all-recognized-cli-verbs-set verb)
         (let [str-map (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) input))
               help? (or (help-requested? input) (help-requested? str-map))
@@ -1422,13 +1422,13 @@
    Returns `{:fs' updated-fs :effects [...]}`."
   [fs line max-bytes]
   (let [cap (max 1 (long (or max-bytes default-max-events-log-bytes)))
-        cur (str (or (:active-bytes fs) ""))
+        cur (str (:active-bytes fs))
         line-str (str line)
         need-rotate? (and (pos? (count cur))
                           (> (+ (count cur) (count line-str)) cap))]
     (if need-rotate?
-      (let [next-ino (inc (long (or (:next-ino fs) 2)))
-            new-ino (long (or (:next-ino fs) 2))
+      (let [next-ino (inc (schema/long0 (:next-ino fs) 2))
+            new-ino (schema/long0 (:next-ino fs) 2)
             diag {:fx/type :fx/diagnose
                   :reason :events-log-rotated
                   :rotated-bytes (count cur)
@@ -1451,7 +1451,7 @@
   (let [last-off (max 0 (schema/long0 (:offset cursor)))
         last-ino (:ino cursor)
         active-ino (:active-ino fs)
-        active-str (str (or (:active-bytes fs) ""))
+        active-str (str (:active-bytes fs))
         extract-lines (fn [s off]
                         (if (<= (count s) off)
                           [[] off]
@@ -1466,7 +1466,7 @@
                                                vec)]
                                 [lines (+ off (inc last-nl))])))))]
     (if (and (some? last-ino) (not= last-ino active-ino))
-      (let [rot-str (str (or (:rotated-bytes fs) ""))
+      (let [rot-str (str (:rotated-bytes fs))
             [tail-lines _] (if (and (= last-ino (:rotated-ino fs))
                                     (> (count rot-str) last-off))
                              (extract-lines rot-str last-off)
@@ -1531,7 +1531,7 @@
   [subverb cmd-map]
   (let [g (fn [& ks] (some #(get cmd-map %) ks))
         v (str (or subverb (g "cmd" :cmd) ""))
-        wait-open-ms (long (or (parse-ctl-long (g "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) nil) 0))]
+        wait-open-ms (schema/long0 (parse-ctl-long (g "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) nil))]
     (cond
       (contains? #{"wait" "wait-event"} v)
       (if (g "block" :block "until_event" "until-event")
@@ -1627,14 +1627,14 @@
               (nil? (get m3 "seq"))
               (nil? (:seq m3))
               (cli-non-blank-str? art-relay))
-       (let [ptr-path (or (get m3 "path") (:path m3))
+       (let [ptr-path (schema/kget m3 "path" :path)
              r-seq (if (cli-non-blank-str? sub-id)
                      (try (fetch-relay-pointer-seq art-relay ptr-path sub-id)
                           (catch #?(:clj clojure.lang.ArityException :cljs :default) _
                             (fetch-relay-pointer-seq art-relay ptr-path)))
                      (fetch-relay-pointer-seq art-relay ptr-path))]
          (if (and (integer? r-seq) (>= (long r-seq) 0))
-           (let [prev-rem (let [v (or (get m3 "min_remote_seq") (:min-remote-seq m3))]
+           (let [prev-rem (let [v (schema/kget m3 "min_remote_seq" :min-remote-seq)]
                             (if (integer? v) (long v) 0))]
              (assoc m3 "min_remote_seq" (max prev-rem (long r-seq))))
            m3))
@@ -1648,7 +1648,7 @@
    and counted Rule 5 `:diagnose` (zero silent catch)."
   [verb cmd-map resp state-atom io]
   (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-        out-file (or (get cmd-map "out_file") (get cmd-map "out"))
+        out-file (schema/kget cmd-map "out_file" "out")
         fail-out! (fn [detail]
                     (let [err (errors/canonical-error :artifact-out-write-failed detail)]
                       (when state-atom (swap! state-atom errors/record-error-diagnostic err))

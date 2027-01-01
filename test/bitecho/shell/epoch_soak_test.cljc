@@ -193,9 +193,9 @@
       (is (not (streamlet/longest-notarized-parent? mutant-state tip-hash 101)))
       (is (streamlet/longest-notarized-parent? mutant-state late-hash 101))
       ;; Hardened code preserves true tip selection and depth <= epoch
-      (is (= 11 (get-in hardened-state [:block-depths late-hash])))
-      (is (streamlet/longest-notarized-parent? hardened-state tip-hash 101))
-      (is (not (streamlet/longest-notarized-parent? hardened-state late-hash 101)))
+      (is (and (= 11 (get-in hardened-state [:block-depths late-hash]))
+               (streamlet/longest-notarized-parent? hardened-state tip-hash 101)
+               (not (streamlet/longest-notarized-parent? hardened-state late-hash 101))))
       ;; Repair heals mutant and emits counted Rule 5 diagnostic
       (let [healed (streamlet/repair-corrupt-block-depths mutant-state)]
         (is (= 11 (get-in healed [:block-depths late-hash])))
@@ -629,9 +629,9 @@
           st {:epoch 42 :epoch-started-at-ms 123456789 :last-proposal-dwell-epoch 42 :blocks {} :ledger {}}
           stripped (core-mesh/strip-unserializable-state st)
           rebound (core-mesh/rebind-restored-state st {} ident)]
-      (is (not (contains? stripped :epoch-started-at-ms)))
-      (is (not (contains? stripped :last-proposal-dwell-epoch)))
-      (is (not (contains? rebound :epoch-started-at-ms)))
+      (is (and (not (contains? stripped :epoch-started-at-ms))
+               (not (contains? stripped :last-proposal-dwell-epoch))
+               (not (contains? rebound :epoch-started-at-ms))))
       (is (not (contains? rebound :last-proposal-dwell-epoch)))))
 
   #?(:clj

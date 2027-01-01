@@ -9,6 +9,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -87,7 +88,7 @@
                                       (= norm-ed64 (kp/normalize-pubkey-hex k))
                                       (string? v)
                                       (not (str/blank? v)))
-                             (str/lower-case (str/trim v))))
+                             (schema/lower-trim v)))
                          (:trusted-mldsa65-pubkeys opts))]
     (cond
       (or (nil? sig-alg) (= :ed25519 sig-alg))
@@ -95,7 +96,7 @@
 
       (= :hybrid-ed25519-mldsa65 sig-alg)
       (let [dsa-pk-hex (when (string? (:mldsa65-pk entry))
-                         (str/lower-case (str/trim (:mldsa65-pk entry))))
+                         (schema/lower-trim (:mldsa65-pk entry)))
             dsa-sig-hex (:mldsa65-sig entry)
             pk-sig-hex (:mldsa65-pk-sig entry)
             pin-ok? (or (nil? pinned-dsa) (= pinned-dsa dsa-pk-hex))
@@ -133,7 +134,7 @@
   [validator-id opts]
   (when (and (string? validator-id) (map? (:validator-keys opts)))
     (let [vk (:validator-keys opts)
-          low (str/lower-case (str/trim validator-id))
+          low (schema/lower-trim validator-id)
           spki-prefix principal/ed25519-spki-prefix-hex
           alt (cond
                 (and (= 88 (count low)) (str/starts-with? low spki-prefix)) (subs low 24)
@@ -168,7 +169,7 @@
            derived (principal/derive-principal-id :mldsa65 pk-bytes)
            expected-pid (when (:ok? derived) (:principal-id derived))
            pinned-pid (:principal-id kdesc)
-           vid-low (when (string? validator-id) (str/lower-case (str/trim validator-id)))
+           vid-low (when (string? validator-id) (schema/lower-trim validator-id))
            dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
        (and pk-match?
             expected-pid
@@ -352,8 +353,8 @@
   "Looks up a positive topological depth for `h`, consulting cached `:block-depths`
    first and immutable `:executed-root-depths` second. Returns nil if unknown."
   [depths exec-root-depths h]
-  (let [d1 (long (or (get depths h) 0))
-        d2 (long (or (get exec-root-depths h) 0))]
+  (let [d1 (long (get depths h 0))
+        d2 (long (get exec-root-depths h 0))]
     (cond
       (pos? d1) d1
       (pos? d2) d2
@@ -381,7 +382,7 @@
              extras (if (pos? rem-slots)
                       (->> existing
                            (remove (fn [[h _]] (contains? prot-set h)))
-                           (sort-by (fn [[h d]] [(- (long (or d 0))) (str h)]))
+                           (sort-by (fn [[h d]] [(- (schema/long0 d)) (str h)]))
                            (take rem-slots))
                       [])
              pruned (into kept-protected extras)]
@@ -394,9 +395,9 @@
   (let [depths (or (:block-depths state) {})
         existing (or (:executed-root-depths state) {})
         updated (reduce (fn [acc h]
-                          (if (pos? (long (or (get acc h) 0)))
+                          (if (pos? (long (get acc h 0)))
                             acc
-                            (let [d (long (or (get depths h) 0))]
+                            (let [d (long (get depths h 0))]
                               (if (pos? d)
                                 (assoc acc h d)
                                 acc))))
@@ -484,15 +485,15 @@
                                       (let [true-d (get exec-root-depths h)]
                                         (when (and (some? true-d)
                                                    (pos? (long true-d))
-                                                   (not= (long (or d 0)) (long true-d)))
+                                                   (not= (schema/long0 d) (long true-d)))
                                           [h (long true-d)]))))
                               depths))
         corrupt-blocks (when (and (map? blocks) (map? depths))
                          (into []
                                (keep (fn [[h d]]
                                        (when-let [blk (get blocks h)]
-                                         (let [ep (long (or (:epoch blk) 0))]
-                                           (when (and (pos? ep) (> (long (or d 0)) ep))
+                                         (let [ep (schema/long0 (:epoch blk))]
+                                           (when (and (pos? ep) (> (schema/long0 d) ep))
                                              [ep h])))))
                                depths))]
     (if (and (empty? corrupt-roots) (empty? corrupt-blocks))
@@ -617,7 +618,7 @@
   (let [b-hash (when (map? vote) (:block-hash vote))]
     (if (and b-hash (verify-vote-signature vote voter-pubkey-bytes (state-pqc-opts state)))
       (let [pubkey-hex (if (map? voter-pubkey-bytes)
-                         (or (when (string? (:voter vote)) (str/lower-case (str/trim (:voter vote))))
+                         (or (when (string? (:voter vote)) (schema/lower-trim (:voter vote)))
                              (bytes->hex (:pk-bytes voter-pubkey-bytes)))
                          (bytes->hex voter-pubkey-bytes))
             v-epoch (or (:epoch vote) (get-in state [:blocks b-hash :epoch]))
@@ -785,8 +786,8 @@
   "Returns the highest finalized epoch known to Streamlet state (from :last-executed-finalized-epoch,
    :finalized-epoch, and the epoch of :latest-finalized-block-hash in :blocks), or 0."
   [state]
-  (let [exec-ep (long (or (:last-executed-finalized-epoch state) 0))
-        fin-ep (long (or (:finalized-epoch state) 0))
+  (let [exec-ep (schema/long0 (:last-executed-finalized-epoch state))
+        fin-ep (schema/long0 (:finalized-epoch state))
         lfb-hash (:latest-finalized-block-hash state)
         lfb-ep (long (or (when lfb-hash (get-in state [:blocks lfb-hash :epoch])) 0))]
     (max exec-ep fin-ep lfb-ep)))
@@ -877,7 +878,7 @@
             protected-hashes (protected-ancestor-chain-hashes state-with-depths)
             expired-hashes (into #{}
                                  (keep (fn [[h b]]
-                                         (when (and (< (long (or (:epoch b) 0)) cutoff)
+                                         (when (and (< (schema/long0 (:epoch b)) cutoff)
                                                     (not= h head-hash)
                                                     (not= h latest-finalized)
                                                     (not (contains? protected-hashes h)))
@@ -905,8 +906,8 @@
                 finalized (get state-with-depths :finalized-blocks #{})
                 pruned-notarized (count (set/intersection notarized expired-hashes))
                 pruned-finalized (count (set/intersection finalized expired-hashes))
-                cum-pruned-notarized (+ (long (or (:pruned-notarized-count state-with-depths) 0)) pruned-notarized)
-                cum-pruned-finalized (+ (long (or (:pruned-finalized-count state-with-depths) 0)) pruned-finalized)]
+                cum-pruned-notarized (+ (schema/long0 (:pruned-notarized-count state-with-depths)) pruned-notarized)
+                cum-pruned-finalized (+ (schema/long0 (:pruned-finalized-count state-with-depths)) pruned-finalized)]
             (-> state-with-depths
                 (update :blocks #(reduce dissoc (or % {}) expired-hashes))
                 (update :notarized-blocks #(set/difference (or % #{}) expired-hashes))
@@ -1078,7 +1079,7 @@
   ([state target-epoch]
    (let [history (:validator-set-history state)
          last-fin (long (or (:last-finalized-epoch state) (:last-executed-finalized-epoch state) 0))
-         entry (committee-at-epoch history (long (or target-epoch 0)))
+         entry (committee-at-epoch history (schema/long0 target-epoch))
          strict? (or (boolean (:strict-validator-history? state))
                      (boolean (get-in state [:config :strict-validator-history?])))]
      (cond
@@ -1310,7 +1311,7 @@
           (assoc :error (:error active-res) :effects (:effects active-res)))
         (let [b-hash (hash-block block)
               validator-set (set (:validators active-res))
-              threshold (long (or (:quorum-threshold active-res) 0))
+              threshold (schema/long0 (:quorum-threshold active-res))
               pqc-opts (state-pqc-opts state)
               rot-reg (:rotation-registry state)
               matching-votes (keep (fn [[voter-hex vote]]
@@ -1381,7 +1382,7 @@
    when `:epoch` strictly increases and `now-ms` is an integer (immune to Byzantine replay
    of old or same-epoch messages)."
   [state target-epoch now-ms]
-  (let [old-ep (long (or (:epoch state) 0))
+  (let [old-ep (schema/long0 (:epoch state))
         new-ep (max old-ep (long target-epoch))]
     (if (> new-ep old-ep)
       (cond-> (assoc state :epoch new-ep)
@@ -1396,7 +1397,7 @@
    re-synchronize with the committee while remaining immune to Byzantine replay or
    same-epoch equivocation (`BIP-019-SOAK-F2`)."
   [state block-epoch now-ms]
-  (let [old-ep (long (or (:epoch state) 0))
+  (let [old-ep (schema/long0 (:epoch state))
         b-ep (long block-epoch)
         last-dwell-ep (:last-proposal-dwell-epoch state)]
     (cond
@@ -1426,8 +1427,8 @@
         target-ep (long target-epoch)]
     (reduce (fn [mx h]
               (if-let [b (get blocks h)]
-                (let [b-ep (long (or (:epoch b) 0))
-                      d (long (or (get depths h) 0))]
+                (let [b-ep (schema/long0 (:epoch b))
+                      d (long (get depths h 0))]
                   (if (and (< b-ep target-ep) (pos? d) (<= d b-ep))
                     (max mx d)
                     mx))
@@ -1503,7 +1504,7 @@
                            ;; (clamped to <= epoch) so stale-snapshot restarts never invert head
                            ;; selection (`BIP-019-SOAK-F2`) while keeping depth <= epoch.
                            s-anchored (if (not (contains? (:block-depths s-with-depth) b-hash))
-                                        (let [ep (long (or (:epoch block) 1))]
+                                        (let [ep (schema/long0 (:epoch block) 1)]
                                           (if (> ep 1)
                                             (let [prior-max (max-prior-notarized-depth s-with-depth ep)
                                                   parent-depth (min (dec ep) (max 1 prior-max))
@@ -1642,7 +1643,7 @@
    advances epoch, elects proposer from Streamlet BFT :validators committee, and proposes if local node."
   [state event]
   (if (tick-suppressed? state event)
-    (let [curr-ep (long (or (:epoch state) 0))
+    (let [curr-ep (schema/long0 (:epoch state))
           elapsed (- (long (:now-ms event)) (long (:epoch-started-at-ms state)))
           min-dwell (resolve-min-epoch-dwell-ms state)
           diag {:fx/type :fx/diagnose
@@ -1739,7 +1740,7 @@
                   (let [b-hash (hash-block b)
                         valid-voters
                         (reduce (fn [acc v]
-                                  (let [vhex (or (:voter-pubkey v) (:voter v))
+                                  (let [vhex (schema/kget v :voter-pubkey :voter)
                                         norm-vhex (normalize-validator-hex vhex)]
                                     (if (and (string? vhex)
                                              (contains? validator-set norm-vhex)
@@ -1747,7 +1748,7 @@
                                              (= ep (:epoch v))
                                              (valid-hex-string? (:voter-signature v))
                                              (verify-vote-signature v
-                                                                    (or (when (str/starts-with? (str/lower-case (str/trim vhex)) "echp1")
+                                                                    (or (when (str/starts-with? (schema/lower-trim vhex) "echp1")
                                                                           (resolve-validator-key state vhex))
                                                                         (resolve-peer-pubkey-bytes state vhex)
                                                                         (when (valid-hex-string? vhex) (basalt/hex->bytes vhex)))
@@ -1875,8 +1876,8 @@
   (if-not (valid-block-proposal? state event)
     {:state state :commands []}
     (let [block (:block event)
-          curr-epoch (long (or (:epoch state) 0))
-          max-delta (long (or (:max-epoch-catchup-delta state) max-epoch-catchup-delta))]
+          curr-epoch (schema/long0 (:epoch state))
+          max-delta (schema/long0 (:max-epoch-catchup-delta state) max-epoch-catchup-delta)]
       (if (> (long (:epoch block)) (+ curr-epoch max-delta))
         (let [sender-pk (extract-sender-pubkey-bytes state event)
               sender-hex (when sender-pk (bytes->hex sender-pk))

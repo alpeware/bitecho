@@ -53,9 +53,9 @@
           k2 (storage/derive-storage-key private "petnames")
           k3 (storage/derive-storage-key private "session")
           k-default (storage/derive-storage-key private)]
-      (is (= [32 32] [(alength ^bytes k1) (alength ^bytes k2)]))
-      (is (= (basalt/bytes->hex k1) (basalt/bytes->hex k3)))
-      (is (not= (basalt/bytes->hex k1) (basalt/bytes->hex k2)))
+      (is (and (= [32 32] [(alength ^bytes k1) (alength ^bytes k2)])
+               (= (basalt/bytes->hex k1) (basalt/bytes->hex k3))
+               (not= (basalt/bytes->hex k1) (basalt/bytes->hex k2))))
       (is (not= (basalt/bytes->hex k1) (basalt/bytes->hex k-default))))))
 
 (deftest test-encrypt-decrypt-storage-payload-unit
@@ -65,11 +65,11 @@
           plaintext (fressian/utf8->bytes "Secret User State 2026")
           packed (storage/encrypt-storage-payload k (crypto/random-bytes 24) plaintext)
           dec-res (storage/decrypt-storage-payload k packed)]
-      (is (>= (alength ^bytes packed) (+ 40 (alength ^bytes plaintext))))
-      (is (:ok? dec-res))
-      (is (= "Secret User State 2026" (fressian/bytes->utf8 (:plaintext dec-res))))
-      (is (= {:ok? false :error :decryption-failed} (storage/decrypt-storage-payload k (flip-byte packed 30))))
-      (is (= {:ok? false :error :decryption-failed} (storage/decrypt-storage-payload k (flip-byte packed 5))))
+      (is (and (>= (alength ^bytes packed) (+ 40 (alength ^bytes plaintext)))
+               (:ok? dec-res)
+               (= "Secret User State 2026" (fressian/bytes->utf8 (:plaintext dec-res)))
+               (= {:ok? false :error :decryption-failed} (storage/decrypt-storage-payload k (flip-byte packed 30)))
+               (= {:ok? false :error :decryption-failed} (storage/decrypt-storage-payload k (flip-byte packed 5)))))
       (is (= {:ok? false :error :decryption-failed} (storage/decrypt-storage-payload (storage/derive-storage-key private "other-ctx") packed))))))
 
 ;; =============================================================================
@@ -92,11 +92,11 @@
                                                   :state-data state-data})
           blob (:blob pack-res)
           ptr (:pointer pack-res)]
-      (is (:ok? pack-res))
-      (is (= "nexus" (:subnet-id pack-res)))
-      (is (= 5 (:seq pack-res)))
-      (is (= (str "storage/" pub "/state") (:path pack-res)))
-      (is (string? (:blob/cid blob)))
+      (is (and (:ok? pack-res)
+               (= "nexus" (:subnet-id pack-res))
+               (= 5 (:seq pack-res))
+               (= (str "storage/" pub "/state") (:path pack-res))
+               (string? (:blob/cid blob))))
 
       ;; Default subnet fallback is "global"
       (let [default-pack (storage/pack-encrypted-state {:privkey priv
@@ -114,14 +114,14 @@
             sig-fail (unpack {:pointer (assoc ptr :pointer/sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")})
             mismatch-fail (unpack {:pointer (assoc ptr :pointer/target "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")})
             cid-fail (unpack {:blob (assoc blob :blob/cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")})]
-        (is (:ok? unpack-res))
-        (is (= state-data (:data unpack-res)))
-        (is (= 5 (:seq unpack-res)))
-        (is (= (:blob/cid blob) (:cid unpack-res)))
-        (is (= [false :stale-pointer-rollback] [(:ok? rollback-res) (:error rollback-res)]))
-        (is (= [false :invalid-pointer-signature] [(:ok? sig-fail) (:error sig-fail)]))
-        (is (false? (:ok? mismatch-fail)))
-        (is (contains? #{:pointer-target-mismatch :invalid-pointer-signature} (:error mismatch-fail)))
+        (is (and (:ok? unpack-res)
+                 (= state-data (:data unpack-res))
+                 (= 5 (:seq unpack-res))
+                 (= (:blob/cid blob) (:cid unpack-res))
+                 (= [false :stale-pointer-rollback] [(:ok? rollback-res) (:error rollback-res)])
+                 (= [false :invalid-pointer-signature] [(:ok? sig-fail) (:error sig-fail)])
+                 (false? (:ok? mismatch-fail))
+                 (contains? #{:pointer-target-mismatch :invalid-pointer-signature} (:error mismatch-fail))))
         (is (= [false :invalid-blob-cid] [(:ok? cid-fail) (:error cid-fail)]))))))
 
 ;; =============================================================================
@@ -138,10 +138,10 @@
           cap-res (storage/unpack-capability-descriptor {:blob blob :pointer pointer :min-expected-seq 1})
           cap (:capability cap-res)
           stale-res (storage/unpack-capability-descriptor {:blob blob :pointer pointer :min-expected-seq 2})]
-      (is (true? (:ok? cap-pack)))
-      (is (= (str "capability/" pub "/uop-kernel-gemm") (:path cap-pack)))
-      (is (= (str "subnet/nexus/capability/" pub "/uop-kernel-gemm") (:path (storage/pack-capability-descriptor (assoc base :subnet-id "nexus")))))
-      (is (true? (:ok? cap-res)))
+      (is (and (true? (:ok? cap-pack))
+               (= (str "capability/" pub "/uop-kernel-gemm") (:path cap-pack))
+               (= (str "subnet/nexus/capability/" pub "/uop-kernel-gemm") (:path (storage/pack-capability-descriptor (assoc base :subnet-id "nexus"))))
+               (true? (:ok? cap-res))))
       (is (= [:compute/uop-kernel 500 10 kernel-cid 4.2]
              [(:capability/type cap) (:capability/price-echo cap) (:capability/burn-floor cap) (:capability/target-cid cap) (get-in cap [:capability/metadata :speedup])]))
       (is (= [false :stale-pointer-rollback] [(:ok? stale-res) (:error stale-res)])))))

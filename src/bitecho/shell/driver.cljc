@@ -112,7 +112,7 @@
   [state event]
   (let [drv (or (get-in state [:ephemeral :driver]) {})
         q (or (:inbound-queue drv) [])
-        max-q (long (or (:max-inbound-queue drv) default-max-inbound-queue))
+        max-q (schema/long0 (:max-inbound-queue drv) default-max-inbound-queue)
         gen (schema/long0 (get-in state [:ephemeral :persist :gen]))]
     (if (< (count q) max-q)
       [(assoc-in state [:ephemeral :driver :inbound-queue] (conj q event)) []]
@@ -138,7 +138,7 @@
          (= :fx/diagnose (:fx/type fx)) [(record-coalesced-diagnostic st fx false) (conj out fx)]
 
          (barrier-persist-effect? fx)
-         (let [gen (long (or (:gen p) 1))
+         (let [gen (schema/long0 (:gen p) 1)
                raw-dur (or (:durable fx) (:durable st))
                san (kernel/sanitize-persist-durable raw-dur)]
            (if-not (:ok? san)
@@ -173,7 +173,7 @@
      counted `:persist-barrier-failed` diagnostic."
   [state ev]
   (let [p (get-in state [:ephemeral :persist])
-        cur-gen (long (or (:gen p) 1))
+        cur-gen (schema/long0 (:gen p) 1)
         ev-gen (:generation ev)
         op (:op ev)]
     (cond
@@ -198,7 +198,7 @@
                       last-fsync))
             rem-acked (into #{} (filter #(> (long %) acked)) acked-seqs)
             committed (if (> acked last-fsync) (get inflight acked (:durable state)) (or (:committed p) (:durable state)))
-            {rel true held false} (group-by #(<= (long (or (::barrier-seq %) 0)) acked) (:pending-sends p))]
+            {rel true held false} (group-by #(<= (schema/long0 (::barrier-seq %)) acked) (:pending-sends p))]
         [(assoc-in state [:ephemeral :persist]
                    (assoc p :phase (if (< acked (schema/long0 (:seq p))) :persisting :idle)
                           :committed committed
@@ -600,7 +600,7 @@
     (try (on-diag! diag) [diag nil]
          (catch #?(:clj Throwable :cljs :default) e
            [diag (diag-map :on-diagnose-handler-threw
-                           {:original-code (or (:code diag) (:reason diag)) :error (err-message e)})]))
+                           {:original-code (schema/kget diag :code :reason) :error (err-message e)})]))
     [diag nil]))
 
 (defn- record-exec-diag [acc counter-k on-diag! diag]
@@ -621,7 +621,7 @@
                  (if-let [[hfn payload] (resolve-handler hmap raw norm rt unk? default-handler)]
                    (try
                      (let [res (hfn payload)
-                           fevs (when (map? res) (or (:follow-up-events res) (:events res)))]
+                           fevs (when (map? res) (schema/kget res :follow-up-events :events))]
                        (cond-> (update acc :executed inc) (sequential? fevs) (update :follow-up-events into fevs)))
                      (catch #?(:clj Throwable :cljs :default) e
                        (record-exec-diag acc :errors on-diagnose!
@@ -663,7 +663,7 @@
    executes emitted effects via `exec-effects!`, and drains follow-up events up to `:max-depth`."
   ([root-atom step-fn event handlers] (step-and-exec! root-atom step-fn event handlers nil))
   ([root-atom step-fn event handlers opts]
-   (let [max-d (long (or (:max-depth opts) default-max-depth))
+   (let [max-d (schema/long0 (:max-depth opts) default-max-depth)
          sum-ks [:executed :errors :unknown :diagnosed :aborted-sends]]
      (loop [q [event] d 0 diags [] totals {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0} first-res nil]
        (let [ret #(cond-> % (some? first-res) (assoc :result first-res))]
@@ -801,7 +801,7 @@
          :fetch-bundle-blob (handle-blob! %)
          (handle-blob! %))
       [:fx/persist :async] #(when (map? (:policy %)) (opt :persist-policy! (:policy %)))
-      [:fx/timer :set] #(opt :schedule-retry! (max 100 (long (or (:delay-ms %) 1000)))
+      [:fx/timer :set] #(opt :schedule-retry! (max 100 (schema/long0 (:delay-ms %) 1000))
                              (fn [] (dispatch! {:type :http-retry-timer-fired :generation (:generation %)})))
       [:fx/host :stage-bundle] #(opt :stage-bundle! %)
       [:fx/host :activate-bundle] #(case (:action %)
@@ -830,8 +830,6 @@
 ;; Shell Lifecycle State Machine & Role-Agnostic Shell Helpers
 ;; (Consolidated from deleted `bitecho.shell.runtime-adapter` in BIP-081 W2)
 ;; =============================================================================
-
-(def ^:private inc0 (fnil inc 0))
 
 (defn step-atom-in!
   "Applies a pure `[v' res]` transition function `f` atomically at nested `path` inside `a`
@@ -898,7 +896,7 @@
 
 (defn- reject-stale-generation
   [st cur-gen op event err-code]
-  [(-> st (update :ignored-stale inc0) (update :dropped inc0))
+  [(-> st (update :ignored-stale schema/inc0) (update :dropped schema/inc0))
    [{:fx/type :fx/diagnose :code err-code :event-op op
      :expected-generation cur-gen :actual-generation (:generation event)}]])
 
@@ -920,7 +918,7 @@
          [{:fx/type :fx/stream :op :open :mode :dial :peer-id pid :generation ng}]])
       :reconnect
       (let [ng (inc cur-gen)]
-        [(-> st (assoc :phase :dialing :generation ng :last-error nil) (update :close-count inc0))
+        [(-> st (assoc :phase :dialing :generation ng :last-error nil) (update :close-count schema/inc0))
          [{:fx/type :fx/stream :op :close :target :node :peer-id pid :generation cur-gen}
           {:fx/type :fx/stream :op :open :mode :dial :peer-id pid :generation ng}]])
       :dial-open
@@ -928,10 +926,10 @@
                          [{:fx/type :fx/emit :op :event :topic :stdout :kind :lifecycle-phase :peer-id pid :phase :open :generation cur-gen}]))
       :dial-fail
       (with-gen #(let [err (or (:error event) :dial-failed)]
-                   [(-> st (assoc :phase :degraded :last-error err) (update :dial-failures inc0) (update :dropped inc0))
+                   [(-> st (assoc :phase :degraded :last-error err) (update :dial-failures schema/inc0) (update :dropped schema/inc0))
                     [{:fx/type :fx/diagnose :code :shell-dial-failed :error err :peer-id pid :generation cur-gen}]]))
       :close
-      (with-gen #(vector (-> st (assoc :phase :closed :last-error (:reason event)) (update :close-count inc0))
+      (with-gen #(vector (-> st (assoc :phase :closed :last-error (:reason event)) (update :close-count schema/inc0))
                          [{:fx/type :fx/stream :op :close :target :node :peer-id pid :generation cur-gen}
                           {:fx/type :fx/emit :op :event :topic :stdout :kind :lifecycle-phase :peer-id pid :phase :closed :generation cur-gen}]))
       :persist-start
@@ -944,15 +942,15 @@
                    (if (and (some? (:pending-persist st)) (= act exp))
                      [(assoc st :pending-persist nil :last-error nil)
                       [{:fx/type :fx/emit :op :event :topic :stdout :kind :persist-committed :req-id act :generation cur-gen}]]
-                     [(update st :dropped inc0)
+                     [(update st :dropped schema/inc0)
                       [{:fx/type :fx/diagnose :code :persist-ack-req-id-mismatch
                         :expected-req-id exp :actual-req-id act :generation cur-gen}]])))
       :persist-fail
       (with-gen #(let [err (or (:error event) :persist-failed)]
-                   [(-> st (assoc :pending-persist nil :last-error err) (update :dropped inc0))
+                   [(-> st (assoc :pending-persist nil :last-error err) (update :dropped schema/inc0))
                     [{:fx/type :fx/diagnose :code :shell-persist-failed :error err
                       :req-id (:req-id event) :generation cur-gen}]]))
-      [(update st :dropped inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :event-op op}]])))
+      [(update st :dropped schema/inc0) [{:fx/type :fx/diagnose :code :unknown-shell-lifecycle-op :event-op op}]])))
 
 (defn dial-shell-lifecycle!
   "Advances `:shell-lifecycle` on `node-atom` with `:dial-start` and routes `:fx/diagnose` to `on-diag!`."
@@ -1016,7 +1014,7 @@
                            {:fx/type :fx/diagnose :reason :duplicate-serve-instance-rejected
                             :locked-pid lpid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
                 st' (when (:track-state-diags? opts)
-                      (update (or (:state opts) {}) :diagnostics #(update (or % {}) :duplicate-serve-instance-rejected inc0)))]
+                      (update (or (:state opts) {}) :diagnostics #(update (or % {}) :duplicate-serve-instance-rejected schema/inc0)))]
             (cond-> {:ok? false :error (or (:duplicate-error opts) "duplicate-instance")
                      :canonical-error (:error act) :locked-pid lpid :attempted-pid my-pid
                      :lock-state st :diagnose diag :effects diags'}
@@ -1118,8 +1116,8 @@
         (when (and require-legacy-dtls-ice?
                    (not (and (map? legacy-map) (every? #(get legacy-map %) [:pubkey-hex :privkey-hex :cert-pem :key-pem :fingerprint :ice-creds]))))
           (throw (ex-info "Corrupt node-identity.edn file: missing required fields" {:file legacy-file-path})))
-        (let [pk-hex (str/lower-case (str/trim (:pubkey-hex legacy-map)))
-              sk-hex (str/lower-case (str/trim (:privkey-hex legacy-map)))
+        (let [pk-hex (schema/lower-trim (:pubkey-hex legacy-map))
+              sk-hex (schema/lower-trim (:privkey-hex legacy-map))
               pub-b (fressian/hex->bytes pk-hex) priv-b (fressian/hex->bytes sk-hex)
               seed (kp/extract-ed25519-seed priv-b)
               dtls-ice (kp/resolve-dtls-and-ice legacy-map io)
@@ -1157,8 +1155,8 @@
     (let [kp (or (:mldsa65-keypair ident)
                  (get-in ident [:peer-identity :mldsa65-keypair])
                  (when (= :mldsa65 (:signer-alg ident)) ident))
-          pk (when (map? kp) (or (:public-key kp) (:signer-pk kp)))
-          sk (when (map? kp) (or (:private-key kp) (:signer-sk kp)))
+          pk (when (map? kp) (schema/kget kp :public-key :signer-pk))
+          sk (when (map? kp) (schema/kget kp :private-key :signer-sk))
           pid (or (when (map? kp) (:principal-id kp))
                   (:principal-id ident)
                   (get-in ident [:peer-identity :principal-id]))]
@@ -1181,7 +1179,7 @@
   "Shared BIP-024 §2.5 Cold-Root Emergency Recovery loader for JVM (`main.clj`) and Node (`full_node_main.cljs`)."
   [state-atom recovery-cid cfg {:keys [read-raw-bytes! verify-fn]}]
   (when (schema/non-blank-str? (str recovery-cid))
-    (let [norm-cid (str/lower-case (str/trim (str recovery-cid)))
+    (let [norm-cid (schema/lower-trim (str recovery-cid))
           raw-bytes (read-raw-bytes! norm-cid)
           st0 @state-atom
           ctx {:root-owner-multisig (or (:root-owner-multisig cfg) (:root-owner-multisig st0))

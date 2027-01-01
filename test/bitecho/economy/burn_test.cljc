@@ -23,10 +23,10 @@
 
 (deftest constants-test
   (testing "Burn constants match 42B-scale fee parameters"
-    (is (= 100 burn/min-signaling-burn))
-    (is (= 50 burn/default-settlement-take-bps))
-    (is (= 0 burn/min-settlement-take-bps))
-    (is (= 200 burn/max-settlement-take-bps))
+    (is (and (= 100 burn/min-signaling-burn)
+             (= 50 burn/default-settlement-take-bps)
+             (= 0 burn/min-settlement-take-bps)
+             (= 200 burn/max-settlement-take-bps)))
     (is (= burn/min-signaling-burn burn/routing-fee)
         "routing-fee is an alias for min-signaling-burn for backward compatibility")))
 
@@ -34,18 +34,18 @@
   (testing "Deducts default min-signaling-burn from account state"
     (let [acct (account/map->AccountState {:balance 300 :seq 1 :deps []})
           res (burn/deduct-signaling-burn acct)]
-      (is (some? res))
-      (is (= 100 (:burn-amount res)))
-      (is (= 200 (:balance res)))
-      (is (= 200 (:balance (:account-state res))))
+      (is (and (some? res)
+               (= 100 (:burn-amount res))
+               (= 200 (:balance res))
+               (= 200 (:balance (:account-state res)))))
       (is (= 1 (:seq (:account-state res))))))
 
   (testing "Deducts custom signaling burn from account state"
     (let [acct (account/map->AccountState {:balance 500 :seq 2 :deps []})
           res (burn/deduct-signaling-burn acct 250)]
-      (is (some? res))
-      (is (= 250 (:burn-amount res)))
-      (is (= 250 (:balance res)))
+      (is (and (some? res)
+               (= 250 (:burn-amount res))
+               (= 250 (:balance res))))
       (is (= 250 (:balance (:account-state res))))))
 
   (testing "Rejects burn below min-signaling-burn"
@@ -65,18 +65,18 @@
     (let [sender "pubkey1"
           ledger {sender (account/map->AccountState {:balance 300 :seq 1 :deps []})}
           res (burn/deduct-signaling-burn ledger sender)]
-      (is (some? res))
-      (is (= 100 (:burn-amount res)))
-      (is (= 200 (:balance res)))
+      (is (and (some? res)
+               (= 100 (:burn-amount res))
+               (= 200 (:balance res))))
       (is (= 200 (:balance (get-in res [:ledger sender]))))))
 
   (testing "Deducts custom burn from ledger sender"
     (let [sender "pubkey1"
           ledger {sender (account/map->AccountState {:balance 1000 :seq 1 :deps []})}
           res (burn/deduct-signaling-burn ledger sender 400)]
-      (is (some? res))
-      (is (= 400 (:burn-amount res)))
-      (is (= 600 (:balance res)))
+      (is (and (some? res)
+               (= 400 (:burn-amount res))
+               (= 600 (:balance res))))
       (is (= 600 (:balance (get-in res [:ledger sender]))))))
 
   (testing "Returns nil when sender not found in ledger"
@@ -92,10 +92,10 @@
 
 (deftest calculate-settlement-take-test
   (testing "Calculates settlement take with default 50 bps"
-    (is (= 50 (burn/calculate-settlement-take 10000)))
-    (is (= 5 (burn/calculate-settlement-take 1000)))
-    (is (= 0 (burn/calculate-settlement-take 100)))
-    (is (= 0 (burn/calculate-settlement-take 0)))
+    (is (and (= 50 (burn/calculate-settlement-take 10000))
+             (= 5 (burn/calculate-settlement-take 1000))
+             (= 0 (burn/calculate-settlement-take 100))
+             (= 0 (burn/calculate-settlement-take 0))))
     (is (= 0 (burn/calculate-settlement-take -1000))))
 
   (testing "Calculates settlement take with custom bps within [0, 200]"
@@ -326,9 +326,9 @@
              (str "http://127.0.0.1:" port "/fail/relay/v1/send")]
             (fressian/utf8->bytes "signed-offer-wire")
             relay-atom)
-           (is (= 1 (count @received)))
-           (is (= "true" (:upstream-hdr (first @received))))
-           (is (= 17 (:len (first @received))))
-           (is (= 1 (get-in @relay-atom [:diagnostics :peer-relay-validator-forward-failed])))
+           (is (and (= 1 (count @received))
+                    (= "true" (:upstream-hdr (first @received)))
+                    (= 17 (:len (first @received)))
+                    (= 1 (get-in @relay-atom [:diagnostics :peer-relay-validator-forward-failed]))))
            (finally
              (.stop srv 0)))))))

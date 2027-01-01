@@ -93,7 +93,7 @@
 (defn register-lab-subnet
   "Registers a permissionless child lab subnet policy descriptor (`INV-D20-1`)."
   [state subnet-descriptor]
-  (let [subnet-id (str (or (:subnet-id subnet-descriptor) ""))
+  (let [subnet-id (str (:subnet-id subnet-descriptor))
         min-burn (long (or (:min-signaling-burn subnet-descriptor) 0))
         gate (or (:admission-gate subnet-descriptor) :permissionless)
         schemas (vec (or (:capability-schemas subnet-descriptor) []))
@@ -180,7 +180,7 @@
    in subnet `\"bitecho.org/dev\"`. Fails closed with counted `:diagnose` on missing gates (`Rule 5`)."
   [state bip author-privkey]
   (let [gate-res (verify-bip-admission-gates bip)
-        bip-id (str (or (:bip-id bip) ""))]
+        bip-id (str (:bip-id bip))]
     (if (or (str/blank? bip-id) (not (:ok? gate-res)))
       (let [diag {:fx/type :fx/diagnose
                   :reason :bip-admission-rejected
@@ -267,7 +267,7 @@
    (create-bounty-escrow state bounty-spec nil))
   ([state bounty-spec privkey]
    (let [sub-id (str (or (:subnet-id bounty-spec) dev-subnet-id))
-         bounty-id (str (or (:bounty-id bounty-spec) ""))
+         bounty-id (str (:bounty-id bounty-spec))
          gross (long (or (:gross-amount bounty-spec) (:amount bounty-spec) 0))
          split (calculate-bounty-split gross bounty-spec)
          cap-path (str "bounty/" bounty-id)

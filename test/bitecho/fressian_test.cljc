@@ -108,10 +108,10 @@
           sig-v2 (crypto/sign-canonical (:private kp) payload)
           v1-pr-str-bytes (fressian/utf8->bytes (pr-str payload))
           sig-v1 (crypto/sign (:private kp) v1-pr-str-bytes)]
-      (is (true? (crypto/verify-canonical (:public kp) payload sig-v2)))
-      (is (false? (crypto/verify-canonical (:public kp) payload sig-v1)))
-      (is (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v2)))
-      (is (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v1)))
+      (is (and (true? (crypto/verify-canonical (:public kp) payload sig-v2))
+               (false? (crypto/verify-canonical (:public kp) payload sig-v1))
+               (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v2))
+               (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v1))))
       #?(:clj
          (do
            (is (nil? (ns-resolve 'bitecho.crypto 'verify-with-fallback))
@@ -265,11 +265,11 @@
                                                  :payload [{:type :transfer :amount 5000 :seq 1}]}))}
           uncomp-wire (fressian/encode-wire-uncompressed large-map)
           comp-wire (fressian/encode-wire large-map)]
-      (is (> (fressian/count-bytes uncomp-wire) 1024))
-      (is (fressian/btec-compressed-frame? comp-wire))
-      (is (< (fressian/count-bytes comp-wire) (fressian/count-bytes uncomp-wire)))
-      (is (= large-map (fressian/decode-wire comp-wire)))
-      (is (= large-map (fressian/decode-wire uncomp-wire)))
+      (is (and (> (fressian/count-bytes uncomp-wire) 1024)
+               (fressian/btec-compressed-frame? comp-wire)
+               (< (fressian/count-bytes comp-wire) (fressian/count-bytes uncomp-wire))
+               (= large-map (fressian/decode-wire comp-wire))
+               (= large-map (fressian/decode-wire uncomp-wire))))
       #?(:clj
          (let [bigint-map {:type :bigint-check :val 123N :huge -999999999999999999999999999999N}
                bigint-wire (fressian/encode-wire bigint-map)]

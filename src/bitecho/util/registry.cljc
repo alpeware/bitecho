@@ -196,7 +196,7 @@
    (let [max-g (long (max 1 (long (or (:max-entries opts) (:max-waiters opts) 256))))
          max-p (long (max 1 (long (or (:max-per-group opts) (:max-per-pubkey opts) 4))))
          cur (or grouped {})
-         gmap (or (get cur group-k) {})
+         gmap (get cur group-k {})
          tot (reduce + 0 (map count (vals cur)))]
      (cond
        (>= (count gmap) max-p)

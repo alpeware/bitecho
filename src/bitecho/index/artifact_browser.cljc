@@ -215,7 +215,7 @@
 (defn escape-html
   "Escapes HTML special characters (`& < > \" '`) to prevent XSS."
   [s]
-  (-> (str (or s ""))
+  (-> (str s)
       (str/replace "&" "&amp;")
       (str/replace "<" "&lt;")
       (str/replace ">" "&gt;")
@@ -252,7 +252,7 @@
    - Escapes all HTML first, neutralizes external/javascript links (Axiom L1), and wraps
      in `readonly-viewer-csp`."
   [md]
-  (let [raw (str (or md ""))
+  (let [raw (str md)
         bounded (if (> (count raw) max-text-render-bytes)
                   (str (subs raw 0 max-text-render-bytes) "\n\n[TRUNCATED]")
                   raw)
@@ -358,11 +358,11 @@
 
 (defn- strip-html-comments
   [s]
-  (str/replace (str (or s "")) #"(?s)<!--.*?-->" ""))
+  (str/replace (str s) #"(?s)<!--.*?-->" ""))
 
 (defn- strip-js-comments
   [s]
-  (-> (str (or s ""))
+  (-> (str s)
       (str/replace #"(?s)/\*.*?\*/" "")
       (str/replace #"(?m)^\s*//.*$" "")))
 
@@ -377,7 +377,7 @@
   [{:keys [html js css]}]
   (let [h (strip-html-comments html)
         j (strip-js-comments js)
-        c (str (or css ""))
+        c (str css)
         unsafe-sandbox-tokens ["allow-same-origin" "allow-top-navigation" "allow-popups" "allow-forms"]
         errors (cond-> []
                  (str/blank? h) (conj :missing-html)
@@ -435,7 +435,7 @@
   "Purely parses `bitecho-app://<authority>/<path>` into `{:ok? true :authority ... :path ...}`.
    Rejects non-`bitecho-app://` schemes, empty authority/path, traversal (`..`), and control chars."
   [raw-origin]
-  (let [s (str/trim (str (or raw-origin "")))]
+  (let [s (str/trim (str raw-origin))]
     (cond
       (not (str/starts-with? s "bitecho-app://"))
       {:ok? false :error :invalid-app-origin-scheme}
@@ -509,8 +509,8 @@
   ([method tool-name raw-args]
    (classify-app-rpc-scope method tool-name raw-args nil))
   ([method tool-name raw-args opts]
-   (let [m (str (or method ""))
-         t (str (or tool-name ""))
+   (let [m (str method)
+         t (str tool-name)
          args (if (map? raw-args) raw-args {})
          op (str (or (get args "op") (get args :op) ""))
          cmd (str (or (get args "cmd") (get args :cmd) ""))
@@ -620,7 +620,7 @@
       (not= (str/lower-case (:authority parsed)) norm-auth)
       {:ok? false :error :app-origin-authority-mismatch}
 
-      (not= (:path parsed) (str (or pointer-path "")))
+      (not= (:path parsed) (str pointer-path))
       {:ok? false :error :app-origin-path-mismatch}
 
       (not= norm-cid norm-target)
@@ -718,8 +718,8 @@
     {:action :reject :code -32602 :message "Invalid params: expected object"}
 
     :else
-    (let [params (or (get raw-req "params") {})
-          tool-name (str (or (get params "name") ""))
+    (let [params (get raw-req "params" {})
+          tool-name (str (get params "name"))
           raw-args (get params "arguments")]
       (cond
         (and (some? raw-args) (not (map? raw-args)))

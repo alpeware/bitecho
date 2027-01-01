@@ -132,7 +132,7 @@
   [x]
   (cond
     (keyword? x) x
-    (schema/non-blank-str? x) (keyword (str/lower-case (str/trim x)))
+    (schema/non-blank-str? x) (keyword (schema/lower-trim x))
     :else nil))
 
 (defn normalize-state
@@ -368,7 +368,7 @@
   [k]
   (cond
     (fressian/bytes? k) k
-    (schema/non-blank-str? k) (fressian/hex->bytes (str/lower-case (str/trim k)))
+    (schema/non-blank-str? k) (fressian/hex->bytes (schema/lower-trim k))
     :else nil))
 
 (defn sign-epoch-marker
@@ -399,7 +399,7 @@
          provider (or dsa-provider (pqc/default-mldsa65-provider))]
      (case eff-alg
        :ed25519
-       (let [norm-auth (str/lower-case (str/trim (str authority)))
+       (let [norm-auth (schema/lower-trim (str authority))
              sk (if (map? signer-or-privkey)
                   (or (:ed25519-sk signer-or-privkey) (:signer-sk signer-or-privkey) (:private signer-or-privkey))
                   signer-or-privkey)
@@ -435,7 +435,7 @@
                  (throw (ex-info "Failed to derive ML-DSA-65 principal-id for epoch marker" pid-res)))
              derived-auth (str/lower-case (:principal-id pid-res))
              norm-auth (if (schema/non-blank-str? authority)
-                         (str/lower-case (str/trim authority))
+                         (schema/lower-trim authority)
                          derived-auth)
              _ (when-not (= norm-auth derived-auth)
                  (throw (ex-info "ML-DSA-65 epoch marker :authority does not match signing key"
@@ -462,7 +462,7 @@
          (let [to-hex (fn [x]
                         (cond
                           (fressian/bytes? x) (str/lower-case (fressian/bytes->hex x))
-                          (string? x) (str/lower-case (str/trim x))
+                          (string? x) (schema/lower-trim x)
                           :else x))
                norm-proof (-> (:proof p-res)
                               (update :signer-pk to-hex)
@@ -470,10 +470,10 @@
            (assoc base :principal-proof norm-proof)))
 
        :hybrid-ed25519-mldsa65
-       (let [norm-auth (str/lower-case (str/trim (str authority)))
+       (let [norm-auth (schema/lower-trim (str authority))
              norm-auth64 (kp/normalize-pubkey-hex norm-auth)
              ed-sk (when (map? signer-or-privkey)
-                     (or (:ed25519-sk signer-or-privkey) (:private signer-or-privkey)))
+                     (schema/kget signer-or-privkey :ed25519-sk :private))
              dsa-pk (when (map? signer-or-privkey)
                       (coerce-key-bytes (or (:mldsa65-pk signer-or-privkey)
                                             (:signer-pk signer-or-privkey)
@@ -600,14 +600,14 @@
 (defn- normalize-authority-str
   [s]
   (when (schema/non-blank-str? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn- lookup-pinned-authority
   [pins actor]
   (when (map? pins)
     (let [a-kw (normalize-owner actor)
           a-str (name a-kw)]
-      (normalize-authority-str (or (get pins a-kw) (get pins a-str))))))
+      (normalize-authority-str (schema/kget pins a-kw a-str)))))
 
 (defn- verify-epoch-marker-signature
   [marker opts]
@@ -745,7 +745,7 @@
           (some #(> (long (:ts-ms %)) (long (:cutover-ts-ms marker))) pre-events)
           (fail-log :tracker-pre-marker-ts-exceeds-cutover {:cutover-ts-ms (long (:cutover-ts-ms marker))})
 
-          (not= (str/lower-case (str/trim (:grandfathered-digest marker)))
+          (not= (schema/lower-trim (:grandfathered-digest marker))
                 (compute-grandfathered-digest actor pre-events))
           (fail-log :tracker-grandfathered-digest-mismatch {})
 
@@ -1103,7 +1103,7 @@
         closed-ids (into #{}
                          (keep (fn [it]
                                  (when (= :closed (normalize-state (:state it)))
-                                   (or (:item-id it) (:id it)))))
+                                   (schema/kget it :item-id :id))))
                          items)
         open-items (filter #(open-state? (:state %)) items)
         has-open-blocker? (fn [it]
@@ -1132,14 +1132,14 @@
           counts (when (map? ev) (:counts-since-wave6 ev))]
       (when (and (map? counts) (seq counts))
         (let [total (long (reduce (fn [acc [_ v]]
-                                    (+ acc (long (or (when (sequential? v) (first v)) 0))))
+                                    (+ acc (schema/long0 (when (sequential? v) (first v)))))
                                   0
                                   counts))
               feat (long (reduce (fn [acc [_ v]]
-                                   (+ acc (long (or (when (sequential? v) (second v)) 0))))
+                                   (+ acc (schema/long0 (when (sequential? v) (second v)))))
                                  0
                                  counts))
-              threshold (long (or (:threshold ev) 50))
+              threshold (schema/long0 (:threshold ev) 50)
               baseline (:baseline-ledger-cid ev)]
           (cond-> {:counts-since-wave6 (into (sorted-map) counts)
                    :feature-commits feat
@@ -1260,7 +1260,7 @@
          sweep (or (:sweep-counter snapshot) (extract-sweep-counter items))
          sweep-section (when (map? sweep)
                          (let [feat (schema/long0 (:feature-commits sweep))
-                               thresh (long (or (:threshold sweep) 50))
+                               thresh (schema/long0 (:threshold sweep) 50)
                                total (schema/long0 (:total-commits sweep))
                                repos (count (:counts-since-wave6 sweep))
                                baseline (:baseline-ledger-cid sweep)]
@@ -1481,7 +1481,7 @@
 
 (defn- diag-counter
   [diags & ks]
-  (long (or (some #(get diags %) ks) 0)))
+  (schema/long0 (some #(get diags %) ks)))
 
 (defn- detect-node-alerts
   [snap thresholds prev-node-counters prev-node-streak]
@@ -1597,7 +1597,7 @@
         prev-counters (or (:prev-counters opts) {})
         prev-ab-streak (or (:ab-streak opts) {})
         existing-by-id (into {}
-                             (map (fn [it] [(or (:item-id it) (:id it)) it]))
+                             (map (fn [it] [(schema/kget it :item-id :id) it]))
                              (or (:items existing-snapshot) []))
         per-node (mapv (fn [snap]
                          (let [nid (str (or (:node-id snap) (:node_id snap) "unknown"))]

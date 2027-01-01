@@ -47,13 +47,13 @@
 (defn executable-asset-path?
   "Returns true if `asset-path` or `content-type` identifies an executable JS/WASM asset."
   [asset-path content-type]
-  (let [p (str/lower-case (str (or asset-path ""))) ct (str/lower-case (str (or content-type "")))]
+  (let [p (str/lower-case (str asset-path)) ct (str/lower-case (str content-type))]
     (boolean (or (some #(str/ends-with? p %) [".js" ".mjs" ".cjs" ".wasm"])
                  (str/includes? ct "javascript") (str/includes? ct "wasm")))))
 
 (defn- html-asset-path?
   [asset-path content-type]
-  (let [p (str/lower-case (str (or asset-path ""))) ct (str/lower-case (str (or content-type "")))]
+  (let [p (str/lower-case (str asset-path)) ct (str/lower-case (str content-type))]
     (boolean (or (str/ends-with? p ".html") (str/ends-with? p ".htm") (str/includes? ct "text/html")))))
 
 ;; =============================================================================
@@ -221,7 +221,7 @@
             coep (get lower-lookup "cross-origin-embedder-policy")
             cc-hdr (get lower-lookup "cache-control")
             csp (get lower-lookup "content-security-policy")
-            cc-tokens (when cc-hdr (set (map #(str/lower-case (str/trim %)) (str/split cc-hdr #","))))
+            cc-tokens (when cc-hdr (set (map #(schema/lower-trim %) (str/split cc-hdr #","))))
             csp-dirs (when (schema/non-blank-str? csp) (parse-csp-directives csp))
             script-src (get csp-dirs "script-src")
             connect-src (get csp-dirs "connect-src")
@@ -423,7 +423,7 @@
                                                          :trusted-root-manifest "trusted_root_manifest" "trusted-root-manifest"
                                                          :trusted-root-anchors "trusted_root_anchors" "trusted-root-anchors")
                                 exp-rel-cid (:expected-release-cid opts)
-                                require-bound? (boolean (or (:require-trusted-root-binding? opts) (:require-bound? opts)))
+                                require-bound? (boolean (schema/kget opts :require-trusted-root-binding? :require-bound?))
                                 trust-bound? (boolean (some some? [decl-digest decl-gen decl-manifest
                                                                    (:trusted-root-manifest opts) (:active-trust-root-manifest opts) exp-rel-cid]))
                                 browser-js-bytes (some-> (get norm-assets "bitecho-browser.js") :cid blobs-by-cid)
@@ -467,7 +467,7 @@
       :generation (schema/long0 (:generation opts))
       :genesis-anchor-cid (norm-lc (:genesis-anchor-cid opts))
       :trusted-signers (set (map norm-lc (:trusted-signers opts)))
-      :threshold (long (or (:threshold opts) 2))
+      :threshold (schema/long0 (:threshold opts) 2)
       :require-pqc-identity? (boolean (:require-pqc-identity? opts))
       :max-bytes (:max-bytes opts)
       :current-seq (schema/long0 (:current-seq opts))
@@ -736,9 +736,9 @@
         arts (when (or (:artifacts pointer-map) (seq tm))
                (into (sorted-map) (merge tm (:artifacts pointer-map))))]
     (cond-> (merge {:network (str (or (:network pointer-map) "devnet"))
-                    :seq (long (or (:seq pointer-map) 1))
+                    :seq (schema/long0 (:seq pointer-map) 1)
                     :activate-at-epoch (schema/long0 (:activate-at-epoch pointer-map))
-                    :code-target-cid (str (or (:code-target-cid pointer-map) ""))
+                    :code-target-cid (str (:code-target-cid pointer-map))
                     :domains (into (sorted-map) (or (:domains pointer-map) {}))
                     :policy-theta (into (sorted-map) (or (:policy-theta pointer-map) {}))
                     :author-pubkey (or (schema/normalize-hex (:author-pubkey pointer-map)) "")}
@@ -769,7 +769,7 @@
    `//host` authority, query `?.*`, and fragment `#.*`) so hosts, queries, or fragments like
    `//canary/active.edn`, `?next=/canary`, or `#/canary/` cannot spoof channel selection."
   [url]
-  (-> (str (or url ""))
+  (-> (str url)
       (str/replace #"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^/?#]*" "")
       (str/replace #"[?#].*$" "")))
 
@@ -782,7 +782,7 @@
   [ch]
   (let [k (cond
             (keyword? ch) ch
-            (schema/non-blank-str? ch) (keyword (str/lower-case (str/trim ch)))
+            (schema/non-blank-str? ch) (keyword (schema/lower-trim ch))
             :else nil)]
     (when (contains? #{:canary :active :root} k) k)))
 
@@ -1064,7 +1064,7 @@
                                  (:trusted-deploy-authority-algs state)))
                auth-algs (into {} (keep (fn [[k v]]
                                           (when-let [nk (schema/normalize-hex k)]
-                                            [nk (if (keyword? v) v (when (string? v) (keyword (str/lower-case (str/trim v)))))])))
+                                            [nk (if (keyword? v) v (when (string? v) (keyword (schema/lower-trim v))))])))
                                raw-algs)
                ms-desc (when (and (map? (:principal-proof crl))
                                   (= :multisig-mldsa65 (:signer-alg (:principal-proof crl))))
@@ -1210,7 +1210,7 @@
       (let [diag {:fx/type :fx/diagnose
                   :reason :control-plane-transports-exhausted
                   :peer peer
-                  :envelope-type (or (:bitecho/type envelope) (:type envelope))
+                  :envelope-type (schema/kget envelope :bitecho/type :type)
                   :transports-tried tried-ids}
             st' (fx/record-diag state :control-plane-transports-exhausted)]
         {:delivered? false
@@ -1286,7 +1286,7 @@
 
 (defn- extract-url-origin
   [raw-url]
-  (let [s (str/trim (str (or raw-url "")))]
+  (let [s (str/trim (str raw-url))]
     (when-not (str/blank? s)
       (when-let [[_ origin] (re-find #"^(https?://[^/]+)" s)]
         (str/replace origin #"/+$" "")))))
@@ -1295,7 +1295,7 @@
   "Derives the HTTPS `/artifact/v1/blob/<cid>` fetch URL from a pointer URL and verified CID."
   [pointer-url cid]
   (let [norm-cid (schema/normalize-hex cid)
-        raw-url (str/trim (str (or pointer-url "")))]
+        raw-url (str/trim (str pointer-url))]
     (when (and norm-cid (not (str/blank? raw-url)))
       (let [origin (or (extract-url-origin raw-url) "https://bitecho.org")]
         (str origin "/artifact/v1/blob/" norm-cid)))))
@@ -1392,7 +1392,7 @@
   (let [cid (schema/normalize-hex (:cid req))
         req-id (:req-id req)
         offset (schema/long0 (:offset req))
-        req-len (max 1 (min default-mesh-chunk-size-bytes (long (or (:length req) default-mesh-chunk-size-bytes))))]
+        req-len (max 1 (min default-mesh-chunk-size-bytes (schema/long0 (:length req) default-mesh-chunk-size-bytes)))]
     (if-not (and blob-bytes (fressian/bytes? blob-bytes))
       (cond-> {:type :artifact-blob-chunk-res
                :ok? false
@@ -1679,13 +1679,13 @@
   (when (and bs (fressian/bytes? bs))
     (when-let [parsed (cc/try-parse-chunk-manifest-bytes bs)]
       (let [m (:manifest parsed)
-            total-sha (schema/normalize-hex (or (get m "total_sha256") (:total-sha256 m)))
+            total-sha (schema/normalize-hex (schema/kget m "total_sha256" :total-sha256))
             total-bytes (long (or (get m "total_bytes") (:total-bytes m) 0))
             raw-chunks (vec (or (get m "chunks") (:chunks m) []))
             norm-chunks (mapv (fn [c]
                                 {:index (long (or (get c "index") (:index c) -1))
                                  :size (long (or (get c "size") (:size c) 0))
-                                 :cid (schema/normalize-hex (or (get c "cid") (:cid c)))})
+                                 :cid (schema/normalize-hex (schema/kget c "cid" :cid))})
                               raw-chunks)
             chunk-sum (reduce + 0 (map :size norm-chunks))
             chunks-ok? (and (pos? (count norm-chunks))
@@ -2511,7 +2511,7 @@
                 [st2 [obs-eff]])
               (let [lkg-ver (:lkg-version state)
                     lkg-cid (:lkg-cid state)
-                    failed-cid (or (:verified-cid pending) (:target-cid pending))
+                    failed-cid (schema/kget pending :verified-cid :target-cid)
                     p-floor-gen (:persisted-floor-generation state)
                     lkg-rel-gen (:lkg-release-generation state)
                     lkg-rec? (true? (:lkg-recovery? event))

@@ -281,7 +281,6 @@
 ;; Light-Node Runtime Lifecycle, Routing & VCS Helpers (Consolidated from deleted `bitecho.light-node.runtime` in BIP-081 W2)
 ;; =============================================================================
 
-(def ^:private inc0 (fnil inc 0))
 ;; =============================================================================
 ;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
 ;; =============================================================================
@@ -420,7 +419,7 @@
   "Pure classifier shared by `handle-serve-line!` and `run-one-shot!` across shells.
    Determines sync/poll/stage-c/networked-put flags without side effects."
   [verb cmd-map opts effective-relay-url]
-  (let [v (str (or verb ""))
+  (let [v (str verb)
         m (if (map? cmd-map) cmd-map {})
         eff-domain-verb (cli/effective-artifact-domain-verb v m)
         local-only? (boolean (schema/kget-some m "local_only" "local-only" :local-only))
@@ -492,7 +491,7 @@
                       (true? (schema/kget-some resp "ok" :ok))
                       (or (true? (schema/kget-some resp "park" :park))
                           (true? (schema/kget-some resp "timeout" :timeout))))
-        continue? (boolean (and (= "wait" (str (or verb "")))
+        continue? (boolean (and (= "wait" (str verb))
                                 waiting?
                                 (empty? events)
                                 has-poller?
@@ -584,7 +583,7 @@
         [sync-st' effs] (sync-core/step-auto-sync sync-st
                                                   {:type :fetch-ok
                                                    :generation cur-gen
-                                                   :network-generation (long (or (:network-generation state) 1))
+                                                   :network-generation (schema/long0 (:network-generation state) 1)
                                                    :now-ms now-ms
                                                    :finalized-epoch fin-ep
                                                    :head-epoch (:head-epoch res)
@@ -602,8 +601,8 @@
                                   :auto-sync-last-error (:last-error sync-st'))
                            (assoc-in [:runtime-ctx :sync-state] sync-st'))
                  (:stalled? sync-st')
-                 (-> (update-in [:diagnostics :auto-sync-stalled] inc0)
-                     (update-in [:diagnostics :finalized-epoch-stalled] inc0)))]
+                 (-> (update-in [:diagnostics :auto-sync-stalled] schema/inc0)
+                     (update-in [:diagnostics :finalized-epoch-stalled] schema/inc0)))]
     {:sync-state sync-st'
      :state state'
      :effects effs
@@ -638,7 +637,7 @@
 (defn extract-wait-open-ms
   "Extracts optional `wait_open_ms` / `wait-open-ms` timeout from a command map."
   [cmd-map]
-  (long (or (schema/kget-some cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) 0)))
+  (schema/long0 (schema/kget-some cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms)))
 
 (defn extract-cmd-relay-url
   "Resolves the effective relay URL for a command map, falling back to `default-relay-url`."
@@ -970,7 +969,7 @@
   "Returns true iff the command invokes `datalog-query` (or `query` with `--datalog`/`--query`),
    explicitly requests remote execution (`--sync`), and is NOT `--local-only`."
   [eff-domain-verb cmd-map]
-  (let [v (str (or eff-domain-verb ""))
+  (let [v (str eff-domain-verb)
         m (if (map? cmd-map) cmd-map {})
         sync? (boolean (or (true? (get m "sync"))
                            (true? (:sync m))
@@ -1026,7 +1025,7 @@
           (and (not has-wire-rpc?) (not has-http-rpc?))
           (fail-mode-b! :no-transport-available "no-transport-available")
 
-          (and (not wire-avail?) (str/blank? (str (or eff-relay ""))))
+          (and (not wire-avail?) (str/blank? (str eff-relay)))
           (fail-mode-b! :missing-relay-url "missing-relay-url")
 
           :else
@@ -1136,7 +1135,7 @@
                   :else {:ok? false})))
             ensure-blob!
             (fn [blobs-map cid allow-remote? max-bytes cb]
-              (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))]
+              (let [norm-cid (when (string? cid) (schema/lower-trim cid))]
                 (if-not (and norm-cid (= 64 (count norm-cid)))
                   (cb {:ok? false :error-kw :vcs-invalid-cid :detail {:cid cid}})
                   (let [loc (read-local-blob! blobs-map norm-cid)]
@@ -1199,7 +1198,7 @@
                                              {:cid (:cid item) :mult (long (max 1 (or (:mult item) 1)))}
                                              {:cid item :mult 1})))
                                     (reduce (fn [{:keys [seen items]} {:keys [cid mult]}]
-                                              (let [nc (when (string? cid) (str/lower-case (str/trim cid)))]
+                                              (let [nc (when (string? cid) (schema/lower-trim cid))]
                                                 (if (and nc (contains? seen nc))
                                                   {:seen seen :items items}
                                                   {:seen (cond-> seen nc (conj nc))
@@ -1630,7 +1629,7 @@
   [{:keys [state-atom conn-atom identity state-file opts handle-cmd-fn build-cmd-opts-fn
            step-atom-pair! send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
   (fn [cmd-map]
-    (let [skey (or (:privkey-bytes identity) (:key-provider identity))
+    (let [skey (schema/kget identity :privkey-bytes :key-provider)
           r (step-atom-pair!
              state-atom
              (fn [st]

@@ -90,11 +90,11 @@
           status-out (hub-dispatch/handle-command st1 {"cmd" "status"} nil)
           resp (hub-common/fx-reply status-out)
           dacs (get resp "faucet_spend_dacs")]
-      (is (= 1 (get resp "faucet_spend_dac_count")))
-      (is (= 1 (count dacs)))
-      (is (= "vdac-faucet-8b45353e293f5668" (get (first dacs) "dac_id")))
-      (is (= "vault-devnet-01" (get (first dacs) "vault_id")))
-      (is (= 1000 (get (first dacs) "cap")))
+      (is (and (= 1 (get resp "faucet_spend_dac_count"))
+               (= 1 (count dacs))
+               (= "vdac-faucet-8b45353e293f5668" (get (first dacs) "dac_id"))
+               (= "vault-devnet-01" (get (first dacs) "vault_id"))
+               (= 1000 (get (first dacs) "cap"))))
       (is (nil? (get (first dacs) "spend_dac")) "raw spend_dac proof map must not be dumped in status summary"))))
 
 (deftest hosted-mcp-status-redaction-test
@@ -116,19 +116,19 @@
           res (mcp/format-mcp-tool-result raw-status pr-str)
           sc (get res "structuredContent")
           txt (get-in res ["content" 0 "text"])]
-      (is (false? (get res "isError")))
-      (is (true? (get sc "ok")))
-      (is (= 277500 (get sc "finalized_epoch")))
-      (is (not (contains? sc "lan_ip")))
-      (is (not (contains? sc "mdns_hostname")))
-      (is (not (contains? sc "events_out")))
-      (is (not (contains? sc "state_dir")))
-      (is (not (contains? sc "default_p2p_candidates")))
+      (is (and (false? (get res "isError"))
+               (true? (get sc "ok"))
+               (= 277500 (get sc "finalized_epoch"))
+               (not (contains? sc "lan_ip"))
+               (not (contains? sc "mdns_hostname"))
+               (not (contains? sc "events_out"))
+               (not (contains? sc "state_dir"))
+               (not (contains? sc "default_p2p_candidates"))))
       (is (= {"role" "single" "generation" 1 "reclaimed_stale_lock" false}
              (get sc "instance_lock")))
-      (is (not (str/includes? txt "192.168.1.42")))
-      (is (not (str/includes? txt "/home/nexus")))
-      (is (not (str/includes? txt "serve.lock")))
+      (is (and (not (str/includes? txt "192.168.1.42"))
+               (not (str/includes? txt "/home/nexus"))
+               (not (str/includes? txt "serve.lock"))))
       (is (not (str/includes? txt "12345"))))))
 
 (deftest prop-mcp-escrow-lock-timeout-epoch-forwarding-test

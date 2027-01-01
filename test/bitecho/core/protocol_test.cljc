@@ -163,10 +163,10 @@
       (is (= #{"34.19.71.246" "34.56.253.255" "136.108.244.159"}
              (set (map :rdata (:answers fallback-resp))))
           "Empty healthy-set must fall back to all configured static IPs")
-      (is (= ["203.0.113.77"] (mapv :rdata (:answers nexus-resp))))
-      (is (= 45 (get-in nexus-resp [:answers 0 :ttl])))
-      (is (= [["dns01-digest-val"]] (mapv :rdata (:answers acme-txt-resp))))
-      (is (= :refused (:rcode refused-resp)))
+      (is (and (= ["203.0.113.77"] (mapv :rdata (:answers nexus-resp)))
+               (= 45 (get-in nexus-resp [:answers 0 :ttl]))
+               (= [["dns01-digest-val"]] (mapv :rdata (:answers acme-txt-resp)))
+               (= :refused (:rcode refused-resp))))
       (is (false? (:ra? refused-resp))))))
 
 (defspec ^{:doc "Property (M3 Step 15B): Delegated *.ingress.<domain> zones return RFC 1035 non-authoritative NS + glue A referrals for all child queries and direct A answers for the glue host"}
@@ -249,12 +249,12 @@
           r-nexus-a (dns/resolve-query cfg inst4 {:id 21 :rd? true :questions [{:qname "nexus.ingress.bitecho.org" :qtype :A :qclass :IN}]} 2000)
           r-nexus-acme (dns/resolve-query cfg inst4 {:id 22 :rd? true :questions [{:qname "_acme-challenge.nexus.ingress.bitecho.org" :qtype :TXT :qclass :IN}]} 2000)
           r-bech-a (dns/resolve-query cfg inst4 {:id 23 :rd? true :questions [{:qname (str bech-sub ".bitecho.org") :qtype :A :qclass :IN}]} 2000)]
-      (is (false? (:aa? r-nexus-a)))
-      (is (empty? (:answers r-nexus-a)))
-      (is (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-a [:authority 0 :rdata])))
-      (is (= "136.62.15.220" (get-in r-nexus-a [:additional 0 :rdata])))
-      (is (false? (:aa? r-nexus-acme)))
-      (is (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-acme [:authority 0 :rdata])))
+      (is (and (false? (:aa? r-nexus-a))
+               (empty? (:answers r-nexus-a))
+               (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-a [:authority 0 :rdata]))
+               (= "136.62.15.220" (get-in r-nexus-a [:additional 0 :rdata]))
+               (false? (:aa? r-nexus-acme))
+               (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-acme [:authority 0 :rdata]))))
       (is (= "136.62.15.220" (get-in r-bech-a [:additional 0 :rdata]))))))
 
 (deftest test-port-443-stream-classifier-and-rate-limiter
@@ -272,10 +272,10 @@
       (is (true? (dns/ingress-stream? stun-frame (fressian/count-bytes stun-frame) "bitecho.org")))
       (is (= {:host "nexus.ingress.bitecho.org" :port 443}
              (dns/parse-http-connect-request connect-bytes (fressian/count-bytes connect-bytes))))
-      (is (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321")))
-      (is (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443")))
-      (is (:allowed? r1))
-      (is (:allowed? r2))
+      (is (and (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321"))
+               (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443"))
+               (:allowed? r1)
+               (:allowed? r2)))
       (is (false? (:allowed? r3)) "Same /24 shares bucket and exhausts capacity 2.0"))))
 
 ;; =============================================================================

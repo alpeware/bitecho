@@ -42,7 +42,6 @@
            [java.security SecureRandom]
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
-(def ^:private inc0 (fnil inc 0))
 (defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _)))
 
 (defn log-mesh-error
@@ -113,12 +112,12 @@
           safe-state (strip-unserializable-state state)
           prev-state (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots path-key :state])]
       (if (and (.exists file) (pos? (.length file)) (some? prev-state) (= safe-state prev-state))
-        (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] inc0)
+        (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] schema/inc0)
         (do
           (jvm-shell/write-atomic-fsync! (.getAbsolutePath file)
                                          (fressian/encode safe-state))
           (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key]
-                 #(-> % (assoc :state safe-state) (update :saved-count inc0)))))
+                 #(-> % (assoc :state safe-state) (update :saved-count schema/inc0)))))
       true)))
 
 (defn load-state-from-disk
@@ -330,7 +329,7 @@
                                   (core-mesh/init-mesh-conn-state {:now-ms (System/currentTimeMillis)}))]
                       (assoc m conn-key
                              (-> cur
-                                 (update :ignored-stale inc0)
+                                 (update :ignored-stale schema/inc0)
                                  (core-mesh/push-mesh-diagnostic eff))))))
            conn-key))))
 
@@ -441,7 +440,7 @@
   ([agent-conns anon-key sender-hex cid now-ms opts]
    (server-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects! opts)))
 
-(defn- node-dtls-info
+(defn- mesh-dtls-info
   "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
   [node]
   (when-let [eng (some-> node :state-atom deref :dtls/engine)]
@@ -451,9 +450,9 @@
 (defn mesh-conn-diagnostics-summary
   "Computes aggregate and per-connection diagnostics for peer and agent connections."
   ([peer-conns-map]
-   (core-mesh/mesh-conn-diagnostics-summary peer-conns-map {} {:node-dtls-info-fn node-dtls-info}))
+   (core-mesh/mesh-conn-diagnostics-summary peer-conns-map {} {:mesh-dtls-info-fn mesh-dtls-info}))
   ([peer-conns-map agent-conns-map]
-   (core-mesh/mesh-conn-diagnostics-summary peer-conns-map agent-conns-map {:node-dtls-info-fn node-dtls-info})))
+   (core-mesh/mesh-conn-diagnostics-summary peer-conns-map agent-conns-map {:mesh-dtls-info-fn mesh-dtls-info})))
 
 (defn evaluate-cluster-convergence
   "Pure function evaluating consensus, burn window, and soak convergence across cluster node snapshots.
@@ -480,41 +479,28 @@
                     :finality_healthy? true}
      :converged? true}
     (let [parsed-snapshots
-          (into {}
-                (map (fn [[nid snap]]
-                       (let [raw-st (:statusz snap)
-                             st-map (if (string? raw-st) (core-mesh/parse-statusz-line raw-st) (or raw-st {}))
-                             fin-epoch (schema/long0 (or (:finalized_epoch st-map) (get-in snap [:burnsz :anchor-epoch])))
-                             streamlet-fin (schema/long0 (:finalized st-map) fin-epoch)
-                             curr-epoch (schema/long0 (:epoch st-map) fin-epoch)]
-                         [nid {:statusz st-map
-                               :burnsz (:burnsz snap)
-                               :accountz (:accountz snap)
-                               :connz (:connz snap)
-                               :fin-epoch fin-epoch
-                               :fin-lag (max 0 (- curr-epoch fin-epoch))
-                               :exec-lag (max 0 (- streamlet-fin fin-epoch))
-                               :minted (schema/long0 (:minted st-map))
-                               :burn-digest (:burn_digest st-map)
-                               :failed-rcpts (schema/long0 (:failed_receipts st-map))
-                               :conn-drop (schema/long0 (or (get-in snap [:connz :conn_dropped]) (:conn_dropped st-map)))
-                               :conn-stale (schema/long0 (or (get-in snap [:connz :conn_stale]) (:conn_stale st-map)))}]))
-                     node-snapshots))
+          (update-vals node-snapshots
+                       (fn [snap]
+                         (let [raw-st (:statusz snap)
+                               st-map (if (string? raw-st) (core-mesh/parse-statusz-line raw-st) (or raw-st {}))
+                               fin-epoch (schema/long0 (or (:finalized_epoch st-map) (get-in snap [:burnsz :anchor-epoch])))
+                               streamlet-fin (schema/long0 (:finalized st-map) fin-epoch)
+                               curr-epoch (schema/long0 (:epoch st-map) fin-epoch)]
+                           (assoc (select-keys snap [:burnsz :accountz :connz])
+                                  :statusz st-map :fin-epoch fin-epoch
+                                  :fin-lag (max 0 (- curr-epoch fin-epoch))
+                                  :exec-lag (max 0 (- streamlet-fin fin-epoch))
+                                  :minted (schema/long0 (:minted st-map))
+                                  :burn-digest (:burn_digest st-map)
+                                  :failed-rcpts (schema/long0 (:failed_receipts st-map))
+                                  :conn-drop (schema/long0 (or (get-in snap [:connz :conn_dropped]) (:conn_dropped st-map)))
+                                  :conn-stale (schema/long0 (or (get-in snap [:connz :conn_stale]) (:conn_stale st-map)))))))
           snaps (vals parsed-snapshots)
           n-snaps (count parsed-snapshots)
           fin-epochs (mapv :fin-epoch snaps)
           common-fin-epoch (apply min fin-epochs)
           fin-epoch-skew (- (apply max fin-epochs) common-fin-epoch)
-
-          ;; Extract node windows and check per-epoch convergence for ep <= common-finalized-epoch
-          node-ep-maps (into {}
-                             (map (fn [[nid snap]]
-                                    [nid (into {}
-                                               (map (fn [[ep b t]]
-                                                      [(long ep) [(schema/long0 b) (schema/long0 t)]]))
-                                               (get-in snap [:burnsz :window]))])
-                                  parsed-snapshots))
-          ep-vals (vals node-ep-maps)
+          ep-vals (mapv #(into {} (map (fn [[ep b t]] [(long ep) [(schema/long0 b) (schema/long0 t)]])) (get-in % [:burnsz :window])) snaps)
           candidate-epochs (into (sorted-set) (filter #(<= (long %) common-fin-epoch) (mapcat keys ep-vals)))
           epoch-mismatches (vec (sort (filter (fn [ep]
                                                 (let [vs (keep #(get % ep) ep-vals)]
@@ -523,44 +509,30 @@
                                                     (and (>= (count vs) 2) (not (apply = vs))))))
                                               candidate-epochs)))
           window-burns-converged? (empty? epoch-mismatches)
-
-          minted-values (into {} (map (fn [[nid p]] [nid (:minted p)]) parsed-snapshots))
+          minted-values (update-vals parsed-snapshots :minted)
           minted-vals (vals minted-values)
           minted-skew (- (apply max minted-vals) (apply min minted-vals))
-
-          ;; Check burn digest convergence across nodes at the same finalized-epoch
-          burn-digest-converged? (every? #(<= (count (distinct (keep :burn-digest (val %)))) 1)
-                                         (group-by :fin-epoch snaps))
-
-          ;; Check ledger /accountz parity across all nodes when fin-epoch-skew == 0
+          burn-digest-converged? (every? #(<= (count (distinct (keep :burn-digest (val %)))) 1) (group-by :fin-epoch snaps))
           has-accountz? (boolean (some :accountz snaps))
           accountz-maps (when has-accountz?
-                          (into {}
-                                (keep (fn [[nid snap]]
-                                        (let [raw-ac (:accountz snap)
-                                              ac-map (cond
-                                                       (string? raw-ac) (try (fressian/read-edn-bounded raw-ac) (catch Exception _ nil))
-                                                       (map? raw-ac) raw-ac)
-                                              accounts (when (map? ac-map) (or (:accounts ac-map) ac-map))]
-                                          (when (map? accounts)
-                                            [nid (update-vals accounts #(if (map? %) (into {} %) %))])))
-                                      parsed-snapshots)))
+                          (into {} (keep (fn [[nid {:keys [accountz]}]]
+                                           (let [ac (cond (string? accountz) (try (fressian/read-edn-bounded accountz) (catch Exception _ nil))
+                                                          (map? accountz) accountz)
+                                                 accounts (when (map? ac) (or (:accounts ac) ac))]
+                                             (when (map? accounts) [nid (update-vals accounts #(if (map? %) (into {} %) %))])))
+                                         parsed-snapshots)))
           accountz-converged? (if has-accountz?
                                 (let [ac-vals (vals accountz-maps)]
-                                  (cond
-                                    (< (count accountz-maps) n-snaps) false
-                                    (and (some empty? ac-vals) (some seq ac-vals)) false
-                                    (zero? fin-epoch-skew) (<= (count (distinct ac-vals)) 1)
-                                    :else true))
+                                  (cond (< (count accountz-maps) n-snaps) false
+                                        (and (some empty? ac-vals) (some seq ac-vals)) false
+                                        (zero? fin-epoch-skew) (<= (count (distinct ac-vals)) 1)
+                                        :else true))
                                 true)
-
           [max-failed max-fin-lag max-exec-lag] (mapv #(apply max (map % snaps)) [:failed-rcpts :fin-lag :exec-lag])
           [total-dropped total-stale] (mapv #(reduce + 0 (map % snaps)) [:conn-drop :conn-stale])
           finality-healthy? (and (<= fin-epoch-skew 2)
                                  (<= max-fin-lag (schema/long0 (:max-finalization-lag opts) 10))
                                  (<= max-exec-lag (schema/long0 (:max-execution-lag opts) 2)))
-
-          ;; Wire protocol version convergence check (rolling upgrade window <= 1)
           wire-versions (vec (keep #(schema/kget (:connz %) :protocol_version "protocol_version") snaps))
           [wire-version-status wire-version-converged?]
           (if (or (some :connz snaps) (true? (:require-wire-version? opts)))
@@ -570,18 +542,10 @@
                 [:converged true]
                 [:diverged false]))
             [:unknown true])
-
-          ;; Treasury SLA evaluation across validator snapshots
           treasury-sla (treasury/evaluate-treasury-sla
-                        parsed-snapshots
-                        (assoc (or opts {}) :min-validators (schema/long0 (:min-validators opts) (min 3 n-snaps))))
-
-          soak-summary {:max_failed_receipts max-failed
-                        :total_conn_dropped total-dropped
-                        :total_conn_stale total-stale
-                        :max_finalization_lag max-fin-lag
-                        :max_execution_lag max-exec-lag
-                        :finality_healthy? finality-healthy?}
+                        parsed-snapshots (assoc (or opts {}) :min-validators (schema/long0 (:min-validators opts) (min 3 n-snaps))))
+          soak-summary {:max_failed_receipts max-failed :total_conn_dropped total-dropped :total_conn_stale total-stale
+                        :max_finalization_lag max-fin-lag :max_execution_lag max-exec-lag :finality_healthy? finality-healthy?}
 
           converged? (and window-burns-converged?
                           burn-digest-converged?
@@ -896,7 +860,7 @@
          open-conns (server-shared/open-peer-conns-for-query pconns-atom)]
      (if-not (and target-pubkey (instance? clojure.lang.IAtom w-atom) (seq open-conns))
        []
-       (let [n-str (str (or nonce ""))
+       (let [n-str (str nonce)
              k [target-pubkey n-str]
              done-prom (promise)
              payload (server-shared/encode-peer-chain-state-query target-pubkey n-str)]
@@ -1050,7 +1014,7 @@
   (try
     (let [chain-st (kernel/chain-state state-to-save)]
       (if (and node-id state-dir)
-        (let [ep (schema/long0 (or (:last-executed-finalized-epoch chain-st) (:epoch chain-st)))
+        (let [ep (schema/long0 (schema/kget chain-st :last-executed-finalized-epoch :epoch))
               ke (or keep-epochs snap/default-keep-epochs)
               mk (or min-keep snap/default-min-keep)
               diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
@@ -1143,7 +1107,7 @@
              (= port stop-ch) nil
              (nil? val) (recur)
              (and (= port network-in) (not (core-mesh/valid-network-event? val)))
-             (do (swap! state-atom update-in [:durable :chain :dropped-network-events-count] inc0) (recur))
+             (do (swap! state-atom update-in [:durable :chain :dropped-network-events-count] schema/inc0) (recur))
              (and (= port events-in) (= (:type val) :query-state))
              (do (async/put! (:reply-chan val) (kernel/chain-state @state-atom)) (recur))
              :else
@@ -1188,7 +1152,7 @@
                                            (kernel/rollback-pending-vote-barrier %)
                                            (merge % (select-keys prev-root [:durable :ephemeral :diagnostics])))]
                                    (update-in r [:durable :chain]
-                                              (fn [c] (-> c (update :persist-errors-count inc0) (assoc :last-persist-error err)
+                                              (fn [c] (-> c (update :persist-errors-count schema/inc0) (assoc :last-persist-error err)
                                                           (fx/record-diag :persist-failed 1 {:last-error err})))))))))
                    _ (kernel-exec/step-and-exec!
                       state-atom #(kernel/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers

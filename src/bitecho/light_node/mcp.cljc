@@ -252,7 +252,7 @@
    to a normalized command map ready for `bitecho.light-node.core/handle-command`.
    Returns {:ok? true :cmd-map {...}} or {:ok? false :error \"...\"}."
   [tool-name raw-arguments]
-  (let [tname (str/trim (str (or tool-name "")))
+  (let [tname (str/trim (str tool-name))
         args (stringify-keys raw-arguments)]
     (if-not (contains? curated-tool-names-set tname)
       {:ok? false :error (str "Unknown MCP tool: " tname)}
@@ -262,7 +262,7 @@
               (let [action (str/lower-case (str (or (get args "action") "status")))]
                 (case action
                   ("register_home_set" "register-home-set")
-                  (let [nodes (or (get args "nodes") (get args "home_nodes"))
+                  (let [nodes (schema/kget args "nodes" "home_nodes")
                         nodes-vec (cond
                                     (sequential? nodes) (vec (map str nodes))
                                     (string? nodes) (vec (remove str/blank? (str/split nodes #",")))
@@ -286,9 +286,9 @@
 
               "bitecho_discover"
               (cond
-                (or (get args "capability_id") (get args "cap_id") (get args "path"))
+                (schema/kget args "capability_id" "cap_id" "path")
                 (assoc-if-some {"cmd" "capability-resolve"}
-                               "capability_id" (or (get args "capability_id") (get args "cap_id"))
+                               "capability_id" (schema/kget args "capability_id" "cap_id")
                                "path" (get args "path")
                                "subnet_id" (get args "subnet_id")
                                "authority" (get args "authority"))
@@ -299,9 +299,9 @@
                                "subnet_id" (get args "subnet_id")
                                "authority" (get args "authority"))
 
-                (or (get args "nickname") (get args "query"))
+                (schema/kget args "nickname" "query")
                 (assoc-if-some {"cmd" "directory-lookup"
-                                "nickname" (or (get args "nickname") (get args "query"))
+                                "nickname" (schema/kget args "nickname" "query")
                                 "domain" (or (get args "domain") "bitecho.org")}
                                "subnet_id" (get args "subnet_id"))
 
@@ -311,7 +311,7 @@
 
               "bitecho_connect"
               (let [action (str/lower-case (str (or (get args "action") "offer")))
-                    peer (or (get args "peer") (get args "callee") (get args "to"))
+                    peer (schema/kget args "peer" "callee" "to")
                     cands (get args "candidates")
                     cands-vec (cond
                                 (sequential? cands) (vec (map str cands))
@@ -356,7 +356,7 @@
                                  "burn" (get args "burn"))
 
                   "subscribe"
-                  (let [subs (or (get args "subnets") (get args "subnet_id"))
+                  (let [subs (schema/kget args "subnets" "subnet_id")
                         sub-str (cond
                                   (sequential? subs) (str/join "," (map str subs))
                                   (some? subs) (str subs)
@@ -366,7 +366,7 @@
                                    "subnets" sub-str))
 
                   "unsubscribe"
-                  (let [subs (or (get args "subnets") (get args "subnet_id"))
+                  (let [subs (schema/kget args "subnets" "subnet_id")
                         sub-str (cond
                                   (sequential? subs) (str/join "," (map str subs))
                                   (some? subs) (str subs)
@@ -389,7 +389,7 @@
                                  "wait_open_ms" (get args "wait_open_ms"))))
 
               "bitecho_send"
-              (let [to (or (get args "to") (get args "peer"))
+              (let [to (schema/kget args "to" "peer")
                     sid (get args "session_id")
                     sub (get args "subnet_id")
                     txt (str (or (get args "text") (get args "message") ""))]
@@ -426,16 +426,16 @@
 
               "bitecho_storage"
               (let [op (str/lower-case (str (or (get args "op")
-                                                (if (or (get args "path") (get args "cid"))
+                                                (if (schema/kget args "path" "cid")
                                                   "artifact_get"
                                                   "list"))))
-                    txt (or (get args "text") (get args "data"))
-                    hex (or (get args "hex") (get args "data_hex"))]
+                    txt (schema/kget args "text" "data")
+                    hex (schema/kget args "hex" "data_hex")]
                 (case op
                   ("put" "storage_put" "storage-put")
                   (assoc-if-some {"cmd" "storage-put"}
-                                 "slot_id" (or (get args "slot_id") (get args "slot"))
-                                 "slot" (or (get args "slot_id") (get args "slot"))
+                                 "slot_id" (schema/kget args "slot_id" "slot")
+                                 "slot" (schema/kget args "slot_id" "slot")
                                  "data" txt
                                  "data_hex" hex
                                  "mode" (get args "mode")
@@ -445,8 +445,8 @@
 
                   ("get" "storage_get" "storage-get")
                   (assoc-if-some {"cmd" "storage-get"}
-                                 "slot_id" (or (get args "slot_id") (get args "slot"))
-                                 "slot" (or (get args "slot_id") (get args "slot"))
+                                 "slot_id" (schema/kget args "slot_id" "slot")
+                                 "slot" (schema/kget args "slot_id" "slot")
                                  "subnet_id" (get args "subnet_id")
                                  "authority" (get args "authority"))
 
@@ -477,8 +477,8 @@
                   ("artifact_list" "artifact-list")
                   (assoc-if-some {"cmd" "artifact-list"}
                                  "subnet_id" (get args "subnet_id")
-                                 "prefix" (or (get args "prefix") (get args "path"))
-                                 "path" (or (get args "path") (get args "prefix"))
+                                 "prefix" (schema/kget args "prefix" "path")
+                                 "path" (schema/kget args "path" "prefix")
                                  "authority" (get args "authority"))
 
                   ("artifact_revoke" "artifact-revoke")
@@ -490,7 +490,7 @@
 
               "bitecho_escrow"
               (let [op (str/lower-case (str (or (get args "op") "list")))
-                    to (or (get args "to") (get args "receiver"))]
+                    to (schema/kget args "to" "receiver")]
                 (case op
                   "transfer"
                   (assoc-if-some {"cmd" "transfer"}
@@ -500,9 +500,7 @@
                                  "burn" (get args "burn"))
 
                   ("lock" "lock_intent" "lock-intent")
-                  (let [ep (or (get args "timeout_epoch")
-                               (get args "expires_epoch")
-                               (get args "expiry_epoch"))]
+                  (let [ep (schema/kget args "timeout_epoch" "expires_epoch" "expiry_epoch")]
                     (assoc-if-some {"cmd" "lock-intent"}
                                    "to" to
                                    "receiver" to
@@ -536,7 +534,7 @@
                                  "amount" (get args "amount"))
 
                   ("bounty_create" "bounty-create" "bounty_publish" "bounty-publish")
-                  (let [ep (or (get args "expires_epoch") (get args "timeout_epoch") (get args "expiry_epoch"))
+                  (let [ep (schema/kget args "expires_epoch" "timeout_epoch" "expiry_epoch")
                         cmd-name (if (or (= op "bounty_publish") (= op "bounty-publish"))
                                    "bounty-publish"
                                    "bounty-create")]
@@ -567,7 +565,7 @@
                                  "claim_edn" (get args "claim_edn")
                                  "deliverable" (get args "deliverable")
                                  "traces" (get args "traces")
-                                 "puzzle_source" (or (get args "puzzle_source") (get args "predicate_source"))
+                                 "puzzle_source" (schema/kget args "puzzle_source" "predicate_source")
                                  "generalized" (get args "generalized")
                                  "subnet_id" (get args "subnet_id")
                                  "burn" (get args "burn"))
@@ -586,7 +584,7 @@
 
                   "spend"
                   (assoc-if-some {"cmd" "spend-dac-spend"}
-                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "dac_id" (schema/kget args "dac_id" "spend_dac")
                                  "vault_id" (get args "vault_id")
                                  "op" (get args "spend_op")
                                  "to" to
@@ -600,13 +598,13 @@
 
                   "spend_dac_issue"
                   (assoc-if-some {"cmd" "spend-dac-issue"}
-                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "dac_id" (schema/kget args "dac_id" "spend_dac")
                                  "vault_id" (get args "vault_id")
-                                 "holder" (or (get args "holder") (get args "holder_pubkey") (get args "agent_pubkey"))
+                                 "holder" (schema/kget args "holder" "holder_pubkey" "agent_pubkey")
                                  "agent_pubkey" (get args "agent_pubkey")
-                                 "cap" (or (get args "cap") (get args "max_amount"))
+                                 "cap" (schema/kget args "cap" "max_amount")
                                  "max_per_epoch_bps" (get args "max_per_epoch_bps")
-                                 "expires_epoch" (or (get args "expires_epoch") (get args "expiry_epoch"))
+                                 "expires_epoch" (schema/kget args "expires_epoch" "expiry_epoch")
                                  "ttl_epochs" (get args "ttl_epochs")
                                  "allowed_ops" (get args "allowed_ops")
                                  "purpose" (get args "purpose")
@@ -617,7 +615,7 @@
 
                   "spend_dac_revoke"
                   (assoc-if-some {"cmd" "spend-dac-revoke"}
-                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "dac_id" (schema/kget args "dac_id" "spend_dac")
                                  "vault_id" (get args "vault_id")
                                  "burn" (get args "burn"))
 
@@ -700,7 +698,7 @@
     (let [req (stringify-keys req-map)
           has-id? (contains? req "id")
           id (get req "id")
-          method (str (or (get req "method") ""))
+          method (str (get req "method"))
           params (stringify-keys (get req "params"))]
       (if (or (not has-id?) (nil? id) (str/starts-with? method "notifications/"))
         {:done? true :response nil}
@@ -726,7 +724,7 @@
                       "result" {"tools" curated-mcp-tools}}}
 
           "tools/call"
-          (let [tool-name (or (get params "name") (:name params))
+          (let [tool-name (schema/kget params "name" :name)
                 tool-args (or (get params "arguments") (:arguments params) {})
                 trans (tool-call->cmd-map tool-name tool-args)]
             (if-not (:ok? trans)
@@ -792,7 +790,7 @@
    `202` with `nil` body on JSON-RPC notifications) to `(on-http-resp res)`."
   [raw-body-str parse-json-fn exec-cmd-async-fn json-str-fn on-http-resp]
   (let [req-map (try
-                  (parse-json-fn (str/trim (str (or raw-body-str ""))))
+                  (parse-json-fn (str/trim (str raw-body-str)))
                   (catch #?(:clj Throwable :cljs :default) _ nil))]
     (if-not (map? req-map)
       (on-http-resp {:status 400
@@ -851,7 +849,7 @@
   "Pure Sans-IO fail-closed bind validator for standalone HTTP MCP mode.
    Strictly permits loopback hosts (`127.0.0.1`, `::1`, `localhost`) and ports `0..65535`."
   [raw-host raw-port]
-  (let [host (let [h (when (some? raw-host) (str/lower-case (str/trim (str raw-host))))]
+  (let [host (let [h (when (some? raw-host) (schema/lower-trim (str raw-host)))]
                (if (or (nil? h) (str/blank? h)) default-mcp-http-host h))
         port (cond
                (integer? raw-port) (long raw-port)
@@ -884,7 +882,7 @@
   "Returns true when `origin` is absent/blank/`null` or strictly targets loopback
    (`http(s)://127.0.0.1`, `http(s)://localhost`, `http(s)://[::1]` with optional port)."
   [origin]
-  (let [o (when (some? origin) (str/lower-case (str/trim (str origin))))]
+  (let [o (when (some? origin) (schema/lower-trim (str origin)))]
     (or (nil? o)
         (str/blank? o)
         (= "null" o)
@@ -896,8 +894,8 @@
    - Enforces 1 MiB body byte ceiling (413 + `:mcp-http-body-too-large`).
    - Routes `POST /mcp` -> `:mcp-rpc`, `OPTIONS /mcp` -> `:cors-preflight`, `GET /healthz` -> `:healthz`."
   [{:keys [method path origin body-bytes]}]
-  (let [m (str/upper-case (str (or method "")))
-        clean-path (first (str/split (str (or path "")) #"\?"))
+  (let [m (str/upper-case (str method))
+        clean-path (first (str/split (str path) #"\?"))
         sz (schema/long0 body-bytes)]
     (cond
       (not (loopback-origin? origin))

@@ -202,9 +202,9 @@
           {:keys [snapshot]} (tracker/fold-actor-logs logs)
           q (tracker/actionable-queue snapshot)
           md (tracker/render-markdown snapshot)]
-      (is (= ["BIP-030" "BIP-043-W1"] (mapv :item-id (:actionable q))))
-      (is (= ["BIP-043-W2"] (mapv :item-id (:blocked q))))
-      (is (= ["BIP-HOME"] (mapv :item-id (:awaiting-simon-go q))))
+      (is (and (= ["BIP-030" "BIP-043-W1"] (mapv :item-id (:actionable q)))
+               (= ["BIP-043-W2"] (mapv :item-id (:blocked q)))
+               (= ["BIP-HOME"] (mapv :item-id (:awaiting-simon-go q)))))
       (is (= md (tracker/render-markdown snapshot)) "Markdown rendering must be deterministic")
       (is (str/includes? md "## Open BIPs"))
       (is (str/includes? md "BIP-030"))
@@ -269,11 +269,11 @@
                                                        :prev-counters (:next-counters r-p2)
                                                        :ab-streak (:next-ab-streak r-p2)})
               ids3 (set (map :item-id (:events r-p3)))]
-          (is (contains? ids3 "AUTO-STALLED-EPOCH-NS1"))
-          (is (contains? ids3 "AUTO-AB-WARN-NS1"))
-          (is (contains? ids3 "AUTO-RUNTIME-PUBLISH-REJECTED-NS1"))
-          (is (contains? ids3 "AUTO-EVENT-LOOP-LAG-NS1"))
-          (is (contains? ids3 "AUTO-SNAPSHOT-ENCODE-SLOW-NS1"))
+          (is (and (contains? ids3 "AUTO-STALLED-EPOCH-NS1")
+                   (contains? ids3 "AUTO-AB-WARN-NS1")
+                   (contains? ids3 "AUTO-RUNTIME-PUBLISH-REJECTED-NS1")
+                   (contains? ids3 "AUTO-EVENT-LOOP-LAG-NS1")
+                   (contains? ids3 "AUTO-SNAPSHOT-ENCODE-SLOW-NS1")))
           ;; Immediate repeat within rate-limit window -> all deduped with counted :diagnose
           (let [{:keys [snapshot]} (tracker/fold-actor-logs [{:schema "bitecho/tracker-actor-log-v1"
                                                               :actor :axiom
@@ -291,9 +291,9 @@
           p1 (tracker/evaluate-telemetry-alerts [crit-snap] {:items []} {:now-ms 1000 :actor :axiom})
           p2 (tracker/evaluate-telemetry-alerts [crit-snap] {:items []} {:now-ms 2000 :actor :axiom :ab-streak (:next-ab-streak p1)})
           p3 (tracker/evaluate-telemetry-alerts [crit-snap] {:items []} {:now-ms 3000 :actor :axiom :ab-streak (:next-ab-streak p2)})]
-      (is (empty? (:events p1)))
-      (is (empty? (:events p2)))
-      (is (= ["AUTO-AB-LEAK-NS2"] (mapv :item-id (:events p3))))
+      (is (and (empty? (:events p1))
+               (empty? (:events p2))
+               (= ["AUTO-AB-LEAK-NS2"] (mapv :item-id (:events p3)))))
       (is (= :p1 (get-in (first (:events p3)) [:fields :priority]))))))
 
 ;; =============================================================================
@@ -302,11 +302,11 @@
 
 (deftest canonical-steward-snapshot-and-markdown-l4-l6-test
   (testing "canonical paths pin strictly to plans/tracker.{edn,md} (never nested plans/tracker/tracker.*)"
-    (is (= "plans/tracker.edn" tracker/canonical-snapshot-edn-path))
-    (is (= "plans/tracker.md" tracker/canonical-snapshot-md-path))
-    (is (= #{"axiom" "lumen" "nexus" "prism" "vector"} (set (keys tracker/canonical-actor-paths))))
-    (is (= "plans/tracker/actors/prism.edn" (get tracker/canonical-actor-paths "prism")))
-    (is (= #{"prism"} tracker/optional-actor-paths))
+    (is (and (= "plans/tracker.edn" tracker/canonical-snapshot-edn-path)
+             (= "plans/tracker.md" tracker/canonical-snapshot-md-path)
+             (= #{"axiom" "lumen" "nexus" "prism" "vector"} (set (keys tracker/canonical-actor-paths)))
+             (= "plans/tracker/actors/prism.edn" (get tracker/canonical-actor-paths "prism"))
+             (= #{"prism"} tracker/optional-actor-paths)))
     (is (not (str/includes? tracker/canonical-snapshot-edn-path "plans/tracker/tracker"))))
 
   (testing "L4: build-steward-snapshot & render-markdown include full counts, gates, evidence, and All Items table"
@@ -323,25 +323,25 @@
           built (tracker/build-steward-snapshot logs {:nexus "cid-n" :vector "cid-v"} {:steward :axiom :now-ms 99999})
           snap (:snapshot built)
           md (:markdown built)]
-      (is (= "bitecho/tracker-v1" (:schema snap)))
-      (is (= :axiom (:steward snap)))
-      (is (= {:nexus "cid-n" :vector "cid-v"} (:actor-log-cids snap)))
-      (is (= ["BIP-041"] (get-in snap [:next-queue :actionable])))
-      (is (true? (get-in built [:open-bips-result :ok?])))
-      (is (str/includes? md "## All Items"))
-      (is (str/includes? md "f4-doc"))
-      (is (str/includes? md "By kind:"))
+      (is (and (= "bitecho/tracker-v1" (:schema snap))
+               (= :axiom (:steward snap))
+               (= {:nexus "cid-n" :vector "cid-v"} (:actor-log-cids snap))
+               (= ["BIP-041"] (get-in snap [:next-queue :actionable]))
+               (true? (get-in built [:open-bips-result :ok?]))
+               (str/includes? md "## All Items")
+               (str/includes? md "f4-doc")
+               (str/includes? md "By kind:")))
       (is (str/includes? md "MEALY-BIP-002"))))
 
   (testing "L6: open-bips-result failure branch preserves :diagnose and render-markdown surfaces failure loudly"
     (let [bad-res (tracker/open-bips-result {:items []} {:query-override []})
           md-fail (tracker/render-markdown {:items [] :counts {:by-state {} :by-kind {}}}
                                            {:open-bips-result bad-res})]
-      (is (false? (:ok? bad-res)))
-      (is (empty? (:results bad-res)))
-      (is (= 1 (count (:diagnostics bad-res))))
-      (is (= :invalid-tracker-query (:reason (first (:diagnostics bad-res)))))
-      (is (str/includes? md-fail "Datalog query failed"))
+      (is (and (false? (:ok? bad-res))
+               (empty? (:results bad-res))
+               (= 1 (count (:diagnostics bad-res)))
+               (= :invalid-tracker-query (:reason (first (:diagnostics bad-res))))
+               (str/includes? md-fail "Datalog query failed")))
       (is (not (str/includes? md-fail "## Open BIPs\n\n_None._"))))))
 
 (defspec ^{:doc "L5 generative: Poll 0 with unseeded watcher-state NEVER fires cumulative counter alerts, seeds baseline + emits :telemetry-baseline-seeded"}
@@ -373,13 +373,13 @@
      (testing "L1 + Rule 6: bitecho.shell.tracker-fold and scripts/tracker-fold.sh wire bitecho.index.tracker pinned to canonical paths"
        (let [shell-src (slurp "src/bitecho/shell/tracker_fold.clj")
              script-src (slurp "scripts/tracker-fold.sh")]
-         (is (str/includes? shell-src "bitecho.index.tracker"))
-         (is (str/includes? shell-src "tracker/build-steward-snapshot"))
-         (is (str/includes? shell-src "tracker/canonical-snapshot-edn-path"))
-         (is (str/includes? shell-src "tracker/canonical-snapshot-md-path"))
-         (is (not (str/includes? shell-src "plans/tracker/tracker.")))
-         (is (str/includes? shell-src "\"--relay-url\""))
-         (is (str/includes? script-src "set -euo pipefail"))
+         (is (and (str/includes? shell-src "bitecho.index.tracker")
+                  (str/includes? shell-src "tracker/build-steward-snapshot")
+                  (str/includes? shell-src "tracker/canonical-snapshot-edn-path")
+                  (str/includes? shell-src "tracker/canonical-snapshot-md-path")
+                  (not (str/includes? shell-src "plans/tracker/tracker."))
+                  (str/includes? shell-src "\"--relay-url\"")
+                  (str/includes? script-src "set -euo pipefail")))
          (is (str/includes? script-src "bitecho.shell.tracker-fold"))))))
 
 (deftest priority-p3-and-sweep-counter-r2-test
@@ -422,10 +422,10 @@
           built (tracker/build-steward-snapshot logs {:lumen "cid-l"} {:steward :axiom :now-ms 1000})
           sc (get-in built [:snapshot :sweep-counter])
           md (:markdown built)]
-      (is (= 43 (:feature-commits sc)))
-      (is (= 166 (:total-commits sc)))
-      (is (= 50 (:threshold sc)))
-      (is (= "9dbc7ff986e74fb8bc112149bc33f39d56fdb4511ed6318d5ce09195c81886f6" (:baseline-ledger-cid sc)))
+      (is (and (= 43 (:feature-commits sc))
+               (= 166 (:total-commits sc))
+               (= 50 (:threshold sc))
+               (= "9dbc7ff986e74fb8bc112149bc33f39d56fdb4511ed6318d5ce09195c81886f6" (:baseline-ledger-cid sc))))
       (is (str/includes? md "## Sweep counter (BIP-037, threshold 50 feature commits): **43/50** feature commits (166 total) across 7 repos")))))
 
 (deftest fold-parity-states-and-partial-upsert-test
@@ -447,11 +447,11 @@
                            :fields {:priority :p0}}]}]
           {:keys [snapshot diagnostics]} (tracker/fold-actor-logs logs)
           by-id (into {} (map (juxt :item-id identity)) (:items snapshot))]
-      (is (empty? diagnostics))
-      (is (= 6 (count by-id)))
-      (is (= :open (:state (by-id "F"))))
-      (is (= :open (:state (by-id "A"))))
-      (is (= :p0 (:priority (by-id "A"))))
+      (is (and (empty? diagnostics)
+               (= 6 (count by-id))
+               (= :open (:state (by-id "F")))
+               (= :open (:state (by-id "A")))
+               (= :p0 (:priority (by-id "A")))))
       (is (every? #(tracker/open-state? (:state %)) (vals by-id))))))
 
 (deftest unknown-state-kept-as-open-test
@@ -483,18 +483,18 @@
           {:keys [snapshot diagnostics]} (tracker/fold-actor-logs logs)
           by-id (into {} (map (juxt :item-id identity)) (:items snapshot))
           md (tracker/render-markdown snapshot)]
-      (is (empty? diagnostics))
-      (is (= #{:simon} (:waiting-on (by-id "GO-ITEM"))))
-      (is (= #{:vector :lumen} (:waiting-on (by-id "NEXT-ITEM"))))
-      (is (= 1000 (get-in (by-id "GO-ITEM") [:stage-ts :opened])))
+      (is (and (empty? diagnostics)
+               (= #{:simon} (:waiting-on (by-id "GO-ITEM")))
+               (= #{:vector :lumen} (:waiting-on (by-id "NEXT-ITEM")))
+               (= 1000 (get-in (by-id "GO-ITEM") [:stage-ts :opened]))))
       (is (= 9000 (get-in (by-id "GO-ITEM") [:stage-ts :go-granted]))
           "partial :stage-ts merges per-stage, does not clobber earlier stages")
-      (is (str/includes? md "## Waiting on Simon"))
-      (is (str/includes? md "GO-ITEM"))
-      (is (str/includes? md "## Top Priority Next"))
-      (is (str/includes? md "## Loop latency"))
-      (is (str/includes? md "go-requested → go-granted"))
-      (is (= ["GO-ITEM"] (mapv :item-id (tracker/waiting-on-simon snapshot))))
+      (is (and (str/includes? md "## Waiting on Simon")
+               (str/includes? md "GO-ITEM")
+               (str/includes? md "## Top Priority Next")
+               (str/includes? md "## Loop latency")
+               (str/includes? md "go-requested → go-granted")
+               (= ["GO-ITEM"] (mapv :item-id (tracker/waiting-on-simon snapshot)))))
       (is (seq (tracker/loop-latency-summary snapshot))))))
 
 (deftest silent-drop-open-maps-and-kind-vocabulary-test
@@ -520,11 +520,11 @@
                [?e :tracker/group ?group] [?e :tracker/parent-bip ?parent]
                [?e :tracker/ech-cost-total ?total]])]
       (is (= :bug (:kind bug)) "unknown kind not coerced to :gap")
-      (is (= :defect (:kind (by-id "LEGACY"))))
-      (is (= [:unknown-tracker-kind :unknown-tracker-kind] (mapv :reason diagnostics)))
-      (is (every? #(= :warning (:severity %)) diagnostics))
-      (is (= :g10 (:group bug)))
-      (is (= "GENERALIZED-BOUNTY-PRIMITIVE" (:parent-bip bug)))
+      (is (and (= :defect (:kind (by-id "LEGACY")))
+               (= [:unknown-tracker-kind :unknown-tracker-kind] (mapv :reason diagnostics))
+               (every? #(= :warning (:severity %)) diagnostics)
+               (= :g10 (:group bug))
+               (= "GENERALIZED-BOUNTY-PRIMITIVE" (:parent-bip bug))))
       (is (= {:burn-ech 100 :total-ech 250 :bounty-ech 150 :trace-cids ["cid-a"]}
              (:ech-cost bug)) "partial ech-cost merges, does not clobber")
       (is (= {:nested [1 2]} (:future-field bug)) "unknown future fields preserved")

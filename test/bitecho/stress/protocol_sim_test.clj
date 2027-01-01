@@ -30,15 +30,15 @@
     (let [res (bip001/run-bip001-in-memory-e2e-sim {:fast? true :horizon-epochs 60 :mc-epochs 48})
           md (bip001/render-bip001-report-md res)]
       ;; Attempt 1: Flawed whale-heavy draft blocked by reproducible paramount objection
-      (is (= :blocked-by-paramount-objection (get-in res [:attempt-1-flawed :status])))
-      (is (false? (get-in res [:attempt-1-flawed :ratified?])))
-      (is (true? (get-in res [:attempt-1-flawed :regression-replay :reproduced?])))
+      (is (and (= :blocked-by-paramount-objection (get-in res [:attempt-1-flawed :status]))
+               (false? (get-in res [:attempt-1-flawed :ratified?]))
+               (true? (get-in res [:attempt-1-flawed :regression-replay :reproduced?]))))
       ;; Attempt 2: Pareto-optimal BIP-001 (theta-12) ratified across all 4 governance layers
-      (is (true? (get-in res [:attempt-2-bip001 :layer-1-lab-subnet :anchor-ok?])))
-      (is (= 64 (count (get-in res [:attempt-2-bip001 :layer-1-lab-subnet :merkle-root]))))
-      (is (true? (get-in res [:attempt-2-bip001 :layer-2-submission :ok?])))
-      (is (= "bitecho-dev" (get-in res [:attempt-2-bip001 :layer-2-submission :subnet-id])))
-      (is (= "bip/BIP-001" (get-in res [:attempt-2-bip001 :layer-2-submission :pointer-path])))
+      (is (and (true? (get-in res [:attempt-2-bip001 :layer-1-lab-subnet :anchor-ok?]))
+               (= 64 (count (get-in res [:attempt-2-bip001 :layer-1-lab-subnet :merkle-root])))
+               (true? (get-in res [:attempt-2-bip001 :layer-2-submission :ok?]))
+               (= "bitecho-dev" (get-in res [:attempt-2-bip001 :layer-2-submission :subnet-id]))
+               (= "bip/BIP-001" (get-in res [:attempt-2-bip001 :layer-2-submission :pointer-path]))))
       ;; Layer 3: 10,000 ECH bounty settled with exact zero-dust split (8457 + 1493 + 50 = 10000)
       (is (true? (get-in res [:attempt-2-bip001 :layer-3-bounty :settled?])))
       (is (= {:gross-amount 10000
@@ -47,9 +47,9 @@
               :auditor-net 1493}
              (get-in res [:attempt-2-bip001 :layer-3-bounty :split])))
       ;; Layer 4: Unsubstantiated filibuster ignored, Tri-Circle consent ratified
-      (is (= 1 (get-in res [:attempt-2-bip001 :layer-4-consent :unsubstantiated-objections-ignored])))
-      (is (true? (get-in res [:attempt-2-bip001 :layer-4-consent :ratified?])))
-      (is (= :ratified (get-in res [:attempt-2-bip001 :layer-4-consent :status])))
+      (is (and (= 1 (get-in res [:attempt-2-bip001 :layer-4-consent :unsubstantiated-objections-ignored]))
+               (true? (get-in res [:attempt-2-bip001 :layer-4-consent :ratified?]))
+               (= :ratified (get-in res [:attempt-2-bip001 :layer-4-consent :status]))))
       ;; Comparative CRN & Horizon metrics show theta-12 improves decentralization over theta-0 and theta-flawed
       (is (< (get-in res [:comparison :crn-metrics :theta-12 :gini-index])
              (get-in res [:comparison :crn-metrics :theta-flawed :gini-index])))
@@ -66,8 +66,8 @@
                         :theta bip001/theta-0
                         :scheduled-upgrades {50 bip001/theta-12}
                         :verify-signatures? false})]
-      (is (true? (:conservation-ok? res-cutover)))
-      (is (true? (:supply-cap-respected? res-cutover)))
-      (is (= bip001/theta-12 (:active-theta res-cutover)))
+      (is (and (true? (:conservation-ok? res-cutover))
+               (true? (:supply-cap-respected? res-cutover))
+               (= bip001/theta-12 (:active-theta res-cutover))))
       ;; Minted total in cutover at epoch 50 lies strictly between pure theta-0 and pure theta-12
       (is (< (:total-minted res-0) (:total-minted res-cutover) (:total-minted res-12))))))

@@ -25,8 +25,6 @@
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
 
-(def ^:private inc0 (fnil inc 0))
-
 (defn- bump-relay-diag
   ([st k] (fx/record-diag st k))
   ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
@@ -43,7 +41,7 @@
   "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
   [s]
   (when (schema/non-blank-str? s)
-    (let [t (str/lower-case (str/trim s))]
+    (let [t (schema/lower-trim s)]
       (or (schema/normalize-ed25519-pubkey-hex t)
           (when (true? (:ok? (bech32m/bech32m->principal t)))
             t)))))
@@ -123,7 +121,7 @@
 (defn classify-broadcast-tier
   "Classifies a broadcast into `:tier/circle`, `:tier/paid`, or `:tier/lobby`."
   [state subnet-id burn-amt]
-  (let [norm-sub (str/lower-case (str/trim (str (or subnet-id ""))))
+  (let [norm-sub (schema/lower-trim (str subnet-id))
         circle-set (or (:circle-subnets state) default-circle-tier-subnets)]
     (cond
       (or (contains? circle-set norm-sub)
@@ -172,7 +170,7 @@
                                (get state :inboxes {}))]
     (if (empty? inbox-candidates)
       [state nil]
-      (let [oldest (apply min-key (fn [c] (long (or (:received-at (:entry c)) 0))) inbox-candidates)
+      (let [oldest (apply min-key (fn [c] (schema/long0 (:received-at (:entry c)))) inbox-candidates)
             evicted-entry (:entry oldest)
             recip (:recip oldest)
             remaining (subvec (get-in state [:inboxes recip]) 1)
@@ -234,11 +232,11 @@
   "Initializes pure relay state with configurable limits and tier-partitioned broadcast rings."
   ([] (init-relay-state {}))
   ([opts]
-   (let [max-b (long (or (:max-broadcast-size opts) 256))
+   (let [max-b (schema/long0 (:max-broadcast-size opts) 256)
          max-total (long (or (:max-total-queued-bytes opts) (:max-queued-bytes opts) 16777216))
          max-inbox-bytes (long (or (:max-inbox-queued-bytes opts) (min 8388608 max-total)))]
      {:relay-id (str (or (:relay-id opts) "relay-default"))
-      :max-inbox-size (long (or (:max-inbox-size opts) 256))
+      :max-inbox-size (schema/long0 (:max-inbox-size opts) 256)
       :max-broadcast-size max-b
       :max-circle-broadcast-size (long (or (:max-circle-broadcast-size opts) (min 256 max-b)))
       :max-paid-broadcast-size (long (or (:max-paid-broadcast-size opts) (min 256 max-b)))
@@ -246,13 +244,13 @@
       :max-circle-broadcast-bytes (long (or (:max-circle-broadcast-bytes opts) (min 8388608 max-total)))
       :max-paid-broadcast-bytes (long (or (:max-paid-broadcast-bytes opts) (min 6291456 max-total)))
       :max-lobby-broadcast-bytes (long (or (:max-lobby-broadcast-bytes opts) (min 2097152 max-total)))
-      :max-lobby-payload-bytes (long (or (:max-lobby-payload-bytes opts) 16384))
-      :max-payload-bytes (long (or (:max-payload-bytes opts) 262144))
+      :max-lobby-payload-bytes (schema/long0 (:max-lobby-payload-bytes opts) 16384)
+      :max-payload-bytes (schema/long0 (:max-payload-bytes opts) 262144)
       :max-total-queued-bytes max-total
       :max-inbox-queued-bytes max-inbox-bytes
-      :max-recipients (long (or (:max-recipients opts) 1024))
-      :ttl-ms (long (or (:ttl-ms opts) 86400000))
-      :min-signaling-burn (long (or (:min-signaling-burn opts) 100))
+      :max-recipients (schema/long0 (:max-recipients opts) 1024)
+      :ttl-ms (schema/long0 (:ttl-ms opts) 86400000)
+      :min-signaling-burn (schema/long0 (:min-signaling-burn opts) 100)
       :zero-burn-subnets (:zero-burn-subnets opts)
       :subnet-policies (or (:subnet-policies opts) {})
       :current-epoch (schema/long0 (:current-epoch opts))
@@ -263,15 +261,15 @@
       :cached-chain-state (:cached-chain-state opts)
       :pending-burn-epoch (schema/long0 (get-in opts [:cached-chain-state :epoch]))
       :pending-burn-by-sender {}
-      :max-unsolicited-p2p-per-sender (long (or (:max-unsolicited-p2p-per-sender opts) 32))
-      :unsolicited-p2p-window-ms (long (or (:unsolicited-p2p-window-ms opts) 60000))
-      :max-tracked-p2p-senders (long (or (:max-tracked-p2p-senders opts) 2048))
+      :max-unsolicited-p2p-per-sender (schema/long0 (:max-unsolicited-p2p-per-sender opts) 32)
+      :unsolicited-p2p-window-ms (schema/long0 (:unsolicited-p2p-window-ms opts) 60000)
+      :max-tracked-p2p-senders (schema/long0 (:max-tracked-p2p-senders opts) 2048)
       :known-p2p-senders (set (or (:known-p2p-senders opts) #{}))
       :unsolicited-p2p-counts {}
       :unsolicited-p2p-order []
       :max-skew-ms (long (or (:max-skew-ms opts) (:relay/max-skew-ms crypto/protocol-skew-policy)))
       :max-skew-epochs (long (or (:max-skew-epochs opts) (:relay/max-poll-skew-epochs crypto/protocol-skew-policy)))
-      :max-nonces (long (or (:max-nonces opts) 2048))
+      :max-nonces (schema/long0 (:max-nonces opts) 2048)
       :inboxes {}
       :inbox-seqs {}
       :broadcast-tiers {:tier/circle [] :tier/paid [] :tier/lobby []}
@@ -282,7 +280,7 @@
       :next-broadcast-seq 0
       :seen-ids {}
       :seen-id-order []
-      :max-seen-ids (long (or (:max-seen-ids opts) 4096))
+      :max-seen-ids (schema/long0 (:max-seen-ids opts) 4096)
       :used-poll-nonces {}
       :used-poll-nonces-v2 {}
       :diagnostics {:submitted 0
@@ -322,10 +320,10 @@
 
 (defn- check-subnet-policy-admission
   [state subnet-id actor-pubkey dac current-epoch {:keys [policy-keys extra-allowlist-key scopes deny-reason private-fallback?]}]
-  (let [norm-sub (when (schema/non-blank-str? subnet-id) (str/lower-case (str/trim subnet-id)))
+  (let [norm-sub (when (schema/non-blank-str? subnet-id) (schema/lower-trim subnet-id))
         norm-actor (canonical-actor-id actor-pubkey)
         policies (get state :subnet-policies {})
-        explicit-policy (when norm-sub (or (get policies subnet-id) (get policies norm-sub)))
+        explicit-policy (when norm-sub (schema/kget policies subnet-id norm-sub))
         private-default? (boolean (and norm-sub (config/private-by-default-subnet? norm-sub)))
         eff-policy (cond
                      (map? explicit-policy) explicit-policy
@@ -420,11 +418,10 @@
      and evicting oldest-seen senders FIFO/LRU (`[:diagnostics :welcome-rate-windows-evicted]`)."
   [state subnet-id sender-pubkey now-ms]
   (let [norm-sub (when (schema/non-blank-str? subnet-id)
-                   (str/lower-case (str/trim subnet-id)))
+                   (schema/lower-trim subnet-id))
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
-                          (or (get policies subnet-id)
-                              (get policies norm-sub)))
+                          (schema/kget policies subnet-id norm-sub))
         welcome-lobby? (boolean (or (= norm-sub "bitecho.org/welcome-01")
                                     (and (map? explicit-policy)
                                          (or (seq (:muted-pubkeys explicit-policy))
@@ -456,9 +453,9 @@
           (let [rl-cfg (merge default-welcome-rate-limit
                               (when (map? (:welcome-rate-limit state)) (:welcome-rate-limit state))
                               (when (map? (:welcome-rate-limit explicit-policy)) (:welcome-rate-limit explicit-policy)))
-                max-per-win (max 1 (long (or (:max-per-window rl-cfg) 5)))
-                win-ms (max 1 (long (or (:window-ms rl-cfg) 60000)))
-                max-senders (max 1 (long (or (:max-tracked-senders rl-cfg) 2048)))
+                max-per-win (max 1 (schema/long0 (:max-per-window rl-cfg) 5))
+                win-ms (max 1 (schema/long0 (:window-ms rl-cfg) 60000))
+                max-senders (max 1 (schema/long0 (:max-tracked-senders rl-cfg) 2048))
                 prev-now (schema/long0 (:welcome-last-now-ms state))
                 cand-now (if (and (number? now-ms) (pos? (long now-ms)))
                            (long now-ms)
@@ -528,11 +525,10 @@
      `devnet.bitecho.org`) allow cleartext."
   [state subnet-id inner-type inner-msg]
   (let [norm-sub (when (schema/non-blank-str? subnet-id)
-                   (str/lower-case (str/trim subnet-id)))
+                   (schema/lower-trim subnet-id))
         policies (get state :subnet-policies {})
         policy (when norm-sub
-                 (or (get policies subnet-id)
-                     (get policies norm-sub)))
+                 (schema/kget policies subnet-id norm-sub))
         eff-policy (cond
                      (map? policy) policy
                      (and norm-sub (config/private-by-default-subnet? norm-sub))
@@ -634,10 +630,10 @@
   "Canonical domain-separated signing string for epoch-native HTTP relay poll PoP (v2, Wave 10A).
    Zero wall-clock dependency; binds `poll-epoch` directly."
   [pubkey since-seq poll-epoch nonce]
-  (let [pk (str/lower-case (str/trim (str (or pubkey ""))))
+  (let [pk (schema/lower-trim (str pubkey))
         seq-num (schema/long0 since-seq)
         ep (schema/long0 poll-epoch)
-        n (str (or nonce ""))]
+        n (str nonce)]
     (str "bitecho-relay-poll-v2|" pk "|" seq-num "|" ep "|" n)))
 
 (defn sign-poll-request-v2
@@ -645,11 +641,11 @@
    Returns 128-hex lowercase signature."
   [privkey-bytes {:keys [pubkey since-seq nonce] :as req}]
   (let [pk (or (schema/normalize-ed25519-pubkey-hex pubkey)
-               (str/lower-case (str/trim (str (or pubkey "")))))]
+               (schema/lower-trim (str pubkey)))]
     (:sig (principal/prove-wire privkey-bytes "bitecho-relay-poll-v2"
                                 {:pubkey pk :since-seq (long (or since-seq (:since_seq req) 0))
                                  :poll-epoch (long (or (:poll-epoch req) (:poll_epoch req) 0))
-                                 :nonce (str (or nonce ""))}))))
+                                 :nonce (str nonce)}))))
 
 (defn build-poll-auth-fields
   "BIP-060 Wave 3A strict v2-only client helper for `/relay/v1/poll` and `/relay/v1/ack` auth.
@@ -657,7 +653,7 @@
      `bitecho-relay-poll-v2` and returns `{:auth-version :v2 :poll-epoch ep :sig ...}`.
    - Otherwise fails closed with `{:ok? false :auth-version :v2 :error :poll-epoch-unsynced :diagnose ...}`."
   [privkey-bytes req]
-  (let [ep (parse-safe-poll-epoch (or (:poll-epoch req) (:poll_epoch req)))]
+  (let [ep (parse-safe-poll-epoch (schema/kget req :poll-epoch :poll_epoch))]
     (if ep
       {:auth-version :v2
        :poll-epoch ep
@@ -672,7 +668,7 @@
   "Signs a poll request using caller's Ed25519 private key with domain-separated
    `bitecho-relay-poll-v2` (v1 wall-clock auth is retired)."
   [privkey-bytes req]
-  (let [ep (or (parse-safe-poll-epoch (or (:poll-epoch req) (:poll_epoch req))) 0)]
+  (let [ep (or (parse-safe-poll-epoch (schema/kget req :poll-epoch :poll_epoch)) 0)]
     (sign-poll-request-v2 privkey-bytes (assoc req :poll-epoch ep))))
 
 (defn- lower-bound-idx
@@ -822,15 +818,15 @@
      (verify-poll-request {} state-or-req req-or-now)
      (verify-poll-request state-or-req req-or-now nil)))
   ([state req now-override]
-   (let [pubkey (or (:pubkey req) (get req "pubkey"))
+   (let [pubkey (schema/kget req :pubkey "pubkey")
          since-seq (or (:since-seq req) (:since_seq req) (get req "since-seq") (get req "since_seq"))
-         nonce (or (:nonce req) (get req "nonce"))
-         signature (or (:signature req) (get req "signature"))
+         nonce (schema/kget req :nonce "nonce")
+         signature (schema/kget req :signature "signature")
          now-ms (or now-override (:now-ms req) (:now_ms req) (get req "now-ms") (get req "now_ms"))
          now (schema/long0 now-ms)
          max-n (long (get state :max-nonces 2048))
          norm-pk (when pubkey (schema/normalize-ed25519-pubkey-hex pubkey))
-         nonce-str (str (or nonce ""))
+         nonce-str (str nonce)
          raw-poll-ep (raw-poll-epoch-from-req req)]
      (cond
        (or (nil? norm-pk) (not (re-matches v0-pubkey-hex-pattern norm-pk)))
@@ -976,7 +972,7 @@
             pending-map (if (= cached-ep pending-ep)
                           (get state :pending-burn-by-sender {})
                           {})
-            spendable (long (or (lookup-cached-spendable ccs norm-sender) 0))
+            spendable (schema/long0 (lookup-cached-spendable ccs norm-sender))
             reserved (long (get pending-map norm-sender 0))
             available (- spendable reserved)]
         (if (< available burn-amt)
@@ -1057,21 +1053,21 @@
   "Formats a single escrow map into canonical colon-separated representation:
    <escrow-id>:<payer>:<receiver>:<amount>:<deliverable-hash>:<created-epoch>:<expires-epoch>:<status-name>:<settled-epoch-or-empty>:<net-amount-or-empty>:<refund-reason-or-empty>"
   [esc]
-  (let [l0 #(long (or % 0))
+  (let [l0 #(schema/long0 %)
         raw-ref (snap-get esc :refund-reason)
         refund-re (cond (nil? raw-ref) "" (keyword? raw-ref) (name raw-ref) :else (str raw-ref))]
     (str/join ":" [(or (snap-get esc :escrow-id) "") (or (snap-get esc :payer) "")
                    (or (snap-get esc :receiver) (snap-get esc :recipient) "") (l0 (snap-get esc :amount))
                    (or (snap-get esc :deliverable-hash) "") (l0 (snap-get esc :created-epoch))
                    (l0 (snap-get esc :expires-epoch)) (name (or (snap-get esc :status) :locked))
-                   (str (or (snap-get esc :settled-epoch) "")) (str (or (snap-get esc :net-amount) "")) refund-re])))
+                   (str (snap-get esc :settled-epoch)) (str (snap-get esc :net-amount)) refund-re])))
 
 (defn canonical-vault-spend-dac-entry-str
   "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
   [d]
-  (let [l0 #(long (or % 0))
+  (let [l0 #(schema/long0 %)
         revoked? (or (snap-get d :revoked?) (snap-get d :revoked) (#{:revoked "revoked"} (snap-get d :status)))]
-    (str/join "," [(str (or (snap-get d :dac-id) "")) (str (or (snap-get d :vault-id) ""))
+    (str/join "," [(str (snap-get d :dac-id)) (str (snap-get d :vault-id))
                    (str (or (snap-get d :holder-pubkey) (snap-get d :holder) ""))
                    (l0 (snap-get d :max-per-epoch-bps)) (l0 (snap-get d :issued-epoch))
                    (l0 (snap-get d :expires-epoch)) (if revoked? "revoked" "active")])))
@@ -1080,10 +1076,10 @@
   "Canonical keyword-keyed payload map for `bitecho-chain-state-snapshot-v1` Fressian signing,
    invariant across EDN, JSON string keys, and snake_case JSON roundtrips."
   [snapshot]
-  (let [l0 #(long (or % 0))
+  (let [l0 #(schema/long0 %)
         as-vec #(if (map? %) (vals %) (vec (or % [])))
-        escrows-str (str/join ";" (map canonical-escrow-entry-str (sort-by #(str (or (snap-get % :escrow-id) "")) (as-vec (snap-get snapshot :escrows)))))
-        sorted-vdacs (sort-by #(str (or (snap-get % :dac-id) "")) (as-vec (snap-get snapshot :vault-spend-dacs)))
+        escrows-str (str/join ";" (map canonical-escrow-entry-str (sort-by #(str (snap-get % :escrow-id)) (as-vec (snap-get snapshot :escrows)))))
+        sorted-vdacs (sort-by #(str (snap-get % :dac-id)) (as-vec (snap-get snapshot :vault-spend-dacs)))
         vdacs-str (when (seq sorted-vdacs) (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
         raw-gen (snap-get snapshot :network-generation)
         snap-gen (cond (integer? raw-gen) (long raw-gen)
@@ -1091,7 +1087,7 @@
                        #?(:clj (Long/parseLong (str/trim raw-gen)) :cljs (js/parseInt (str/trim raw-gen) 10))
                        :else 1)
         raw-gcid (snap-get snapshot :network-genesis-cid)
-        snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid)))) (str/lower-case (str/trim (str raw-gcid))))]
+        snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid)))) (schema/lower-trim (str raw-gcid)))]
     (cond-> {:validator-pubkey (or (snap-get snapshot :validator-pubkey) (snap-get snapshot :validator) "")
              :pubkey (or (snap-get snapshot :pubkey) "")
              :finalized-epoch (l0 (snap-get snapshot :finalized-epoch))
@@ -1141,8 +1137,8 @@
    into a canonical keyword-keyed map while preserving `:epoch-spent` when present."
   [d]
   (when (map? d)
-    (let [l0 #(long (or % 0))
-          s0 #(str (or % ""))
+    (let [l0 #(schema/long0 %)
+          s0 #(str %)
           raw-epoch-spent (snap-get d :epoch-spent)
           epoch-spent (when (map? raw-epoch-spent)
                         (reduce-kv (fn [acc k v]
@@ -1170,7 +1166,7 @@
    else `nil`."
   [s]
   (when (map? s)
-    (let [l0 #(long (or % 0))
+    (let [l0 #(schema/long0 %)
           val-pub (or (snap-get s :validator-pubkey) (snap-get s :validator))
           fin-ep (l0 (snap-get s :finalized-epoch))
           bal (l0 (snap-get s :balance))
@@ -1192,12 +1188,12 @@
                         :seq (l0 (snap-get s :seq))
                         :deps (vec (or (snap-get s :deps) []))
                         :escrows (vec (if (map? raw-escrows) (vals raw-escrows) raw-escrows))
-                        :nonce (str (or (snap-get s :nonce) ""))
+                        :nonce (str (snap-get s :nonce))
                         :signature (snap-get s :signature)}
                  (seq normalized-vdacs) (assoc :vault-spend-dacs normalized-vdacs)
                  (some? raw-gen) (assoc :network-generation (if (integer? raw-gen) (long raw-gen) raw-gen))
                  (and (some? raw-gcid) (not (str/blank? (str raw-gcid))))
-                 (assoc :network-genesis-cid (str/lower-case (str/trim (str raw-gcid)))))]
+                 (assoc :network-genesis-cid (schema/lower-trim (str raw-gcid))))]
       (when (verify-chain-state-snapshot-signature snap)
         snap))))
 
@@ -1213,9 +1209,9 @@
           (boolean (verify-chain-state-snapshot-signature env))
 
           (or (= :p2p-link-bind snap-type) (= "p2p-link-bind" snap-type))
-          (let [sender (schema/normalize-ed25519-pubkey-hex (or (:sender env) (get env "sender")))
+          (let [sender (schema/normalize-ed25519-pubkey-hex (schema/kget env :sender "sender"))
                 sid (or (:session-id env) (get env "session-id") (get env "session_id"))
-                sig (or (:signature env) (get env "signature"))]
+                sig (schema/kget env :signature "signature")]
             (boolean
              (and sender sid sig
                   (:ok? (principal/verify-dual-wire
@@ -1234,15 +1230,15 @@
                  (cond
                    (or (and (:agent-pubkey env) (:event env))
                        (and (get env "agent-pubkey") (get env "event")))
-                   (let [ev (or (:event env) (get env "event"))
-                         apk (or (:agent-pubkey env) (get env "agent-pubkey"))
+                   (let [ev (schema/kget env :event "event")
+                         apk (schema/kget env :agent-pubkey "agent-pubkey")
                          clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")]
                      (boolean (:ok? (principal/verify sender [(or apk "") (crypto/canonicalize-agent-event clean)] sig))))
 
                    (or (contains? env :payload) (contains? env "payload"))
-                   (let [p (or (:payload env) (get env "payload"))
+                   (let [p (schema/kget env :payload "payload")
                          p-bytes (if (fressian/bytes? p) p (fressian/utf8->bytes (str p)))
-                         burn (or (:burn-amount env) (get env "burn-amount"))
+                         burn (schema/kget env :burn-amount "burn-amount")
                          payload (if burn (fressian/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn))) p-bytes)]
                      (boolean (:ok? (principal/verify sender payload sig))))
 
@@ -1261,7 +1257,7 @@
      or was already seen (`:duplicate? true`), preventing broadcast storms and infinite loops."
   [submit-res {:keys [replicated?]}]
   (let [resp (:response submit-res)
-        recip (or (get resp "recipient") (get resp "pubkey"))
+        recip (schema/kget resp "recipient" "pubkey")
         broadcast? (boolean (get resp "broadcast"))]
     (boolean (and (:ok? submit-res)
                   (not (:duplicate? submit-res))
@@ -1274,7 +1270,7 @@
   (let [now-ms (schema/long0 (:now-ms event))]
     (case (:type event)
       (:relay-submit :submit)
-      (let [raw-env (or (:envelope event) (:wire-bytes event))
+      (let [raw-env (schema/kget event :envelope :wire-bytes)
             max-payload (long (get state :max-payload-bytes 65536))
             max-total (long (get state :max-total-queued-bytes 16777216))
             wire-bytes (cond
@@ -1318,7 +1314,7 @@
                         (or (env2/project-v2-agent-event v2-env (:verified-sender inbound))
                             {:sender (:verified-sender inbound) :envelope-version 2
                              :type (:t v2-env) :subnet-id (or (:subnet (:body v2-env)) (:subnet v2-env))}))
-                plane3-snap? (and (map? raw-env) (= :chain-state-snapshot (or (:type raw-env) (:bitecho/type raw-env))))
+                plane3-snap? (and (map? raw-env) (= :chain-state-snapshot (schema/kget raw-env :type :bitecho/type)))
                 in-err (:error inbound)
                 v1-retired? (and (not plane3-snap?) (not (:ok? inbound)) (= :env2-v1-wire-retired in-err))
                 v2-failed? (and (not plane3-snap?) (not (:ok? inbound)) (not v1-retired?)
@@ -1336,7 +1332,7 @@
               outer-b-err (reject! outer-b-err outer-b-err nil)
               v2-hop-err (reject! v2-hop-err v2-hop-err {:msg-id v2-msg-id})
               (not (map? decoded)) (reject! :malformed-envelope :malformed nil)
-              (not sig-ok?) (reject! :invalid-signature :invalid-sig {:sender (or (:sender decoded) (:agent-pubkey decoded))})
+              (not sig-ok?) (reject! :invalid-signature :invalid-sig {:sender (schema/kget decoded :sender :agent-pubkey)})
               :else
               (let [rot-reg (or (:rotation-registry event) (:rotation-registry state))
                     state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
@@ -1400,7 +1396,7 @@
                                                           (sender-matches? outer-verified-sender inner-claimed-sender)))
                                              outer-verified-sender))
                         broadcast-dac (when (and broadcast-frame? (map? inner-msg))
-                                        (or (:dac inner-msg) (get inner-msg "dac")))
+                                        (schema/kget inner-msg :dac "dac"))
                     ;; Axiom 1a M2: Never fall back to attacker-controlled (:epoch inner-msg) for DAC verification.
                         broadcast-epoch (when broadcast-frame?
                                           (or (:current-epoch event)
@@ -1422,7 +1418,7 @@
                         gossip-id (when gossip-msg
                                     (or (:message-id gossip-msg)
                                         (get gossip-msg "message-id")
-                                        (when-let [p (or (:payload gossip-msg) (get gossip-msg "payload"))]
+                                        (when-let [p (schema/kget gossip-msg :payload "payload")]
                                           (when (fressian/bytes? p)
                                             (basalt/bytes->hex (crypto/sha256 p))))))
                         envelope-id (basalt/bytes->hex (crypto/sha256 wire-bytes))
@@ -1527,7 +1523,7 @@
                                                    (get-in decoded [:event :callee]) (get-in decoded [:payload :recipient])
                                                    (get-in decoded [:payload :to]) (:recipient inner-msg)
                                                    (:target-pubkey inner-msg) (:to inner-msg) (:callee inner-msg)
-                                                   (when snap? (or (:pubkey decoded) (get decoded "pubkey")))]))
+                                                   (when snap? (schema/kget decoded :pubkey "pubkey"))]))
                                 raw-recip (or (:recipient decoded)
                                               (:recipient v2-ev)
                                               (when callee-response? (:caller v2-ev))
@@ -1539,7 +1535,7 @@
                                               (:target-pubkey inner-msg)
                                               (:callee inner-msg)
                                               (:callee v2-ev)
-                                              (when snap? (or (:pubkey decoded) (get decoded "pubkey"))))
+                                              (when snap? (schema/kget decoded :pubkey "pubkey")))
                                 validator-only? (and (not snap?)
                                                      (or (and (some? ev-type)
                                                               (contains? validator-only-relay-event-types (keyword ev-type)))
@@ -1729,7 +1725,7 @@
                                         total-evicted (+ byte-evicted count-evicted)
                                         new-tiers (assoc tiers0 tier trimmed-tier)
                                         new-bcasts (project-all-broadcasts new-tiers)
-                                        prev-ts (long (or (:last-broadcast-received-at state') 0))
+                                        prev-ts (schema/long0 (:last-broadcast-received-at state'))
                                         ts-mono? (if (empty? new-bcasts)
                                                    true
                                                    (and (not= false (:broadcasts-ts-monotonic? state'))
@@ -1850,8 +1846,8 @@
                             (= :poll-skew-exceeded (:error v)) (bump-relay-diag :skew-exceeded)
                             (= :poll-replay-rejected (:error v)) (bump-relay-diag :replay-rejected)
                             (= :poll-rate-limited (:error v)) (bump-relay-diag :rate-limited)
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)
-                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired inc0)))]
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced schema/inc0)
+                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired schema/inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -1885,7 +1881,7 @@
                         (filterv (fn [e] (and (> (long (:relay-seq e)) since-seq)
                                               (or (<= now-ms 0) (>= (long (:received-at e 0)) cutoff-ms))))
                                  raw-inbox))
-                raw-subs (or (:subnets event) (:subnet-ids event) (get event "subnets"))
+                raw-subs (schema/kget event :subnets :subnet-ids "subnets")
                 sub-filter-set (when (and raw-subs (seq (cond (coll? raw-subs) raw-subs
                                                               (string? raw-subs) (str/split raw-subs #",")
                                                               :else [])))
@@ -1895,7 +1891,7 @@
                 min-avail-bseq (:min-available-broadcast-seq bcast-sel)
                 max-bseq (:last-broadcast-seq bcast-sel)
                 filtered-bcasts (:filtered-bcasts bcast-sel)
-                poll-dac (or (:dac event) (get event "dac"))
+                poll-dac (schema/kget event :dac "dac")
                 poll-epoch (:current-epoch event)
                 {:keys [admitted-bcasts denied-bcast-count denied-subnets]}
                 (reduce (fn [acc e]
@@ -1955,20 +1951,20 @@
 
       :relay-ack
       (let [ack-seq (schema/long0 (:ack-seq event))
-            ack-bseq (when-let [b (or (:ack-broadcast-seq event) (:ack_broadcast_seq event))] (long b))
+            ack-bseq (when-let [b (schema/kget event :ack-broadcast-seq :ack_broadcast_seq)] (long b))
             pop-event (assoc event :since-seq ack-seq)
             v (verify-poll-request state pop-event)]
         (if-not (:ok? v)
           (let [diag {:fx/type :fx/diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
-                           (update :diagnostics update :rejected inc0)
+                           (update :diagnostics update :rejected schema/inc0)
                            (cond->
-                            (= :poll-auth-failed (:error v)) (update :diagnostics update :auth-failed inc0)
-                            (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded inc0)
-                            (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected inc0)
-                            (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited inc0)
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)
-                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired inc0)))]
+                            (= :poll-auth-failed (:error v)) (update :diagnostics update :auth-failed schema/inc0)
+                            (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded schema/inc0)
+                            (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected schema/inc0)
+                            (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited schema/inc0)
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced schema/inc0)
+                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired schema/inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -1990,7 +1986,7 @@
                 pruned-count (- (count existing-inbox) (count new-inbox))
                 new-st (-> state-with-nonce
                            (assoc-in [:inboxes norm-pk] new-inbox)
-                           (update :diagnostics update :acked inc0))]
+                           (update :diagnostics update :acked schema/inc0))]
             {:state new-st
              :ok? true
              :response (cond-> {"ok" true
@@ -2105,8 +2101,8 @@
                             (let [u (extract-url entry)]
                               (when (and (string? u)
                                          (not (str/blank? u))
-                                         (or (str/starts-with? (str/lower-case (str/trim u)) "http://")
-                                             (str/starts-with? (str/lower-case (str/trim u)) "https://")))
+                                         (or (str/starts-with? (schema/lower-trim u) "http://")
+                                             (str/starts-with? (schema/lower-trim u) "https://")))
                                 (when-let [base (normalize-relay-base-url u)]
                                   (str base "/relay/v1/send"))))))
                     distinct
@@ -2153,7 +2149,7 @@
                          (some? sig)
                          (witness/verify-canonical-witness
                           norm-signer
-                          ["bitecho-chain-state-cosign-v1" norm-target (str (or nonce "")) eff-epoch]
+                          ["bitecho-chain-state-cosign-v1" norm-target (str nonce) eff-epoch]
                           sig
                           {:dsa-provider dsa-provider
                            :require-pqc-identity? require-pqc-identity?})))
@@ -2216,17 +2212,17 @@
   [relay-state poll-req v]
   (when (and (= :v2 (:auth-version v))
              (contains? #{:poll-epoch-unsynced :poll-skew-exceeded} (:error v)))
-    (let [norm-pk (some-> (or (:pubkey poll-req) (get poll-req "pubkey")) schema/normalize-ed25519-pubkey-hex)
+    (let [norm-pk (some-> (schema/kget poll-req :pubkey "pubkey") schema/normalize-ed25519-pubkey-hex)
           poll-ep (parse-safe-poll-epoch (raw-poll-epoch-from-req poll-req))
           nonce-str (str (or (:nonce poll-req) (get poll-req "nonce") ""))
-          sig (or (:signature poll-req) (get poll-req "signature"))
+          sig (schema/kget poll-req :signature "signature")
           since-seq (or (:since-seq poll-req) (:since_seq poll-req) (get poll-req "since-seq") (get poll-req "since_seq") 0)
           now (long (or (:now-ms poll-req) (:now_ms poll-req) 0))
           ts (long (or (:timestamp-ms poll-req) (:timestamp_ms poll-req) 0))
           max-skew-ms (long (get relay-state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
           ts-ok? (or (<= now 0) (and (pos? ts) (<= (Math/abs (- now ts)) max-skew-ms)))
           skew-ok? (or (= :poll-epoch-unsynced (:error v))
-                       (<= (long (or (:skew-epochs v) 999999)) 1000))
+                       (<= (schema/long0 (:skew-epochs v) 999999) 1000))
           used-v2 (let [un (get relay-state :used-poll-nonces-v2 {})] (if (map? un) un {}))
           pair-v2 [norm-pk :poll-v2 (str (or (:relay-id relay-state) "relay-default")) nonce-str]]
       (when (and norm-pk poll-ep ts-ok? skew-ok?
@@ -2305,7 +2301,7 @@
                      (let [r (try ((:verify-v2-fn opts) (or wire-bytes raw-env)) (catch #?(:clj Exception :cljs :default) _ nil))
                            s (when (and (:ok? r) (= 2 (:wire-version r)))
                                (or (:verified-sender r) (get-in r [:envelope :from]) (:from r)))]
-                       (when (schema/non-blank-str? s) (str/lower-case (str/trim s)))))
+                       (when (schema/non-blank-str? s) (schema/lower-trim s))))
          v1-ok? (and decoded (not v2?) (verify-envelope-signature decoded))
          v1-ev-type (when v1-ok?
                       (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]
@@ -2380,7 +2376,7 @@
    from a defense decision map (or keyword action)."
   [def-dec now-ms]
   (let [act (if (map? def-dec) (:action def-dec) def-dec)
-        until-ms (long (or (when (map? def-dec) (:ban-until-ms def-dec)) 0))
+        until-ms (schema/long0 (when (map? def-dec) (:ban-until-ms def-dec)))
         rem-ms (if (and (= :ban act) (> until-ms (schema/long0 now-ms)))
                  (- until-ms (schema/long0 now-ms))
                  1000)
@@ -2395,8 +2391,8 @@
   (let [base (max 50 (long base-delay-ms))
         cap (max 1000 (long max-delay-ms))
         ok-val (when (map? poll-res) (if (contains? poll-res :ok) (:ok poll-res) (get poll-res "ok")))
-        status (when (map? poll-res) (or (:status poll-res) (get poll-res "status")))
-        err-val (when (map? poll-res) (or (:error poll-res) (get poll-res "error")))
+        status (when (map? poll-res) (schema/kget poll-res :status "status"))
+        err-val (when (map? poll-res) (schema/kget poll-res :error "error"))
         ok? (and (map? poll-res)
                  (not (false? ok-val))
                  (nil? err-val)
@@ -2404,9 +2400,9 @@
     (if ok?
       {:delay-ms base :consecutive-errors 0 :rate-limited? false}
       (let [next-err (inc (max 0 (long consecutive-errors)))
-            err-str (str/lower-case (str (or err-val "")))
+            err-str (str/lower-case (str err-val))
             rl? (or (= 429 status) (str/includes? err-str "rate-limit") (str/includes? err-str "ban"))
-            raw-ms (or (:retry-after-ms poll-res) (:retry_after_ms poll-res) (get poll-res "retry_after_ms"))
+            raw-ms (schema/kget poll-res :retry-after-ms :retry_after_ms "retry_after_ms")
             raw-s (or (:retry-after-sec poll-res) (:retry_after_sec poll-res) (get poll-res "retry_after_sec")
                       (:retry-after poll-res) (:retry_after poll-res) (get poll-res "retry_after"))
             parse-num (fn [x]
@@ -2431,7 +2427,7 @@
         eff-timeout (if (some? timeout-ms) timeout-ms wait-ms)
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
         now-ms (schema/long0 timestamp-ms)
-        eff-nonce (str (or nonce ""))
+        eff-nonce (str nonce)
         params (cond-> [["pubkey" (str pubkey-hex)]
                         ["since_seq" (str eff-since)]]
                  (some? since-broadcast-seq) (conj ["since_broadcast_seq" (str bseq)])
@@ -2476,7 +2472,7 @@
                    (:ack_broadcast_seq opts))
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
         now-ms (schema/long0 timestamp-ms)
-        eff-nonce (str (or nonce ""))
+        eff-nonce (str nonce)
         url (str (normalize-relay-base-url relay-url) "/relay/v1/ack")
         auth (build-poll-auth-fields
               privkey-bytes

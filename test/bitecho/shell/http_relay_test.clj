@@ -37,9 +37,9 @@
 
         (testing "chain-state endpoint returns root, epoch, min signaling burn, bootstrap info"
           (let [res (light-node/fetch-relay-chain-state! relay-url)]
-            (is (true? (get res "ok")))
-            (is (contains? res "snapshots"))
-            (is (= 100 (get res "min_signaling_burn")))
+            (is (and (true? (get res "ok"))
+                     (contains? res "snapshots")
+                     (= 100 (get res "min_signaling_burn"))))
             (is (= "bitecho.org" (get res "bootstrap")))))
 
         (testing "payload exceeding max-payload-bytes (>64KB) returns 413"
@@ -253,9 +253,9 @@
 
         (testing "connect-validators! returns :transport :http-relay when :relay-url is set"
           (let [conn-res (light-node/connect-validators! alice-id bootstrap {:relay-url relay-url})]
-            (is (true? (:ok? conn-res)))
-            (is (= :http-relay (:transport conn-res)))
-            (is (= :http-relay (:validator-id conn-res)))
+            (is (and (true? (:ok? conn-res))
+                     (= :http-relay (:transport conn-res))
+                     (= :http-relay (:validator-id conn-res))))
             (is (fn? (:send-fn conn-res)))))
 
         (testing "connect-validators! works identically with /relay/v1 suffix in URL"
@@ -272,10 +272,10 @@
                                                                (:pubkey-hex alice-id)
                                                                (:privkey-bytes alice-id)
                                                                {:relay-url relay-url})]
-            (is (false? (:ok? sync-res)))
-            (is (= "no-verified-relay-snapshots" (:error sync-res)))
-            (is (= 0 (:burn-floor @state-atom)))
-            (is (= 0 (:epoch @state-atom)))
+            (is (and (false? (:ok? sync-res))
+                     (= "no-verified-relay-snapshots" (:error sync-res))
+                     (= 0 (:burn-floor @state-atom))
+                     (= 0 (:epoch @state-atom))))
             (is (pos? (get-in @state-atom [:diagnostics :chain-state-sync-failed] 0)))))
 
         (testing "maybe-sync-account-state! verifies 2f+1 quorum with signed snapshots and works with /relay/v1 suffix"
@@ -307,9 +307,9 @@
                                                                (:pubkey-hex alice-id)
                                                                (:privkey-bytes alice-id)
                                                                {:relay-url (str relay-url "/relay/v1")})]
-            (is (true? (:ok? sync-res)))
-            (is (= 15 (:epoch @state-atom)))
-            (is (= 1000000000 (get-in @state-atom [:account :balance])))
+            (is (and (true? (:ok? sync-res))
+                     (= 15 (:epoch @state-atom))
+                     (= 1000000000 (get-in @state-atom [:account :balance]))))
             (is (= 1000000000 (get-in @state-atom [:account :spendable])))))
 
         (testing "run-one-shot! submits offer envelope via :relay-url (and /relay/v1 suffix) and succeeds"

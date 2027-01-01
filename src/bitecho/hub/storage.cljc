@@ -21,7 +21,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
-(defn- resolve-now-ms
+(defn resolve-now-ms
   "Pure timestamp extraction helper (0 wall-clock calls; callers inject `:now-ms` / `now_ms`)."
   [m]
   (if (map? m)
@@ -83,7 +83,7 @@
      `{:ok? true :pending-publish? true :publish-intent {...} :state state ...}` so the shell
      must confirm network publication via `commit-storage-put-outcome`."
   [state effective-map crypto-mode _sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
@@ -276,7 +276,7 @@
   (let [endpoints (->> (or (:endpoints outcome) (get outcome "endpoints") [])
                        (filter #(and (string? %) (not (str/blank? %))))
                        vec)
-        confirmed? (and (true? (or (:ok? outcome) (get outcome "ok")))
+        confirmed? (and (true? (schema/kget outcome :ok? "ok"))
                         (seq endpoints))
         {:keys [cid path subnet slot mode obsolete-cids plain-data
                 size-bytes burn blob pointer state-after-burn]} publish-intent
@@ -490,7 +490,7 @@
   [path explicit-mt]
   (let [mt (when (schema/non-blank-str? explicit-mt) (str/trim explicit-mt))
         lc-mt (when mt (str/lower-case (first (str/split mt #";"))))
-        lc-path (str/lower-case (str (or path "")))
+        lc-path (str/lower-case (str path))
         inferred (some (fn [[ext mime]] (when (str/ends-with? lc-path ext) mime)) ext->mime)
         inferred-base (when inferred (str/lower-case (first (str/split inferred #";"))))]
     (cond
@@ -506,12 +506,12 @@
    Batch 2 (#8): HTTP artifact uploads emit no consensus burn tx, so default burn is 0."
   [state effective-map _crypto-mode sub-id]
   (let [raw-burn (schema/kget-some effective-map "burn" :burn)
-        burn-amt (max 0 (long (or (when (some? raw-burn) (common/parse-long-safe raw-burn 0)) 0)))
+        burn-amt (max 0 (schema/long0 (when (some? raw-burn) (common/parse-long-safe raw-burn 0))))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
+            path (str/replace (str/trim (str (schema/kget effective-map "path" :path))) #"^/+" "")
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
@@ -527,7 +527,7 @@
                 media-type (infer-artifact-media-type path explicit-mt)
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
-                p0 #(long (or (common/parse-long-safe % 0) 0))
+                p0 #(schema/long0 (common/parse-long-safe % 0))
                 local-prev-seq (record/state-min-seq state subnet path)
                 remote-seq (p0 (schema/kget effective-map "min_remote_seq" :min-remote-seq))
                 prev-seq (max local-prev-seq remote-seq)
@@ -587,10 +587,10 @@
    were rejected with HTTP 401 or 403 (auth/ACL rejection, not a network/quorum outage)."
   [net-receipt]
   (let [auth-status? (fn [s] (contains? #{401 403} (common/parse-long-safe s nil)))
-        failures (or (:replica-errors net-receipt) (:failures net-receipt))]
+        failures (schema/kget net-receipt :replica-errors :failures)]
     (if (and (sequential? failures) (seq failures))
       (every? #(auth-status? (or (:status %) (get % "status"))) failures)
-      (auth-status? (or (:status net-receipt) (get net-receipt "status"))))))
+      (auth-status? (schema/kget net-receipt :status "status")))))
 
 (defn commit-artifact-put-outcome
   "BIP-026 S4.2 (B10) & MATRIX-V3-08 (#8): Phase 2 of 2-phase fail-closed `artifact-put`.
@@ -611,11 +611,11 @@
         ok? (and (true? (:ok? net-receipt)) (pos? (count confirmed)))]
     (if-not ok?
       (if (auth-rejected-artifact-upload? net-receipt)
-        (let [status-code (or (common/parse-long-safe (or (:status net-receipt) (get net-receipt "status")) nil)
+        (let [status-code (or (common/parse-long-safe (schema/kget net-receipt :status "status") nil)
                               (some #(common/parse-long-safe (or (:status %) (get % "status")) nil)
-                                    (or (:replica-errors net-receipt) (:failures net-receipt))))
-              path-str (str (or path ""))
-              detail-str (str (or (:detail net-receipt) ""))
+                                    (schema/kget net-receipt :replica-errors :failures)))
+              path-str (str path)
+              detail-str (str (:detail net-receipt))
               self-storage-path? (boolean
                                   (and (= 403 status-code)
                                        (not= "unauthorized-pointer-authority" detail-str)
@@ -717,7 +717,7 @@
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
-            path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
+            path (str/replace (str/trim (str (schema/kget effective-map "path" :path))) #"^/+" "")
             bs (when-not revoke? (extract-artifact-bytes effective-map))]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
@@ -732,7 +732,7 @@
           (let [blob (when-not revoke? (data/make-blob bs (infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
                 cid (:blob/cid blob)
                 prev-seq (max (record/state-min-seq st-after-burn subnet path)
-                              (long (or (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0)))
+                              (schema/long0 (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0)))
                 explicit-seq (common/parse-long-safe (schema/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
@@ -743,9 +743,9 @@
                     ts (resolve-now-ms effective-map)
                     raw-replicas (when-not revoke? (or (get effective-map "replicas") (:replicas effective-map) (:artifact-replicas st-after-burn)))
                     replicas (when (sequential? raw-replicas) (vec (map str raw-replicas)))
-                    raw-confirmed (when-not revoke? (or (get effective-map "confirmed_replicas") (:confirmed-replicas effective-map)))
+                    raw-confirmed (when-not revoke? (schema/kget effective-map "confirmed_replicas" :confirmed-replicas))
                     confirmed-replicas (when (sequential? raw-confirmed) (vec (map str raw-confirmed)))
-                    req-quorum (when-not revoke? (common/parse-long-safe (or (get effective-map "replica_quorum") (:replica-quorum effective-map)) nil))]
+                    req-quorum (when-not revoke? (common/parse-long-safe (schema/kget effective-map "replica_quorum" :replica-quorum) nil))]
                 (if (and (some? req-quorum) (some? confirmed-replicas) (< (count confirmed-replicas) (long req-quorum)))
                   (let [missing-reps (vec (remove (set confirmed-replicas) (or replicas [])))
                         diag {"reason" "artifact-replica-quorum-unmet" "required_quorum" (long req-quorum)
@@ -834,16 +834,16 @@
   [state effective-map sub-id]
   (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)
                         sub-id (:subnet-id state) "global"))
-        path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
+        path (str/replace (str/trim (str (schema/kget effective-map "path" :path))) #"^/+" "")
         raw-cid (schema/kget effective-map "cid" :cid)
         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
-                       (str/lower-case (str/trim (str raw-cid))))
+                       (schema/lower-trim (str raw-cid)))
         kw->s #(when (some? %) (if (keyword? %) (name %) (str %)))
         build-fetch-diag (fn [base]
                            (let [fe (:bitecho/last-fetch-error (meta state))
-                                 fr (when (map? fe) (kw->s (or (:error fe) (:reason fe))))
+                                 fr (when (map? fe) (kw->s (schema/kget fe :error :reason)))
                                  re (when (map? fe) (kw->s (:rpc-error fe)))
-                                 hs (when (map? fe) (or (:status fe) (:http-status fe)))]
+                                 hs (when (map? fe) (schema/kget fe :status :http-status))]
                              (cond-> (assoc base "reason" "artifact-missing-on-replicas" "subnet_id" subnet)
                                fr (assoc "fetch_error" fr)
                                hs (assoc "http_status" hs)
@@ -1006,15 +1006,15 @@
           (and (some? raw-exp) (nil? exp-ms)) (bad-cap :invalid-expires-at-ms :expires_at_ms raw-exp)
           (and (some? raw-revoked) (not (boolean? raw-revoked))) (bad-cap :invalid-revoked-flag :revoked raw-revoked)
           :else
-          (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+          (let [burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
                 burn-chk (common/check-and-deduct-burn state burn-amt)]
             (if-not (:ok? burn-chk)
               (common/hub-ok state {"ok" false "error" (:error burn-chk)})
               (let [st-after-burn (:state burn-chk)
                     subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
                     cap-id (str (or (schema/kget effective-map "capability_id" "capability-id" :capability-id) "default"))
-                    price (long (or (schema/kget-some effective-map "price_echo" "price-echo" :price-echo) 0))
-                    burn (long (or (schema/kget-some effective-map "burn_floor" "burn-floor" :burn-floor) 0))
+                    price (schema/long0 (schema/kget-some effective-map "price_echo" "price-echo" :price-echo))
+                    burn (schema/long0 (schema/kget-some effective-map "burn_floor" "burn-floor" :burn-floor))
                     meta-raw (or (schema/kget effective-map "metadata" :metadata) {})
                     base-meta (let [m (if (some? meta-raw) (common/parse-structured-arg meta-raw) {})]
                                 (if (map? m) m {}))
@@ -1028,7 +1028,7 @@
                            revoked? (assoc :cap/revoked? true)
                            (and (some? agent-id) (not (str/blank? (str agent-id)))) (assoc :agent/id (str agent-id)))
                     target (schema/kget effective-map "target_cid" "target-cid" :target-cid)
-                    seq-num (long (or (schema/kget effective-map "seq" :seq) 1))
+                    seq-num (schema/long0 (schema/kget effective-map "seq" :seq) 1)
                     pack-res (storage/pack-capability-descriptor {:privkey :defer-crypto
                                                                   :pubkey (:pubkey state)
                                                                   :subnet-id subnet
@@ -1128,8 +1128,8 @@
         path (str (or (schema/kget effective-map "path" :path) canonical-path))
         explicit-ptr (schema/kget effective-map "pointer" :pointer)
         explicit-blob (schema/kget effective-map "blob" :blob)
-        min-expected (long (or (schema/kget effective-map "min_seq" "min-seq" :min-seq
-                                            "min_expected_seq" "min-expected-seq" :min-expected-seq) 0))
+        min-expected (schema/long0 (schema/kget effective-map "min_seq" "min-seq" :min-seq
+                                                "min_expected_seq" "min-expected-seq" :min-expected-seq))
         resolved-idx (when (and (nil? explicit-ptr) (nil? explicit-blob))
                        (common/resolve-capability-for state {:subnet subnet
                                                              :path (when-not (str/blank? path) path)
@@ -1346,10 +1346,10 @@
      `{:sync-pointer? true :fail-closed? false :mode :default-sync}`."
   [_state cmd-map has-relay?]
   (let [m (or cmd-map {})
-        raw-cid (or (get m "cid") (:cid m))
+        raw-cid (schema/kget m "cid" :cid)
         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
-                       (str/lower-case (str/trim (str raw-cid))))
-        raw-path (or (get m "path") (:path m))
+                       (schema/lower-trim (str raw-cid)))
+        raw-path (schema/kget m "path" :path)
         norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
                     (let [p (str/replace (str/trim (str raw-path)) #"^/+" "")]
                       (when-not (str/blank? p) p)))]
@@ -1417,8 +1417,7 @@
                          "global"))
         norm-path (str/replace (str/trim (str (or path (get m "path") (:path m) ""))) #"^/+" "")
         local-prev-seq (record/state-min-seq state eff-sub norm-path)
-        existing-remote (long (max 0 (long (or (common/parse-long-safe (or (get m "min_remote_seq")
-                                                                           (:min-remote-seq m)) 0) 0))))
+        existing-remote (long (max 0 (schema/long0 (common/parse-long-safe (schema/kget m "min_remote_seq" :min-remote-seq) 0))))
         local-floor (max local-prev-seq existing-remote)]
     (cond
       (and (map? lookup-res)
@@ -1474,7 +1473,7 @@
        :effects []}
 
       :else
-      (let [err-k (or (when (map? lookup-res) (or (:error lookup-res) (:error-kw lookup-res)))
+      (let [err-k (or (when (map? lookup-res) (schema/kget lookup-res :error :error-kw))
                       :remote-pointer-seq-lookup-failed)
             diag (cond-> {:fx/type :fx/diagnose
                           :reason :artifact-put-remote-seq-lookup-failed
@@ -1543,7 +1542,7 @@
    List verbs always plan remote refresh unless `--local-only` is requested; immutable
    content-addressed `--cid` lookups skip network once cached locally."
   [state verb cmd-map]
-  (let [v (str (or verb ""))
+  (let [v (str verb)
         m (or cmd-map {})
         sub-id (or (:subnet-id state) "global")
         local-only? (local-only-requested? m)
@@ -1576,7 +1575,7 @@
 
         "bip-status"
         (let [subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-              bip-id (str (or (schema/kget m "bip_id" "bip-id" :bip-id) ""))
+              bip-id (str (schema/kget m "bip_id" "bip-id" :bip-id))
               gov-st (or (:governance state) (gov/init-governance-state))
               existing (when-not (str/blank? bip-id)
                          (or (gov/get-bip gov-st subnet bip-id)
@@ -1589,12 +1588,12 @@
         "artifact-list"
         {:needed? true :kind :artifact-list
          :subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
-         :prefix (str (or (schema/kget m "prefix" :prefix) "")) :sync? sync?}
+         :prefix (str (schema/kget m "prefix" :prefix)) :sync? sync?}
 
         "artifact-get"
         (let [subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
               raw-cid (schema/kget m "cid" :cid)
-              cid (when (schema/non-blank-str? raw-cid) (str/lower-case (str/trim raw-cid)))
+              cid (when (schema/non-blank-str? raw-cid) (schema/lower-trim raw-cid))
               raw-path (schema/kget m "path" :path)
               path (when (schema/non-blank-str? raw-path) (str/replace (str/trim raw-path) #"^/+" ""))
               has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c]) (get-in state [:blobs c]))))]
@@ -1983,7 +1982,7 @@
   [err]
   (let [s (cond
             (keyword? err) (name err)
-            (string? err) (str/lower-case (str/trim err))
+            (string? err) (schema/lower-trim err)
             :else nil)]
     (boolean (and s (contains? permanent-relay-send-errors s)))))
 
@@ -2000,7 +1999,7 @@
      for network errors, timeouts (`408`), backpressure (`429`, preserving `:retry-after-ms`), or `5xx` responses."
   [resp]
   (let [raw-status (when (map? resp)
-                     (or (:status resp) (get resp "status")))
+                     (schema/kget resp :status "status"))
         status (when (integer? raw-status) (long raw-status))
         http-error-status? (boolean (and status (not (<= 200 status 299))))
         ok? (and (not http-error-status?)
@@ -2013,7 +2012,7 @@
     (if ok?
       {:ok? true :kind :ok}
       (let [raw-err (when (map? resp)
-                      (or (:error resp) (get resp "error")))
+                      (schema/kget resp :error "error"))
             err-str (let [s (cond
                               (keyword? raw-err) (name raw-err)
                               (string? raw-err) (str/trim raw-err)
@@ -2053,7 +2052,7 @@
   "Pure Sans-IO (#6 cold-start `artifact-get --cid`): verifies `sha256(blob-bytes) == cid`
    fail-closed and hydrates `[:artifact-blobs cid]`."
   [state expected-cid blob-bytes]
-  (let [cid (when (string? expected-cid) (str/lower-case (str/trim expected-cid)))
+  (let [cid (when (string? expected-cid) (schema/lower-trim expected-cid))
         actual-cid (when (fressian/bytes? blob-bytes)
                      (str/lower-case (data/compute-cid blob-bytes)))]
     (if-not (and cid actual-cid (= cid actual-cid))
@@ -2077,13 +2076,13 @@
    extracts `{:subnet :path :pointer :blob-bytes :cid :media-type}` for shell HTTP pointer-layer
    replication (`POST /artifact/v1/blob` + `POST /artifact/v1/pointer`), or `nil` otherwise."
   [state verb res]
-  (let [v (str (or verb ""))
+  (let [v (str verb)
         resp (common/fx-reply res)]
     (when (true? (get resp "ok"))
       (case v
         "anchor-subnet"
         (let [anc (get resp "anchor")
-              raw-ptr (or (:pointer anc) (get anc "pointer"))
+              raw-ptr (schema/kget anc :pointer "pointer")
               ptr (core-infra/normalize-artifact-pointer raw-ptr)
               cid (when ptr (:pointer/target ptr))
               p-sub (when ptr (str (:pointer/subnet ptr)))
@@ -2095,7 +2094,7 @@
                        (when cid (get-in state [:artifact-blobs cid]))
                        (:blob anc)
                        (get anc "blob"))
-              bs (or (:blob/bytes blob) (:bytes blob))]
+              bs (schema/kget blob :blob/bytes :bytes)]
           (when (and ptr cid p-sub p-path (fressian/bytes? bs))
             {:subnet p-sub
              :path p-path
@@ -2105,13 +2104,13 @@
              :media-type (or (:blob/media-type blob) "application/fressian")}))
 
         "capability-publish"
-        (let [raw-ptr (or (get resp "pointer") (:pointer resp))
+        (let [raw-ptr (schema/kget resp "pointer" :pointer)
               ptr (core-infra/normalize-artifact-pointer raw-ptr)
               cid (or (when ptr (:pointer/target ptr)) (get resp "cid"))
               p-sub (when ptr (str (:pointer/subnet ptr)))
               p-path (when ptr (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" ""))
               blob (when cid (get-in state [:capability-blobs cid]))
-              bs (or (:blob/bytes blob) (:bytes blob))]
+              bs (schema/kget blob :blob/bytes :bytes)]
           (when (and ptr cid p-sub p-path (fressian/bytes? bs))
             {:subnet p-sub
              :path p-path
@@ -2177,7 +2176,7 @@
    native `[state fx]` storage/artifact hub reducers."
   [slice event]
   (let [st0 (if (map? slice) slice {})
-        raw-op (or (:action event) (:op event))
+        raw-op (schema/kget event :action :op)
         op (if (and (keyword? raw-op) (nil? (namespace raw-op)))
              (keyword "hub.storage" (name raw-op))
              raw-op)

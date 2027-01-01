@@ -166,9 +166,9 @@
             res (vault/create-vault s0 r-signed)]
         (is (true? (sm/validate-gossiped-receipt? sm-state r-signed))
             "Validly signed & funded :vault-create must be admitted by validate-gossiped-receipt?")
-        (is (:ok? res))
-        (is (= 9000 (get-in (:state res) [:ledger (:spki payer) :balance])))
-        (is (= 1000 (get-in (:state res) [:vaults "vault:payer/legit" :balance])))
+        (is (and (:ok? res)
+                 (= 9000 (get-in (:state res) [:ledger (:spki payer) :balance]))
+                 (= 1000 (get-in (:state res) [:vaults "vault:payer/legit" :balance]))))
         (is (:ok? (account/verify-7-bucket-conservation (:state res))))))))
 
 ;; =============================================================================
@@ -261,9 +261,9 @@
         (is (= d-zero d-zero-explicit) "Zero :total-burned must not change v0.23.22 checkpoint digest")
         (is (not= d-zero (sm/compute-checkpoint-state-digest (assoc s-zero :total-burned 100)))
             "Positive :total-burned must be committed into checkpoint digest")
-        (is (= 100 (:total-burned snap)))
-        (is (contains? snap :vaults))
-        (is (contains? snap :bounty-escrows))
+        (is (and (= 100 (:total-burned snap))
+                 (contains? snap :vaults)
+                 (contains? snap :bounty-escrows)))
         (is (contains? snap :validator-set-history))))))
 
 ;; =============================================================================
@@ -314,9 +314,9 @@
 
     (testing "B3-b: apply-epoch-treasury-boundary runs bootstrap sunset BEFORE :minted-epochs early return using [:config :bootstrap-sunset-epoch]"
       (let [s-sun (sm/apply-epoch-treasury-boundary s0 26280)]
-        (is (= 0 (get-in s-sun [:vaults "v-boot" :balance])))
-        (is (= :sunset-burned (get-in s-sun [:vaults "v-boot" :status])))
-        (is (= 100000 (:sunset-custody-burned s-sun)))
+        (is (and (= 0 (get-in s-sun [:vaults "v-boot" :balance]))
+                 (= :sunset-burned (get-in s-sun [:vaults "v-boot" :status]))
+                 (= 100000 (:sunset-custody-burned s-sun))))
         (is (:ok? (account/verify-7-bucket-conservation s-sun)))))
 
     (testing "B3-c: Unknown receipt type increments :failed-receipts-count and [:diagnostics :unknown-receipt-type]"
@@ -424,10 +424,10 @@
         (let [res (apportion-fn releases 50)
               takes (mapv :take res)
               nets (mapv :net res)]
-          (is (= [125 125 125 125 0] takes))
-          (is (= [24874 24874 24874 24877 1] nets))
-          (is (every? #(>= % 0) nets))
-          (is (= 500 (reduce + 0 takes)))
+          (is (and (= [125 125 125 125 0] takes)
+                   (= [24874 24874 24874 24877 1] nets)
+                   (every? #(>= % 0) nets)
+                   (= 500 (reduce + 0 takes))))
           (is (= 100000 (+ (reduce + 0 nets) (reduce + 0 takes))))))))
 
   (testing "B5-b (F5): Many 1-ECH micro-outputs + larger output apportion exact take with multi-pass cap safety"
@@ -447,13 +447,13 @@
               res-mixed (apportion-fn mixed-outs 200)
               takes-mixed (mapv :take res-mixed)
               nets-mixed (mapv :net res-mixed)]
-          (is (every? #(and (>= (:take %) 0) (<= (:take %) (:amount %))) res-micro))
-          (is (every? #(>= % 0) nets-micro))
-          (is (= expected-micro (reduce + 0 takes-micro)))
-          (is (= 200 (+ (reduce + 0 nets-micro) (reduce + 0 takes-micro))))
-          (is (every? #(and (>= (:take %) 0) (<= (:take %) (:amount %))) res-mixed))
-          (is (every? #(>= % 0) nets-mixed))
-          (is (= expected-mixed (reduce + 0 takes-mixed)))
+          (is (and (every? #(and (>= (:take %) 0) (<= (:take %) (:amount %))) res-micro)
+                   (every? #(>= % 0) nets-micro)
+                   (= expected-micro (reduce + 0 takes-micro))
+                   (= 200 (+ (reduce + 0 nets-micro) (reduce + 0 takes-micro)))
+                   (every? #(and (>= (:take %) 0) (<= (:take %) (:amount %))) res-mixed)
+                   (every? #(>= % 0) nets-mixed)
+                   (= expected-mixed (reduce + 0 takes-mixed))))
           (is (= 1000 (+ (reduce + 0 nets-mixed) (reduce + 0 takes-mixed)))))))))
 
 ;; =============================================================================
@@ -1659,12 +1659,12 @@
           cmd-l2 (cli/build-cmd-map "directory-lookup" ["directory-lookup" "--nickname" "bitecho.org/vector"])
           l1-res (hub-dispatch/handle-command st1 cmd-l1 vec-sk)
           l2-res (hub-dispatch/handle-command st1 cmd-l2 vec-sk)]
-      (is (= "vector" (get cmd-l1 "nickname")))
-      (is (= "bitecho.org" (get cmd-l1 "domain")))
-      (is (true? (hub-common/fx-reply v-res "ok")))
-      (is (true? (hub-common/fx-reply l1-res "ok")))
-      (is (= vec-pk (get-in (hub-common/fx-reply l1-res) ["descriptor" :pubkey])))
-      (is (true? (hub-common/fx-reply l2-res "ok")))
+      (is (and (= "vector" (get cmd-l1 "nickname"))
+               (= "bitecho.org" (get cmd-l1 "domain"))
+               (true? (hub-common/fx-reply v-res "ok"))
+               (true? (hub-common/fx-reply l1-res "ok"))
+               (= vec-pk (get-in (hub-common/fx-reply l1-res) ["descriptor" :pubkey]))
+               (true? (hub-common/fx-reply l2-res "ok"))))
       (is (= vec-pk (get-in (hub-common/fx-reply l2-res) ["descriptor" :pubkey]))))))
 
 (deftest scenario-s-d34-3-artifact-put-auto-relay-and-vector-allowlist-test
@@ -1785,12 +1785,12 @@
       (is (= "*" (:subnet-id acc-env)) "Burn-bearing root-subnet accept outer envelope must use wildcard '*' subnet-id")
       (is (= "open" (get-in (:state nx-rx) [:sessions sid :state])) "Nexus ('global' / 'bitecho.org') must auto-accept Lumen's ('devnet.bitecho.org') offer without subnet-mismatch")
       (is (= "open" (get-in (:state lu-rx) [:sessions sid :state])) "Lumen ('devnet.bitecho.org') must accept Nexus's channel-accept without subnet-mismatch")
-      (is (str/includes? cluster-sh ":echo-sample-size 5"))
-      (is (str/includes? cluster-sh ":echo-threshold 4"))
-      (is (str/includes? cluster-sh ":ready-sample-size 5"))
-      (is (str/includes? cluster-sh ":ready-threshold 2"))
-      (is (str/includes? cluster-sh ":delivery-sample-size 5"))
-      (is (str/includes? cluster-sh ":delivery-threshold 4"))
+      (is (and (str/includes? cluster-sh ":echo-sample-size 5")
+               (str/includes? cluster-sh ":echo-threshold 4")
+               (str/includes? cluster-sh ":ready-sample-size 5")
+               (str/includes? cluster-sh ":ready-threshold 2")
+               (str/includes? cluster-sh ":delivery-sample-size 5")
+               (str/includes? cluster-sh ":delivery-threshold 4")))
       (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
         (is (= 3 (count parts)))
         (is (>= (compare parts [0 23 12]) 0))))))

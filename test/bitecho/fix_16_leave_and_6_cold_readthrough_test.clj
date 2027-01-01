@@ -61,10 +61,10 @@
           st-vec (assoc (:state n) :subscribed-subnets ["bitecho.org/dev" "global"])
           r-join (hub-dispatch/handle-command st-vec {"cmd" "subscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))
           r-leave (hub-dispatch/handle-command (:state r-join) {"cmd" "unsubscribe-subnets" "subnet_id" "bitecho.org/matrix-v3-tmp"} (:privkey n))]
-      (is (true? (hub-common/fx-reply r-join "ok")))
-      (is (set? (:subscribed-subnets (:state r-join))))
-      (is (true? (hub-common/fx-reply r-leave "ok")))
-      (is (set? (:subscribed-subnets (:state r-leave))))
+      (is (and (true? (hub-common/fx-reply r-join "ok"))
+               (set? (:subscribed-subnets (:state r-join)))
+               (true? (hub-common/fx-reply r-leave "ok"))
+               (set? (:subscribed-subnets (:state r-leave)))))
       (is (not (contains? (:subscribed-subnets (:state r-leave)) "bitecho.org/matrix-v3-tmp"))))))
 
 ;; =============================================================================
@@ -124,9 +124,9 @@
       (is (true? (hub-common/fx-reply get-path-res "ok")))
       (is (= cid (hub-common/fx-reply get-path-res "cid")))
       (is (true? (:ok? h-cid)) (pr-str h-cid))
-      (is (true? (hub-common/fx-reply get-cid-res "ok")))
-      (is (= cid (hub-common/fx-reply get-cid-res "cid")))
-      (is (false? (:ok? h-bad)))
+      (is (and (true? (hub-common/fx-reply get-cid-res "ok"))
+               (= cid (hub-common/fx-reply get-cid-res "cid"))
+               (false? (:ok? h-bad))))
       (is (= :remote-blob-cid-mismatch (:error h-bad))))))
 
 (deftest hydrate-light-state-after-decode-coerces-subscribed-subnets-test
@@ -264,10 +264,10 @@
           resp (ln-shared/handle-serve-line!
                 {"cmd" "register-home-set"}
                 ctx io)]
-      (is (true? (hub-storage/permanent-relay-send-error? "not-found")))
-      (is (true? (hub-storage/permanent-relay-send-error? "forbidden")))
-      (is (false? (hub-storage/permanent-relay-send-error? "network-or-timeout")))
-      (is (= 1 @send-calls))
+      (is (and (true? (hub-storage/permanent-relay-send-error? "not-found"))
+               (true? (hub-storage/permanent-relay-send-error? "forbidden"))
+               (false? (hub-storage/permanent-relay-send-error? "network-or-timeout"))
+               (= 1 @send-calls)))
       (is (zero? @reconnect-calls) "permanent 4xx must NOT waste a validator reconnect retry")
       (is (false? (get resp "ok")) (pr-str resp))
       (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))

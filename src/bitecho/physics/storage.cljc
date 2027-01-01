@@ -52,7 +52,7 @@
 (defn- canonical-fx->compat
   [fx]
   (if (= :fx/diagnose (:fx/type fx))
-    (assoc fx :reason (or (:reason fx) (:code fx)))
+    (assoc fx :reason (schema/kget fx :reason :code))
     fx))
 
 (defn- ensure-record-table

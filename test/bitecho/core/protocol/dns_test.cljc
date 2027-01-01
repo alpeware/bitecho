@@ -164,10 +164,10 @@
                    :dns {:zone "bitecho.org" :ns-ttl-seconds 3600}
                    :cluster {:nodes {:ns1 {:ip4 "bad-ip"}}}}
           resp-bad (dns/resolve-query cfg-bad {} (query-a "ns1.bitecho.org") 1000)]
-      (is (= :noerror (:rcode resp-ip)))
-      (is (= ["35.212.172.159"] (mapv :rdata (:answers resp-ip))))
-      (is (= :noerror (:rcode resp-bad)))
-      (is (empty? (:answers resp-bad)))
+      (is (and (= :noerror (:rcode resp-ip))
+               (= ["35.212.172.159"] (mapv :rdata (:answers resp-ip)))
+               (= :noerror (:rcode resp-bad))
+               (empty? (:answers resp-bad))))
       (is (= 1 (count (:authority resp-bad)))))))
 
 #?(:clj

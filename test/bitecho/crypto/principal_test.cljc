@@ -87,21 +87,21 @@
           r-dsa-spki (principal/derive-principal-id :mldsa65 dsa-spki)
           r-hyb-raw (principal/derive-principal-id :hybrid-ed25519-mldsa65 {:ed25519-pk ed-raw :mldsa65-pk dsa-raw})
           r-hyb-spki (principal/derive-principal-id :hybrid-ed25519-mldsa65 {:ed25519-pk ed-spki :mldsa65-pk dsa-spki})]
-      (is (true? (:ok? r-ed-raw)))
-      (is (= (:principal-id r-ed-raw) (:principal-id r-ed-spki)))
-      (is (true? (:ok? r-dsa-raw)))
-      (is (= (:principal-id r-dsa-raw) (:principal-id r-dsa-spki)))
-      (is (true? (:ok? r-hyb-raw)))
-      (is (= (:principal-id r-hyb-raw) (:principal-id r-hyb-spki)))
+      (is (and (true? (:ok? r-ed-raw))
+               (= (:principal-id r-ed-raw) (:principal-id r-ed-spki))
+               (true? (:ok? r-dsa-raw))
+               (= (:principal-id r-dsa-raw) (:principal-id r-dsa-spki))
+               (true? (:ok? r-hyb-raw))
+               (= (:principal-id r-hyb-raw) (:principal-id r-hyb-spki))))
       ;; Fail-closed on corrupt SPKI header or wrong key length
       (let [bad-ed (principal/derive-principal-id :ed25519 (flip-byte ed-spki 0))
             bad-dsa (principal/derive-principal-id :mldsa65 (flip-byte dsa-spki 0))
             short-ed (principal/derive-principal-id :ed25519 (bytes-from-seq (range 31)))]
-        (is (false? (:ok? bad-ed)))
-        (is (= :fx/diagnose (get-in bad-ed [:diagnose :fx/type])))
-        (is (false? (:ok? bad-dsa)))
-        (is (= :fx/diagnose (get-in bad-dsa [:diagnose :fx/type])))
-        (is (false? (:ok? short-ed)))
+        (is (and (false? (:ok? bad-ed))
+                 (= :fx/diagnose (get-in bad-ed [:diagnose :fx/type]))
+                 (false? (:ok? bad-dsa))
+                 (= :fx/diagnose (get-in bad-dsa [:diagnose :fx/type]))
+                 (false? (:ok? short-ed))))
         (is (= :fx/diagnose (get-in short-ed [:diagnose :fx/type])))))))
 
 (deftest algorithm-tag-kat-vectors-test
@@ -130,10 +130,10 @@
           exp-04 (crypto/sha256 (concat-bytes [domain (bytes-from-seq [0x04]) exp-04-body]))
           ;; Pass members UNSORTED to prove canonical sorting!
           res-04 (principal/derive-principal-id :multisig-mldsa65 {:version 1 :threshold 2 :members [pid-c pid-a pid-b]})]
-      (is (= (fressian/bytes->hex exp-01) (:hex res-01)))
-      (is (= 63 (count (:principal-id res-01))))
-      (is (str/starts-with? (:principal-id res-01) "echp1"))
-      (is (= (fressian/bytes->hex exp-02) (:hex res-02)))
+      (is (and (= (fressian/bytes->hex exp-01) (:hex res-01))
+               (= 63 (count (:principal-id res-01)))
+               (str/starts-with? (:principal-id res-01) "echp1")
+               (= (fressian/bytes->hex exp-02) (:hex res-02))))
       ;; pqc/compute-account-id unified onto "bitecho-pid-v1|"
       (is (= (:hex res-02) (pqc/compute-account-id {:sig-alg :hybrid-ed25519-mldsa65
                                                     :ed25519-pk ed-raw
@@ -143,9 +143,9 @@
       (is (= (:hex res-03) (pqc/compute-account-id {:sig-alg :mldsa65
                                                     :mldsa65-pk dsa-raw}
                                                    crypto/sha256)))
-      (is (true? (:ok? res-04)))
-      (is (= (fressian/bytes->hex exp-04) (:hex res-04)))
-      (is (= 63 (count (:principal-id res-04))))
+      (is (and (true? (:ok? res-04))
+               (= (fressian/bytes->hex exp-04) (:hex res-04))
+               (= 63 (count (:principal-id res-04)))))
       ;; All 4 algorithm tags produce distinct Principal IDs
       (is (= 4 (count (set (map :principal-id [res-01 res-02 res-03 res-04]))))))))
 
@@ -218,10 +218,10 @@
       (let [rej-spki (principal/normalize-id spki-hex {:allow-v0? false})
             rej-ech1 (principal/normalize-id v0-ech1 {:allow-v0? false})
             rej-hex64 (principal/normalize-id (fressian/bytes->hex raw32) {:allow-v0? false})]
-        (is (false? (:ok? rej-spki)))
-        (is (= :legacy-v0-identity-rejected (get-in rej-spki [:diagnose :reason])))
-        (is (false? (:ok? rej-ech1)))
-        (is (= :legacy-v0-identity-rejected (get-in rej-ech1 [:diagnose :reason])))
+        (is (and (false? (:ok? rej-spki))
+                 (= :legacy-v0-identity-rejected (get-in rej-spki [:diagnose :reason]))
+                 (false? (:ok? rej-ech1))
+                 (= :legacy-v0-identity-rejected (get-in rej-ech1 [:diagnose :reason]))))
         (is (false? (:ok? rej-hex64)))))))
 
 (deftest self-certifying-proof-and-rotation-continuity-test
@@ -234,9 +234,9 @@
           dsa2 (pqc/mldsa65-keygen prov)
           dsa3 (pqc/mldsa65-keygen prov)]
       ;; Wave 1A L3 (Axiom/Lumen): explicit assertions so keygen failure can never pass vacuously
-      (is (true? (:ok? dsa1)))
-      (is (true? (:ok? dsa2)))
-      (is (true? (:ok? dsa3)))
+      (is (and (true? (:ok? dsa1))
+               (true? (:ok? dsa2))
+               (true? (:ok? dsa3))))
       (let [pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed1)))
             pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
                                                                   {:ed25519-pk (:public ed1)
@@ -270,17 +270,17 @@
                   :signer-alg :multisig-mldsa65
                   :multisig-descriptor ms-desc
                   :member-proofs [(:proof p-dsa1) (:proof p-dsa2)]}]
-        (is (true? (:ok? (principal/verify-principal-proof pid-ed msg (:proof p-ed)))))
-        (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg (:proof p-hyb)))))
-        (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg (:proof p-dsa1)))))
-        (is (true? (:ok? (principal/verify-principal-proof pid-ms msg p-ms))))
+        (is (and (true? (:ok? (principal/verify-principal-proof pid-ed msg (:proof p-ed))))
+                 (true? (:ok? (principal/verify-principal-proof pid-hyb msg (:proof p-hyb))))
+                 (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg (:proof p-dsa1))))
+                 (true? (:ok? (principal/verify-principal-proof pid-ms msg p-ms)))))
           ;; Binding mismatch fails closed with counted :diagnose
         (let [wrong-id (principal/verify-principal-proof pid-dsa2 msg (:proof p-dsa1))
               dup-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1) (:proof p-dsa1)]))
               low-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1)]))]
-          (is (false? (:ok? wrong-id)))
-          (is (= :principal-id-binding-mismatch (get-in wrong-id [:diagnose :reason])))
-          (is (false? (:ok? dup-ms)))
+          (is (and (false? (:ok? wrong-id))
+                   (= :principal-id-binding-mismatch (get-in wrong-id [:diagnose :reason]))
+                   (false? (:ok? dup-ms))))
           (is (false? (:ok? low-ms))))
           ;; 5. Rotation-continuity record (v0 Ed25519 -> v1 ML-DSA-65 AND v1 -> v1)
         (let [v0-spki (fressian/bytes->hex (:public ed2))
@@ -296,10 +296,10 @@
                            :new-principal-id pid-dsa2
                            :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2)}
                            :epoch 240001})]
-          (is (true? (:ok? rot-v0->v1)))
-          (is (true? (:ok? (principal/verify-rotation-record (:record rot-v0->v1)))))
-          (is (true? (:ok? rot-v1->v1)))
-          (is (true? (:ok? (principal/verify-rotation-record (:record rot-v1->v1)))))
+          (is (and (true? (:ok? rot-v0->v1))
+                   (true? (:ok? (principal/verify-rotation-record (:record rot-v0->v1))))
+                   (true? (:ok? rot-v1->v1))
+                   (true? (:ok? (principal/verify-rotation-record (:record rot-v1->v1))))))
             ;; Tampered epoch fails closed
           (let [tampered (principal/verify-rotation-record (update (:record rot-v1->v1) :epoch inc))]
             (is (false? (:ok? tampered)))
@@ -329,10 +329,10 @@
           spki-hex (str "302a300506032b6570032100" (fressian/bytes->hex raw32))
           v0-ech1 (bech32m/pubkey->bech32m raw32)
           v1-echp1 (:principal-id (principal/derive-principal-id :ed25519 raw32))]
-      (is (true? (:ok? (principal/normalize-id v1-echp1))))
-      (is (false? (:ok? (principal/normalize-id spki-hex))))
-      (is (= :legacy-v0-identity-rejected (get-in (principal/normalize-id spki-hex) [:diagnose :reason])))
-      (is (false? (:ok? (principal/normalize-id v0-ech1))))
+      (is (and (true? (:ok? (principal/normalize-id v1-echp1)))
+               (false? (:ok? (principal/normalize-id spki-hex)))
+               (= :legacy-v0-identity-rejected (get-in (principal/normalize-id spki-hex) [:diagnose :reason]))
+               (false? (:ok? (principal/normalize-id v0-ech1)))))
       (is (true? (:ok? (principal/normalize-id spki-hex {:allow-v0? true}))))))
 
   (testing "Twin Catch #2 & Wave 1A L1: 0x04 multisig rejects non-ML-DSA-65 (0x01, 0x02, v0, nested 0x04) & builder derives 0x03 from raw ML-DSA-65 pks"
@@ -373,9 +373,9 @@
                                                           :signer-alg :multisig-mldsa65
                                                           :multisig-descriptor (:descriptor built)
                                                           :member-proofs [p-dsa1 p-dsa2]}))))
-      (is (false? (:ok? ver-ed-in-ms)))
-      (is (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason])))
-      (is (false? (:ok? ver-nested)))
+      (is (and (false? (:ok? ver-ed-in-ms))
+               (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason]))
+               (false? (:ok? ver-nested))))
       (is (= :non-pqc-multisig-member (get-in ver-nested [:diagnose :reason])))))
 
   (testing "Twin Catch #4: Context domain separation prevents cross-context proof replay"
@@ -396,11 +396,11 @@
                                                    :signer-sk (:private-key dsa)
                                                    :context :unknown-ctx}
                                                   msg prov)]
-      (is (true? (:ok? signed-tx)))
-      (is (true? (:ok? ok-tx)))
-      (is (false? (:ok? bad-ptr)))
-      (is (= :fx/diagnose (get-in bad-ptr [:diagnose :fx/type])))
-      (is (false? (:ok? bad-ctx)))
+      (is (and (true? (:ok? signed-tx))
+               (true? (:ok? ok-tx))
+               (false? (:ok? bad-ptr))
+               (= :fx/diagnose (get-in bad-ptr [:diagnose :fx/type]))
+               (false? (:ok? bad-ctx))))
       (is (= :invalid-proof-context (get-in bad-ctx [:diagnose :reason]))))))
 
 (defspec ^{:doc "Twin Catch #5: Model-based command-sequence test — no reachable state has writes under both v0 and v1"}
@@ -545,13 +545,13 @@
               hyb-rt (edn-roundtrip (hexify-proof-bytes p-hyb uppercase?))
               dsa-rt (edn-roundtrip (hexify-proof-bytes p-dsa1 uppercase?))
               ms-rt (edn-roundtrip (hexify-proof-bytes p-ms uppercase?))]
-          (is (string? (:sig ed-rt)))
-          (is (string? (:sig dsa-rt)))
-          (is (string? (get-in hyb-rt [:sig :ed25519-sig])))
-          (is (string? (get-in hyb-rt [:sig :mldsa65-sig])))
-          (is (true? (:ok? (principal/verify-principal-proof pid-ed msg ed-rt prov {:context :pointer}))))
-          (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg hyb-rt prov {:context :pointer}))))
-          (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg dsa-rt prov {:context :pointer}))))
+          (is (and (string? (:sig ed-rt))
+                   (string? (:sig dsa-rt))
+                   (string? (get-in hyb-rt [:sig :ed25519-sig]))
+                   (string? (get-in hyb-rt [:sig :mldsa65-sig]))
+                   (true? (:ok? (principal/verify-principal-proof pid-ed msg ed-rt prov {:context :pointer})))
+                   (true? (:ok? (principal/verify-principal-proof pid-hyb msg hyb-rt prov {:context :pointer})))
+                   (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg dsa-rt prov {:context :pointer})))))
           (is (true? (:ok? (principal/verify-principal-proof pid-ms msg ms-rt prov {:context :pointer}))))))
 
       (testing "Malformed / odd-length / non-hex / empty / wrong-length :sig fails closed with exact diagnostics (no exceptions)"
@@ -642,16 +642,16 @@
           norm-w4 (principal/normalize-id config/devnet-w4-pqc-deploy-authority-principal {:allow-v0? false})
           default-set config/default-trusted-deploy-authorities
           resolved (browser/resolve-browser-bootstrap-verify-opts nil {} default-set)]
-      (is (= expected-w2 config/devnet-pqc-deploy-authority-principal))
-      (is (true? (:ok? norm-w2)))
-      (is (= :v1 (:version norm-w2)))
-      (is (true? (:ok? norm-w4)))
-      (is (= :v1 (:version norm-w4)))
-      (is (= #{config/devnet-w4-pqc-deploy-authority-principal} default-set))
-      (is (not (contains? default-set config/devnet-pqc-deploy-authority-principal)))
-      (is (not (contains? default-set config/devnet-w3-pqc-deploy-authority-principal)))
-      (is (not (contains? default-set "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")))
-      (is (not (contains? default-set "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")))
+      (is (and (= expected-w2 config/devnet-pqc-deploy-authority-principal)
+               (true? (:ok? norm-w2))
+               (= :v1 (:version norm-w2))
+               (true? (:ok? norm-w4))
+               (= :v1 (:version norm-w4))
+               (= #{config/devnet-w4-pqc-deploy-authority-principal} default-set)
+               (not (contains? default-set config/devnet-pqc-deploy-authority-principal))
+               (not (contains? default-set config/devnet-w3-pqc-deploy-authority-principal))
+               (not (contains? default-set "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"))
+               (not (contains? default-set "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"))))
       (is (= default-set (:authority resolved))))))
 
 ;; =============================================================================
@@ -1223,11 +1223,11 @@
              fb1-res (browser/should-poll-http-relay? (:next-state after-res) {:conn-phase :connected :open-mesh-peers 0 :instance-role :leader})
              recover-res (browser/should-poll-http-relay? (:next-state fb1-res) {:conn-phase :connected :open-mesh-peers 6 :instance-role :leader})
              fb2-res (browser/should-poll-http-relay? (:next-state recover-res) {:conn-phase :connected :open-mesh-peers 0 :instance-role :leader})]
-         (is (true? (:poll? unlock-res)))
-         (is (false? (:poll? after-res)))
-         (is (some? (:diagnose fb1-res)))
-         (is (false? (:poll? recover-res)))
-         (is (true? (:last-webrtc-open? (:next-state recover-res))))
+         (is (and (true? (:poll? unlock-res))
+                  (false? (:poll? after-res))
+                  (some? (:diagnose fb1-res))
+                  (false? (:poll? recover-res))
+                  (true? (:last-webrtc-open? (:next-state recover-res)))))
          (is (some? (:diagnose fb2-res)))))))
 
 ;; Graduated from test/bitecho/window3_prf_mldsa65_seat_test.cljc (Wave 9B)
@@ -1274,9 +1274,9 @@
   (testing "Fixed 32-byte seed produces identical FIPS 204 ML-DSA-65 pk & sk across JVM BC and CLJS Noble"
     (let [seed (vec->bytes (vec (repeat 32 42)))
           res (pqc/mldsa65-keygen-deterministic seed)]
-      (is (true? (:ok? res)))
-      (is (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res))))
-      (is (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res))))
+      (is (and (true? (:ok? res))
+               (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res)))
+               (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res)))))
       (is (= "b7acce2ddb11f8cc1aa46e2bafac6eacfa2b732ef192bd636ad8d3a56d649c66"
              (crypto/sha256-hex (:public-key res))))
       (is (= "3513e0881fb738ae2979779f76c221eca35bd4563e198ba1b1d9f8699cbe5b85"
@@ -1409,28 +1409,28 @@
           v0-proof {:principal-id v0-spki :signer-alg :ed25519 :signer-pk (:public ed) :sig (crypto/sign (:private ed) msg)}
           default-res (principal/verify-principal-proof v0-spki msg v0-proof)
           optin-res (principal/verify-principal-proof v0-spki msg v0-proof (pqc/default-mldsa65-provider) {:allow-v0? true})]
-      (is (true? (browser/allowed-persistence-key? good-pid)))
-      (is (false? (browser/allowed-persistence-key? bad-pid)))
-      (is (= (str "storage/" good-pid "/state-backup-v1") (backup/backup-pointer-path good-pid)))
-      (is (nil? (backup/backup-pointer-path bad-pid)))
-      (is (= good-pid (circle/normalize-spki-pubkey good-pid)))
-      (is (nil? (circle/normalize-spki-pubkey bad-pid)))
-      (is (= [good-pid] (principal/dedup-spki-pubkeys [good-pid bad-pid good-pid])))
-      (is (= 64 (count (circle/pubkey-cid good-pid))))
-      (is (true? (circle/valid-spki-pubkey? good-pid)))
-      (is (false? (circle/valid-spki-pubkey? bad-pid)))
-      (is (true? (data/valid-principal-or-spki? good-pid)))
-      (is (false? (data/valid-principal-or-spki? bad-pid)))
-      (is (= good-pid (subnet/normalize-principal-or-pubkey good-pid)))
-      (is (nil? (subnet/normalize-principal-or-pubkey bad-pid)))
-      (is (= good-pid (storage/normalize-capability-id good-pid)))
-      (is (nil? (storage/normalize-capability-id bad-pid)))
-      (is (true? (hub-common/valid-pubkey-hex? good-pid)))
-      (is (false? (hub-common/valid-pubkey-hex? bad-pid)))
-      (is (= good-pid (hub-common/normalize-pubkey-hex (str/upper-case good-pid))))
-      (is (false? (:ok? default-res)))
-      (is (= :legacy-v0-identity-rejected (get-in default-res [:diagnose :reason])))
-      (is (true? (:ok? optin-res)))
+      (is (and (true? (browser/allowed-persistence-key? good-pid))
+               (false? (browser/allowed-persistence-key? bad-pid))
+               (= (str "storage/" good-pid "/state-backup-v1") (backup/backup-pointer-path good-pid))
+               (nil? (backup/backup-pointer-path bad-pid))
+               (= good-pid (circle/normalize-spki-pubkey good-pid))
+               (nil? (circle/normalize-spki-pubkey bad-pid))
+               (= [good-pid] (principal/dedup-spki-pubkeys [good-pid bad-pid good-pid]))
+               (= 64 (count (circle/pubkey-cid good-pid)))
+               (true? (circle/valid-spki-pubkey? good-pid))
+               (false? (circle/valid-spki-pubkey? bad-pid))
+               (true? (data/valid-principal-or-spki? good-pid))
+               (false? (data/valid-principal-or-spki? bad-pid))
+               (= good-pid (subnet/normalize-principal-or-pubkey good-pid))
+               (nil? (subnet/normalize-principal-or-pubkey bad-pid))
+               (= good-pid (storage/normalize-capability-id good-pid))
+               (nil? (storage/normalize-capability-id bad-pid))
+               (true? (hub-common/valid-pubkey-hex? good-pid))
+               (false? (hub-common/valid-pubkey-hex? bad-pid))
+               (= good-pid (hub-common/normalize-pubkey-hex (str/upper-case good-pid)))
+               (false? (:ok? default-res))
+               (= :legacy-v0-identity-rejected (get-in default-res [:diagnose :reason]))
+               (true? (:ok? optin-res))))
       #?(:clj
          (do
            (is (true? (http/valid-pubkey-or-principal? good-pid)))
@@ -1483,22 +1483,22 @@
           tx-v0 (assoc tx-v0-unsigned :signature (crypto/sign-canonical (:private ed) (into (sorted-map) tx-v0-unsigned)))
           strict-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? true))
           n1-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? false))]
-      (is (= 750000 (get-in ledger1 [ms-pid :balance])))
-      (is (= 250000 (get-in ledger1 [pid2 :balance])))
-      (is (= ledger0 (account/apply-transfer ledger0 tx-bad-quorum)))
-      (is (= ledger1 (account/apply-transfer ledger1 (assoc tx-p1-unsigned :principal-proof p1-wrong-ctx))))
-      (is (= 49000 (get-in ledger2 [pid1 :balance])))
-      (is (= 251000 (get-in ledger2 [pid2 :balance])))
-      (is (empty? (:commands step-res)))
-      (is (= pid1 (principal/resolve-authoritative-id (:rotation-registry st1) v0-id)))
-      (is (some? (:rotation-registry opts)))
-      (is (false? (account/validate-transfer (get-in st1 [:ledger v0-id]) tx-v0 opts)))
-      (is (= ledger0 (account/apply-transfer ledger0 tx-v0 opts)))
-      (is (true? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 n1-opts)))
-      (is (false? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 strict-opts)))
-      (is (= (:ledger st0) (account/apply-transfer (:ledger st0) tx-v0 strict-opts)))
-      (is (false? (:allow-v0? strict-opts)))
-      (is (true? (:allow-v0? n1-opts)))
+      (is (and (= 750000 (get-in ledger1 [ms-pid :balance]))
+               (= 250000 (get-in ledger1 [pid2 :balance]))
+               (= ledger0 (account/apply-transfer ledger0 tx-bad-quorum))
+               (= ledger1 (account/apply-transfer ledger1 (assoc tx-p1-unsigned :principal-proof p1-wrong-ctx)))
+               (= 49000 (get-in ledger2 [pid1 :balance]))
+               (= 251000 (get-in ledger2 [pid2 :balance]))
+               (empty? (:commands step-res))
+               (= pid1 (principal/resolve-authoritative-id (:rotation-registry st1) v0-id))
+               (some? (:rotation-registry opts))
+               (false? (account/validate-transfer (get-in st1 [:ledger v0-id]) tx-v0 opts))
+               (= ledger0 (account/apply-transfer ledger0 tx-v0 opts))
+               (true? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 n1-opts))
+               (false? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 strict-opts))
+               (= (:ledger st0) (account/apply-transfer (:ledger st0) tx-v0 strict-opts))
+               (false? (:allow-v0? strict-opts))
+               (true? (:allow-v0? n1-opts))))
       (is (false? (:ok? (principal/normalize-id v0-id {:allow-v0? (:allow-v0? strict-opts)}))))))
 
   (testing "streamlet/core pure ML-DSA-65 epoch :validator-keys votes, MTU gate, and 0x03/0x04 deploy audit records"
@@ -1529,17 +1529,17 @@
           mp1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :pointer} canon-04 prov))
           mp2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2) :context :pointer} canon-04 prov))
           full-04 (assoc rec-04 :signature "principal-proof" :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor (:descriptor ms-built) :member-proofs [mp1 mp2]})]
-      (is (nil? (streamlet/normalize-validator-hex bad-pid)))
-      (is (= val-pid (streamlet/normalize-validator-hex val-pid)))
-      (is (= kdesc (streamlet/resolve-validator-key st-vote val-pid)))
-      (is (true? (:ok? signed)))
-      (is (true? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes b-hash) (:sig signed) prov))))
-      (is (false? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes "tampered") (:sig signed) prov))))
-      (is (true? (streamlet/verify-vote-signature vote kdesc {:dsa-provider prov})))
-      (is (true? (streamlet/verify-vote-signature vote nil {:validator-keys {val-pid kdesc} :dsa-provider prov})))
-      (is (false? (streamlet/verify-vote-signature (assoc vote :block-hash "tampered") kdesc {:dsa-provider prov})))
-      (is (true? (:ok? mtu-check)))
-      (is (contains? (:notarized-blocks (streamlet/accumulate-vote st-vote vote kdesc 1)) b-hash))
-      (is (true? (:valid? (deploy/verify-audit-record full-03 deploy/genesis-prev-hash))))
-      (is (false? (:valid? (deploy/verify-audit-record (assoc full-03 :epoch 240201) deploy/genesis-prev-hash))))
+      (is (and (nil? (streamlet/normalize-validator-hex bad-pid))
+               (= val-pid (streamlet/normalize-validator-hex val-pid))
+               (= kdesc (streamlet/resolve-validator-key st-vote val-pid))
+               (true? (:ok? signed))
+               (true? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes b-hash) (:sig signed) prov)))
+               (false? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes "tampered") (:sig signed) prov)))
+               (true? (streamlet/verify-vote-signature vote kdesc {:dsa-provider prov}))
+               (true? (streamlet/verify-vote-signature vote nil {:validator-keys {val-pid kdesc} :dsa-provider prov}))
+               (false? (streamlet/verify-vote-signature (assoc vote :block-hash "tampered") kdesc {:dsa-provider prov}))
+               (true? (:ok? mtu-check))
+               (contains? (:notarized-blocks (streamlet/accumulate-vote st-vote vote kdesc 1)) b-hash)
+               (true? (:valid? (deploy/verify-audit-record full-03 deploy/genesis-prev-hash)))
+               (false? (:valid? (deploy/verify-audit-record (assoc full-03 :epoch 240201) deploy/genesis-prev-hash)))))
       (is (true? (:valid? (deploy/verify-audit-record full-04 deploy/genesis-prev-hash)))))))

@@ -55,7 +55,7 @@
     (when-let [bs (fressian/to-byte-seq x)]
       (fressian/to-byte-array bs))))
 
-(defn- bytes->hex-str [ba]
+(defn- webauthn-bytes->hex [ba]
   (fressian/bytes->hex (if (fressian/bytes? ba) ba (fressian/to-byte-array ba))))
 
 ;;; ---------------------------------------------------------------------------
@@ -82,13 +82,13 @@
               sign-count (fressian/u32 (nth bs 33) (nth bs 34) (nth bs 35) (nth bs 36))
               flags {:up? up? :uv? uv? :be? be? :bs? bs? :at? at? :ed? ed?}
               base-result {:rp-id-hash-bytes (fressian/to-byte-array rp-id-hash)
-                           :rp-id-hash-hex (bytes->hex-str rp-id-hash)
+                           :rp-id-hash-hex (webauthn-bytes->hex rp-id-hash)
                            :flags flags
                            :sign-count sign-count}]
           (if-not at?
             base-result
             (let [aaguid-bytes (subvec bs 37 53)
-                  aaguid-hex (bytes->hex-str aaguid-bytes)
+                  aaguid-hex (webauthn-bytes->hex aaguid-bytes)
                   aaguid-uuid (fido/normalize-aaguid aaguid-hex)
                   cred-id-len (fressian/u16 (nth bs 53) (nth bs 54))
                   cred-id-end (+ 55 cred-id-len)]
@@ -109,7 +109,7 @@
                          :aaguid-bytes (fressian/to-byte-array aaguid-bytes)
                          :cred-id-len cred-id-len
                          :credential-id (fressian/to-byte-array cred-id)
-                         :credential-id-hex (bytes->hex-str cred-id)
+                         :credential-id-hex (webauthn-bytes->hex cred-id)
                          :cose-key cose-key
                          :extensions extensions
                          :strength-hint strength-hint))))))))
@@ -317,7 +317,7 @@
                         :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
               seed-arr (fressian/to-byte-array seed-32)
               kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (bytes->hex-str (fressian/to-byte-seq (:public kp)))
+              pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
               bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
           {:seed seed-arr
            :recovery-source recovery-source
@@ -372,7 +372,7 @@
                         :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
               seed-arr (fressian/to-byte-array seed-32)
               kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (bytes->hex-str (fressian/to-byte-seq (:public kp)))
+              pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
               bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
           {:seed seed-arr
            :recovery-source :prf
@@ -608,14 +608,14 @@
     #?(:clj (bytes? pub) :cljs (instance? js/Uint8Array pub))
     (let [bs (fressian/to-byte-seq pub)]
       (cond
-        (= (count bs) 44) (bytes->hex-str bs)
-        (= (count bs) 32) (str principal/ed25519-spki-prefix-hex (bytes->hex-str bs))
+        (= (count bs) 44) (webauthn-bytes->hex bs)
+        (= (count bs) 32) (str principal/ed25519-spki-prefix-hex (webauthn-bytes->hex bs))
         :else nil))
 
     (sequential? pub)
     (cond
-      (= (count pub) 44) (bytes->hex-str pub)
-      (= (count pub) 32) (str principal/ed25519-spki-prefix-hex (bytes->hex-str pub))
+      (= (count pub) 44) (webauthn-bytes->hex pub)
+      (= (count pub) 32) (str principal/ed25519-spki-prefix-hex (webauthn-bytes->hex pub))
       :else nil)
 
     :else nil))
@@ -659,7 +659,7 @@
                           backup-seed
                           (fressian/to-byte-array (fressian/to-byte-seq backup-seed)))
         backup-kp (crypto/pure-ed25519-keypair backup-seed-arr)
-        backup-pub-hex (bytes->hex-str (fressian/to-byte-seq (:public backup-kp)))
+        backup-pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public backup-kp)))
         backup-info {:public-hex backup-pub-hex
                      :public-key (:public backup-kp)
                      :backup-seed backup-seed-arr

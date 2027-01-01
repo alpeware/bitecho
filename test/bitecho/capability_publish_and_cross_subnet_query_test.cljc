@@ -214,9 +214,9 @@
               {"cmd" "capability-list"
                "subnet_id" "devnet.bitecho.org"}
               (:priv n))]
-      (is (true? (hub-common/fx-reply r2 "ok")))
-      (is (= 1 (hub-common/fx-reply r2 "count")))
-      (is (nil? (hub-common/fx-reply r2 "mode")))
+      (is (and (true? (hub-common/fx-reply r2 "ok"))
+               (= 1 (hub-common/fx-reply r2 "count"))
+               (nil? (hub-common/fx-reply r2 "mode"))))
       (is (= "pin-1" (get (first (hub-common/fx-reply r2 "capabilities")) "capability_id")))))
 
   (testing "expiring capability fails closed when now_ms is omitted in cross-subnet capability-list"
@@ -316,14 +316,14 @@
                   :caller-subnet "bitecho.org/beta"
                   :cap-kind :capability/inference
                   :require-trace-consent? false})]
-      (is (false? (hub-common/fx-reply r-bad-exp "ok")))
-      (is (= "invalid-expires-at-ms" (hub-common/fx-reply r-bad-exp "error")))
-      (is (= 1 (get-in r-bad-exp [:state :diagnostics :invalid-expires-at-ms])))
-      (is (false? (hub-common/fx-reply r-bad-rev "ok")))
-      (is (= "invalid-revoked-flag" (hub-common/fx-reply r-bad-rev "error")))
-      (is (= 1 (get-in r-bad-rev [:state :diagnostics :invalid-revoked-flag])))
-      (is (= 1 (hub-common/fx-reply q-live "count")))
-      (is (= pub-cid (get-in (hub-common/fx-reply q-live) ["capabilities" 0 "cid"])))
-      (is (empty? (:matches q-tomb)))
-      (is (empty? (:matches q-rev)))
+      (is (and (false? (hub-common/fx-reply r-bad-exp "ok"))
+               (= "invalid-expires-at-ms" (hub-common/fx-reply r-bad-exp "error"))
+               (= 1 (get-in r-bad-exp [:state :diagnostics :invalid-expires-at-ms]))
+               (false? (hub-common/fx-reply r-bad-rev "ok"))
+               (= "invalid-revoked-flag" (hub-common/fx-reply r-bad-rev "error"))
+               (= 1 (get-in r-bad-rev [:state :diagnostics :invalid-revoked-flag]))
+               (= 1 (hub-common/fx-reply q-live "count"))
+               (= pub-cid (get-in (hub-common/fx-reply q-live) ["capabilities" 0 "cid"]))
+               (empty? (:matches q-tomb))
+               (empty? (:matches q-rev))))
       (is (empty? (:matches q-bad))))))

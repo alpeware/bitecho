@@ -19,6 +19,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.string :as str]))
@@ -43,7 +44,7 @@
    (deterministic-ice-creds node-id nil))
   ([node-id fingerprint]
    (let [name-str (name (or node-id :node))
-         seed-str (if (and (string? fingerprint) (not (str/blank? fingerprint)))
+         seed-str (if (schema/non-blank-str? fingerprint)
                     (str name-str "-" (env2/normalize-fingerprint fingerprint))
                     name-str)
          ufrag (subs (crypto/sha256-hex (fressian/utf8->bytes (str "ufrag-" seed-str))) 0 8)
@@ -402,7 +403,7 @@
   "Translates an outgoing :net-out command or canonical `:fx/send` effect to a peer's incoming network event."
   [cmd sender-pubkey-hex]
   (let [fx-send? (= :fx/send (:fx/type cmd))
-        t (if fx-send? (or (:action cmd) (:op cmd)) (:type cmd))
+        t (if fx-send? (schema/kget cmd :action :op) (:type cmd))
         name-str (name t)
         receive-type (if (str/starts-with? name-str "send-")
                        (keyword (str "receive-" (subs name-str 5)))
@@ -558,7 +559,7 @@
         schema-ver (long (or raw-schema-ver 1))]
     (when-not (:ok? pol)
       (if consensus-req?
-        (let [req-mode (or (:requested pol) (:value pol))
+        (let [req-mode (schema/kget pol :requested :value)
               d {:requested-mode req-mode :required-mode :active-cutover :snapshot-schema-version schema-ver}]
           (throw (ex-info (str "Cell-shadow mode " req-mode " conflicts with consensus :active-cutover state")
                           (assoc d :error :cell-mode-consensus-mismatch
@@ -585,7 +586,7 @@
         (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
                         {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
       (let [norm-cid (if (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))
-                       (str/lower-case (str/trim gen-cid))
+                       (schema/lower-trim gen-cid)
                        gen-cid)
             has-cons? (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0)))
             opts {:mode :active-cutover :network-uri net-uri :network-genesis-cid norm-cid}
@@ -593,8 +594,8 @@
                       (cell-shadow/rehydrate-shadow-from-consensus-cells st0 opts)
                       [(cell-shadow/init-shadow-state opts) []])]
         (when (or (not (true? (:healthy? sh)))
-                  (pos? (long (or (:divergence-count sh) 0)))
-                  (pos? (long (or (:conservation-error-count sh) 0)))
+                  (pos? (schema/long0 (:divergence-count sh)))
+                  (pos? (schema/long0 (:conservation-error-count sh)))
                   (seq fx))
           (throw (ex-info "Cell-shadow :active-cutover boot parity check failed"
                           {:error :active-cutover-boot-parity-mismatch :effects fx})))
@@ -671,8 +672,7 @@
                                :mesh-nodes mesh-nodes})
          effective-sunset (treasury/effective-bootstrap-sunset-epoch
                            (:bootstrap-sunset-epoch overrides)
-                           (or (:epoch-length-ms proto-cfg-raw)
-                               (:tick-interval-ms proto-cfg-raw)))
+                           (schema/kget proto-cfg-raw :epoch-length-ms :tick-interval-ms))
          proto-cfg (assoc proto-cfg-raw :bootstrap-sunset-epoch effective-sunset)
          base-state (sm/init-state initial-peers pubkey-hex proto-cfg)]
      (apply-cell-shadow-boot-policy
@@ -715,12 +715,12 @@
                                        (let [acct-rec (if (record? acct)
                                                         acct
                                                         (account/map->AccountState acct))
-                                             amt (long (or (:balance acct-rec) 0))
+                                             amt (schema/long0 (:balance acct-rec))
                                              m-with-acct (assoc m pk acct-rec)]
                                          (if (and has-existing-custody?
                                                   (not= pk custody-pk)
                                                   (pos? amt)
-                                                  (>= (long (or (get-in m-with-acct [custody-pk :balance]) 0)) amt))
+                                                  (>= (schema/long0 (get-in m-with-acct [custody-pk :balance])) amt))
                                            (update-in m-with-acct [custody-pk :balance] - amt)
                                            m-with-acct))))
                                    loaded-ledger
@@ -776,8 +776,7 @@
                             (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes))
         effective-sunset (treasury/effective-bootstrap-sunset-epoch
                           (:bootstrap-sunset-epoch overrides)
-                          (or (:epoch-length-ms merged-config-raw)
-                              (:tick-interval-ms merged-config-raw)))
+                          (schema/kget merged-config-raw :epoch-length-ms :tick-interval-ms))
         merged-config (assoc merged-config-raw :bootstrap-sunset-epoch effective-sunset)
         rebound (merge loaded-state
                        overrides
@@ -818,7 +817,7 @@
         pk (when (map? pcfg) (:pubkey pcfg))]
     (cond
       (not (map? pcfg)) (err "configuration must be a map")
-      (blank? (or (:ip pcfg) (:ip4 pcfg))) (err "missing or invalid :ip")
+      (blank? (schema/kget pcfg :ip :ip4)) (err "missing or invalid :ip")
       (not (and (integer? (:port pcfg)) (pos? (:port pcfg)))) (err "missing or invalid :port")
       (not (and (string? pk) (= 88 (count pk)) (re-matches #"^[0-9a-fA-F]{88}$" pk))) (err "has invalid :pubkey (must be 88-char hex)")
       (not (verify-peer-fingerprint? (:fingerprint pcfg) (:fingerprint pcfg))) (err "has invalid DTLS :fingerprint")
@@ -835,8 +834,8 @@
                    (coll? validators-or-count) (count validators-or-count)
                    :else (or (:validator-count proto-cfg) 0)))
          v (max 0 (dec n))
-         d-size (long (or (:delivery-sample-size proto-cfg) 10))
-         d-hat (long (or (:delivery-threshold proto-cfg) 8))
+         d-size (schema/long0 (:delivery-sample-size proto-cfg) 10)
+         d-hat (schema/long0 (:delivery-threshold proto-cfg) 8)
          eff-d (sm/effective-sample-threshold d-size d-hat v)
          clamped? (and (pos? v) (> d-hat v))
          diags (if clamped?
@@ -865,7 +864,7 @@
         sd (when (map? cfg) (:state-dir cfg))]
     (cond
       (not (map? cfg)) (err "Config must be a map")
-      (not (keyword? (or (:node/id cfg) (:node-id cfg)))) (err "Config missing valid :node/id or :node-id keyword")
+      (not (keyword? (schema/kget cfg :node/id :node-id))) (err "Config missing valid :node/id or :node-id keyword")
       (or (not (string? sd)) (str/blank? sd)) (err "Config missing or invalid :state-dir")
       (and (contains? cfg :cluster) (not (map? (:cluster cfg)))) (err "Cluster configuration must be a map")
       (and (contains? (:cluster cfg) :nodes) (not (map? (get-in cfg [:cluster :nodes])))) (err "[:cluster :nodes] must be a map")
@@ -874,7 +873,7 @@
            (some? (or (:custody-privkey cfg) (get-in cfg [:protocol :custody-privkey]) (get-in cfg [:cluster :custody-privkey]))))
       (err "Mainnet configuration must not contain hot :custody-privkey (A-D23-4)")
       :else
-      (let [node-id (or (:node/id cfg) (:node-id cfg))
+      (let [node-id (schema/kget cfg :node/id :node-id)
             nodes (get-in cfg [:cluster :nodes])
             peer-err (when (map? nodes) (some (fn [[pid pcfg]] (when (not= pid node-id) (validate-peer-node-entry pid pcfg))) nodes))]
         (if peer-err
@@ -899,8 +898,8 @@
   "Initializes a pure single-authority connection lifecycle state map for a mesh peer or agent."
   ([] (init-mesh-conn-state {}))
   ([opts]
-   (let [now-ms (long (or (:now-ms opts) 0))]
-     {:generation (long (or (:generation opts) 0))
+   (let [now-ms (schema/long0 (:now-ms opts))]
+     {:generation (schema/long0 (:generation opts))
       :phase :down
       :ok? false
       :node nil
@@ -1083,18 +1082,18 @@
          conns-map
          (let [sorted-closed (vec (sort-by (fn [[_ c]]
                                              [(long (or (:last-rx-at c) (:created-at c) 0))
-                                              (long (or (:created-at c) 0))])
+                                              (schema/long0 (:created-at c))])
                                            closed-entries))
                to-evict (subvec sorted-closed 0 excess)
                remaining-closed (subvec sorted-closed excess)
-               evicted-dropped (reduce + 0 (map (fn [[_ c]] (long (or (:dropped c) 0))) to-evict))
-               evicted-stale (reduce + 0 (map (fn [[_ c]] (long (or (:ignored-stale c) 0))) to-evict))
+               evicted-dropped (reduce + 0 (map (fn [[_ c]] (schema/long0 (:dropped c))) to-evict))
+               evicted-stale (reduce + 0 (map (fn [[_ c]] (schema/long0 (:ignored-stale c))) to-evict))
                to-evict-keys (set (map first to-evict))]
            (if (seq remaining-closed)
              (let [[newest-k newest-c] (last remaining-closed)
                    updated-newest-c (assoc newest-c
-                                           :dropped (+ (long (or (:dropped newest-c) 0)) evicted-dropped)
-                                           :ignored-stale (+ (long (or (:ignored-stale newest-c) 0)) evicted-stale))]
+                                           :dropped (+ (schema/long0 (:dropped newest-c)) evicted-dropped)
+                                           :ignored-stale (+ (schema/long0 (:ignored-stale newest-c)) evicted-stale))]
                (-> (apply dissoc conns-map to-evict-keys)
                    (assoc newest-k updated-newest-c)))
              (apply dissoc conns-map to-evict-keys))))))))
@@ -1170,7 +1169,7 @@
     (not= current-conn-key expected-conn-key)
     {:close? false :reason :conn-key-changed}
 
-    (not= (long (or current-gen 0)) (long (or expected-gen 0)))
+    (not= (schema/long0 current-gen) (schema/long0 expected-gen))
     {:close? false :reason :stale-generation}
 
     :else
@@ -1184,7 +1183,7 @@
   [conns-map anon-key sender-hex cid now-ms]
   (let [anon-conn (get conns-map anon-key)
         existing (get conns-map sender-hex)
-        l0 (fn [m k] (long (or (get m k) 0)))]
+        l0 (fn [m k] (long (get m k 0)))]
     (if (or (nil? anon-conn) (nil? (:node anon-conn)) (#{:down :failed} (:phase anon-conn)))
       (let [eff {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (l0 anon-conn :generation)}
             new-map (cond
@@ -1229,18 +1228,18 @@
    (let [peers (or peer-conns-map {})
          agents (or agent-conns-map {})
          all-conns (concat (vals peers) (vals agents))
-         total-dropped (reduce + 0 (map #(long (or (:dropped %) 0)) all-conns))
-         total-stale (reduce + 0 (map #(long (or (:ignored-stale %) 0)) all-conns))
+         total-dropped (reduce + 0 (map #(schema/long0 (:dropped %)) all-conns))
+         total-stale (reduce + 0 (map #(schema/long0 (:ignored-stale %)) all-conns))
          summarize (fn [conn]
                      (let [diag-count (count (or (:diagnostics conn) []))
                            dtls-info (when node-dtls-info-fn
                                        (node-dtls-info-fn (:node conn)))]
                        (cond-> {:phase (name (or (:phase conn) :down))
-                                :generation (long (or (:generation conn) 0))
+                                :generation (schema/long0 (:generation conn))
                                 :ok? (boolean (:ok? conn))
                                 :last_error (:last-error conn)
-                                :dropped (long (or (:dropped conn) 0))
-                                :ignored_stale (long (or (:ignored-stale conn) 0))
+                                :dropped (schema/long0 (:dropped conn))
+                                :ignored_stale (schema/long0 (:ignored-stale conn))
                                 :diagnostics_buffered (long diag-count)
                                 :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
                                 :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
@@ -1306,7 +1305,7 @@
 (defn parse-statusz-line
   "Parses a statusz line string into a keyword map with numeric fields parsed as longs."
   [line]
-  (when (and (string? line) (not (str/blank? line)))
+  (when (schema/non-blank-str? line)
     (let [kvs (str/split (str/trim line) #"\s+")
           numeric-keys #{:epoch :notarized :finalized :supply :minted :burns
                          :finalized_epoch :pending_receipts :failed_receipts
@@ -1341,7 +1340,7 @@
         matching-vdacs (vec (sort-by :dac-id
                                      (filter (fn [dac]
                                                (let [v-payer (:payer (cell-shadow/get-vault st (:vault-id dac)))]
-                                                 (some match? [(or (:holder-pubkey dac) (:holder dac))
+                                                 (some match? [(schema/kget dac :holder-pubkey :holder)
                                                                (:authority dac) (:issuer dac) v-payer])))
                                              (vals (:vault-spend-dacs st)))))
         val-pub (or (:node-pubkey st) (:pubkey-hex validator-identity)
@@ -1349,7 +1348,7 @@
         val-priv (or (:node-private-key st) (get-in st [:keypair :private])
                      (get-in validator-identity [:keypair :private]) (:privkey-bytes validator-identity)
                      (when-let [pk-hex (:privkey-hex validator-identity)] (basalt/hex->bytes pk-hex)))
-        net-gen (long (or (:network-generation st) 1))
+        net-gen (schema/long0 (:network-generation st) 1)
         net-gcid (or (:network-genesis-cid st) (get-in st [:config :network-genesis-cid]))
         base-snap (cond-> {:bitecho/type :chain-state-snapshot
                            :type :chain-state-snapshot
@@ -1367,7 +1366,7 @@
                     (> net-gen 1)
                     (assoc :network-generation net-gen)
                     (and (> net-gen 1) (string? net-gcid) (re-matches #"[0-9a-fA-F]{64}" (str/trim net-gcid)))
-                    (assoc :network-genesis-cid (str/lower-case (str/trim net-gcid)))
+                    (assoc :network-genesis-cid (schema/lower-trim net-gcid))
                     (seq (:validator-set-history st))
                     (assoc :validator-set-history (:validator-set-history st))
                     (map? (:validator-set-mirror st))
@@ -1399,7 +1398,7 @@
    for shell-level peer ledger reconciliation (Rules 4 & 5)."
   [sync-st event]
   (let [etype (:type event)
-        cur-gen (long (or (:generation sync-st) 0))
+        cur-gen (schema/long0 (:generation sync-st))
         phase (or (:phase sync-st) :idle)
         ev-gen (long (or (:generation event) -1))
         stale? (or (not= phase :syncing) (not= ev-gen cur-gen))
@@ -1494,7 +1493,7 @@
         sub (or (get-sub thawed)
                 (when (= 2 (:v thawed)) (or (:subnet thawed) (get-in thawed [:body :subnet])))
                 (get-sub msg) (get-sub inner))]
-    (when (and (string? sub) (not (str/blank? sub))) (str/trim sub))))
+    (when (schema/non-blank-str? sub) (str/trim sub))))
 
 (defn agent-conn-admitted-for-broadcast?
   "Pure BIP A Wave 2 (U3) DataChannel admission predicate for subnet-scoped broadcasts.
@@ -1513,17 +1512,17 @@
      (bridge-agent-conn-key? pk)
      {:admitted? true}
 
-     (not (and (string? subnet-id) (not (str/blank? subnet-id))))
+     (not (schema/non-blank-str? subnet-id))
      {:admitted? true}
 
      :else
-     (let [norm-sub (str/lower-case (str/trim subnet-id))
+     (let [norm-sub (schema/lower-trim subnet-id)
            announced-subs (:subscribed-subnets conn)
            sub-ok? (if (coll? announced-subs)
                      (let [norm-set (into #{}
                                           (keep (fn [s]
                                                   (when (and (some? s) (not (str/blank? (str s))))
-                                                    (str/lower-case (str/trim (str s))))))
+                                                    (schema/lower-trim (str s)))))
                                           announced-subs)]
                        (or (contains? norm-set norm-sub)
                            (contains? norm-set "*")))
@@ -1531,7 +1530,7 @@
        (if-not sub-ok?
          {:admitted? false :reason :not-subscribed :subnet norm-sub}
          (let [relay-st {:subnet-policies (or subnet-policies {})
-                         :current-epoch (long (or current-epoch 0))
+                         :current-epoch (schema/long0 current-epoch)
                          :revocation-ids (or revocation-ids #{})
                          :rotation-registry rotation-registry}
                reader-pk (when-not (anon-conn-key? pk) pk)
@@ -1590,7 +1589,7 @@
 (defn is-network-command?
   "Determines if a given command or canonical `:fx/send` effect is meant for external network peers."
   [cmd]
-  (let [t (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))]
+  (let [t (if (= :fx/send (:fx/type cmd)) (schema/kget cmd :action :op) (:type cmd))]
     (or (= :fx/send (:fx/type cmd))
         (= :network-out t)
         (and (keyword? t) (str/starts-with? (name t) "send-")))))
@@ -1599,7 +1598,7 @@
   "Returns true iff `eff` is an application event effect (`:fx/emit` `:app-event` or legacy `:type :app-event`)."
   [eff]
   (boolean (and (map? eff)
-                (or (and (= :fx/emit (:fx/type eff)) (= :app-event (or (:kind eff) (:op eff))))
+                (or (and (= :fx/emit (:fx/type eff)) (= :app-event (schema/kget eff :kind :op)))
                     (= :app-event (:type eff))))))
 
 (defn classify-validator-fx

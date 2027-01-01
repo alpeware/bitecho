@@ -20,9 +20,9 @@
     (is (= :gzip (core-infra/negotiate-content-encoding "gzip, deflate, br" [:gzip]))))
 
   (testing "respects explicit q-values and q=0 exclusions"
-    (is (= :gzip (core-infra/negotiate-content-encoding "br;q=0.5, gzip;q=0.9" [:br :gzip])))
-    (is (= :gzip (core-infra/negotiate-content-encoding "br;q=0, gzip;q=1.0" [:br :gzip])))
-    (is (nil? (core-infra/negotiate-content-encoding "br;q=0, gzip;q=0" [:br :gzip])))
+    (is (and (= :gzip (core-infra/negotiate-content-encoding "br;q=0.5, gzip;q=0.9" [:br :gzip]))
+             (= :gzip (core-infra/negotiate-content-encoding "br;q=0, gzip;q=1.0" [:br :gzip]))
+             (nil? (core-infra/negotiate-content-encoding "br;q=0, gzip;q=0" [:br :gzip]))))
     (is (nil? (core-infra/negotiate-content-encoding "br;q=0.000, *;q=0" [:br :gzip]))))
 
   (testing "wildcard * selects first supported encoding not explicitly excluded"
@@ -30,9 +30,9 @@
     (is (= :gzip (core-infra/negotiate-content-encoding "br;q=0, *;q=0.8" [:br :gzip]))))
 
   (testing "fail-closed on nil, blank, or unsupported encodings"
-    (is (nil? (core-infra/negotiate-content-encoding nil [:br :gzip])))
-    (is (nil? (core-infra/negotiate-content-encoding "" [:br :gzip])))
-    (is (nil? (core-infra/negotiate-content-encoding "zstd, deflate" [:br :gzip])))
+    (is (and (nil? (core-infra/negotiate-content-encoding nil [:br :gzip]))
+             (nil? (core-infra/negotiate-content-encoding "" [:br :gzip]))
+             (nil? (core-infra/negotiate-content-encoding "zstd, deflate" [:br :gzip]))))
     (is (nil? (core-infra/negotiate-content-encoding "br;q=notanumber" [:br :gzip])))))
 
 (deftest should-compress-response-policy-test
@@ -77,12 +77,12 @@
 
 (deftest etag-matches-and-vary-merge-test
   (testing "ETag matching supports exact, weak W/, comma lists, and *"
-    (is (true? (core-infra/etag-matches? "\"abc123\"" "\"abc123\"")))
-    (is (true? (core-infra/etag-matches? "W/\"abc123\"" "\"abc123\"")))
-    (is (true? (core-infra/etag-matches? "\"other\", \"abc123\"" "\"abc123\"")))
-    (is (true? (core-infra/etag-matches? "*" "\"abc123\"")))
-    (is (false? (core-infra/etag-matches? "\"different\"" "\"abc123\"")))
-    (is (false? (core-infra/etag-matches? nil "\"abc123\"")))
+    (is (and (true? (core-infra/etag-matches? "\"abc123\"" "\"abc123\""))
+             (true? (core-infra/etag-matches? "W/\"abc123\"" "\"abc123\""))
+             (true? (core-infra/etag-matches? "\"other\", \"abc123\"" "\"abc123\""))
+             (true? (core-infra/etag-matches? "*" "\"abc123\""))
+             (false? (core-infra/etag-matches? "\"different\"" "\"abc123\""))
+             (false? (core-infra/etag-matches? nil "\"abc123\""))))
     (is (false? (core-infra/etag-matches? "\"abc123\"" nil))))
 
   (testing "merge-vary-accept-encoding is idempotent and preserves existing Vary tokens"
@@ -173,15 +173,15 @@
                        {:request/headers {"accept-encoding" "gzip"
                                           "if-none-match" (str "\"" cid "\"")}}
                        rt rel-res :GET)]
-         (is (= 200 (:response/status resp1)))
-         (is (= "gzip" (get-in resp1 [:response/headers "Content-Encoding"])))
-         (is (= "Accept-Encoding" (get-in resp1 [:response/headers "Vary"])))
-         (is (< (alength gz-body) (alength raw-bytes)))
-         (is (= payload-str gunzipped))
-         (is (some? (core-infra/compression-cache-get @cache-atom cid :gzip)))
-         (is (= (alength gz-body) (alength ^bytes (:response/body resp2))))
-         (is (nil? (:response/body resp-head)))
-         (is (= "gzip" (get-in resp-head [:response/headers "Content-Encoding"])))
-         (is (= 304 (:response/status resp-304)))
-         (is (nil? (:response/body resp-304)))
+         (is (and (= 200 (:response/status resp1))
+                  (= "gzip" (get-in resp1 [:response/headers "Content-Encoding"]))
+                  (= "Accept-Encoding" (get-in resp1 [:response/headers "Vary"]))
+                  (< (alength gz-body) (alength raw-bytes))
+                  (= payload-str gunzipped)
+                  (some? (core-infra/compression-cache-get @cache-atom cid :gzip))
+                  (= (alength gz-body) (alength ^bytes (:response/body resp2)))
+                  (nil? (:response/body resp-head))
+                  (= "gzip" (get-in resp-head [:response/headers "Content-Encoding"]))
+                  (= 304 (:response/status resp-304))
+                  (nil? (:response/body resp-304))))
          (is (= "Accept-Encoding" (get-in resp-304 [:response/headers "Vary"])))))))

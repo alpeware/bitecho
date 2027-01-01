@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.physics.receipt :as phys-receipt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
@@ -107,10 +108,6 @@
   [error extra]
   (let [diag (merge {:fx/type :fx/diagnose :reason error} extra)]
     {:ok? false :error error :diagnose diag}))
-
-(defn- bump-diag
-  ([st k] (update-in st [:diagnostics k] (fnil inc 0)))
-  ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
 
 (defn- byte-array?
   [x]
@@ -217,7 +214,7 @@
    preserving namespaced keys like `:pointer/seq` -> `\"pointer_seq\"`."
   [res]
   (cond-> {"type" "rpc-res"
-           "req_id" (str (or (:req-id res) ""))
+           "req_id" (str (:req-id res))
            "ok" (boolean (:ok? res))
            "data" (normalize-json-value (or (:data res) {}))
            "error" (when-let [e (:error res)]
@@ -399,7 +396,7 @@
    88-hex Ed25519 SPKI, raw 64-hex Ed25519, ech1, and ML-DSA-65 `echp1...` principals."
   [v]
   (when (some? v)
-    (let [s (str/lower-case (str/trim (str v)))]
+    (let [s (schema/lower-trim (str v))]
       (when-not (str/blank? s)
         (or (principal/canonical-raw32-hex s)
             (principal/canonical-principal-id s {:allow-v0? true})
@@ -592,7 +589,7 @@
                       :retention-epochs nullifier-retention-epochs})
                  (let [ep (:cur-ep chk)
                        pruned (:pruned-buckets chk)
-                       ep-seen (conj (set (or (get pruned ep) #{})) [(:dac-id chk) (str (or (:nonce chk) ""))])]
+                       ep-seen (conj (set (or (get pruned ep) #{})) [(:dac-id chk) (str (:nonce chk))])]
                    (-> st
                        (assoc :seen-nullifiers-by-epoch (assoc pruned ep ep-seen))
                        (update-in [:voucher-stats :charged] (fnil inc 0)))))
@@ -670,7 +667,7 @@
    `/relay/v1/ack`) as well as Tier 1 core-asset routes (`/`, `/docs/*`, `/plans/*`,
    `/git/*`, `/dist/*`, `/config/*`, `/healthz`, `/statusz`, `/status`, `/.well-known/*`)."
   [path {:keys [legacy-http-sunset-enforced? legacy-http-sunset-epoch current-epoch] :as opts}]
-  (let [p (str (or path ""))
+  (let [p (str path)
         is-relay-tunnel? (contains? permanent-relay-tunnel-paths p)
         is-legacy-proto? (and (not is-relay-tunnel?)
                               (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes)))
@@ -852,21 +849,21 @@
    timeout eviction, transport-reset fail-loud cleanup, and zero silent drops (Rules 4 & 5)."
   [state event]
   (let [st (or state (init-rpc-client-state))
-        cur-gen (long (or (:generation st) 1))
+        cur-gen (schema/long0 (:generation st) 1)
         diag (fn [reason m] (merge {:fx/type :fx/diagnose :reason reason} m))]
     (case (:type event)
       :send-req
       (let [{:keys [req-id op route now-ms timeout-ms]} event
             rid (str req-id)]
         (if (contains? (:pending st) rid)
-          [(bump-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
+          [(fx/record-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
           (let [now (schema/long0 now-ms)
                 tout (long (or timeout-ms 15000))
                 st' (-> st
                         (assoc-in [:pending rid] {:req-id rid :op op :route (or route :wire) :gen cur-gen
                                                   :sent-ms now :deadline-ms (+ now tout)})
-                        (bump-diag :sent)
-                        (bump-diag (if (= route :http) :http-routed :wire-routed)))]
+                        (fx/record-diag :sent)
+                        (fx/record-diag (if (= route :http) :http-routed :wire-routed)))]
             [st' [{:fx/type :fx/send :op :envelope :action :transmit-rpc :route (or route :wire) :gen cur-gen :req-id rid :rpc-op op}]])))
 
       :recv-res
@@ -875,14 +872,14 @@
             rid (str (:req-id res))]
         (cond
           (nil? raw-gen)
-          [(bump-diag st :dropped) [(diag :missing-rpc-gen {:req-id rid})]]
+          [(fx/record-diag st :dropped) [(diag :missing-rpc-gen {:req-id rid})]]
           (< (long raw-gen) cur-gen)
-          [(bump-diag st :stale-ignored) [(diag :stale-rpc-response {:req-id rid :event-gen (long raw-gen) :current-gen cur-gen})]]
+          [(fx/record-diag st :stale-ignored) [(diag :stale-rpc-response {:req-id rid :event-gen (long raw-gen) :current-gen cur-gen})]]
           (not (contains? (:pending st) rid))
-          [(bump-diag st :dropped) [(diag :unknown-rpc-req-id {:req-id rid :gen (long raw-gen)})]]
+          [(fx/record-diag st :dropped) [(diag :unknown-rpc-req-id {:req-id rid :gen (long raw-gen)})]]
           :else
           (let [entry (get-in st [:pending rid])]
-            [(-> st (update :pending dissoc rid) (bump-diag :completed))
+            [(-> st (update :pending dissoc rid) (fx/record-diag :completed))
              [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
 
       :tick-timeout
@@ -890,7 +887,7 @@
             expired (filter (fn [[_ v]] (>= now (long (:deadline-ms v)))) (:pending st))]
         (if (empty? expired)
           [st []]
-          [(-> (reduce (fn [s [rid _]] (update s :pending dissoc rid)) st expired) (bump-diag :timed-out (count expired)))
+          [(-> (reduce (fn [s [rid _]] (update s :pending dissoc rid)) st expired) (fx/record-diag :timed-out (count expired)))
            (vec (mapcat (fn [[rid entry]]
                           [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
                             :gen (:gen entry) :res (make-rpc-res rid false {} :rpc-timeout)}
@@ -901,14 +898,14 @@
       (let [reason (or (:reason event) :transport-reset)
             pending-entries (vec (:pending st))
             next-gen (inc cur-gen)]
-        [(-> st (assoc :generation next-gen :pending {}) (bump-diag :reset-failed (count pending-entries)))
+        [(-> st (assoc :generation next-gen :pending {}) (fx/record-diag :reset-failed (count pending-entries)))
          (vec (mapcat (fn [[rid entry]]
                         [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
                           :gen cur-gen :res (make-rpc-res rid false {} reason)}
                          (diag :rpc-transport-reset {:req-id rid :op (:op entry) :old-gen cur-gen :new-gen next-gen})])
                       pending-entries))])
 
-      [(bump-diag st :dropped) [(diag :unknown-rpc-client-event {:event-type (:type event)})]])))
+      [(fx/record-diag st :dropped) [(diag :unknown-rpc-client-event {:event-type (:type event)})]])))
 
 ;; =============================================================================
 ;; 6. Multisig Pointer Sender Authorization & Idempotent Storage Metering (Phase 2)
@@ -918,7 +915,7 @@
   [s]
   (or (principal/canonical-principal-id s {:allow-v0? true})
       (when (schema/non-blank-str? s)
-        (str/lower-case (str/trim s)))))
+        (schema/lower-trim s))))
 
 (defn extract-quorum-signers-for-pointer
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A + L1/L2): Purely extracts the union of
@@ -944,7 +941,7 @@
                     raw-from-path (when (and (string? spath) (map? signers-by-path))
                                     (get signers-by-path spath))
                     from-path (cond
-                                (map? raw-from-path) (or (:signers raw-from-path) (:pubkeys raw-from-path))
+                                (map? raw-from-path) (schema/kget raw-from-path :signers :pubkeys)
                                 (coll? raw-from-path) raw-from-path
                                 :else nil)
                     candidates (concat (:signers principal)
@@ -1255,7 +1252,7 @@
                    (into #{}
                          (keep (fn [x]
                                  (when (some? x)
-                                   (let [s (str/lower-case (str/trim (str x)))]
+                                   (let [s (schema/lower-trim (str x))]
                                      (when-not (str/blank? s) s)))))
                          (or xs [])))
         explicit-cfg (norm-set (:trusted-dac-anchors node-config))
@@ -1280,7 +1277,7 @@
    layout written by `write-disk-blob-async!`) followed by `[dir \"blobs\" ncid]` (legacy
    flat fallback) for each distinct non-blank directory. Fails closed to `[]` on invalid CID."
   [state-dirs cid]
-  (let [raw (when (some? cid) (str/lower-case (str/trim (str cid))))]
+  (let [raw (when (some? cid) (schema/lower-trim (str cid)))]
     (if-not (and (string? raw) (re-matches #"[0-9a-f]{64}" raw))
       []
       (let [prefix (subs raw 0 2)
@@ -1389,7 +1386,7 @@
          (let [dac-id (str (:dac-id dac))
                cur-ep (schema/long0 current-epoch)
                vseq (:seq seq-info)
-               nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))]
+               nonce (str (or (when (map? voucher) (schema/kget voucher :nonce "nonce")) req-id ""))]
            (if (read-voucher-replayed? voucher-ledger-state dac-id vseq nonce cur-ep nullifier-retention-epochs)
              {:ok? false
               :present? true
@@ -1614,7 +1611,7 @@
 
 (defn- sender-prefix
   [sender]
-  (let [s (str (or sender ""))]
+  (let [s (str sender)]
     (if (> (count s) 16) (subs s 0 16) s)))
 
 (defn- record-dedupe-key
@@ -1668,7 +1665,7 @@
         max-entries (:max-dedupe-entries policy)]
     (cond
       idempotent-hit?
-      [(if commit? (bump-diag st :idempotent-hits) st)
+      [(if commit? (fx/record-diag st :idempotent-hits) st)
        {:ok? true :mode mode :idempotent-hit? true :charged-ech 0 :would-charge-ech 0}]
 
       (= mode :shadow)
@@ -1678,17 +1675,17 @@
                   :would-charge-ech would-charge :voucher-verified? v-ok? :idempotent-hit? false}
             st' (if commit?
                   (cond-> (record-dedupe-key st dedupe-key max-entries)
-                    v-ok? (bump-diag :voucher-auth-ok)
-                    v-failed? (bump-diag :voucher-auth-failed)
-                    covered-by-voucher? (bump-diag :shadow-covered)
-                    (not covered-by-voucher?) (-> (bump-diag :shadow-logged) (bump-diag :total-would-charge-ech raw-cost)))
+                    v-ok? (fx/record-diag :voucher-auth-ok)
+                    v-failed? (fx/record-diag :voucher-auth-failed)
+                    covered-by-voucher? (fx/record-diag :shadow-covered)
+                    (not covered-by-voucher?) (-> (fx/record-diag :shadow-logged) (fx/record-diag :total-would-charge-ech raw-cost)))
                   st)]
         [st' {:ok? true :mode :shadow :idempotent-hit? false :charged-ech 0
               :would-charge-ech would-charge :voucher-verified? v-ok? :diagnose diag}])
 
       :else
       (if (or v-failed? (< bal raw-cost))
-        [(cond-> (bump-diag st :rejected-insufficient) v-failed? (bump-diag :voucher-auth-failed))
+        [(cond-> (fx/record-diag st :rejected-insufficient) v-failed? (fx/record-diag :voucher-auth-failed))
          (fail-diagnose :storage-voucher-insufficient
                         {:op op :sender-prefix (sender-prefix norm-sender) :cid norm-cid
                          :required-ech raw-cost :balance-ech bal :voucher-failed? v-failed?})]
@@ -1697,10 +1694,10 @@
               split-invalid? (and (map? split-res) (false? (:ok? split-res)))]
           [(if commit?
              (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
-                         (bump-diag :charged) (bump-diag :total-charged-ech raw-cost) (bump-diag :total-would-charge-ech raw-cost))
-               v-ok? (bump-diag :voucher-auth-ok)
-               split-invalid? (bump-diag :invalid-receipt-split-policy))
-             (cond-> st split-invalid? (bump-diag :invalid-receipt-split-policy)))
+                         (fx/record-diag :charged) (fx/record-diag :total-charged-ech raw-cost) (fx/record-diag :total-would-charge-ech raw-cost))
+               v-ok? (fx/record-diag :voucher-auth-ok)
+               split-invalid? (fx/record-diag :invalid-receipt-split-policy))
+             (cond-> st split-invalid? (fx/record-diag :invalid-receipt-split-policy)))
            (cond-> {:ok? true :mode :enforce :idempotent-hit? false
                     :charged-ech raw-cost :would-charge-ech raw-cost :voucher-verified? v-ok?}
              (some? split-res)
@@ -1787,7 +1784,7 @@
   "BIP-060 W3-B: Encodes `:rpc-res` into canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes."
   ([rpc-res] (encode-rpc-res-v2-bytes rpc-res nil))
   ([rpc-res opts]
-   (let [req-id (let [s (str (or (:req-id rpc-res) ""))] (if (str/blank? s) "unknown" s))
+   (let [req-id (let [s (str (:req-id rpc-res))] (if (str/blank? s) "unknown" s))
          op (let [o (or (:op opts) (:op rpc-res) :rpc-reply)] (if (keyword? o) o (keyword (str o))))]
      (env2/canonical-envelope-v2-bytes
       {:v 2 :t :rpc/reply :id req-id :net (or (:net opts) env2/default-net-uri)
@@ -1835,7 +1832,7 @@
        (when (and (map? inner) (= :rpc-req (:type inner)) (= :blob-get-chunk (:op inner)))
          (let [payload (:payload inner)
                cid (when (map? payload)
-                     (or (:cid payload) (get payload "cid")))]
+                     (schema/kget payload :cid "cid"))]
            (when (schema/non-blank-str? cid)
              cid)))))))
 

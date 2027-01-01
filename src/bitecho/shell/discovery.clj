@@ -97,7 +97,7 @@
                     (empty? expected-authority-pubkey)
                     (str/blank? (str expected-authority-pubkey)))
          must-verify? (or (true? verify-signature?) (true? require-pqc-identity?) (some? expected-authority-pubkey)
-                          (and (not (false? verify-signature?))
+                          (and (not= false verify-signature?)
                                (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
      (when must-verify?
        (if (and (true? verify-signature?) missing?)

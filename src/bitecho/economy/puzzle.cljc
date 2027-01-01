@@ -360,8 +360,8 @@
 
 (defn- build-sandbox-bindings
   [step! solution env-ctx max-bytes]
-  (let [eid (or (:intent-id env-ctx) (:escrow-id env-ctx))
-        to (or (:timeout-epoch env-ctx) (:expires-epoch env-ctx))
+  (let [eid (schema/kget env-ctx :intent-id :escrow-id)
+        to (schema/kget env-ctx :timeout-epoch :expires-epoch)
         norm-env (cond-> env-ctx
                    eid (assoc :intent-id eid :escrow-id eid)
                    to (assoc :timeout-epoch to :expires-epoch to))
@@ -417,7 +417,7 @@
                                  false
 
                                  (map? verdict-or-opts)
-                                 (let [opt-eid (or (:escrow-id verdict-or-opts) (:intent-id verdict-or-opts))
+                                 (let [opt-eid (schema/kget verdict-or-opts :escrow-id :intent-id)
                                        opt-dh (:deliverable-hash verdict-or-opts)
                                        v (or (:verdict verdict-or-opts) "PASS")
                                        eid-ok? (if (some? opt-eid)
@@ -623,16 +623,16 @@
 
                   :assert-sig
                   (if-not (and (string? (:pubkey c)) (string? (:signature c))
-                               (:ok? (principal/verify (:pubkey c) (or (:message c) (:msg c)) (:signature c))))
+                               (:ok? (principal/verify (:pubkey c) (schema/kget c :message :msg) (:signature c))))
                     {:valid? false :error :invalid-signature-condition}
                     (recur (rest rem) out-conds))
 
                   :assert-verdict
-                  (let [env-eid (or (:escrow-id env-ctx) (:intent-id env-ctx))
+                  (let [env-eid (schema/kget env-ctx :escrow-id :intent-id)
                         env-dh (or (:deliverable-hash env-ctx) "")
                         pk (:pubkey c)
-                        sig (or (:signature c) (:sig c))
-                        opt-eid (or (:escrow-id c) (:intent-id c))
+                        sig (schema/kget c :signature :sig)
+                        opt-eid (schema/kget c :escrow-id :intent-id)
                         opt-dh (:deliverable-hash c)
                         exp-v (escrow/normalize-verdict (or (:expected-verdict c) "PASS"))
                         sub-v (escrow/normalize-verdict (if (contains? c :verdict) (:verdict c) exp-v))
@@ -653,13 +653,13 @@
                       (recur (rest rem) out-conds)))
 
                   :assert-sha256
-                  (let [raw-pre (or (:preimage c) (:deliverable c))
+                  (let [raw-pre (schema/kget c :preimage :deliverable)
                         bs (cond
                              (fressian/bytes? raw-pre) raw-pre
                              (string? raw-pre) (fressian/utf8->bytes (str raw-pre))
                              :else (fressian/encode-canonical raw-pre))
                         computed (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))
-                        expected (str/lower-case (str (or (:hash c) (:deliverable-hash c))))]
+                        expected (str/lower-case (str (schema/kget c :hash :deliverable-hash)))]
                     (if (not= computed expected)
                       {:valid? false :error :hash-mismatch-condition}
                       (recur (rest rem) out-conds)))
@@ -697,7 +697,7 @@
                       {:valid? false :error :invalid-puzzle-conditions}
 
                       :else
-                      (recur (rest rem) (conj out-conds {:type :relock :amount amt :next-puzzle-hash (str/lower-case (str/trim next-ph))}))))
+                      (recur (rest rem) (conj out-conds {:type :relock :amount amt :next-puzzle-hash (schema/lower-trim next-ph)}))))
 
                   (:refund :refund-remainder)
                   (if vault-mode?
@@ -728,8 +728,8 @@
   ([puzzle-source solution env-ctx]
    (eval-puzzle puzzle-source solution env-ctx nil))
   ([puzzle-source solution env-ctx opts]
-   (let [max-steps (long (or (:max-steps opts) default-max-steps))
-         max-bytes (long (or (:max-bytes opts) default-max-bytes))
+   (let [max-steps (schema/long0 (:max-steps opts) default-max-steps)
+         max-bytes (schema/long0 (:max-bytes opts) default-max-bytes)
          src-bytes (when (string? puzzle-source) (fressian/utf8->bytes puzzle-source))
          sol-bytes (try (fressian/encode-canonical (or solution {}))
                         (catch #?(:clj Throwable :cljs :default) _ nil))]

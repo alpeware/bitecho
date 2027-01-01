@@ -26,18 +26,18 @@
 (deftest ^{:doc "Tests that strip-unserializable-state converts PersistentQueue to vector"}
   strip-unserializable-state-test
   (let [stripped (persistence/strip-unserializable-state {:murmur-cache {:queue sample-q :set #{1 2 3}} :other "data"})]
-    (is (= [1 2 3] (get-in stripped [:murmur-cache :queue])))
-    (is (vector? (get-in stripped [:murmur-cache :queue])))
-    (is (= #{1 2 3} (get-in stripped [:murmur-cache :set])))
+    (is (and (= [1 2 3] (get-in stripped [:murmur-cache :queue]))
+             (vector? (get-in stripped [:murmur-cache :queue]))
+             (= #{1 2 3} (get-in stripped [:murmur-cache :set]))))
     (is (= "data" (:other stripped)))))
 
 (deftest ^{:doc "Tests that restore-unserializable-state converts vector back to PersistentQueue"}
   restore-unserializable-state-test
   (let [restored (persistence/restore-unserializable-state {:murmur-cache {:queue [1 2 3] :set #{1 2 3}} :other "data"})
         queue (get-in restored [:murmur-cache :queue])]
-    (is (instance? clojure.lang.PersistentQueue queue))
-    (is (= '(1 2 3) (seq queue)))
-    (is (= #{1 2 3} (get-in restored [:murmur-cache :set])))
+    (is (and (instance? clojure.lang.PersistentQueue queue)
+             (= '(1 2 3) (seq queue))
+             (= #{1 2 3} (get-in restored [:murmur-cache :set]))))
     (is (= "data" (:other restored)))))
 
 (deftest ^{:doc "Tests that round-trip save and load to disk preserves state"}
@@ -51,12 +51,12 @@
             :contagion-known-ids #{"a" "b"}
             :channels {"chan1" {:pubkey-a "a" :balance-a 100}}})
         loaded (persistence/load-state-from-disk filepath)]
-    (is (instance? clojure.lang.PersistentQueue (get-in loaded [:murmur-cache :queue])))
-    (is (= '(1 2 3) (seq (get-in loaded [:murmur-cache :queue]))))
-    (is (= #{1 2 3} (get-in loaded [:murmur-cache :set])))
-    (is (= #{{:pubkey "abc"}} (:basalt-view loaded)))
-    (is (= #{"a" "b"} (:contagion-known-ids loaded)))
-    (is (= 100 (get-in loaded [:channels "chan1" :balance-a])))
+    (is (and (instance? clojure.lang.PersistentQueue (get-in loaded [:murmur-cache :queue]))
+             (= '(1 2 3) (seq (get-in loaded [:murmur-cache :queue])))
+             (= #{1 2 3} (get-in loaded [:murmur-cache :set]))
+             (= #{{:pubkey "abc"}} (:basalt-view loaded))
+             (= #{"a" "b"} (:contagion-known-ids loaded))
+             (= 100 (get-in loaded [:channels "chan1" :balance-a]))))
     (.delete temp-file)))
 
 (deftest ^{:doc "Tests that strip-unserializable-state removes Random and channels"}
@@ -67,10 +67,10 @@
                    :events-in (async/chan)
                    :rng rand
                    :nested {:more-rand rand :data "data"}})]
-    (is (vector? (get-in stripped [:murmur-cache :queue])))
-    (is (= [1 2 3] (get-in stripped [:murmur-cache :queue])))
-    (is (= #{1 2 3} (get-in stripped [:murmur-cache :set])))
-    (is (every? nil? [(:events-in stripped) (:rng stripped) (:more-rand (:nested stripped))]))
+    (is (and (vector? (get-in stripped [:murmur-cache :queue]))
+             (= [1 2 3] (get-in stripped [:murmur-cache :queue]))
+             (= #{1 2 3} (get-in stripped [:murmur-cache :set]))
+             (every? nil? [(:events-in stripped) (:rng stripped) (:more-rand (:nested stripped))])))
     (is (= "data" (:data (:nested stripped))))))
 
 (deftest ^{:doc "Tests 16 concurrent threads saving state simultaneously without NoSuchFileException"}
@@ -429,27 +429,27 @@
           [st5 eff5] (snap/transition-writer st4 {:type :write-failed :generation 1 :epoch 100 :error :disk-full})
           ;; Succeed gen 2 (epoch 102) -> emits :prune-snapshots and returns to :idle
           [st6 eff6] (snap/transition-writer st5 {:type :write-succeeded :generation 2 :epoch 102})]
-      (is (= :writing (:phase st1)))
-      (is (= 1 (:generation st1)))
-      (is (= :async (:op (first eff1))))
-      (is (empty? eff2))
-      (is (= 1 (:coalesced-count st3)))
-      (is (= :snapshot-write-coalesced (:reason (first eff3))))
-      (is (= 102 (get-in st3 [:pending :epoch])))
+      (is (and (= :writing (:phase st1))
+               (= 1 (:generation st1))
+               (= :async (:op (first eff1)))
+               (empty? eff2)
+               (= 1 (:coalesced-count st3))
+               (= :snapshot-write-coalesced (:reason (first eff3)))
+               (= 102 (get-in st3 [:pending :epoch]))))
       ;; Stale gen rejected
-      (is (= 1 (:ignored-stale st4)))
-      (is (= :stale-snapshot-callback (:reason (first eff4))))
-      (is (= 1 (:generation st4)))
+      (is (and (= 1 (:ignored-stale st4))
+               (= :stale-snapshot-callback (:reason (first eff4)))
+               (= 1 (:generation st4))))
       ;; Failed write never prunes, counts failure, and launches pending epoch 102 as gen 2
-      (is (not-any? #(= :prune (:op %)) eff5))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :snapshot-write-failed (:reason %))) eff5))
-      (is (some #(and (= :async (:op %)) (= 2 (:generation %)) (= 102 (:epoch %))) eff5))
-      (is (= 1 (:writes-failed st5)))
-      (is (= 2 (:generation st5)))
+      (is (and (not-any? #(= :prune (:op %)) eff5)
+               (some #(and (= :fx/diagnose (:fx/type %)) (= :snapshot-write-failed (:reason %))) eff5)
+               (some #(and (= :async (:op %)) (= 2 (:generation %)) (= 102 (:epoch %))) eff5)
+               (= 1 (:writes-failed st5))
+               (= 2 (:generation st5))))
       ;; Succeeded gen 2 emits prune and returns to idle
-      (is (= :idle (:phase st6)))
-      (is (= 1 (:writes-succeeded st6)))
-      (is (= 102 (:last-written-epoch st6)))
+      (is (and (= :idle (:phase st6))
+               (= 1 (:writes-succeeded st6))
+               (= 102 (:last-written-epoch st6))))
       (is (some #(and (= :prune (:op %)) (= 102 (:current-epoch %))) eff6)))))
 
 (deftest s-d39-4-jvm-persistence-epoch-snapshots-and-retention-test
@@ -479,10 +479,10 @@
           (is (= 40 (:epoch loaded)))
           (is (= :ep-40 (:marker loaded)))
           ;; Retention pruned epochs 10 and 20, kept 30 and 40 (and left legacy untouched)
-          (is (contains? remaining (snap/snapshot-filename :node1 40)))
-          (is (contains? remaining (snap/snapshot-filename :node1 30)))
-          (is (not (contains? remaining (snap/snapshot-filename :node1 20))))
-          (is (not (contains? remaining (snap/snapshot-filename :node1 10))))
+          (is (and (contains? remaining (snap/snapshot-filename :node1 40))
+                   (contains? remaining (snap/snapshot-filename :node1 30))
+                   (not (contains? remaining (snap/snapshot-filename :node1 20)))
+                   (not (contains? remaining (snap/snapshot-filename :node1 10)))))
           (is (contains? remaining "snapshot-node1.edn")))
         (finally
           (doseq [f (.listFiles tmp-dir)] (.delete ^File f))
@@ -524,14 +524,14 @@
       (is (not (contains? stripped :keypair)))
       (is (not (contains? (:config stripped) :node-private-key)))
       ;; Duplicate derived sets & ephemeral gossip caches stripped from persisted snapshot
-      (is (not (contains? stripped :known-receipt-ids)))
-      (is (not (contains? stripped :executed-receipt-ids)))
-      (is (not (contains? stripped :received-readies)))
-      (is (not (contains? stripped :received-echoes)))
+      (is (and (not (contains? stripped :known-receipt-ids))
+               (not (contains? stripped :executed-receipt-ids))
+               (not (contains? stripped :received-readies))
+               (not (contains? stripped :received-echoes))))
       ;; Losslessly reconstructed on restore
-      (is (= 10000 (count (:known-receipt-ids restored))))
-      (is (= 10000 (count (:executed-receipt-ids restored))))
-      (is (contains? (:known-receipt-ids restored) "rcpt-9999"))
+      (is (and (= 10000 (count (:known-receipt-ids restored)))
+               (= 10000 (count (:executed-receipt-ids restored)))
+               (contains? (:known-receipt-ids restored) "rcpt-9999")))
       ;; Strict per-step cost-budget gate (<= 50 ms)
       (is (<= strip-ms 50.0) (str "strip-unserializable-state blew 50ms budget: " strip-ms "ms"))
       (is (pos? (count kept)))
@@ -549,10 +549,10 @@
                                      {:receipt-id "no-epoch" :type :burn}]}
           rebound (core-mesh/rebind-restored-state loaded {:node/id :node1} {:pubkey-hex "aa" :privkey-bytes (byte-array 32)})
           kept-ids (set (map :receipt-id (:pending-receipts rebound)))]
-      (is (not (contains? kept-ids "exec-1")))
-      (is (not (contains? kept-ids "stale-old")))
-      (is (not (contains? kept-ids "stale-edge")))
-      (is (contains? kept-ids "fresh-1"))
+      (is (and (not (contains? kept-ids "exec-1"))
+               (not (contains? kept-ids "stale-old"))
+               (not (contains? kept-ids "stale-edge"))
+               (contains? kept-ids "fresh-1")))
       (is (contains? kept-ids "no-epoch")))))
 
 (deftest s-d39-9-record-serialization-and-tagged-record-recovery-test
@@ -564,10 +564,10 @@
           tagged-state {:ledger {"k1" {:tag "record" :value ["AccountState" {:balance 50734898 :seq 13 :deps ["d1"]}]}}
                         :blocks {"b1" {:tag "record" :value ["Block" {:epoch 51954 :parent-hash "parent" :payload [] :proposer "pub"}]}}}
           restored (core-mesh/restore-unserializable-state tagged-state)]
-      (is (not (record? (get-in stripped [:ledger "k1"]))))
-      (is (= 50734898 (get-in stripped [:ledger "k1" :balance])))
-      (is (not (record? (get-in stripped [:blocks "b1"]))))
-      (is (= 51954 (get-in stripped [:blocks "b1" :epoch])))
+      (is (and (not (record? (get-in stripped [:ledger "k1"])))
+               (= 50734898 (get-in stripped [:ledger "k1" :balance]))
+               (not (record? (get-in stripped [:blocks "b1"])))
+               (= 51954 (get-in stripped [:blocks "b1" :epoch]))))
       ;; TaggedObject record maps unwrap losslessly back to real AccountState/Block records
       (is (= 50734898 (:balance (get-in restored [:ledger "k1"]))))
       (is (= 13 (:seq (get-in restored [:ledger "k1"]))))
@@ -597,19 +597,19 @@
           stripped (core-mesh/strip-unserializable-state state0)
           restored (core-mesh/restore-unserializable-state stripped)]
       ;; All ephemeral sets/maps stripped on save MUST be re-initialized as empty sets/maps (never nil!)
-      (is (set? (:sieve-delivered-set restored)))
-      (is (set? (:local-ready-set restored)))
-      (is (set? (:delivered-set restored)))
-      (is (set? (:expired-gossip-ids restored)))
-      (is (map? (:received-readies restored)))
-      (is (map? (:received-echoes restored)))
-      (is (map? (:echo-vote-counts restored)))
-      (is (map? (:ready-vote-counts restored)))
-      (is (map? (:delivery-vote-counts restored)))
+      (is (and (set? (:sieve-delivered-set restored))
+               (set? (:local-ready-set restored))
+               (set? (:delivered-set restored))
+               (set? (:expired-gossip-ids restored))
+               (map? (:received-readies restored))
+               (map? (:received-echoes restored))
+               (map? (:echo-vote-counts restored))
+               (map? (:ready-vote-counts restored))
+               (map? (:delivery-vote-counts restored))))
       ;; Conj onto restored ephemeral sets MUST produce sets, never lists
-      (is (set? (conj (:sieve-delivered-set restored) "deaf6ded")))
-      (is (set? (conj (:local-ready-set restored) "deaf6ded")))
-      (is (set? (conj (:delivered-set restored) "deaf6ded")))
+      (is (and (set? (conj (:sieve-delivered-set restored) "deaf6ded"))
+               (set? (conj (:local-ready-set restored) "deaf6ded"))
+               (set? (conj (:delivered-set restored) "deaf6ded"))))
       ;; Even if a corrupted snapshot had lists in set-typed keys, restore heals them to sets
       (let [corrupted (assoc restored
                              :sieve-delivered-set (list "deaf6ded")
@@ -618,10 +618,10 @@
                              :expired-gossip-ids (list "old-1")
                              :epoch-to-messages {52160 (list "deaf6ded")})
             healed (core-mesh/restore-unserializable-state corrupted)]
-        (is (set? (:sieve-delivered-set healed)))
-        (is (set? (:local-ready-set healed)))
-        (is (set? (:delivered-set healed)))
-        (is (set? (:expired-gossip-ids healed)))
+        (is (and (set? (:sieve-delivered-set healed))
+                 (set? (:local-ready-set healed))
+                 (set? (:delivered-set healed))
+                 (set? (:expired-gossip-ids healed))))
         (is (set? (get-in healed [:epoch-to-messages 52160])))))))
 
 (defspec ^{:doc "Property: telemetry lifecycle ledger maintains bounded events/causes and non-negative durations across arbitrary restarts and stalls."}
@@ -724,10 +724,10 @@
           sla (obs/compute-six-nines-sla [d-node1 d-node2 d-node3 d-ns1 d-ns2 d-ns3]
                                          {:window-ms win-ms :now-ms (+ t0 20000)})]
       ;; Union is strictly 8000 ms (no triple-counting of 3-node overlap!)
-      (is (= 8000 (:cluster-breach-ms sla)))
-      (is (= 8000 (:service-downtime-ms sla)))
-      (is (false? (:six-nines-met? sla)))
-      (is (seq (:breach-intervals sla)))
+      (is (and (= 8000 (:cluster-breach-ms sla))
+               (= 8000 (:service-downtime-ms sla))
+               (false? (:six-nines-met? sla))
+               (seq (:breach-intervals sla))))
       ;; Error budget for 24h six-nines is 86.4 ms, so remaining is negative
       (is (< (:error-budget-remaining-ms sla) 0.0))
       ;; Per-node fleet availability divides 30,000 ms by 6 * 86,400,000
@@ -756,8 +756,8 @@
           sla-3 (obs/compute-six-nines-sla [(ok-node "node1") (ok-node "node2") (ok-node "node3")
                                             (stalled-node "ns1") (stalled-node "ns2") (stalled-node "ns3")]
                                            {:window-ms win-ms :now-ms (+ t0 120000)})]
-      (is (= 0 (:cluster-breach-ms sla-1)))
-      (is (= 60000 (:node-service-downtime-ms sla-1)))
-      (is (true? (:six-nines-met? sla-1)))
-      (is (= 60000 (:cluster-breach-ms sla-3)))
+      (is (and (= 0 (:cluster-breach-ms sla-1))
+               (= 60000 (:node-service-downtime-ms sla-1))
+               (true? (:six-nines-met? sla-1))
+               (= 60000 (:cluster-breach-ms sla-3))))
       (is (false? (:six-nines-met? sla-3))))))

@@ -22,7 +22,6 @@
  {:fn "bitecho.light-node.cli/legacy-verb-diagnostics" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.schema/legacy-cli-aliases" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.shell.http/dist-dual-response" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
- {:fn "bitecho.shell.light-node-shared/legacy-http-upload-artifact!" :introduced "BIP-039" :sunset-by "BIP-081-W6"}
  {:fn "bitecho.transport.rpc/legacy-http-sunset-releases" :introduced "BIP-039" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.transport.rpc/legacy-http-protocol-prefixes" :introduced "BIP-039" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.transport.rpc/legacy-http-route-allowed?" :introduced "BIP-039" :sunset-by "BIP-081-W8"}]

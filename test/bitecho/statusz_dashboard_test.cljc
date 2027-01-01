@@ -97,12 +97,12 @@
       (let [r1 (sd/normalize-node-telemetry "ns1" bad)
             r2 (sd/summarize-fleet-telemetry bad)
             r3 (sd/normalize-light-node-status bad)]
-        (is (false? (:ok? r1)))
-        (is (= :invalid-node-telemetry (:error r1)))
-        (is (= :fx/diagnose (get-in r1 [:diagnostics 0 :fx/type])))
-        (is (false? (:ok? r2)))
-        (is (= :invalid-fleet-telemetry-input (:error r2)))
-        (is (false? (:ok? r3)))
+        (is (and (false? (:ok? r1))
+                 (= :invalid-node-telemetry (:error r1))
+                 (= :fx/diagnose (get-in r1 [:diagnostics 0 :fx/type]))
+                 (false? (:ok? r2))
+                 (= :invalid-fleet-telemetry-input (:error r2))
+                 (false? (:ok? r3))))
         (is (= :invalid-light-node-status (:error r3)))))))
 
 (deftest normalize-light-node-status-redaction-and-projection-test
@@ -121,12 +121,12 @@
                "security_flags" {"principal_id" "echp1abc" "sig_alg" "mldsa65" "require_pqc" true}
                "diagnostics" {"p2p_relayed" 19 "validator_relay_send_failed" 2 "zero_count" 0}}
           proj (sd/normalize-light-node-status raw)]
-      (is (true? (:ok? proj)))
-      (is (true? (:connected? proj)))
-      (is (= 280368 (:finalized-epoch proj)))
-      (is (= 5000 (:balance proj)))
-      (is (= 2 (:p2p-open proj)))
-      (is (= ["p2p_relayed" 19] (first (:top-diagnostics proj))))
+      (is (and (true? (:ok? proj))
+               (true? (:connected? proj))
+               (= 280368 (:finalized-epoch proj))
+               (= 5000 (:balance proj))
+               (= 2 (:p2p-open proj))
+               (= ["p2p_relayed" 19] (first (:top-diagnostics proj)))))
       (is (= 2 (count (:top-diagnostics proj)))))))
 
 (deftest mcp-bridge-read-only-statusz-classification-test
@@ -151,13 +151,13 @@
                                 :epoch 280368
                                 :privkey_hex "deadbeef"
                                 :instance_lock {:lock_id "/tmp/lock" :holder_pid 99}}})]
-      (is (true? (:ok? cls)))
-      (is (= :read-only (:safety cls)))
-      (is (true? (:ok? dec)))
-      (is (= :execute-rpc (:action dec)))
-      (is (= 280368 (get-in sanitized [:statusz :epoch])))
-      (is (= "[REDACTED]" (get-in sanitized [:statusz :privkey_hex])))
-      (is (= "[REDACTED]" (get-in sanitized [:statusz :instance_lock :lock_id])))
+      (is (and (true? (:ok? cls))
+               (= :read-only (:safety cls))
+               (true? (:ok? dec))
+               (= :execute-rpc (:action dec))
+               (= 280368 (get-in sanitized [:statusz :epoch]))
+               (= "[REDACTED]" (get-in sanitized [:statusz :privkey_hex]))
+               (= "[REDACTED]" (get-in sanitized [:statusz :instance_lock :lock_id]))))
       (doseq [bad-args [{"cmd" "statusz" "url" "https://169.254.169.254/latest"}
                         {"cmd" "statusz" "relay_url" "https://evil.example"}
                         {"cmd" "statusz" "relay" "http://127.0.0.1:8080"}
@@ -180,11 +180,11 @@
           (is (false? (:ok? bad-dec)))
           (is (= :reject (:action bad-dec)))))
       (testing "clamp-statusz-timeout-ms enforces strict [500, 15000] bounds"
-        (is (= 4000 (sd/clamp-statusz-timeout-ms nil)))
-        (is (= 4000 (sd/clamp-statusz-timeout-ms "not-a-number")))
-        (is (= 500 (sd/clamp-statusz-timeout-ms -100)))
-        (is (= 500 (sd/clamp-statusz-timeout-ms 10)))
-        (is (= 8000 (sd/clamp-statusz-timeout-ms "8000")))
+        (is (and (= 4000 (sd/clamp-statusz-timeout-ms nil))
+                 (= 4000 (sd/clamp-statusz-timeout-ms "not-a-number"))
+                 (= 500 (sd/clamp-statusz-timeout-ms -100))
+                 (= 500 (sd/clamp-statusz-timeout-ms 10))
+                 (= 8000 (sd/clamp-statusz-timeout-ms "8000"))))
         (is (= 15000 (sd/clamp-statusz-timeout-ms 999999)))))))
 
 (deftest statusz-app-csp-validator-negative-cases-test

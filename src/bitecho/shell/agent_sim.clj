@@ -176,7 +176,7 @@
                                   (deliver ready-prom true)))
                      :on-close (fn [_]
                                  (vreset! channel-id nil))
-                     :on-message (fn [_] nil)}]
+                     :on-message (constantly nil)}]
       (api/start! node remote-sdp callbacks)
       (let [connected? (deref ready-prom timeout-ms false)]
         {:agent-id agent-idx

@@ -62,14 +62,14 @@
                      :genesis-ledger {pub-hex {:balance 1000 :seq 0 :deps []}}
                      :epoch-entropy "genesis-entropy-test")
           state (sm/init-state peers pub-hex cfg)]
-      (is (some? state))
-      (is (= pub-hex (:node-pubkey state)))
-      (is (= 0 (:epoch state)))
-      (is (= "genesis-entropy-test" (:epoch-entropy state)))
-      (is (= 1000 (:balance (get-in state [:ledger pub-hex]))))
-      (is (record? (get-in state [:ledger pub-hex])))
-      (is (vector? (:basalt-view state)))
-      (is (map? (:murmur-cache state)))
+      (is (and (some? state)
+               (= pub-hex (:node-pubkey state))
+               (= 0 (:epoch state))
+               (= "genesis-entropy-test" (:epoch-entropy state))
+               (= 1000 (:balance (get-in state [:ledger pub-hex])))
+               (record? (get-in state [:ledger pub-hex]))
+               (vector? (:basalt-view state))
+               (map? (:murmur-cache state))))
       (is (set? (:contagion-known-ids state))))))
 
 (deftest state-machine-tick-portability-test
@@ -78,10 +78,10 @@
           pub-hex (basalt/bytes->hex (:public kp))
           state (sm/init-state [] pub-hex config/default-config)
           res (sm/handle-event state {:type :tick})]
-      (is (map? res))
-      (is (contains? res :state))
-      (is (contains? res :commands))
-      (is (vector? (:commands res)))
+      (is (and (map? res)
+               (contains? res :state)
+               (contains? res :commands)
+               (vector? (:commands res))))
       (is (= 1 (:epoch (:state res)))))))
 
 (deftest state-machine-transfer-event-portability-test
@@ -107,10 +107,10 @@
                           :payload (fressian/encode-canonical {:transfer (into {} tx)})}
           res (sm/handle-event state transfer-event)
           new-state (:state res)]
-      (is (some? new-state))
-      (is (= 350 (:balance (get-in new-state [:ledger alice-pub]))))
-      (is (= 250 (:balance (get-in new-state [:ledger bob-pub]))))
-      (is (= 1 (:seq (get-in new-state [:ledger alice-pub]))))
+      (is (and (some? new-state)
+               (= 350 (:balance (get-in new-state [:ledger alice-pub])))
+               (= 250 (:balance (get-in new-state [:ledger bob-pub])))
+               (= 1 (:seq (get-in new-state [:ledger alice-pub])))))
       (is (= [expected-hash] (:deps (get-in new-state [:ledger alice-pub])))))))
 
 (defspec ^{:doc "Property: State machine balance conservation under arbitrary sequence of valid transfers"}
@@ -508,13 +508,13 @@
           turn-tc (dc-turn/init-turn-client {:username "u" :password "p"})
           framed (dc-tcp/encode-rfc4571-frame (dc-buf/utf8->bytes "hello-rfc4571"))
           deframed (dc-tcp/decode-rfc4571-stream dc-buf/empty-bytes framed)]
-      (is (true? (dc-dtls/verify-peer-fingerprint mock-engine fp-b)))
-      (is (= "u1" (:ice-ufrag conn)))
-      (is (= 5010 (:port parsed-cand)))
-      (is (= "bitecho" (:label dcep-msg)))
-      (is (= 42 (:verification-tag decoded-sctp)))
-      (is (pos? (dc-buf/buf-remaining stun-req)))
-      (is (= :idle (:state turn-tc)))
+      (is (and (true? (dc-dtls/verify-peer-fingerprint mock-engine fp-b))
+               (= "u1" (:ice-ufrag conn))
+               (= 5010 (:port parsed-cand))
+               (= "bitecho" (:label dcep-msg))
+               (= 42 (:verification-tag decoded-sctp))
+               (pos? (dc-buf/buf-remaining stun-req))
+               (= :idle (:state turn-tc))))
       (is (= "hello-rfc4571" (dc-buf/bytes->utf8 (first (:frames deframed))))))))
 
 (deftest m2b-real-dtls-engine-and-node-main-lifecycle-test
@@ -539,10 +539,10 @@
                 out-a (mapcat #(:packets (dc-dtls/handshake-step eng-a %))
                               (if (seq out-b) out-b (if (seq to-a) to-a [nil])))]
             (recur (inc step) (vec out-a) []))))
-      (is (true? (dc-dtls/handshake-finished? eng-a)))
-      (is (true? (dc-dtls/handshake-finished? eng-b)))
-      (is (true? (dc-dtls/verify-peer-fingerprint eng-a (:fingerprint cert-b))))
-      (is (true? (dc-dtls/verify-peer-fingerprint eng-b (:fingerprint cert-a))))
+      (is (and (true? (dc-dtls/handshake-finished? eng-a))
+               (true? (dc-dtls/handshake-finished? eng-b))
+               (true? (dc-dtls/verify-peer-fingerprint eng-a (:fingerprint cert-b)))
+               (true? (dc-dtls/verify-peer-fingerprint eng-b (:fingerprint cert-a)))))
       (let [plain (dc-buf/utf8->bytes "m2b-dtls-payload")
             wrapped (:bytes (dc-dtls/wrap-app-data eng-a plain))
             unwrapped (:bytes (dc-dtls/unwrap-packet eng-b wrapped))
@@ -557,13 +557,13 @@
              [c3 eff3] (conn-core/transition-conn c2 {:type :on-close :generation 0})
              parsed-serve (node-main/parse-light-node-args ["serve" "--autonomous" "--transport" "connect" "--proxy" "http://127.0.0.1:8888"])
              parsed-send (node-main/parse-light-node-args ["send" "--session-id" "s-1" "--text" "hi" "--burn" "500"])]
-         (is (empty? eff1))
-         (is (= :open (:phase c2)))
-         (is (= 1 (:ignored-stale c3)))
-         (is (= :ignore-stale (:code (first eff3))))
-         (is (= :serve (:mode parsed-serve)))
-         (is (= :connect (:transport parsed-serve)))
-         (is (= "http://127.0.0.1:8888" (:proxy parsed-serve)))
+         (is (and (empty? eff1)
+                  (= :open (:phase c2))
+                  (= 1 (:ignored-stale c3))
+                  (= :ignore-stale (:code (first eff3)))
+                  (= :serve (:mode parsed-serve))
+                  (= :connect (:transport parsed-serve))
+                  (= "http://127.0.0.1:8888" (:proxy parsed-serve))))
          (is (= {"cmd" "send" "session_id" "s-1" "text" "hi" "burn" 500} (:cmd-map parsed-send)))))))
 
 ;; Graduated from test/bitecho/wave16a_bip058_bft_config_cutover_test.cljc (Wave 9B)

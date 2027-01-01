@@ -153,7 +153,7 @@
    with `:telemetry-digest-too-large`."
   [{:keys [subnet-id key-epoch epoch-finalized witness-epoch prev-cid digest dek reader kem-provider]}]
   (let [norm-sub (sb/normalize-subnet-id subnet-id)
-        norm-prev (when (some? prev-cid) (str/lower-case (str/trim (str prev-cid))))]
+        norm-prev (when (some? prev-cid) (schema/lower-trim (str prev-cid)))]
     (cond
       (nil? norm-sub)
       (arch-fail :invalid-subnet-id)
@@ -299,7 +299,7 @@
 (defn- fast-merkle-leaf-hash
   [ptr]
   (let [canon (data/canonical-pointer-map ptr)
-        sig (when-let [s (:pointer/sig ptr)] (str/lower-case (str/trim (str s))))
+        sig (when-let [s (:pointer/sig ptr)] (schema/lower-trim (str s)))
         enc (fressian/encode-canonical ["bitecho-merkle-leaf-v1" canon sig])
         prefixed #?(:clj (let [n (alength ^bytes enc)
                                out (byte-array (inc n))]
@@ -423,7 +423,7 @@
                                      (> (+ glob-used actual-next) global-max-unsealed-bytes))
                                (arch-fail :telemetry-range-cap-exceeded {:reason :max-unsealed-bytes
                                                                          :total-bytes actual-next})
-                               (recur (when-let [p (:prev-cid snap)] (str/lower-case (str/trim (str p))))
+                               (recur (when-let [p (:prev-cid snap)] (schema/lower-trim (str p)))
                                       (conj seen cur-cid)
                                       (conj acc unsealed)
                                       actual-next
@@ -645,7 +645,7 @@
               (string? k) k
               :else nil)]
     (when raw
-      (contains? extra-forbidden-ip-keys (str/lower-case (str/trim raw))))))
+      (contains? extra-forbidden-ip-keys (schema/lower-trim raw)))))
 
 (defn- redact-ip-str
   "Replaces embedded IPv4 and IPv6 literals inside `s` with `[redacted-ip]`.
@@ -873,7 +873,7 @@
                                              (map-get-alias clean-digest [:subnet :subnet-id :subnet_id "subnet" "subnet_id"]))]
                               (sb/normalize-subnet-id s))
                    norm-snap (when (schema/non-blank-str? snapshot-cid)
-                               (let [c (str/lower-case (str/trim snapshot-cid))]
+                               (let [c (schema/lower-trim snapshot-cid)]
                                  (when (schema/valid-cid64? c) c)))
                    head-ep (safe-nonneg-long (map-get-alias clean-digest [:head-epoch :head_epoch "head_epoch" "head-epoch"]) 0)
                    fin-ep (safe-nonneg-long (or epoch-finalized

@@ -161,10 +161,10 @@
                         (boolean? (:authenticated? %))
                         (>= (:idle-ms %) 10000))
                   @diag-box))
-      (is (= 12 (count @closed-nodes)))
-      (is (contains? after "live-auth-1"))
-      (is (= :open (get-in after ["live-auth-1" :phase])))
-      (is (<= (count closed-after) core-mesh/default-max-agent-conn-tombstones))
+      (is (and (= 12 (count @closed-nodes))
+               (contains? after "live-auth-1")
+               (= :open (get-in after ["live-auth-1" :phase]))
+               (<= (count closed-after) core-mesh/default-max-agent-conn-tombstones)))
       ;; Cumulative Rule 5 totals conserved (12*1 + 10*2 = 32 dropped, 10*1 = 10 ignored-stale)
       (is (= 32 (reduce + 0 (map #(:dropped % 0) (vals after)))))
       (is (= 10 (reduce + 0 (map #(:ignored-stale % 0) (vals after)))))))
@@ -179,9 +179,9 @@
                       {:apply-event! (fn [_ _ _] nil)
                        :on-diagnostics! (fn [_] nil)
                        :max-tombstones core-mesh/default-max-agent-conn-tombstones})]
-      (is (= 0 reaped-cnt))
-      (is (<= (count @conns-atom) core-mesh/default-max-agent-conn-tombstones))
-      (is (= 25 (reduce + 0 (map #(:dropped % 0) (vals @conns-atom)))))
+      (is (and (= 0 reaped-cnt)
+               (<= (count @conns-atom) core-mesh/default-max-agent-conn-tombstones)
+               (= 25 (reduce + 0 (map #(:dropped % 0) (vals @conns-atom))))))
       (is (= 25 (reduce + 0 (map #(:ignored-stale % 0) (vals @conns-atom))))))))
 
 (deftest forward-gossip-skips-down-and-failed-agent-tombstones-test

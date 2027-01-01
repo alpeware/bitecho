@@ -102,12 +102,12 @@
           diag-reasons (set (map :reason (:diagnostics res)))]
       (is (true? (:ok? res)))
       (is (= #{"GOOD-ITEM"} item-ids) "only verified non-rolled-back actor logs may enter the fold")
-      (is (contains? diag-reasons :tracker-actor-authority-mismatch))
-      (is (contains? diag-reasons :tracker-actor-id-mismatch))
-      (is (contains? diag-reasons :tracker-actor-seq-rollback))
-      (is (true? (get-in res [:actor-freshness :vector :verified?])))
-      (is (false? (get-in res [:actor-freshness :nexus :verified?])))
-      (is (false? (get-in res [:actor-freshness :lumen :verified?])))
+      (is (and (contains? diag-reasons :tracker-actor-authority-mismatch)
+               (contains? diag-reasons :tracker-actor-id-mismatch)
+               (contains? diag-reasons :tracker-actor-seq-rollback)
+               (true? (get-in res [:actor-freshness :vector :verified?]))
+               (false? (get-in res [:actor-freshness :nexus :verified?]))
+               (false? (get-in res [:actor-freshness :lumen :verified?]))))
       (is (false? (get-in res [:actor-freshness :axiom :verified?]))))))
 
 (deftest pinned-live-fold-all-failed-returns-error-test
@@ -117,9 +117,9 @@
                           {:actor :nexus :authority nil :seq nil :cid nil :log nil}
                           {:actor :vector :authority nil :seq nil :cid nil :log nil}]
           res (td/live-fold-pinned-actor-logs failed-entries {:pinned-pubkeys pinned-pks :now-ms 1797350000000})]
-      (is (false? (:ok? res)))
-      (is (= :no-verified-actor-logs (:error res)))
-      (is (nil? (:snapshot res)))
+      (is (and (false? (:ok? res))
+               (= :no-verified-actor-logs (:error res))
+               (nil? (:snapshot res))))
       (is (some #(= :no-verified-actor-logs (:reason %)) (:diagnostics res))))))
 
 (deftest advance-actor-high-water-seqs-monotonic-test
@@ -157,9 +157,9 @@
              bshell (slurp "src/bitecho/shell/browser.cljc")
              verb-fn-idx (.indexOf src "(defn exec-light-node-verb")
              verb-section (subs src verb-fn-idx (min (count src) (+ verb-fn-idx 3500)))]
-         (is (.contains verb-section "(= norm-verb \"tracker-live-fold\")"))
-         (is (.contains verb-section "(execute-tracker-live-fold! node-atom params-clj resolve)"))
-         (is (.contains src ":tracker-actor-high-water-seqs"))
+         (is (and (.contains verb-section "(= norm-verb \"tracker-live-fold\")")
+                  (.contains verb-section "(execute-tracker-live-fold! node-atom params-clj resolve)")
+                  (.contains src ":tracker-actor-high-water-seqs")))
          (is (.contains (str src "\n" bshell) "advance-actor-high-water-seqs")))))
 
   (testing "FOLLOWUP-PROCESS-DOCS-CIRCLE-SIX-SEATS: optional :prism emits warning before expiry/publish and fails closed on expiry, rollback, or non-404 failure"
@@ -207,22 +207,22 @@
       (is (true? (:ok? res-missing)))
       (is (= [{:severity :warning :reason :optional-actor-log-absent :actor :prism}]
              (mapv #(select-keys % [:severity :reason :actor]) (:diagnostics res-missing))))
-      (is (true? (get-in res-missing [:actor-freshness :prism :optional?])))
-      (is (true? (get-in res-missing [:actor-freshness :prism :missing?])))
-      (is (false? (get-in res-missing [:actor-freshness :prism :verified?])))
-      (is (true? (:ok? res-pub)))
-      (is (empty? (:diagnostics res-pub)))
-      (is (true? (get-in res-pub [:actor-freshness :prism :verified?])))
-      (is (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items])))))
+      (is (and (true? (get-in res-missing [:actor-freshness :prism :optional?]))
+               (true? (get-in res-missing [:actor-freshness :prism :missing?]))
+               (false? (get-in res-missing [:actor-freshness :prism :verified?]))
+               (true? (:ok? res-pub))
+               (empty? (:diagnostics res-pub))
+               (true? (get-in res-pub [:actor-freshness :prism :verified?]))
+               (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items]))))))
       (is (= :optional-actor-tolerance-expired
              (get-in res-expired [:actor-freshness :prism :error])))
       (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-expired)))
       (is (= :tracker-actor-seq-rollback
              (get-in res-rollback [:actor-freshness :prism :error])))
-      (is (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics res-rollback)))
-      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics non-404-prism)))
-      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics bad-required)))
-      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics spoofed-prism)))
+      (is (and (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics res-rollback))
+               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics non-404-prism))
+               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics bad-required))
+               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics spoofed-prism))))
       (is (some #(and (= :warning (:severity %))
                       (= :optional-actor-log-absent (:reason %))
                       (= :prism (:actor %)))
@@ -280,9 +280,9 @@
                       (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" throw-500)))
          (is (thrown? clojure.lang.ExceptionInfo
                       (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" bad-sha-fn)))
-         (is (.contains browser-src "\"not_found\" true"))
-         (is (.contains browser-src "saw-404?"))
-         (is (.contains browser-src "(true? (get m \"not_found\"))"))
+         (is (and (.contains browser-src "\"not_found\" true")
+                  (.contains browser-src "saw-404?")
+                  (.contains browser-src "(true? (get m \"not_found\"))")))
          (is (.contains (str browser-src "\n" (slurp "src/bitecho/shell/browser.cljc"))
                         "(:error f) (assoc \"error\" (name (:error f)))"))
          (let [js-script (str "const t = require('./web/app/tracker/tracker.js');"
@@ -427,18 +427,18 @@
                                                         {:fetch-artifact-fn fetch-fn
                                                          :prior-cids prior
                                                          :now-ms 1797350000100})]
-           (is (= {:axiom log-cid} prior))
-           (is (= :axiom (:actor actor-res)))
-           (is (= log-cid (:cid actor-res)))
-           (is (= 42 (:seq actor-res)))
-           (is (= log-edn (:log actor-res)))
-           (is (= 2 (count @invoked-cmds)))
+           (is (and (= {:axiom log-cid} prior)
+                    (= :axiom (:actor actor-res))
+                    (= log-cid (:cid actor-res))
+                    (= 42 (:seq actor-res))
+                    (= log-edn (:log actor-res))
+                    (= 2 (count @invoked-cmds))))
            (let [cmd0 (first @invoked-cmds)]
-             (is (= "node" (first cmd0)))
-             (is (= "dist/bitecho-light-node.cjs" (second cmd0)))
-             (is (some #(= "--state-dir" %) cmd0))
-             (is (some #(= "--subnet-id" %) cmd0))
-             (is (some #(= "--relay-url" %) cmd0))
+             (is (and (= "node" (first cmd0))
+                      (= "dist/bitecho-light-node.cjs" (second cmd0))
+                      (some #(= "--state-dir" %) cmd0)
+                      (some #(= "--subnet-id" %) cmd0)
+                      (some #(= "--relay-url" %) cmd0)))
              (is (some #(= "--out" %) cmd0)))))
 
        (testing "FIX-TRACKER-FOLD-STORAGE-RPC: 404 / missing-artifact / pointer-not-found preserves optional-actor-tolerated? and fetch-prior-actor-cids -> {}"
@@ -642,13 +642,13 @@
       (is (= 1 (count summaries)))
       (is (= "MILESTONE-TESTNET" (:item-id ms)))
       (is (= 3 (:total-deps ms)) "Transitive closure includes P0-DONE, P0-READY, and P0-BLOCKED")
-      (is (= 1 (:closed-count ms)))
-      (is (= ["P0-READY"] (mapv :item-id (:ready-deps ms))))
-      (is (= ["P0-BLOCKED"] (mapv :item-id (:blocked-deps ms))))
-      (is (str/includes? md "## Milestone: MILESTONE-TESTNET"))
-      (is (str/includes? md "**1/3** P0 dependencies closed (`2` remaining)"))
-      (is (str/includes? md "**P0-READY**"))
-      (is (str/includes? md "**P0-BLOCKED**"))
+      (is (and (= 1 (:closed-count ms))
+               (= ["P0-READY"] (mapv :item-id (:ready-deps ms)))
+               (= ["P0-BLOCKED"] (mapv :item-id (:blocked-deps ms)))
+               (str/includes? md "## Milestone: MILESTONE-TESTNET")
+               (str/includes? md "**1/3** P0 dependencies closed (`2` remaining)")
+               (str/includes? md "**P0-READY**")
+               (str/includes? md "**P0-BLOCKED**")))
       (is (< (.indexOf md "## Milestone: MILESTONE-TESTNET")
              (.indexOf md "## Waiting on Simon"))
           "Milestone critical-path section must appear above Waiting on Simon"))))

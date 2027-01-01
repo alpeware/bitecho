@@ -19,7 +19,7 @@
   "Tracker states representing active work in flight."
   #{:implementing :verifying :in-progress})
 
-(def ^:private priority-rank
+(def ^:private dash-priority-rank
   {:p0 0 :p1 1 :p2 2 :p3 3})
 
 (def ^:private ms-per-day 86400000)
@@ -45,7 +45,7 @@
   [items]
   (->> items
        (sort-by (fn [item]
-                  [(get priority-rank (:priority item) 9)
+                  [(get dash-priority-rank (:priority item) 9)
                    (str (:item-id item))]))
        vec))
 
@@ -280,7 +280,7 @@
   [a]
   (cond
     (keyword? a) a
-    (string? a) (keyword (str/lower-case (str/trim a)))
+    (string? a) (keyword (schema/lower-trim a))
     :else nil))
 
 (def max-tracker-query-chars
@@ -297,7 +297,7 @@
      (let [s (:seq info)
            pk (schema/normalize-hex (or (:authority info) (get tracker/canonical-actor-pubkeys actor)))]
        (if (and (true? (:verified? info)) (number? s) pk)
-         (let [cur (or (get acc pk) (get acc actor))]
+         (let [cur (schema/kget acc pk actor)]
            (assoc acc pk (if (number? cur) (max (long cur) (long s)) (long s))))
          acc)))
    (or prev-seqs {})
@@ -327,8 +327,7 @@
                   log (:log entry)
                   seq-num (when (number? (or (:seq entry) (:seq log)))
                             (long (or (:seq entry) (:seq log))))
-                  prev-seq (let [raw-prev (or (get prev-map expected-pk)
-                                              (get prev-map actor))]
+                  prev-seq (let [raw-prev (schema/kget prev-map expected-pk actor)]
                              (when (number? raw-prev) (long raw-prev)))
                   cid (:cid entry)
                   base-fresh {:actor actor
@@ -588,14 +587,14 @@
   (when (map? m)
     (let [cid (or (:code-target-cid m) (get m "code-target-cid")
                   (:light-node-cid m) (get m "light-node-cid"))]
-      {:target-version (or (:target-version m) (get m "target-version"))
-       :seq (when-let [s (or (:seq m) (get m "seq"))] (long s))
-       :activate-at-epoch (when-let [e (or (:activate-at-epoch m) (get m "activate-at-epoch"))] (long e))
-       :code-target-cid (when (string? cid) (str/lower-case (str/trim cid)))
-       :full-node-cid (when-let [f (or (:full-node-cid m) (get m "full-node-cid"))]
-                        (str/lower-case (str/trim (str f))))
-       :browser-cid (when-let [b (or (:browser-cid m) (get m "browser-cid"))]
-                      (str/lower-case (str/trim (str b))))})))
+      {:target-version (schema/kget m :target-version "target-version")
+       :seq (when-let [s (schema/kget m :seq "seq")] (long s))
+       :activate-at-epoch (when-let [e (schema/kget m :activate-at-epoch "activate-at-epoch")] (long e))
+       :code-target-cid (when (string? cid) (schema/lower-trim cid))
+       :full-node-cid (when-let [f (schema/kget m :full-node-cid "full-node-cid")]
+                        (schema/lower-trim (str f)))
+       :browser-cid (when-let [b (schema/kget m :browser-cid "browser-cid")]
+                      (schema/lower-trim (str b)))})))
 
 (defn compute-soak-and-roll-summary
   "Pure Sans-IO summary of soak-gated tracker items and fleet/web-app release roll status
@@ -703,14 +702,14 @@
            active-soaks (->> raw-soaks
                              (remove :disposition-required?)
                              (sort-by (fn [s]
-                                        [(get priority-rank (:priority s) 9)
+                                        [(get dash-priority-rank (:priority s) 9)
                                          (or (:remaining-ms s) 9223372036854775807)
                                          (str (:item-id s))]))
                              vec)
            elapsed-soaks (->> raw-soaks
                               (filter :disposition-required?)
                               (sort-by (fn [s]
-                                         [(get priority-rank (:priority s) 9)
+                                         [(get dash-priority-rank (:priority s) 9)
                                           (- (long (:overdue-ms s)))
                                           (str (:item-id s))]))
                               vec)
@@ -745,11 +744,11 @@
                           :has-active? (some? norm-active)
                           :has-canary? (some? norm-canary)}))
            norm-web (when (map? web-release)
-                      {:version (or (:version web-release) (get web-release "version"))
-                       :seq (when-let [s (or (:seq web-release) (get web-release "seq"))] (long s))
-                       :pointer-seq (when-let [ps (or (:pointer-seq web-release) (get web-release "pointer-seq"))] (long ps))
-                       :published-at-ms (when-let [ts (or (:published-at-ms web-release) (get web-release "published-at-ms"))] (long ts))
-                       :cid (or (:cid web-release) (get web-release "cid"))})]
+                      {:version (schema/kget web-release :version "version")
+                       :seq (when-let [s (schema/kget web-release :seq "seq")] (long s))
+                       :pointer-seq (when-let [ps (schema/kget web-release :pointer-seq "pointer-seq")] (long ps))
+                       :published-at-ms (when-let [ts (schema/kget web-release :published-at-ms "published-at-ms")] (long ts))
+                       :cid (schema/kget web-release :cid "cid")})]
        {:ok? true
         :schema soak-and-roll-schema
         :now-ms eff-now

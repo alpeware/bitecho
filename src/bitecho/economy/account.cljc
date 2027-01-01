@@ -212,7 +212,7 @@
 (defn vault-long0
   "Coerces `x` or `(get m k)` to long with default 0 (or `d`)."
   ([x] (long (or x 0)))
-  ([m k] (long (or (get m k) 0)))
+  ([m k] (long (get m k 0)))
   ([m k d] (long (or (get m k) d))))
 
 (defn default-bootstrap-sunset-epoch-for-length

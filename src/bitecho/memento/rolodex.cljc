@@ -10,6 +10,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.memento.constants :as mc]
+            [bitecho.schema :as schema]
             [clojure.set :as set]))
 
 ;; =============================================================================
@@ -118,8 +119,8 @@
                  :peer-pubkey (:peer-pubkey entry)
                  :subnet-id (:subnet-id entry)
                  :transport (:transport entry)
-                 :last-seq (long (or (:last-seq entry) 0))
-                 :opened-at-ms (long (or (:opened-at-ms entry) 0))}]
+                 :last-seq (schema/long0 (:last-seq entry))
+                 :opened-at-ms (schema/long0 (:opened-at-ms entry))}]
         {:state state
          :subnets subnets-map
          :open-sessions (assoc sessions-map sess-id rec)
@@ -187,8 +188,8 @@
               :subnets (or (:subnets rolodex) {})
               :open-sessions (or (:open-sessions rolodex) {})
               :revoked-actions (:revoked-actions rolodex)
-              :total-bytes-at-rest (long (or (:total-bytes-at-rest rolodex) 0))
-              :rotation-epoch (long (or (:rotation-epoch rolodex) 0))
+              :total-bytes-at-rest (schema/long0 (:total-bytes-at-rest rolodex))
+              :rotation-epoch (schema/long0 (:rotation-epoch rolodex))
               :node-role (or (:node-role rolodex) :light)}]
     (assoc base :snapshot-cid (snapshot-checksum base))))
 
@@ -340,7 +341,7 @@
         (halt-with-diagnose rolodex (:code cap-res) (dissoc cap-res :ok? :code))
 
         :else
-        (let [base-count (long (or (:diagnostics-count rolodex) 0))
+        (let [base-count (schema/long0 (:diagnostics-count rolodex))
               clamp-diags (map-indexed
                            (fn [idx c]
                              (merge {:fx/type :fx/diagnose
@@ -378,7 +379,7 @@
                :peer-pubkey (:peer-pubkey event)
                :transport (:transport event)
                :peer-role (or (:peer-role event) :transient-poller)
-               :opened-at-ms (long (or (:opened-at-ms event) 0))}]
+               :opened-at-ms (schema/long0 (:opened-at-ms event))}]
       [(assoc-in rolodex [:ephemeral-sockets sock-id] rec)
        []])
 
@@ -387,12 +388,12 @@
      []]
 
     :complete-rotation
-    (let [retained (long (or (:retained-snapshot-bytes event) 0))
+    (let [retained (schema/long0 (:retained-snapshot-bytes event))
           policy (:retention-policy rolodex)]
       (if (and policy (> retained (:max-bytes policy)))
         (halt-with-diagnose rolodex :retention-bound-exceeded
                             {:retained-snapshot-bytes retained :max-bytes (:max-bytes policy)})
-        (let [next-epoch (inc (long (or (:rotation-epoch rolodex) 0)))
+        (let [next-epoch (inc (schema/long0 (:rotation-epoch rolodex)))
               grace-n (long (or (:rotation-grace-epochs rolodex) mc/min-rotation-grace-epochs))
               rot-rec {:rotation-epoch next-epoch
                        :pinned-config-cid (:network-config-cid rolodex)
@@ -414,8 +415,8 @@
           cap-check (check-bounded-caps rolodex event)
           acct (:storage-accounting event)
           policy (:retention-policy rolodex)
-          entry-bytes (long (or (:bytes-at-rest acct) 0))
-          projected-bytes (+ (long (or (:total-bytes-at-rest rolodex) 0)) entry-bytes)]
+          entry-bytes (schema/long0 (:bytes-at-rest acct))
+          projected-bytes (+ (schema/long0 (:total-bytes-at-rest rolodex)) entry-bytes)]
       (cond
         (not= :idle (:phase rolodex))
         (halt-with-diagnose rolodex :writer-not-idle {:current-phase (:phase rolodex)})
@@ -436,7 +437,7 @@
         (halt-with-diagnose rolodex :retention-bound-exceeded
                             {:projected-bytes projected-bytes :max-bytes (:max-bytes policy)})
 
-        (and policy (>= (long (or (:entries-since-rotation rolodex) 0)) (:max-entries policy)))
+        (and policy (>= (schema/long0 (:entries-since-rotation rolodex)) (:max-entries policy)))
         (halt-with-diagnose rolodex :retention-bound-exceeded
                             {:entries-since-rotation (:entries-since-rotation rolodex)
                              :max-entries (:max-entries policy)})
@@ -608,16 +609,16 @@
               seq-num (:seq pending)
               {:keys [state subnets open-sessions revoked-actions]}
               (apply-entry-delta rolodex signed-entry (:snapshots rolodex))
-              entry-bytes (long (or (get-in signed-entry [:storage-accounting :bytes-at-rest]) 0))
-              next-bytes (+ (long (or (:total-bytes-at-rest rolodex) 0)) entry-bytes)
-              next-since-rot (inc (long (or (:entries-since-rotation rolodex) 0)))
+              entry-bytes (schema/long0 (get-in signed-entry [:storage-accounting :bytes-at-rest]))
+              next-bytes (+ (schema/long0 (:total-bytes-at-rest rolodex)) entry-bytes)
+              next-since-rot (inc (schema/long0 (:entries-since-rotation rolodex)))
               policy (:retention-policy rolodex)
               rotate? (and policy (>= next-since-rot (:rotate-every-entries policy)))
               new-head {:seq seq-num
                         :head-cid cid
                         :gen cb-gen
                         :memory-head-cid (:memory-head-cid pending)}
-              rot-epoch (long (or (:rotation-epoch rolodex) 0))
+              rot-epoch (schema/long0 (:rotation-epoch rolodex))
               grace-n (long (or (:rotation-grace-epochs rolodex) mc/min-rotation-grace-epochs))
               effs (cond-> [{:type :emit
                              :gen cb-gen
@@ -651,8 +652,8 @@
 
     :crash-and-restart
     (let [remote-head (or (:remote-head event) (:head rolodex))
-          remote-seq (long (or (:seq remote-head) 0))
-          remote-gen (long (or (:gen remote-head) 0))
+          remote-seq (schema/long0 (:seq remote-head))
+          remote-gen (schema/long0 (:gen remote-head))
           remote-cid (:head-cid remote-head)
           next-gen (inc (max (:generation rolodex) remote-gen))
           unclaimed-published? (and (pos? remote-seq) (nil? remote-cid))]
@@ -691,7 +692,7 @@
            []])))
 
     :load-snapshot
-    (let [declared-bytes (long (or (:declared-bytes event) 0))
+    (let [declared-bytes (schema/long0 (:declared-bytes event))
           snap (:snapshot event)
           expected-cs (or (:expected-checksum event) (:snapshot-cid snap))
           actual-cs (when (map? snap) (snapshot-checksum snap))]
@@ -713,13 +714,13 @@
            []])))
 
     :apply-remote-entry
-    (let [declared-bytes (long (or (:declared-bytes event) 0))
+    (let [declared-bytes (schema/long0 (:declared-bytes event))
           entry (:entry event)
           cid (or (:cid event) (when entry (entry-cid entry)))
-          entry-seq (long (or (:seq entry) 0))
-          current-epoch (long (or (:rotation-epoch rolodex) 0))
-          incoming-epoch (when (some? (or (:epoch entry) (:rotation-epoch entry)))
-                           (long (or (:epoch entry) (:rotation-epoch entry))))
+          entry-seq (schema/long0 (:seq entry))
+          current-epoch (schema/long0 (:rotation-epoch rolodex))
+          incoming-epoch (when (some? (schema/kget entry :epoch :rotation-epoch))
+                           (long (schema/kget entry :epoch :rotation-epoch)))
           head (:head rolodex)
           head-seq (long (:seq head))
           existing-cid (get-in rolodex [:cids entry-seq])]
@@ -758,9 +759,9 @@
         :else
         (let [{:keys [state subnets open-sessions revoked-actions]}
               (apply-entry-delta rolodex entry (:snapshots rolodex))
-              entry-bytes (long (or (get-in entry [:storage-accounting :bytes-at-rest]) 0))
-              next-bytes (+ (long (or (:total-bytes-at-rest rolodex) 0)) entry-bytes)
-              next-since-rot (inc (long (or (:entries-since-rotation rolodex) 0)))
+              entry-bytes (schema/long0 (get-in entry [:storage-accounting :bytes-at-rest]))
+              next-bytes (+ (schema/long0 (:total-bytes-at-rest rolodex)) entry-bytes)
+              next-since-rot (inc (schema/long0 (:entries-since-rotation rolodex)))
               next-epoch (if (and (some? incoming-epoch) (> incoming-epoch current-epoch))
                            incoming-epoch
                            current-epoch)

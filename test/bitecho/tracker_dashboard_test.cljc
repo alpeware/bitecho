@@ -90,9 +90,9 @@
   (testing "malformed or non-tracker snapshots fail closed with counted :diagnose effect"
     (doseq [bad [nil "not-a-map" {} {:schema "wrong/v0" :items []} {:schema "bitecho/tracker-v1" :items "bad"}]]
       (let [res (td/compute-dashboard-stats bad {:now-ms base-now-ms})]
-        (is (false? (:ok? res)))
-        (is (= :invalid-tracker-snapshot (:error res)))
-        (is (= 1 (count (:diagnostics res))))
+        (is (and (false? (:ok? res))
+                 (= :invalid-tracker-snapshot (:error res))
+                 (= 1 (count (:diagnostics res)))))
         (is (= :fx/diagnose (:fx/type (first (:diagnostics res)))))))))
 
 (deftest tracker-app-csp-validator-negative-cases-test
@@ -344,16 +344,16 @@
                   :blocked-by ["CYCLE-1"]}]
           cls (td/classify-soak-safety-map items)
           bad-mode (td/filter-items-by-soak-mode items :bogus-mode)]
-      (is (= :soak-safe (get-in cls ["FEAT-TRACKER-SOAK-SAFE-FILTER" :soak-status])))
-      (is (= :soak-blocked (get-in cls ["BIP-SOAK" :soak-status])))
-      (is (= :soak-gate (get-in cls ["BIP-SOAK" :reason])))
-      (is (= :soak-blocked (get-in cls ["DOWNSTREAM-A" :soak-status])))
-      (is (= :transitive-soak-dep (get-in cls ["DOWNSTREAM-A" :reason])))
-      (is (= ["BIP-SOAK"] (get-in cls ["DOWNSTREAM-A" :blocked-by-soak])))
-      (is (= :soak-safe (get-in cls ["CYCLE-1" :soak-status])))
-      (is (= :soak-safe (get-in cls ["CYCLE-2" :soak-status])))
-      (is (false? (:ok? bad-mode)))
-      (is (= :invalid-soak-filter-mode (:error bad-mode)))
+      (is (and (= :soak-safe (get-in cls ["FEAT-TRACKER-SOAK-SAFE-FILTER" :soak-status]))
+               (= :soak-blocked (get-in cls ["BIP-SOAK" :soak-status]))
+               (= :soak-gate (get-in cls ["BIP-SOAK" :reason]))
+               (= :soak-blocked (get-in cls ["DOWNSTREAM-A" :soak-status]))
+               (= :transitive-soak-dep (get-in cls ["DOWNSTREAM-A" :reason]))
+               (= ["BIP-SOAK"] (get-in cls ["DOWNSTREAM-A" :blocked-by-soak]))
+               (= :soak-safe (get-in cls ["CYCLE-1" :soak-status]))
+               (= :soak-safe (get-in cls ["CYCLE-2" :soak-status]))
+               (false? (:ok? bad-mode))
+               (= :invalid-soak-filter-mode (:error bad-mode))))
       (is (= :fx/diagnose (:fx/type (first (:diagnostics bad-mode))))))))
 
 (deftest prop-past-soak-disposition-and-iso-deadline-test
@@ -405,12 +405,12 @@
                                            (empty? elapsed-diags)))))))]
       (is (:pass? res) (pr-str res)))
     (testing "parse-soak-deadline-ms handles valid ISO UTC tokens and rejects invalid calendar dates"
-      (is (= 1797481200000 (td/parse-soak-deadline-ms "48h-shadow-soak-2026-12-17t04:20z")))
-      (is (= 1797481200000 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:00Z")))
-      (is (= 1797481230500 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:30.500Z")))
-      (is (nil? (td/parse-soak-deadline-ms "48h-shadow-soak")))
-      (is (nil? (td/parse-soak-deadline-ms "soak-2026-02-30t04:20z")))
-      (is (nil? (td/parse-soak-deadline-ms "soak-2026-13-01t00:00z")))
+      (is (and (= 1797481200000 (td/parse-soak-deadline-ms "48h-shadow-soak-2026-12-17t04:20z"))
+               (= 1797481200000 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:00Z"))
+               (= 1797481230500 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:30.500Z"))
+               (nil? (td/parse-soak-deadline-ms "48h-shadow-soak"))
+               (nil? (td/parse-soak-deadline-ms "soak-2026-02-30t04:20z"))
+               (nil? (td/parse-soak-deadline-ms "soak-2026-13-01t00:00z"))))
       (is (nil? (td/parse-soak-deadline-ms nil))))
     (testing "real-world STORAGE-PR4 regression: 5h20m before 04:20Z stays active even if opened+48h already elapsed; after 04:20Z moves to awaiting-disposition (never :ready, never auto-cleared)"
       (let [opened-ms 1797288660000 ;; 2026-12-14T22:51:00Z
@@ -428,15 +428,15 @@
                            :last-ts-ms before-ms}]}
             out-before (td/compute-soak-and-roll-summary snap {:now-ms before-ms})
             out-after (td/compute-soak-and-roll-summary snap {:now-ms after-ms})]
-        (is (= 1 (:active-soak-count out-before)))
-        (is (= 0 (:elapsed-soak-count out-before)))
-        (is (= :soaking (:soak-status (first (:active-soaks out-before)))))
-        (is (= (* 320 60000) (:remaining-ms (first (:active-soaks out-before)))))
-        (is (= 0 (:active-soak-count out-after)))
-        (is (= 1 (:elapsed-soak-count out-after)))
+        (is (and (= 1 (:active-soak-count out-before))
+                 (= 0 (:elapsed-soak-count out-before))
+                 (= :soaking (:soak-status (first (:active-soaks out-before))))
+                 (= (* 320 60000) (:remaining-ms (first (:active-soaks out-before))))
+                 (= 0 (:active-soak-count out-after))
+                 (= 1 (:elapsed-soak-count out-after))))
         (let [e (first (:elapsed-soaks out-after))]
-          (is (= :awaiting-disposition (:soak-status e)))
-          (is (true? (:disposition-required? e)))
-          (is (= 0 (:remaining-ms e)))
-          (is (= (* 310 60000) (:overdue-ms e)))
+          (is (and (= :awaiting-disposition (:soak-status e))
+                   (true? (:disposition-required? e))
+                   (= 0 (:remaining-ms e))
+                   (= (* 310 60000) (:overdue-ms e))))
           (is (= ["simon-go-pr4-enforce"] (:non-soak-gates e))))))))

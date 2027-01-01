@@ -390,10 +390,10 @@
                   diag-port (get ready "diag_port")
                   client (trust-all-http-client)]
               (is (some? ready) "Node.js infra-node must emit infra-node-ready JSON line")
-              (is (pos? (long (or http-port 0))))
-              (is (pos? (long (or https-port 0))))
-              (is (pos? (long (or dns-port 0))))
-              (is (pos? (long (or smtp-port 0))))
+              (is (and (pos? (long (or http-port 0)))
+                       (pos? (long (or https-port 0)))
+                       (pos? (long (or dns-port 0)))
+                       (pos? (long (or smtp-port 0)))))
 
               ;; 1. /healthz and /statusz on HTTP & diag port
               (let [hz-resp (.send client
@@ -406,14 +406,14 @@
                                         (.GET) (.build))
                                     (HttpResponse$BodyHandlers/ofString))
                     stz (json/read-str (.body stz-resp))]
-                (is (= 200 (.statusCode hz-resp)))
-                (is (true? (get hz "ok")))
-                (is (= "nodejs" (get hz "runtime")))
-                (is (= 200 (.statusCode stz-resp)))
-                (is (true? (get stz "ok")))
-                (is (= "nodejs" (get stz "runtime")))
-                (is (contains? stz "role"))
-                (is (contains? stz "egress_bytes"))
+                (is (and (= 200 (.statusCode hz-resp))
+                         (true? (get hz "ok"))
+                         (= "nodejs" (get hz "runtime"))
+                         (= 200 (.statusCode stz-resp))
+                         (true? (get stz "ok"))
+                         (= "nodejs" (get stz "runtime"))
+                         (contains? stz "role")
+                         (contains? stz "egress_bytes")))
                 (when (pos? (long (or diag-port 0)))
                   (let [d-resp (.send client
                                       (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" diag-port "/statusz")))
@@ -431,9 +431,9 @@
                                      (-> (HttpRequest/newBuilder (URI/create (str "https://127.0.0.1:" https-port "/%2e%2e/etc/passwd")))
                                          (.GET) (.build))
                                      (HttpResponse$BodyHandlers/ofString))]
-                (is (= 200 (.statusCode root-resp)))
-                (is (= "text/markdown; charset=utf-8" (str/lower-case ct)))
-                (is (str/includes? (.body root-resp) "Bitecho Node.js Infra"))
+                (is (and (= 200 (.statusCode root-resp))
+                         (= "text/markdown; charset=utf-8" (str/lower-case ct))
+                         (str/includes? (.body root-resp) "Bitecho Node.js Infra")))
                 (is (= 403 (.statusCode trav-resp))))
 
               ;; 3. Authoritative UDP DNS (:53) for A record & delegated ingress NS record
@@ -453,9 +453,9 @@
                       rpkt2 (DatagramPacket. rbuf (alength rbuf))
                       _ (.receive ds rpkt2)
                       ans-ns (dns-proto/decode-packet (java.util.Arrays/copyOf rbuf (.getLength rpkt2)))]
-                  (is (= :noerror (:rcode ans-a)))
-                  (is (pos? (count (:answers ans-a))))
-                  (is (= :noerror (:rcode ans-ns)))
+                  (is (and (= :noerror (:rcode ans-a))
+                           (pos? (count (:answers ans-a)))
+                           (= :noerror (:rcode ans-ns))))
                   (is (or (pos? (count (:answers ans-ns)))
                           (pos? (count (:authority ans-ns)))))))
 
@@ -504,13 +504,13 @@
                 (is (= 200 (.statusCode blob-resp)))
                 (is (= art-cid (get blob-json "cid")))
                 (is (.exists (io/file state-dir "blobs" (subs art-cid 0 2) art-cid)) "Blob must be persisted in blobs/<2>/<cid>")
-                (is (= 200 (.statusCode ptr-resp)))
-                (is (true? (get ptr-json "ok")))
-                (is (= 200 (.statusCode list-resp)))
-                (is (some #(= "web/hello.txt" (get % "path")) (get list-json "pointers")))
-                (is (= 200 (.statusCode get-blob-resp)))
-                (is (= "hello-from-nodejs-artifact\n" (.body get-blob-resp)))
-                (is (= 200 (.statusCode get-web-resp)))
+                (is (and (= 200 (.statusCode ptr-resp))
+                         (true? (get ptr-json "ok"))
+                         (= 200 (.statusCode list-resp))
+                         (some #(= "web/hello.txt" (get % "path")) (get list-json "pointers"))
+                         (= 200 (.statusCode get-blob-resp))
+                         (= "hello-from-nodejs-artifact\n" (.body get-blob-resp))
+                         (= 200 (.statusCode get-web-resp))))
                 (is (= "hello-from-nodejs-artifact\n" (.body get-web-resp))))
 
               ;; 5. Relay API: JVM light-node -> Node.js infra-node /relay/v1/send + /relay/v1/poll + /relay/v1/ack
@@ -583,13 +583,13 @@
                       _ (.flush out)
                       queued (.readLine in)
                       quit (send-cmd "QUIT")]
-                  (is (str/starts-with? (or greet "") "220"))
-                  (is (str/starts-with? (or helo "") "250"))
-                  (is (str/starts-with? (or mfrom "") "250"))
-                  (is (str/starts-with? (or rcpt-bad "") "550"))
-                  (is (str/starts-with? (or rcpt-ok "") "250"))
-                  (is (str/starts-with? (or data-resp "") "354"))
-                  (is (str/starts-with? (or queued "") "250"))
+                  (is (and (str/starts-with? (or greet "") "220")
+                           (str/starts-with? (or helo "") "250")
+                           (str/starts-with? (or mfrom "") "250")
+                           (str/starts-with? (or rcpt-bad "") "550")
+                           (str/starts-with? (or rcpt-ok "") "250")
+                           (str/starts-with? (or data-resp "") "354")
+                           (str/starts-with? (or queued "") "250")))
                   (is (str/starts-with? (or quit "") "221")))))
             (finally
               (.destroy proc)
@@ -701,9 +701,9 @@
                   infra-diag-port (get infra-ready "diag_port")
                   client (trust-all-http-client)]
               (is (some? started-line) "Standalone validator must emit Bitecho node started line")
-              (is (pos? (long (or http-port 0))))
-              (is (pos? (long (or infra-http-port 0))))
-              (is (pos? (long (or infra-diag-port 0))))
+              (is (and (pos? (long (or http-port 0)))
+                       (pos? (long (or infra-http-port 0)))
+                       (pos? (long (or infra-diag-port 0)))))
 
               ;; 1. Verify standalone validator /healthz, /statusz (loaded from JVM Fressian snapshot!), /connz, /burnsz, /accountz
               (let [hz (.send client
@@ -731,12 +731,12 @@
                 (is (= "ok\n" (.body hz)))
                 (is (= "validator" (:role parsed-stz)))
                 (is (= 42 (:epoch parsed-stz)) "Node.js validator must restore epoch=42 from JVM Fressian snapshot")
-                (is (= 41 (:finalized_epoch parsed-stz)))
-                (is (= "block-42" (:head parsed-stz)))
-                (is (map? (edn/read-string (.body cz))))
-                (is (map? (edn/read-string (.body bz))))
-                (is (= 777000 (:spendable az-map)))
-                (is (= 2 (get-in az-map [:account :seq])))
+                (is (and (= 41 (:finalized_epoch parsed-stz))
+                         (= "block-42" (:head parsed-stz))
+                         (map? (edn/read-string (.body cz)))
+                         (map? (edn/read-string (.body bz)))
+                         (= 777000 (:spendable az-map))
+                         (= 2 (get-in az-map [:account :seq]))))
                 (is (true? (relay/verify-chain-state-snapshot-signature (:snapshot az-map)))))
 
               ;; 2. Verify infra-node with embedded :validator returns signed snapshot on /relay/v1/chain-state AND validator /statusz on diag_port
@@ -751,11 +751,11 @@
                                         (.GET) (.build))
                                     (HttpResponse$BodyHandlers/ofString))
                     parsed-diag (core-mesh/parse-statusz-line (.body diag-stz))]
-                (is (= 200 (.statusCode cs-resp)))
-                (is (true? (get cs-json "ok")))
-                (is (= 1 (count snaps)))
-                (is (true? (relay/verify-chain-state-snapshot-signature (first snaps))))
-                (is (= 888000 (get (first snaps) "balance")))
+                (is (and (= 200 (.statusCode cs-resp))
+                         (true? (get cs-json "ok"))
+                         (= 1 (count snaps))
+                         (true? (relay/verify-chain-state-snapshot-signature (first snaps)))
+                         (= 888000 (get (first snaps) "balance"))))
                 (is (= "validator" (:role parsed-diag)))))
             (finally
               (.destroy proc)
@@ -785,13 +785,13 @@
           (is (str/includes? content "22"))))
       (when (.exists val-run-script)
         (let [content (slurp val-run-script)]
-          (is (str/includes? content "active-runtime.env"))
-          (is (str/includes? content "bitecho-full-node.cjs"))
-          (is (str/includes? content "run"))
+          (is (and (str/includes? content "active-runtime.env")
+                   (str/includes? content "bitecho-full-node.cjs")
+                   (str/includes? content "run")))
           (is (str/includes? content "22"))))
       (let [cluster-content (slurp cluster-script)
             val-cluster-content (slurp val-cluster-script)]
-        (is (str/includes? cluster-content "run-node.sh"))
-        (is (str/includes? cluster-content "active-runtime.env"))
-        (is (str/includes? val-cluster-content "run-node.sh"))
+        (is (and (str/includes? cluster-content "run-node.sh")
+                 (str/includes? cluster-content "active-runtime.env")
+                 (str/includes? val-cluster-content "run-node.sh")))
         (is (str/includes? val-cluster-content "active-runtime.env"))))))

@@ -484,7 +484,7 @@
    (let [sub (or (:subnet rec) (:pointer/subnet rec) "bitecho.org/dev")
          path (or (:path rec) (:pointer/path rec) "")
          target (if (contains? rec :target) (:target rec) (:pointer/target rec))
-         auth (or (:authority rec) (:pointer/authority rec))
+         auth (schema/kget rec :authority :pointer/authority)
          seq-n (long (or (:seq rec) (:pointer/seq rec) 0))
          term (long (or (:leader-term rec) (:pointer/leader-term rec) 0))
          mode (or (:mode rec) (:pointer/mode rec) :full)]

@@ -164,7 +164,7 @@
    (sign-canonical-witness kp tuple nil))
   ([kp tuple dsa-provider]
    (let [alg (or (:alg kp)
-                 (when (pqc-witness-pubkey? (or (:pub-hex kp) (:public kp))) :mldsa65)
+                 (when (pqc-witness-pubkey? (schema/kget kp :pub-hex :public)) :mldsa65)
                  :ed25519)
          msg-bytes (fressian/encode-canonical tuple)]
      (if (= :mldsa65 alg)
@@ -210,7 +210,7 @@
   ([payload gov-kps dsa-provider]
    (let [tuple (witness-election-params-signing-tuple payload)
          sigs (mapv (fn [kp]
-                      {:pubkey (normalize-witness-pubkey (or (:pub-hex kp) (:public kp)))
+                      {:pubkey (normalize-witness-pubkey (schema/kget kp :pub-hex :public))
                        :sig (sign-canonical-witness kp tuple dsa-provider)})
                     gov-kps)]
      (assoc payload :signatures sigs))))
@@ -315,7 +315,7 @@
        (some (fn [cap]
                (and (map? cap)
                     (= :entity/capability (:entity/type cap))
-                    (= norm-pk (normalize-witness-pubkey (or (:pubkey cap) (:owner cap))))
+                    (= norm-pk (normalize-witness-pubkey (schema/kget cap :pubkey :owner)))
                     (some #(contains? #{:carrier :relay :indexer} %)
                           (or (:roles cap) (when (:role cap) [(:role cap)])))))
              commercial-capabilities))))
@@ -334,7 +334,7 @@
    (let [eff-pol (merge default-witness-election-params (or policy {}))
          norm-pk (normalize-witness-pubkey (:pubkey cand))
          bp (:bond-proof cand)
-         ecid (str (or (:escrow-cid bp) ""))
+         ecid (str (:escrow-cid bp))
          esc (get-in chain-snapshot [:escrows ecid])
          pol-bond (if (integer? (:min-witness-bond-ech eff-pol))
                     (long (:min-witness-bond-ech eff-pol))
@@ -569,7 +569,7 @@
   ([desc signers dsa-provider]
    (let [tuple (committee-descriptor-signing-tuple desc)
          sigs (mapv (fn [kp]
-                      {:pubkey (normalize-witness-pubkey (or (:pub-hex kp) (:public kp)))
+                      {:pubkey (normalize-witness-pubkey (schema/kget kp :pub-hex :public))
                        :sig (sign-canonical-witness kp tuple dsa-provider)})
                     signers)
          with-sigs (assoc desc :signatures sigs)]
@@ -930,7 +930,7 @@
   ([subnet-id witness-epoch merkle-root sigs desc opts]
    (if-not (and (map? desc) (integer? witness-epoch) (schema/non-blank-string? merkle-root))
      (witness-fail :untrusted-witness-committee :batch-verify {:subnet-id subnet-id})
-     (let [q-thresh (long (or (:quorum-threshold desc) 4))
+     (let [q-thresh (schema/long0 (:quorum-threshold desc) 4)
            budget (+ q-thresh 2)]
        (if (or (not (sequential? sigs)) (> (count sigs) budget))
          (witness-fail :witness-signature-budget-exceeded :batch-verify
@@ -1027,8 +1027,8 @@
   (let [parsed (parse-witness-pointer-path (:pointer/path ptr))
         norm-sub (normalize-witness-subnet-id (:pointer/subnet ptr))
         target-cid (schema/normalize-hex (:pointer/target ptr))
-        blob-cid (schema/normalize-hex (or (:blob/cid blob) (:cid blob)))
-        blob-bytes (or (:blob/bytes blob) (:bytes blob))
+        blob-cid (schema/normalize-hex (schema/kget blob :blob/cid :cid))
+        blob-bytes (schema/kget blob :blob/bytes :bytes)
         blob-hash (when (fressian/bytes? blob-bytes)
                     (schema/normalize-hex (crypto/sha256-hex blob-bytes)))]
     (if-not (and (map? ptr)
@@ -1211,9 +1211,9 @@
        (let [computed (trusted-root-manifest-digest manifest)
              embedded (:manifest/sha256 manifest)
              exp-str (when (schema/non-blank-str? expected-digest)
-                       (str/lower-case (str/trim expected-digest)))
+                       (schema/lower-trim expected-digest))
              emb-str (when (schema/non-blank-str? embedded)
-                       (str/lower-case (str/trim embedded)))
+                       (schema/lower-trim embedded))
              sunset (:witness-sunset manifest)
              sunset-ok? (and (map? sunset)
                              (= :whichever-first (:policy sunset))
@@ -1259,8 +1259,8 @@
   [active-manifest incoming-manifest {:keys [expected-digest active-generation commercial-operators
                                              elapsed-days-since-pin elapsed-epochs-since-pin]}]
   (let [sunset (or (:witness-sunset active-manifest) {:max-days 90 :max-epochs 100000})
-        max-days (long (or (:max-days sunset) 90))
-        max-epochs (long (or (:max-epochs sunset) 100000))
+        max-days (schema/long0 (:max-days sunset) 90)
+        max-epochs (schema/long0 (:max-epochs sunset) 100000)
         cur-gen (long (or active-generation (:release-generation active-manifest) 1))]
     (cond
       (or (and (integer? elapsed-days-since-pin) (>= (long elapsed-days-since-pin) max-days))
@@ -1538,7 +1538,7 @@
                    allow-unpinned-override? false}}]
    (let [override-source? (contains? #{:config :override} source)
          explicit-exp (when (schema/non-blank-str? expected-digest)
-                        (str/lower-case (str/trim expected-digest)))
+                        (schema/lower-trim expected-digest))
          lkg? (boolean has-lkg?)
          lkg-act (if lkg? :retain-lkg :fail-closed)]
      (if (and override-source?
@@ -1620,11 +1620,6 @@
                       :preserve-lkg? true)
                (update-in [:effects 0] merge {:phase :pupd1 :preserve-active? true :preserve-lkg? true}))))))))
 
-(defn- get-any-key
-  [m & ks]
-  (when (map? m)
-    (some (fn [k] (when (contains? m k) (get m k))) ks)))
-
 (defn verify-app-release-bound-trust-root
   "Binds Browser trust-root manifest digest and `:release-generation` to verified `app_release` CID (`W2.1`).
    Enforces consistency between `app-release` metadata (`:release-cid`, `:trusted-root-digest`,
@@ -1635,16 +1630,16 @@
            elapsed-days-since-pin elapsed-epochs-since-pin mode require-bound?]
     :or {mode :pupd1}}]
   (let [cur-manifest (or active-manifest bundled-trusted-root-manifest)
-        decl-cid (some-> (get-any-key app-release :release-cid "release_cid" "release-cid")
+        decl-cid (some-> (schema/kget app-release :release-cid "release_cid" "release-cid")
                          str str/trim str/lower-case)
         comp-cid (some-> computed-release-cid str str/trim str/lower-case)
         exp-cid (some-> expected-release-cid str str/trim str/lower-case)
         eff-rel-cid (or comp-cid decl-cid)
-        decl-digest (some-> (get-any-key app-release :trusted-root-digest "trusted_root_digest" "trusted-root-digest")
+        decl-digest (some-> (schema/kget app-release :trusted-root-digest "trusted_root_digest" "trusted-root-digest")
                             str str/trim str/lower-case)
-        decl-gen (get-any-key app-release :release-generation "release_generation" "release-generation")
+        decl-gen (schema/kget app-release :release-generation "release_generation" "release-generation")
         inc-manifest (or incoming-manifest
-                         (get-any-key app-release
+                         (schema/kget app-release
                                       :trusted-root-manifest "trusted_root_manifest" "trusted-root-manifest"
                                       :trusted-root-anchors "trusted_root_anchors" "trusted-root-anchors")
                          (when (= mode :boot) cur-manifest))

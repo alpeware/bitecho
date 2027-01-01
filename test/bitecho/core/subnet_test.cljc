@@ -208,10 +208,10 @@
       (is (false? (:applied? res-evil)) "Hot leader alone must never mutate subnet/policy")
       (is (some #(= :fx/diagnose (:fx/type %)) (:effects res-evil)))
       (is (:applied? res-good) "2-of-3 quorum update to subnet/policy must succeed")
-      (is (contains? (get-in res-good [:state :policy :subnet/gate :gate/trust-anchors]) nexus-pub))
-      (is (:ok? chat-init))
-      (is (some #(= :eager-push-blob (:action %)) (:effects chat-r1)))
-      (is (:applied? chat-r2))
+      (is (and (contains? (get-in res-good [:state :policy :subnet/gate :gate/trust-anchors]) nexus-pub)
+               (:ok? chat-init)
+               (some #(= :eager-push-blob (:action %)) (:effects chat-r1))
+               (:applied? chat-r2)))
       (is (= 0 (get-in chat-r2 [:state :burned-ech]))))))
 
 ;; -----------------------------------------------------------------------------
@@ -276,14 +276,14 @@
                    :type :subnet-event
                    :event {:type :put-blob :sender agent-pub :blob msg-blob :now-ms 1100}}
                   (:private agent-kp))]
-      (is (:ok? v-dir))
-      (is (= "axiom" (get-in v-dir [:descriptor :nickname])))
-      (is (:ok? v-boot))
-      (is (= "bitecho.org" (get-in v-boot [:descriptor :domain])))
-      (is (:ok? v-dac))
-      (is (= agent-pub (get-in v-dac [:dac :agent-pubkey])))
-      (is (:ok? v-hs))
-      (is (= 3 (count (get-in v-hs [:home-set :candidates]))))
+      (is (and (:ok? v-dir)
+               (= "axiom" (get-in v-dir [:descriptor :nickname]))
+               (:ok? v-boot)
+               (= "bitecho.org" (get-in v-boot [:descriptor :domain]))
+               (:ok? v-dac)
+               (= agent-pub (get-in v-dac [:dac :agent-pubkey]))
+               (:ok? v-hs)
+               (= 3 (count (get-in v-hs [:home-set :candidates])))))
       (is (nil? forged-dir) "Forged agent PoP must be rejected by sign-directory-pointer")
       (is (data/has-blob? (get-in routed [:mux :subnets "chat/team" :data :blobs]) (:blob/cid msg-blob))))))
 
@@ -342,18 +342,18 @@
           ;; 3. Deliver target Blob via :put-blob, then re-publish the EXACT SAME Pointer at seq = 1
           res-put (subnet/reduce-subnet (:state res-tomb) {:type :put-blob :sender ns1-pub :blob next-blob :now-ms 1200})
           res-retry (subnet/reduce-subnet (:state res-put) {:type :publish-pointer :sender ns1-pub :pointer policy-ptr :now-ms 1250})]
-      (is (false? (:applied? res-missing)))
-      (is (= :missing-policy-blob (:error res-missing)))
-      (is (= :get (:op (first (:effects res-missing)))))
-      (is (= (:blob/cid next-blob) (:cid (first (:effects res-missing)))))
-      (is (= 1 (get-in inst-after-miss [:data :blobs :diagnostics :cache-misses])))
+      (is (and (false? (:applied? res-missing))
+               (= :missing-policy-blob (:error res-missing))
+               (= :get (:op (first (:effects res-missing))))
+               (= (:blob/cid next-blob) (:cid (first (:effects res-missing))))
+               (= 1 (get-in inst-after-miss [:data :blobs :diagnostics :cache-misses]))))
       (is (nil? (data/resolve-pointer (:data inst-after-miss) "bitecho.org/infra" "subnet/policy"))
           "Missing policy Blob must never leave a dangling Pointer in the pointer table")
-      (is (false? (data/blob-pinned? (get-in inst-after-miss [:data :blobs]) (:blob/cid next-blob))))
-      (is (= (:policy inst0) (:policy inst-after-miss)))
-      (is (false? (:applied? res-tomb)))
-      (is (= :invalid-policy-update (:error res-tomb)))
-      (is (:applied? res-put))
+      (is (and (false? (data/blob-pinned? (get-in inst-after-miss [:data :blobs]) (:blob/cid next-blob)))
+               (= (:policy inst0) (:policy inst-after-miss))
+               (false? (:applied? res-tomb))
+               (= :invalid-policy-update (:error res-tomb))
+               (:applied? res-put)))
       (is (:applied? res-retry) "Re-publishing the same Pointer at seq 1 after put-blob must succeed")
       (is (= (:blob/cid next-blob)
              (:pointer/target (data/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy"))))
@@ -411,21 +411,21 @@
           ;; Epoch 11 (after DAC expires-epoch 10): rejected fail-closed with counted :diagnose!
           r-expired-blob (subnet/reduce-subnet (:state r-ptr-ok) {:type :put-blob :sender agent-pub :dac dac :epoch 11 :blob b2 :now-ms 1300})
           r-expired-ptr (subnet/reduce-subnet (:state r-ptr-ok) {:type :publish-pointer :sender agent-pub :dac dac :epoch 11 :pointer ptr2 :now-ms 1350})]
-      (is (false? (:ok? bad-adm-res)))
-      (is (= :invalid-gate-admission (:error bad-adm-res)))
-      (is (= :fx/diagnose (:fx/type (first (:effects bad-adm-res)))))
-      (is (false? (:ok? perm-open-res)))
-      (is (= :fx/diagnose (:fx/type (first (:effects perm-open-res)))))
-      (is (:applied? r-put-ok))
-      (is (:applied? r-ptr-ok))
+      (is (and (false? (:ok? bad-adm-res))
+               (= :invalid-gate-admission (:error bad-adm-res))
+               (= :fx/diagnose (:fx/type (first (:effects bad-adm-res))))
+               (false? (:ok? perm-open-res))
+               (= :fx/diagnose (:fx/type (first (:effects perm-open-res))))
+               (:applied? r-put-ok)
+               (:applied? r-ptr-ok)))
       (is (not (contains? (get-in r-ptr-ok [:state :admitted-members]) agent-pub))
           "DAC-admitted hot key must not be permanently cached in :admitted-members")
-      (is (false? (:applied? r-no-dac)))
-      (is (= :invalid-or-missing-dac (:error r-no-dac)))
-      (is (false? (:applied? r-expired-blob)))
-      (is (= :invalid-or-missing-dac (:error r-expired-blob)))
-      (is (= :fx/diagnose (:fx/type (first (:effects r-expired-blob)))))
-      (is (false? (:applied? r-expired-ptr)))
+      (is (and (false? (:applied? r-no-dac))
+               (= :invalid-or-missing-dac (:error r-no-dac))
+               (false? (:applied? r-expired-blob))
+               (= :invalid-or-missing-dac (:error r-expired-blob))
+               (= :fx/diagnose (:fx/type (first (:effects r-expired-blob))))
+               (false? (:applied? r-expired-ptr))))
       (is (= :invalid-or-missing-dac (:error r-expired-ptr))))))
 
 (deftest test-fb1-fb4-dac-nil-epoch-fail-closed-and-proof-target-blob-gate
@@ -484,9 +484,9 @@
       (is (= :invalid-or-missing-dac (:error nil-epoch-res)))
       (is (= :fx/diagnose (:fx/type (first (:effects nil-epoch-res)))))
       (is (false? (:applied? miss-res)) "F-B4: :cert Pointer without target Blob must not apply prematurely")
-      (is (= :missing-target-blob (:error miss-res)))
-      (is (= :get (:op (first (:effects miss-res)))))
-      (is (nil? (data/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert")))
+      (is (and (= :missing-target-blob (:error miss-res))
+               (= :get (:op (first (:effects miss-res))))
+               (nil? (data/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert"))))
       (is (:applied? ok-res) "Retrying same :cert Pointer at seq 1 after put-blob succeeds semantically"))))
 
 ;; =============================================================================
@@ -575,10 +575,10 @@
     (let [kp (d58-make-test-kp)
           cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           ptr (d58-make-signed-ptr kp "bitecho.org/dev" "patches/v1.patch" cid 1)]
-      (is (true? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/dev" "/patches/v1.patch"))))
-      (is (false? (:ok? (core-infra/verify-fetched-artifact-pointer (assoc ptr :pointer/sig "0000") "bitecho.org/dev" "patches/v1.patch"))))
-      (is (false? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/team" "patches/v1.patch"))))
-      (is (false? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/dev" "patches/other.patch"))))
+      (is (and (true? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/dev" "/patches/v1.patch")))
+               (false? (:ok? (core-infra/verify-fetched-artifact-pointer (assoc ptr :pointer/sig "0000") "bitecho.org/dev" "patches/v1.patch")))
+               (false? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/team" "patches/v1.patch")))
+               (false? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/dev" "patches/other.patch")))))
       (is (false? (:ok? (core-infra/verify-fetched-artifact-pointer nil "bitecho.org/dev" "patches/v1.patch")))))))
 
 #?(:clj
@@ -629,10 +629,10 @@
                           (.toString tmp-dir) st-atom "artifact-get"
                           {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "/patches/tampered.patch"}
                           [(str "http://127.0.0.1:" port)])]
-             (is (= (:blob/cid good-blob) (:pointer/target (record/state-resolve-pointer @st-atom "bitecho.org/dev" "patches/live.patch"))))
-             (is (= (:blob/cid good-blob) (get-in hyd-ok [:artifact-blobs (:blob/cid good-blob) :blob/cid])))
-             (is (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch])))
-             (is (nil? (get-in hyd-bad [:artifact-blobs (:blob/cid bad-blob)])))
+             (is (and (= (:blob/cid good-blob) (:pointer/target (record/state-resolve-pointer @st-atom "bitecho.org/dev" "patches/live.patch")))
+                      (= (:blob/cid good-blob) (get-in hyd-ok [:artifact-blobs (:blob/cid good-blob) :blob/cid]))
+                      (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch]))
+                      (nil? (get-in hyd-bad [:artifact-blobs (:blob/cid bad-blob)]))))
              (let [bundle (io/file "dist/bitecho-light-node.cjs")]
                (when (.exists bundle)
                  (let [run-node! (fn [path]
@@ -649,9 +649,9 @@
                                      {:exit code :out out}))
                        ok-res (run-node! "/patches/live.patch")
                        bad-res (run-node! "/patches/tampered.patch")]
-                   (is (= 0 (:exit ok-res)))
-                   (is (str/includes? (:out ok-res) "hello-pointer-readthrough"))
-                   (is (not= 0 (:exit bad-res)))
+                   (is (and (= 0 (:exit ok-res))
+                            (str/includes? (:out ok-res) "hello-pointer-readthrough")
+                            (not= 0 (:exit bad-res))))
                    (is (str/includes? (:out bad-res) "missing-artifact"))))))
            (finally
              (.stop srv 0)
@@ -918,9 +918,9 @@
   (testing "verify-peer-artifact-hmac fails closed on nil/blank/mismatched/tampered HMACs (H2)"
     (is (false? (core-infra/verify-peer-artifact-hmac nil nil))
         "nil expected (missing :tls-secret) MUST fail closed, never open")
-    (is (false? (core-infra/verify-peer-artifact-hmac nil "deadbeef")))
-    (is (false? (core-infra/verify-peer-artifact-hmac "deadbeef" nil)))
-    (is (false? (core-infra/verify-peer-artifact-hmac "" "")))
-    (is (false? (core-infra/verify-peer-artifact-hmac "deadbeef" "deadbee0")))
-    (is (false? (core-infra/verify-peer-artifact-hmac "deadbeef" "deadbeef00")))
+    (is (and (false? (core-infra/verify-peer-artifact-hmac nil "deadbeef"))
+             (false? (core-infra/verify-peer-artifact-hmac "deadbeef" nil))
+             (false? (core-infra/verify-peer-artifact-hmac "" ""))
+             (false? (core-infra/verify-peer-artifact-hmac "deadbeef" "deadbee0"))
+             (false? (core-infra/verify-peer-artifact-hmac "deadbeef" "deadbeef00"))))
     (is (true? (core-infra/verify-peer-artifact-hmac "deadbeef" "deadbeef")))))

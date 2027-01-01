@@ -145,9 +145,9 @@
                :sig-alg "mldsa65"
                :require-pqc-identity? true
                :require-pqc? true})]
-      (is (= "echp1test" (:principal-id st)))
-      (is (= "mldsa65" (:sig-alg st)))
-      (is (true? (:require-pqc-identity? st)))
+      (is (and (= "echp1test" (:principal-id st))
+               (= "mldsa65" (:sig-alg st))
+               (true? (:require-pqc-identity? st))))
       (is (true? (:require-pqc? st))))))
 
 (deftest test-principal-rotate-failure-emits-counted-diagnose
@@ -156,9 +156,9 @@
           res (sm/handle-event st {:type :principal-rotate
                                    :record {:prev-principal-id "not-valid"}})
           cmd (first (:commands res))]
-      (is (= 1 (get-in res [:state :diagnostics :principal-rotation-rejected])))
-      (is (some? cmd))
-      (is (= :fx/diagnose (:fx/type cmd)))
+      (is (and (= 1 (get-in res [:state :diagnostics :principal-rotation-rejected]))
+               (some? cmd)
+               (= :fx/diagnose (:fx/type cmd))))
       (is (keyword? (:reason cmd))))))
 
 (deftest test-reconfigure-membership-propagates-validator-keys
@@ -231,9 +231,9 @@
                                            {"cmd" "accept"
                                             "session_id" "sess-cls"}
                                            (:private kp))]
-      (is (false? (hub-common/fx-reply res "ok")))
-      (is (= "pqc-suite-required" (hub-common/fx-reply res "error")))
-      (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))
+      (is (and (false? (hub-common/fx-reply res "ok"))
+               (= "pqc-suite-required" (hub-common/fx-reply res "error"))
+               (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected]))))
       (is (some #(= :pqc-suite-required (:reason %)) (:effects res))))))
 
 (deftest test-runtime-hydrate-startup-state-and-security-flags-echo
@@ -255,9 +255,9 @@
           hyd-loaded (light-rt/hydrate-startup-state prior-loaded ident {} parsed)
           st-loaded (:state hyd-loaded)]
       (doseq [st [st-fresh st-loaded]]
-        (is (= "echp1test" (:principal-id st)))
-        (is (= "mldsa65" (:sig-alg st)))
-        (is (true? (:require-pqc-identity? st)))
+        (is (and (= "echp1test" (:principal-id st))
+                 (= "mldsa65" (:sig-alg st))
+                 (true? (:require-pqc-identity? st))))
         (is (true? (:require-pqc? st))))
       (is (and (= "echp1test" (get sf-fresh "principal_id"))
                (= "mldsa65" (get sf-fresh "sig_alg"))
@@ -341,9 +341,9 @@
                     :message (get-in gossip-env [:event :message])}
           recv-res (hub-dispatch/handle-wire-payload st-b wire-msg (:private kp-b))
           sid (hub-common/fx-reply offer-res "session_id")]
-      (is (true? (hub-common/fx-reply offer-res "ok")))
-      (is (every? sealed/hybrid-suite? (:crypto-suites inner-msg)))
-      (is (string? (:caller-mlkem-ek inner-msg)))
+      (is (and (true? (hub-common/fx-reply offer-res "ok"))
+               (every? sealed/hybrid-suite? (:crypto-suites inner-msg))
+               (string? (:caller-mlkem-ek inner-msg))))
       (is (contains? (get-in recv-res [:state :pending-offers]) sid))))
 
   (testing "Rule 5: handle-wire-offer with :require-pqc? true counts & diagnoses rejected classical-only offer"
@@ -373,9 +373,9 @@
                       "--sig-alg" "mldsa65"
                       "--require-pqc-identity"
                       "--require-pqc"])]
-         (is (= "echp1validator" (:principal-id parsed)))
-         (is (= "mldsa65" (:sig-alg parsed)))
-         (is (true? (:require-pqc-identity? parsed)))
+         (is (and (= "echp1validator" (:principal-id parsed))
+                  (= "mldsa65" (:sig-alg parsed))
+                  (true? (:require-pqc-identity? parsed))))
          (is (true? (:require-pqc? parsed)))))))
 
 ;; =============================================================================
@@ -818,13 +818,13 @@
         (is (= 1 (count (:checkpoint-qc snap0))))
         (is (map? (:principal-proof (first (:checkpoint-qc snap0)))))
         ;; Non-strict rolling mode accepts pqc, mixed, and legacy 4-of-6 QCs WITH non-empty :notarization-proofs
-        (is (true? (sm/verify-checkpoint-qc? base-state snap-pqc)))
-        (is (true? (sm/verify-checkpoint-qc? base-state snap-mixed)))
-        (is (true? (sm/verify-checkpoint-qc? base-state snap-legacy)))
+        (is (and (true? (sm/verify-checkpoint-qc? base-state snap-pqc))
+                 (true? (sm/verify-checkpoint-qc? base-state snap-mixed))
+                 (true? (sm/verify-checkpoint-qc? base-state snap-legacy))))
         ;; Strict mode accepts 4-of-6 ML-DSA-65 QC + PQC :notarization-proofs, rejects mixed, legacy, and legacy :notarization-proofs
-        (is (true? (sm/verify-checkpoint-qc? strict-state snap-pqc)))
-        (is (false? (sm/verify-checkpoint-qc? strict-state snap-mixed)))
-        (is (false? (sm/verify-checkpoint-qc? strict-state snap-legacy)))
+        (is (and (true? (sm/verify-checkpoint-qc? strict-state snap-pqc))
+                 (false? (sm/verify-checkpoint-qc? strict-state snap-mixed))
+                 (false? (sm/verify-checkpoint-qc? strict-state snap-legacy))))
         (is (false? (sm/verify-checkpoint-qc? strict-state snap-pqc-qc-with-legacy-proofs))
             "Strict PQC validator QC must also enforce ML-DSA-65 :principal-proof on :notarization-proofs")
 
@@ -928,17 +928,17 @@
     (is (nil? (:mldsa65-keypair stripped))
         "strip-unserializable-state must NEVER persist :mldsa65-keypair to disk")
     ;; Rebind restores :mldsa65-keypair and :require-pqc-validator-qc?
-    (is (some? (:mldsa65-keypair rebound)))
-    (is (= (:principal-id v0) (:principal-id rebound)))
-    (is (true? (:require-pqc-validator-qc? rebound)))
+    (is (and (some? (:mldsa65-keypair rebound))
+             (= (:principal-id v0) (:principal-id rebound))
+             (true? (:require-pqc-validator-qc? rebound))))
     ;; M2: Rollback overrides persisted :require-pqc-validator-qc? true -> false
     (is (false? (:require-pqc-validator-qc? rolled-back))
         "Wave B -> Wave A rollback must override persisted :require-pqc-validator-qc? true")
     (is (false? (get-in rolled-back [:config :require-pqc-validator-qc?])))
     ;; M1: Standalone render-statusz includes principal_id, sig_alg, require_pqc_validator_qc, validator_pqc_qc_ready
-    (is (= (:principal-id v0) (:principal_id statusz-parsed)))
-    (is (= "mldsa65" (:sig_alg statusz-parsed)))
-    (is (= "true" (:require_pqc_validator_qc statusz-parsed)))
+    (is (and (= (:principal-id v0) (:principal_id statusz-parsed))
+             (= "mldsa65" (:sig_alg statusz-parsed))
+             (= "true" (:require_pqc_validator_qc statusz-parsed))))
     (is (= "true" (:validator_pqc_qc_ready statusz-parsed)))))
 
 (deftest test-step2b-flag-inventory-and-statusz-security-flags
@@ -1286,9 +1286,9 @@
                      :nodes nodes}
             signed-ed (bootstrap-codec/sign-bootstrap-descriptor (:priv ed-auth) base-ed)
             dual-set #{(:pub-hex ed-auth) (:principal-id s1)}]
-        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50))))
-        (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? false}))))
-        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50 {:require-pqc-identity? true}))))
+        (is (and (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50)))
+                 (true? (:ok? (hub-fed/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? false})))
+                 (false? (:ok? (hub-fed/verify-bootstrap-descriptor (:pub-hex ed-auth) signed-ed 50 {:require-pqc-identity? true})))))
         (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor dual-set signed-ed 50 {:require-pqc-identity? true}))))))
 
     (testing "B1c: format-bootstrap-txt-pure -> parse-bootstrap-descriptor-pure roundtrip + verify-federated-domain-bootstrap 5-arity"
@@ -1306,9 +1306,9 @@
                     base)
             txt (hub-fed/format-bootstrap-txt-pure signed)
             parsed (hub-fed/parse-bootstrap-descriptor-pure txt)]
-        (is (= (:principal-id s1) (:authority-pubkey parsed)))
-        (is (= (:principal-id cust-s) (:custody-pubkey parsed)))
-        (is (map? (:principal-proof parsed)))
+        (is (and (= (:principal-id s1) (:authority-pubkey parsed))
+                 (= (:principal-id cust-s) (:custody-pubkey parsed))
+                 (map? (:principal-proof parsed))))
         (is (true? (:ok? (hub-fed/verify-federated-domain-bootstrap
                           "bitecho.org" txt 50 (:principal-id s1) {:require-pqc-identity? true}))))
         (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor
@@ -1429,9 +1429,9 @@
                                     :trusted-authority-pubkeys [(:principal-id s1)]}}
                      nil
                      fallback-pub)]
-        (is (= fallback-pub (:authority def-opts)))
-        (is (false? (:require-pqc-identity? def-opts)))
-        (is (= #{(:principal-id s1)} (:authority ov-opts)))
+        (is (and (= fallback-pub (:authority def-opts))
+                 (false? (:require-pqc-identity? def-opts))
+                 (= #{(:principal-id s1)} (:authority ov-opts))))
         (is (true? (:require-pqc-identity? ov-opts)))))
 
     #?(:cljs
@@ -1708,9 +1708,9 @@
     (testing "stale Gen-1 persisted bootstrap falls back to verified bundled Gen-2 descriptor when no explicit opts given"
       (let [res (browser/resolve-connect-mesh-bootstrap
                  stale-node {} gen2-desc #{(:principal-id gen2)} 10 hub-fed/verify-bootstrap-descriptor)]
-        (is (true? (get-in res [:v-res :ok?])))
-        (is (= gen2-desc (:descriptor res)))
-        (is (true? (:stale-replaced? res)))
+        (is (and (true? (get-in res [:v-res :ok?]))
+                 (= gen2-desc (:descriptor res))
+                 (true? (:stale-replaced? res))))
         (is (= :authority-pubkey-mismatch (:stale-error res)))))
     (testing "explicit untrusted :bootstrap in opts still fails closed"
       (let [res (browser/resolve-connect-mesh-bootstrap
@@ -1855,13 +1855,13 @@
                             :signature (:sig (principal/prove (:priv ed1) (app-release/canonical-config-pointer-signing-payload p)))))
             pqc-ptr (w2crl-sign-ptr-0x04 ms04 [s1 s2] (w2crl-make-base-ptr (:principal-id ms04) 12))]
         ;; G-B3a: legacy Ed25519 deploy pointers are unconditionally rejected at any epoch; PQC 2-of-3 ACCEPTED
-        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260000}))))
-        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260001}))))
-        (is (true? (:ok? (app-release/verify-config-pointer st-grace pqc-ptr {:current-epoch 260001}))))
+        (is (and (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260000})))
+                 (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 260001})))
+                 (true? (:ok? (app-release/verify-config-pointer st-grace pqc-ptr {:current-epoch 260001})))))
         ;; Missing / zero / negative epoch also rejects legacy Ed25519
-        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr))))
-        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 0}))))
-        (is (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch -1}))))
+        (is (and (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr)))
+                 (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch 0})))
+                 (false? (:ok? (app-release/verify-config-pointer st-grace ed-ptr {:current-epoch -1})))))
         ;; Live reducer path (:pointer-seen) with unsynced epoch 0 rejects legacy Ed25519
         (let [[st-ep0 effs-ep0] (app-release/reduce-light-update-tick
                                  st-grace {:type :pointer-seen :pointer ed-ptr :epoch 0})]
@@ -2033,9 +2033,9 @@
                                          :effective-epoch 250000})
             res-max (app-release/apply-deploy-authority-crl st0 crl-max-floor {:current-epoch 250000})
             res-ok (app-release/apply-deploy-authority-crl st0 crl-ok {:current-epoch 250000})]
-        (is (= :crl-floor-jump-exceeds-cap (:error res-max)))
-        (is (true? (:ok? res-ok)))
-        (is (= 250 (get-in res-ok [:state :min-config-seq-floor])))
+        (is (and (= :crl-floor-jump-exceeds-cap (:error res-max))
+                 (true? (:ok? res-ok))
+                 (= 250 (get-in res-ok [:state :min-config-seq-floor]))))
         (is (contains? (get-in res-ok [:state :deploy-authority-revocations]) (:principal-id s3)))))))
 
 (deftest test-crl-poll-effect-persistence-roundtrip-and-cli-flags
@@ -2940,9 +2940,9 @@
         ok-res (faucet/redeem-blinded-voucher st0 voucher nonce (:principal-id claimant) 11)
         bad-voucher (assoc-in voucher [:issuer-principal-proof :sig] (crypto/random-bytes 3309))
         bad-res (faucet/redeem-blinded-voucher st0 bad-voucher nonce (:principal-id claimant) 11)]
-    (is (true? (:ok? ok-res)))
-    (is (= 5000 (get-in ok-res [:voucher-receipt :amount])))
-    (is (false? (:ok? bad-res)))
+    (is (and (true? (:ok? ok-res))
+             (= 5000 (get-in ok-res [:voucher-receipt :amount]))
+             (false? (:ok? bad-res))))
     (is (= :invalid-voucher-signature (:error bad-res)))))
 
 (defspec ^{:doc "Both 0x03 single ML-DSA-65 and 0x04 2-of-3 multisig pointers verify under :context :pointer and enforce :require-pqc-identity? fail-closed."}
@@ -3435,18 +3435,18 @@
                     :epoch 200
                     :pop-signature (basalt/bytes->hex (crypto/sign (:priv ed2) ed-canon))
                     :rotation-signature (basalt/bytes->hex (crypto/sign (:priv ed1) ed-canon))}]
-        (is (true? (#'subnet/verify-directory-pop-payload pop-pqc {:require-pqc-identity? true})))
-        (is (false? (#'subnet/verify-directory-pop-payload pop-missing-rot {:require-pqc-identity? true})))
-        (is (true? (#'subnet/verify-directory-pop-payload pop-ed {:require-pqc-identity? false})))
+        (is (and (true? (#'subnet/verify-directory-pop-payload pop-pqc {:require-pqc-identity? true}))
+                 (false? (#'subnet/verify-directory-pop-payload pop-missing-rot {:require-pqc-identity? true}))
+                 (true? (#'subnet/verify-directory-pop-payload pop-ed {:require-pqc-identity? false}))))
         (is (false? (#'subnet/verify-directory-pop-payload pop-ed {:require-pqc-identity? true})))))
 
     (testing "Axiom LOW-2: verify-circle-sig defaults to fail-closed (:allow-v0? false) when opts omitted"
       (let [tuple ["bitecho-circle-low2-test" "msg"]
             ed-sig (basalt/bytes->hex (crypto/sign-canonical (:priv ed1) tuple))
             pqc-proof (sign-mldsa65 s1 :dac (crypto/canonical-signing-bytes tuple))]
-        (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {})))
-        (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig nil)))
-        (is (true? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {:allow-v0? true})))
+        (is (and (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {}))
+                 (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig nil))
+                 (true? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {:allow-v0? true}))))
         (is (true? (#'circle/verify-circle-sig (:principal-id s1) tuple pqc-proof {})))))))
 
 (defn- make-0x04-on-deliver-envelope

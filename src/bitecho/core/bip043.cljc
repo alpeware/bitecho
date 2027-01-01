@@ -76,7 +76,7 @@
            :diagnose (merge {:fx/type :fx/diagnose :reason reason} extra)}
           extra)))
 
-(defn- parse-decimal-long
+(defn- bip043-parse-long
   [s]
   #?(:clj (Long/parseLong ^String s)
      :cljs (let [n (js/parseInt s 10)]
@@ -140,7 +140,7 @@
             (if-not m
               (diagnose-error :invalid-glep74-manifest {:line line})
               (let [[_ path sz-str sha] m
-                    sz (parse-decimal-long sz-str)]
+                    sz (bip043-parse-long sz-str)]
                 (if (or (not (number? sz)) (neg? sz))
                   (diagnose-error :invalid-glep74-manifest {:line line})
                   (recur (rest remaining)

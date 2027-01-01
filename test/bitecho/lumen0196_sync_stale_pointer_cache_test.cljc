@@ -309,12 +309,12 @@
             r-list (ln-shared/handle-serve-line!
                     (cli/build-cmd-map "list" ["--sync" "--subnet-id" sub "--prefix" "plans/tracker/actors"])
                     ctx io)]
-        (is (= 42 (get r-nosync "seq")))
-        (is (true? (get r-sync "ok")))
-        (is (= 43 (get r-sync "seq")))
-        (is (= (:cid a43) (get r-sync "cid")))
-        (is (= "{:seq 43}" (get r-sync "text")))
-        (is (true? (get r-list "ok")))
+        (is (and (= 42 (get r-nosync "seq"))
+                 (true? (get r-sync "ok"))
+                 (= 43 (get r-sync "seq"))
+                 (= (:cid a43) (get r-sync "cid"))
+                 (= "{:seq 43}" (get r-sync "text"))
+                 (true? (get r-list "ok"))))
         (is (= 43 (get-in r-list ["artifacts" 0 "seq"]))))
 
       ;; Step 3: Lagging replica at seq 41 MUST NOT downgrade cached seq 43
@@ -325,9 +325,9 @@
             r-lag-get (ln-shared/handle-serve-line!
                        (cli/build-cmd-map "get" ["--sync" "--subnet-id" sub "--path" path])
                        ctx io)]
-        (is (= 43 (get-in r-lag-list ["artifacts" 0 "seq"])))
-        (is (= 43 (get r-lag-get "seq")))
-        (is (= (:cid a43) (get r-lag-get "cid")))
+        (is (and (= 43 (get-in r-lag-list ["artifacts" 0 "seq"]))
+                 (= 43 (get r-lag-get "seq"))
+                 (= (:cid a43) (get r-lag-get "cid"))))
         (is (>= (get-in @state-atom [:diagnostics :stale-remote-pointer-ignored] 0) 2)))
 
       ;; Step 4: run-ctl! forwards "sync" true when --sync appears in pre-args OR subargs
@@ -348,10 +348,10 @@
             parsed-post (args/parse-light-node-args ["--state-dir" "/tmp/s-sync-test" "ctl" "list" "--sync" "--subnet-id" sub "--prefix" "plans/"]
                                                     {:default-state-dir "/tmp/s-sync-test"})
             _ (ln-shared/run-ctl! parsed-post ctl-io)]
-        (is (= 2 (count @sent-maps)))
-        (is (true? (get (first @sent-maps) "sync")))
-        (is (= "artifact-get" (get (first @sent-maps) "cmd")))
-        (is (true? (get (second @sent-maps) "sync")))
+        (is (and (= 2 (count @sent-maps))
+                 (true? (get (first @sent-maps) "sync"))
+                 (= "artifact-get" (get (first @sent-maps) "cmd"))
+                 (true? (get (second @sent-maps) "sync"))))
         (is (= "artifact-list" (get (second @sent-maps) "cmd")))))))
 
 (deftest test-m1-explicit-false-and-case-bool-sync-local-only-flags
@@ -396,9 +396,9 @@
                                                   {:default-state-dir "/tmp/s-m1-test"})
             bad-sync (args/parse-light-node-args ["ctl" "get" "--sync=maybe" "--subnet-id" sub "--path" path]
                                                  {:default-state-dir "/tmp/s-m1-test"})]
-        (is (= :invalid-cli-flags (:mode bad-local)))
-        (is (= "invalid-bool-flag-value" (get-in bad-local [:cli-flag-error "error"])))
-        (is (= :invalid-cli-flags (:mode bad-sync)))
+        (is (and (= :invalid-cli-flags (:mode bad-local))
+                 (= "invalid-bool-flag-value" (get-in bad-local [:cli-flag-error "error"]))
+                 (= :invalid-cli-flags (:mode bad-sync))))
         (is (= "invalid-bool-flag-value" (get-in bad-sync [:cli-flag-error "error"]))))
 
       (let [sent-maps (atom [])
@@ -462,14 +462,14 @@
         (is (= 1 (get-in r [:state :diagnostics :remote-pointer-equivocation])) label)
         (is (= 0 (get-in r [:state :diagnostics :stale-remote-pointer-ignored] 0)) label)
         (is (= 0 (get-in r [:state :diagnostics :remote-pointer-verify-failed] 0)) label))
-      (is (= 0 (:hydrated-count res-alist)))
-      (is (= 1 (:equivocation-count res-alist)))
-      (is (= 1 (:failed-count res-alist)))
-      (is (= 1 (get-in res-alist [:state :diagnostics :remote-pointer-equivocation])))
-      (is (= (:cid a-good) (:pointer/target (record/state-resolve-pointer (:state res-alist) sub art-path))))
-      (is (= 0 (:hydrated-count res-slist)))
-      (is (= 1 (:equivocation-count res-slist)))
-      (is (= 1 (:failed-count res-slist)))
-      (is (= 1 (get-in res-slist [:state :diagnostics :remote-pointer-equivocation])))
+      (is (and (= 0 (:hydrated-count res-alist))
+               (= 1 (:equivocation-count res-alist))
+               (= 1 (:failed-count res-alist))
+               (= 1 (get-in res-alist [:state :diagnostics :remote-pointer-equivocation]))
+               (= (:cid a-good) (:pointer/target (record/state-resolve-pointer (:state res-alist) sub art-path)))
+               (= 0 (:hydrated-count res-slist))
+               (= 1 (:equivocation-count res-slist))
+               (= 1 (:failed-count res-slist))
+               (= 1 (get-in res-slist [:state :diagnostics :remote-pointer-equivocation]))))
       (is (= (:cid s-good) (:pointer/target (record/state-resolve-pointer (:state res-slist) sub slot-path)))))))
 

@@ -17,18 +17,18 @@
 (deftest test-streamlet-records
   (testing "Block record can be instantiated with 4-arity (signature nil)"
     (let [block (core/->Block 1 "parent-hash-xyz" {:some "payload"} "proposer-xyz")]
-      (is (= 1 (:epoch block)))
-      (is (= "parent-hash-xyz" (:parent-hash block)))
-      (is (= {:some "payload"} (:payload block)))
-      (is (= "proposer-xyz" (:proposer block)))
+      (is (and (= 1 (:epoch block))
+               (= "parent-hash-xyz" (:parent-hash block))
+               (= {:some "payload"} (:payload block))
+               (= "proposer-xyz" (:proposer block))))
       (is (nil? (:signature block)))))
 
   (testing "Block record can be instantiated with 5-arity"
     (let [block (core/->Block 1 "parent-hash-xyz" {:some "payload"} "proposer-xyz" "sig-xyz")]
-      (is (= 1 (:epoch block)))
-      (is (= "parent-hash-xyz" (:parent-hash block)))
-      (is (= {:some "payload"} (:payload block)))
-      (is (= "proposer-xyz" (:proposer block)))
+      (is (and (= 1 (:epoch block))
+               (= "parent-hash-xyz" (:parent-hash block))
+               (= {:some "payload"} (:payload block))
+               (= "proposer-xyz" (:proposer block))))
       (is (= "sig-xyz" (:signature block)))))
 
   (testing "Vote record can be instantiated"
@@ -41,19 +41,19 @@
   (testing "propose-block uses correct state defaults and leaves signature nil without private key"
     (let [state {:node-pubkey "pub1" :mempool ["tx1"] :head-hash "hash0"}
           block (core/propose-block state 5)]
-      (is (= 5 (:epoch block)))
-      (is (= "hash0" (:parent-hash block)))
-      (is (= ["tx1"] (:payload block)))
-      (is (= "pub1" (:proposer block)))
+      (is (and (= 5 (:epoch block))
+               (= "hash0" (:parent-hash block))
+               (= ["tx1"] (:payload block))
+               (= "pub1" (:proposer block))))
       (is (nil? (:signature block)))))
 
   (testing "propose-block falls back to genesis and empty mempool"
     (let [state {:node-pubkey "pub2"}
           block (core/propose-block state 6)]
-      (is (= 6 (:epoch block)))
-      (is (= "genesis" (:parent-hash block)))
-      (is (= [] (:payload block)))
-      (is (= "pub2" (:proposer block)))
+      (is (and (= 6 (:epoch block))
+               (= "genesis" (:parent-hash block))
+               (= [] (:payload block))
+               (= "pub2" (:proposer block))))
       (is (nil? (:signature block)))))
 
   (testing "propose-block signs block when private key is present in state"
@@ -81,10 +81,10 @@
           state {:voted-epochs #{} :keypair keypair}
           block (core/->Block 8 "genesis" [] "proposer2")
           vote (core/cast-vote state block)]
-      (is (some? vote))
-      (is (= 8 (:epoch vote)))
-      (is (string? (:block-hash vote)))
-      (is (string? (:voter-signature vote)))
+      (is (and (some? vote)
+               (= 8 (:epoch vote))
+               (string? (:block-hash vote))
+               (string? (:voter-signature vote))))
       ;; Verify signature
       (is (true? (crypto/verify
                   (:public keypair)
@@ -148,19 +148,19 @@
             block-b (core/->Block 2 h1-alt [] "p")
             vote-a (core/cast-vote state block-a)
             vote-b (core/cast-vote state block-b)]
-        (is (true? (core/longest-notarized-parent? state h1)))
-        (is (true? (core/longest-notarized-parent? state h1-alt)))
-        (is (some? vote-a))
+        (is (and (true? (core/longest-notarized-parent? state h1))
+                 (true? (core/longest-notarized-parent? state h1-alt))
+                 (some? vote-a)))
         (is (some? vote-b))))))
 
 (deftest test-quorum-threshold
   (testing "quorum-threshold calculates 2n/3 properly"
-    (is (= 1 (core/quorum-threshold 1)))
-    (is (= 2 (core/quorum-threshold 2)))
-    (is (= 2 (core/quorum-threshold 3)))
-    (is (= 3 (core/quorum-threshold 4)))
-    (is (= 4 (core/quorum-threshold 5)))
-    (is (= 4 (core/quorum-threshold 6)))
+    (is (and (= 1 (core/quorum-threshold 1))
+             (= 2 (core/quorum-threshold 2))
+             (= 2 (core/quorum-threshold 3))
+             (= 3 (core/quorum-threshold 4))
+             (= 4 (core/quorum-threshold 5))
+             (= 4 (core/quorum-threshold 6))))
     (is (= 7 (core/quorum-threshold 10)))))
 
 (deftest test-accumulate-vote
@@ -240,10 +240,10 @@
           b4 (:hash (nth chain 2))
           b5 (:hash (nth chain 3))]
       ;; chain of 4, 5, 6 means 5 and its ancestors (4, 2, 1) should be finalized
-      (is (contains? (:finalized-blocks new-state) b1))
-      (is (contains? (:finalized-blocks new-state) b2))
-      (is (contains? (:finalized-blocks new-state) b4))
-      (is (contains? (:finalized-blocks new-state) b5))
+      (is (and (contains? (:finalized-blocks new-state) b1)
+               (contains? (:finalized-blocks new-state) b2)
+               (contains? (:finalized-blocks new-state) b4)
+               (contains? (:finalized-blocks new-state) b5)))
       (is (not (contains? (:finalized-blocks new-state) (:hash (nth chain 4))))))))
 
 (defspec ^{:doc "Property: any chain with a 3-consecutive epoch sequence finalizes up to the middle block."}
@@ -377,9 +377,9 @@
         new-state (:state result)
         commands (:commands result)]
     (testing "non-proposer increments epoch but proposes nothing"
-      (is (= 1 (:epoch new-state)))
-      (is (empty? (:blocks new-state)))
-      (is (empty? (:voted-epochs new-state)))
+      (is (and (= 1 (:epoch new-state))
+               (empty? (:blocks new-state))
+               (empty? (:voted-epochs new-state))))
       (is (empty? commands)))))
 
 (deftest test-handle-streamlet-event-receive-propose
@@ -405,10 +405,10 @@
             result (core/handle-streamlet-event state event)
             new-state (:state result)
             commands (:commands result)]
-        (is (contains? (:blocks new-state) b-hash))
-        (is (contains? (:voted-epochs new-state) 1))
-        (is (contains? (get-in new-state [:block-votes b-hash]) hex0))
-        (is (= 1 (count commands)))
+        (is (and (contains? (:blocks new-state) b-hash)
+                 (contains? (:voted-epochs new-state) 1)
+                 (contains? (get-in new-state [:block-votes b-hash]) hex0)
+                 (= 1 (count commands))))
         (let [cmd (first commands)]
           (is (= :send-vote (:type cmd)))
           (is (= b-hash (:block-hash (:vote cmd))))
@@ -714,9 +714,9 @@
                             "block-3" (core/->Block 3 "block-2" [] "p3")
                             "block-leaf" (core/->Block 4 "block-3" [] "p4")}]
     (testing "chain-length detects cycles and returns -1"
-      (is (= -1 (core/chain-length self-loop-blocks "block-self")))
-      (is (= -1 (core/chain-length cycle-2-blocks "block-a")))
-      (is (= -1 (core/chain-length cycle-2-blocks "block-b")))
+      (is (and (= -1 (core/chain-length self-loop-blocks "block-self"))
+               (= -1 (core/chain-length cycle-2-blocks "block-a"))
+               (= -1 (core/chain-length cycle-2-blocks "block-b"))))
       (is (= -1 (core/chain-length multi-cycle-blocks "block-leaf"))))
 
     (testing "get-ancestors terminates safely on cyclic chains"
@@ -1028,9 +1028,9 @@
         (is (contains? (:notarized-blocks (get nodes-8 hex3)) h))))
 
     (testing "all nodes have non-empty finalized-blocks"
-      (is (seq (:finalized-blocks (get nodes-8 hex1))))
-      (is (seq (:finalized-blocks (get nodes-8 hex2))))
-      (is (seq (:finalized-blocks (get nodes-8 hex3))))
+      (is (and (seq (:finalized-blocks (get nodes-8 hex1)))
+               (seq (:finalized-blocks (get nodes-8 hex2)))
+               (seq (:finalized-blocks (get nodes-8 hex3)))))
       (is (= (:finalized-blocks (get nodes-8 hex1))
              (:finalized-blocks (get nodes-8 hex2))
              (:finalized-blocks (get nodes-8 hex3)))))))
@@ -1269,10 +1269,10 @@
                                                     :block b2
                                                     :ancestors [valid-entry1]
                                                     :sender hex3})]
-        (is (contains? (:blocks (:state res)) h1))
-        (is (contains? (:notarized-blocks (:state res)) h1))
-        (is (= (:voter-set q-votes1) (get-in (:state res) [:block-votes h1])))
-        (is (= (:vote-proofs q-votes1) (get-in (:state res) [:block-vote-proofs h1])))
+        (is (and (contains? (:blocks (:state res)) h1)
+                 (contains? (:notarized-blocks (:state res)) h1)
+                 (= (:voter-set q-votes1) (get-in (:state res) [:block-votes h1]))
+                 (= (:vote-proofs q-votes1) (get-in (:state res) [:block-vote-proofs h1]))))
         (is (<= 1 (:epoch (:state res))))))))
 
 (defspec ^{:doc "Property: (chain-length blocks h depths) matches uncached chain-length on rooted trees and handles cycles safely"}
@@ -1797,18 +1797,18 @@
                  (reset! verify-calls 0)
                  (let [lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
                        advanced (core/ingest-verified-ancestors lagged entries 9999)]
-                   (is (zero? @verify-calls))
-                   (is (= 12 (:epoch advanced)))
-                   (is (= 9999 (:epoch-started-at-ms advanced)))
+                   (is (and (zero? @verify-calls)
+                            (= 12 (:epoch advanced))
+                            (= 9999 (:epoch-started-at-ms advanced))))
                    (is (= 3 (get-in advanced [:diagnostics :ancestor-ingest-skipped-notarized])))))))))
        :cljs
        (let [warm (core/ingest-verified-ancestors cold-state entries 1000)
              again (core/ingest-verified-ancestors warm entries 2000)
              lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
              advanced (core/ingest-verified-ancestors lagged entries 9999)]
-         (is (zero? (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
-         (is (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized])))
-         (is (= 12 (:epoch advanced)))
+         (is (and (zero? (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0))
+                  (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized]))
+                  (= 12 (:epoch advanced))))
          (is (= 9999 (:epoch-started-at-ms advanced)))))))
 
 (deftest intentional-divergence-preserves-quorum-proofs-test
@@ -1888,9 +1888,9 @@
                huge-blk (assoc block :epoch 999999999999999999999999999999N)
                res-neg (core/ingest-verified-ancestors warm [{:block neg-blk :votes votes}] 2000)
                res-huge (core/ingest-verified-ancestors warm [{:block huge-blk :votes votes}] 2000)]
-           (is (zero? (get-in res-neg [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
-           (is (zero? (get-in res-huge [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
-           (is (= 10 (:epoch res-neg)))
+           (is (and (zero? (get-in res-neg [:diagnostics :ancestor-ingest-skipped-notarized] 0))
+                    (zero? (get-in res-huge [:diagnostics :ancestor-ingest-skipped-notarized] 0))
+                    (= 10 (:epoch res-neg))))
            (is (= 10 (:epoch res-huge))))))))
 
 (defspec ^{:doc "BIP-072A R1: Repeating 1 validator's vote under multiple key spellings (raw64/SPKI88 lower/upper) yields 1 canonical proof, 1 voter, and :valid? false whenever threshold > 1."}

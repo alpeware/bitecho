@@ -153,36 +153,36 @@
   (testing "M1: HTTP 429 Too Many Requests / server-busy-backpressure is transient and preserves :retry-after-ms"
     (let [r1 (hub-storage/classify-relay-send-result {"ok" false "status" 429 "error" "server-busy-backpressure" "retry_after_ms" 1500})
           r2 (hub-storage/classify-relay-send-result {:ok false :status 429 :error "rate-limited" :retry-after-ms 3000})]
-      (is (false? (:ok? r1)))
-      (is (= :transport-failure (:kind r1)))
-      (is (false? (:permanent? r1)))
-      (is (= 429 (:status r1)))
-      (is (= 1500 (:retry-after-ms r1)))
-      (is (= "server-busy-backpressure" (:error r1)))
+      (is (and (false? (:ok? r1))
+               (= :transport-failure (:kind r1))
+               (false? (:permanent? r1))
+               (= 429 (:status r1))
+               (= 1500 (:retry-after-ms r1))
+               (= "server-busy-backpressure" (:error r1))))
 
-      (is (false? (:ok? r2)))
-      (is (= :transport-failure (:kind r2)))
-      (is (false? (:permanent? r2)))
-      (is (= 429 (:status r2)))
+      (is (and (false? (:ok? r2))
+               (= :transport-failure (:kind r2))
+               (false? (:permanent? r2))
+               (= 429 (:status r2))))
       (is (= 3000 (:retry-after-ms r2)))))
 
   (testing "L1: {:ok true} never overrides non-2xx HTTP error status (4xx/5xx fails closed)"
     (let [r400 (hub-storage/classify-relay-send-result {"ok" true "status" 400})
           r429 (hub-storage/classify-relay-send-result {"ok" true "status" 429 "retry_after_ms" 500})
           r503 (hub-storage/classify-relay-send-result {:ok true :status 503})]
-      (is (false? (:ok? r400)))
-      (is (= :semantic-rejection (:kind r400)))
-      (is (true? (:permanent? r400)))
-      (is (= 400 (:status r400)))
+      (is (and (false? (:ok? r400))
+               (= :semantic-rejection (:kind r400))
+               (true? (:permanent? r400))
+               (= 400 (:status r400))))
 
-      (is (false? (:ok? r429)))
-      (is (= :transport-failure (:kind r429)))
-      (is (false? (:permanent? r429)))
-      (is (= 500 (:retry-after-ms r429)))
+      (is (and (false? (:ok? r429))
+               (= :transport-failure (:kind r429))
+               (false? (:permanent? r429))
+               (= 500 (:retry-after-ms r429))))
 
-      (is (false? (:ok? r503)))
-      (is (= :transport-failure (:kind r503)))
-      (is (false? (:permanent? r503)))
+      (is (and (false? (:ok? r503))
+               (= :transport-failure (:kind r503))
+               (false? (:permanent? r503))))
       (is (= 503 (:status r503))))))
 
 ;; =============================================================================
@@ -332,9 +332,9 @@
       (is (true? (:ok? @conn-atom)) "Connection :ok? must stay true")
       (is (true? (:connected? @state-atom)) "State :connected? must stay true")
       (is (nil? (:connection-error @state-atom)) "State :connection-error must stay nil")
-      (is (= 1 (:dropped @conn-atom)))
-      (is (= "insufficient-burn" (:last-error @conn-atom)))
-      (is (= 1 (count @diag-events)))
+      (is (and (= 1 (:dropped @conn-atom))
+               (= "insufficient-burn" (:last-error @conn-atom))
+               (= 1 (count @diag-events))))
       (is (= :send-rejected (:reason (first @diag-events)))))))
 
 ;; =============================================================================
@@ -441,9 +441,9 @@
                           ctx)]
                (is (true? (get resp2 "ok")) (pr-str resp2))
                (is (= [url] (get resp2 "confirmed_replicas")) (pr-str resp2))
-               (is (= :open (:phase @conn-atom)))
-               (is (true? (:connected? @state-atom)))
-               (is (some #(= "/artifact/v1/blob" (:path %)) @req-log-atom))
+               (is (and (= :open (:phase @conn-atom))
+                        (true? (:connected? @state-atom))
+                        (some #(= "/artifact/v1/blob" (:path %)) @req-log-atom)))
                (is (some #(= "/artifact/v1/pointer" (:path %)) @req-log-atom)))
 
              ;; 3. Pointer upload HTTP 409 stale-pointer-seq surfaces upstream error detail and keeps :open
@@ -555,9 +555,9 @@
                                                            :blob blob
                                                            :pointer crqc-ptr}
                                                       (:ed-priv actor))]
-            (is (nil? (get-in (:state res) [state-key [subnet path]])))
-            (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
-            (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+            (is (and (nil? (get-in (:state res) [state-key [subnet path]]))
+                     (= 1 (get-in (:state res) [:diagnostics :replication-rejected]))
+                     (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
             (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": classical Ed25519 downgrade for pinned authority is REJECTED fail-closed")
@@ -567,9 +567,9 @@
                                                            :blob blob
                                                            :pointer ed-downgrade-ptr}
                                                       (:ed-priv actor))]
-            (is (nil? (get-in (:state res) [state-key [subnet path]])))
-            (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
-            (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+            (is (and (nil? (get-in (:state res) [state-key [subnet path]]))
+                     (= 1 (get-in (:state res) [:diagnostics :replication-rejected]))
+                     (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
             (is (= "pqc-downgrade-rejected" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
         (testing (str (name msg-type) ": honest pinned ML-DSA-65 hybrid pointer is ACCEPTED and cached")
@@ -608,10 +608,10 @@
                                            :blob blob
                                            :pointer crqc-bip-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
-        (is (nil? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
-        (is (nil? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]])))
-        (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
-        (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+        (is (and (nil? (get-in (:state res) [:governance :bips [subnet "BIP-999"]]))
+                 (nil? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]]))
+                 (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected]))
+                 (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
         (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
     (testing ":governance-replicate :bip-submit accepts honest pinned embedded pointer"
@@ -634,10 +634,10 @@
                                            :capability-blob blob
                                            :capability-pointer crqc-bounty-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
-        (is (nil? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]])))
-        (is (nil? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]])))
-        (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
-        (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+        (is (and (nil? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]]))
+                 (nil? (get-in (:state res) [:capabilities [subnet "bounty/BNT-999"]]))
+                 (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected]))
+                 (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
         (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause")))))
 
     (testing ":governance-replicate :bounty-create accepts honest pinned capability-pointer"
@@ -673,9 +673,9 @@
                                                          :blob blob
                                                          :pointer crqc-ptr}
                                                     (:ed-priv actor))]
-          (is (nil? (get-in (:state res) [:pointers ["  BITECHO.ORG/DEV  " path]])))
-          (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
-          (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+          (is (and (nil? (get-in (:state res) [:pointers ["  BITECHO.ORG/DEV  " path]]))
+                   (= 1 (get-in (:state res) [:diagnostics :replication-rejected]))
+                   (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
           (is (= "pqc-mldsa65-pk-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause"))))))
 
     (testing "Spoofed unpinned outer :subnet-id carrying pinned inner :pointer/subnet fails closed (pointer-subnet-mismatch)"
@@ -686,12 +686,12 @@
                                                          :blob blob
                                                          :pointer crqc-ptr}
                                                     (:ed-priv actor))]
-          (is (nil? (get-in (:state res) [:pointers ["unpinned-spoof" path]])))
-          (is (nil? (get-in (:state res) [:storage-pointers ["unpinned-spoof" path]])))
-          (is (nil? (get-in (:state res) [:artifact-pointers ["unpinned-spoof" path]])))
-          (is (nil? (get-in (:state res) [:capabilities ["unpinned-spoof" path]])))
-          (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
-          (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
+          (is (and (nil? (get-in (:state res) [:pointers ["unpinned-spoof" path]]))
+                   (nil? (get-in (:state res) [:storage-pointers ["unpinned-spoof" path]]))
+                   (nil? (get-in (:state res) [:artifact-pointers ["unpinned-spoof" path]]))
+                   (nil? (get-in (:state res) [:capabilities ["unpinned-spoof" path]]))
+                   (= 1 (get-in (:state res) [:diagnostics :replication-rejected]))
+                   (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected]))))
           (is (= "pointer-subnet-mismatch" (get (first (hub-common/fx-stdout-events res)) "cause"))))))))
 
 (defspec ^{:doc "Property: Under subnet ML-DSA-65 pinning, CRQC-substituted pointers are ALWAYS rejected across all replication handlers with zero cache mutation."}
@@ -927,9 +927,9 @@
 (deftest cli-artifact-get-no-sync-and-local-only-flags-test
   (testing "Rule 6: --no-sync and --local-only are in known-command-flags, pass ctl validation, and parse on artifact-get & get"
     (let [flags (set cli/known-command-flags)]
-      (is (contains? flags "--no-sync"))
-      (is (contains? flags "--local-only"))
-      (is (contains? schema/ctl-allowed-flags-set "--no-sync"))
+      (is (and (contains? flags "--no-sync")
+               (contains? flags "--local-only")
+               (contains? schema/ctl-allowed-flags-set "--no-sync")))
       (is (contains? schema/ctl-allowed-flags-set "--local-only")))
     (doseq [verb ["artifact-get" "get"]]
       (let [v-no-sync (cli/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--no-sync"])
@@ -939,11 +939,11 @@
             m-def (cli/build-cmd-map verb ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md"])]
         (is (true? (:ok? v-no-sync)) (str verb " --no-sync validation"))
         (is (true? (:ok? v-local)) (str verb " --local-only validation"))
-        (is (= "artifact-get" (get m-no-sync "cmd")))
-        (is (true? (get m-no-sync "no_sync")))
-        (is (true? (get m-local "local_only")))
-        (is (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-no-sync true))))
-        (is (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-local true))))
+        (is (and (= "artifact-get" (get m-no-sync "cmd"))
+                 (true? (get m-no-sync "no_sync"))
+                 (true? (get m-local "local_only"))
+                 (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-no-sync true)))
+                 (= :local-only (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-local true)))))
         (is (= :default-sync (:mode (hub-storage/plan-artifact-get-pointer-sync {} m-def true))))))))
 
 ;; =============================================================================
@@ -1017,10 +1017,10 @@
                    {"cmd" "artifact-put" "subnet_id" sub "path" path "text" "v8"}
                    ctx io)]
         (is (true? (get resp1 "ok")) (pr-str resp1))
-        (is (= 8 (get resp1 "seq")))
-        (is (= 8 (get-in (last @posted) [:pointer :pointer/seq])))
-        (is (= [["https://ns1.bitecho.org" sub path]] @fetch-calls))
-        (is (= 1 (get-in @state-atom [:diagnostics :artifact-put-remote-seq-synced])))
+        (is (and (= 8 (get resp1 "seq"))
+                 (= 8 (get-in (last @posted) [:pointer :pointer/seq]))
+                 (= [["https://ns1.bitecho.org" sub path]] @fetch-calls)
+                 (= 1 (get-in @state-atom [:diagnostics :artifact-put-remote-seq-synced]))))
         (is (some #(= :artifact-put-remote-seq-synced (:reason %)) @diags)))
 
       ;; 2. Clean 404 preserves local floor (now 8) -> signs seq 9, zero lookup-failed diagnostics
@@ -1167,9 +1167,9 @@
                           (.toString tmp-dir) sa "artifact-get"
                           {"cmd" "artifact-get" "subnet_id" sub "path" path}
                           [base-url] rpc-opts)]
-               (is (pos? @ptr-hits))
-               (is (= 5 (:pointer/seq (record/state-resolve-pointer h-def sub path))))
-               (is (some? (get-in h-def [:artifact-blobs (:cid a5)])))
+               (is (and (pos? @ptr-hits)
+                        (= 5 (:pointer/seq (record/state-resolve-pointer h-def sub path)))
+                        (some? (get-in h-def [:artifact-blobs (:cid a5)]))))
                (is (true? (:bitecho/sync-completed? (meta h-def)))))
 
              ;; 3. Stale remote pointer (seq 1 < local seq 5) preserves local seq 5 and counts :stale-remote-pointer-ignored
@@ -1230,17 +1230,17 @@
                              (fn [_sa _req _opts _io on-done]
                                (on-done {:ok? true :transport :http :data {:pointer (:pointer a5)}}))]
                  (let [r-rpc (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
-                   (is (true? (:ok? r-rpc)))
-                   (is (true? (:found? r-rpc)))
-                   (is (= 5 (:seq r-rpc)))
+                   (is (and (true? (:ok? r-rpc))
+                            (true? (:found? r-rpc))
+                            (= 5 (:seq r-rpc))))
                    (is (= hits-before @ptr-hits) "Must not hit HTTP fallback when Storage RPC succeeds")))
                (with-redefs [ln-shared/storage-rpc-pointer-get!
                              (fn [_sa _req _opts _io on-done]
                                (on-done {:ok? false :transport :http :error :not-found}))]
                  (let [r-nf (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
-                   (is (true? (:ok? r-nf)))
-                   (is (false? (:found? r-nf)))
-                   (is (= 0 (:seq r-nf)))
+                   (is (and (true? (:ok? r-nf))
+                            (false? (:found? r-nf))
+                            (= 0 (:seq r-nf))))
                    (is (= hits-before @ptr-hits) "Clean RPC :not-found must not hit HTTP fallback")))
                (with-redefs [ln-shared/storage-rpc-pointer-get!
                              (fn [_sa _req _opts _io on-done]
@@ -1306,9 +1306,9 @@
              (node-main/hydrate-artifact-get-async!
               nil sa {"cmd" "artifact-get" "subnet_id" sub "path" path}
               "https://ns1.bitecho.org" opts #(reset! r-def %))
-             (is (= 1 @rpc-ptr-calls))
-             (is (= 5 (:pointer/seq (record/state-resolve-pointer @r-def sub path))))
-             (is (some? (get-in @r-def [:artifact-blobs (:cid a5)])))
+             (is (and (= 1 @rpc-ptr-calls)
+                      (= 5 (:pointer/seq (record/state-resolve-pointer @r-def sub path)))
+                      (some? (get-in @r-def [:artifact-blobs (:cid a5)]))))
              (is (true? (:bitecho/sync-completed? (meta @r-def)))))
 
            ;; 3. Stale remote pointer (seq 1 < local seq 5) preserves local seq 5
@@ -1359,18 +1359,18 @@
            ;; 1. RPC verified pointer -> {:ok? true :found? true :seq 7}
            (let [out (atom nil)]
              (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
-             (is (true? (:ok? @out)))
-             (is (true? (:found? @out)))
-             (is (= 7 (:seq @out)))
+             (is (and (true? (:ok? @out))
+                      (true? (:found? @out))
+                      (= 7 (:seq @out))))
              (is (empty? @seen-http)))
 
            ;; 2. RPC clean :not-found -> {:ok? true :found? false :seq 0} without HTTP fallback
            (reset! rpc-reply {:ok? false :error :not-found})
            (let [out (atom nil)]
              (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
-             (is (true? (:ok? @out)))
-             (is (false? (:found? @out)))
-             (is (= 0 (:seq @out)))
+             (is (and (true? (:ok? @out))
+                      (false? (:found? @out))
+                      (= 0 (:seq @out))))
              (is (empty? @seen-http)))
 
            ;; 3. RPC tampered pointer fails closed immediately (no HTTP fallback)
@@ -1385,12 +1385,12 @@
            (reset! http-reply {:ok? false :status 404})
            (let [out (atom nil)]
              (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
-             (is (true? (:ok? @out)))
-             (is (false? (:found? @out)))
-             (is (= 0 (:seq @out)))
-             (is (= 1 (count @seen-http)))
-             (is (str/includes? (:url (first @seen-http)) "/artifact/v1/pointer?"))
-             (is (not (str/includes? (:url (first @seen-http)) "/artifact/v1/list")))
+             (is (and (true? (:ok? @out))
+                      (false? (:found? @out))
+                      (= 0 (:seq @out))
+                      (= 1 (count @seen-http))
+                      (str/includes? (:url (first @seen-http)) "/artifact/v1/pointer?")
+                      (not (str/includes? (:url (first @seen-http)) "/artifact/v1/list"))))
              (is (some? (get-in (first @seen-http) [:headers "X-Bitecho-Read-Sig"]))))
 
            ;; 5. HTTP fallback 200 signed pointer -> verified seq 7
@@ -1453,10 +1453,10 @@
                     :privkey-bytes (:priv bob)
                     :cap 1000
                     :req-id "bob-req-1"})]
-        (is (true? (:ok? r-alice)))
-        (is (true? (:ok? r-bob)))
-        (is (= expected-alice (:dac-id r-alice)))
-        (is (= expected-bob (:dac-id r-bob)))
+        (is (and (true? (:ok? r-alice))
+                 (true? (:ok? r-bob))
+                 (= expected-alice (:dac-id r-alice))
+                 (= expected-bob (:dac-id r-bob))))
         (is (not= (:dac-id r-alice) (:dac-id r-bob))
             "Circle users at identical epoch MUST NOT collide on auto-provisioned dac-id")
         (is (= (:dac-id r-alice) (:dac-id r-alice-raw))
@@ -1482,9 +1482,9 @@
                                   :charge-amount 45})]
             (is (true? (:ok? charge-a1)))
             (is (true? (:ok? charge-b1)) (pr-str charge-b1))
-            (is (= 120 (get-in st2 [:channel-hwm (:dac-id r-alice) :spent])))
-            (is (= 45 (get-in st2 [:channel-hwm (:dac-id r-bob) :spent])))
-            (is (= 5 (get-in st2 [:channel-hwm (:dac-id r-alice) :seq])))
+            (is (and (= 120 (get-in st2 [:channel-hwm (:dac-id r-alice) :spent]))
+                     (= 45 (get-in st2 [:channel-hwm (:dac-id r-bob) :spent]))
+                     (= 5 (get-in st2 [:channel-hwm (:dac-id r-alice) :seq]))))
             (is (= 1 (get-in st2 [:channel-hwm (:dac-id r-bob) :seq])))))))))
 
 (deftest prop-circle-auto-dac-ids-never-collide-test
@@ -1605,20 +1605,20 @@
     (testing "Unrotated legacy account (nil or v0 principal-id) continues allowing ephemeral :live-mldsa65"
       (let [r-nil (browser/verify-live-mldsa65-principal-binding nil (:live k1) ed-hex)
             r-v0 (browser/verify-live-mldsa65-principal-binding ed-hex (:live k1) ed-hex)]
-        (is (true? (:ok? r-nil)))
-        (is (false? (:bound? r-nil)))
-        (is (= (:live k1) (:live r-nil)))
-        (is (true? (:ok? r-v0)))
+        (is (and (true? (:ok? r-nil))
+                 (false? (:bound? r-nil))
+                 (= (:live k1) (:live r-nil))
+                 (true? (:ok? r-v0))))
         (is (false? (:bound? r-v0)))))
 
     (testing "Matching rotated :mldsa65 OR :hybrid-ed25519-mldsa65 principal-id binds cleanly"
       (let [r-dsa (browser/verify-live-mldsa65-principal-binding (:principal-id k1) (:live k1) ed-hex)
             r-hyb (browser/verify-live-mldsa65-principal-binding hyb-pid (:live k1) ed-hex)]
-        (is (true? (:ok? r-dsa)))
-        (is (true? (:bound? r-dsa)))
-        (is (= (:principal-id k1) (get-in r-dsa [:live :principal-id])))
-        (is (true? (:ok? r-hyb)))
-        (is (true? (:bound? r-hyb)))
+        (is (and (true? (:ok? r-dsa))
+                 (true? (:bound? r-dsa))
+                 (= (:principal-id k1) (get-in r-dsa [:live :principal-id]))
+                 (true? (:ok? r-hyb))
+                 (true? (:bound? r-hyb))))
         (is (= hyb-pid (get-in r-hyb [:live :principal-id])))))
 
     (testing "Divergent rotated principal-id fails closed with counted :diagnose and strips :live-mldsa65"
@@ -1628,15 +1628,15 @@
                   :live-mldsa65 (:live k1)}
             v (browser/verify-live-mldsa65-principal-binding (:principal-id k2) (:live k1) ed-hex)
             guarded (browser/guard-browser-live-mldsa65-node node (:live k1))]
-        (is (false? (:ok? v)))
-        (is (= :live-mldsa65-principal-divergence (:error v)))
-        (is (= :fx/diagnose (get-in v [:diagnose :fx/type])))
-        (is (= :live-mldsa65-principal-divergence (get-in v [:diagnose :reason])))
-        (is (= (:principal-id k2) (get-in v [:diagnose :expected-principal-id])))
-        (is (= (:principal-id k1) (get-in v [:diagnose :derived-principal-id])))
-        (is (false? (:ok? guarded)))
-        (is (nil? (:live guarded)))
-        (is (nil? (get-in guarded [:node :live-mldsa65])))
+        (is (and (false? (:ok? v))
+                 (= :live-mldsa65-principal-divergence (:error v))
+                 (= :fx/diagnose (get-in v [:diagnose :fx/type]))
+                 (= :live-mldsa65-principal-divergence (get-in v [:diagnose :reason]))
+                 (= (:principal-id k2) (get-in v [:diagnose :expected-principal-id]))
+                 (= (:principal-id k1) (get-in v [:diagnose :derived-principal-id]))
+                 (false? (:ok? guarded))
+                 (nil? (:live guarded))
+                 (nil? (get-in guarded [:node :live-mldsa65]))))
         (is (= 1 (get-in guarded [:node :light-state :diagnostics :live-mldsa65-principal-divergence])))))
 
     (testing "Malformed echp1..., non-string principal-id, and invalid/malformed ML-DSA-65 public keys fail closed"
@@ -1701,10 +1701,10 @@
                                                     (assoc pqc-opts :sig-alg :ed25519))]
         (doseq [res [prep-fail cmd-fail ed-downgrade]
                 :let [st (if (vector? res) (first res) (:state res))]]
-          (is (false? (hub-common/fx-reply res "ok")))
-          (is (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error")))
-          (is (empty? (hub-common/fx-envelopes res)))
-          (is (= 5000 (get-in st [:account :spendable])))
+          (is (and (false? (hub-common/fx-reply res "ok"))
+                   (= "missing-mldsa65-keypair" (hub-common/fx-reply res "error"))
+                   (empty? (hub-common/fx-envelopes res))
+                   (= 5000 (get-in st [:account :spendable]))))
           (is (= 1 (get-in st [:diagnostics :broadcast-missing-mldsa65-keypair]))))))
 
     (testing "Rotated echp1 also refuses cleartext Ed25519 fallback when ML-DSA-65 credentials are nil"
@@ -1712,9 +1712,9 @@
                                                      {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
                                                      ed-priv
                                                      nil)]
-        (is (false? (hub-common/fx-reply cf-fx "ok")))
-        (is (= "missing-mldsa65-keypair" (hub-common/fx-reply cf-fx "error")))
-        (is (empty? (hub-common/fx-envelopes cf-fx)))
+        (is (and (false? (hub-common/fx-reply cf-fx "ok"))
+                 (= "missing-mldsa65-keypair" (hub-common/fx-reply cf-fx "error"))
+                 (empty? (hub-common/fx-envelopes cf-fx))))
         (is (= 5000 (get-in cf-st [:account :spendable])))))
 
     (testing "Rotated echp1 with valid ML-DSA-65 credentials seals Hybrid Ed25519+ML-DSA-65 cleanly"
@@ -1757,9 +1757,9 @@
                live (browser-main/hydrate-browser-live-mldsa65! na)
                st-js (browser-main/get-status na)]
            (is (nil? live) "Divergent seed-v2 ML-DSA-65 key MUST NOT be hydrated when principal-id belongs to rotated PRF key")
-           (is (nil? (:live-mldsa65 @na)))
-           (is (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence])))
-           (is (false? (gobj/get st-js "hybrid_broadcast_pqc")))
+           (is (and (nil? (:live-mldsa65 @na))
+                    (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence]))
+                    (false? (gobj/get st-js "hybrid_broadcast_pqc"))))
            (is (= prf-pid (gobj/get st-js "principal_id")))))
 
        (testing "Stale divergent :live-mldsa65 already present in node atom is evicted fail-closed and not reported by get-status"
@@ -1776,9 +1776,9 @@
                                        :diagnostics {}}})
                st-before (browser-main/get-status na)
                live-after (browser-main/hydrate-browser-live-mldsa65! na)]
-           (is (false? (gobj/get st-before "hybrid_broadcast_pqc")))
-           (is (nil? live-after))
-           (is (nil? (:live-mldsa65 @na)))
+           (is (and (false? (gobj/get st-before "hybrid_broadcast_pqc"))
+                    (nil? live-after)
+                    (nil? (:live-mldsa65 @na))))
            (is (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence])))))
 
        (testing "Matching rotated seed-v2 principal-id hydrates cleanly with zero divergence diagnostic"
@@ -1793,10 +1793,10 @@
                                        :diagnostics {}}})
                live (browser-main/hydrate-browser-live-mldsa65! na)
                st-js (browser-main/get-status na)]
-           (is (map? live))
-           (is (= seed-v2-pk-hex (:mldsa65-pk-hex live)))
-           (is (= seed-v2-pid (:principal-id live)))
-           (is (true? (gobj/get st-js "hybrid_broadcast_pqc")))
+           (is (and (map? live)
+                    (= seed-v2-pk-hex (:mldsa65-pk-hex live))
+                    (= seed-v2-pid (:principal-id live))
+                    (true? (gobj/get st-js "hybrid_broadcast_pqc"))))
            (is (zero? (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence] 0)))))
 
        (testing "broadcast-message on divergent rotated echp1 node with unlocked Ed25519 keypair fails closed without Ed25519 downgrade"
@@ -1812,12 +1812,12 @@
                          :chat-history []
                          :light-state st0})
                res-js (browser-main/broadcast-message na "must-not-downgrade" "devnet.bitecho.org")]
-           (is (false? (gobj/get res-js "ok")))
-           (is (= "live-mldsa65-principal-divergence" (gobj/get res-js "error")))
-           (is (= 0 (gobj/get res-js "envelopesSent")))
-           (is (empty? (:chat-history @na)))
-           (is (= 5000 (get-in @na [:light-state :account :spendable])))
-           (is (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence])))
+           (is (and (false? (gobj/get res-js "ok"))
+                    (= "live-mldsa65-principal-divergence" (gobj/get res-js "error"))
+                    (= 0 (gobj/get res-js "envelopesSent"))
+                    (empty? (:chat-history @na))
+                    (= 5000 (get-in @na [:light-state :account :spendable]))
+                    (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence]))))
            (is (= 1 (get-in @na [:light-state :diagnostics :broadcast-missing-mldsa65-keypair]))))))))
 
 #?(:cljs
@@ -1841,14 +1841,14 @@
                             :light-state st0})]
               (-> (browser-main/send-broadcast-v1 "devnet.bitecho.org" "must-not-downgrade-v1" {:node-atom na})
                   (.then (fn [res-js]
-                           (is (false? (gobj/get res-js "ok")))
-                           (is (= "live-mldsa65-principal-divergence" (gobj/get res-js "error")))
-                           (is (false? (gobj/get res-js "meshSubmitted")))
-                           (is (nil? (gobj/get res-js "seq")))
-                           (is (empty? (:chat-history @na)))
-                           (is (= 5000 (get-in @na [:light-state :account :spendable])))
-                           (is (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence])))
-                           (is (= 1 (get-in @na [:light-state :diagnostics :broadcast-missing-mldsa65-keypair])))
+                           (is (and (false? (gobj/get res-js "ok"))
+                                    (= "live-mldsa65-principal-divergence" (gobj/get res-js "error"))
+                                    (false? (gobj/get res-js "meshSubmitted"))
+                                    (nil? (gobj/get res-js "seq"))
+                                    (empty? (:chat-history @na))
+                                    (= 5000 (get-in @na [:light-state :account :spendable]))
+                                    (= 1 (get-in @na [:light-state :diagnostics :live-mldsa65-principal-divergence]))
+                                    (= 1 (get-in @na [:light-state :diagnostics :broadcast-missing-mldsa65-keypair]))))
                            (done)))
                   (.catch (fn [e]
                             (is false (str "Unexpected rejection: " e))
@@ -1958,9 +1958,9 @@
             n1 (browser/record-browser-inbound-env2-event node0 b-gossip :v1 nil {:authenticated? true})
             n2 (browser/record-browser-inbound-env2-event n1 b-unicast :v1 nil {:authenticated? true})
             c2 (browser/build-browser-env2-counters (:light-state n2))]
-        (is (= 2 (get st2-resp "env2_rejected_count")))
-        (is (= 2 (get st2-resp "env2_v1_wire_retired_count")))
-        (is (= 2 (get c2 "env2_rejected_count")))
+        (is (and (= 2 (get st2-resp "env2_rejected_count"))
+                 (= 2 (get st2-resp "env2_v1_wire_retired_count"))
+                 (= 2 (get c2 "env2_rejected_count"))))
         (is (= 2 (get c2 "env2_v1_wire_retired_count")))))))
 
 ;; =============================================================================
@@ -2199,10 +2199,10 @@
             r1 (server-shared/record-server-env2-metric-detailed
                 m0 {:type :rx-v1 :peer-id (:pid dsa) :authenticated? true :event-type :register-home-set} {:epoch 362400})
             sz (server-shared/server-env2-metrics->statusz-map (:metrics r1))]
-        (is (true? (:downgrade-rejected? r1)))
-        (is (= :env2-v1-wire-retired (get-in r1 [:downgrade-diag :reason])))
-        (is (= 1 (get sz "env2_rejected_count")))
-        (is (= 1 (get sz "env2_v1_wire_retired_count")))
+        (is (and (true? (:downgrade-rejected? r1))
+                 (= :env2-v1-wire-retired (get-in r1 [:downgrade-diag :reason]))
+                 (= 1 (get sz "env2_rejected_count"))
+                 (= 1 (get sz "env2_v1_wire_retired_count"))))
         (is (string? (get-in r1 [:downgrade-diag :peer-hash])))))))
 
 ;; =============================================================================
@@ -2340,9 +2340,9 @@
         (is (:ok? p-res) (str "server_ctx :pointer-put with rotated echp1... MUST succeed: " p-res))))
 
     (testing "Finding D3: server_shared/resolve-rotation-registry & verified state precedence over event :rotation-registry"
-      (is (= rot-reg (server-shared/resolve-rotation-registry nil {:rotation-registry rot-reg} nil nil)))
-      (is (= rot-reg (server-shared/resolve-rotation-registry nil nil nil {:rotation-registry rot-reg})))
-      (is (nil? (server-shared/resolve-rotation-registry nil {} {} {})))
+      (is (and (= rot-reg (server-shared/resolve-rotation-registry nil {:rotation-registry rot-reg} nil nil))
+               (= rot-reg (server-shared/resolve-rotation-registry nil nil nil {:rotation-registry rot-reg}))
+               (nil? (server-shared/resolve-rotation-registry nil {} {} {}))))
       (let [inst-with-reg (assoc (:instance (subnet/init-subnet-instance dev-policy)) :rotation-registry rot-reg)
             forged-reg (assoc (principal/init-rotation-registry)
                               :prev->new {ed-spki {:v1-id rogue-pid :epoch 10}}

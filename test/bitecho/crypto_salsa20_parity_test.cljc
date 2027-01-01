@@ -79,9 +79,9 @@
           m (fressian/hex->bytes nacl-ref-msg-hex)
           expected (fressian/hex->bytes nacl-ref-box-hex)
           actual (crypto/secretbox k n m)]
-      (is (= nacl-ref-box-hex (fressian/bytes->hex actual)))
-      (is (bytes-eq? m (crypto/secretbox-open k n expected)))
-      (is (nil? (crypto/secretbox-open k n (flip-byte expected 0))))
+      (is (and (= nacl-ref-box-hex (fressian/bytes->hex actual))
+               (bytes-eq? m (crypto/secretbox-open k n expected))
+               (nil? (crypto/secretbox-open k n (flip-byte expected 0)))))
       (is (nil? (crypto/secretbox-open k n (flip-byte expected 50)))))))
 
 (defn- byte->hex [b]
@@ -137,11 +137,11 @@
           ;; Standard secretbox-open MAC-passes but produces corrupted bytes >32B;
           ;; open-keystore-edn MUST seamlessly fall back and emit counted :diagnose!
           opened (kp/open-keystore-edn legacy-ks pass)]
-      (is (:ok? opened))
-      (is (true? (:legacy-salsa20-ctr? opened)))
-      (is (= :keystore-legacy-salsa20-ctr-opened (get-in opened [:diagnose :reason])))
-      (is (= (:pubkey std-opened) (:pubkey opened)))
-      (is (= meta-m (:metadata opened)))
+      (is (and (:ok? opened)
+               (true? (:legacy-salsa20-ctr? opened))
+               (= :keystore-legacy-salsa20-ctr-opened (get-in opened [:diagnose :reason]))
+               (= (:pubkey std-opened) (:pubkey opened))
+               (= meta-m (:metadata opened))))
       (let [mldsa-opened (kp/open-keystore-mldsa65 opened)]
         (is (:ok? mldsa-opened))
         (is (= mldsa-pid (:principal-id mldsa-opened))))
@@ -180,9 +180,9 @@
                                                     :pubkey pub-hex
                                                     :pointer legacy-ptr
                                                     :blob legacy-blob})]
-      (is (:ok? unpacked))
-      (is (= state-data (:data unpacked)))
-      (is (true? (:legacy-salsa20-ctr? unpacked)))
+      (is (and (:ok? unpacked)
+               (= state-data (:data unpacked))
+               (true? (:legacy-salsa20-ctr? unpacked))))
       (is (= :storage-legacy-salsa20-ctr-opened (get-in unpacked [:diagnose :reason]))))
 
     (let [group-key (fressian/hex->bytes "2222222222222222222222222222222222222222222222222222222222222222")
@@ -194,9 +194,9 @@
                :nonce-hex (fressian/bytes->hex nonce-24)
                :ciphertext-hex (fressian/bytes->hex legacy-ct)}
           dec-res (circle/decrypt-shared-descriptor env group-key)]
-      (is (:ok? dec-res))
-      (is (= "test-circle-legacy" (get-in dec-res [:descriptor :name])))
-      (is (true? (:legacy-salsa20-ctr? dec-res)))
+      (is (and (:ok? dec-res)
+               (= "test-circle-legacy" (get-in dec-res [:descriptor :name]))
+               (true? (:legacy-salsa20-ctr? dec-res))))
       (is (= :circle-legacy-salsa20-ctr-opened (get-in dec-res [:diagnose :reason]))))))
 
 (deftest test-legacy-js-ctr-backup-restore-fallback
@@ -231,10 +231,10 @@
           unpacked (backup/unpack-encrypted-backup {:key-provider provider
                                                     :blob legacy-blob
                                                     :pointer legacy-ptr})]
-      (is (:ok? unpacked))
-      (is (true? (:legacy-salsa20-ctr? unpacked)))
-      (is (= :backup-legacy-salsa20-ctr-opened (get-in unpacked [:effects 0 :reason])))
-      (is (= (:petnames state) (get-in unpacked [:payload :petnames])))
+      (is (and (:ok? unpacked)
+               (true? (:legacy-salsa20-ctr? unpacked))
+               (= :backup-legacy-salsa20-ctr-opened (get-in unpacked [:effects 0 :reason]))
+               (= (:petnames state) (get-in unpacked [:payload :petnames]))))
       ;; Corrupt non-Fressian payload (valid AEAD tag) MUST fail closed with :corrupt-backup-payload
       (let [bad-pt (fressian/hex->bytes "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
             bad-enc (storage/encrypt-storage-payload sym-key nonce-24 bad-pt)

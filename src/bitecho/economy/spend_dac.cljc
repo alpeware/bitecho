@@ -80,10 +80,10 @@
      :allowed-aaguids #{"9f727d30-6595-4809-baee-08879813b2c9"}
      :allowed-fmts #{"tpm" "packed"}}}})
 
-(def ^:private normalize-pubkey-hex
+(def ^:private dac-norm-pk
   #(principal/canonical-principal-id % {:allow-v0? true}))
 
-(defn- normalize-allowed-ops
+(defn- dac-allowed-ops
   "Normalizes `:allowed-ops` to a set of keywords when present (preserving `nil` for legacy
    unconstrained DACs; empty coll `#{}` stays `#{}` and fails closed)."
   [allowed-ops]
@@ -97,26 +97,26 @@
   [{:keys [dac-id issuer holder cap issued-epoch expiry-epoch allowed-ops]}]
   (let [base ["bitecho-spend-dac-v1"
               (str dac-id)
-              (or (normalize-pubkey-hex issuer) "")
-              (or (normalize-pubkey-hex holder) "")
+              (or (dac-norm-pk issuer) "")
+              (or (dac-norm-pk holder) "")
               (long (or cap default-spend-dac-cap-ech))
               (long (or issued-epoch 0))
               (long (or expiry-epoch default-spend-dac-expiry-epochs))]]
     (if (some? allowed-ops)
-      (conj base [:allowed-ops (vec (sort (map name (normalize-allowed-ops allowed-ops))))])
+      (conj base [:allowed-ops (vec (sort (map name (dac-allowed-ops allowed-ops))))])
       base)))
 
 (defn prepare-spend-dac-unsigned
   "Pure Wave 40 helper: constructs unsigned `:spend-dac` record and canonical signing bytes
    for both synchronous (`issue-spend-dac`) and async (`kp/sign-async`) signers."
   [issuer-pubkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent allowed-ops]}]
-  (let [norm-issuer (normalize-pubkey-hex issuer-pubkey)
-        norm-holder (normalize-pubkey-hex holder)
+  (let [norm-issuer (dac-norm-pk issuer-pubkey)
+        norm-holder (dac-norm-pk holder)
         iss-ep (long (or issued-epoch 0))
         exp-ep (long (or expiry-epoch (+ iss-ep default-spend-dac-expiry-epochs)))
         cap-ech (long (or cap default-spend-dac-cap-ech))
         spent-ech (long (or spent 0))
-        norm-ops (normalize-allowed-ops allowed-ops)
+        norm-ops (dac-allowed-ops allowed-ops)
         id (str (or dac-id
                     (str "spend-dac-"
                          (subs (str/lower-case
@@ -166,7 +166,7 @@
                (string? (:holder spend-dac))
                (string? (:signature spend-dac)))
     false
-    (let [issuer (normalize-pubkey-hex (:issuer spend-dac))
+    (let [issuer (dac-norm-pk (:issuer spend-dac))
           sig (:signature spend-dac)
           payload (canonical-spend-dac-signing-payload spend-dac)]
       (boolean
@@ -179,19 +179,19 @@
   [{:keys [spend-dac-id dac-id holder recipient op amount burn-fee nonce]}]
   ["bitecho-spend-dac-intent-v1"
    (str (or spend-dac-id dac-id ""))
-   (or (normalize-pubkey-hex holder) "")
-   (or (normalize-pubkey-hex recipient) "")
+   (or (dac-norm-pk holder) "")
+   (or (dac-norm-pk recipient) "")
    (name (or op :transfer))
    (long (or amount 0))
    (long (or burn-fee 0))
-   (str (or nonce ""))])
+   (str nonce)])
 
 (defn sign-spend-dac-intent
   "Signs a `SpendIntent` map with `holder-privkey`."
   [holder-privkey intent-map]
   (let [dac-id (or (:spend-dac-id intent-map) (:dac-id intent-map))
-        norm-holder (normalize-pubkey-hex (:holder intent-map))
-        norm-recip (normalize-pubkey-hex (:recipient intent-map))
+        norm-holder (dac-norm-pk (:holder intent-map))
+        norm-recip (dac-norm-pk (:recipient intent-map))
         op (keyword (or (:op intent-map) :transfer))
         amt (long (or (:amount intent-map) 0))
         fee (long (or (:burn-fee intent-map) 0))
@@ -212,8 +212,8 @@
 (defn verify-spend-dac-intent-signature
   "Verifies that `spend-intent` is signed by `expected-holder-pubkey` (holder-key-bound, never bearer)."
   [spend-intent expected-holder-pubkey]
-  (let [holder (normalize-pubkey-hex expected-holder-pubkey)
-        intent-holder (normalize-pubkey-hex (:holder spend-intent))
+  (let [holder (dac-norm-pk expected-holder-pubkey)
+        intent-holder (dac-norm-pk (:holder spend-intent))
         sig (or (:sig spend-intent) (:signature spend-intent))
         payload (canonical-spend-intent-signing-payload spend-intent)]
     (boolean
@@ -229,7 +229,7 @@
   "Revokes an existing `:spend-dac` on-chain attributable to `issuer-pubkey`, freezing further spends immediately."
   [ledger-state issuer-pubkey issuer-privkey dac-id epoch]
   (let [allowance (get-in ledger-state [:spend-dacs dac-id])
-        norm-issuer (normalize-pubkey-hex issuer-pubkey)
+        norm-issuer (dac-norm-pk issuer-pubkey)
         fail-rev (fn [reason fx-map]
                    {:ok? false
                     :error reason
@@ -239,7 +239,7 @@
       (nil? allowance)
       (fail-rev :allowance-not-found {})
 
-      (not= norm-issuer (normalize-pubkey-hex (:issuer allowance)))
+      (not= norm-issuer (dac-norm-pk (:issuer allowance)))
       (fail-rev :unauthorized-spend-dac-revocation {})
 
       (nil? issuer-privkey)
@@ -345,7 +345,7 @@
           (reject grant-err)
 
           :else
-          (let [issuer-pk (normalize-pubkey-hex (:issuer allowance))
+          (let [issuer-pk (dac-norm-pk (:issuer allowance))
                 issuer-acct (get-in ledger-state [:ledger issuer-pk])
                 issuer-bal (long (or (:balance issuer-acct) 0))]
             (if (< issuer-bal total-debit)
@@ -354,7 +354,7 @@
                     updated-allowance (assoc allowance :spent new-spent)
                     new-issuer-acct (assoc (or issuer-acct (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                            :balance (- issuer-bal total-debit))
-                    recip-pk (normalize-pubkey-hex (or (:recipient spend-event) (:holder allowance)))
+                    recip-pk (dac-norm-pk (or (:recipient spend-event) (:holder allowance)))
                     st1 (-> ledger-state
                             (assoc-in [:spend-dacs dac-id] updated-allowance)
                             (assoc-in [:ledger issuer-pk] new-issuer-acct)
@@ -383,8 +383,8 @@
   ["bitecho-a2-spend-receipt-v1"
    (str receipt-id)
    (str spend-dac-id)
-   (or (normalize-pubkey-hex issuer) "")
-   (or (normalize-pubkey-hex holder) "")
+   (or (dac-norm-pk issuer) "")
+   (or (dac-norm-pk holder) "")
    (name (or op :transfer))
    (long (or amount 0))
    (long (or burn-fee 0))
@@ -395,7 +395,7 @@
 (defn verify-a2-co-signed-receipt
   "Verifies an `A2` co-signed receipt against `issuer-pubkey`."
   [receipt issuer-pubkey]
-  (let [norm-issuer (normalize-pubkey-hex issuer-pubkey)
+  (let [norm-issuer (dac-norm-pk issuer-pubkey)
         sig (:issuer-signature receipt)
         payload (canonical-a2-receipt-signing-payload receipt)]
     (boolean
@@ -414,7 +414,7 @@
    without requiring the faucet service to be online."
   [ledger-state a2-allowance co-signed-receipts current-epoch]
   (let [dac-id (:dac-id a2-allowance)
-        issuer-pk (normalize-pubkey-hex (:issuer a2-allowance))
+        issuer-pk (dac-norm-pk (:issuer a2-allowance))
         cap (long (or (:cap a2-allowance) 0))
         exp-ep (long (or (:expiry-epoch a2-allowance) 0))
         cur-ep (long (or current-epoch (:epoch ledger-state) 0))

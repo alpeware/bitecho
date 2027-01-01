@@ -28,7 +28,7 @@
 (def ^:private ^js node-path (opt-req "node:path"))
 (def ^:private ^js node-child-process (opt-req "node:child_process"))
 
-(defn- fsync-parent-dir!
+(defn- node-fsync-parent-dir!
   "Fsyncs `parent-dir` after `renameSync`. Returns `{:ok? true}` or `{:ok? false :detail ...}` (`M1`)."
   [parent-dir]
   (if-not (and node-fs parent-dir)
@@ -91,7 +91,7 @@
         (finally
           (.closeSync node-fs fd)))
       (.renameSync node-fs tmp-path abs-target)
-      (fsync-parent-dir! parent-dir)
+      (node-fsync-parent-dir! parent-dir)
       (catch :default e
         (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))
         (throw e)))))
@@ -152,13 +152,13 @@
         (.then (fn [_]
                  (if mode
                    (-> (.chmod fsp tmp-path mode)
-                       (.catch (fn [_] nil)))
+                       (.catch (constantly nil)))
                    nil)))
         (.then (fn [_] (.rename fsp tmp-path dest-path)))
         (.then (fn [_] dest-path))
         (.catch (fn [e]
                   (-> (.unlink fsp tmp-path)
-                      (.catch (fn [_] nil))
+                      (.catch (constantly nil))
                       (.then (fn [_] (js/Promise.reject e)))))))))
 
 (defn blob-file-path
@@ -234,7 +234,7 @@
   "BIP-061 Wave 4B (Lumen 1029): Executes a single `:fx/cas` effect through `node-shell`
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [node-shell cas-fx]
-  (driver/exec-shell-effect! (:state-atom node-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil) nil))
+  (driver/exec-shell-effect! (:state-atom node-shell) (assoc cas-fx :fx/type :fx/cas) (constantly nil) nil))
 
 (defn persist-durable-barrier!
   "Synchronously executes an `SC-4` `:fx/persist` barrier through `node-shell`,
@@ -397,7 +397,7 @@
                               (if-not (check-ok-fn err stdout stderr)
                                 (fail-hc!)
                                 (-> (.copyFile ^js node-fsp bundle-path (str bundle-path ".lkg"))
-                                    (.catch (fn [_] nil))
+                                    (.catch (constantly nil))
                                     (.then (fn [_] (.rename ^js node-fsp tmp-p bundle-path)))
                                     (.then (fn [_] (when on-applied! (on-applied! cid)) (.exit ^js js/process 0)))
                                     (.catch (fn [e] (when on-swap-fail! (on-swap-fail! e)) (fail-hc!)))))))))))
@@ -427,7 +427,7 @@
                                                  (swap-opts-fn)))))
                        :restore-lkg! (fn [eff]
                                        (when-let [tmp-p (:path @stage-atom)]
-                                         (-> (.unlink ^js node-fsp tmp-p) (.catch (fn [_] nil))))
+                                         (-> (.unlink ^js node-fsp tmp-p) (.catch (constantly nil))))
                                        (when on-restore-lkg! (on-restore-lkg! eff)))})
         dispatch! (fn dispatch! [ev]
                     (doseq [eff (driver/swap-transition! updater-atom #(app-rel/reduce-light-update-tick % ev))]

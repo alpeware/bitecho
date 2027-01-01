@@ -62,7 +62,7 @@
       (when (and status-line (re-find #"(?i)^HTTP/1\.[01]\s+200\b" (str/trim status-line)))
         (let [hdrs (reduce (fn [acc line]
                              (if-let [idx (str/index-of line ":")]
-                               (let [k (str/lower-case (str/trim (subs line 0 idx)))
+                               (let [k (schema/lower-trim (subs line 0 idx))
                                      v (str/trim (subs line (inc idx)))]
                                  (assoc acc k v))
                                acc))
@@ -130,7 +130,7 @@
 
 (defn- escape-xml
   [s]
-  (-> (str (or s ""))
+  (-> (str s)
       (str/replace "&" "&amp;")
       (str/replace "<" "&lt;")
       (str/replace ">" "&gt;")
@@ -230,7 +230,7 @@
 
 (defn- execute-soap-action!
   [gateway action arg-pairs opts]
-  (let [timeout-ms (long (or (:timeout-ms opts) 3000))
+  (let [timeout-ms (schema/long0 (:timeout-ms opts) 3000)
         service-type (:service-type gateway)
         control-url (:control-url gateway)]
     (if-not (and service-type control-url)
@@ -530,7 +530,7 @@
    (start-upnp-renewal-loop! config {}))
   ([config opts]
    (let [interval-ms (long (or (:renew-interval-ms opts) (:renew-interval-ms config) 300000))
-         diagnose-fn (or (:diagnose-fn opts) (fn [_] nil))
+         diagnose-fn (or (:diagnose-fn opts) (constantly nil))
          renew-fn (or (:renew-fn opts) (fn [] (ensure-ingress-port-mappings! (merge config opts))))
          lease-root-atom (:state-atom (driver/create-driver {} nil nil {:root-extras {:stopped? false :last-result nil}}))
          thread (Thread.

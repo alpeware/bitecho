@@ -135,7 +135,7 @@
           res3 (murmur/receive-gossip cache2 msg3 rng view k max-size)
           cache3 (:cache res3)]
 
-      (is (= #{"id1"} (:set cache1)))
-      (is (= #{"id1" "id2"} (:set cache2)))
-      (is (= #{"id2" "id3"} (:set cache3)))
+      (is (and (= #{"id1"} (:set cache1))
+               (= #{"id1" "id2"} (:set cache2))
+               (= #{"id2" "id3"} (:set cache3))))
       (is (= ["id2" "id3"] (vec (:queue cache3)))))))

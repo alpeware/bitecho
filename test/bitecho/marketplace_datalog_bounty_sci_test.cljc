@@ -540,10 +540,10 @@
                                  {:trace/id "t2"
                                   :trace/actor-pubkey (:agent/pubkey winner)
                                   :trace/deliverable-cid "cid-tr-2"}]})]
-        (is (:ok? pred))
-        (is (:ok? settle-ok))
-        (is (= 50 (:take-burned-ech settle-ok)))
-        (is (= 9950 (:payout-ech settle-ok)))
+        (is (and (:ok? pred)
+                 (:ok? settle-ok)
+                 (= 50 (:take-burned-ech settle-ok))
+                 (= 9950 (:payout-ech settle-ok))))
         (is (= 10000 (+ (:payout-ech settle-ok) (:take-burned-ech settle-ok))))))))
 
 (deftest axiom-2173-m1-and-l2-to-l5-hardening-test
@@ -570,13 +570,13 @@
                       :take-bps 50
                       :deliverable {:report "ok"}
                       :traces [{:trace/id "t1" :trace/actor-pubkey pk}]})]
-      (is (false? (:ok? bad-build)))
-      (is (= :invalid-bounty-predicate-spec (:error bad-build)))
-      (is (false? (:ok? bad-build-10k)))
-      (is (false? (:ok? bad-eval)))
-      (is (= :invalid-take-bps (:error bad-eval)))
-      (is (true? (:ok? dust-eval)))
-      (is (= 0 (:take-burned-ech dust-eval)))
+      (is (and (false? (:ok? bad-build))
+               (= :invalid-bounty-predicate-spec (:error bad-build))
+               (false? (:ok? bad-build-10k))
+               (false? (:ok? bad-eval))
+               (= :invalid-take-bps (:error bad-eval))
+               (true? (:ok? dust-eval))
+               (= 0 (:take-burned-ech dust-eval))))
       (is (= 1 (:payout-ech dust-eval)))))
 
   (testing "L2: stale re-projection never un-revokes a revoked capability (emits counted :diagnose)"
@@ -593,11 +593,11 @@
                         :cap/scope :public :cap/price-ech 100 :cap/revoked? false :agent/pubkey pk})
           q (didx/query-cross-subnet-capabilities
              (:db r2) {:subnets ["bitecho.org/sub-a"] :cap-kind :capability/code-review :require-trace-consent? false})]
-      (is (true? (:ok? r1)))
-      (is (false? (:ok? r2)))
-      (is (= :stale-capability-projection (:error r2)))
-      (is (false? (:ok? r3)))
-      (is (= :stale-capability-projection (:error r3)))
+      (is (and (true? (:ok? r1))
+               (false? (:ok? r2))
+               (= :stale-capability-projection (:error r2))
+               (false? (:ok? r3))
+               (= :stale-capability-projection (:error r3))))
       (is (empty? (:matches q)))))
 
   (testing "L3: expiring capability fails closed when :now-ms omitted, and :scenario-only cap never leaks cross-subnet"
@@ -619,9 +619,9 @@
                                   :caller-subnet "bitecho.org/sub-b"
                                   :cap-kind :capability/code-review
                                   :require-trace-consent? false})]
-      (is (empty? (:matches q-no-now)))
-      (is (= 1 (get (:denied-counts q-no-now) :missing-now-ms-for-expiring-capability)))
-      (is (= 1 (get (:denied-counts q-no-now) :capability-scope-denied)))
+      (is (and (empty? (:matches q-no-now))
+               (= 1 (get (:denied-counts q-no-now) :missing-now-ms-for-expiring-capability))
+               (= 1 (get (:denied-counts q-no-now) :capability-scope-denied))))
       (is (= 1 (count (:matches q-same-sub))))))
 
   (testing "L4 & L5: missing :bounty-id fails closed, :min-traces 0 rejected, {:report false} rejected, wrong release conditions rejected"
@@ -647,8 +647,8 @@
                      {:bounty-id "b-l45" :amount-ech 1000 :claimant-pubkey pk :current-epoch 50 :take-bps 50
                       :deliverable {:report "ok"}
                       :traces [{:trace/id "t1" :trace/actor-pubkey pk}]})]
-      (is (false? (:ok? zero-tr)))
-      (is (false? (:ok? no-bid)))
-      (is (false? (:ok? false-val)))
-      (is (false? (:ok? bad-conds)))
+      (is (and (false? (:ok? zero-tr))
+               (false? (:ok? no-bid))
+               (false? (:ok? false-val))
+               (false? (:ok? bad-conds))))
       (is (= :invalid-settlement-conditions (:error bad-conds))))))

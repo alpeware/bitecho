@@ -118,9 +118,9 @@
                                                                                 :keystore-security-tier :ephemeral-readonly-orphaned}
                                                                                {})})]
                 ;; M1: raw 64-hex normalizes to canonical 88-hex SPKI; malformed non-hex returns nil (L1)
-                (is (= spki-hex (browser-main/normalize-ed25519-spki-hex raw-hex)))
-                (is (= spki-hex (browser-main/normalize-ed25519-spki-hex spki-hex)))
-                (is (nil? (browser-main/normalize-ed25519-spki-hex "not-hex-garbage!")))
+                (is (and (= spki-hex (browser-main/normalize-ed25519-spki-hex raw-hex))
+                         (= spki-hex (browser-main/normalize-ed25519-spki-hex spki-hex))
+                         (nil? (browser-main/normalize-ed25519-spki-hex "not-hex-garbage!"))))
                 (gobj/set js/globalThis "indexedDB" mock-idb)
                 ;; Production wiring check (Axiom M1): save-state-to-indexed-db wraps active seed into IDB
                 (let [na-live (atom {:pubkey spki-hex
@@ -137,11 +137,11 @@
                                (browser-main/restore-webcrypto-key-provider-from-idb! na-refresh)))
                       (.then (fn [res]
                                (is (true? (:ok? res)) (pr-str res))
-                               (is (= :wrapped-seed (:mode res)))
-                               (is (= spki-hex (:pubkey res)))
-                               (is (= :webcrypto-non-extractable (:keystore-security-tier @na-refresh)))
-                               (is (= :webcrypto-non-extractable (get-in @na-refresh [:light-state :keystore-security-tier])))
-                               (is (= :webcrypto-non-extractable (kp/security-tier (:key-provider @na-refresh))))
+                               (is (and (= :wrapped-seed (:mode res))
+                                        (= spki-hex (:pubkey res))
+                                        (= :webcrypto-non-extractable (:keystore-security-tier @na-refresh))
+                                        (= :webcrypto-non-extractable (get-in @na-refresh [:light-state :keystore-security-tier]))
+                                        (= :webcrypto-non-extractable (kp/security-tier (:key-provider @na-refresh)))))
                              ;; L1: domain-sec unwrapped identically across reload
                                (is (= (fressian/bytes->hex dom-sec)
                                       (fressian/bytes->hex (:domain-secret res))))
@@ -158,9 +158,9 @@
                              ;; Mismatched pubkey fails closed with counted diagnostic
                                (browser-main/restore-webcrypto-key-provider-from-idb! na-mismatch)))
                       (.then (fn [res-mis]
-                               (is (false? (:ok? res-mis)))
-                               (is (= :webcrypto-idb-pubkey-mismatch (:error res-mis)))
-                               (is (nil? (:key-provider @na-mismatch)))
+                               (is (and (false? (:ok? res-mis))
+                                        (= :webcrypto-idb-pubkey-mismatch (:error res-mis))
+                                        (nil? (:key-provider @na-mismatch))))
                                (is (= 1 (get-in @na-mismatch [:light-state :diagnostics :webcrypto-idb-pubkey-mismatch])))))
                       (.catch (fn [e]
                                 (is false (str "Unexpected error: " e))))

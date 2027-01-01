@@ -117,13 +117,13 @@
                        snaps-after {:trusted-validators (mapv :pubkey-hex vals6)
                                     :expected-nonce "n-after"
                                     :expected-pubkey axiom-pk})]
-        (is (= 49131150 (get-in st-ns1-healed [:ledger axiom-pk :balance])))
-        (is (= 49131150 (get-in st-ns3-healed [:ledger axiom-pk :balance])))
-        (is (false? (:needs-ledger-reconcile? st-ns1-healed)))
-        (is (some #(= :ledger-quorum-reconciled (:reason %)) effs-ns1))
-        (is (some #(= :ledger-quorum-reconciled (:reason %)) effs-ns3))
-        (is (true? (:ok? sel-after)))
-        (is (= 6 (:quorum-count sel-after)))
+        (is (and (= 49131150 (get-in st-ns1-healed [:ledger axiom-pk :balance]))
+                 (= 49131150 (get-in st-ns3-healed [:ledger axiom-pk :balance]))
+                 (false? (:needs-ledger-reconcile? st-ns1-healed))
+                 (some #(= :ledger-quorum-reconciled (:reason %)) effs-ns1)
+                 (some #(= :ledger-quorum-reconciled (:reason %)) effs-ns3)
+                 (true? (:ok? sel-after))
+                 (= 6 (:quorum-count sel-after))))
         (is (= 49131150 (get-in sel-after [:snapshot :balance])))))))
 
 (deftest test-ledger-sync-v4-staleness-lag-bound-and-req-fin-window
@@ -163,27 +163,27 @@
                                     :epoch-burns {24 3600 25 1200}
                                     :ledger-sync {:phase :syncing :generation 1 :nonce "n-ahead" :request-finalized-epoch 24})
           [st-lag0-refused effs-lag0] (sm/reconcile-quorum-ledger-sync st-lag0-ahead-burn resps-24-preburn "n-ahead")]
-      (is (= 48800 (get-in st-healed [:ledger acct-pk :balance])))
-      (is (false? (:needs-ledger-reconcile? st-healed)))
-      (is (some #(= :ledger-quorum-reconciled (:reason %)) effs-healed))
+      (is (and (= 48800 (get-in st-healed [:ledger acct-pk :balance]))
+               (false? (:needs-ledger-reconcile? st-healed))
+               (some #(= :ledger-quorum-reconciled (:reason %)) effs-healed)))
 
-      (is (= 50000 (get-in st-below [:ledger acct-pk :balance])))
-      (is (true? (:needs-ledger-reconcile? st-below)))
-      (is (some #(= :ledger-quorum-sync-unmet (:reason %)) effs-below))
+      (is (and (= 50000 (get-in st-below [:ledger acct-pk :balance]))
+               (true? (:needs-ledger-reconcile? st-below))
+               (some #(= :ledger-quorum-sync-unmet (:reason %)) effs-below)))
 
-      (is (= 50000 (get-in st-stale [:ledger acct-pk :balance])))
-      (is (true? (:needs-ledger-reconcile? st-stale)))
-      (is (= :idle (get-in st-stale [:ledger-sync :phase])))
-      (is (some #(= :ledger-quorum-sync-stale-lag (:reason %)) effs-stale))
+      (is (and (= 50000 (get-in st-stale [:ledger acct-pk :balance]))
+               (true? (:needs-ledger-reconcile? st-stale))
+               (= :idle (get-in st-stale [:ledger-sync :phase]))
+               (some #(= :ledger-quorum-sync-stale-lag (:reason %)) effs-stale)))
 
-      (is (= 48800 (get-in st-ahead-refused [:ledger acct-pk :balance])))
-      (is (true? (:needs-ledger-reconcile? st-ahead-refused)))
-      (is (= :idle (get-in st-ahead-refused [:ledger-sync :phase])))
-      (is (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-ahead))
+      (is (and (= 48800 (get-in st-ahead-refused [:ledger acct-pk :balance]))
+               (true? (:needs-ledger-reconcile? st-ahead-refused))
+               (= :idle (get-in st-ahead-refused [:ledger-sync :phase]))
+               (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-ahead)))
 
-      (is (= 48800 (get-in st-lag0-refused [:ledger acct-pk :balance])))
-      (is (true? (:needs-ledger-reconcile? st-lag0-refused)))
-      (is (= :idle (get-in st-lag0-refused [:ledger-sync :phase])))
+      (is (and (= 48800 (get-in st-lag0-refused [:ledger acct-pk :balance]))
+               (true? (:needs-ledger-reconcile? st-lag0-refused))
+               (= :idle (get-in st-lag0-refused [:ledger-sync :phase]))))
       (is (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-lag0)))))
 
 (deftest test-ledger-sync-v5-ignores-validator-reward-timing-diffs
@@ -425,11 +425,11 @@
           h2 (fressian/bytes->hex b2)
           d2 (fressian/decode b2)
           #?@(:cljs [buf2 (.-buffer b2)])]
-      (is (empty? (:chunks st1)))
-      (is (= h1 (fressian/bytes->hex (run-std payload))))
-      (is (= h2 (fressian/bytes->hex (run-std (assoc payload :epoch 160952)))))
-      (is (= payload d1))
-      (is (= (assoc payload :epoch 160952) d2))
+      (is (and (empty? (:chunks st1))
+               (= h1 (fressian/bytes->hex (run-std payload)))
+               (= h2 (fressian/bytes->hex (run-std (assoc payload :epoch 160952))))
+               (= payload d1)
+               (= (assoc payload :epoch 160952) d2)))
       #?(:cljs (is (identical? buf1 buf2))))))
 
 (deftest test-light-node-render-status-exposes-memory-and-offheap-attribution
@@ -458,11 +458,11 @@
                      :off-heap-attribution oha})
           out-mem (get rendered "memory")
           out-oha (get rendered "off_heap_attribution")]
-      (is (map? out-mem))
-      (is (= 220000 (get out-mem "array_buffers_bytes")))
-      (is (map? out-oha))
-      (is (= 216000 (get out-oha "attributed_array_buffers_bytes")))
-      (is (= 4000 (get out-oha "unattributed_array_buffers_bytes")))
+      (is (and (map? out-mem)
+               (= 220000 (get out-mem "array_buffers_bytes"))
+               (map? out-oha)
+               (= 216000 (get out-oha "attributed_array_buffers_bytes"))
+               (= 4000 (get out-oha "unattributed_array_buffers_bytes"))))
       (is (<= (get out-oha "unattributed_ab_pct") 5.0)))))
 
 (defspec ^{:doc "BIP-028 Phase 4 (Axiom L4): Post-GC anchor v8-pending-gc-ab-bytes never masks a real retained leak surviving GC."}
@@ -509,11 +509,11 @@
           s4 (status-core/evaluate-attribution-gap-hysteresis (:high? s3) 3.5)
           s5 (status-core/evaluate-attribution-gap-hysteresis (:high? s4) 3.0)
           s6 (status-core/evaluate-attribution-gap-hysteresis (:high? s5) 5.2)]
-      (is (= {:high? false :emit-diag? false} s1))
-      (is (= {:high? true :emit-diag? true} s2))
-      (is (= {:high? true :emit-diag? false} s3))
-      (is (= {:high? true :emit-diag? false} s4))
-      (is (= {:high? false :emit-diag? false} s5))
+      (is (and (= {:high? false :emit-diag? false} s1)
+               (= {:high? true :emit-diag? true} s2)
+               (= {:high? true :emit-diag? false} s3)
+               (= {:high? true :emit-diag? false} s4)
+               (= {:high? false :emit-diag? false} s5)))
       (is (= {:high? true :emit-diag? true} s6)))))
 
 ;; =============================================================================
@@ -635,11 +635,11 @@
           msg-bytes (fressian/encode-canonical assertion-tuple)
           valid-sig-hex (basalt/bytes->hex ((:sign-fn ec-kp) msg-bytes))
           bad-sig-hex (basalt/bytes->hex ((:sign-fn ec-kp) (fressian/encode-canonical ["tampered"])))]
-      (is (:ok? parsed))
-      (is (= :ec2-p256 (:key-type parsed)))
-      (is (= (:spki-hex ec-kp) (:spki-hex parsed)))
-      (is (true? (faucet/verify-cose-assertion-sig :ec2-p256 (:spki-hex ec-kp) assertion-tuple valid-sig-hex)))
-      (is (false? (faucet/verify-cose-assertion-sig :ec2-p256 (:spki-hex ec-kp) assertion-tuple bad-sig-hex)))
+      (is (and (:ok? parsed)
+               (= :ec2-p256 (:key-type parsed))
+               (= (:spki-hex ec-kp) (:spki-hex parsed))
+               (true? (faucet/verify-cose-assertion-sig :ec2-p256 (:spki-hex ec-kp) assertion-tuple valid-sig-hex))
+               (false? (faucet/verify-cose-assertion-sig :ec2-p256 (:spki-hex ec-kp) assertion-tuple bad-sig-hex))))
       (is (false? (faucet/verify-cose-assertion-sig :unknown-kty (:spki-hex ec-kp) assertion-tuple valid-sig-hex))))))
 
 (deftest test-webauthn-client-data-json-and-bounded-single-use-challenges
@@ -746,11 +746,11 @@
           st2 (update st1 :claimed-hw-nullifiers conj "nullifier-abc-123")
           exported (faucet/export-faucet-nullifiers st2)
           fresh-after-restart (faucet/hydrate-faucet-nullifiers (faucet/init-faucet-state) exported)]
-      (is (= 5000 (:drip-amount-ech st1)))
-      (is (= 500000 (:epoch-drip-cap-ech st1)))
-      (is (= 120000 (:challenge-ttl-ms st1)))
-      (is (= #{:relay-burn :artifact-put} (:allowed-ops st1)))
-      (is (contains? (:claimed-hw-nullifiers fresh-after-restart) "nullifier-abc-123"))
+      (is (and (= 5000 (:drip-amount-ech st1))
+               (= 500000 (:epoch-drip-cap-ech st1))
+               (= 120000 (:challenge-ttl-ms st1))
+               (= #{:relay-burn :artifact-put} (:allowed-ops st1))
+               (contains? (:claimed-hw-nullifiers fresh-after-restart) "nullifier-abc-123")))
       ;; Default MDS3 attestation roots carry all 5 hardware vendors
       (is (= 5 (count (:roots spend-dac/default-faucet-attestation-roots)))))))
 
@@ -869,13 +869,13 @@
                                                priv-a)
               resp (hub-common/fx-reply res)
               st1 (:state res)]
-          (is (false? (get resp "ok")))
-          (is (= "burn-below-floor" (get resp "error")))
-          (is (= 100 (get resp "required_floor")))
-          (is (= bad-burn (get resp "provided")))
-          (is (empty? (hub-common/fx-envelopes res)))
-          (is (= 1000 (get-in st1 [:account :spendable])))
-          (is (= 1 (long (get-in st1 [:diagnostics :burn-below-floor] 0))))
+          (is (and (false? (get resp "ok"))
+                   (= "burn-below-floor" (get resp "error"))
+                   (= 100 (get resp "required_floor"))
+                   (= bad-burn (get resp "provided"))
+                   (empty? (hub-common/fx-envelopes res))
+                   (= 1000 (get-in st1 [:account :spendable]))
+                   (= 1 (long (get-in st1 [:diagnostics :burn-below-floor] 0)))))
           (is (some #(and (= :fx/diagnose (:fx/type %))
                           (= :burn-below-floor (:reason %)))
                     (:effects res)))))
@@ -897,10 +897,10 @@
                                               "text" "paid default"}
                                              priv-a)
             env (first (hub-common/fx-envelopes res))]
-        (is (true? (hub-common/fx-reply res "ok")))
-        (is (= 100 (hub-common/fx-reply res "burn")))
-        (is (false? (hub-common/fx-reply res "zero_burn")))
-        (is (= 900 (get-in res [:state :account :spendable])))
+        (is (and (true? (hub-common/fx-reply res "ok"))
+                 (= 100 (hub-common/fx-reply res "burn"))
+                 (false? (hub-common/fx-reply res "zero_burn"))
+                 (= 900 (get-in res [:state :account :spendable]))))
         (is (= 100 (get-in env [:event :message :burn-amount])))))
 
     (testing "Designated zero-burn subnets allow omitted and explicit 0 burn"
@@ -931,10 +931,10 @@
                                                   "text" "missing scope"
                                                   "burn" 0}
                                                  priv-a)]
-        (is (true? (hub-common/fx-reply ok-res "ok")))
-        (is (= 0 (hub-common/fx-reply ok-res "burn")))
-        (is (true? (hub-common/fx-reply ok-res "zero_burn")))
-        (is (false? (hub-common/fx-reply bad-res "ok")))
+        (is (and (true? (hub-common/fx-reply ok-res "ok"))
+                 (= 0 (hub-common/fx-reply ok-res "burn"))
+                 (true? (hub-common/fx-reply ok-res "zero_burn"))
+                 (false? (hub-common/fx-reply bad-res "ok"))))
         (is (= "burn-below-floor" (hub-common/fx-reply bad-res "error")))))))
 
 (deftest test-relay-p2p-broadcast-burn-floor-enforcement
@@ -949,10 +949,10 @@
               env-low (make-signed-broadcast-gossip alice paid-sub 99 "low spam")
               r99 (relay/reduce-relay st0 {:type :relay-submit :envelope env-low :now-ms 1001})]
           (is (false? (:ok? r0)) (str "Relay admitted 0-burn broadcast on paid subnet " paid-sub))
-          (is (= :insufficient-burn (:error r0)))
-          (is (= 1 (get-in (:state r0) [:diagnostics :insufficient-burn])))
-          (is (= 0 (count (get-in (:state r0) [:broadcasts]))))
-          (is (false? (:ok? r99)))
+          (is (and (= :insufficient-burn (:error r0))
+                   (= 1 (get-in (:state r0) [:diagnostics :insufficient-burn]))
+                   (= 0 (count (get-in (:state r0) [:broadcasts])))
+                   (false? (:ok? r99))))
           (is (= :insufficient-burn (:error r99))))))
 
     (testing "Relay admits >= floor :p2p-broadcast on paid subnet and emits :forward-to-validators"

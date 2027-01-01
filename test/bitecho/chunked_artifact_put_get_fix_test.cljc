@@ -120,12 +120,12 @@
 
 (deftest ^:fast ctl-artifact-timeout-scaling-unit-test
   (testing "Defaults preserve backwards-compatibility while raising chunked verbs far above 10s"
-    (is (= 10000 (cli/compute-ctl-request-timeout-ms "status" {"cmd" "status"})))
-    (is (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"})))
-    (is (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"})))
-    (is (>= (cli/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000))
-    (is (>= (cli/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000))
-    (is (>= (ln-shared/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000))
+    (is (and (= 10000 (cli/compute-ctl-request-timeout-ms "status" {"cmd" "status"}))
+             (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"}))
+             (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"}))
+             (>= (cli/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)
+             (>= (cli/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)
+             (>= (ln-shared/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)))
     (is (>= (ln-shared/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
 
   (testing "Multi-MiB payloads scale above 60s and cap at 30 minutes"
@@ -278,9 +278,9 @@
          #(vreset! out %))
         (is (= false (get-in @out [:response "ok"])))
         (is (= 0 @retries) "402 payment-required must fail closed without retrying")
-        (is (= 1 (get-in @sa [:diagnostics :chunked-put-chunk-failed])))
-        (is (= 1 (get-in @sa [:diagnostics :chunked-put-failed])))
-        (is (some #(= :chunked-put-chunk-failed (:reason %)) @diags))
+        (is (and (= 1 (get-in @sa [:diagnostics :chunked-put-chunk-failed]))
+                 (= 1 (get-in @sa [:diagnostics :chunked-put-failed]))
+                 (some #(= :chunked-put-chunk-failed (:reason %)) @diags)))
         (is (some #(= :chunked-put-failed (:reason %)) @diags))))))
 
 (defspec ^{:fast true
@@ -373,9 +373,9 @@
          #(vreset! out %))
         (is (= 0 @legacy-http-calls) "must NEVER hit legacy HTTP when Storage-RPC is available")
         (is (= 3 (count @rpc-blob-calls)) "1 manifest + 2 chunks via storage-rpc-get-blob!")
-        (is (= true (get-in @out [:response "ok"])))
-        (is (= total-sha256 (get-in @out [:response "total_sha256"])))
-        (is (= "http" (get-in @out [:response "transport"])))
+        (is (and (= true (get-in @out [:response "ok"]))
+                 (= total-sha256 (get-in @out [:response "total_sha256"]))
+                 (= "http" (get-in @out [:response "transport"]))))
         (is (= 1 (get-in @sa [:diagnostics :chunked-get-ok]))))))
 
   (testing "By --path: routes pointer via storage-rpc-pointer-get! and manifest+chunks via storage-rpc-get-blob! with ZERO legacy HTTP calls"
@@ -436,10 +436,10 @@
           :fetch-and-assemble! (fn [_ _] (is false "should not assemble when manifest fetch failed"))}
          #(vreset! out %))
         (is (= 0 @legacy-http-calls) "must NOT fall back to legacy HTTP on Storage-RPC 402")
-        (is (= false (get-in @out [:response "ok"])))
-        (is (= "manifest-fetch-failed" (get-in @out [:response "error"])))
-        (is (= 1 (get-in @sa [:diagnostics :chunked-get-blob-failed])))
-        (is (= 1 (get-in @sa [:diagnostics :chunked-get-failed])))
+        (is (and (= false (get-in @out [:response "ok"]))
+                 (= "manifest-fetch-failed" (get-in @out [:response "error"]))
+                 (= 1 (get-in @sa [:diagnostics :chunked-get-blob-failed]))
+                 (= 1 (get-in @sa [:diagnostics :chunked-get-failed]))))
         (is (some #(= :chunked-get-failed (:reason %)) @diags))))))
 
 (defspec ^{:fast true
@@ -498,7 +498,7 @@
              jvm-body (first (str/split jvm-fn #"\(defn- read-jvm-regular-path-nofollow-bounded" 2))
              node-fn (second (str/split node-src #"\(defn- handle-node-artifact-get-chunked!" 2))
              node-body (first (str/split node-fn #"\(defn read-node-regular-nofollow-bounded" 2))]
-         (is (str/includes? jvm-body ":send-http-rpc! jvm-http-rpc-sender!"))
-         (is (str/includes? jvm-body "fetch-blob!"))
-         (is (str/includes? node-body ":send-http-rpc! node-http-rpc-sender!"))
+         (is (and (str/includes? jvm-body ":send-http-rpc! jvm-http-rpc-sender!")
+                  (str/includes? jvm-body "fetch-blob!")
+                  (str/includes? node-body ":send-http-rpc! node-http-rpc-sender!")))
          (is (str/includes? node-body "fetch-blob!"))))))

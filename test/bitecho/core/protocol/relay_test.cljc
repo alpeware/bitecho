@@ -200,11 +200,11 @@
           huge-text (apply str (repeat 2048 "x"))
           env (make-signed-envelope kp (basalt/bytes->hex (:public kp)) huge-text)
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
-      (is (false? (:ok? res)))
-      (is (= :payload-too-large (:error res)))
-      (is (= 1 (get-in (:state res) [:diagnostics :too-large])))
-      (is (= 1 (get-in (:state res) [:diagnostics :rejected])))
-      (is (= 1 (count (:effects res))))
+      (is (and (false? (:ok? res))
+               (= :payload-too-large (:error res))
+               (= 1 (get-in (:state res) [:diagnostics :too-large]))
+               (= 1 (get-in (:state res) [:diagnostics :rejected]))
+               (= 1 (count (:effects res)))))
       (is (= :fx/diagnose (:fx/type (first (:effects res))))))))
 
 (deftest test-invalid-signature-rejection
@@ -216,10 +216,10 @@
           bad-sig (str (if (= \0 (first orig-hex)) "1" "0") (subs orig-hex 1))
           env (assoc-in env0 [:proof :sig] bad-sig)
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
-      (is (false? (:ok? res)))
-      (is (= :invalid-signature (:error res)))
-      (is (= 1 (get-in (:state res) [:diagnostics :invalid-sig])))
-      (is (= 1 (get-in (:state res) [:diagnostics :rejected])))
+      (is (and (false? (:ok? res))
+               (= :invalid-signature (:error res))
+               (= 1 (get-in (:state res) [:diagnostics :invalid-sig]))
+               (= 1 (get-in (:state res) [:diagnostics :rejected]))))
       (is (= :fx/diagnose (:fx/type (first (:effects res))))))))
 
 (deftest test-broadcast-ring-delivery
@@ -239,18 +239,18 @@
 
 (deftest test-normalize-relay-base-url
   (testing "F-Relay-2: normalize-relay-base-url strips trailing slashes, /relay/v1 suffix, and any subpaths under /relay/v1"
-    (is (nil? (relay/normalize-relay-base-url nil)))
-    (is (nil? (relay/normalize-relay-base-url "")))
-    (is (nil? (relay/normalize-relay-base-url "   ")))
-    (is (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org")))
-    (is (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/")))
-    (is (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org///")))
-    (is (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1")))
-    (is (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1/")))
-    (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/   ")))
-    (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/poll")))
-    (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/send/")))
-    (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/ack")))
+    (is (and (nil? (relay/normalize-relay-base-url nil))
+             (nil? (relay/normalize-relay-base-url ""))
+             (nil? (relay/normalize-relay-base-url "   "))
+             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org"))
+             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/"))
+             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org///"))
+             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1"))
+             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1/"))
+             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/   "))
+             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/poll"))
+             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/send/"))
+             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/ack"))))
     (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/chain-state")))))
 
 (deftest test-validator-only-ledger-dispatch
@@ -263,11 +263,11 @@
                                  :sender pub
                                  :payload payload})
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
-      (is (true? (:ok? res)))
-      (is (= "forwarded-validator-only" (get-in res [:response "status"])))
-      (is (empty? (get-in (:state res) [:inboxes])))
-      (is (empty? (get-in (:state res) [:broadcasts])))
-      (is (= 1 (count (:effects res))))
+      (is (and (true? (:ok? res))
+               (= "forwarded-validator-only" (get-in res [:response "status"]))
+               (empty? (get-in (:state res) [:inboxes]))
+               (empty? (get-in (:state res) [:broadcasts]))
+               (= 1 (count (:effects res)))))
       (is (= :validators (:to (first (:effects res))))))))
 
 (deftest test-broadcast-ttl-eviction
@@ -311,11 +311,11 @@
           ;; 3. poll 3 exceeds capacity 2
           sig3 (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq 0 :poll-epoch 100 :nonce "n3"})
           r3 (relay/reduce-relay (:state r2) {:type :relay-poll :pubkey pub :poll-epoch 100 :current-epoch 100 :nonce "n3" :signature sig3 :now-ms now-ms})]
-      (is (false? (:ok? r0)))
-      (is (= :legacy-wallclock-auth-retired (:error r0)))
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (false? (:ok? r3)))
+      (is (and (false? (:ok? r0))
+               (= :legacy-wallclock-auth-retired (:error r0))
+               (true? (:ok? r1))
+               (true? (:ok? r2))
+               (false? (:ok? r3))))
       (is (= :poll-rate-limited (:error r3))))))
 
 (deftest test-global-queued-bytes-cap-and-eviction
@@ -336,9 +336,9 @@
           env3 (make-signed-envelope kp recip1 "third-msg-payload")
           r3 (relay/reduce-relay st2 {:type :relay-submit :envelope env3 :now-ms 3000})
           st3 (:state r3)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (true? (:ok? r3)))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (true? (:ok? r3))))
       ;; Total queued bytes must remain <= max-cap
       (is (<= (relay/total-queued-bytes st3) max-cap))
       ;; Diagnostic counter for evicted must be at least 1
@@ -379,9 +379,9 @@
           kp (crypto/generate-keypair)
           env-0 (make-signed-gossip-envelope kp "burn-test" 0 "gossip-mid-1")
           r0 (relay/reduce-relay st0 {:type :relay-submit :envelope env-0 :now-ms 1000})]
-      (is (false? (:ok? r0)))
-      (is (= :insufficient-burn (:error r0)))
-      (is (= 1 (get-in (:state r0) [:diagnostics :insufficient-burn])))
+      (is (and (false? (:ok? r0))
+               (= :insufficient-burn (:error r0))
+               (= 1 (get-in (:state r0) [:diagnostics :insufficient-burn]))))
       (is (= 1 (get-in (:state r0) [:diagnostics :rejected])))))
 
   (testing "Accepts :receive-gossip with burn-amount >= min-signaling-burn and deduplicates by message-id"
@@ -392,17 +392,17 @@
           env1 (make-signed-gossip-envelope kp "valid-burn" 100 msg-id)
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope env1 :now-ms 1000})
           st1 (:state r1)]
-      (is (true? (:ok? r1)))
-      (is (false? (:duplicate? r1)))
-      (is (= 1 (count (:broadcasts st1))))
+      (is (and (true? (:ok? r1))
+               (false? (:duplicate? r1))
+               (= 1 (count (:broadcasts st1)))))
 
       ;; Re-submit same gossip message wrapped in another agent envelope (e.g. forwarded by validator)
       (let [gossip-msg (get-in env1 [:body :body])
             env2 (sign-v2-gossip kp2 gossip-msg)
             r2 (relay/reduce-relay st1 {:type :relay-submit :envelope env2 :from-validator? true :now-ms 2000})]
-        (is (true? (:ok? r2)))
-        (is (true? (:duplicate? r2)))
-        (is (= msg-id (:envelope-id r2)))
+        (is (and (true? (:ok? r2))
+                 (true? (:duplicate? r2))
+                 (= msg-id (:envelope-id r2))))
         (is (= 1 (count (:broadcasts (:state r2)))) "Duplicate is not appended to broadcasts")))))
 
 (deftest test-relay-validator-chain-state-snapshot-routing-f-bb-8
@@ -435,9 +435,9 @@
 
       ;; 2. Relay submission routes into user-pub inbox
       (let [r1 (relay/reduce-relay st0 {:type :relay-submit :envelope signed-snap :from-validator? true :now-ms 1000})]
-        (is (true? (:ok? r1)))
-        (is (= user-pub (get-in r1 [:response "recipient"])))
-        (is (false? (get-in r1 [:response "broadcast"])))
+        (is (and (true? (:ok? r1))
+                 (= user-pub (get-in r1 [:response "recipient"]))
+                 (false? (get-in r1 [:response "broadcast"]))))
         (is (empty? (:effects r1)) "No forwarding effects for incoming validator snapshot")
         (let [st1 (:state r1)
               user-inbox (get-in st1 [:inboxes user-pub])]
@@ -493,15 +493,15 @@
           echp-bad-checksum "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8r"
           hex64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           hex88 (str "302a300506032b6570032100" hex64)]
-      (is (true? (relay/valid-chain-state-pubkey? nil)))
-      (is (true? (relay/valid-chain-state-pubkey? hex64)))
-      (is (true? (relay/valid-chain-state-pubkey? hex88)))
-      (is (true? (relay/valid-chain-state-pubkey? echp-lower)))
-      (is (true? (relay/valid-chain-state-pubkey? (str "  " echp-upper "  "))))
-      (is (false? (relay/valid-chain-state-pubkey? echp-bad-checksum)))
-      (is (false? (relay/valid-chain-state-pubkey? "")))
-      (is (false? (relay/valid-chain-state-pubkey? "not-a-pubkey")))
-      (is (= echp-lower (relay/normalize-chain-state-pubkey (str "  " echp-upper "  "))))
+      (is (and (true? (relay/valid-chain-state-pubkey? nil))
+               (true? (relay/valid-chain-state-pubkey? hex64))
+               (true? (relay/valid-chain-state-pubkey? hex88))
+               (true? (relay/valid-chain-state-pubkey? echp-lower))
+               (true? (relay/valid-chain-state-pubkey? (str "  " echp-upper "  ")))
+               (false? (relay/valid-chain-state-pubkey? echp-bad-checksum))
+               (false? (relay/valid-chain-state-pubkey? ""))
+               (false? (relay/valid-chain-state-pubkey? "not-a-pubkey"))
+               (= echp-lower (relay/normalize-chain-state-pubkey (str "  " echp-upper "  ")))))
       (is (= hex64 (relay/normalize-chain-state-pubkey (str " " hex64 " ")))))))
 
 ;; Graduated from test/bitecho/wave9c_relay_poll_cursor_test.cljc (Wave 9B)
@@ -609,10 +609,10 @@
               :ttl-ms 5000}
           ;; now-ms = 10000 => cutoff = 5000 => seq 10 & 11 expired, 12 & 13 retained
           res (relay/select-poll-broadcasts st 13 10000 #{"other"})]
-      (is (= 13 (:eff-since-bseq res)))
-      (is (= 12 (:min-available-broadcast-seq res)))
-      (is (= 13 (:last-broadcast-seq res)))
-      (is (= [] (:all-bcasts res)))
+      (is (and (= 13 (:eff-since-bseq res))
+               (= 12 (:min-available-broadcast-seq res))
+               (= 13 (:last-broadcast-seq res))
+               (= [] (:all-bcasts res))))
       (is (= [] (:filtered-bcasts res)))))
 
   (testing "All entries expired returns (inc next-broadcast-seq) for min_available_broadcast_seq"
@@ -708,14 +708,14 @@
           r-rep (do-poll (:state r4) "a" 104)
           ;; Advance past 10-epoch skew for "a" (100 < 111 - 10 = 101) -> "a" expired, "d" now admitted!
           r5 (do-poll (:state r-rep) "d" 111)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (true? (:ok? r3)))
-      (is (false? (:ok? r4)))
-      (is (= :poll-rate-limited (:error r4)))
-      (is (false? (:ok? r-rep)))
-      (is (= :poll-replay-rejected (:error r-rep)))
-      (is (true? (:ok? r5)))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (true? (:ok? r3))
+               (false? (:ok? r4))
+               (= :poll-rate-limited (:error r4))
+               (false? (:ok? r-rep))
+               (= :poll-replay-rejected (:error r-rep))
+               (true? (:ok? r5))))
       (is (<= (count (:used-poll-nonces-v2 (:state r5))) 3)))))
 
 ;; Graduated from test/bitecho/wave46b_relay_poll_backoff_test.cljc (Wave 9B)
@@ -869,11 +869,11 @@
           ban-r (relay/compute-defense-retry-after {:action :ban :ban-until-ms (+ now 45000)} now)
           drop-r (relay/compute-defense-retry-after {:action :drop} now)
           cap-r (relay/compute-defense-retry-after {:action :ban :ban-until-ms (+ now 9999999)} now)]
-      (is (= 45000 (:retry-after-ms ban-r)))
-      (is (= 45 (:retry-after-sec ban-r)))
-      (is (= 1000 (:retry-after-ms drop-r)))
-      (is (= 1 (:retry-after-sec drop-r)))
-      (is (= 300000 (:retry-after-ms cap-r)))
+      (is (and (= 45000 (:retry-after-ms ban-r))
+               (= 45 (:retry-after-sec ban-r))
+               (= 1000 (:retry-after-ms drop-r))
+               (= 1 (:retry-after-sec drop-r))
+               (= 300000 (:retry-after-ms cap-r))))
       (is (= 300 (:retry-after-sec cap-r))))))
 
 (defspec ^{:doc "loopback passthrough resolves real client IP by local port; non-loopback ignores map and strips ::ffff:"}
@@ -956,9 +956,9 @@
   (testing "select-transport-route targets /relay/v1/send (not /rpc/v1) for HTTP fallback"
     (let [r-http (rpc/select-transport-route {:wire-open? false :http-url "https://ns1.bitecho.org/"})
           r-relay-only (rpc/select-transport-route {:wire-open? true :relay-only? true :http-url "https://ns1.bitecho.org"})]
-      (is (= :http (:route r-http)))
-      (is (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http)))
-      (is (= :http (:route r-relay-only)))
+      (is (and (= :http (:route r-http))
+               (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http))
+               (= :http (:route r-relay-only))))
       (is (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-relay-only))))))
 
 ;; =============================================================================
@@ -1103,9 +1103,9 @@
                  resp-put (post-binary! "/relay/v1/send" put-wire)
                  dec-put (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-put [:body "rpc_res_hex"])))
                  resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))]
-             (is (= 200 (:status resp-put)))
-             (is (true? (:ok? dec-put)))
-             (is (= rpc/max-blob-chunk-bytes (get-in dec-put [:data :size_bytes])))
+             (is (and (= 200 (:status resp-put))
+                      (true? (:ok? dec-put))
+                      (= rpc/max-blob-chunk-bytes (get-in dec-put [:data :size_bytes]))))
              (is (= 413 (:status resp-413))))
 
            ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
@@ -1117,9 +1117,9 @@
                  wire-v (fressian/encode-wire (env2-h/wrap-v2 req-v (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-200 (post-binary! "/relay/v1/send" wire-v)
                  dec-200 (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
-             (is (= 402 (:status resp-402)))
-             (is (= 200 (:status resp-200)))
-             (is (true? (:ok? dec-200)))
+             (is (and (= 402 (:status resp-402))
+                      (= 200 (:status resp-200))
+                      (true? (:ok? dec-200))))
              (is (= rpc/max-blob-chunk-bytes (alength ^bytes (get-in dec-200 [:data :bytes])))))
 
            ;; 4. M2: async? true enqueues canonical relay inbox item readable via relay/reduce-relay :relay-poll
@@ -1215,9 +1215,9 @@
 
            ;; 1. :chain-state
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-1" :chain-state {}))]
-             (is (= 200 status))
-             (is (true? (:ok? res)))
-             (is (= 777 (get-in res [:data :epoch])))
+             (is (and (= 200 status)
+                      (true? (:ok? res))
+                      (= 777 (get-in res [:data :epoch]))))
              (is (= "jvm" (get-in res [:data :runtime]))))
 
            ;; 2. :blob-get-chunk via infra/resolve-cid-blob!
@@ -1229,9 +1229,9 @@
            ;; 3. :pointer-get & :pointer-list via [:data :pointers [sid path]]
            (let [{s-get :status r-get :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"}))
                  {s-list :status r-list :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-4" :pointer-list {:subnet-id sid :prefix "web/"}))]
-             (is (= 200 s-get))
-             (is (= sample-cid (get-in r-get [:data :pointer :pointer/target])))
-             (is (= 200 s-list))
+             (is (and (= 200 s-get)
+                      (= sample-cid (get-in r-get [:data :pointer :pointer/target]))
+                      (= 200 s-list)))
              (is (= 1 (get-in r-list [:data :count]))))
 
            ;; 4. :directory-lookup via dir/<domain>/<nick> + infra/resolve-path-blob!

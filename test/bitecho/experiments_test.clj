@@ -175,10 +175,10 @@
               _ (.receive sock rx-pkt2)
               resp-bad (dns/decode-packet (java.util.Arrays/copyOf rx-buf2 (.getLength rx-pkt2)))
               stats @(:stats-atom srv)]
-          (is (= :noerror (:rcode resp-ok)))
-          (is (= "35.212.172.159" (:rdata (first (:answers resp-ok)))))
-          (is (= :refused (:rcode resp-bad)))
-          (is (= 1 (:allowed-count stats)))
+          (is (and (= :noerror (:rcode resp-ok))
+                   (= "35.212.172.159" (:rdata (first (:answers resp-ok))))
+                   (= :refused (:rcode resp-bad))
+                   (= 1 (:allowed-count stats))))
           (is (= 1 (:refused-count stats)))))
       (finally
         (sandbox/stop-dns-allowlist-server! srv)))))
@@ -252,25 +252,25 @@
                 (is (.exists (io/file (:workspace-dir alpha-ctx) "SCENARIO.md")))))
 
             (testing "bwrap command contains mandatory read-only root, secret/sibling masks, and zero shared-bus"
-              (is (some #{"--ro-bind"} bwrap-cmd))
-              (is (some #{"--unshare-pid"} bwrap-cmd))
-              (is (some #{"--die-with-parent"} bwrap-cmd))
-              (is (some #{"/home/simonpure/src/alpeware/bitecho/.ssh"} bwrap-cmd))
-              (is (not (.exists (io/file (:experiment-dir provisioned) "shared-bus"))))
-              (is (.exists (io/file (:data-dir alpha-ctx) "control.json")))
-              (is (.exists (io/file (:data-dir alpha-ctx) "state.fressian")))
+              (is (and (some #{"--ro-bind"} bwrap-cmd)
+                       (some #{"--unshare-pid"} bwrap-cmd)
+                       (some #{"--die-with-parent"} bwrap-cmd)
+                       (some #{"/home/simonpure/src/alpeware/bitecho/.ssh"} bwrap-cmd)
+                       (not (.exists (io/file (:experiment-dir provisioned) "shared-bus")))
+                       (.exists (io/file (:data-dir alpha-ctx) "control.json"))
+                       (.exists (io/file (:data-dir alpha-ctx) "state.fressian"))))
               (let [skill-md (slurp (io/file (:workspace-dir alpha-ctx) ".agents" "skills" "bitecho-light-node" "SKILL.md"))]
                 (is (str/includes? skill-md "capability-publish"))
                 (is (str/includes? skill-md "storage-put"))))
 
             (testing "live bwrap preflight enforces read-only root, secret masking, sibling masking, and DNS allowlist"
               (is (:ok? iso-alpha) (pr-str iso-alpha))
-              (is (:ro-root-enforced? iso-alpha))
-              (is (:ssh-masked? iso-alpha))
-              (is (:sibling-masked? iso-alpha))
-              (is (:workspace-writable? iso-alpha))
-              (is (:allowed-dns-resolved? iso-alpha))
-              (is (:blocked-dns-refused? iso-alpha))
+              (is (and (:ro-root-enforced? iso-alpha)
+                       (:ssh-masked? iso-alpha)
+                       (:sibling-masked? iso-alpha)
+                       (:workspace-writable? iso-alpha)
+                       (:allowed-dns-resolved? iso-alpha)
+                       (:blocked-dns-refused? iso-alpha)))
               (is (:ok? iso-beta) (pr-str iso-beta)))
 
             (testing "real light-node CLI (clojure -M:light-node / bitecho-light-node) executes inside bwrap over /ctl and live validator WebRTC DataChannel for broadcast, storage, capability, session, transfer, out-of-echos, and SUMMARY.md accomplished-goal"
@@ -348,11 +348,11 @@
                     _ (spit (io/file (:workspace-dir alpha-ctx) "SUMMARY.md")
                             "Subnet, P2P, & Capability verified over live validator\n")
                     st-alpha (runner/read-node-local-state alpha-ctx)]
-                (is (:halted? st-beta))
-                (is (= :out-of-echos (:halt-reason st-beta)))
-                (is (= 50 (:balance st-beta)))
-                (is (:halted? st-alpha))
-                (is (= :accomplished-goal (:halt-reason st-alpha)))
+                (is (and (:halted? st-beta)
+                         (= :out-of-echos (:halt-reason st-beta))
+                         (= 50 (:balance st-beta))
+                         (:halted? st-alpha)
+                         (= :accomplished-goal (:halt-reason st-alpha))))
                 (is (= 1050 (:balance st-alpha))))))
           (finally
             (runner/shutdown-experiment! provisioned))))

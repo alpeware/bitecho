@@ -150,7 +150,7 @@
      :metadata meta
      :yubico-enrollment :parked}))
 
-(defn- base64url-decode-str [^String s]
+(defn- fido-b64u-decode-str [^String s]
   (let [clean (-> s (str/replace "-" "+") (str/replace "_" "/"))
         pad (mod (count clean) 4)
         padded (if (pos? pad)
@@ -170,8 +170,8 @@
   (when (string? jwt-str)
     (let [parts (str/split jwt-str #"\.")]
       (when (>= (count parts) 2)
-        (let [header-json (base64url-decode-str (first parts))
-              payload-json (base64url-decode-str (second parts))]
+        (let [header-json (fido-b64u-decode-str (first parts))
+              payload-json (fido-b64u-decode-str (second parts))]
           {:header #?(:clj  (clojure.data.json/read-str header-json :key-fn keyword)
                       :cljs (js->clj (.parse js/JSON header-json) :keywordize-keys true))
            :payload #?(:clj  (clojure.data.json/read-str payload-json :key-fn keyword)

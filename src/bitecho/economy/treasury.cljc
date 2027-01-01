@@ -5,6 +5,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
+            [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as string]))
@@ -184,12 +185,12 @@
 (defn- sum-kv
   [m f]
   (if (map? m)
-    (reduce-kv (fn [acc k v] (+ acc (max 0 (long (or (f k v) 0))))) 0 m)
+    (reduce-kv (fn [acc k v] (+ acc (max 0 (schema/long0 (f k v))))) 0 m)
     0))
 
 (defn- ledger-balance-sum
   [ledger]
-  (sum-kv ledger (fn [_ v] (if (map? v) (or (:balance v) (:amount v)) v))))
+  (sum-kv ledger (fn [_ v] (if (map? v) (schema/kget v :balance :amount) v))))
 
 (defn- sum-map-kv
   [m f]
@@ -299,7 +300,7 @@
          base-k (max 0 (min recycle-max-k-bps (long raw-base)))
          raw-max (or (:recycle-max-k-bps o) (:k-max-bps o) recycle-max-k-bps)
          max-k (max base-k (min recycle-max-k-bps (long raw-max)))
-         fl-whole (long (or (:supply-floor-ech o) default-recycle-floor-ech))
+         fl-whole (schema/long0 (:supply-floor-ech o) default-recycle-floor-ech)
          fl (max 0 (long (or (:recycle-floor-ech o) (* fl-whole sub))))
          band (max 1 (long (or (:recycle-glide-band-ech o)
                                (* (if (:supply-ramp-upper-ech o)
@@ -402,28 +403,6 @@
                  bd (js/BigInt (js/Math.trunc d))]
              (boolean (js* "(~{} * ~{}) >= (~{} * ~{})" ba bb bc bd)))))
 
-(defn- mul-div-quot-rem
-  "Exact overflow-safe `[quot-long rem-bigint]` for non-negative `a * b / d`."
-  [a b d]
-  #?(:clj (let [prod (* (bigint a) (bigint b))
-                bd (bigint d)]
-            [(long (quot prod bd)) (rem prod bd)])
-     :cljs (let [ba (js/BigInt (js/Math.trunc a))
-                 bb (js/BigInt (js/Math.trunc b))
-                 bd (js/BigInt (js/Math.trunc d))
-                 prod (js* "(~{} * ~{})" ba bb)
-                 q (js* "~{} / ~{}" prod bd)
-                 r (js* "~{} % ~{}" prod bd)]
-             [(js/Number q) r])))
-
-(defn- compare-bigint-desc
-  [r1 r2]
-  #?(:clj (compare r2 r1)
-     :cljs (cond
-             (js* "~{} > ~{}" r2 r1) 1
-             (js* "~{} < ~{}" r2 r1) -1
-             :else 0)))
-
 (defn- extract-work-score
   [v]
   (cond
@@ -520,13 +499,13 @@
                            next-allocs))
                        ;; No uncapped node reaches `cap`: H2 largest-remainder allocates 100% of `rem-amt` cleanly
                        (let [qr-entries (mapv (fn [[k canon w]]
-                                                (let [[q r] (mul-div-quot-rem rem-amt w tot-w)]
+                                                (let [[q r] (escrow/mul-div-quot-rem rem-amt w tot-w)]
                                                   [k canon q r]))
                                               uncapped)
                              base-sum (reduce (fn [acc [_ _ q _]] (+ acc (long q))) 0 qr-entries)
                              deficit (- rem-amt base-sum)
                              ranked (sort (fn [[_ c1 _ r1] [_ c2 _ r2]]
-                                            (let [rc (compare-bigint-desc r1 r2)]
+                                            (let [rc (escrow/compare-bigint-desc r1 r2)]
                                               (if (zero? rc)
                                                 (compare c1 c2)
                                                 rc)))
@@ -556,7 +535,7 @@
                                   (:n-epochs o)
                                   (:treasury-trailing-epochs o)
                                   default-trailing-burn-epochs)))
-         ep-yr (max 1 (long (or (:epochs-per-year o) default-epochs-per-year)))]
+         ep-yr (max 1 (schema/long0 (:epochs-per-year o) default-epochs-per-year))]
      #?(:clj (long (quot (* (bigint s-circ) (bigint annual-bps) (bigint win-eps))
                          (* 10000N (bigint ep-yr))))
         :cljs (let [bs (js/BigInt (js/Math.trunc s-circ))
@@ -579,9 +558,9 @@
    Tracks `:direction` (`:up`/`:down`/prior) and `:direction-flips` for hysteresis telemetry."
   [ctx]
   (let [c (or ctx {})
-        min-sc (max 1 (long (or (:min-fee-scale-bps c) min-fee-scale-bps)))
-        max-sc (max min-sc (long (or (:max-fee-scale-bps c) max-fee-scale-bps)))
-        cur-sc (max min-sc (min max-sc (long (or (:fee-scale-bps c) default-fee-scale-bps))))
+        min-sc (max 1 (schema/long0 (:min-fee-scale-bps c) min-fee-scale-bps))
+        max-sc (max min-sc (schema/long0 (:max-fee-scale-bps c) max-fee-scale-bps))
+        cur-sc (max min-sc (min max-sc (schema/long0 (:fee-scale-bps c) default-fee-scale-bps)))
         deadband-bps (max 0 (min 9999 (long (or (:deadband-bps c)
                                                 (:fee-controller-deadband-bps c)
                                                 default-fee-deadband-bps))))
@@ -879,7 +858,7 @@
                  (circulating-supply-ech treasury-ctx))
         eff-k-bps (if burn-and-recycle?
                     (recycle-floor-k-bps s-circ treasury-ctx)
-                    (min max-k-bps (max 0 (long (or (:k-bps treasury-ctx) default-k-bps)))))
+                    (min max-k-bps (max 0 (schema/long0 (:k-bps treasury-ctx) default-k-bps))))
         demand-gate (if burn-and-recycle?
                       (calculate-demand-gated-mint r-trailing eff-k-bps {:emission-mode :burn-and-recycle})
                       (calculate-demand-gated-mint r-trailing eff-k-bps))
@@ -1156,7 +1135,7 @@
           ;; 7. Hard supply cap check
           (if (= :burn-and-recycle (or (:emission-mode mint-ctx) (get-in state [:config :emission-mode])))
             (> (+ (total-supply-ech state) actual-minted)
-               (effective-hard-cap (if (or (:hard-cap-atomic mint-ctx) (:sub-units-per-ech mint-ctx))
+               (effective-hard-cap (if (schema/kget mint-ctx :hard-cap-atomic :sub-units-per-ech)
                                      mint-ctx
                                      state)))
             (> (+ total-minted actual-minted) max-conditional-mint-supply))
@@ -1232,7 +1211,7 @@
                                        (:failed-receipts-count st-map)
                                        (count (:failed-receipts item))
                                        0))
-                      node-k (or (when-let [v (or (:k_bps st-map) (:k-bps st-map))]
+                      node-k (or (when-let [v (schema/kget st-map :k_bps :k-bps)]
                                    (schema/parse-long-safe v))
                                  (when-let [v (:k-bps item)]
                                    (schema/parse-long-safe v))
@@ -1246,7 +1225,7 @@
                    :k-bps node-k}))
               items)
         active-validators (count items)
-        min-validators (long (or (:min-validators opts) 3))
+        min-validators (schema/long0 (:min-validators opts) 3)
         quorum-size (long (or (:quorum-size opts) (+ (quot (* 2 active-validators) 3) 1)))
         fin-epochs (mapv :fin-epoch item-stats)
         fin-epoch-skew (if (seq fin-epochs)

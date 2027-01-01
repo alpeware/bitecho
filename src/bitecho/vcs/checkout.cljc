@@ -28,7 +28,7 @@
   [x]
   (boolean (and (integer? x) (>= x 1) (<= x max-safe-integer))))
 
-(defn- safe-nat-int?
+(defn- vcs-nat-int?
   [x]
   (boolean (and (integer? x) (>= x 0) (<= x max-safe-integer))))
 
@@ -47,7 +47,7 @@
          tv
          (let [tree-cid (:tree-cid tv)]
            (if (and expected-tree-cid
-                    (not= tree-cid (str/lower-case (str/trim (str expected-tree-cid)))))
+                    (not= tree-cid (schema/lower-trim (str expected-tree-cid))))
              {:ok? false
               :error :vcs-tree-hash-mismatch
               :detail {:expected expected-tree-cid :actual tree-cid}}
@@ -99,7 +99,7 @@
 (defn- validate-checkout-plan
   [plan]
   (cond
-    (not (and (map? plan) (:ok? plan) (sequential? (:files plan)) (safe-nat-int? (:total-bytes plan))))
+    (not (and (map? plan) (:ok? plan) (sequential? (:files plan)) (vcs-nat-int? (:total-bytes plan))))
     {:ok? false :error :vcs-invalid-checkout-plan}
 
     :else
@@ -221,7 +221,7 @@
      (or (not (single-line-header-safe? author-name))
          (not (single-line-header-safe? author-email))
          (not (string? commit-message))
-         (not (safe-nat-int? timestamp-sec)))
+         (not (vcs-nat-int? timestamp-sec)))
      {:ok? false :error :vcs-invalid-git-header}
 
      :else
@@ -265,7 +265,7 @@
     (let [n #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
                :cljs (let [v (js/Number s)]
                        (when (and (js/Number.isSafeInteger v) (>= v 0)) v)))]
-      (when (safe-nat-int? n) n))))
+      (when (vcs-nat-int? n) n))))
 
 (defn- normalize-vcs-opt-path
   [raw-path]
@@ -452,7 +452,7 @@
                     eff-cap (if (some? raw-cap)
                               (parse-safe-pos-long-str (str raw-cap))
                               default-max-checkout-bytes)
-                    raw-sub (or (get opts "--subnet-id") (get opts "--subnet"))
+                    raw-sub (schema/kget opts "--subnet-id" "--subnet")
                     subnet-id (when (and (some? raw-sub) (not (str/blank? (str raw-sub))))
                                 (str/trim (str raw-sub)))
                     local-only? (boolean (or (true? (get opts "--local-only"))
@@ -585,7 +585,7 @@
     (or (not (map? entity))
         (not (contains? valid-lifecycle-entity-types type))
         (not (schema/non-blank-string? id))
-        (not (safe-nat-int? tx)))
+        (not (vcs-nat-int? tx)))
     {:ok? false :error :vcs-invalid-lifecycle-entity}
 
     (and (some? tree-cid) (not (schema/valid-cid64? tree-cid)))
@@ -597,7 +597,7 @@
     (and (some? bip-cid) (not (schema/valid-cid64? bip-cid)))
     {:ok? false :error :vcs-invalid-cid :detail {:bip-cid bip-cid}}
 
-    (and (some? seq) (not (safe-nat-int? seq)))
+    (and (some? seq) (not (vcs-nat-int? seq)))
     {:ok? false :error :vcs-invalid-lifecycle-entity :detail {:seq seq}}
 
     :else

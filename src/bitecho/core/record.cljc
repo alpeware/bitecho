@@ -133,8 +133,8 @@
   [rec]
   (if-not (map? rec)
     {:ok? false :error :malformed-pointer}
-    (let [subnet (or (:subnet rec) (:pointer/subnet rec))
-          raw-path (or (:path rec) (:pointer/path rec))
+    (let [subnet (schema/kget rec :subnet :pointer/subnet)
+          raw-path (schema/kget rec :path :pointer/path)
           path (canonical-record-path raw-path)
           raw-seq (if (contains? rec :seq) (:seq rec) (:pointer/seq rec))
           raw-term (cond
@@ -200,9 +200,9 @@
                   :leader-term (if (some? raw-term) (long raw-term) 0)
                   :mode mode
                   :size-bytes (if (schema/safe-long-int? raw-size) (max 0 (long raw-size)) 0)
-                  :authority (or (:authority rec) (:pointer/authority rec))
-                  :prev-cid (schema/normalize-cid64 (or (:prev-cid rec) (:pointer/prev-cid rec)))
-                  :anchor-cid (schema/normalize-cid64 (or (:anchor-cid rec) (:pointer/anchor-cid rec)))
+                  :authority (schema/kget rec :authority :pointer/authority)
+                  :prev-cid (schema/normalize-cid64 (schema/kget rec :prev-cid :pointer/prev-cid))
+                  :anchor-cid (schema/normalize-cid64 (schema/kget rec :anchor-cid :pointer/anchor-cid))
                   :chain-depth (when (some? raw-depth) (long raw-depth))
                   :zone-serial (when (some? raw-zone) (long raw-zone))}
            (:raw-pointer rec) (assoc :raw-pointer (:raw-pointer rec))
@@ -227,7 +227,7 @@
                 (get-in m [:pointer/proof :serial])))]
       {:term (if (schema/safe-long-int? t) (long t) 0)
        :seq (if (schema/safe-long-int? s) (long s) 0)
-       :target (when (some? tgt) (str/lower-case (str/trim (str tgt))))
+       :target (when (some? tgt) (schema/lower-trim (str tgt)))
        :zone-serial (when (schema/safe-long-int? z) (long z))})))
 
 (defn compare-record-order
@@ -248,9 +248,9 @@
          inc-seq (:seq inc-info)
          inc-target (:target inc-info)
          min-floor (:min-floor opts)
-         floor-term (if (vector? min-floor) (long (or (first min-floor) 0)) 0)
+         floor-term (if (vector? min-floor) (schema/long0 (first min-floor)) 0)
          floor-seq (if (vector? min-floor)
-                     (long (or (second min-floor) 0))
+                     (schema/long0 (second min-floor))
                      (if (schema/safe-long-int? min-floor) (long min-floor) 0))
          below-floor? (and (pos? floor-seq)
                            (if leader?
@@ -297,7 +297,7 @@
   (loop [rem-units (vec units)
          evicted []]
     (let [total-entries (reduce + 0 (map #(count (:entries %)) rem-units))
-          total-bytes (reduce + 0 (map #(long (or (:total-bytes %) 0)) rem-units))
+          total-bytes (reduce + 0 (map #(schema/long0 (:total-bytes %)) rem-units))
           over-count? (or (> (count rem-units) max-entries)
                           (> total-entries max-entries))
           over-bytes? (and (> (count rem-units) 1) (> total-bytes max-bytes))]
@@ -434,7 +434,7 @@
   ([table incoming]
    (apply-record table incoming {}))
   ([table incoming opts]
-   (let [raw-path (when (map? incoming) (or (:path incoming) (:pointer/path incoming)))
+   (let [raw-path (when (map? incoming) (schema/kget incoming :path :pointer/path))
          eff-policy (or (:retention-policy opts)
                         (when raw-path (resolve-prefix-retention table raw-path))
                         (:retention-policy table)
@@ -519,7 +519,7 @@
                            (and reset-chain? (= :retention/archive eff-policy) (seq prev-chain))
                            (let [new-unit {:anchor-cid (:target (first prev-chain))
                                            :entries prev-chain
-                                           :total-bytes (reduce + 0 (map #(long (or (:size-bytes %) 0)) prev-chain))}]
+                                           :total-bytes (reduce + 0 (map #(schema/long0 (:size-bytes %)) prev-chain))}]
                              (enforce-archive-unit-bounds (conj prev-units new-unit)
                                                           (:max-archive-entries table)
                                                           (:max-archive-bytes table)))
@@ -550,7 +550,7 @@
                                           (into #{} (remove still-pinned) cand-unpinned)
                                           #{})
                          cur-ep (:current-epoch opts)
-                         min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
+                         min-grace (schema/long0 (:min-grace-epochs table) default-min-grace-epochs)
                          gq0 (if (seq gq-raw)
                                (prune-grace-queue gq-raw still-pinned cur-ep min-grace)
                                {})
@@ -602,7 +602,7 @@
   ([table] (pinned-cids table {}))
   ([table {:keys [external-pinned-cids current-epoch]}]
    (let [direct (direct-table-cids table)
-         min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
+         min-grace (schema/long0 (:min-grace-epochs table) default-min-grace-epochs)
          grace-active (keys (prune-grace-queue (:grace-queue table) direct current-epoch min-grace))
          ext (keep schema/normalize-cid64 (or external-pinned-cids []))]
      (into direct (concat grace-active ext)))))
@@ -617,7 +617,7 @@
 
 (defn- conj-cid! [acc raw] (if-let [c (schema/normalize-cid64 raw)] (conj! acc c) acc))
 (defn- conj-cids! [acc xs] (reduce conj-cid! acc xs))
-(defn- conj-entry-cid! [acc e] (conj-cid! acc (if (string? e) e (or (:target e) (:cid e)))))
+(defn- conj-entry-cid! [acc e] (conj-cid! acc (if (string? e) e (schema/kget e :target :cid))))
 
 (defn- conj-ptr-map-cids!
   [acc m]
@@ -823,8 +823,8 @@
       (if (seq ch)
         (let [cids (into [] (keep :target) ch)]
           {:anchor-cid (first cids) :chain-cids cids
-           :chain-bytes (reduce + 0 (map #(long (or (:size-bytes %) 0)) ch))
-           :base-bytes (long (or (:size-bytes (first ch)) 0))})
+           :chain-bytes (reduce + 0 (map #(schema/long0 (:size-bytes %)) ch))
+           :base-bytes (schema/long0 (:size-bytes (first ch)))})
         (get-in state [:storage-chains k])))))
 
 (defn state-all-pointers

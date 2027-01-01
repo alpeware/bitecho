@@ -272,11 +272,11 @@
                                                   (:privkey n))]
       (is (true? (hub-common/fx-reply put-res "ok")))
       (is (true? (hub-common/fx-reply status-res "ok")) (pr-str (hub-common/fx-reply status-res)))
-      (is (= "BIP-039" (hub-common/fx-reply status-res "bip_id")))
-      (is (= (hub-common/fx-reply put-res "cid") (hub-common/fx-reply status-res "cid")))
-      (is (true? (:needed? plan)))
-      (is (= :bip (:kind plan)))
-      (is (= "bip/BIP-039.md" (:path plan)))
+      (is (and (= "BIP-039" (hub-common/fx-reply status-res "bip_id"))
+               (= (hub-common/fx-reply put-res "cid") (hub-common/fx-reply status-res "cid"))
+               (true? (:needed? plan))
+               (= :bip (:kind plan))
+               (= "bip/BIP-039.md" (:path plan))))
       (is (true? (:ok? hyd-res)) (pr-str hyd-res))
       (is (some? (record/state-resolve-pointer (:state hyd-res) "bitecho.org/dev" "bip/BIP-039.md")))
       (is (true? (hub-common/fx-reply hyd-status "ok")) (pr-str (hub-common/fx-reply hyd-status)))
@@ -368,9 +368,9 @@
           ;; Stranger presenting holder's DAC MUST still be rejected!
           bad-ptr (:pointer (make-anchor-pointer-and-blob stranger-kp "bitecho.org/infra" "bitecho.org/lab-01" dac))
           r-bad (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer bad-ptr :sender stranger-pk :epoch 10 :now-ms 1002})]
-      (is (true? (:applied? r-blob)))
-      (is (true? (:applied? r-ptr)))
-      (is (false? (boolean (:applied? r-bad))))
+      (is (and (true? (:applied? r-blob))
+               (true? (:applied? r-ptr))
+               (false? (boolean (:applied? r-bad)))))
       (is (some #(= :fx/diagnose (:fx/type %)) (:effects r-bad)))))
 
   (testing "Gap 2: light-node `artifact-put` attaches `:dac` to `:pointer/proof` for `anchor/*` paths"
@@ -426,18 +426,18 @@
                                                         (:privkey holder)
                                                         "bitecho.org/dev")
           prep-other-ptr (get-in prep-other [:publish-intent :pointer])]
-      (is (true? (hub-common/fx-reply att-res "ok")))
-      (is (true? (hub-common/fx-reply put-anchor "ok")))
-      (is (some? (get-in anchor-ptr [:pointer/proof :dac])))
-      (is (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id])))
-      (is (nil? (get-in other-ptr [:pointer/proof :dac])))
+      (is (and (true? (hub-common/fx-reply att-res "ok"))
+               (true? (hub-common/fx-reply put-anchor "ok"))
+               (some? (get-in anchor-ptr [:pointer/proof :dac]))
+               (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id]))
+               (nil? (get-in other-ptr [:pointer/proof :dac]))))
       ;; 2-phase networked assertions (Axiom H1)
-      (is (true? (:ok? prep-anchor)))
-      (is (some? (get-in prep-anchor-ptr [:pointer/proof :dac])))
-      (is (= dac-id (get-in prep-anchor-ptr [:pointer/proof :dac :dac-id])))
-      (is (true? (hub-common/fx-reply commit-anchor "ok")))
-      (is (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id])))
-      (is (true? (:ok? prep-other)))
+      (is (and (true? (:ok? prep-anchor))
+               (some? (get-in prep-anchor-ptr [:pointer/proof :dac]))
+               (= dac-id (get-in prep-anchor-ptr [:pointer/proof :dac :dac-id]))
+               (true? (hub-common/fx-reply commit-anchor "ok"))
+               (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id]))
+               (true? (:ok? prep-other))))
       (is (nil? (get-in prep-other-ptr [:pointer/proof :dac]))))))
 
 ;; ---------------------------------------------------------------------------
@@ -792,13 +792,13 @@
 (deftest bip016-cross-runtime-golden-vectors-test
   (testing "HKDF-SHA-256, AES-256-GCM, canonical framing, and RFC 8032 Ed25519 genesis vectors match Node.js byte-for-byte"
     (let [res (verify-golden-vectors)]
-      (is (true? (:aead-key-match? res)))
-      (is (true? (:nonce-match? res)))
-      (is (true? (:aad-match? res)))
-      (is (true? (:ciphertext-match? res)))
-      (is (true? (:frame-cid-match? res)))
-      (is (true? (:decrypt-roundtrip-ok? res)))
-      (is (true? (:genesis-sig-match? res)))
+      (is (and (true? (:aead-key-match? res))
+               (true? (:nonce-match? res))
+               (true? (:aad-match? res))
+               (true? (:ciphertext-match? res))
+               (true? (:frame-cid-match? res))
+               (true? (:decrypt-roundtrip-ok? res))
+               (true? (:genesis-sig-match? res))))
       (is (true? (:genesis-sig-verified? res))))))
 
 ;; =============================================================================
@@ -1138,13 +1138,13 @@
           out-file (io/file out-path)]
       (io/make-parents out-file)
       (spit out-file (str (pr-str telemetry) "\n"))
-      (is (= telemetry (edn/read-string (slurp out-file))))
-      (is (true? (:passed? s-light)))
-      (is (true? (:passed? s-infra)))
-      (is (true? (:passed? s-grace)))
-      (is (true? (:passed? s-pollers)))
-      (is (true? (:passed? s-caps)))
-      (is (true? golden-passed?))
+      (is (and (= telemetry (edn/read-string (slurp out-file)))
+               (true? (:passed? s-light))
+               (true? (:passed? s-infra))
+               (true? (:passed? s-grace))
+               (true? (:passed? s-pollers))
+               (true? (:passed? s-caps))
+               (true? golden-passed?)))
       (is (true? (:all-scenarios-passed? telemetry))))))
 
 ;; =============================================================================
@@ -1260,12 +1260,12 @@
         :write-utf8! (fn [p content] (reset! written [p content]) {:ok? true})
         :http-post-ctl! (fn [_port _tok _cmd _t on-res]
                           (on-res {:ok? true :status 200 :body resp-body}))})
-      (is (= 0 @exit-code))
-      (is (= ["/tmp/out-m21.json" resp-body] @written))
-      (is (= 1 (count @emitted)))
-      (is (true? (get (first @emitted) "ok")))
-      (is (= "/tmp/out-m21.json" (get (first @emitted) "out")))
-      (is (= "deadbeef" (get (first @emitted) "sha256")))
+      (is (and (= 0 @exit-code)
+               (= ["/tmp/out-m21.json" resp-body] @written)
+               (= 1 (count @emitted))
+               (true? (get (first @emitted) "ok"))
+               (= "/tmp/out-m21.json" (get (first @emitted) "out"))
+               (= "deadbeef" (get (first @emitted) "sha256"))))
       (is (nil? (get (first @emitted) "state_hex")))))
 
   (testing "export-state --out fails closed with diagnose when write fails (Rule 5)"
@@ -1286,9 +1286,9 @@
         :write-utf8! (fn [_p _c] {:ok? false :error "ENOENT"})
         :http-post-ctl! (fn [_port _tok _cmd _t on-res]
                           (on-res {:ok? true :status 200 :body "{}"}))})
-      (is (= 1 @exit-code))
-      (is (false? (get (first @emitted) "ok")))
-      (is (= "export-state-write-failed" (get (first @emitted) "error")))
+      (is (and (= 1 @exit-code)
+               (false? (get (first @emitted) "ok"))
+               (= "export-state-write-failed" (get (first @emitted) "error"))))
       (is (some? (get (first @emitted) "diagnose"))))))
 
 (deftest test-node-main-ctl-drains-stdout-before-exit
@@ -1330,9 +1330,9 @@
                sk
                "bitecho.org/dev")
           ptr (record/state-resolve-tombstone (:state res) "bitecho.org/dev" "anchor/test-child")]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (map? ptr))
-      (is (= :self (get-in ptr [:pointer/proof :proof/type])))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (map? ptr)
+               (= :self (get-in ptr [:pointer/proof :proof/type]))))
       (is (= mock-dac (get-in ptr [:pointer/proof :dac]))
           "exec-artifact-revoke MUST embed :dac on anchor/* paths symmetrically with exec-artifact-put"))))
 
@@ -1605,9 +1605,9 @@
             res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port stun-port}]
                                                {:state-atom st-atom :timeout-ms 1500})]
         @srv-fut
-        (is (true? (:ok? res)))
-        (is (= "198.51.100.42" (:ip res)))
-        (is (= 41234 (:port res)))
+        (is (and (true? (:ok? res))
+                 (= "198.51.100.42" (:ip res))
+                 (= 41234 (:port res))))
         (is (zero? (long (get-in @st-atom [:diagnostics :stun-gather-failed] 0)))))))
 
   (testing "probe-stun-srflx! fails closed with counted :stun-gather-failed and ZERO raw IPs on timeout"
@@ -1616,7 +1616,7 @@
           res (light-shell/probe-stun-srflx! [{:host "127.0.0.1" :port dead-port}]
                                              {:state-atom st-atom :timeout-ms 150})
           diag-str (pr-str (:diagnostics @st-atom))]
-      (is (false? (:ok? res)))
-      (is (= :stun-gather-failed (:error res)))
-      (is (= 1 (long (get-in @st-atom [:diagnostics :stun-gather-failed] 0))))
+      (is (and (false? (:ok? res))
+               (= :stun-gather-failed (:error res))
+               (= 1 (long (get-in @st-atom [:diagnostics :stun-gather-failed] 0)))))
       (is (not (str/includes? diag-str "127.0.0.1")) "Diagnostics must never leak raw IP"))))

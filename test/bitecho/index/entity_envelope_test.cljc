@@ -73,10 +73,10 @@
           malformed {:schema "wrong/v0" :entity/id ""}
           folded (ee/fold-envelopes [good spoof malformed]
                                     {:pinned-authorities {["bitecho.org/dev" :bounty "bounty-1"] pk-a}})]
-      (is (true? (:ok? folded)))
-      (is (= 1 (count (:entities folded))))
-      (is (= pk-a (:entity/authority (first (:entities folded)))))
-      (is (= 2 (:entity/seq (first (:entities folded)))))
+      (is (and (true? (:ok? folded))
+               (= 1 (count (:entities folded)))
+               (= pk-a (:entity/authority (first (:entities folded))))
+               (= 2 (:entity/seq (first (:entities folded))))))
       (is (= #{:entity-authority-mismatch :malformed-entity-envelope}
              (set (map :reason (:diagnostics folded))))))))
 
@@ -125,13 +125,13 @@
                     [?c :entity/type :capability]
                     [?c :entity/status :active]
                     [?c :entity/id ?cid]])]
-      (is (true? (:ok? folded)))
-      (is (empty? (:diagnostics folded)))
-      (is (= 1 (:revoked-count folded)))
-      (is (true? (:ok? q-join)))
-      (is (= #{["bounty-042" "BIP-UNIFIED-ENTITY-ENVELOPE"]} (:rows q-join)))
-      (is (true? (:ok? q-caps)))
-      (is (= #{["cap-datalog-query"]} (:rows q-caps)))
+      (is (and (true? (:ok? folded))
+               (empty? (:diagnostics folded))
+               (= 1 (:revoked-count folded))
+               (true? (:ok? q-join))
+               (= #{["bounty-042" "BIP-UNIFIED-ENTITY-ENVELOPE"]} (:rows q-join))
+               (true? (:ok? q-caps))
+               (= #{["cap-datalog-query"]} (:rows q-caps))))
       (testing "malformed Datalog query fails closed with :diagnose"
         (let [bad-q (ee/query-entities db "not-a-vector")]
           (is (false? (:ok? bad-q)))
@@ -154,10 +154,10 @@
                 :entity/tags #{:pqc}
                 :entity/refs []
                 :entity/updated-at-ms 1797380000000}]
-      (is (true? (ee/valid-envelope? (assoc base :entity/authority mldsa-raw))))
-      (is (true? (ee/valid-envelope? (assoc base :entity/authority mldsa-spki))))
-      (is (true? (ee/valid-envelope? (assoc base :entity/authority valid-echp1))))
-      (is (false? (ee/valid-envelope? (assoc base :entity/authority forged-echp1))))
+      (is (and (true? (ee/valid-envelope? (assoc base :entity/authority mldsa-raw)))
+               (true? (ee/valid-envelope? (assoc base :entity/authority mldsa-spki)))
+               (true? (ee/valid-envelope? (assoc base :entity/authority valid-echp1)))
+               (false? (ee/valid-envelope? (assoc base :entity/authority forged-echp1)))))
       (is (false? (ee/valid-envelope? (assoc base :entity/authority "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))))
     (testing "r2: valid-envelope? enforces set? on :entity/tags and vector? of valid maps on :entity/refs"
       (let [base {:schema ee/envelope-schema
@@ -169,10 +169,10 @@
                   :entity/cid cid-1
                   :entity/status :active
                   :entity/updated-at-ms 1797380000000}]
-        (is (true? (ee/valid-envelope? (assoc base :entity/tags #{:ok "tag"} :entity/refs [{:rel :refs :target-id "x"}]))))
-        (is (false? (ee/valid-envelope? (assoc base :entity/tags [:not-a-set]))))
-        (is (false? (ee/valid-envelope? (assoc base :entity/tags #{123}))))
-        (is (false? (ee/valid-envelope? (assoc base :entity/refs {:not "a-vector"}))))
+        (is (and (true? (ee/valid-envelope? (assoc base :entity/tags #{:ok "tag"} :entity/refs [{:rel :refs :target-id "x"}])))
+                 (false? (ee/valid-envelope? (assoc base :entity/tags [:not-a-set])))
+                 (false? (ee/valid-envelope? (assoc base :entity/tags #{123})))
+                 (false? (ee/valid-envelope? (assoc base :entity/refs {:not "a-vector"})))))
         (is (false? (ee/valid-envelope? (assoc base :entity/refs [{:rel :refs :target-id ""}]))))))
     (testing "r2: query-entities caps result rows with counted :diagnose and rejects excessive :where clauses"
       (let [envs (mapv (fn [i]
@@ -193,12 +193,12 @@
             too-many-where (into [:find '?id :where]
                                  (repeat 30 '[?e :entity/id ?id]))
             q-clauses (ee/query-entities db too-many-where)]
-        (is (true? (:ok? q-cap)))
-        (is (= 3 (count (:rows q-cap))))
-        (is (true? (:truncated? q-cap)))
-        (is (= 10 (:total-rows q-cap)))
-        (is (= :datalog-query-rows-truncated (:reason (first (:diagnostics q-cap)))))
-        (is (false? (:ok? q-clauses)))
+        (is (and (true? (:ok? q-cap))
+                 (= 3 (count (:rows q-cap)))
+                 (true? (:truncated? q-cap))
+                 (= 10 (:total-rows q-cap))
+                 (= :datalog-query-rows-truncated (:reason (first (:diagnostics q-cap))))
+                 (false? (:ok? q-clauses))))
         (is (= :invalid-datalog-query (:error q-clauses)))))))
 
 (deftest r3-multi-ref-fidelity-deep-where-in-and-payload-caps-test
@@ -240,10 +240,10 @@
           r-nested (ee/query-entities db q-nested)
           r-bad-in (ee/query-entities db q-bad-in)
           r-ok-in (ee/query-entities db q-ok-in)]
-      (is (false? (:ok? r-nested)))
-      (is (= :invalid-datalog-query (:error r-nested)))
-      (is (false? (:ok? r-bad-in)))
-      (is (= :invalid-datalog-query (:error r-bad-in)))
+      (is (and (false? (:ok? r-nested))
+               (= :invalid-datalog-query (:error r-nested))
+               (false? (:ok? r-bad-in))
+               (= :invalid-datalog-query (:error r-bad-in))))
       (is (true? (:ok? r-ok-in)))))
 
   (testing "r3: valid-envelope? rejects overly deep or oversized :entity/payload"
@@ -260,9 +260,9 @@
                 :entity/updated-at-ms 1797380000000}
           deep-payload (reduce (fn [acc _] {:nested acc}) {:leaf 1} (range 12))
           huge-payload {:blob (apply str (repeat (+ ee/max-payload-chars 100) "x"))}]
-      (is (true? (ee/valid-envelope? (assoc base :entity/payload {:ok true}))))
-      (is (false? (ee/valid-envelope? (assoc base :entity/payload deep-payload))))
-      (is (false? (ee/valid-envelope? (assoc base :entity/payload huge-payload))))
+      (is (and (true? (ee/valid-envelope? (assoc base :entity/payload {:ok true})))
+               (false? (ee/valid-envelope? (assoc base :entity/payload deep-payload)))
+               (false? (ee/valid-envelope? (assoc base :entity/payload huge-payload)))))
       ;; M2: pre-serialization node-count cap rejects wide flat collections without stringifying
       (is (false? (ee/valid-envelope? (assoc base :entity/payload {:wide (vec (range (+ ee/max-payload-nodes 50)))}))))))
 
@@ -300,8 +300,8 @@
           db (ee/envelopes->db [cap-env])
           nested-not-join (list* 'not-join '[?e] (repeat 28 '[?e :entity/id ?id]))
           nested-or-join (list* 'or-join '[?e] (repeat 28 '[?e :entity/id ?id]))]
-      (is (contains? (:entity/tags cap-env) :capability/research))
-      (is (not-any? #(and (keyword? %) (str/starts-with? (name %) ":")) (:entity/tags cap-env)))
-      (is (false? (ee/valid-envelope? bad-auth-env)))
-      (is (false? (:ok? (ee/query-entities db [:find '?id :where nested-not-join]))))
+      (is (and (contains? (:entity/tags cap-env) :capability/research)
+               (not-any? #(and (keyword? %) (str/starts-with? (name %) ":")) (:entity/tags cap-env))
+               (false? (ee/valid-envelope? bad-auth-env))
+               (false? (:ok? (ee/query-entities db [:find '?id :where nested-not-join])))))
       (is (false? (:ok? (ee/query-entities db [:find '?id :where nested-or-join])))))))

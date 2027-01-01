@@ -105,9 +105,9 @@
                 evs1 (vec (or (get res1 "events") (:events res1) []))
                 evs2 (vec (or (get res2 "events") (:events res2) []))
                 all-evs (into evs1 evs2)]
-            (is (true? (or (get res1 "ok") (:ok res1))))
-            (is (true? (or (get res2 "ok") (:ok res2))))
-            (is (= 2 (count all-evs)))
+            (is (and (true? (or (get res1 "ok") (:ok res1)))
+                     (true? (or (get res2 "ok") (:ok res2)))
+                     (= 2 (count all-evs))))
             (is (= 2 (count (distinct all-evs))))))
 
         ;; 6. D18 + BIP-020-STAGE4-F2: POST /ctl with {"argv": [...]} on live http-relay commits delivery_telemetry
@@ -122,12 +122,12 @@
                                  "broadcast" "--subnet-id" "homebrew-cafe"
                                  "--text" "hello from argv" "--burn" "100"]}
                         5000)]
-          (is (true? (or (get argv-res "ok") (:ok argv-res))))
-          (is (true? (get argv-res "mesh_submitted")))
-          (is (= "homebrew-cafe" (get argv-res "subnet_id")))
-          (is (= 100 (get argv-res "burn")))
-          (is (= 4900 (get-in @state-atom [:account :spendable])))
-          (is (= 1 (get-in @state-atom [:delivery-telemetry :sent])))
+          (is (and (true? (or (get argv-res "ok") (:ok argv-res)))
+                   (true? (get argv-res "mesh_submitted"))
+                   (= "homebrew-cafe" (get argv-res "subnet_id"))
+                   (= 100 (get argv-res "burn"))
+                   (= 4900 (get-in @state-atom [:account :spendable]))
+                   (= 1 (get-in @state-atom [:delivery-telemetry :sent]))))
           (is (= 1 (get-in @state-atom [:delivery-telemetry :fanout :mesh-submitted]))))
 
         ;; 7. D18: run-light-node-cli! one-shot command auto-delegates when control.json is reachable
@@ -151,9 +151,9 @@
   (testing "export-poll flags (via ctl subverb / wire build-cmd-map)"
     (let [parsed (shell/parse-light-node-args ["ctl" "export-poll" "--since-seq" "42" "--since-broadcast-seq" "17"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "export-poll" (get cmd "cmd")))
-      (is (= 42 (get cmd "since_seq")))
+      (is (and (= :ctl (:mode parsed))
+               (= "export-poll" (get cmd "cmd"))
+               (= 42 (get cmd "since_seq"))))
       (is (= 17 (get cmd "since_broadcast_seq")))))
 
   (testing "import-poll payload and file args (via ctl subverb)"
@@ -172,30 +172,30 @@
   (testing "export-offer flags (via ctl subverb)"
     (let [parsed (shell/parse-light-node-args ["ctl" "export-offer" "--to" "bob-pubkey" "--price" "25" "--burn" "500" "--epoch" "100"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "export-offer" (get cmd "cmd")))
-      (is (= "bob-pubkey" (get cmd "callee")))
-      (is (= "bob-pubkey" (get cmd "to")))
-      (is (= 25 (get cmd "price")))
-      (is (= 500 (get cmd "burn")))
+      (is (and (= :ctl (:mode parsed))
+               (= "export-offer" (get cmd "cmd"))
+               (= "bob-pubkey" (get cmd "callee"))
+               (= "bob-pubkey" (get cmd "to"))
+               (= 25 (get cmd "price"))
+               (= 500 (get cmd "burn"))))
       (is (= 100 (get cmd "epoch")))))
 
   (testing "export-send flags (via ctl subverb)"
     (let [parsed (shell/parse-light-node-args ["ctl" "export-send" "--to" "carol-pubkey" "--message" "offline hello" "--burn" "500"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "export-send" (get cmd "cmd")))
-      (is (= "carol-pubkey" (get cmd "to")))
-      (is (= "carol-pubkey" (get cmd "session_id")))
-      (is (= "offline hello" (get cmd "message")))
+      (is (and (= :ctl (:mode parsed))
+               (= "export-send" (get cmd "cmd"))
+               (= "carol-pubkey" (get cmd "to"))
+               (= "carol-pubkey" (get cmd "session_id"))
+               (= "offline hello" (get cmd "message"))))
       (is (= 500 (get cmd "burn")))))
 
   (testing "export-ack flags (via ctl subverb)"
     (let [parsed (shell/parse-light-node-args ["ctl" "export-ack" "--up-to-seq" "99" "--up-to-broadcast-seq" "33"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "export-ack" (get cmd "cmd")))
-      (is (= 99 (get cmd "up_to_seq")))
+      (is (and (= :ctl (:mode parsed))
+               (= "export-ack" (get cmd "cmd"))
+               (= 99 (get cmd "up_to_seq"))))
       (is (= 33 (get cmd "up_to_broadcast_seq")))))
 
   (testing "wait flag"
@@ -218,17 +218,17 @@
 (deftest test-send-flag-synonyms
   (testing "--to and --message"
     (let [cmd (shell/build-one-shot-cmd-map "send" ["--to" "alice" "--message" "msg-text"])]
-      (is (= "send" (get cmd "cmd")))
-      (is (= "alice" (get cmd "to")))
-      (is (= "alice" (get cmd "session_id")))
-      (is (= "msg-text" (get cmd "message")))
+      (is (and (= "send" (get cmd "cmd"))
+               (= "alice" (get cmd "to"))
+               (= "alice" (get cmd "session_id"))
+               (= "msg-text" (get cmd "message"))))
       (is (= "msg-text" (get cmd "text")))))
 
   (testing "--peer and --text"
     (let [cmd (shell/build-one-shot-cmd-map "send" ["--peer" "bob" "--text" "text-body"])]
-      (is (= "send" (get cmd "cmd")))
-      (is (= "bob" (get cmd "to")))
-      (is (= "bob" (get cmd "session_id")))
+      (is (and (= "send" (get cmd "cmd"))
+               (= "bob" (get cmd "to"))
+               (= "bob" (get cmd "session_id"))))
       (is (= "text-body" (get cmd "text"))))))
 
 ;; =============================================================================
@@ -357,11 +357,11 @@
 (deftest test-d25-flag-inventory-and-help
   (testing "cli/known-command-flags contains all expected D25 flags"
     (let [flags (set cli/known-command-flags)]
-      (is (contains? flags "--peek"))
-      (is (contains? flags "--no-poll"))
-      (is (contains? flags "--subnets"))
-      (is (contains? flags "--subscribe-subnets"))
-      (is (contains? flags "--subnet-id"))
+      (is (and (contains? flags "--peek")
+               (contains? flags "--no-poll")
+               (contains? flags "--subnets")
+               (contains? flags "--subscribe-subnets")
+               (contains? flags "--subnet-id")))
       (is (contains? flags "--help"))))
 
   (testing "inbox --peek builds peek: true without draining state"
@@ -372,9 +372,9 @@
       (is (= m1 m2)))
     (let [m1 (shell/build-one-shot-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])
           m2 (cli/build-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])]
-      (is (= "inbox" (get m1 "cmd")))
-      (is (= "devnet" (get m1 "subnet_id")))
-      (is (true? (get m1 "peek")))
+      (is (and (= "inbox" (get m1 "cmd"))
+               (= "devnet" (get m1 "subnet_id"))
+               (true? (get m1 "peek"))))
       (is (= m1 m2))))
 
   (testing "subscribe-subnets parses multiple comma-separated subnets"
@@ -396,11 +396,11 @@
           non-existent-sub (io/file state-dir "should-not-exist")]
       (try
         (let [res (shell/run-light-node-cli! ["--help" "--state-dir" (str non-existent-sub)])]
-          (is (map? res))
-          (is (true? (get res "ok")))
-          (is (true? (get res "help")))
-          (is (vector? (get res "verbs")))
-          (is (vector? (get res "flags")))
+          (is (and (map? res)
+                   (true? (get res "ok"))
+                   (true? (get res "help"))
+                   (vector? (get res "verbs"))
+                   (vector? (get res "flags"))))
           (is (false? (.exists non-existent-sub))))
         (finally
           (doseq [f (reverse (file-seq state-dir))]
@@ -408,11 +408,11 @@
 
     (testing "Flags before verb ordering flexibility"
       (let [parsed (shell/parse-light-node-args ["--state-dir" "/tmp/custom" "--relay-url" "http://relay.org" "--subnet-id" "axiom" "inbox" "--peek"])]
-        (is (= :one-shot (:mode parsed)))
-        (is (= "inbox" (:verb parsed)))
-        (is (= "/tmp/custom" (:state-dir parsed)))
-        (is (= "http://relay.org" (:relay-url parsed)))
-        (is (= "axiom" (get-in parsed [:cmd-map "subnet_id"])))
+        (is (and (= :one-shot (:mode parsed))
+                 (= "inbox" (:verb parsed))
+                 (= "/tmp/custom" (:state-dir parsed))
+                 (= "http://relay.org" (:relay-url parsed))
+                 (= "axiom" (get-in parsed [:cmd-map "subnet_id"]))))
         (is (true? (get-in parsed [:cmd-map "peek"])))))
 
     (testing "D30 BIP-004 artifact-put, artifact-get, artifact-list, and artifact-revoke CLI flag parity"
@@ -469,10 +469,10 @@
 
       (testing "BIP-021 --trusted-deploy-authorities flag parsing (CSV pubkeys, empty string, and 'none' -> #{})"
         (let [[pk1 pk2] (map #(apply str (repeat 64 %)) ["a" "b"])]
-          (is (contains? flags "--trusted-deploy-authorities"))
-          (is (= #{pk1 pk2} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)]))))
-          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""]))))
-          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"]))))
+          (is (and (contains? flags "--trusted-deploy-authorities")
+                   (= #{pk1 pk2} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)])))
+                   (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""])))
+                   (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"])))))
           (is (not (contains? (shell/parse-light-node-args ["serve"]) :trusted-deploy-authorities)))))
 
       (testing "BIP-022 Stage C backup/identity verbs and --keystore-passphrase-file / --slot flags"

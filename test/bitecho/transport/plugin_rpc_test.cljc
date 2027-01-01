@@ -306,11 +306,11 @@
                {:expected-manifest-cid (:manifest-cid b) :source-bytes (:source-bytes b)
                 :expected-authority pk-auth-a :actual-authority pk-auth-b})]
       (is (true? (:ok? ok-r)) (pr-str ok-r))
-      (is (= "echo-calc" (get-in ok-r [:manifest :service-id])))
-      (is (= (:manifest-cid b) (:manifest-cid ok-r)))
-      (is (= (:source-cid b) (:source-cid ok-r)))
-      (is (= :plugin-manifest-cid-mismatch (:error r-m)))
-      (is (= :plugin-source-cid-mismatch (:error r-s)))
+      (is (and (= "echo-calc" (get-in ok-r [:manifest :service-id]))
+               (= (:manifest-cid b) (:manifest-cid ok-r))
+               (= (:source-cid b) (:source-cid ok-r))
+               (= :plugin-manifest-cid-mismatch (:error r-m))
+               (= :plugin-source-cid-mismatch (:error r-s))))
       (is (= :plugin-authority-mismatch (:error r-a)))))
 
   (testing "Reserved service IDs, invalid ops, missing :readonly?, and :price-ech > 0 fail closed"
@@ -395,10 +395,10 @@
              (catch-err #((fn dive [n]
                             (prpc/with-metered-call m-depth (fn [] (if (zero? n) :ok (dive (dec n))))))
                           40))))
-      (is (= :plugin-step-limit (catch-err #(prpc/metered-mapv m-step inc (vec (range 20))))))
-      (is (= ["a" "b" "c"] (prpc/metered-split m-ok "a.b.c" ".")))
-      (is (= ["x" "y"] (prpc/metered-split m-ok "x(a+)+$y" "(a+)+$")))
-      (is (= :plugin-split-literal-delimiter-required (catch-err #(prpc/metered-split m-ok "a,b" #","))))
+      (is (and (= :plugin-step-limit (catch-err #(prpc/metered-mapv m-step inc (vec (range 20)))))
+               (= ["a" "b" "c"] (prpc/metered-split m-ok "a.b.c" "."))
+               (= ["x" "y"] (prpc/metered-split m-ok "x(a+)+$y" "(a+)+$"))
+               (= :plugin-split-literal-delimiter-required (catch-err #(prpc/metered-split m-ok "a,b" #",")))))
       (let [c (prpc/metered-concat m-ok [1 2] [3 4])
             ks (prpc/metered-keys m-ok {:a 1 :b 2})
             vs (prpc/metered-vals m-ok {:a 1 :b 2})]
@@ -476,16 +476,16 @@
           [_ fx-after] (prpc/transition-plugin-registry
                         s10 {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
                              :op :plugin.echo-calc/eval :req-id "flight-3" :payload {:n 3} :now-ms 1053})]
-      (is (= {:saved 10} (:result cached-fx)))
-      (is (= :rpc-idempotency-payload-mismatch (:code (first (filter fx/diagnose? pfx-mis)))))
-      (is (= :execute-plugin-invoke (:action (first fx5))))
-      (is (= pk-caller-2 (:sender (first fx5))))
-      (is (= :stale-generation-ignored (:reason (first (filter fx/diagnose? fx6)))))
-      (is (= 1 (get-in s6 [:diagnostics :stale-generation-ignored])))
-      (is (= :plugin-output-too-large (:reason (first (filter fx/diagnose? fx-big)))))
-      (is (= {:counter 1} (get-in s7 [:plugins "echo-calc" :kv-state])))
-      (is (nil? (get-in s9 [:plugins "echo-calc" :in-flight])))
-      (is (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis))
+      (is (and (= {:saved 10} (:result cached-fx))
+               (= :rpc-idempotency-payload-mismatch (:code (first (filter fx/diagnose? pfx-mis))))
+               (= :execute-plugin-invoke (:action (first fx5)))
+               (= pk-caller-2 (:sender (first fx5)))
+               (= :stale-generation-ignored (:reason (first (filter fx/diagnose? fx6))))
+               (= 1 (get-in s6 [:diagnostics :stale-generation-ignored]))
+               (= :plugin-output-too-large (:reason (first (filter fx/diagnose? fx-big))))
+               (= {:counter 1} (get-in s7 [:plugins "echo-calc" :kv-state]))
+               (nil? (get-in s9 [:plugins "echo-calc" :in-flight]))
+               (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis)))
       (is (= :execute-plugin-invoke (:action (first fx-after))))))
 
   (testing "Single-flight queue overflow, atomic rollback on failure, upgrade v1->v2, downgrade reject & .lkg rollback"
@@ -509,10 +509,10 @@
           [s-v2 _] (prpc/transition-plugin-registry s-fail (install-event b2 op-pol 3000))
           [_ fx-down] (prpc/transition-plugin-registry s-v2 (install-event b1 op-pol 3005))
           [s-rb _] (prpc/transition-plugin-registry s-v2 {:type :rollback-plugin :service-id "echo-calc" :now-ms 3010})]
-      (is (= :plugin-service-busy (:reason (first (filter fx/diagnose? fx-ov)))))
-      (is (nil? (get-in s-fail [:plugins "echo-calc" :kv-state])))
-      (is (= 2 (get-in s-v2 [:plugins "echo-calc" :active :manifest :version])))
-      (is (= :plugin-version-downgrade-rejected (:reason (first (filter fx/diagnose? fx-down)))))
+      (is (and (= :plugin-service-busy (:reason (first (filter fx/diagnose? fx-ov))))
+               (nil? (get-in s-fail [:plugins "echo-calc" :kv-state]))
+               (= 2 (get-in s-v2 [:plugins "echo-calc" :active :manifest :version]))
+               (= :plugin-version-downgrade-rejected (:reason (first (filter fx/diagnose? fx-down))))))
       (is (= 1 (get-in s-rb [:plugins "echo-calc" :active :manifest :version])))))
 
   (testing "reload-durable-pins restores verified plugins, fails closed on tampered blobs, and prune-cancelled-reply-routes"
@@ -533,13 +533,13 @@
                      r0 [{:fx/type :fx/emit :op :reply :kind :send-peer-rpc-res :sender pk-caller-1
                           :rpc-op :plugin.echo-calc/eval :req-id "q-1"
                           :response {:ok? false :error :plugin-cancelled-by-lifecycle}}])]
-      (is (true? (get-in reloaded [:registry :allow-describe?])))
-      (is (true? (get-in reloaded [:registry :plugins "echo-calc" :enabled?])))
-      (is (= (:source b1) (get-in reloaded [:sources (:source-cid b1)])))
-      (is (empty? (:diagnostics reloaded)))
-      (is (nil? (get-in tampered [:registry :plugins "echo-calc"])))
-      (is (= :plugin-source-cid-mismatch (:reason (first (:diagnostics tampered)))))
-      (is (= 1 (count r1-routes)))
+      (is (and (true? (get-in reloaded [:registry :allow-describe?]))
+               (true? (get-in reloaded [:registry :plugins "echo-calc" :enabled?]))
+               (= (:source b1) (get-in reloaded [:sources (:source-cid b1)]))
+               (empty? (:diagnostics reloaded))
+               (nil? (get-in tampered [:registry :plugins "echo-calc"]))
+               (= :plugin-source-cid-mismatch (:reason (first (:diagnostics tampered))))
+               (= 1 (count r1-routes))))
       (is (contains? r1-routes [pk-caller-1 :plugin.echo-calc/eval "q-2"])))))
 
 ;; =============================================================================
@@ -562,13 +562,13 @@
           san (prpc/sanitize-plugin-snapshot
                {:status {:finalized-epoch 100 :lan-ip "192.168.1.5"}
                 :peers {"p1" {:phase :open :ip "10.0.0.1" :hostname "box.local" :endpoint "udp://1.2.3.4:5011"}}})]
-      (is (= :plugin-capability-denied (:error r-denied)))
-      (is (true? (:ok? r-ok)))
-      (is (= 800 (get-in r-ok [:effective-bounds :max-eval-ms])))
-      (is (= 5000 (get-in r-ok [:effective-bounds :max-steps])))
-      (is (= 131072 (get-in r-ok [:effective-bounds :max-alloc-bytes])))
-      (is (= #{pk-caller-1} (get-in r-ok [:effective-caller-policy :allowed-peers])))
-      (is (false? (get-in r-ok [:effective-caller-policy :allow-dac-scope?])))
+      (is (and (= :plugin-capability-denied (:error r-denied))
+               (true? (:ok? r-ok))
+               (= 800 (get-in r-ok [:effective-bounds :max-eval-ms]))
+               (= 5000 (get-in r-ok [:effective-bounds :max-steps]))
+               (= 131072 (get-in r-ok [:effective-bounds :max-alloc-bytes]))
+               (= #{pk-caller-1} (get-in r-ok [:effective-caller-policy :allowed-peers]))
+               (false? (get-in r-ok [:effective-caller-policy :allow-dac-scope?]))))
       (is (= :plugin-artifact-ro-ambiguous-ref
              (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :cid cid64 :path "plans/x.edn"}))))
       (is (= :plugin-artifact-ro-subnet-denied
@@ -588,10 +588,10 @@
         (is (true? (:ok? r-ok-cid)))
         (is (= prpc/max-artifact-ro-bytes (:max-bytes r-ok-cid)))
         (is (= prpc/max-artifact-ro-timeout-ms (:timeout-ms r-ok-cid))))
-      (is (= 100 (get-in san [:status :finalized-epoch])))
-      (is (nil? (get-in san [:status :lan-ip])))
-      (is (nil? (get-in san [:peers "p1" :ip])))
-      (is (nil? (get-in san [:peers "p1" :hostname])))
+      (is (and (= 100 (get-in san [:status :finalized-epoch]))
+               (nil? (get-in san [:status :lan-ip]))
+               (nil? (get-in san [:peers "p1" :ip]))
+               (nil? (get-in san [:peers "p1" :hostname]))))
       (is (nil? (get-in san [:peers "p1" :endpoint])))))
 
   (testing "DAC :capability-invoke scope, :plugin/describe default-OFF, and :allowed-peers rotation/revocation"
@@ -610,11 +610,11 @@
                         pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval
                              :dac {:verified? true :subject pk-caller-1 :ops #{:capability-invoke}
                                    :plugin-scopes #{[:plugin "echo-calc"]}}}))))
-      (is (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off)))))
-      (is (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg}))))
-      (is (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg}))))
-      (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id}))))
-      (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg}))))
+      (is (and (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off))))
+               (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg})))
+               (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg})))
+               (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id})))
+               (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg})))))
       (is (= :plugin-caller-revoked
              (:error (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg :revocation-ids #{v0-hex}}))))))
 
@@ -638,13 +638,13 @@
                              (:dsa-provider pqc-s)))
           pqc-ptr (assoc pqc-body :pointer/sig-alg :mldsa65 :pointer/principal-proof pqc-proof)
           rot-reg (make-rotation-reg ed-hex (:principal-id pqc-s) 10)]
-      (is (true? (:ok? (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1)))))
-      (is (= :plugin-pointer-target-mismatch (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr "0000000000000000000000000000000000000000000000000000000000000000"))))
-      (is (= :plugin-pointer-signature-invalid (:error (prpc/verify-signed-pointer-for-plugin-install (assoc ed-ptr :pointer/sig "0000") (:manifest-cid b1)))))
-      (is (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-epoch 50}) [:detail :detail])))
-      (is (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-ms 99999999}) [:detail :detail])))
-      (is (= :pqc-identity-required (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:require-pqc? true :now-epoch 10}) [:detail :detail])))
-      (is (= :plugin-pointer-authority-rotated (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:rotation-registry rot-reg :now-epoch 10}))))
+      (is (and (true? (:ok? (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1))))
+               (= :plugin-pointer-target-mismatch (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr "0000000000000000000000000000000000000000000000000000000000000000")))
+               (= :plugin-pointer-signature-invalid (:error (prpc/verify-signed-pointer-for-plugin-install (assoc ed-ptr :pointer/sig "0000") (:manifest-cid b1))))
+               (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-epoch 50}) [:detail :detail]))
+               (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-ms 99999999}) [:detail :detail]))
+               (= :pqc-identity-required (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:require-pqc? true :now-epoch 10}) [:detail :detail]))
+               (= :plugin-pointer-authority-rotated (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:rotation-registry rot-reg :now-epoch 10})))))
       (let [r-pqc (prpc/verify-signed-pointer-for-plugin-install
                    pqc-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
                    {:require-pqc-identity? true :rotation-registry rot-reg :now-epoch 20 :dsa-provider (:dsa-provider pqc-s)})]
@@ -690,20 +690,20 @@
           r-snap-off (sci-plugin/eval-plugin-invocation
                       {:source snap-src :handler-symbol "handle" :ctx {:op :plugin.snap/run} :payload {}
                        :capabilities #{:cap/none} :snapshot raw-snap :bounds {:max-steps 1000 :max-alloc-bytes 65536}})]
-      (is (true? (:ok? res)))
-      (is (= [4 6 8] (get-in res [:data :doubled])))
-      (is (= 18 (get-in res [:data :total])))
-      (is (= ["x" "y" "z"] (get-in res [:data :parts])))
-      (is (and (vector? (get-in res [:data :joined])) (= [0 4 6 8] (get-in res [:data :joined]))))
-      (is (vector? (get-in res [:data :state-keys])))
-      (is (= {:count 5} (:next-state res)))
-      (is (and (pos? (:steps res)) (pos? (:alloc-bytes res))))
-      (is (= :plugin-alloc-limit (:error r-alloc)))
-      (is (= :plugin-step-limit (:error r-step)))
-      (is (= :plugin-call-depth-limit (:error r-depth)))
-      (is (= 555 (get-in r-snap-on [:data :snap :status :finalized-epoch])))
-      (is (nil? (get-in r-snap-on [:data :snap :status :lan-ip])))
-      (is (nil? (get-in r-snap-on [:data :snap :peers "p1" :ip])))
+      (is (and (true? (:ok? res))
+               (= [4 6 8] (get-in res [:data :doubled]))
+               (= 18 (get-in res [:data :total]))
+               (= ["x" "y" "z"] (get-in res [:data :parts]))
+               (and (vector? (get-in res [:data :joined])) (= [0 4 6 8] (get-in res [:data :joined])))
+               (vector? (get-in res [:data :state-keys]))
+               (= {:count 5} (:next-state res))
+               (and (pos? (:steps res)) (pos? (:alloc-bytes res)))
+               (= :plugin-alloc-limit (:error r-alloc))
+               (= :plugin-step-limit (:error r-step))
+               (= :plugin-call-depth-limit (:error r-depth))
+               (= 555 (get-in r-snap-on [:data :snap :status :finalized-epoch]))
+               (nil? (get-in r-snap-on [:data :snap :status :lan-ip]))
+               (nil? (get-in r-snap-on [:data :snap :peers "p1" :ip]))))
       (is (nil? (get-in r-snap-off [:data :snap])))))
 
   (testing "Zero-roll install -> enable -> live SCI invoke -> upgrade v2 -> rollback v1 -> disable"
@@ -734,11 +734,11 @@
           [_ fx8] (prpc/transition-plugin-registry
                    r7 {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
                        :op :plugin.echo-calc/eval :req-id "live-2" :payload {:nums [1]} :now-ms 2015})]
-      (is (true? (get-in res-fx [:response :ok?])))
-      (is (= 30 (get-in res-fx [:response :data :total])))
-      (is (= {:count 1} (get-in r4 [:plugins "echo-calc" :kv-state])))
-      (is (= 2 (get-in r5 [:plugins "echo-calc" :active :manifest :version])))
-      (is (= 1 (get-in r6 [:plugins "echo-calc" :active :manifest :version])))
+      (is (and (true? (get-in res-fx [:response :ok?]))
+               (= 30 (get-in res-fx [:response :data :total]))
+               (= {:count 1} (get-in r4 [:plugins "echo-calc" :kv-state]))
+               (= 2 (get-in r5 [:plugins "echo-calc" :active :manifest :version]))
+               (= 1 (get-in r6 [:plugins "echo-calc" :active :manifest :version]))))
       (is (= :plugin-disabled (:reason (first (filter fx/diagnose? fx8)))))))
 
   (testing "Rule 6 flags, CLI parsing, /statusz wire keys, peer-rpc gating, plugin-op replay bypass & PQC grant authZ"
@@ -792,10 +792,10 @@
         (let [entry (get reg-by-flag fl)]
           (is (and (some? entry) (= k (:config-key entry)) (false? (:default entry)) (true? (:security-relevant? entry))))
           (is (some #{fl} light-cli/known-command-flags))))
-      (is (and (not (:enable-plugin-rpc? parsed-off)) (not (:plugin-allow-describe? parsed-off))))
-      (is (and (true? (:enable-plugin-rpc? parsed-on)) (true? (:plugin-allow-describe? parsed-on))))
-      (is (and (= "plugin" (get cmd-inst "cmd")) (= "install" (get cmd-inst "subcommand")) (= "echo-calc" (get cmd-inst "service_id"))))
-      (is (and (true? (:ok? parsed-cmd)) (= "plugin" (:verb parsed-cmd)) (true? (get help "ok")) (= "plugin" (get help "verb"))))
+      (is (and (and (not (:enable-plugin-rpc? parsed-off)) (not (:plugin-allow-describe? parsed-off)))
+               (and (true? (:enable-plugin-rpc? parsed-on)) (true? (:plugin-allow-describe? parsed-on)))
+               (and (= "plugin" (get cmd-inst "cmd")) (= "install" (get cmd-inst "subcommand")) (= "echo-calc" (get cmd-inst "service_id")))
+               (and (true? (:ok? parsed-cmd)) (= "plugin" (:verb parsed-cmd)) (true? (get help "ok")) (= "plugin" (get help "verb")))))
       (is (and (false? (get w-off "plugin_rpc_enabled")) (false? (get w-off "plugin_allow_describe"))
                (true? (get w-on "plugin_rpc_enabled")) (true? (get w-on "plugin_allow_describe"))))
       (is (and (not (:enable-plugin-rpc? cli-off)) (not (:plugin-allow-describe? cli-off))
@@ -804,15 +804,15 @@
                (true? (get-in sz-on [:security_flags "plugin_rpc_enabled"])) (true? (get-in sz-on [:security_flags "plugin_allow_describe"]))))
       (is (and (false? (get-in st-off [:peer-rpc-state :policy :enable-plugin-rpc?]))
                (true? (get-in st-desc [:peer-rpc-state :policy :plugin-allow-describe?]))))
-      (is (= :plugin-rpc-disabled (:reason (first (filter fx/diagnose? fx-deny)))))
-      (is (= 1 (get-in st-deny [:diagnostics :denied])))
-      (is (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth)))))
-      (is (= 1 (get-in st-unauth [:diagnostics :denied])))
+      (is (and (= :plugin-rpc-disabled (:reason (first (filter fx/diagnose? fx-deny))))
+               (= 1 (get-in st-deny [:diagnostics :denied]))
+               (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth))))
+               (= 1 (get-in st-unauth [:diagnostics :denied]))))
       (is (= [:execute-peer-rpc :execute-peer-rpc :execute-peer-rpc]
              (mapv #(:kind (first %)) [fx-a1 fx-a2 fx-b1])))
-      (is (= :plugin-describe-disabled (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000}))))
-      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-desc {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000}))))
-      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant)))))
-      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :dac good-grant)))))
-      (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant (assoc good-grant :grant/expires 999))))))
+      (is (and (= :plugin-describe-disabled (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
+               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-desc {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
+               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant))))
+               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :dac good-grant))))
+               (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant (assoc good-grant :grant/expires 999)))))))
       (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :authenticated-sender (:principal-id other) :grant good-grant))))))))

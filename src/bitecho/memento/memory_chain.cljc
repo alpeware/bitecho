@@ -230,7 +230,7 @@
           pt-len (fressian/count-bytes plaintext)
           est-frame-bytes (+ mc/frame-header-bytes pt-len 16)
           projected-bytes (+ (schema/long0 (:total-bytes-at-rest chain))
-                             (long (or (:bytes-at-rest acct) est-frame-bytes)))]
+                             (schema/long0 (:bytes-at-rest acct) est-frame-bytes))]
       (cond
         (not= :idle (:phase chain))
         (halt-chain chain :writer-not-idle {:current-phase (:phase chain)})

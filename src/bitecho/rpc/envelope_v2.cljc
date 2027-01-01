@@ -158,7 +158,7 @@
   [k]
   (cond
     (keyword? k) (boolean (or (#{"crypto" "bitecho.shell"} (namespace k)) (reserved-wire-metadata-names (name k))))
-    (string? k) (let [sl (str/lower-case (str/trim k))]
+    (string? k) (let [sl (schema/lower-trim k)]
                   (boolean (or (str/starts-with? sl "crypto/") (str/starts-with? sl "bitecho.shell/")
                                (reserved-wire-metadata-names sl))))
     :else false))
@@ -611,7 +611,7 @@
   [x]
   (cond
     (fressian/bytes? x) (str/lower-case (fressian/bytes->hex x))
-    (string? x) (str/lower-case (str/trim x))
+    (string? x) (schema/lower-trim x)
     :else x))
 
 (defn- normalize-proof-hex
@@ -647,7 +647,7 @@
          (if-not (:ok? pid-res)
            (err-fx (:error pid-res))
            (let [derived-pid (:principal-id pid-res)
-                 existing-from (when (schema/non-blank-str? (:from env)) (str/lower-case (str/trim (:from env))))]
+                 existing-from (when (schema/non-blank-str? (:from env)) (schema/lower-trim (:from env)))]
              (if (and existing-from (not= existing-from (str/lower-case derived-pid)))
                (err-fx :env2-signer-from-mismatch {:expected derived-pid :actual (:from env)})
                (let [env-with-from (assoc (strip-wire-only-fields env) :from derived-pid)
@@ -1003,7 +1003,7 @@
     (if-not (map? event)
       unsup
       (let [opts (if (map? opts) opts {})
-            ev-type (or (:type event) (:bitecho/type event))
+            ev-type (schema/kget event :type :bitecho/type)
             net-uri (or (:net-uri opts) (:network-uri opts) default-net-uri)
             peer-id (when (schema/non-blank-str? (:peer-id opts)) (:peer-id opts))
             eff-cap (or (when (map? (:cap opts)) (:cap opts)) {:min-v 1 :max-v 2})
@@ -1019,7 +1019,7 @@
                               (schema/nat-int-val? ts-ms) (assoc :ts-ms (long ts-ms)))})]
         (cond
           (contains? #{:rpc-req :peer-rpc-req} ev-type)
-          (let [req-id (or (:req-id event) (:id event)) op (:op event)]
+          (let [req-id (schema/kget event :req-id :id) op (:op event)]
             (if (and (nbs? req-id) (keyword? op))
               (ok :rpc/call req-id {:kind :validator :id (or peer-id "any")} (:subnet-id event)
                   (cond-> (merge {:id req-id :op op :payload (if (map? (:payload event)) (:payload event) {})}
@@ -1030,7 +1030,7 @@
               unsup))
 
           (contains? #{:rpc-res :peer-rpc-res} ev-type)
-          (let [req-id (or (:req-id event) (:in-reply-to event)) op (:op event)]
+          (let [req-id (schema/kget event :req-id :in-reply-to) op (:op event)]
             (if (and (nbs? req-id) (keyword? op) (boolean? (:ok? event)))
               (ok :rpc/reply req-id {:kind :peer :id (or peer-id "reply")} (:subnet-id event)
                   (merge {:in-reply-to req-id :op op :ok? (:ok? event)}
@@ -1038,7 +1038,7 @@
               unsup))
 
           (= :broadcast ev-type)
-          (let [subnet (or (:subnet-id event) (:subnet event))
+          (let [subnet (schema/kget event :subnet-id :subnet)
                 body-val (:body event)
                 msg-id (or (:msg-id event) (canonical-gossip-content-id body-val))
                 bseq (:seq event)]
@@ -1050,7 +1050,7 @@
               unsup))
 
           (= :receive-gossip ev-type)
-          (let [subnet (or (:subnet-id event) (:subnet event))
+          (let [subnet (schema/kget event :subnet-id :subnet)
                 msg (:message event)
                 msg-id (when (map? msg) (canonical-gossip-content-id msg))
                 bseq (long (or (:seq event) (:seq msg) 0))]
@@ -1338,7 +1338,7 @@
         ev (if (and (some? dac) (map? event) (nil? (:dac event)))
              (assoc event :dac dac)
              event)
-        signer (or (:mldsa65-signer opts-m) (:signer opts-m))
+        signer (schema/kget opts-m :mldsa65-signer :signer)
         conv (agent-event->envelope-v2 ev opts-m)]
     (cond
       (not (:ok? conv)) (fail (:error conv))
@@ -1377,7 +1377,7 @@
    to a rotated `echp1...` payer/maintainer event (`:settle-intent`, `:lock-intent`,
    `:bounty-create`, `:bounty-settle`). Strips `:envelope-version` wire metadata before hashing."
   [event payer opts]
-  (let [pproof (or (:principal-proof event) (get event "principal_proof"))]
+  (let [pproof (schema/kget event :principal-proof "principal_proof")]
     (boolean
      (and (string? payer)
           (str/starts-with? (str/lower-case payer) "echp1")
@@ -1415,12 +1415,12 @@
                 raw-tx (when (map? v) (:transfer v))
                 tx (when (map? raw-tx) (reduce-kv assoc {} raw-tx))
                 tx-sender (:sender tx)
-                pproof (or (:principal-proof tx) (get tx "principal_proof"))]
+                pproof (schema/kget tx :principal-proof "principal_proof")]
             (cond
               (not (map? tx))
               {:ok? true :sender verified-sender}
 
-              (and (string? tx-sender) (str/starts-with? (str/lower-case (str/trim tx-sender)) "echp1"))
+              (and (string? tx-sender) (str/starts-with? (schema/lower-trim tx-sender) "echp1"))
               (if (map? pproof)
                 (let [unsigned-tx (reduce-kv assoc (sorted-map)
                                              (dissoc tx :signature :principal-proof "principal_proof"
@@ -1473,7 +1473,7 @@
    unwrapped agent event before returning it to the mesh/state-machine."
   [v1-msg verified-sender opts]
   (let [ev-type (:type v1-msg)
-        protocol-ver (long (or (:protocol-version v1-msg) 1))
+        protocol-ver (schema/long0 (:protocol-version v1-msg) 1)
         base-event (assoc v1-msg :protocol-version protocol-ver)
         envelope-dac (:dac base-event)
         effective-epoch (or (when (map? opts) (:current-epoch opts)) (:epoch base-event))
@@ -1486,7 +1486,7 @@
                                        :rotation-registry (when (map? opts) (:rotation-registry opts))}]
                          (boolean
                           (or (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
-                              (when-let [alt-pk (or (:payer base-event) (:maintainer-pubkey base-event))]
+                              (when-let [alt-pk (schema/kget base-event :payer :maintainer-pubkey)]
                                 (and (string? alt-pk)
                                      (not (str/starts-with? (str/lower-case alt-pk) "echp1"))
                                      (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey alt-pk))))))))))
@@ -1510,8 +1510,8 @@
         (let [{:keys [payer receiver amount expires-epoch]} base-event
               echp1-payer? (echp1-str? payer)
               eff-payer (or payer verified-sender)
-              deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
-              created-epoch (or (:created-epoch base-event) (:epoch base-event))
+              deliverable-hash (schema/kget base-event :deliverable-hash :puzzle-hash)
+              created-epoch (schema/kget base-event :created-epoch :epoch)
               tb (:take-bps base-event)]
           (when (and (or (not echp1-payer?) (verify-v2-event-principal-proof? base-event payer opts))
                      (valid-optional-bounty-id? base-event)
@@ -1586,7 +1586,7 @@
             (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
 
         :signaling-burn
-        (let [amt (or (:burn base-event) (:burn-amount base-event))]
+        (let [amt (schema/kget base-event :burn :burn-amount)]
           (when (or (nil? amt) (and (integer? amt) (pos? amt))) (finalize base-event verified-sender)))
 
         :reconfigure-membership
@@ -1601,10 +1601,10 @@
             (finalize base-event verified-sender)))
 
         :artifact-blob-chunk-req
-        (let [req-cid (:cid base-event) req-off (schema/long0 (:offset base-event)) req-len (long (or (:length base-event) 196608))]
+        (let [req-cid (:cid base-event) req-off (schema/long0 (:offset base-event)) req-len (schema/long0 (:length base-event) 196608)]
           (when (and (string? req-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim req-cid)) (<= 0 req-off) (<= 1 req-len 262144))
             (-> base-event (dissoc :sender-pubkey-bytes :rng)
-                (assoc :sender verified-sender :envelope-version 2 :cid (str/lower-case (str/trim req-cid)) :offset req-off :length req-len))))
+                (assoc :sender verified-sender :envelope-version 2 :cid (schema/lower-trim req-cid) :offset req-off :length req-len))))
 
         :register-home-set
         (finalize (assoc base-event :candidates (mapv #(if (contains? % :node-id) (update % :node-id rendezvous/normalize-home-node) %) (or (:candidates base-event) []))) verified-sender)
@@ -1755,7 +1755,7 @@
       (skew? env-ts now-ms max-ms)
       (fail :env2-ts-skew-exceeded {:type t :ts-ms env-ts :now-ms now-ms :max-skew-ms max-ms})
 
-      (and (or (:enforce-admission? ctx) (:enforce-policy? ctx)) (keyword? adm)
+      (and (schema/kget ctx :enforce-admission? :enforce-policy?) (keyword? adm)
            (not (case adm
                   :principal-signed (or (map? (:proof env)) (schema/non-blank-str? verified-sender))
                   :authority-signed (or (map? (:proof env)) (map? (:proof body)))
@@ -1927,7 +1927,7 @@
               {:ok? false :error (:error pid-res)}
               (let [derived-pid (:principal-id pid-res)
                     existing-from (when (and (string? (:from unsigned)) (not (str/blank? (:from unsigned))))
-                                    (str/lower-case (str/trim (:from unsigned))))]
+                                    (schema/lower-trim (:from unsigned)))]
                 (if (and existing-from (not= existing-from (str/lower-case derived-pid)))
                   {:ok? false :error :env2-signer-from-mismatch}
                   (let [env-with-from (assoc (strip-wire-only-fields unsigned) :from derived-pid)
@@ -1983,10 +1983,10 @@
    against `key-provider` and returns a typed `:crypto/done` or fail-closed `:crypto/failed` event."
   ([key-provider fx] (execute-crypto-effect key-provider fx {}))
   ([key-provider fx opts]
-   (let [req-id (str (or (:req-id fx) ""))
+   (let [req-id (str (:req-id fx))
          gcid (or (:genesis-cid fx) "0000000000000000000000000000000000000000000000000000000000000000")
          scope (or (:scope fx) :crypto)
-         gen-num (long (or (:generation fx) 1))
+         gen-num (schema/long0 (:generation fx) 1)
          base {:ingress :shell :genesis-cid gcid :scope scope :req-id req-id :generation gen-num}
          fail-ev (fn [reason & [detail]]
                    (cond-> (assoc base :op :crypto/failed :reason reason :error reason)
@@ -2023,7 +2023,7 @@
                      (fail-ev (or (:error sres) :crypto-sign-failed))))))
 
              (:sign :sign-and-emit)
-             (let [bs (crypto-payload->bytes (or (:signing-payload fx) (:payload fx)) (:domain fx))
+             (let [bs (crypto-payload->bytes (schema/kget fx :signing-payload :payload) (:domain fx))
                    emit? (= :sign-and-emit eff-op)
                    env (:envelope fx)]
                (cond
@@ -2044,7 +2044,7 @@
                          signed-env (assoc :signed-envelope signed-env)))))))
 
              :agree
-             (let [raw-peer (or (:peer-pubkey-bytes fx) (:peer-pubkey fx))
+             (let [raw-peer (schema/kget fx :peer-pubkey-bytes :peer-pubkey)
                    peer-bs (cond (fressian/bytes? raw-peer) raw-peer (string? raw-peer) (fressian/hex->bytes raw-peer) :else nil)]
                (cond
                  (not peer-bs) (fail-ev :invalid-agree-peer)
@@ -2056,7 +2056,7 @@
                      (kp-err shared :crypto-agree-failed)))))
 
              :prf
-             (let [dom (or (:domain fx) (:context fx))]
+             (let [dom (schema/kget fx :domain :context)]
                (cond
                  (not (schema/non-blank-str? dom)) (fail-ev :invalid-prf-domain)
                  kp-locked? (fail-ev :keystore-locked)
@@ -2076,8 +2076,8 @@
                                                :result {:ok? true :alg :mldsa65 :signature sig :sig-hex (bytes->lc-hex sig)}))]
                (cond
                  (not bs) (fail-ev :invalid-signing-payload)
-                 (and (map? key-provider) (fressian/bytes? (or (:signer-sk key-provider) (:mldsa65-sk key-provider))))
-                 (let [sres (pqc/mldsa65-sign dsa-prov (or (:signer-sk key-provider) (:mldsa65-sk key-provider)) bs)]
+                 (and (map? key-provider) (fressian/bytes? (schema/kget key-provider :signer-sk :mldsa65-sk)))
+                 (let [sres (pqc/mldsa65-sign dsa-prov (schema/kget key-provider :signer-sk :mldsa65-sk) bs)]
                    (if (:ok? sres) (done-mldsa (:signature sres)) (fail-ev (or (:error sres) :crypto-sign-failed))))
                  (satisfies? kp/IHybridKeyProvider key-provider)
                  (let [sres (kp/sign-hybrid key-provider bs)]

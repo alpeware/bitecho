@@ -39,10 +39,10 @@
 
 (deftest test-supported-verbs-inventory
   (testing "Exact 77 canonical verbs in supported-cli-verbs"
-    (is (= 77 (count cli/supported-cli-verbs)))
-    (is (= (count (distinct cli/supported-cli-verbs)) (count cli/supported-cli-verbs)))
-    (is (= cli/supported-cli-verbs (vec (sort cli/supported-cli-verbs))))
-    (is (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) cli/supported-cli-verbs))
+    (is (and (= 77 (count cli/supported-cli-verbs))
+             (= (count (distinct cli/supported-cli-verbs)) (count cli/supported-cli-verbs))
+             (= cli/supported-cli-verbs (vec (sort cli/supported-cli-verbs)))
+             (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) cli/supported-cli-verbs)))
     (is (= (set cli/supported-cli-verbs) cli/supported-cli-verbs-set)))
 
   (testing "Presence of Milestone 2, 3, 4, D22, D29, and D30 governance/bounty/artifact verbs"
@@ -118,9 +118,9 @@
 
   (testing "Map input parsing"
     (let [res (cli/parse-cli-command {"cmd" "status"})]
-      (is (true? (:ok? res)))
-      (is (= "status" (:verb res)))
-      (is (true? (:deprecated? res)))
+      (is (and (true? (:ok? res))
+               (= "status" (:verb res))
+               (true? (:deprecated? res))))
       (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map res))))
     (let [res2 (cli/parse-cli-command {:verb "transfer" :to "alice" :amount 100})]
       (is (true? (:ok? res2)))
@@ -129,9 +129,9 @@
 
   (testing "Unknown verb rejected with structured error (Rule 5)"
     (let [res (cli/parse-cli-command "unknown-hack --flag 1")]
-      (is (false? (:ok? res)))
-      (is (= :invalid-verb (:error res)))
-      (is (= "unknown-hack" (:verb res)))
+      (is (and (false? (:ok? res))
+               (= :invalid-verb (:error res))
+               (= "unknown-hack" (:verb res))))
       (is (vector? (:supported-verbs res))))))
 
 ;; =============================================================================
@@ -207,21 +207,21 @@
           parsed (light-args/parse-light-node-args ["light-node" "mcp" "--mcp-port" "7878" "--mcp-host" "127.0.0.1" "--state-dir" "/tmp/dave"]
                                                    {:default-state-dir "/tmp/dave"})
           flag-names (set (map :flag flags/flag-registry))]
-      (is (false? (:ok? neg)))
-      (is (= :invalid-mcp-port (:error neg)))
-      (is (false? (:ok? hi)))
-      (is (= 413 (:status big)))
-      (is (= :mcp-http-body-too-large (:error big)))
-      (is (= :healthz (:route hz)))
-      (is (= :cors-preflight (:route opt)))
-      (is (= 404 (:status bad-path)))
-      (is (= "http://127.0.0.1:7878/mcp" (:url snip)))
-      (is (= "/Applications/bitecho-mcp-darwin-arm64" (get-in snip [:stdio-config "mcpServers" "bitecho" "command"])))
-      (is (= :mcp (:mode parsed)))
-      (is (= 7878 (:mcp-port parsed)))
-      (is (= "127.0.0.1" (:mcp-host parsed)))
-      (is (contains? (set cli/known-command-flags) "--mcp-port"))
-      (is (contains? flag-names "--mcp-port"))
+      (is (and (false? (:ok? neg))
+               (= :invalid-mcp-port (:error neg))
+               (false? (:ok? hi))
+               (= 413 (:status big))
+               (= :mcp-http-body-too-large (:error big))
+               (= :healthz (:route hz))
+               (= :cors-preflight (:route opt))
+               (= 404 (:status bad-path))
+               (= "http://127.0.0.1:7878/mcp" (:url snip))
+               (= "/Applications/bitecho-mcp-darwin-arm64" (get-in snip [:stdio-config "mcpServers" "bitecho" "command"]))
+               (= :mcp (:mode parsed))
+               (= 7878 (:mcp-port parsed))
+               (= "127.0.0.1" (:mcp-host parsed))
+               (contains? (set cli/known-command-flags) "--mcp-port")
+               (contains? flag-names "--mcp-port")))
       (is (contains? flag-names "--mcp-host")))))
 
 ;; Graduated from test/bitecho/bip026_cli_hardening_test.clj (Wave 9B)
@@ -634,12 +634,12 @@
                                                         "patch_cid" "not-a-64-hex-cid"
                                                         "burn" 100}
                                                    (:private kp))]
-      (is (false? (hub-common/fx-reply blank-id-res "ok")))
-      (is (= "missing-bounty-id" (hub-common/fx-reply blank-id-res "error")))
-      (is (false? (hub-common/fx-reply zero-amt-res "ok")))
-      (is (= "invalid-bounty-amount" (hub-common/fx-reply zero-amt-res "error")))
-      (is (false? (hub-common/fx-reply zero-cid-res "ok")))
-      (is (= "invalid-patch-cid" (hub-common/fx-reply zero-cid-res "error")))
+      (is (and (false? (hub-common/fx-reply blank-id-res "ok"))
+               (= "missing-bounty-id" (hub-common/fx-reply blank-id-res "error"))
+               (false? (hub-common/fx-reply zero-amt-res "ok"))
+               (= "invalid-bounty-amount" (hub-common/fx-reply zero-amt-res "error"))
+               (false? (hub-common/fx-reply zero-cid-res "ok"))
+               (= "invalid-patch-cid" (hub-common/fx-reply zero-cid-res "error"))))
       (is (= 5000 (get-in (:state zero-cid-res) [:account :spendable]))
           "S5.2: invalid-patch-cid MUST NOT deduct burn before validation")
       (is (false? (hub-common/fx-reply bad-cid-res "ok")))

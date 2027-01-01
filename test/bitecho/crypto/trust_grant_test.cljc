@@ -59,12 +59,12 @@
 
 (deftest prop-identity-alias-threshold-conservation-test
   (testing "P2 canonical SPKI constants, normalization across 64/88/ech1/echp1, and retired 64-hex protection"
-    (is (= "302a300506032b6570032100" principal/ed25519-spki-prefix-hex))
-    (is (= "302e020100300506032b657004220420" pqc/ed25519-pkcs8-prefix-hex))
-    (is (= "308207b2300b0609608648016503040312038207a100" pqc/mldsa65-spki-prefix-hex))
-    (is (= "308204b2300b0609608648016503040402038204a100" pqc/mlkem768-spki-prefix-hex))
-    (is (= "302a300506032b656e032100" pqc/x25519-spki-prefix-hex))
-    (is (= "3059301306072a8648ce3d020106082a8648ce3d03010703420004" pqc/ec2-p256-spki-prefix-hex))
+    (is (and (= "302a300506032b6570032100" principal/ed25519-spki-prefix-hex)
+             (= "302e020100300506032b657004220420" pqc/ed25519-pkcs8-prefix-hex)
+             (= "308207b2300b0609608648016503040312038207a100" pqc/mldsa65-spki-prefix-hex)
+             (= "308204b2300b0609608648016503040402038204a100" pqc/mlkem768-spki-prefix-hex)
+             (= "302a300506032b656e032100" pqc/x25519-spki-prefix-hex)
+             (= "3059301306072a8648ce3d020106082a8648ce3d03010703420004" pqc/ec2-p256-spki-prefix-hex)))
     (let [k1 (env2-h/kp-from-seed 11)
           k2 (env2-h/kp-from-seed 29)
           dsa-prov (pqc/default-mldsa65-provider)
@@ -78,17 +78,17 @@
                     :epoch 5}
                    dsa-prov)
           reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) (:record rot-rec) dsa-prov))]
-      (is (= (:spki-hex k1) (principal/canonical-principal-id (:raw64-hex k1))))
-      (is (= (:spki-hex k1) (principal/canonical-principal-id (:ech1 k1))))
-      (is (true? (principal/principal-equal? (:raw64-hex k1) (:spki-hex k1) reg)))
-      (is (true? (principal/principal-equal? (:ech1 k1) v1-id reg)))
-      (is (false? (principal/principal-equal? (:raw64-hex k1) (:spki-hex k2) reg)))
+      (is (and (= (:spki-hex k1) (principal/canonical-principal-id (:raw64-hex k1)))
+               (= (:spki-hex k1) (principal/canonical-principal-id (:ech1 k1)))
+               (true? (principal/principal-equal? (:raw64-hex k1) (:spki-hex k1) reg))
+               (true? (principal/principal-equal? (:ech1 k1) v1-id reg))
+               (false? (principal/principal-equal? (:raw64-hex k1) (:spki-hex k2) reg))))
       ;; Retired 64-hex raw Ed25519 MUST fail closed with :dual-identity-conflict (d0161f8 fix!)
       (let [chk64 (principal/check-dual-identity-write reg (:raw64-hex k1))
             chk-bad (principal/check-dual-identity-write reg "not-a-principal")]
-        (is (false? (:ok? chk64)))
-        (is (= :dual-identity-conflict (:error chk64)))
-        (is (false? (:ok? chk-bad)))
+        (is (and (false? (:ok? chk64))
+                 (= :dual-identity-conflict (:error chk64))
+                 (false? (:ok? chk-bad))))
         (is (= :invalid-principal-id (:error chk-bad))))
       ;; Corrupt cyclic rotation map > 16 hops MUST fail closed to nil (never return intermediate node)
       (let [cyclic-reg {:prev->new {"id-a" {:v1-id "id-b"} "id-b" {:v1-id "id-a"}}}]
@@ -144,18 +144,18 @@
                                       {:context :grant :dsa-provider dsa-prov :revocation-ids #{m1-id}})
             twin-res (principal/verify ms-id payload-bytes ms-proof
                                        {:context :grant :dsa-provider dsa-prov :advisory-twins #{m1-id}})]
-        (is (true? (:ok? ok-res)))
-        (is (false? (:ok? crl-res)))
-        (is (= :revoked-principal-signer (:error crl-res)))
-        (is (false? (:ok? twin-res)))
+        (is (and (true? (:ok? ok-res))
+                 (false? (:ok? crl-res))
+                 (= :revoked-principal-signer (:error crl-res))
+                 (false? (:ok? twin-res))))
         (is (= :advisory-twin-signing-forbidden (:error twin-res)))))))
 
 (deftest prop-domain-separation-non-replayability-test
   (testing "P2 signing-bytes requires domain-tag and net-uri; rejects cross-domain / cross-network / cross-context replay"
-    (is (false? (:ok? (principal/signing-bytes nil "devnet.bitecho.org" {:x 1}))))
-    (is (false? (:ok? (principal/signing-bytes " " "devnet.bitecho.org" {:x 1}))))
-    (is (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" nil {:x 1}))))
-    (is (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" "" {:x 1}))))
+    (is (and (false? (:ok? (principal/signing-bytes nil "devnet.bitecho.org" {:x 1})))
+             (false? (:ok? (principal/signing-bytes " " "devnet.bitecho.org" {:x 1})))
+             (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" nil {:x 1})))
+             (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" "" {:x 1})))))
     (let [k1 (env2-h/kp-from-seed 17)
           dsa-prov (pqc/default-mldsa65-provider)
           pqc-kp (pqc/mldsa65-keygen dsa-prov)
@@ -324,10 +324,10 @@
       (let [auth-child #(grant/authorized? {:grant (:grant child-g) :parent-chain [root-g] :request req :policy %})
             r-stale (auth-child (assoc pol :current-epoch 200 :revocation-sync-epoch 50))
             r-rev (auth-child (assoc pol :revocation-ids #{(:grant/id root-g)}))]
-        (is (true? (:ok? child-g)))
-        (is (= 1 (get-in child-g [:grant :grant/depth])))
-        (is (= (:grant/id root-g) (get-in child-g [:grant :grant/parent-cid])))
-        (is (true? (:ok? (auth-child pol))))
+        (is (and (true? (:ok? child-g))
+                 (= 1 (get-in child-g [:grant :grant/depth]))
+                 (= (:grant/id root-g) (get-in child-g [:grant :grant/parent-cid]))
+                 (true? (:ok? (auth-child pol)))))
         ;; Stale revocation sync fails closed (:revocation-state-stale)
         (is (false? (:ok? r-stale)))
         (is (= :revocation-state-stale (:error r-stale)))
@@ -411,14 +411,14 @@
           ;; 7. App grant adapter (including one-shot :paid-mutation)
           g-app (grant/app-grant->grant {:app-origin "app://x" :cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :scope :paid-mutation :granted-at-ms 10 :expires-at-ms 5000}
                                         {:issuer (:spki-hex issuer) :subject (:spki-hex holder) :network-uri net :genesis-cid gen-cid})]
-      (is (:ok? v-iss))
-      (is (= :admission (:grant/kind (:grant g-dac))))
-      (is (= :spend (:grant/kind (:grant g-sdac))))
-      (is (= :vault-spend (:grant/kind (:grant g-vdac))))
-      (is (= :caretaker (:grant/kind (:grant g-ct))))
-      (is (= :read (:grant/kind (:grant g-ent))))
-      (is (= :peer-rpc (:grant/kind (:grant g-prpc))))
-      (is (= :app-grant (:grant/kind (:grant g-app))))
+      (is (and (:ok? v-iss)
+               (= :admission (:grant/kind (:grant g-dac)))
+               (= :spend (:grant/kind (:grant g-sdac)))
+               (= :vault-spend (:grant/kind (:grant g-vdac)))
+               (= :caretaker (:grant/kind (:grant g-ct)))
+               (= :read (:grant/kind (:grant g-ent)))
+               (= :peer-rpc (:grant/kind (:grant g-prpc)))
+               (= :app-grant (:grant/kind (:grant g-app)))))
       (is (= :one-shot (get-in g-app [:grant :grant/nonce-policy :mode]))))
 
     ;; d0161f8 Verified Security Regression Vectors:
@@ -455,14 +455,14 @@
           v-reiss-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
                                                                 (account/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90})))
           v-reiss (vault/issue-vault-spend-dac (:state v-rev) {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90 :signer-pubkey (:spki-hex issuer) :signature v-reiss-sig})]
-      (is (false? (rpc/valid-rpc-voucher? empty-ops-dac {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :op :blob-get-chunk})))
-      (is (false? (:ok? r-neg)))
-      (is (empty? (:spent l')))
-      (is (false? (:ok? rev-nil)))
-      (is (= :missing-revocation-signature (:error rev-nil)))
-      (is (false? (hub-common/fx-reply rev-att "ok")))
-      (is (true? (:ok? v-rev)))
-      (is (false? (:ok? v-reiss)))
+      (is (and (false? (rpc/valid-rpc-voucher? empty-ops-dac {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :op :blob-get-chunk}))
+               (false? (:ok? r-neg))
+               (empty? (:spent l'))
+               (false? (:ok? rev-nil))
+               (= :missing-revocation-signature (:error rev-nil))
+               (false? (hub-common/fx-reply rev-att "ok"))
+               (true? (:ok? v-rev))
+               (false? (:ok? v-reiss))))
       (is (= :vault-dac-already-exists (:error v-reiss)))))
 
   (testing "state_machine preserves :principal-proof & :nonce on :vault-* events and relay tracks revoked DACs"

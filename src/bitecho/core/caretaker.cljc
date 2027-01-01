@@ -95,7 +95,7 @@
    `:capability-denied`, `:caretaker-budget-exceeded`). On last permitted call, automatically
    emits `{:fx/type :fx/host :op :caretaker/stop :reason :caretaker-exhausted}` and transitions to `:stopped`."
   [ct {:keys [verb subnet-id cost-ech epoch]}]
-  (let [v (str (or verb ""))
+  (let [v (str verb)
         sub (when (some? subnet-id) (str subnet-id))
         cost (max 0 (long (or cost-ech 0)))
         ep (when (some? epoch) (long epoch))

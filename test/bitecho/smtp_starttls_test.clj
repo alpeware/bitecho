@@ -73,9 +73,9 @@
           anchor-pk "302a300506032b6570032100cd5be4b2c2f08ac78178db2e8f7d57ea3e01b09373a18a15c17f64294033ce3a"
           pol (core-infra/default-infra-policy {:trust-anchors #{anchor-pk}})
           mail-rule (first (filter #(= "mail/*" (:pattern %)) (:subnet/path-acl pol)))]
-      (is (string? d-body))
-      (is (str/includes? d-body "atomic-write-file-async!"))
-      (is (str/includes? d-body "\"mail/\""))
+      (is (and (string? d-body)
+               (str/includes? d-body "atomic-write-file-async!")
+               (str/includes? d-body "\"mail/\"")))
       (is (str/includes? d-body ":pointer/leader-term 1")
           "deliver-smtp-mail! must set :pointer/leader-term 1 on mail/* pointers")
       (is (some? mail-rule) "default-infra-policy must include mail/* ACL rule")

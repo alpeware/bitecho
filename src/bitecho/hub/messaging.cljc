@@ -16,6 +16,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
 
@@ -28,7 +29,7 @@
   512)
 
 (def ^:private delivery-ring-max-entries 256)
-(def ^:private delivery-ring-max-entry-bytes 1024)
+(def ^:private msg-delivery-ring-max-entry-bytes 1024)
 
 (defn- truncate-utf8-str
   [s max-chars]
@@ -43,18 +44,18 @@
   (let [base (update-vals (select-keys (or entry {}) [:msg-id :kind :state :route :reason :session-id
                                                       :subnet-id :seq :peers-targeted :error :ts-ms])
                           #(if (string? %) (truncate-utf8-str % 200) %))]
-    (if (<= (fressian/count-bytes (fressian/utf8->bytes (pr-str base))) delivery-ring-max-entry-bytes)
+    (if (<= (fressian/count-bytes (fressian/utf8->bytes (pr-str base))) msg-delivery-ring-max-entry-bytes)
       base
       (let [trimmed (cond-> (dissoc base :error)
                       (:msg-id base) (assoc :msg-id (truncate-utf8-str (:msg-id base) 64))
                       (:session-id base) (assoc :session-id (truncate-utf8-str (:session-id base) 64))
                       (:subnet-id base) (assoc :subnet-id (truncate-utf8-str (:subnet-id base) 64)))]
-        (if (<= (fressian/count-bytes (fressian/utf8->bytes (pr-str trimmed))) delivery-ring-max-entry-bytes)
+        (if (<= (fressian/count-bytes (fressian/utf8->bytes (pr-str trimmed))) msg-delivery-ring-max-entry-bytes)
           trimmed
           {:msg-id (truncate-utf8-str (or (:msg-id base) "") 64)
            :kind (or (:kind base) :unknown)
            :state (or (:state base) :submitted)
-           :ts-ms (long (or (:ts-ms base) 0))})))))
+           :ts-ms (schema/long0 (:ts-ms base))})))))
 
 (defn append-delivery-ring-entry
   "Pure helper (Pillar 1): appends a bounded <= 1 KiB sender lifecycle entry into
@@ -80,7 +81,7 @@
 (defn effective-broadcast-burn-floor
   "Returns the effective minimum burn floor (in ECH) for broadcasting to `subnet-id`."
   [state subnet-id has-valid-dac?]
-  (let [base-floor (long (or (common/effective-signaling-burn-floor state) 0))]
+  (let [base-floor (schema/long0 (common/effective-signaling-burn-floor state))]
     (if (or (<= base-floor 0)
             has-valid-dac?
             (config/zero-burn-subnet? subnet-id (:zero-burn-subnets state)))
@@ -118,8 +119,8 @@
         exact-match (when (and raw-sid (contains? (:sessions state) raw-sid)) raw-sid)]
     (if exact-match
       exact-match
-      (let [norm-raw (when (and (string? raw-sid) (not (str/blank? raw-sid)))
-                       (str/lower-case (str/trim raw-sid)))
+      (let [norm-raw (when (schema/non-blank-str? raw-sid)
+                       (schema/lower-trim raw-sid))
             prefix-matches (when (and norm-raw
                                       (>= (count norm-raw) 6)
                                       (re-matches #"^[0-9a-fA-F]+$" norm-raw))
@@ -142,8 +143,8 @@
               target
 
               :else
-              (let [norm-t (when (and (string? target) (not (str/blank? target)))
-                             (str/lower-case (str/trim target)))
+              (let [norm-t (when (schema/non-blank-str? target)
+                             (schema/lower-trim target))
                     t-matches (when (and norm-t
                                          (not= norm-t norm-raw)
                                          (>= (count norm-t) 6)
@@ -213,7 +214,7 @@
   ([cand-str]
    (parse-p2p-candidate cand-str nil))
   ([cand-str mdns-state]
-   (when (and (string? cand-str) (not (str/blank? cand-str)))
+   (when (schema/non-blank-str? cand-str)
      (let [s (str/trim cand-str)]
        (cond
          (or (str/starts-with? s "https://") (str/starts-with? s "http://"))
@@ -285,8 +286,8 @@
 
 (defn- effective-session-wire-epoch
   [state session]
-  (let [st-ep (long (or (:epoch state) 0))
-        sess-ep (long (or (:epoch session) 0))]
+  (let [st-ep (schema/long0 (:epoch state))
+        sess-ep (schema/long0 (:epoch session))]
     (if (pos? st-ep) st-ep sess-ep)))
 
 (defn canonical-p2p-signal-str
@@ -303,7 +304,7 @@
         (or ice-ufrag "") "|"
         (or ice-pwd "") "|"
         (or fingerprint "") "|"
-        (long (or epoch 0)) "|"
+        (schema/long0 epoch) "|"
         (long (or signal-seq 1)))))
 
 (defn compute-broadcast-msg-id
@@ -327,7 +328,7 @@
        (long sender-seq) "|"
        msg-id "|"
        text "|"
-       (long (or epoch 0)) "|"
+       (schema/long0 epoch) "|"
        (or dac-id "")))
 
 (defn canonical-p2p-hub-relay-string
@@ -349,7 +350,7 @@
   (let [norm-sender (common/normalize-pubkey-hex sender-pubkey)
         norm-target (common/normalize-pubkey-hex target-pubkey)
         sub-id (str (or subnet-id (:subnet-id sealed-envelope) "global"))
-        sid (str (or session-id ""))
+        sid (str session-id)
         payload (common/sign-or-defer-envelope
                  {:protocol-version common/current-wire-version
                   :wire-format common/current-wire-format
@@ -373,7 +374,7 @@
   (let [raw-tr (when (map? cand) (:transport cand))
         tr-kw (cond
                 (keyword? raw-tr) raw-tr
-                (and (string? raw-tr) (not (str/blank? raw-tr))) (keyword (str/lower-case (str/trim raw-tr)))
+                (schema/non-blank-str? raw-tr) (keyword (schema/lower-trim raw-tr))
                 :else nil)]
     (cond
       (or (true? https-leg?) (= :https tr-kw)) "https"
@@ -385,9 +386,9 @@
    on `state` using live host interface info (preventing stale LAN IP offers after
    laptop suspend/roam) and advertises UDP host candidates when `:udp-port` is present."
   [state {:keys [lan-ip mdns-hostname ingress-tcp-port udp-port]}]
-  (let [eff-ip (or (when (and (string? lan-ip) (not (str/blank? lan-ip))) (str/trim lan-ip))
+  (let [eff-ip (or (when (schema/non-blank-str? lan-ip) (str/trim lan-ip))
                    (:lan-ip state))
-        eff-mdns (or (when (and (string? mdns-hostname) (not (str/blank? mdns-hostname))) (str/trim mdns-hostname))
+        eff-mdns (or (when (schema/non-blank-str? mdns-hostname) (str/trim mdns-hostname))
                      (:mdns-hostname state))
         tcp-p (when (and (number? ingress-tcp-port) (pos? (long ingress-tcp-port))) (long ingress-tcp-port))
         udp-p (when (and (number? udp-port) (pos? (long udp-port))) (long udp-port))
@@ -405,7 +406,7 @@
   "Returns true iff candidate `c` is a shared HTTP relay URL."
   [cand]
   (boolean (and (some? cand)
-                (re-find #"^https?://" (str/lower-case (str/trim (str cand)))))))
+                (re-find #"^https?://" (schema/lower-trim (str cand))))))
 
 (defn connect-proxy-candidate?
   "Returns true iff candidate `c` is a CONNECT proxy URL."
@@ -504,7 +505,7 @@
           (not= :broadcast (:kind intent)))
     state
     (let [failed-seq (when (integer? (:seq intent)) (long (:seq intent)))
-          curr-seq (long (or (:broadcast-seq state) 0))
+          curr-seq (schema/long0 (:broadcast-seq state))
           prev-seq (if (integer? (:prev-broadcast-seq intent))
                      (max 0 (long (:prev-broadcast-seq intent)))
                      (when failed-seq (max 0 (dec failed-seq))))
@@ -541,7 +542,7 @@
                                 (assoc s :broadcast-inbox
                                        (filterv (fn [e]
                                                   (not (and (map? e)
-                                                            (true? (or (:self e) (get e "self")))
+                                                            (true? (schema/kget e :self "self"))
                                                             (= msg-id (or (:msg-id e) (:msg_id e) (get e "msg_id"))))))
                                                 (vec inbox)))
                                 s))]
@@ -561,7 +562,7 @@
   ([state {:keys [relay-id local-cursor min-available-broadcast-seq last-broadcast-seq]} enqueue-events-fn]
    (let [rid (str (or relay-id "default"))
          prev-cursor (long (or local-cursor (get-in state [:relay-cursors rid :broadcast-seq]) 0))
-         min-avail (long (or min-available-broadcast-seq 0))
+         min-avail (schema/long0 min-available-broadcast-seq)
          last-bseq (long (or last-broadcast-seq prev-cursor))
          gap? (and (pos? prev-cursor)
                    (pos? min-avail)
@@ -616,11 +617,11 @@
            (let [connected? (let [c (or (get cmd-map "connected") (:connected cmd-map)
                                         (get cmd-map "connected?") (:connected? cmd-map))]
                               (if (nil? c) false (boolean c)))
-                 transport (or (get cmd-map "transport") (:transport cmd-map))
-                 error (or (get cmd-map "error") (:error cmd-map))
-                 raw-gen (or (get cmd-map "generation") (:generation cmd-map))
+                 transport (schema/kget cmd-map "transport" :transport)
+                 error (schema/kget cmd-map "error" :error)
+                 raw-gen (schema/kget cmd-map "generation" :generation)
                  ev-gen (when (some? raw-gen) (common/parse-long-safe raw-gen nil))
-                 cur-gen (long (or (get-in session [:p2p :generation]) 0))
+                 cur-gen (schema/long0 (get-in session [:p2p :generation]))
                  gen-out-of-bounds? (and (some? ev-gen)
                                          (or (neg? (long ev-gen))
                                              (> (long ev-gen) (+ cur-gen 1024))))
@@ -747,7 +748,7 @@
   "Resolves the effective subnet policy map for `subnet-id` from state."
   [state sub-id]
   (when (and (map? state) (string? sub-id) (not (str/blank? sub-id)))
-    (let [norm (str/lower-case (str/trim sub-id))]
+    (let [norm (schema/lower-trim sub-id)]
       (or (get-in state [:subnet-policies norm])
           (get-in state [:subnet-policies sub-id])
           (get-in state [:governance :subnet-policies norm])
@@ -757,7 +758,7 @@
   "Returns true iff `sub-id` has `:confidentiality/mode :encrypted-members` in `[:subnet-policies]`."
   [state sub-id]
   (let [pol (resolve-subnet-policy-map state sub-id)
-        mode (when (map? pol) (or (:confidentiality/mode pol) (:confidentiality-mode pol)))]
+        mode (when (map? pol) (schema/kget pol :confidentiality/mode :confidentiality-mode))]
     (= :encrypted-members (if (string? mode) (keyword mode) mode))))
 
 (defn subnet-reject-cleartext?
@@ -767,8 +768,7 @@
   (let [pol (resolve-subnet-policy-map state sub-id)]
     (boolean
      (and (subnet-encrypted-members? state sub-id)
-          (true? (or (:confidentiality/reject-cleartext? pol)
-                     (:reject-cleartext? pol)))))))
+          (true? (schema/kget pol :confidentiality/reject-cleartext? :reject-cleartext?))))))
 
 (defn resolve-outbound-broadcast-epoch-key
   "Pure lookup of the active unsealed epoch master key for `sub-id` from `[:keybox-keyring :subnets]`.
@@ -780,8 +780,8 @@
      or policy-encrypted but its active epoch key is missing or not yet hydrated after cold-start/restart
      (callers MUST fail closed without cleartext fallback)."
   [state sub-id]
-  (when-let [norm-sub (when (and (string? sub-id) (not (str/blank? sub-id)))
-                        (str/lower-case (str/trim sub-id)))]
+  (when-let [norm-sub (when (schema/non-blank-str? sub-id)
+                        (schema/lower-trim sub-id))]
     (let [sub-st (get-in state [:keybox-keyring :subnets norm-sub])]
       (if (map? sub-st)
         (let [cur-ep (:current-key-epoch sub-st)
@@ -801,13 +801,12 @@
               known-ep (when (map? known) (common/parse-long-safe (:key-epoch known) 0))
               pol (resolve-subnet-policy-map state norm-sub)
               pol-min (when (map? pol)
-                        (common/parse-long-safe (or (:confidentiality/min-key-epoch pol)
-                                                    (:min-key-epoch pol))
+                        (common/parse-long-safe (schema/kget pol :confidentiality/min-key-epoch :min-key-epoch)
                                                 0))
               enc-pol? (subnet-encrypted-members? state norm-sub)]
           (when (or (and (integer? known-ep) (pos? (long known-ep)))
                     enc-pol?)
-            (let [eff-ep (max (long (or known-ep 0)) (long (or pol-min 0)))]
+            (let [eff-ep (max (schema/long0 known-ep) (schema/long0 pol-min))]
               {:status :missing-key
                :key-epoch (when (pos? eff-ep) eff-ep)})))))))
 
@@ -833,7 +832,7 @@
                                  (keep (fn [s] (when (and (string? s) (subnet-encrypted-members? state s)) s))
                                        (conj (set (or (:subscribed-subnets state) #{})) (:subnet-id state))))
                          (filter #(and (string? %) (not (str/blank? %))))
-                         (map #(str/lower-case (str/trim %)))
+                         (map #(schema/lower-trim %))
                          distinct
                          sort)
          kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))]
@@ -843,8 +842,7 @@
               pol (resolve-subnet-policy-map state sub-key)
               known-ep (long (or (common/parse-long-safe (:key-epoch known) 0) 0))
               known-min (long (or (common/parse-long-safe (:min-key-epoch known) 1) 1))
-              pol-min (long (or (common/parse-long-safe (or (:confidentiality/min-key-epoch pol)
-                                                            (:min-key-epoch pol)) 1) 1))
+              pol-min (long (or (common/parse-long-safe (schema/kget pol :confidentiality/min-key-epoch :min-key-epoch) 1) 1))
               pending-eps (keep (fn [m]
                                   (when (map? m)
                                     (common/parse-long-safe (or (:key-epoch m)
@@ -862,7 +860,7 @@
               min-ep (max 1 known-min pol-min)
               cur-key (resolve-outbound-broadcast-epoch-key state sub-key)
               already-ready? (and (= :ready (:status cur-key))
-                                  (>= (long (or (:key-epoch cur-key) 0)) target-ep))]
+                                  (>= (schema/long0 (:key-epoch cur-key)) target-ep))]
           (if already-ready?
             {:state state :effects effects}
             (if (true? bypass-rate-limit?)
@@ -876,8 +874,8 @@
               (let [kr (or (:keybox-keyring state) kr0)
                     [_ admit-res _] (admit/admit :keybox-fetch kr {:subnet-id sub-key :key-epoch target-ep :outer-verified? true :now-ms eff-now} {:stages sb/keybox-fetch-stages})
                     next-kr (:state admit-res)
-                    prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
-                    next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                    prev-rl (schema/long0 (get-in kr [:diagnostics :keybox-fetch-rate-limited]))
+                    next-rl (schema/long0 (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]))
                     rl-delta (max 0 (- next-rl prev-rl))
                     st' (-> state
                             (assoc :keybox-keyring next-kr)
@@ -913,7 +911,7 @@
      (if (or (nil? text) (str/blank? text))
        (common/hub-ok state {"ok" false "error" "empty-payload" "mesh_submitted" false "p2p" false "peers_targeted" 0})
        (let [sub-id (str (or (some cmd-map ["subnet_id" "subnet-id" :subnet-id]) (:subnet-id state) "global"))
-             epoch (long (or (:epoch state) 0))
+             epoch (schema/long0 (:epoch state))
              dac-ctx {:expected-agent-pubkey (:pubkey state) :current-epoch epoch
                       :revocation-ids (grant/revocation-ids-for state :grants) :required-scope "broadcast"}
              explicit-dac (some cmd-map ["dac" :dac])
@@ -924,7 +922,7 @@
              raw-burn (some cmd-map ["burn" :burn])
              parsed-burn (when (some? raw-burn) (common/parse-long-safe raw-burn :invalid))
              principal-id (or (:principal-id state) (:principal-id opts))
-             rotated? (and (string? principal-id) (str/starts-with? (str/lower-case (str/trim principal-id)) "echp1"))
+             rotated? (and (string? principal-id) (str/starts-with? (schema/lower-trim principal-id) "echp1"))
              dsa-pk (or (when opts (some opts [:mldsa65-pk :mldsa65-pk-hex])) (some cmd-map [:mldsa65-pk :mldsa65-pk-hex]))
              dsa-sk (or (common/has-mldsa-signer? opts) (when opts (some opts [:mldsa65-sk :mldsa65-crypto-mode])) (some cmd-map [:mldsa65-sk :mldsa65-crypto-mode]))
              has-dsa? (boolean (and (some? dsa-pk) (not (str/blank? (str dsa-pk))) (some? dsa-sk)))
@@ -961,8 +959,8 @@
                                 [(errors/diagnose-effect err)]))
                (let [st-after-burn (:state burn-chk)
                      sender (common/normalize-pubkey-hex (:pubkey state))
-                     next-seq (inc (long (or (:broadcast-seq state) 0)))
-                     now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))
+                     next-seq (inc (schema/long0 (:broadcast-seq state)))
+                     now-ms (long (or (common/parse-long-safe (schema/kget cmd-map "now_ms" :now-ms) nil) 0))
                      force-cleartext? (true? (or (get cmd-map "cleartext") (:cleartext? cmd-map) (:cleartext? opts)))
                      reject-clear? (subnet-reject-cleartext? state sub-id)
                      active-key (when-not force-cleartext?
@@ -980,7 +978,7 @@
                                                     ep-k (assoc :encrypted true :key-epoch ep-k)
                                                     suite-id (assoc :suite-id suite-id))
                                           intent (cond-> {:kind :broadcast :msg-id msg-id :subnet-id sub-id
-                                                          :seq next-seq :prev-broadcast-seq (long (or (:broadcast-seq state) 0))
+                                                          :seq next-seq :prev-broadcast-seq (schema/long0 (:broadcast-seq state))
                                                           :dedup-key dedup-key
                                                           :dedup-was-present? (contains? (or (:broadcast-seen st-after-burn) #{}) dedup-key)
                                                           :burn burn-amt :zero-burn? (zero? burn-amt) :ts-ms now-ms}
@@ -1015,7 +1013,7 @@
                      ;; or :reject-cleartext? true subnet with missing/unhydrated epoch key MUST
                      ;; fail closed (never downgrade to cleartext and never deduct burn) AND emit
                      ;; a rate-limited :http/fetch-keybox-bundle effect so hydration starts immediately.
-                   (let [norm-sub (str/lower-case (str/trim sub-id))
+                   (let [norm-sub (schema/lower-trim sub-id)
                          known-map (get-in state [:keybox-known-epochs norm-sub])
                          known-ep (or (:key-epoch active-key)
                                       (when (map? known-map) (:key-epoch known-map)))
@@ -1024,8 +1022,8 @@
                          kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
                          [_ admit-res _] (admit/admit :keybox-fetch kr0 {:subnet-id norm-sub :key-epoch target-ep :outer-verified? true :now-ms now-ms} {:stages sb/keybox-fetch-stages})
                          next-kr (:state admit-res)
-                         prev-rl (long (or (get-in kr0 [:diagnostics :keybox-fetch-rate-limited]) 0))
-                         next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                         prev-rl (schema/long0 (get-in kr0 [:diagnostics :keybox-fetch-rate-limited]))
+                         next-rl (schema/long0 (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]))
                          rl-delta (max 0 (- next-rl prev-rl))
                          diag {:fx/type :fx/diagnose
                                :reason :encrypted-broadcast-missing-key
@@ -1108,7 +1106,7 @@
                                            :sender sender :seq next-seq :msg-id msg-id :text text :epoch epoch}
                                     dac (assoc :dac dac))
                                   :defer-crypto sender
-                                  (broadcast-payload sub-id (common/normalize-pubkey-hex sender) (long next-seq) msg-id text (long (or epoch 0)) dac-id)
+                                  (broadcast-payload sub-id (common/normalize-pubkey-hex sender) (long next-seq) msg-id text (schema/long0 epoch) dac-id)
                                   :signature "bitecho-broadcast-v1")]
                      (finish-bcast (common/build-gossip-envelope sender :defer-crypto payload burn-amt outer-sub) msg-id nil))))))))))))
 
@@ -1179,13 +1177,13 @@
               [(common/bump-diag state :p2p-signaling-rejected)
                [(common/stdout-fx {"event" "p2p-signaling-rejected"
                                    "type" (name (or (:type msg) :unknown))
-                                   "session_id" (str (or sid ""))})]])]
+                                   "session_id" (str sid)})]])]
     (if (and recip (not= recip my-pk))
       {:early [state []]}
       (let [session (get-in state [:sessions sid])
-            signal-seq (long (or (:signal-seq msg) 0))
-            last-seq (max (long (or (get-in session [:p2p seq-k]) 0))
-                          (long (or (get-in session [:p2p-meta seq-k]) 0)))]
+            signal-seq (schema/long0 (:signal-seq msg))
+            last-seq (max (schema/long0 (get-in session [:p2p seq-k]))
+                          (schema/long0 (get-in session [:p2p-meta seq-k])))]
         (cond
           (and (pos? signal-seq) (<= signal-seq last-seq))
           {:early [(common/bump-diag state :p2p-signal-deduped) []]}
@@ -1201,10 +1199,10 @@
           :else
           (let [transport (str (or (:transport msg) "udp"))
                 candidates (mapv str (or (:candidates msg) []))
-                ice-ufrag (str (or (:ice-ufrag msg) ""))
-                ice-pwd (str (or (:ice-pwd msg) ""))
-                fp (str (or (:fingerprint msg) ""))
-                epoch (long (or (:epoch msg) 0))
+                ice-ufrag (str (:ice-ufrag msg))
+                ice-pwd (str (:ice-pwd msg))
+                fp (str (:fingerprint msg))
+                epoch (schema/long0 (:epoch msg))
                 sig-str (canonical-p2p-signal-str kind sid (:sender msg) (:recipient msg) transport candidates ice-ufrag ice-pwd fp epoch signal-seq)]
             (if-not (:ok? (principal/verify (:sender msg) (fressian/utf8->bytes sig-str) (:signature msg)))
               {:early (rej)}
@@ -1235,7 +1233,7 @@
              (if auto-answer?
                (let [_now-ms (long (or (:now-ms msg) (:epoch state 0)))
                      answer-seq (inc (max (long (or (get-in session [:p2p-meta :local-signal-seq]) (get-in session [:p2p :local-signal-seq]) 0))
-                                          (long (or (:signal-seq msg) 0))))
+                                          (schema/long0 (:signal-seq msg))))
                      tr (str (or (get-in session [:p2p :local-transport]) (get-in session [:p2p-meta :preferred-transport]) transport "udp"))
                      all-relay-cands (vec (distinct (filter shared-http-relay-candidate?
                                                             (concat candidates
@@ -1289,7 +1287,7 @@
                                        :connected? (boolean already-connected?) :role :responder
                                        :local-transport tr :local-candidates cands :local-ice-ufrag ice-u
                                        :local-ice-pwd ice-p :local-fingerprint local-fp
-                                       :local-signal-seq answer-seq :updated-epoch (long (or (:epoch state) 0))})
+                                       :local-signal-seq answer-seq :updated-epoch (schema/long0 (:epoch state))})
                      p2p-meta (merge (get session :p2p-meta {}) rp {:local-signal-seq answer-seq})
                      local-cands-set (set (concat (get-in session [:p2p :local-candidates])
                                                   (get-in session [:p2p-meta :local-candidates])
@@ -1314,7 +1312,7 @@
                  [new-state [(common/stdout-fx evt)]])))))
      (catch #?(:clj Exception :cljs :default) _
        [(common/bump-diag state :p2p-signaling-rejected)
-        [(common/stdout-fx {"event" "p2p-signaling-rejected" "type" (name (or (:type msg) :unknown)) "session_id" (str (or (:session-id msg) ""))})]]))))
+        [(common/stdout-fx {"event" "p2p-signaling-rejected" "type" (name (or (:type msg) :unknown)) "session_id" (str (:session-id msg))})]]))))
 
 (defn handle-wire-p2p-answer
   "Handles an incoming `:p2p-answer` wire signaling envelope."
@@ -1344,7 +1342,7 @@
             (cond
               (and (not force-redial?) already-open?)
               [(put-p2p state {:phase :open :connected? true :force-redial? false :zero-burn? true
-                               :updated-epoch (long (or (:epoch state) 0))} :p2p-signal-deduped) []]
+                               :updated-epoch (schema/long0 (:epoch state))} :p2p-signal-deduped) []]
 
               (seq dialable)
               [(cond-> (put-p2p state {:phase :connecting :connected? false :force-redial? false :zero-burn? false})
@@ -1358,7 +1356,7 @@
 
               already-open?
               [(put-p2p state {:phase :open :connected? true :force-redial? false :zero-burn? true
-                               :updated-epoch (long (or (:epoch state) 0))}
+                               :updated-epoch (schema/long0 (:epoch state))}
                         :p2p-answer-preserved-open :p2p-signal-deduped) []]
 
               (seq (get-in session [:p2p :local-candidates]))
@@ -1373,7 +1371,7 @@
                 (common/stdout-fx {"event" "p2p-disconnected" "session_id" sid "peer" norm-sender "reason" "p2p-dial-failed"})]]))))
     (catch #?(:clj Exception :cljs :default) _
       [(common/bump-diag state :p2p-signaling-rejected)
-       [(common/stdout-fx {"event" "p2p-signaling-rejected" "type" (name (or (:type msg) :unknown)) "session_id" (str (or (:session-id msg) ""))})]])))
+       [(common/stdout-fx {"event" "p2p-signaling-rejected" "type" (name (or (:type msg) :unknown)) "session_id" (str (:session-id msg))})]])))
 
 (defn sender-has-open-session?
   "Returns true iff `norm-sender` matches the `:peer` of an open session in `state`."
@@ -1433,7 +1431,7 @@
                            (let [norm-sender (common/normalize-pubkey-hex (:sender m))
                                  norm-target (common/normalize-pubkey-hex (:target-pubkey m))
                                  sub-id (str (or (:subnet-id m) (:subnet-id state) "global"))
-                                 sid (str (or (:session-id m) ""))]
+                                 sid (str (:session-id m))]
                              (true? (:ok? (principal/verify-dual-wire
                                            norm-sender (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
                                            "bitecho-p2p-hub-relay-v1"
@@ -1454,10 +1452,10 @@
              :verify-sig-fn verify-sig-fn})
            state' (assoc state :defense st-def)]
        (if (not= :allow (:action decision))
-         (let [reason-kw (or (:reason decision) (:violation decision))
+         (let [reason-kw (schema/kget decision :reason :violation)
                diag-evt (cond-> {"event" "p2p-signaling-rejected"
                                  "type" (name (or (:type msg) :p2p-hub-relay))
-                                 "session_id" (str (or (:session-id msg) ""))
+                                 "session_id" (str (:session-id msg))
                                  "defense_action" (name (:action decision))}
                           reason-kw (assoc "defense_reason" (name reason-kw)))]
            [(-> state'
@@ -1474,7 +1472,7 @@
                                      raw-sub
                                      [(:state raw-sub) (vec (or (:effects raw-sub) []))])]
                [sub-st (conj (vec sub-fx) (common/defense-fx decision effs))])
-             (let [cur-hop (long (or (:hop-count msg) 0))
+             (let [cur-hop (schema/long0 (:hop-count msg))
                    max-hops (defense/effective-max-relay-hops (:policy st-def))]
                (if (>= cur-hop max-hops)
                  (let [[st-hop dec-hop effs-hop]
@@ -1493,7 +1491,7 @@
                                  :max-relay-hops max-hops}
                        diag-evt {"event" "p2p-signaling-rejected"
                                  "type" (name (or (:type msg) :p2p-hub-relay))
-                                 "session_id" (str (or (:session-id msg) ""))
+                                 "session_id" (str (:session-id msg))
                                  "defense_action" (name (if (= :allow (:action dec-hop)) :drop (:action dec-hop)))
                                  "defense_reason" "relay-loop-or-ttl"}
                        hop-dec (assoc dec-hop
@@ -1517,7 +1515,7 @@
      (catch #?(:clj Exception :cljs :default) _
        (let [diag-evt {"event" "p2p-signaling-rejected"
                        "type" (name (or (:type msg) :p2p-hub-relay))
-                       "session_id" (str (or (:session-id msg) ""))}]
+                       "session_id" (str (:session-id msg))}]
          [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])))))
 
 (defn build-p2p-link-bind-envelope
@@ -1538,7 +1536,7 @@
    Wave 20B Northstar S2 single-source trust consolidation)."
   [msg]
   (when (and (map? msg)
-             (= :p2p-link-bind (or (:type msg) (:bitecho/type msg)))
+             (= :p2p-link-bind (schema/kget msg :type :bitecho/type))
              (string? (:sender msg))
              (common/valid-pubkey-hex? (:sender msg))
              (string? (:session-id msg))
@@ -1589,7 +1587,7 @@
                                                      crypto-mode (:retransmit-fn opts-map))]
          [st-p2p (conj (vec fx-p2p) (common/defense-fx dec-def effs-def))])
        (let [diag-evt {"event" "diagnostic" "reason" "p2p-link-bind-rejected"
-                       "session_id" (str (or sid "")) "defense_action" (name (:action dec-def))}]
+                       "session_id" (str sid) "defense_action" (name (:action dec-def))}]
          [(-> state'
               (common/bump-diag :p2p-link-bind-rejected)
               (common/bump-diag :p2p-signaling-rejected)
@@ -1604,13 +1602,13 @@
   ([state msg crypto-mode]
    (try
      (let [raw-sender (or (:sender msg) (:from msg) (get msg "sender") (get msg "from"))
-           raw-seq (or (:seq msg) (get msg "seq"))
+           raw-seq (schema/kget msg :seq "seq")
            parsed-seq (when raw-seq (common/parse-long-safe raw-seq nil))
            raw-msg-id (or (:msg-id msg) (:msg_id msg) (get msg "msg-id") (get msg "msg_id"))
            raw-text (or (:text msg) (get msg "text") (:message msg) (get msg "message"))
            raw-sig (or (:signature msg) (:sig msg) (get msg "signature") (get msg "sig"))
            raw-sub (or (:subnet-id msg) (:subnet_id msg) (get msg "subnet-id") (get msg "subnet_id"))
-           raw-epoch (or (:epoch msg) (get msg "epoch"))]
+           raw-epoch (schema/kget msg :epoch "epoch")]
        (if-not (and (string? raw-sender) (common/valid-pubkey-hex? raw-sender)
                     (integer? parsed-seq) (pos? (long parsed-seq))
                     (string? raw-msg-id) (not (str/blank? raw-msg-id))
@@ -1618,7 +1616,7 @@
                     (string? raw-sig) (not (str/blank? raw-sig)))
          (let [evt {"event" "broadcast-rejected"
                     "reason" "broadcast-malformed"
-                    "local_epoch" (long (or (:epoch state) 0))}]
+                    "local_epoch" (schema/long0 (:epoch state))}]
            [(-> state
                 (common/bump-diag :broadcast-malformed)
                 (common/bump-diag :broadcast-rejected)
@@ -1630,7 +1628,7 @@
                text raw-text
                sub-id (str (or raw-sub (:subnet-id state) "global"))
                epoch (long (or (when raw-epoch (common/parse-long-safe raw-epoch nil)) (:epoch state) 0))
-               wire-dac (or (:dac msg) (get msg "dac"))
+               wire-dac (schema/kget msg :dac "dac")
                dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
                expected-msg-id (compute-broadcast-msg-id sub-id norm-sender seq-num text)
                sig-str (canonical-broadcast-str sub-id norm-sender seq-num msg-id text epoch dac-id)
@@ -1664,7 +1662,7 @@
                         "from" norm-sender
                         "seq" seq-num
                         "msg_id" msg-id
-                        "local_epoch" (long (or (:epoch state) 0))}]
+                        "local_epoch" (schema/long0 (:epoch state))}]
                [(-> state
                     (common/bump-diag :broadcast-sig-invalid)
                     (common/bump-diag :broadcast-rejected)
@@ -1678,7 +1676,7 @@
                         "from" norm-sender
                         "seq" seq-num
                         "msg_id" msg-id
-                        "local_epoch" (long (or (:epoch state) 0))}]
+                        "local_epoch" (schema/long0 (:epoch state))}]
                [(-> state
                     (common/bump-diag :broadcast-dac-missing)
                     (common/bump-diag :broadcast-rejected)
@@ -1696,7 +1694,7 @@
                                 "from" norm-sender
                                 "seq" seq-num
                                 "msg_id" msg-id
-                                "local_epoch" (long (or (:epoch state) 0))
+                                "local_epoch" (schema/long0 (:epoch state))
                                 "dac_error" dac-err}
                          dac-id (assoc "dac_id" (str dac-id))
                          dac-anchor (assoc "anchor_pubkey" (str dac-anchor)))]
@@ -1767,8 +1765,8 @@
 
 (defn- encrypted-broadcast-pending-key
   [msg]
-  [(common/normalize-pubkey-hex (or (:sender msg) (get msg "sender")))
-   (common/parse-long-safe (or (:seq msg) (get msg "seq")) 0)
+  [(common/normalize-pubkey-hex (schema/kget msg :sender "sender"))
+   (common/parse-long-safe (schema/kget msg :seq "seq") 0)
    (str (or (:ct msg) (get msg "ct") ""))])
 
 (defn- append-bounded-pending-encrypted
@@ -1799,7 +1797,7 @@
            raw-sub (or (:subnet-id msg) (:subnet_id msg) (get msg "subnet-id") (get msg "subnet_id")
                        (:subnet-id state) "global")
            eff-sub (str raw-sub)
-           sub-key (str/lower-case (str/trim eff-sub))
+           sub-key (schema/lower-trim eff-sub)
            min-k-ep (or (get-in kr [:subnets sub-key :min-key-epoch])
                         (get-in kr [:subnets eff-sub :min-key-epoch]))
            open-opts (cond-> {:key-resolver (fn [sid ep]
@@ -1816,13 +1814,13 @@
                text (str (:text inner))
                msg-id (str (or (:msg-id inner)
                                (compute-broadcast-msg-id eff-sub norm-sender seq-num text)))
-               epoch (long (or (common/parse-long-safe (or (:epoch msg) (get msg "epoch")) nil)
+               epoch (long (or (common/parse-long-safe (schema/kget msg :epoch "epoch") nil)
                                (:inner-epoch inner)
                                (:epoch state)
                                0))
                key-ep (long (or (common/parse-long-safe (or (:key-epoch msg) (get msg "key-epoch") (get msg "key_epoch")) 1) 1))
                suite-id (or (:suite-id msg) (get msg "suite-id") (get msg "suite_id") sb/mti-cipher-suite)
-               wire-dac (or (:dac msg) (get msg "dac"))
+               wire-dac (schema/kget msg :dac "dac")
                dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))
@@ -1850,7 +1848,7 @@
                         "from" norm-sender
                         "seq" seq-num
                         "msg_id" msg-id
-                        "local_epoch" (long (or (:epoch state) 0))}]
+                        "local_epoch" (schema/long0 (:epoch state))}]
                (common/hub-ok (-> state
                                   (common/bump-diag :broadcast-dac-missing)
                                   (common/bump-diag :broadcast-rejected)
@@ -1869,7 +1867,7 @@
                                 "from" norm-sender
                                 "seq" seq-num
                                 "msg_id" msg-id
-                                "local_epoch" (long (or (:epoch state) 0))
+                                "local_epoch" (schema/long0 (:epoch state))
                                 "dac_error" dac-err}
                          dac-id (assoc "dac_id" (str dac-id))
                          dac-anchor (assoc "anchor_pubkey" (str dac-anchor)))]
@@ -1937,8 +1935,8 @@
                    admit-res (when-not skip-fetch?
                                (second (admit/admit :keybox-fetch kr {:subnet-id eff-sub :key-epoch key-ep :outer-verified? true :now-ms now-ms} {:stages sb/keybox-fetch-stages})))
                    next-kr (if skip-fetch? kr (:state admit-res))
-                   prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
-                   next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                   prev-rl (schema/long0 (get-in kr [:diagnostics :keybox-fetch-rate-limited]))
+                   next-rl (schema/long0 (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]))
                    rl-delta (max 0 (- next-rl prev-rl))
                    fetch-effs (if (and (not skip-fetch?) (:admitted? admit-res))
                                 [{:fx/type :fx/http :op :request :pool :control :action :fetch-keybox-bundle
@@ -1955,8 +1953,8 @@
                                   (assoc :keybox-keyring next-kr)
                                   (update-in [:keybox-known-epochs sub-key]
                                              (fn [prev]
-                                               {:key-epoch (max (long (or (:key-epoch prev) 0)) key-ep)
-                                                :min-key-epoch (max (long (or (:min-key-epoch prev) 1))
+                                               {:key-epoch (max (schema/long0 (:key-epoch prev)) key-ep)
+                                                :min-key-epoch (max (schema/long0 (:min-key-epoch prev) 1)
                                                                     (long (or min-k-ep 1)))}))
                                   (common/bump-diag :encrypted-broadcast-decrypt-failed)
                                   (cond-> (pos? rl-delta)
@@ -1976,7 +1974,7 @@
                    evt {"event" "broadcast-rejected"
                         "reason" (name err-kw)
                         "subnet_id" eff-sub
-                        "local_epoch" (long (or (:epoch state) 0))}
+                        "local_epoch" (schema/long0 (:epoch state))}
                    next-state (-> state
                                   (common/bump-diag diag-kw)
                                   (cond-> (not= err-kw diag-kw)
@@ -2004,7 +2002,7 @@
    or `{}` when no stewards are configured (so `sb/verify-epoch-keybox-bundle` fails closed)."
   [state eff-sub]
   (let [norm-list (fn [xs] (into [] (keep #(when (some? %) (not-empty (str/trim (str %))))) xs))
-        sub-key (when (string? eff-sub) (str/lower-case (str/trim eff-sub)))
+        sub-key (when (string? eff-sub) (schema/lower-trim eff-sub))
         boot (or (:bootstrap state) {})
         boot-stewards (norm-list (some boot [:stewards "stewards"]))
         ms-desc (or (get-in boot [:principal-proof :multisig-descriptor])
@@ -2033,7 +2031,7 @@
                           (record-suppression :keybox-bundle-fetch-failed))
                       {"ok" false "error" err-kw}))
      (let [eff-sub (str (or (:subnet-id eff) (:subnet-id outcome) (:subnet-id state) ""))
-           sub-key (str/lower-case (str/trim eff-sub))
+           sub-key (schema/lower-trim eff-sub)
            eff-key-ep (common/parse-long-safe (or (:key-epoch eff) (:key-epoch outcome)) nil)
            kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
            raw-mkeys (or (:member-keys outcome)
@@ -2075,7 +2073,7 @@
                             (record-suppression :keybox-bundle-verify-failed))
                         (cond-> {"ok" false "error" (or (:error apply-res) :keybox-bundle-verify-failed)}
                           (:diagnose apply-res) (assoc "diagnose" (:diagnose apply-res))))
-         (let [purged (long (or (:purged-count apply-res) 0))
+         (let [purged (schema/long0 (:purged-count apply-res))
                next-kr (:state apply-res)
                sub-kr (get-in next-kr [:subnets sub-key])
                committed-ep (long (or (common/parse-long-safe (or (:current-key-epoch sub-kr) eff-key-ep) 1) 1))
@@ -2134,7 +2132,7 @@
    `[state fx]` messaging/E2EE-broadcast/P2P-signaling reducers with exact diagnostic conservation."
   [slice event]
   (let [st0 (if (map? slice) slice {})
-        raw-op (or (:action event) (:op event))
+        raw-op (schema/kget event :action :op)
         op (if (and (keyword? raw-op) (nil? (namespace raw-op)))
              (keyword "hub.msg" (name raw-op))
              raw-op)

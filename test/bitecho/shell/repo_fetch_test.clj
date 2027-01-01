@@ -101,10 +101,10 @@
                             :unpack-dir (str unpack-dir)
                             :trusted-owners trusted
                             :quorum-threshold 2})]
-              (is (true? (:ok? fetched)))
-              (is (= c2-sha (:head-sha fetched)))
-              (is (= 2 (:chain-length fetched)))
-              (is (true? (:glep74-verified? fetched)))
+              (is (and (true? (:ok? fetched))
+                       (= c2-sha (:head-sha fetched))
+                       (= 2 (:chain-length fetched))
+                       (true? (:glep74-verified? fetched))))
 
               ;; Clone from hydrated bare mirror and confirm identical commit & tree to tarball
               (let [clone-res (sh/sh "git" "clone" "--quiet" (:mirror-dir fetched) (str checkout-dir))]
@@ -209,14 +209,14 @@
           (.mkdirs hard-dir)
           (.mkdirs (io/file good-dir "sub"))
           (spit (io/file sym-dir "good.txt") "ok\n")
-          (is (zero? (:exit (sh/sh "ln" "-s" "/etc/passwd" (str (io/file sym-dir "escape"))))))
-          (is (zero? (:exit (sh/sh "tar" "-czf" (str sym-tgz) "-C" (str sym-dir) "good.txt" "escape"))))
-          (is (false? (#'repo-fetch/safe-tar-paths? sym-tgz)))
+          (is (and (zero? (:exit (sh/sh "ln" "-s" "/etc/passwd" (str (io/file sym-dir "escape")))))
+                   (zero? (:exit (sh/sh "tar" "-czf" (str sym-tgz) "-C" (str sym-dir) "good.txt" "escape")))
+                   (false? (#'repo-fetch/safe-tar-paths? sym-tgz))))
 
           (spit (io/file hard-dir "real.txt") "ok\n")
-          (is (zero? (:exit (sh/sh "ln" (str (io/file hard-dir "real.txt")) (str (io/file hard-dir "hardlink.txt"))))))
-          (is (zero? (:exit (sh/sh "tar" "-czf" (str hard-tgz) "-C" (str hard-dir) "real.txt" "hardlink.txt"))))
-          (is (false? (#'repo-fetch/safe-tar-paths? hard-tgz)))
+          (is (and (zero? (:exit (sh/sh "ln" (str (io/file hard-dir "real.txt")) (str (io/file hard-dir "hardlink.txt")))))
+                   (zero? (:exit (sh/sh "tar" "-czf" (str hard-tgz) "-C" (str hard-dir) "real.txt" "hardlink.txt")))
+                   (false? (#'repo-fetch/safe-tar-paths? hard-tgz))))
 
           (spit (io/file good-dir "sub/file.txt") "clean\n")
           (is (zero? (:exit (sh/sh "tar" "-czf" (str good-tgz) "-C" (str good-dir) "."))))
@@ -287,9 +287,9 @@
                             :unpack-dir (str unpack-dir)
                             :trusted-owners trusted
                             :quorum-threshold 1})]
-            (is (false? (:ok? bad-fetch)))
-            (is (true? (.exists (io/file cache-dir "SENTINEL"))))
-            (is (= c1-sha (run-git! cache-dir "rev-parse" "HEAD")))
+            (is (and (false? (:ok? bad-fetch))
+                     (true? (.exists (io/file cache-dir "SENTINEL")))
+                     (= c1-sha (run-git! cache-dir "rev-parse" "HEAD"))))
             (is (= "BIP-043 root commit\n" (slurp (io/file unpack-dir "README.md"))))))
         (finally
           (delete-tree! tmp)))))

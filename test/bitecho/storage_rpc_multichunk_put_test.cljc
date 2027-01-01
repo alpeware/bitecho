@@ -122,9 +122,9 @@
                                     (= (:manifest-cid built) (:manifest-cid parsed))
                                     (= total-sha (get-in parsed [:manifest "total_sha256"]))))))]
       (is (:pass? res) (pr-str res)))
-    (is (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "{:actor :axiom :entries []}"))))
-    (is (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "{\"hello\":\"world\"}"))))
-    (is (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "plain text"))))
+    (is (and (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "{:actor :axiom :entries []}")))
+             (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "{\"hello\":\"world\"}")))
+             (nil? (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes "plain text")))))
     (is (nil? (chunk-const/try-parse-chunk-manifest-bytes (make-bytes 16 9))))))
 
 ;; =============================================================================
@@ -209,10 +209,10 @@
        (assoc id :relay-url "https://ns1.bitecho.org" :relay-only? true :wire-available? false)
        {:send-http-rpc! (:send-http-rpc! store)}
        #(reset! out %))
-      (is (true? (:ok? @out)))
-      (is (not (:chunked? @out)))
-      (is (= [:blob-put-chunk :pointer-put] @(:ops store)))
-      (is (= [rpc/max-blob-chunk-bytes] @(:chunk-sizes store)))
+      (is (and (true? (:ok? @out))
+               (not (:chunked? @out))
+               (= [:blob-put-chunk :pointer-put] @(:ops store))
+               (= [rpc/max-blob-chunk-bytes] @(:chunk-sizes store))))
       (is (= cid (get-in @(:pointers store) [["bitecho.org/dev" "plans/small.edn"] :pointer/target]))))))
 
 (deftest storage-rpc-multichunk-put-and-reassembly-test
@@ -241,9 +241,9 @@
          {:send-http-rpc! (:send-http-rpc! store)}
          #(reset! put-out %))
         (is (true? (:ok? @put-out)) (pr-str @put-out))
-        (is (true? (:chunked? @put-out)))
-        (is (= orig-cid (:total-sha256 @put-out)))
-        (is (= size-bytes (:total-bytes @put-out)))
+        (is (and (true? (:chunked? @put-out))
+                 (= orig-cid (:total-sha256 @put-out))
+                 (= size-bytes (:total-bytes @put-out))))
         ;; Every chunk + manifest uploaded via :blob-put-chunk is <= 192 KiB
         (is (every? #(<= % rpc/max-blob-chunk-bytes) @(:chunk-sizes store)))
         ;; Exact op sequence: N chunks + 1 manifest + 1 pointer-put
@@ -319,13 +319,13 @@
                               (cb {:ok? true
                                    :rpc-res (rpc/make-rpc-res (:req-id req) true {:stored true} nil)}))))}
        #(reset! out %))
-      (is (false? (:ok? @out)))
-      (is (= :blob-put-chunk (:stage @out)))
-      (is (= 1 (:chunk-index @out)))
+      (is (and (false? (:ok? @out))
+               (= :blob-put-chunk (:stage @out))
+               (= 1 (:chunk-index @out))))
       ;; Only chunk 0 and chunk 1 were attempted; NEVER manifest or pointer-put
-      (is (= [:blob-put-chunk :blob-put-chunk] @ops))
-      (is (not (some #{:pointer-put} @ops)))
-      (is (= 1 (get-in @state-atom [:diagnostics :chunk-upload-failed])))
+      (is (and (= [:blob-put-chunk :blob-put-chunk] @ops)
+               (not (some #{:pointer-put} @ops))
+               (= 1 (get-in @state-atom [:diagnostics :chunk-upload-failed]))))
       (is (some #(= :chunk-upload-failed (:reason %)) @diags)))))
 
 ;; =============================================================================
@@ -377,10 +377,10 @@
             resp (hub-common/fx-reply get-res)]
         (is (true? (:ok? committed)))
         (is (true? (get resp "ok")) (pr-str resp))
-        (is (true? (get resp "chunked")))
-        (is (= orig-cid (get resp "cid")))
-        (is (= (:cid @rpc-out) (get resp "manifest_blob_cid")))
-        (is (= (byte-len raw) (get resp "size_bytes")))
+        (is (and (true? (get resp "chunked"))
+                 (= orig-cid (get resp "cid"))
+                 (= (:cid @rpc-out) (get resp "manifest_blob_cid"))
+                 (= (byte-len raw) (get resp "size_bytes"))))
         (let [written (atom nil)
               wres (cli/maybe-write-artifact-out-file!
                     "artifact-get"

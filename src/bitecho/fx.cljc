@@ -55,7 +55,7 @@
   ([state k delta extra-fields]
    (assoc state :diagnostics
           (cond-> (or (:diagnostics state) {})
-            (some? k) (update k #(+ (long (or % 0)) (long delta)))
+            (some? k) (update k #(+ (schema/long0 %) (long delta)))
             (map? extra-fields) (merge extra-fields)))))
 
 (defn partition-effects

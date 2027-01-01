@@ -196,16 +196,16 @@
                                                            :last-sample-ms t-now}]})
           idx-pub (obs/prepare-telemetry-index-publication [d2 d1] {:now-ms t-now :subnet "bitecho.org/infra"})
           sla-pub (obs/prepare-sla-publication [d1 d2] {:window-ms day-ms :now-ms t-now})]
-      (is (= "telemetry/index.edn" (:path idx-pub)))
-      (is (= "bitecho.org/infra" (:subnet idx-pub)))
-      (is (<= (:byte-size idx-pub) obs/default-network-digest-max-bytes))
-      (is (= ["node1" "ns1"] (mapv :node-id (get-in idx-pub [:index :nodes]))))
-      (is (= "telemetry/node1/digest.edn" (:digest-path (first (get-in idx-pub [:index :nodes])))))
+      (is (and (= "telemetry/index.edn" (:path idx-pub))
+               (= "bitecho.org/infra" (:subnet idx-pub))
+               (<= (:byte-size idx-pub) obs/default-network-digest-max-bytes)
+               (= ["node1" "ns1"] (mapv :node-id (get-in idx-pub [:index :nodes])))
+               (= "telemetry/node1/digest.edn" (:digest-path (first (get-in idx-pub [:index :nodes]))))))
       ;; sla/latest.edn keeps backwards-compatible keys AND adds :windows {:24h :7d :30d}
-      (is (= "sla/latest.edn" (:path sla-pub)))
-      (is (map? (get-in sla-pub [:sla :windows :24h])))
-      (is (map? (get-in sla-pub [:sla :windows :7d])))
-      (is (map? (get-in sla-pub [:sla :windows :30d])))
+      (is (and (= "sla/latest.edn" (:path sla-pub))
+               (map? (get-in sla-pub [:sla :windows :24h]))
+               (map? (get-in sla-pub [:sla :windows :7d]))
+               (map? (get-in sla-pub [:sla :windows :30d]))))
       (is (< (get-in sla-pub [:sla :windows :30d :coverage-ratio]) 0.1)))))
 
 ;; =============================================================================
@@ -397,11 +397,11 @@
                             :where [['?e :telemetry/kind :stall]
                                     ['?e :telemetry/node-id "ns2"]]}
                            {:allow-partial? true :allow-full-scan? true})]
-        (is (true? (:ok? norm)))
-        (is (= 16 (:truncated-stalls norm)))
-        (is (= 10 (:truncated-rollups norm)))
-        (is (= 64 (count (:results stall-q))))
-        (is (= 40 (count (:results rollup-q))))
+        (is (and (true? (:ok? norm))
+                 (= 16 (:truncated-stalls norm))
+                 (= 10 (:truncated-rollups norm))
+                 (= 64 (count (:results stall-q)))
+                 (= 40 (count (:results rollup-q)))))
         (is (= 64 (count (:results stall-q2))))))
 
     (testing "Oversized > 16 KiB digest fails closed with :telemetry-digest-too-large"
@@ -415,10 +415,10 @@
   (testing "Coverage ratio stays in [0.0, 1.0], unobserved returns nil availability, deploy-ms excluded"
     (let [empty-sla (read-index/query-telemetry-sla (read-index/init-read-index)
                                                     {:node-id "ns1" :window-ms (* 7 day-ms)})]
-      (is (true? (:ok? empty-sla)))
-      (is (= 0 (:observed-ms empty-sla)))
-      (is (= 0.0 (:coverage-ratio empty-sla)))
-      (is (nil? (:availability empty-sla)))
+      (is (and (true? (:ok? empty-sla))
+               (= 0 (:observed-ms empty-sla))
+               (= 0.0 (:coverage-ratio empty-sla))
+               (nil? (:availability empty-sla))))
       (is (false? (:window-complete? empty-sla))))
 
     (let [stall-only-norm (tarchive/digest->telemetry-facts
@@ -430,10 +430,10 @@
                                                :ended-ms (+ base-ts 66000)}]})
           stall-only-ri (read-index/hydrate-telemetry-digests (read-index/init-read-index) [stall-only-norm])
           stall-only-sla (read-index/query-telemetry-sla stall-only-ri {:node-id "ns-stall-only" :window-ms day-ms})]
-      (is (= 0 (:observed-ms stall-only-sla)))
-      (is (= 0.0 (:coverage-ratio stall-only-sla)))
-      (is (nil? (:availability stall-only-sla)))
-      (is (= 65000 (:stall-ms stall-only-sla)))
+      (is (and (= 0 (:observed-ms stall-only-sla))
+               (= 0.0 (:coverage-ratio stall-only-sla))
+               (nil? (:availability stall-only-sla))
+               (= 65000 (:stall-ms stall-only-sla))))
       (is (= 1 (:stall-count stall-only-sla))))
 
     (let [res (tc/quick-check
@@ -634,13 +634,13 @@
       (is (true? (get rec-resp "ok")) (pr-str rec-resp))
       (is (= 3 (get rec-resp "indexed_telemetry_count")))
       (is (true? (get dl-resp "ok")) (pr-str dl-resp))
-      (is (= [["ns1" "2026-12-21" 86400000 62000]] (get dl-resp "results")))
-      (is (= 1 (:indexed-count (ops/hydrate-telemetry-into-read-index base-st subnet-id [{:snapshot-cid (:snapshot-cid snap) :epoch-finalized 313214 :witness-epoch 313215 :digest {:node-id "ns-extra"}}]))))
-      (is (= 0 (:indexed-count ephem-h)))
-      (is (nil? (:read-index (:state ephem-h))))
-      (is (= 86400000 (:observed-ms sla)))
-      (is (= 62000 (:stall-ms sla)))
-      (is (not (str/includes? ri-str "203.0.113.9")))
+      (is (and (= [["ns1" "2026-12-21" 86400000 62000]] (get dl-resp "results"))
+               (= 1 (:indexed-count (ops/hydrate-telemetry-into-read-index base-st subnet-id [{:snapshot-cid (:snapshot-cid snap) :epoch-finalized 313214 :witness-epoch 313215 :digest {:node-id "ns-extra"}}])))
+               (= 0 (:indexed-count ephem-h))
+               (nil? (:read-index (:state ephem-h)))
+               (= 86400000 (:observed-ms sla))
+               (= 62000 (:stall-ms sla))
+               (not (str/includes? ri-str "203.0.113.9"))))
       (is (not (str/includes? ri-str "198.51.100.42"))))))
 
 ;; =============================================================================
@@ -653,12 +653,12 @@
                            {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
                            {:runtime :node-light-node :now-ms 1796320000000})
           au-off (get disabled-status "auto_update")]
-      (is (map? au-off))
-      (is (false? (get au-off "enabled")))
-      (is (nil? (get au-off "pointer")))
-      (is (= 0 (get au-off "trusted_authorities_count")))
-      (is (nil? (get au-off "last_check_ms")))
-      (is (nil? (get au-off "last_error")))
+      (is (and (map? au-off)
+               (false? (get au-off "enabled"))
+               (nil? (get au-off "pointer"))
+               (= 0 (get au-off "trusted_authorities_count"))
+               (nil? (get au-off "last_check_ms"))
+               (nil? (get au-off "last_error"))))
       (is (= "opt-in-flags-not-set" (get au-off "disabled_reason"))))
     (let [enabled-status (status-core/render-status
                           {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
@@ -670,11 +670,11 @@
                                          :last-check-ms 1796319995000
                                          :last-error nil}})
           au-on (get enabled-status "auto_update")]
-      (is (true? (get au-on "enabled")))
-      (is (= "https://bitecho.org/releases/canary.edn" (get au-on "pointer")))
-      (is (= 3 (get au-on "trusted_authorities_count")))
-      (is (= 1796319995000 (get au-on "last_check_ms")))
-      (is (nil? (get au-on "last_error")))
+      (is (and (true? (get au-on "enabled"))
+               (= "https://bitecho.org/releases/canary.edn" (get au-on "pointer"))
+               (= 3 (get au-on "trusted_authorities_count"))
+               (= 1796319995000 (get au-on "last_check_ms"))
+               (nil? (get au-on "last_error"))))
       (is (nil? (get au-on "disabled_reason"))))))
 
 (defspec ^{:doc "Generative invariant (Gate 3): `transport_healthy` recovers to true once live transport is healthy even when historical `:last-error` is non-nil, while preserving `diagnostics.last_error`."}
@@ -778,9 +778,9 @@
                                                   :tls-http-static-ab-bytes (* 512 1024)
                                                   :gc-attribution-mode "expose-gc")})
           oha (get rendered "off_heap_attribution")]
-      (is (<= (:unattributed-ab-pct mem-acct) 5.0))
-      (is (= "expose-gc" (get oha "gc_attribution_mode")))
-      (is (= (* 2 1024 1024) (get oha "snapshot_scratch_ab_bytes")))
+      (is (and (<= (:unattributed-ab-pct mem-acct) 5.0)
+               (= "expose-gc" (get oha "gc_attribution_mode"))
+               (= (* 2 1024 1024) (get oha "snapshot_scratch_ab_bytes"))))
       (is (= (* 512 1024) (get oha "tls_http_static_ab_bytes"))))))
 
 #?(:clj
@@ -790,11 +790,11 @@
          (is (.exists f))
          (is (.canExecute f))
          (let [content (slurp f)]
-           (is (.contains content ".sha256"))
-           (is (.contains content "ns1.bitecho.org"))
-           (is (.contains content "ns2.bitecho.org"))
-           (is (.contains content "ns3.bitecho.org"))
-           (is (.contains content "set -euo pipefail"))
+           (is (and (.contains content ".sha256")
+                    (.contains content "ns1.bitecho.org")
+                    (.contains content "ns2.bitecho.org")
+                    (.contains content "ns3.bitecho.org")
+                    (.contains content "set -euo pipefail")))
            (is (.contains content "MAX_VERIFY_ATTEMPTS")))))))
 
 (defspec ^{:doc "Generative invariant (BIP-033 M2): `record-auto-update-check` updates `:last-check-ms` monotonically and sets/clears `:last-error` without losing config fields."}
@@ -874,10 +874,10 @@
          (is (.exists f))
          (is (.canExecute f))
          (let [content (slurp f)]
-           (is (.contains content "set -euo pipefail"))
-           (is (.contains content "canary.edn"))
-           (is (.contains content "active.edn"))
-           (is (.contains content "Canary must never fall behind active"))
-           (is (.contains content "ns1.bitecho.org"))
-           (is (.contains content "ns2.bitecho.org"))
+           (is (and (.contains content "set -euo pipefail")
+                    (.contains content "canary.edn")
+                    (.contains content "active.edn")
+                    (.contains content "Canary must never fall behind active")
+                    (.contains content "ns1.bitecho.org")
+                    (.contains content "ns2.bitecho.org")))
            (is (.contains content "ns3.bitecho.org")))))))

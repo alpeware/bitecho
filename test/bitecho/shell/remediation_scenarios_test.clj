@@ -205,9 +205,9 @@
           p2p-dial (:p2p-dial ans-res)]
       (is (true? (hub-common/fx-reply ans-res "ok")))
       (is (some? p2p-dial) "P2P dial MUST be emitted via candidate fallback")
-      (is (= [cand] (:remote-candidates p2p-dial)))
-      (is (= "alice-ufrag" (:remote-ice-ufrag p2p-dial)))
-      (is (= "alice-fp" (:remote-fingerprint p2p-dial)))
+      (is (and (= [cand] (:remote-candidates p2p-dial))
+               (= "alice-ufrag" (:remote-ice-ufrag p2p-dial))
+               (= "alice-fp" (:remote-fingerprint p2p-dial))))
       (is (= 1 (get-in ans-res [:state :diagnostics :p2p-answer-candidate-self-filter-fallback]))
           "Diagnostics counter MUST record fallback per Rule 5"))))
 
@@ -251,13 +251,13 @@
           fix-txt (discovery/load-bootstrap-descriptor! (:fixture-txt-path fixtures)
                                                         {:expected-authority-pubkey (:authority-pubkey fixtures)
                                                          :verify-signature? false})]
-      (is (map? edn-desc))
-      (is (map? txt-desc))
-      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey edn-desc) edn-desc 0))))
-      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey txt-desc) txt-desc 0))))
-      (is (map? fix-edn))
-      (is (map? fix-txt))
-      (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey fix-edn) fix-edn 0))))
+      (is (and (map? edn-desc)
+               (map? txt-desc)
+               (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey edn-desc) edn-desc 0)))
+               (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey txt-desc) txt-desc 0)))
+               (map? fix-edn)
+               (map? fix-txt)
+               (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey fix-edn) fix-edn 0)))))
       (is (true? (:ok? (hub-fed/verify-bootstrap-descriptor (:authority-pubkey fix-txt) fix-txt 0))))))
 
   (testing "dns/extract-stun-target-ufrag extracts target ufrag from RFC 4571 STUN packets"
@@ -283,9 +283,9 @@
           res2 (#'core-infra/resolve-connect-backend {:host "node2.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
           res3 (#'core-infra/resolve-connect-backend {:host "node3.ingress.bitecho.org" :port 443} connect-targets connect-routes ingress-target)
           res-ns1 (#'core-infra/resolve-connect-backend {:host "ns1.bitecho.org" :port 443} connect-targets connect-routes ingress-target)]
-      (is (= {:host "35.212.129.138" :port 5010} res1))
-      (is (= {:host "35.206.120.143" :port 5010} res2))
-      (is (= {:host "35.211.71.139" :port 5010} res3))
+      (is (and (= {:host "35.212.129.138" :port 5010} res1)
+               (= {:host "35.206.120.143" :port 5010} res2)
+               (= {:host "35.211.71.139" :port 5010} res3)))
       (is (= {:host "127.0.0.1" :port 5010} res-ns1)))))
 
 (defspec ^{:doc "Property: RFC 4571 STUN target ufrag extraction parses arbitrary alphanumeric ufrags"}
@@ -418,9 +418,9 @@
                                           :bootstrap bootstrap-path
                                           :cmd-map {"cmd" "export-offer" "to" peer-pk}})
           elapsed (- (System/currentTimeMillis) start-t)]
-      (is (map? res))
-      (is (true? (get res "ok")))
-      (is (some? (or (get res "envelope") (get res "envelope_hex"))))
+      (is (and (map? res)
+               (true? (get res "ok"))
+               (some? (or (get res "envelope") (get res "envelope_hex")))))
       (is (< elapsed 1500) (str "Offline export-offer took too long: " elapsed "ms")))))
 
 ;; =============================================================================
@@ -464,9 +464,9 @@
                               (.build))
               spoofed-resp (.send client spoofed-req (HttpResponse$BodyHandlers/ofString))
               spoofed-body (json/read-str (.body spoofed-resp))]
-          (is (= 403 (.statusCode spoofed-resp)))
-          (is (= "unauthorized-replication" (get spoofed-body "error")))
-          (is (= 1 (get-in @relay-atom [:diagnostics :unauthorized-replication])))
+          (is (and (= 403 (.statusCode spoofed-resp))
+                   (= "unauthorized-replication" (get spoofed-body "error"))
+                   (= 1 (get-in @relay-atom [:diagnostics :unauthorized-replication]))))
           ;; 2. Valid request with HMAC
           (let [auth-hmac (http/compute-relay-auth-hmac shared-secret "/relay/v1/send" env-bytes)
                 valid-req (-> (HttpRequest/newBuilder)
@@ -561,9 +561,9 @@
       (try
         (spit tmp-file "{\"cmd\":\"status\"}{\"cmd\":\"identity\"}")
         (let [res (light-shell/read-new-cmd-file-lines! (.getAbsolutePath tmp-file) 0)]
-          (is (= 2 (count (:lines res))))
-          (is (= "{\"cmd\":\"status\"}" (first (:lines res))))
-          (is (= "{\"cmd\":\"identity\"}" (second (:lines res))))
+          (is (and (= 2 (count (:lines res)))
+                   (= "{\"cmd\":\"status\"}" (first (:lines res)))
+                   (= "{\"cmd\":\"identity\"}" (second (:lines res)))))
           (is (= (.length tmp-file) (:next-offset res))))
         (finally
           (.delete tmp-file)))))
@@ -890,9 +890,9 @@
                          (assoc :inbox [{:session-id "s1" :sender "peer1" :text "msg1" :msg-seq 1}])
                          (assoc :broadcast-inbox [{:msg-id "b1" :sender "peer2" :text "bcast1" :subnet-id "devnet"}]))
           peek-res (hub-dispatch/handle-command initial-st {"cmd" "inbox" "peek" true} (:privkey-bytes id))]
-      (is (true? (hub-common/fx-reply peek-res "ok")))
-      (is (= 1 (count (hub-common/fx-reply peek-res "messages"))))
-      (is (= 1 (count (hub-common/fx-reply peek-res "broadcasts"))))
+      (is (and (true? (hub-common/fx-reply peek-res "ok"))
+               (= 1 (count (hub-common/fx-reply peek-res "messages")))
+               (= 1 (count (hub-common/fx-reply peek-res "broadcasts")))))
       (is (= 1 (count (get-in peek-res [:state :inbox]))) "Inbox MUST NOT be drained when peek? is true")
       (is (= 1 (count (get-in peek-res [:state :broadcast-inbox]))) "Broadcast inbox MUST NOT be drained when peek? is true")
 
@@ -933,12 +933,12 @@
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-msg/handle-wire-broadcast st wire-map)
           bcast (first (get-in res [:state :broadcast-inbox]))]
-      (is (some? bcast))
-      (is (= msg-id (:msg-id bcast)))
-      (is (= msg-id (:msg_id bcast)))
-      (is (= msg-id (get bcast "msg_id")))
-      (is (= sub-id (:subnet-id bcast)))
-      (is (= sub-id (:subnet_id bcast)))
+      (is (and (some? bcast)
+               (= msg-id (:msg-id bcast))
+               (= msg-id (:msg_id bcast))
+               (= msg-id (get bcast "msg_id"))
+               (= sub-id (:subnet-id bcast))
+               (= sub-id (:subnet_id bcast))))
       (is (= sub-id (get bcast "subnet_id"))))))
 
 ;; =============================================================================
@@ -989,9 +989,9 @@
                                                   :signature sig-beta
                                                   :now-ms 1003
                                                   :subnets ["chat/beta"]})]
-      (is (true? (:ok? poll-alpha)))
-      (is (= 1 (count (hub-common/fx-reply poll-alpha "broadcasts"))))
-      (is (= "chat/alpha" (get-in (hub-common/fx-reply poll-alpha) ["broadcasts" 0 :subnet-id])))
+      (is (and (true? (:ok? poll-alpha))
+               (= 1 (count (hub-common/fx-reply poll-alpha "broadcasts")))
+               (= "chat/alpha" (get-in (hub-common/fx-reply poll-alpha) ["broadcasts" 0 :subnet-id]))))
       (is (= 2 (hub-common/fx-reply poll-alpha "last_broadcast_seq")) "last_broadcast_seq advances to max broadcast sequence")
       (is (true? (:ok? poll-beta)))
       (is (= 1 (count (hub-common/fx-reply poll-beta "broadcasts"))))
@@ -1021,9 +1021,9 @@
           id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
           res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/alpha" "chat/beta"]} (:privkey-bytes id))]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (contains? (get-in res [:state :subscribed-subnets]) "chat/alpha"))
-      (is (contains? (get-in res [:state :subscribed-subnets]) "chat/beta"))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (contains? (get-in res [:state :subscribed-subnets]) "chat/alpha")
+               (contains? (get-in res [:state :subscribed-subnets]) "chat/beta")))
       (is (contains? (get-in res [:state :subscribed-subnets]) "chat/simon-nexus-axiom")))))
 
 ;; =============================================================================
@@ -1041,13 +1041,13 @@
     (let [tmp-dir (env2-h/make-tmp-dir!)
           non-existent-dir (io/file tmp-dir "uncreated-help-state-dir")
           cli-res (light-shell/run-light-node-cli! ["--help" "--state-dir" (.getPath non-existent-dir)])]
-      (is (map? cli-res))
-      (is (true? (or (:ok cli-res) (get cli-res "ok"))))
-      (is (true? (or (:help cli-res) (get cli-res "help"))))
-      (is (pos? (count (or (:verbs cli-res) (get cli-res "verbs")))))
-      (is (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "serve"))
-      (is (contains? (set cli/supported-cli-verbs) "subscribe-subnets"))
-      (is (= (count cli/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags")))))
+      (is (and (map? cli-res)
+               (true? (or (:ok cli-res) (get cli-res "ok")))
+               (true? (or (:help cli-res) (get cli-res "help")))
+               (pos? (count (or (:verbs cli-res) (get cli-res "verbs"))))
+               (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "serve")
+               (contains? (set cli/supported-cli-verbs) "subscribe-subnets")
+               (= (count cli/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags"))))))
       (is (not (.exists non-existent-dir)) "Help mode MUST NOT create state directory on disk")))
 
   (testing "Executable Node bundle exists and has shebang"
@@ -1142,9 +1142,9 @@
             state-atom (atom st)
             res (light-shell/maybe-sync-account-state! state-atom bootstrap (or (:pubkey-hex id) (:pubkey id)) (:privkey-bytes id)
                                                        {:inband-snapshot-fetcher no-inband})]
-        (is (false? (:ok? res)))
-        (is (= "no-inband-snapshots-returned" (or (:error res) (:reason res))))
-        (is (pos? (long (get-in @state-atom [:diagnostics :account-sync-inband-failed] 0))))
+        (is (and (false? (:ok? res))
+                 (= "no-inband-snapshots-returned" (or (:error res) (:reason res)))
+                 (pos? (long (get-in @state-atom [:diagnostics :account-sync-inband-failed] 0)))))
         (is (pos? (long (get-in @state-atom [:diagnostics :chain-state-sync-failed] 0))))))
 
     (testing "maybe-sync-account-state! invokes (:accountz-fetcher opts) when explicitly provided"
@@ -1175,9 +1175,9 @@
                                            (:privkey-bytes id))
           st' (:state res)
           sess' (get-in st' [:sessions sid])]
-      (is (= {"ok" true "phase" "open" "connected" true} (select-keys (hub-common/fx-reply res) ["ok" "phase" "connected"])))
-      (is (= {:phase :open :connected? true :zero-burn? true} (select-keys (:p2p sess') [:phase :connected? :zero-burn?])))
-      (is (nil? (:p2p-dial res)))
+      (is (and (= {"ok" true "phase" "open" "connected" true} (select-keys (hub-common/fx-reply res) ["ok" "phase" "connected"]))
+               (= {:phase :open :connected? true :zero-burn? true} (select-keys (:p2p sess') [:phase :connected? :zero-burn?]))
+               (nil? (:p2p-dial res))))
       (is (pos? (long (get-in st' [:diagnostics :duplicate-p2p-answer-ignored] 0))))))
 
   (testing "exec-p2p-answer allows force_dial true to re-dial even if already open"
@@ -1202,9 +1202,9 @@
           hu (hub-session/compute-offer-hash base-offer)
           dev-offer (assoc base-offer :network-uri "devnet.bitecho.org")
           h5 #(basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "caller-pubkey-hex-callee-pubkey-hex-eph-pubkey-hex-10-0" %))))]
-      (is (= 4 (count (set (conj hs hu)))))
-      (is (not= (sealed/offer-hash dev-offer) (sealed/offer-hash (assoc base-offer :network-uri "testnet.bitecho.org"))))
-      (is (not= (sealed/offer-hash dev-offer) (sealed/offer-hash base-offer)))
+      (is (and (= 4 (count (set (conj hs hu))))
+               (not= (sealed/offer-hash dev-offer) (sealed/offer-hash (assoc base-offer :network-uri "testnet.bitecho.org")))
+               (not= (sealed/offer-hash dev-offer) (sealed/offer-hash base-offer))))
       (is (= 3 (count (set (map h5 ["|net:devnet.bitecho.org" "|net:testnet.bitecho.org" ""])))))))
 
   (testing "matching-offer-hash? accepts both network-bound and legacy unbound during rolling upgrade across compute-offer-hash and sealed/offer-hash"
@@ -1249,10 +1249,10 @@
       (let [bip (edn/read-string (slurp charter-file))
             inv (:invariant-diff bip)
             rec (:oracle-receipts bip)]
-        (is (= "BIP-000" (:bip-id bip)))
-        (is (map? (:jurisdiction-map bip)))
-        (is (= "2027-06-30" (:human-anchor-sunset bip)))
-        (is (seq (:defspec-vars inv)))
+        (is (and (= "BIP-000" (:bip-id bip))
+                 (map? (:jurisdiction-map bip))
+                 (= "2027-06-30" (:human-anchor-sunset bip))
+                 (seq (:defspec-vars inv))))
         (doseq [k [:sans-io-pure? :diagnose-coverage? :co-committed-spec-and-flags?]] (is (true? (get inv k))))
         (doseq [k [:four-way-golden-oracle :vopr-jepsen-non-vacuity :bwrap-civilization-regression]] (is (true? (get-in rec [k :passed?]))))
         (is (string? (:deterministic-bundle-sha256 rec)))
@@ -1264,10 +1264,10 @@
           res-empty (hub-dispatch/handle-command st {"cmd" "bip-submit" "bip_id" "BIP-999" "title" "Unadmitted BIP Without Spec" "burn" 100} (:privkey-bytes id))
           res-charter (hub-dispatch/handle-command st {"cmd" "bip-submit" "bip_id" "BIP-000" "subnet_id" "devnet.bitecho.org"
                                                        "spec_edn" (slurp "docs/bips/bip-000-charter.edn") "burn" 100} (:privkey-bytes id))]
-      (is (= {"ok" false "error" "bip-admission-rejected"} (select-keys (hub-common/fx-reply res-empty) ["ok" "error"])))
-      (is (seq (hub-common/fx-reply res-empty "missing_gates")))
-      (is (pos? (long (get-in res-empty [:state :diagnostics :bip-admission-rejected] 0))))
-      (is (= {"ok" true "bip_id" "BIP-000" "status" "under-review"} (select-keys (hub-common/fx-reply res-charter) ["ok" "bip_id" "status"])))
+      (is (and (= {"ok" false "error" "bip-admission-rejected"} (select-keys (hub-common/fx-reply res-empty) ["ok" "error"]))
+               (seq (hub-common/fx-reply res-empty "missing_gates"))
+               (pos? (long (get-in res-empty [:state :diagnostics :bip-admission-rejected] 0)))
+               (= {"ok" true "bip_id" "BIP-000" "status" "under-review"} (select-keys (hub-common/fx-reply res-charter) ["ok" "bip_id" "status"]))))
       (let [consent-res (hub-dispatch/handle-command (:state res-charter)
                                                      {"cmd" "bip-consent" "bip_id" "BIP-000" "subnet_id" "devnet.bitecho.org"
                                                       "circle" "builders-stewards" "weight" 12 "burn" 100}
@@ -1394,11 +1394,11 @@
                                                           :claimant-pubkey cl-pk :attestation (:attestation att)} t-claim)))
           res1 (run-claim st cl1-kp 1000000 1010000)
           res2 (run-claim (:state res1) cl2-kp 1020000 1025000)]
-      (is (true? (:ok? res1)))
-      (is (= 1000000 (get-in res1 [:transfer-intent :amount])))
-      (is (string? (:nullifier-path res1)))
-      (is (false? (:ok? res2)))
-      (is (contains? #{:faucet-credential-already-claimed :faucet-hardware-already-claimed} (:error res2)))
+      (is (and (true? (:ok? res1))
+               (= 1000000 (get-in res1 [:transfer-intent :amount]))
+               (string? (:nullifier-path res1))
+               (false? (:ok? res2))
+               (contains? #{:faucet-credential-already-claimed :faucet-hardware-already-claimed} (:error res2))))
       (is (pos? (long (or (get-in res2 [:state :diagnostics (:error res2)]) 0)))))))
 
 ;; =============================================================================
@@ -1653,10 +1653,10 @@
 
 (deftest test-f-d27-12-network-uri-and-replay-equivalence
   (testing "resolve-network-uri returns nil for generic subnet aliases 'global' and 'validator-core'"
-    (is (nil? (config/resolve-network-uri "global")))
-    (is (nil? (config/resolve-network-uri "global   ")))
-    (is (nil? (config/resolve-network-uri "validator-core")))
-    (is (= "devnet.bitecho.org" (config/resolve-network-uri "devnet.bitecho.org")))
+    (is (and (nil? (config/resolve-network-uri "global"))
+             (nil? (config/resolve-network-uri "global   "))
+             (nil? (config/resolve-network-uri "validator-core"))
+             (= "devnet.bitecho.org" (config/resolve-network-uri "devnet.bitecho.org"))))
     (is (= "devnet.bitecho.org" (config/resolve-network-uri :devnet))))
 
   (testing "foreign-network-replay? treats 'global' as equivalent on non-strict devnet/testnet"
@@ -1784,10 +1784,10 @@
                          :auto-sync-last-error "transient-timeout"))
           res (hub-dispatch/handle-command st0 {"cmd" "status"} sk)
           resp (hub-common/fx-reply res)]
-      (is (true? (get resp "ok")))
-      (is (true? (get resp "connected")))
-      (is (nil? (get resp "connection_error")))
-      (is (= "transient-timeout" (get resp "auto_sync_last_error")))
+      (is (and (true? (get resp "ok"))
+               (true? (get resp "connected"))
+               (nil? (get resp "connection_error"))
+               (= "transient-timeout" (get resp "auto_sync_last_error"))))
       (is (true? (get resp "transport_healthy"))))))
 
 ;; -----------------------------------------------------------------------------
@@ -1857,10 +1857,10 @@
                 body-str (if (bytes? (:response/body resp))
                            (String. ^bytes (:response/body resp) "UTF-8")
                            (str (:response/body resp)))]
-            (is (= 200 (:response/status resp)))
-            (is (= (:blob/cid bip-blob) (get-in resp [:response/headers "X-Bitecho-Blob-Cid"])))
-            (is (= pk (get-in resp [:response/headers "X-Bitecho-Pointer-Pubkey"])))
-            (is (some? (get-in resp [:response/headers "X-Bitecho-Pointer-Signature"])))
+            (is (and (= 200 (:response/status resp))
+                     (= (:blob/cid bip-blob) (get-in resp [:response/headers "X-Bitecho-Blob-Cid"]))
+                     (= pk (get-in resp [:response/headers "X-Bitecho-Pointer-Pubkey"]))
+                     (some? (get-in resp [:response/headers "X-Bitecho-Pointer-Signature"]))))
             (is (str/includes? body-str "BIP-000"))))
 
         (testing "GET /bip/BIP-999 returns 404 and increments :http-bip-not-found"
@@ -1964,10 +1964,10 @@
                   :keypair (first kps)}
           rebound (core-mesh/rebind-restored-state loaded-state static-cfg id-map)
           via-build (core-mesh/build-initial-node-state static-cfg id-map loaded-state)]
-      (is (= pks (:validators rebound)))
-      (is (= pks (get-in rebound [:config :validators])))
-      (is (= 6 (count (:mesh-nodes rebound))))
-      (is (= 6 (count (get-in rebound [:config :mesh-nodes]))))
+      (is (and (= pks (:validators rebound))
+               (= pks (get-in rebound [:config :validators]))
+               (= 6 (count (:mesh-nodes rebound)))
+               (= 6 (count (get-in rebound [:config :mesh-nodes])))))
       (is (= [{:receipt-id "r-still-pending" :type :burn :amount 100}]
              (:pending-receipts rebound)))
       (is (= pks (:validators via-build)))
@@ -2141,9 +2141,9 @@
             v-id {:pubkey-hex (nth pubs 0)
                   :keypair (get kp-by-pub (nth pubs 0))}
             snap (core-mesh/build-validator-chain-state-snapshot st0 v-id sender-pk "nonce-e2e-14")]
-        (is (map? snap))
-        (is (= 14 (:finalized-epoch snap)))
-        (is (pos? (:balance snap)))
+        (is (and (map? snap)
+                 (= 14 (:finalized-epoch snap))
+                 (pos? (:balance snap))))
         (is (string? (:signature snap)))))))
 
 ;; -----------------------------------------------------------------------------
@@ -2213,11 +2213,11 @@
           state-closed (assoc-in state-open [:sessions sid :p2p :connected?] false)
           ack-open (hub-msg/build-session-ack-envelope state-open sid bob-pk 1 1 [1] (env2-h/kp->sk alice-kp))
           ack-closed (hub-msg/build-session-ack-envelope state-closed sid bob-pk 1 1 [1] (env2-h/kp->sk alice-kp))]
-      (is (true? (:p2p-direct? ack-open)))
-      (is (= bob-pk (:p2p-peer ack-open)))
-      (is (= sid (:p2p-session-id ack-open)))
-      (is (= 0 (get-in ack-open [:event :message :burn-amount])))
-      (is (nil? (:p2p-direct? ack-closed)))
+      (is (and (true? (:p2p-direct? ack-open))
+               (= bob-pk (:p2p-peer ack-open))
+               (= sid (:p2p-session-id ack-open))
+               (= 0 (get-in ack-open [:event :message :burn-amount]))
+               (nil? (:p2p-direct? ack-closed))))
       (is (= 100 (get-in ack-closed [:event :message :burn-amount])))))
 
   (testing "retransmit-unacked-outbox strips :p2p-direct? and re-wraps 0-burn envelope with burn floor when P2P disconnects"
@@ -2256,11 +2256,11 @@
                                               :outbox-order [1]}}}
           retrans (hub-dispatch/retransmit-unacked-outbox state-disconnected sid 1000 0 (env2-h/kp->sk alice-kp))
           env (first (hub-common/fx-envelopes retrans))]
-      (is (= 1 (:count retrans)))
-      (is (map? env))
-      (is (nil? (:p2p-direct? env)))
-      (is (nil? (:p2p-peer env)))
-      (is (nil? (:p2p-session-id env)))
+      (is (and (= 1 (:count retrans))
+               (map? env)
+               (nil? (:p2p-direct? env))
+               (nil? (:p2p-peer env))
+               (nil? (:p2p-session-id env))))
       (is (>= (long (get-in env [:event :message :burn-amount] 0)) 100)))))
 
 (deftest test-f-d28-4-relay-watermark-reset-on-restart
@@ -2294,10 +2294,10 @@
                                                         :signature sig-hex
                                                         :since-seq 50
                                                         :since-broadcast-seq 90})]
-      (is (true? (:ok? poll-res)))
-      (is (= 1 (count (hub-common/fx-reply poll-res "messages"))))
-      (is (= 1 (count (hub-common/fx-reply poll-res "broadcasts"))))
-      (is (= 1 (get-in poll-res [:state :diagnostics :watermark-reset])))
+      (is (and (true? (:ok? poll-res))
+               (= 1 (count (hub-common/fx-reply poll-res "messages")))
+               (= 1 (count (hub-common/fx-reply poll-res "broadcasts")))
+               (= 1 (get-in poll-res [:state :diagnostics :watermark-reset]))))
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :relay-watermark-reset (:reason %)))
                 (:effects poll-res))))))
@@ -2679,17 +2679,17 @@
               (is (true? (:applied? pub-res1)))
               (let [r1 (http/serve-dist-request "/dist/bitecho-light-node.cjs" ctx)
                     r1-sha (http/serve-dist-request "/dist/bitecho-light-node.cjs.sha256" ctx)]
-                (is (= 200 (:status r1)))
-                (is (= "// bundle release v1\n" (body->string (:body r1))))
-                (is (= (str "\"" cid-v1 "\"") (get-in r1 [:headers "ETag"])))
-                (is (= cid-v1 (get-in r1 [:headers "X-Bitecho-Blob-Cid"])))
-                (is (= k-nexus (get-in r1 [:headers "X-Bitecho-Pointer-Pubkey"])))
-                (is (= "1" (get-in r1 [:headers "X-Bitecho-Pointer-Seq"])))
-                (is (string? (get-in r1 [:headers "X-Bitecho-Pointer-Signature"])))
+                (is (and (= 200 (:status r1))
+                         (= "// bundle release v1\n" (body->string (:body r1)))
+                         (= (str "\"" cid-v1 "\"") (get-in r1 [:headers "ETag"]))
+                         (= cid-v1 (get-in r1 [:headers "X-Bitecho-Blob-Cid"]))
+                         (= k-nexus (get-in r1 [:headers "X-Bitecho-Pointer-Pubkey"]))
+                         (= "1" (get-in r1 [:headers "X-Bitecho-Pointer-Seq"]))
+                         (string? (get-in r1 [:headers "X-Bitecho-Pointer-Signature"]))))
                 ;; Dynamic .sha256 synthesis from active Pointer
-                (is (= 200 (:status r1-sha)))
-                (is (= (str cid-v1 "  bitecho-light-node.cjs\n") (body->string (:body r1-sha))))
-                (is (= cid-v1 (get-in r1-sha [:headers "X-Bitecho-Blob-Cid"])))
+                (is (and (= 200 (:status r1-sha))
+                         (= (str cid-v1 "  bitecho-light-node.cjs\n") (body->string (:body r1-sha)))
+                         (= cid-v1 (get-in r1-sha [:headers "X-Bitecho-Blob-Cid"]))))
                 (is (= "1" (get-in r1-sha [:headers "X-Bitecho-Pointer-Seq"]))))
 
               ;; 2. Publish v2 via K_nexus at seq 2 -> zero-restart cutover
@@ -2707,10 +2707,10 @@
                 (is (true? (:applied? pub-res2)))
                 (let [r2 (http/serve-dist-request "/dist/bitecho-light-node.cjs" ctx)
                       r2-sha (http/serve-dist-request "/dist/bitecho-light-node.cjs.sha256" ctx)]
-                  (is (= 200 (:status r2)))
-                  (is (= "// bundle release v2\n" (body->string (:body r2))))
-                  (is (= cid-v2 (get-in r2 [:headers "X-Bitecho-Blob-Cid"])))
-                  (is (= "2" (get-in r2 [:headers "X-Bitecho-Pointer-Seq"])))
+                  (is (and (= 200 (:status r2))
+                           (= "// bundle release v2\n" (body->string (:body r2)))
+                           (= cid-v2 (get-in r2 [:headers "X-Bitecho-Blob-Cid"]))
+                           (= "2" (get-in r2 [:headers "X-Bitecho-Pointer-Seq"]))))
                   (is (= (str cid-v2 "  bitecho-light-node.cjs\n") (body->string (:body r2-sha)))))
 
                 ;; 3. O(1) Rollback to v1 at seq 3 (without re-uploading blob-v1!)
@@ -2728,11 +2728,11 @@
                                                       :now-ms 3000})
                       r3 (http/serve-dist-request "/dist/bitecho-light-node.cjs" ctx)
                       r3-sha (http/serve-dist-request "/dist/bitecho-light-node.cjs.sha256" ctx)]
-                  (is (true? (:applied? rb-res)))
-                  (is (= 200 (:status r3)))
-                  (is (= "// bundle release v1\n" (body->string (:body r3))))
-                  (is (= cid-v1 (get-in r3 [:headers "X-Bitecho-Blob-Cid"])))
-                  (is (= "3" (get-in r3 [:headers "X-Bitecho-Pointer-Seq"])))
+                  (is (and (true? (:applied? rb-res))
+                           (= 200 (:status r3))
+                           (= "// bundle release v1\n" (body->string (:body r3)))
+                           (= cid-v1 (get-in r3 [:headers "X-Bitecho-Blob-Cid"]))
+                           (= "3" (get-in r3 [:headers "X-Bitecho-Pointer-Seq"]))))
                   (is (= (str cid-v1 "  bitecho-light-node.cjs\n") (body->string (:body r3-sha)))))))
 
             ;; 4. Live HTTP /artifact/v1/{blob,pointer,list} + light-node artifact verbs
@@ -2767,11 +2767,11 @@
                                                             {"cmd" "artifact-list"
                                                              "subnet_id" "bitecho.org/infra"}
                                                             (env2-h/kp->sk nexus-kp))]
-                  (is (true? (hub-common/fx-reply put-res "ok")))
-                  (is (= "web/SKILL.md" (hub-common/fx-reply put-res "path")))
-                  (is (true? (hub-common/fx-reply get-res "ok")))
-                  (is (= "# Bitecho Skill v2\n" (hub-common/fx-reply get-res "text")))
-                  (is (= 1 (hub-common/fx-reply list-res "count")))
+                  (is (and (true? (hub-common/fx-reply put-res "ok"))
+                           (= "web/SKILL.md" (hub-common/fx-reply put-res "path"))
+                           (true? (hub-common/fx-reply get-res "ok"))
+                           (= "# Bitecho Skill v2\n" (hub-common/fx-reply get-res "text"))
+                           (= 1 (hub-common/fx-reply list-res "count"))))
 
                   ;; Push blob and pointer to /artifact/v1/{blob,pointer} over HTTP
                   (let [client (HttpClient/newHttpClient)
@@ -2797,11 +2797,11 @@
                                   (.GET)
                                   (.build))
                         l-resp (.send client l-req (HttpResponse$BodyHandlers/ofString))]
-                    (is (= 200 (.statusCode b-resp)))
-                    (is (true? (get (json/read-str (.body b-resp)) "ok")))
-                    (is (= 200 (.statusCode p-resp)))
-                    (is (true? (get (json/read-str (.body p-resp)) "ok")))
-                    (is (= 200 (.statusCode l-resp)))
+                    (is (and (= 200 (.statusCode b-resp))
+                             (true? (get (json/read-str (.body b-resp)) "ok"))
+                             (= 200 (.statusCode p-resp))
+                             (true? (get (json/read-str (.body p-resp)) "ok"))
+                             (= 200 (.statusCode l-resp))))
                     (is (pos? (get (json/read-str (.body l-resp)) "count"))))
 
                   ;; Revoke artifact on light node
@@ -2880,9 +2880,9 @@
             ;; K_lumen fails closed with :unauthorized-pointer-authority on dist/* and web/index.html
             (let [r-dist (attempt-publish! lumen-kp "dist/bitecho-light-node.cjs" "malicious-bundle")
                   r-index (attempt-publish! lumen-kp "web/index.html" "<html>hijacked</html>")]
-              (is (false? (:applied? r-dist)))
-              (is (= :unauthorized-pointer-authority (:error r-dist)))
-              (is (false? (:applied? r-index)))
+              (is (and (false? (:applied? r-dist))
+                       (= :unauthorized-pointer-authority (:error r-dist))
+                       (false? (:applied? r-index))))
               (is (= :unauthorized-pointer-authority (:error r-index))))
 
             ;; K_axiom succeeds on pkg/*, fails closed on dist/*
@@ -2955,9 +2955,9 @@
                   resolved (infra/resolve-path-blob! rt "dist/bitecho-light-node.cjs" 2000)
                   http-cjs (http/serve-dist-request "/dist/bitecho-light-node.cjs" ctx)
                   http-sha (http/serve-dist-request "/dist/bitecho-light-node.cjs.sha256" ctx)]
-              (is (true? (:applied? tomb-res)))
-              (is (true? (:denied? resolved)))
-              (is (true? (:tombstoned? resolved)))
+              (is (and (true? (:applied? tomb-res))
+                       (true? (:denied? resolved))
+                       (true? (:tombstoned? resolved))))
               (is (= 404 (:status http-cjs)) "Tombstoned dist path must return hard 404 without falling back to disk dist/")
               (is (= 404 (:status http-sha)) "Tombstoned dist .sha256 must return hard 404 without falling back to disk dist/"))
 
@@ -3059,9 +3059,9 @@
             (let [r-chunk2 (http/serve-dist-request "/dist/bitecho-light-node.cjs"
                                                     (assoc ctx :headers {:header/range ["bytes=16-31"]
                                                                          :header/if-match [(str "\"" cid-v1 "\"")]}))]
-              (is (= 206 (:status r-chunk2)))
-              (is (= "fedcba9876543210" (body->string (:body r-chunk2))))
-              (is (= (str "\"" cid-v1 "\"") (get-in r-chunk2 [:headers "ETag"])))
+              (is (and (= 206 (:status r-chunk2))
+                       (= "fedcba9876543210" (body->string (:body r-chunk2)))
+                       (= (str "\"" cid-v1 "\"") (get-in r-chunk2 [:headers "ETag"]))))
               (is (= "0123456789abcdeffedcba9876543210"
                      (str (body->string (:body (http/serve-dist-request "/dist/bitecho-light-node.cjs"
                                                                         (assoc ctx :headers {:header/range ["bytes=0-15"]

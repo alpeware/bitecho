@@ -110,7 +110,7 @@
   [pk]
   (peer-rpc/normalize-pubkey pk))
 
-(defn- fail-diag
+(defn- plugin-fail-diag
   [reason detail]
   (let [diag (merge {:fx/type :fx/diagnose :reason reason} detail)]
     {:ok? false :error reason :detail detail :diagnose diag}))
@@ -145,10 +145,10 @@
   ([source-str max-bytes]
    (cond
      (or (not (string? source-str)) (str/blank? source-str))
-     (fail-diag :plugin-empty-source {})
+     (plugin-fail-diag :plugin-empty-source {})
 
      (> (fressian/utf8-byte-len source-str) max-bytes)
-     (fail-diag :plugin-source-too-large {:max-bytes max-bytes})
+     (plugin-fail-diag :plugin-source-too-large {:max-bytes max-bytes})
 
      :else
      (try
@@ -161,9 +161,9 @@
                      :all false})]
          {:ok? true :forms (vec forms)})
        (catch #?(:clj Throwable :cljs :default) e
-         (fail-diag :plugin-reader-rejected
-                    {:message (peer-rpc/sanitize-error-detail
-                               #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
+         (plugin-fail-diag :plugin-reader-rejected
+                           {:message (peer-rpc/sanitize-error-detail
+                                      #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
 
 (def ^:private reserved-binding-symbols
   "Symbols that MUST NOT be shadowed by `defn` names or local `defn`/`let` bindings (`Lumen L1` / `Axiom L1`)."
@@ -210,13 +210,13 @@
            {:ok? true :syms (conj (:syms acc) v)}
 
            :else
-           (reduced (fail-diag :plugin-invalid-binding-pattern
-                               {:key (pr-str k) :detail "only-plain-keys-and-as-allowed"})))))
+           (reduced (plugin-fail-diag :plugin-invalid-binding-pattern
+                                      {:key (pr-str k) :detail "only-plain-keys-and-as-allowed"})))))
      {:ok? true :syms #{}}
      pat)
 
     :else
-    (fail-diag :plugin-invalid-binding-pattern {:pattern (pr-str pat)})))
+    (plugin-fail-diag :plugin-invalid-binding-pattern {:pattern (pr-str pat)})))
 
 (declare validate-ast-form)
 
@@ -241,7 +241,7 @@
   (let [c1 (inc node-count)]
     (cond
       (> c1 max-ast-nodes)
-      (fail-diag :plugin-ast-limit {:max-ast-nodes max-ast-nodes})
+      (plugin-fail-diag :plugin-ast-limit {:max-ast-nodes max-ast-nodes})
 
       ;; Value-position symbol: ONLY local variables are valid in value position!
       ;; `special-forms`, `higher-order-collection-ops`, `defn-names`, and core fns
@@ -251,13 +251,13 @@
         (cond
           (or (and ns-part (str/starts-with? ns-part "js"))
               (and ns-part (str/starts-with? ns-part "java")))
-          (fail-diag :plugin-forbidden-symbol {:symbol (str form)})
+          (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str form)})
 
           (contains? locals form)
           {:ok? true :nodes c1 :calls #{}}
 
           :else
-          (fail-diag :plugin-forbidden-symbol {:symbol (str form)})))
+          (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str form)})))
 
       (seq? form)
       (if (empty? form)
@@ -269,7 +269,7 @@
             (let [bindings (first tail)
                   body (rest tail)]
               (if-not (and (vector? bindings) (even? (count bindings)))
-                (fail-diag :plugin-invalid-ast {:detail "invalid-let-bindings"})
+                (plugin-fail-diag :plugin-invalid-ast {:detail "invalid-let-bindings"})
                 (let [b-res
                       (reduce
                        (fn [acc [lhs rhs]]
@@ -313,8 +313,8 @@
                                              (not (contains? special-forms fn-arg))
                                              (not (contains? higher-order-collection-ops fn-arg)))))]
               (if-not valid-ho-fn?
-                (fail-diag :plugin-invalid-higher-order-fn
-                           {:op (str head) :fn-arg (pr-str fn-arg)})
+                (plugin-fail-diag :plugin-invalid-higher-order-fn
+                                  {:op (str head) :fn-arg (pr-str fn-arg)})
                 (validate-ast-seq rest-args locals defn-names (inc c1)
                                   (if (contains? defn-names fn-arg) #{fn-arg} #{}))))
 
@@ -334,10 +334,10 @@
                   valid-kw-head? (keyword? head)]
               (cond
                 (and (symbol? head) (not valid-sym-head?))
-                (fail-diag :plugin-forbidden-symbol {:symbol (str head)})
+                (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str head)})
 
                 (not (or valid-sym-head? valid-kw-head?))
-                (fail-diag :plugin-invalid-call-head {:head (pr-str head)})
+                (plugin-fail-diag :plugin-invalid-call-head {:head (pr-str head)})
 
                 :else
                 (validate-ast-seq tail locals defn-names (inc c1)
@@ -388,7 +388,7 @@
              nodes)]
     (if (:ok? res)
       {:ok? true :topo-order (:order res)}
-      (fail-diag :plugin-recursion-forbidden {:symbol (str (:cycle-node res))}))))
+      (plugin-fail-diag :plugin-recursion-forbidden {:symbol (str (:cycle-node res))}))))
 
 (defn validate-plugin-source
   "Validates plugin `.cljc` source fail-closed:
@@ -404,15 +404,15 @@
        read-res
        (let [forms (:forms read-res)]
          (if (empty? forms)
-           (fail-diag :plugin-empty-source {})
+           (plugin-fail-diag :plugin-empty-source {})
            (let [parsed-defns
                  (reduce
                   (fn [acc f]
                     (if-not (:ok? acc)
                       (reduced acc)
                       (if-not (and (seq? f) (= 'defn (first f)) (>= (count f) 4))
-                        (reduced (fail-diag :plugin-invalid-top-level-form
-                                            {:detail "only-top-level-defn-allowed"}))
+                        (reduced (plugin-fail-diag :plugin-invalid-top-level-form
+                                                   {:detail "only-top-level-defn-allowed"}))
                         (let [fn-name (second f)
                               rest1 (nnext f)
                               [params body] (if (string? (first rest1))
@@ -420,15 +420,15 @@
                                               [(first rest1) (next rest1)])]
                           (cond
                             (not (valid-binding-sym? fn-name))
-                            (reduced (fail-diag :plugin-invalid-top-level-form
-                                                {:detail "invalid-defn-name" :symbol (str fn-name)}))
+                            (reduced (plugin-fail-diag :plugin-invalid-top-level-form
+                                                       {:detail "invalid-defn-name" :symbol (str fn-name)}))
 
                             (not (and (vector? params) (seq body)))
-                            (reduced (fail-diag :plugin-invalid-top-level-form
-                                                {:detail "invalid-defn-params-or-body"}))
+                            (reduced (plugin-fail-diag :plugin-invalid-top-level-form
+                                                       {:detail "invalid-defn-params-or-body"}))
 
                             (contains? (:names acc) fn-name)
-                            (reduced (fail-diag :plugin-duplicate-defn {:symbol (str fn-name)}))
+                            (reduced (plugin-fail-diag :plugin-duplicate-defn {:symbol (str fn-name)}))
 
                             :else
                             {:ok? true
@@ -477,7 +477,7 @@
                        (not (:ok? dag-res)) dag-res
 
                        (and req-sym (not (contains? defn-names req-sym)))
-                       (fail-diag :plugin-missing-handler {:handler-symbol handler-symbol})
+                       (plugin-fail-diag :plugin-missing-handler {:handler-symbol handler-symbol})
 
                        :else
                        {:ok? true
@@ -651,26 +651,26 @@
         act-auth (norm-pk actual-authority)]
     (cond
       (nil? manifest-bytes)
-      (fail-diag :plugin-manifest-missing {})
+      (plugin-fail-diag :plugin-manifest-missing {})
 
       (> (fressian/count-bytes manifest-bytes) max-manifest-bytes)
-      (fail-diag :plugin-manifest-too-large {:max-bytes max-manifest-bytes})
+      (plugin-fail-diag :plugin-manifest-too-large {:max-bytes max-manifest-bytes})
 
       (or (nil? exp-mcid) (not= exp-mcid (crypto/sha256-hex manifest-bytes)))
-      (fail-diag :plugin-manifest-cid-mismatch {:expected exp-mcid})
+      (plugin-fail-diag :plugin-manifest-cid-mismatch {:expected exp-mcid})
 
       (or (nil? exp-auth) (nil? act-auth) (not= exp-auth act-auth))
-      (fail-diag :plugin-authority-mismatch {:expected exp-auth :actual act-auth})
+      (plugin-fail-diag :plugin-authority-mismatch {:expected exp-auth :actual act-auth})
 
       (nil? source-bytes)
-      (fail-diag :plugin-source-missing {})
+      (plugin-fail-diag :plugin-source-missing {})
 
       :else
       (let [mstr (try (fressian/bytes->utf8 manifest-bytes)
                       (catch #?(:clj Throwable :cljs :default) _ nil))
             read-res (safe-read-forms mstr max-manifest-bytes)]
         (if-not (and (:ok? read-res) (= 1 (count (:forms read-res))) (map? (first (:forms read-res))))
-          (fail-diag :plugin-manifest-invalid {:detail (:error read-res)})
+          (plugin-fail-diag :plugin-manifest-invalid {:detail (:error read-res)})
           (let [m (first (:forms read-res))
                 svc (:service-id m)
                 ver (:version m)
@@ -683,31 +683,31 @@
                 handler-sym (or (:handler-symbol m) "handle")]
             (cond
               (not= plugin-manifest-schema (:schema m))
-              (fail-diag :plugin-invalid-schema {:schema (:schema m)})
+              (plugin-fail-diag :plugin-invalid-schema {:schema (:schema m)})
 
               (not (and (string? svc) (re-matches service-id-pattern svc)))
-              (fail-diag :plugin-invalid-service-id {:service-id svc})
+              (plugin-fail-diag :plugin-invalid-service-id {:service-id svc})
 
               (contains? reserved-service-ids svc)
-              (fail-diag :plugin-reserved-service-id {:service-id svc})
+              (plugin-fail-diag :plugin-reserved-service-id {:service-id svc})
 
               (not (and (integer? ver) (pos? (long ver))))
-              (fail-diag :plugin-invalid-version {:version ver})
+              (plugin-fail-diag :plugin-invalid-version {:version ver})
 
               (not (and (sequential? ops) (seq ops) (every? #(valid-plugin-op-entry? svc %) ops)))
-              (fail-diag :plugin-invalid-op {:service-id svc})
+              (plugin-fail-diag :plugin-invalid-op {:service-id svc})
 
               (seq unsupported)
-              (fail-diag :plugin-capability-unsupported {:unsupported (mapv str unsupported)})
+              (plugin-fail-diag :plugin-capability-unsupported {:unsupported (mapv str unsupported)})
 
               (not (schema/nat-int-val? price))
-              (fail-diag :plugin-invalid-price {:price-ech price})
+              (plugin-fail-diag :plugin-invalid-price {:price-ech price})
 
               (and (pos? (long price)) (not (true? allow-paid-billing?)))
-              (fail-diag :plugin-billing-not-wired {:price-ech price})
+              (plugin-fail-diag :plugin-billing-not-wired {:price-ech price})
 
               (or (nil? src-cid) (not= src-cid actual-scid))
-              (fail-diag :plugin-source-cid-mismatch {:expected src-cid :actual actual-scid})
+              (plugin-fail-diag :plugin-source-cid-mismatch {:expected src-cid :actual actual-scid})
 
               :else
               (let [src-str (try (fressian/bytes->utf8 source-bytes)
@@ -747,7 +747,7 @@
         clamped-ttl (max 1000 (min max-plugin-reserve-ttl-ms raw-ttl))
         ops-vec (mapv :op (:ops m))
         base (cond-> {:service-id (:service-id m)
-                      :version (long (or (:version m) 1))
+                      :version (schema/long0 (:version m) 1)
                       :manifest-cid (:manifest-cid validated-bundle)
                       :ops ops-vec
                       :settlement-mode eff-mode
@@ -772,7 +772,7 @@
                                        (conj (set (or (:granted-capabilities op) #{})) :cap/none))
         missing-caps (set/difference req-caps granted-caps)]
     (if (seq missing-caps)
-      (fail-diag :plugin-capability-denied {:missing (mapv str missing-caps)})
+      (plugin-fail-diag :plugin-capability-denied {:missing (mapv str missing-caps)})
       (let [eff-bounds (intersect-bounds (:bounds op) (:bounds manifest))
             op-cp (or (:caller-policy op) {})
             au-cp (or (:caller-policy manifest) {})
@@ -814,19 +814,19 @@
                             (contains? scopes [:plugin service-id op])))))]
     (cond
       (nil? pk)
-      (fail-diag :plugin-caller-unauthenticated {})
+      (plugin-fail-diag :plugin-caller-unauthenticated {})
 
       (and rev-set (principal/principal-in-set? pk rev-set rotation-registry))
-      (fail-diag :plugin-caller-revoked {:sender pk})
+      (plugin-fail-diag :plugin-caller-revoked {:sender pk})
 
       (and (some? allowed-peers) (not (principal/principal-in-set? pk allowed-peers rotation-registry)))
-      (fail-diag :plugin-caller-not-allowed {:sender pk})
+      (plugin-fail-diag :plugin-caller-not-allowed {:sender pk})
 
       (and req-sub (not (contains? subs req-sub)) (not dac-ok?))
-      (fail-diag :plugin-caller-subnet-or-dac-required {:sender pk :required-subnet req-sub})
+      (plugin-fail-diag :plugin-caller-subnet-or-dac-required {:sender pk :required-subnet req-sub})
 
       (and (nil? req-sub) (nil? allowed-peers) (not dac-ok?))
-      (fail-diag :plugin-caller-default-deny {:sender pk})
+      (plugin-fail-diag :plugin-caller-default-deny {:sender pk})
 
       :else
       {:ok? true :sender pk :via (if dac-ok? :dac :policy)})))
@@ -866,16 +866,16 @@
         has-path? (schema/non-blank-str? path)]
     (cond
       (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
-      (fail-diag :plugin-artifact-ro-ambiguous-ref {:has-cid? has-cid? :has-path? has-path?})
+      (plugin-fail-diag :plugin-artifact-ro-ambiguous-ref {:has-cid? has-cid? :has-path? has-path?})
 
       (not (contains? eff-subs subnet))
-      (fail-diag :plugin-artifact-ro-subnet-denied {:subnet subnet})
+      (plugin-fail-diag :plugin-artifact-ro-subnet-denied {:subnet subnet})
 
       (and has-path? (not (safe-artifact-ro-path? path)))
-      (fail-diag :plugin-artifact-ro-invalid-path {:path path})
+      (plugin-fail-diag :plugin-artifact-ro-invalid-path {:path path})
 
       (and has-path? (or (empty? prefixes) (not (some #(path-matches-prefix? path %) prefixes))))
-      (fail-diag :plugin-artifact-ro-prefix-denied {:path path})
+      (plugin-fail-diag :plugin-artifact-ro-prefix-denied {:path path})
 
       :else
       {:ok? true
@@ -964,8 +964,8 @@
    (verify-signed-pointer-for-plugin-install pointer expected-manifest-cid expected-subnet expected-path nil))
   ([pointer expected-manifest-cid expected-subnet expected-path opts]
    (let [exp-cid (schema/normalize-cid64 expected-manifest-cid)
-         req-pqc? (boolean (or (:require-pqc-identity? opts) (:require-pqc? opts)))
-         cur-ep (or (:current-epoch opts) (:now-epoch opts))
+         req-pqc? (boolean (schema/kget opts :require-pqc-identity? :require-pqc?))
+         cur-ep (schema/kget opts :current-epoch :now-epoch)
          rot-reg (:rotation-registry opts)
          ptr-ctx (when (map? opts)
                    (cond-> (merge {:replication-pin-only? true} opts)
@@ -982,22 +982,22 @@
          exp-path (some-> expected-path str str/trim not-empty)]
      (cond
        (not (and (map? vptr) (true? (:ok? vptr))))
-       (fail-diag :plugin-pointer-signature-invalid {:detail (:error vptr)})
+       (plugin-fail-diag :plugin-pointer-signature-invalid {:detail (:error vptr)})
 
        (and (map? rot-chk) (not (:ok? rot-chk)))
-       (fail-diag :plugin-pointer-authority-rotated {:authority actual-auth :detail (:error rot-chk)})
+       (plugin-fail-diag :plugin-pointer-authority-rotated {:authority actual-auth :detail (:error rot-chk)})
 
        (or (nil? exp-cid) (not= target exp-cid))
-       (fail-diag :plugin-pointer-target-mismatch {:expected exp-cid :actual target})
+       (plugin-fail-diag :plugin-pointer-target-mismatch {:expected exp-cid :actual target})
 
        (or (and exp-sub (not= ptr-sub exp-sub))
            (and exp-path (not= ptr-path exp-path)))
-       (fail-diag :plugin-pointer-scope-mismatch
-                  {:expected-subnet exp-sub :actual-subnet ptr-sub
-                   :expected-path exp-path :actual-path ptr-path})
+       (plugin-fail-diag :plugin-pointer-scope-mismatch
+                         {:expected-subnet exp-sub :actual-subnet ptr-sub
+                          :expected-path exp-path :actual-path ptr-path})
 
        (nil? actual-auth)
-       (fail-diag :plugin-authority-mismatch {:detail "missing-pointer-authority"})
+       (plugin-fail-diag :plugin-authority-mismatch {:detail "missing-pointer-authority"})
 
        :else
        {:ok? true
@@ -1055,7 +1055,7 @@
                    require-pqc-identity? disallow-never-expires? return-result? on-diagnose] :as opts}]
   (let [pk (norm-pk sender)
         emit-fail (fn [reason detail]
-                    (let [f (fail-diag reason detail)]
+                    (let [f (plugin-fail-diag reason detail)]
                       (when (fn? on-diagnose) (on-diagnose (:diagnose f)))
                       (when return-result? f)))
         emit-ok #(if return-result? {:ok? true :dac %} %)]
@@ -1064,7 +1064,7 @@
       (not (and (map? raw-dac) pk)) (emit-fail :plugin-wire-dac-rejected {:detail :malformed-wire-dac})
       :else
       (let [san (dissoc raw-dac :verified? "verified?" :subject "subject" :plugin-scopes "plugin-scopes")]
-        (if (= :grant-v1 (->kw (or (:bitecho/type san) (get san "bitecho/type"))))
+        (if (= :grant-v1 (->kw (schema/kget san :bitecho/type "bitecho/type")))
           (let [[tag v] (verify-wire-grant-v1 san pk opts)]
             (if (= :ok tag) (emit-ok v) (emit-fail :plugin-wire-grant-rejected {:detail v})))
           (if (true? require-pqc-identity?)
@@ -1181,7 +1181,7 @@
    atomic KV state commit, and exact `:diagnose` + redacted audit conservation (Rules 4 & 5)."
   [state event]
   (let [st (or state (init-plugin-registry))
-        cur-gen (long (or (:generation st) 1))
+        cur-gen (schema/long0 (:generation st) 1)
         ev-gen (:generation event)
         fail (fn [reason detail]
                (let [diag (merge {:fx/type :fx/diagnose :reason reason} detail)]

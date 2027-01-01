@@ -36,12 +36,12 @@
 
 (deftest parameterized-treasury-and-attestation-test
   (testing "treasury/split-mint 2-arity and attestation/calculate-node-weight 4-arity (A-D19-1)"
-    (is (= {:streamlet 200 :mesh 800} (treasury/split-mint 1000)))
-    (is (= {:streamlet 350 :mesh 650} (treasury/split-mint 1000 35)))
-    (is (= {:streamlet 1000 :mesh 0} (treasury/split-mint 1000 150)))
-    (is (= {:streamlet 0 :mesh 1000} (treasury/split-mint 1000 -10)))
-    (is (= 4.0 (attestation/calculate-node-weight 1.0 2000000 250000)))
-    (is (= 6.0 (attestation/calculate-node-weight 1.0 2000000 250000 6.0)))
+    (is (and (= {:streamlet 200 :mesh 800} (treasury/split-mint 1000))
+             (= {:streamlet 350 :mesh 650} (treasury/split-mint 1000 35))
+             (= {:streamlet 1000 :mesh 0} (treasury/split-mint 1000 150))
+             (= {:streamlet 0 :mesh 1000} (treasury/split-mint 1000 -10))
+             (= 4.0 (attestation/calculate-node-weight 1.0 2000000 250000))
+             (= 6.0 (attestation/calculate-node-weight 1.0 2000000 250000 6.0))))
     (is (= 2.0 (attestation/calculate-node-weight 1.0 2000000 250000 2.0))))
 
   (testing "tokenomics_sim build-initial-tokenomics-state and step-tokenomics-epoch accept theta overrides (A-D19-2, A-D19-3)"
@@ -55,9 +55,9 @@
                                                {:settlement-take-per-epoch 12000
                                                 :verify-signatures? false})
           st1 (:state step1)]
-      (is (= 48 (get-in st1 [:config :treasury-trailing-epochs])))
-      (is (= 48000 (get-in st1 [:epoch-burns 0])))
-      (is (= 12000 (get-in st1 [:epoch-settlement-takes 0])))
+      (is (and (= 48 (get-in st1 [:config :treasury-trailing-epochs]))
+               (= 48000 (get-in st1 [:epoch-burns 0]))
+               (= 12000 (get-in st1 [:epoch-settlement-takes 0]))))
       ;; Trailing average over 48 epochs for epoch 1: (48000 + 12000) / 48 = 1250
       ;; k = 3000 bps (30%): 1250 * 3000 / 10000 = 375
       (is (= 375 (get-in step1 [:treasury-res :epoch-mint])))
@@ -133,14 +133,14 @@
     (let [samples (mc/sample-lhs-parameters 8 42)]
       (is (= 8 (count samples)))
       (doseq [theta samples]
-        (is (<= 1500 (:k-bps theta) 5000))
-        (is (<= 24 (:treasury-trailing-epochs theta) 720))
-        (is (<= 10 (:settlement-take-bps theta) 200))
-        (is (<= 10 (:streamlet-share-pct theta) 40))
-        (is (<= 50000 (:min-node-stake theta) 1000000))
-        (is (<= 2.0 (:max-stake-multiplier theta) 8.0))
-        (is (<= 10 (:min-signaling-burn theta) 1000))
-        (is (<= 8760 (:bootstrap-sunset-epoch theta) 35040))
+        (is (and (<= 1500 (:k-bps theta) 5000)
+                 (<= 24 (:treasury-trailing-epochs theta) 720)
+                 (<= 10 (:settlement-take-bps theta) 200)
+                 (<= 10 (:streamlet-share-pct theta) 40)
+                 (<= 50000 (:min-node-stake theta) 1000000)
+                 (<= 2.0 (:max-stake-multiplier theta) 8.0)
+                 (<= 10 (:min-signaling-burn theta) 1000)
+                 (<= 8760 (:bootstrap-sunset-epoch theta) 35040)))
         (is (<= 0.00003 (:bootstrap-drawdown-lambda theta) 0.0005)))))
 
   (testing "Parallel Monte Carlo sweep ranks Pareto frontier and validates top candidate in Layer 3 & Layer 5"
@@ -149,9 +149,9 @@
                                            :epochs 36
                                            :seed 20261115})
           validation (mc/validate-pareto-candidates-e2e! sweep {:top-k 1})]
-      (is (= 4 (count (:results sweep))))
-      (is (seq (:pareto-frontier sweep)))
-      (is (seq (:top-candidates sweep)))
-      (is (every? #(get-in % [:metrics :supply-conserved?]) (:results sweep)))
-      (is (:all-valid? validation))
+      (is (and (= 4 (count (:results sweep)))
+               (seq (:pareto-frontier sweep))
+               (seq (:top-candidates sweep))
+               (every? #(get-in % [:metrics :supply-conserved?]) (:results sweep))
+               (:all-valid? validation)))
       (is (map? (:layer-5-experiment-config (first (:validated-candidates validation))))))))

@@ -260,7 +260,7 @@
   (sync-read-index-with state prev-state #((:upsert-capability %1) %2 subnet path ptr blob)))
 
 (defn- infer-ptr-kind [path]
-  (let [p (str (or path ""))]
+  (let [p (str path)]
     (cond (str/starts-with? p "storage/") :storage
           (core-record/capability-path? p) :capability
           (str/starts-with? p "dir/") :dir
@@ -326,7 +326,7 @@
                                       (cond tombstoned-only? t? include-tombstoned? true :else (not t?)))
                              {:pointer/key [s p] :pointer/subnet s :pointer/path p :pointer/kind k
                               :pointer/authority a :pointer/tombstoned? t?
-                              :pointer/target-cid (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str)
+                              :pointer/target-cid (some-> (schema/kget ptr :pointer/target :pointer/target-cid) str)
                               :pointer/seq (schema/long0 (:pointer/seq ptr))}))))
                  (sort-by (juxt :pointer/path :pointer/subnet))
                  vec)))]
@@ -344,7 +344,7 @@
                 blobs (merge (:blobs state) (:capability-blobs state))]
             (->> (core-record/state-all-capabilities state)
                  (keep (fn [[[s p] ptr]]
-                         (when-let [cid (and (map? ptr) (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str))]
+                         (when-let [cid (and (map? ptr) (some-> (schema/kget ptr :pointer/target :pointer/target-cid) str))]
                            (let [b (get blobs cid)
                                  v (when (map? b)
                                      (core-storage/unpack-capability-descriptor
@@ -413,10 +413,10 @@
                               (let [[s bid] (if (and (vector? k) (= 2 (count k)))
                                               [(str (first k)) (str (second k))]
                                               [(str (or (:subnet e) (:subnet-id e) (:bounty/subnet e) "global")) (str k)])
-                                    rs (or (normalize-bounty-scope (or (:bounty/scope e) (:scope e))) :subnet-only)
+                                    rs (or (normalize-bounty-scope (schema/kget e :bounty/scope :scope)) :subnet-only)
                                     st (or (:bounty/status e) (:status e) :open)
-                                    cr (some-> (or (:bounty/creator e) (:creator e)) str str/lower-case)
-                                    ct (normalize-bounty-cap-type (or (:bounty/capability-type e) (:capability-type e)))
+                                    cr (some-> (schema/kget e :bounty/creator :creator) str str/lower-case)
+                                    ct (normalize-bounty-cap-type (schema/kget e :bounty/capability-type :capability-type))
                                     esc? (boolean (if (contains? e :escrowed?) (:escrowed? e)
                                                       (or (get (:bounty-escrows state) [s bid]) (get (:bounty-escrows state) bid))))]
                                 (when (and (or (nil? sub-f) (= s sub-f)) (or (nil? st-f) (= st st-f))
@@ -465,7 +465,7 @@
   (let [burn (max 0 (schema/long0 burn-amt))
         acct (:account state)
         has-bal? (and (map? acct) (or (some? (:spendable acct)) (some? (:balance acct))))
-        spendable (when has-bal? (long (parse-long-safe (or (:spendable acct) (:balance acct)) 0)))]
+        spendable (when has-bal? (long (parse-long-safe (schema/kget acct :spendable :balance) 0)))]
     (if (and (pos? burn) has-bal? (< spendable burn))
       {:ok? false :error "insufficient-funds" :state state}
       {:ok? true
@@ -511,7 +511,7 @@
    when `valid-pubkey-hex?`, else nil."
   [s]
   (when (valid-pubkey-hex? s)
-    (let [t (str/lower-case (str/trim s))]
+    (let [t (schema/lower-trim s)]
       (cond
         (str/starts-with? t "echp1") t
         (= (count t) 64) (str principal/ed25519-spki-prefix-hex t)
@@ -567,10 +567,10 @@
           {:ok? true :pubkey (normalize-pubkey-hex pk) :petname norm-pname})
 
         (and (string? target)
-             (str/starts-with? (str/lower-case (str/trim target)) "ech1")
+             (str/starts-with? (schema/lower-trim target) "ech1")
              (bech32m/bech32m->pubkey (str/trim target)))
         (let [pk (bech32m/bech32m->pubkey (str/trim target))
-              norm-pub (normalize-pubkey-hex (or (:spki-hex pk) (:hex pk)))]
+              norm-pub (normalize-pubkey-hex (schema/kget pk :spki-hex :hex))]
           {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
 
         (valid-pubkey-hex? target)
@@ -1295,12 +1295,12 @@
 
 (defn- actionable-event? [ev]
   (when (map? ev)
-    (contains? actionable-event-types (or (get ev "event") (:event ev)))))
+    (contains? actionable-event-types (schema/kget ev "event" :event))))
 
 (defn- unauthenticated-sig-invalid-event? [ev]
   (and (map? ev)
-       (= "broadcast-rejected" (or (get ev "event") (:event ev)))
-       (= "broadcast-sig-invalid" (or (get ev "reason") (:reason ev)))))
+       (= "broadcast-rejected" (schema/kget ev "event" :event))
+       (= "broadcast-sig-invalid" (schema/kget ev "reason" :reason))))
 
 (defn- tag-and-enqueue-event
   [state ev fallback-ts-ms]
@@ -1324,7 +1324,7 @@
                                         :event-id next-id
                                         "timestamp_ms" ts-ms
                                         :timestamp-ms ts-ms))
-              max-q (long (or (:max-event-queue-size state) 256))
+              max-q (schema/long0 (:max-event-queue-size state) 256)
               q (conj cur-q tagged)
               overflow? (> (count q) max-q)
               dropped (if overflow? (- (count q) max-q) 0)
@@ -1359,7 +1359,7 @@
   [state]
   (if (map? (:peer-rpc-correlate state))
     (:peer-rpc-correlate state)
-    (let [g (long (or (:peer-rpc-generation state) 1))
+    (let [g (schema/long0 (:peer-rpc-generation state) 1)
           pgs (into {}
                     (map (fn [[k v]] [k (long (or v 1))]))
                     (or (:peer-rpc-session-generation state) {}))
@@ -1367,11 +1367,11 @@
                 (fn [acc req-id entry]
                   (let [sid (or (:session-id entry) "default")
                         sg (long (or (:session-generation entry) (get pgs sid 1)))
-                        eg (long (or (:generation entry) g))
+                        eg (schema/long0 (:generation entry) g)
                         dl (or (:deadline-ms entry)
                                (when (integer? (:ts-ms entry))
                                  (+ (long (:ts-ms entry))
-                                    (long (or (:timeout-ms entry) 30000))))
+                                    (schema/long0 (:timeout-ms entry) 30000)))
                                0)]
                     (assoc acc [sid req-id]
                            {:peer-key sid
@@ -1383,7 +1383,7 @@
                             :meta {:session-id sid
                                    :peer (:peer entry)
                                    :ts-ms (schema/long0 (:ts-ms entry))
-                                   :timeout-ms (long (or (:timeout-ms entry) 30000))}})))
+                                   :timeout-ms (schema/long0 (:timeout-ms entry) 30000)}})))
                 {}
                 (or (:peer-rpc-pending state) {}))]
       (assoc (rpc-correlate/init-correlate-state {:max-pending 256 :default-timeout-ms 30000})

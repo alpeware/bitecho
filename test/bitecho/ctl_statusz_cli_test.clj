@@ -119,22 +119,22 @@
                     {"cmd" "statusz" "relay_url" base-url "relay_only" true}
                     st3 ident base-url
                     {:wire-send! (fn [_req _cb] (throw (ex-info "should-not-call-wire" {})))})]
-          (is (true? (hub-common/fx-reply res1 "ok")))
-          (is (= "wire" (hub-common/fx-reply res1 "transport")))
-          (is (false? (hub-common/fx-reply res1 "fallback")))
-          (is (= 222901 (get-in (hub-common/fx-reply res1) ["statusz" "epoch"])))
-          (is (nil? (get-in @st1 [:diagnostics :statusz-http-fallback])))
+          (is (and (true? (hub-common/fx-reply res1 "ok"))
+                   (= "wire" (hub-common/fx-reply res1 "transport"))
+                   (false? (hub-common/fx-reply res1 "fallback"))
+                   (= 222901 (get-in (hub-common/fx-reply res1) ["statusz" "epoch"]))
+                   (nil? (get-in @st1 [:diagnostics :statusz-http-fallback]))))
 
-          (is (true? (hub-common/fx-reply res2 "ok")))
-          (is (= "http" (hub-common/fx-reply res2 "transport")))
-          (is (true? (hub-common/fx-reply res2 "fallback")))
-          (is (= 222900 (get-in (hub-common/fx-reply res2) ["statusz" "epoch"])))
-          (is (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback])))
+          (is (and (true? (hub-common/fx-reply res2 "ok"))
+                   (= "http" (hub-common/fx-reply res2 "transport"))
+                   (true? (hub-common/fx-reply res2 "fallback"))
+                   (= 222900 (get-in (hub-common/fx-reply res2) ["statusz" "epoch"]))
+                   (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback]))))
 
-          (is (true? (hub-common/fx-reply res3 "ok")))
-          (is (= "http" (hub-common/fx-reply res3 "transport")))
-          (is (false? (hub-common/fx-reply res3 "fallback")))
-          (is (= 222900 (get-in (hub-common/fx-reply res3) ["statusz" "epoch"])))
+          (is (and (true? (hub-common/fx-reply res3 "ok"))
+                   (= "http" (hub-common/fx-reply res3 "transport"))
+                   (false? (hub-common/fx-reply res3 "fallback"))
+                   (= 222900 (get-in (hub-common/fx-reply res3) ["statusz" "epoch"]))))
           (is (nil? (get-in @st3 [:diagnostics :statusz-http-fallback]))))
         (finally
           ((:stop! srv)))))))
@@ -158,15 +158,15 @@
           ;; 4. Explicit unknown --peer -> returns nil (never silently substitutes another peer)
           n-unknown (hub-ops/resolve-statusz-target-node
                      st (hub-ops/prepare-statusz-query st {"cmd" "statusz" "peer" "ns9" "relay_url" "https://ns1.bitecho.org"} {}) {})]
-      (is (map? n-peer))
-      (is (not (map-entry? n-peer)))
-      (is (= "ns2" (:node-id n-peer)))
-      (is (= "10.0.0.2" (:ip n-peer)))
-      (is (map? n-url))
-      (is (= "ns3" (:node-id n-url)))
-      (is (= "10.0.0.3" (:ip n-url)))
-      (is (map? n-apex))
-      (is (= "ns1" (:node-id n-apex)))
+      (is (and (map? n-peer)
+               (not (map-entry? n-peer))
+               (= "ns2" (:node-id n-peer))
+               (= "10.0.0.2" (:ip n-peer))
+               (map? n-url)
+               (= "ns3" (:node-id n-url))
+               (= "10.0.0.3" (:ip n-url))
+               (map? n-apex)
+               (= "ns1" (:node-id n-apex))))
       (is (nil? n-unknown)))))
 
 (deftest test-node-and-jvm-shells-wire-handle-statusz
@@ -174,15 +174,15 @@
     (let [node-src (slurp "src/bitecho/node_main.cljs")
           jvm-src (slurp "src/bitecho/shell/light_node.clj")
           shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")]
-      (is (str/includes? node-src "query-validator-statusz!"))
-      (is (str/includes? node-src "resolve-statusz-target-node"))
-      (is (str/includes? node-src ":handle-statusz!"))
-      (is (str/includes? jvm-src "handle-jvm-statusz!"))
-      (is (str/includes? jvm-src "resolve-statusz-target-node"))
-      (is (str/includes? jvm-src ":handle-statusz!"))
-      (is (str/includes? shared-src ":statusz-verb?"))
-      (is (str/includes? shared-src ":handle-statusz!"))
-      (is (str/includes? node-src "ln-shared/make-statusz-query-callbacks"))
+      (is (and (str/includes? node-src "query-validator-statusz!")
+               (str/includes? node-src "resolve-statusz-target-node")
+               (str/includes? node-src ":handle-statusz!")
+               (str/includes? jvm-src "handle-jvm-statusz!")
+               (str/includes? jvm-src "resolve-statusz-target-node")
+               (str/includes? jvm-src ":handle-statusz!")
+               (str/includes? shared-src ":statusz-verb?")
+               (str/includes? shared-src ":handle-statusz!")
+               (str/includes? node-src "ln-shared/make-statusz-query-callbacks")))
       (is (str/includes? jvm-src "ln-shared/make-statusz-query-callbacks")))))
 
 (deftest test-make-statusz-query-callbacks-dtls-arity-and-roundtrip
@@ -199,14 +199,14 @@
                 :bytes-pred bytes?})]
       ;; 1. :on-open takes 1-arity [evt], extracts :channel-id, calls 3-arg api-send! with valid signed :agent-event
       ((:on-open cbs) {:channel-id 7})
-      (is (= :mock-client (:node @sent)))
-      (is (= 7 (:cid @sent)))
-      (is (bytes? (:bytes @sent)))
+      (is (and (= :mock-client (:node @sent))
+               (= 7 (:cid @sent))
+               (bytes? (:bytes @sent))))
       (let [unwrapped (when (bytes? (:bytes @sent))
                         (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (:bytes @sent)))))]
-        (is (map? unwrapped))
-        (is (= :rpc-req (:type unwrapped)))
-        (is (= :statusz (:op unwrapped)))
+        (is (and (map? unwrapped)
+                 (= :rpc-req (:type unwrapped))
+                 (= :statusz (:op unwrapped))))
         (is (= "stz-cb-1" (:req-id unwrapped))))
 
       ;; 2. :on-message takes 1-arity [evt] with (:payload evt) Fressian bytes and settles matching :rpc-res

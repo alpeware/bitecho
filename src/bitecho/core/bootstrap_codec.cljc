@@ -30,7 +30,7 @@
   [bs]
   (str/lower-case (fressian/bytes->hex bs)))
 
-(def ^:private fingerprint-pattern
+(def ^:private boot-fingerprint-pattern
   #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
 
 (defn normalize-fingerprint
@@ -44,7 +44,7 @@
                    (str/trim (subs trimmed 8))
                    trimmed)
         upper (str/upper-case stripped)]
-    (if (re-matches fingerprint-pattern upper)
+    (if (re-matches boot-fingerprint-pattern upper)
       upper
       (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
 
@@ -136,7 +136,7 @@
                          "https://ns1.bitecho.org"))
          gen-cid (when-let [g (:network-genesis-cid data)]
                    (when (string? g)
-                     (let [s (str/lower-case (str/trim g))]
+                     (let [s (schema/lower-trim g)]
                        (when (re-matches #"[0-9a-f]{64}" s) s))))
          nodes-map (or (:nodes data) {})
          _ (when (empty? nodes-map)
@@ -257,7 +257,7 @@
          treasury-pk (validate-pubkey! treasury-raw "treasury")
          custody-pk (validate-pubkey! custody-raw "custody")
          dir-pk (when dir-raw (validate-pubkey! dir-raw "directory"))
-         econ-enabled (when econ-raw (= "true" (str/lower-case (str/trim econ-raw))))
+         econ-enabled (when econ-raw (= "true" (schema/lower-trim econ-raw)))
          burn-floor (when burn-floor-raw (schema/parse-long-safe burn-floor-raw nil))
          min-burn (when min-burn-raw (schema/parse-long-safe min-burn-raw nil))
          blocks (loop [rem-lines lines
@@ -366,12 +366,12 @@
         canon (mapv (fn [n]
                       (cond-> {:node-id (str (or (:node-id n) (:id n) "node"))
                                :ip (str (:ip n "127.0.0.1"))
-                               :port (long (or (:port n) 9000))
-                               :agent-port (long (or (:agent-port n) 9001))
-                               :pubkey (str (or (:pubkey n) ""))
-                               :fingerprint (str (or (:fingerprint n) ""))
-                               :ice-ufrag (str (or (:ice-ufrag n) ""))
-                               :ice-pwd (str (or (:ice-pwd n) ""))}
+                               :port (schema/long0 (:port n) 9000)
+                               :agent-port (schema/long0 (:agent-port n) 9001)
+                               :pubkey (str (:pubkey n))
+                               :fingerprint (str (:fingerprint n))
+                               :ice-ufrag (str (:ice-ufrag n))
+                               :ice-pwd (str (:ice-pwd n))}
                         (:agent-tcp-port n) (assoc :agent-tcp-port (long (:agent-tcp-port n)))
                         (:ingress-host n) (assoc :ingress-host (str (:ingress-host n)))
                         (:ingress-port n) (assoc :ingress-port (long (:ingress-port n)))))
@@ -415,7 +415,7 @@
   (if (map? authority-signer)
     (let [canon-bytes (principal/encode-signing-payload (canonical-bootstrap-payload descriptor))
           proof (if (= :multisig-mldsa65 (:signer-alg authority-signer))
-                  (let [ms-desc (or (:multisig-descriptor authority-signer) (:descriptor authority-signer))
+                  (let [ms-desc (schema/kget authority-signer :multisig-descriptor :descriptor)
                         ms-id-res (principal/derive-principal-id :multisig-mldsa65 ms-desc)
                         member-proofs (mapv (fn [s]
                                               (let [r (principal/sign-principal-proof
@@ -486,7 +486,7 @@
                  auth-pub (when (some? raw-auth-pub)
                             (normalize-bootstrap-authority (str raw-auth-pub)))
                  sig (:signature desc)
-                 pproof (or (:principal-proof desc) (get desc "principal_proof"))
+                 pproof (schema/kget desc :principal-proof "principal_proof")
                  single-trusted (when (= 1 (count trusted-auths)) (first trusted-auths))
                  eff-auth (or auth-pub single-trusted)]
              (cond

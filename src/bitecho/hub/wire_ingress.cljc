@@ -453,10 +453,10 @@
   (let [mf #(or (get msg %1) (get msg %2))
         subnet (str (or (mf :subnet-id "subnet_id") gov/dev-subnet-id))
         op (keyword (mf :op "op"))
-        sender (hub-common/normalize-pubkey-hex (str (or (mf :sender "sender") "")))
+        sender (hub-common/normalize-pubkey-hex (str (mf :sender "sender")))
         ep (long (or (mf :epoch "epoch") 0))
         body (or (mf :body "body") {})
-        sig-hex (str (or (mf :signature "signature") ""))
+        sig-hex (str (mf :signature "signature"))
         valid-sig? (boolean
                     (when (and (hub-common/valid-pubkey-hex? sender)
                                (not (str/blank? sig-hex))
@@ -520,7 +520,7 @@
                            (or (:cid body) (:blob/cid blob)) :bips (str (or (:bip-id body) (:bip-id bip) "")) bip false))
 
           :bip-response
-          (let [bip-id (str (or (:bip-id body) ""))
+          (let [bip-id (str (:bip-id body))
                 circle-kw (hub-sync/normalize-circle-kw (:circle body))
                 body-member (when-some [m (:member-pubkey body)]
                               (hub-common/normalize-pubkey-hex (str m)))
@@ -540,10 +540,10 @@
                            :bounties (str (or (:bounty-id body) (:bounty-id bounty) "")) bounty true))
 
           :bounty-settle
-          (let [bounty-id (str (or (:bounty-id body) ""))
+          (let [bounty-id (str (:bounty-id body))
                 claim (:claim body)
                 settle-res (gov/settle-bounty-escrow gov-st0 subnet bounty-id claim)
-                my-pub (hub-common/normalize-pubkey-hex (str (or (:pubkey state) "")))
+                my-pub (hub-common/normalize-pubkey-hex (str (:pubkey state)))
                 my-payout (when (:ok? settle-res)
                             (long (or (get (:payouts settle-res) my-pub) 0)))]
             [(cond-> (assoc state :governance (:state settle-res))

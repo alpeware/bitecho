@@ -82,10 +82,10 @@
           jcs2 (cc/jcs-canonicalize m2)
           cid1 (cc/manifest-cid m1)
           cid2 (cc/manifest-cid m2)]
-      (is (= jcs1 jcs2))
-      (is (= cid1 cid2))
-      (is (= 64 (count cid1)))
-      (is (re-matches #"^[0-9a-f]{64}$" cid1))
+      (is (and (= jcs1 jcs2)
+               (= cid1 cid2)
+               (= 64 (count cid1))
+               (re-matches #"^[0-9a-f]{64}$" cid1)))
       ;; Verify domain tag prefix is strictly included
       (is (= cid1 (crypto/sha256-hex (str cc/manifest-domain-tag jcs1))))
       ;; Golden vector check: exact canonical string
@@ -109,24 +109,24 @@
 
 (deftest test-constants-and-cap-clamping
   (testing "BIP-017a required constants match specification"
-    (is (= "bitecho/chunk-manifest/v1" cc/manifest-domain-tag))
-    (is (= 65536 cc/min-chunk-bytes))
-    (is (= 1048576 cc/default-chunk-bytes))
-    (is (= 4194304 cc/max-chunk-bytes))
-    (is (= 8192 cc/max-chunks-per-manifest))
-    (is (= 2 cc/default-fetch-concurrency))
-    (is (= 3 cc/max-fetch-concurrency-940mb))
-    (is (= 4 cc/min-grace-epochs))
+    (is (and (= "bitecho/chunk-manifest/v1" cc/manifest-domain-tag)
+             (= 65536 cc/min-chunk-bytes)
+             (= 1048576 cc/default-chunk-bytes)
+             (= 4194304 cc/max-chunk-bytes)
+             (= 8192 cc/max-chunks-per-manifest)
+             (= 2 cc/default-fetch-concurrency)
+             (= 3 cc/max-fetch-concurrency-940mb)
+             (= 4 cc/min-grace-epochs)))
     (is (= 2147483648 cc/default-infra-chunk-quota-bytes)))
 
   (testing "Pure (min constant config) clamp emits :cap-ceiling-clamped when config exceeds constant"
     (let [res-over (cc/clamp-cap :concurrency cc/max-fetch-concurrency-940mb 16)
           res-ok (cc/clamp-cap :concurrency cc/max-fetch-concurrency-940mb 2)]
-      (is (= 3 (:value res-over)))
-      (is (true? (:clamped? res-over)))
-      (is (= :cap-ceiling-clamped (get-in res-over [:effects 0 :kind])))
-      (is (= 2 (:value res-ok)))
-      (is (false? (:clamped? res-ok)))
+      (is (and (= 3 (:value res-over))
+               (true? (:clamped? res-over))
+               (= :cap-ceiling-clamped (get-in res-over [:effects 0 :kind]))
+               (= 2 (:value res-ok))
+               (false? (:clamped? res-ok))))
       (is (empty? (:effects res-ok))))))
 
 (deftest test-manifest-validation-fail-closed
@@ -149,9 +149,9 @@
           m2 (assoc-in (make-valid-manifest {}) ["retention_policy" "grace_epochs"] 3)
           r1 (cc/validate-manifest m1)
           r2 (cc/validate-manifest m2)]
-      (is (= :missing-retention-policy (:error r1)))
-      (is (= :missing-retention-policy (get-in r1 [:effects 0 :kind])))
-      (is (= :missing-retention-policy (:error r2)))
+      (is (and (= :missing-retention-policy (:error r1))
+               (= :missing-retention-policy (get-in r1 [:effects 0 :kind]))
+               (= :missing-retention-policy (:error r2))))
       (is (= :missing-retention-policy (get-in r2 [:effects 0 :kind])))))
 
   (testing "Sum of chunk sizes != total_bytes emits :storage-accounting-mismatch"
@@ -181,9 +181,9 @@
 
     (testing "Valid single detached owner envelope verifies"
       (let [res (cc/verify-detached-owner-envelope manifest valid-env)]
-        (is (true? (:ok? res)))
-        (is (= mcid (:manifest-cid res)))
-        (is (= pub1 (:owner-pubkey res)))
+        (is (and (true? (:ok? res))
+                 (= mcid (:manifest-cid res))
+                 (= pub1 (:owner-pubkey res))))
         (is (empty? (:effects res)))))
 
     (testing "Missing state_owner or owner-pubkey fails closed with :missing-state-owner"
@@ -197,9 +197,9 @@
             wrong-signer-env (cc/sign-detached-owner-envelope mcid pub2 priv2)
             r1 (cc/verify-detached-owner-envelope manifest bad-env)
             r2 (cc/verify-detached-owner-envelope manifest wrong-signer-env)]
-        (is (= :owner-signature-invalid (:error r1)))
-        (is (= :owner-signature-invalid (get-in r1 [:effects 0 :kind])))
-        (is (= :owner-signature-invalid (:error r2)))
+        (is (and (= :owner-signature-invalid (:error r1))
+                 (= :owner-signature-invalid (get-in r1 [:effects 0 :kind]))
+                 (= :owner-signature-invalid (:error r2))))
         (is (= :owner-signature-invalid (get-in r2 [:effects 0 :kind])))))
 
     (testing "Multiple (>1) verifying owner signatures fail closed with :owner-signature-ambiguous"
@@ -223,19 +223,19 @@
                                           :staged-unhashed-bytes 800
                                           :incoming-bytes 300
                                           :max-quota-bytes 2000})]
-      (is (true? (:ok? r-ok)))
-      (is (= 1500 (:bytes-at-rest r-ok)))
-      (is (= 200 (:http-status r-ok)))
-      (is (false? (:ok? r-507)))
-      (is (= 507 (:http-status r-507)))
-      (is (= 1800 (:bytes-at-rest r-507)))
-      (is (= :chunk-store-quota-exceeded (:error r-507)))
+      (is (and (true? (:ok? r-ok))
+               (= 1500 (:bytes-at-rest r-ok))
+               (= 200 (:http-status r-ok))
+               (false? (:ok? r-507))
+               (= 507 (:http-status r-507))
+               (= 1800 (:bytes-at-rest r-507))
+               (= :chunk-store-quota-exceeded (:error r-507))))
       (is (= :chunk-store-quota-exceeded (get-in r-507 [:effects 0 :kind])))))
 
   (testing "Refcounted GC is only eligible when refcount == 0 and elapsed >= grace-epochs >= 4"
-    (is (false? (:eligible? (cc/refcounted-gc-eligible? {:refcount 1 :unreferenced-since-epoch 10 :current-epoch 20 :grace-epochs 4}))))
-    (is (false? (:eligible? (cc/refcounted-gc-eligible? {:refcount 0 :unreferenced-since-epoch 10 :current-epoch 13 :grace-epochs 4}))))
-    (is (true? (:eligible? (cc/refcounted-gc-eligible? {:refcount 0 :unreferenced-since-epoch 10 :current-epoch 14 :grace-epochs 4}))))
+    (is (and (false? (:eligible? (cc/refcounted-gc-eligible? {:refcount 1 :unreferenced-since-epoch 10 :current-epoch 20 :grace-epochs 4})))
+             (false? (:eligible? (cc/refcounted-gc-eligible? {:refcount 0 :unreferenced-since-epoch 10 :current-epoch 13 :grace-epochs 4})))
+             (true? (:eligible? (cc/refcounted-gc-eligible? {:refcount 0 :unreferenced-since-epoch 10 :current-epoch 14 :grace-epochs 4})))))
     ;; Even if caller passes grace-epochs < 4, min-grace-epochs (4) is enforced
     (let [r-under (cc/refcounted-gc-eligible? {:refcount 0 :unreferenced-since-epoch 10 :current-epoch 12 :grace-epochs 2})]
       (is (false? (:eligible? r-under)))
@@ -247,10 +247,10 @@
           h-bin (cc/safe-blob-response-headers {:cid cid :content-type "application/octet-stream" :content-length 65536})
           h-html (cc/safe-blob-response-headers {:cid cid :content-type "text/html; charset=utf-8" :content-length 128})
           h-svg (cc/safe-blob-response-headers {:cid cid :content-type "image/svg+xml" :content-length 128})]
-      (is (= "public, max-age=31536000, immutable" (get h-bin "Cache-Control")))
-      (is (= "*" (get h-bin "Access-Control-Allow-Origin")))
-      (is (= "application/octet-stream" (get h-bin "Content-Type")))
-      (is (nil? (get h-bin "Content-Security-Policy")))
+      (is (and (= "public, max-age=31536000, immutable" (get h-bin "Cache-Control"))
+               (= "*" (get h-bin "Access-Control-Allow-Origin"))
+               (= "application/octet-stream" (get h-bin "Content-Type"))
+               (nil? (get h-bin "Content-Security-Policy"))))
       ;; text/html MUST have CSP: sandbox without allow-same-origin
       (is (= "sandbox" (get h-html "Content-Security-Policy")))
       ;; Unknown/unsafe MIME (e.g. image/svg+xml) falls back to application/octet-stream
@@ -377,10 +377,10 @@
                                             :cid "0000000000000000000000000000000000000000000000000000000000000000"
                                             :size 65536})
             retry-eff (first (filter #(= :fetch-chunk (:type %)) effs2))]
-        (is (contains? (:blacklisted-mirrors st2) (:mirror f0)))
-        (is (= 1 (get-in st2 [:diagnostics :causes :chunk-cid-mismatch])))
-        (is (some? retry-eff))
-        (is (not= (:mirror f0) (:mirror retry-eff)))
+        (is (and (contains? (:blacklisted-mirrors st2) (:mirror f0))
+                 (= 1 (get-in st2 [:diagnostics :causes :chunk-cid-mismatch]))
+                 (some? retry-eff)
+                 (not= (:mirror f0) (:mirror retry-eff))))
         ;; Second mirror returns wrong size -> exhausts mirrors -> loud :failed
         (let [[st3 _] (cf/transition st2 {:type :chunk-fetched
                                           :generation 1
@@ -401,21 +401,21 @@
                                             :mirror (:mirror f0)
                                             :status 410
                                             :reason "gone"})]
-        (is (= :failed (:phase st2)))
-        (is (empty? (:blacklisted-mirrors st2)))
-        (is (nil? (get-in st2 [:diagnostics :causes :chunk-fetch-failed])))
-        (is (= 1 (get-in st2 [:diagnostics :causes :chunk-gone])))
-        (is (= 1 (get-in st2 [:diagnostics :causes :grace-expired])))
-        (is (some #(= :chunk-gone (:kind %)) effs2))
-        (is (some #(= :grace-expired (:kind %)) effs2))
+        (is (and (= :failed (:phase st2))
+                 (empty? (:blacklisted-mirrors st2))
+                 (nil? (get-in st2 [:diagnostics :causes :chunk-fetch-failed]))
+                 (= 1 (get-in st2 [:diagnostics :causes :chunk-gone]))
+                 (= 1 (get-in st2 [:diagnostics :causes :grace-expired]))
+                 (some #(= :chunk-gone (:kind %)) effs2)
+                 (some #(= :grace-expired (:kind %)) effs2)))
         (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "OPFS cache eviction emits :cache-evicted and re-queues chunk"
       (let [[st1 _] (cf/transition st0 {:type :start :generation 1 :cached-indices #{0}})
             [st2 effs2] (cf/transition st1 {:type :cache-evicted :generation 1 :index 0})]
-        (is (= 1 (get-in st2 [:diagnostics :causes :cache-evicted])))
-        (is (not (contains? (:staged-chunks st2) 0)))
-        (is (some #(and (= :fetch-chunk (:type %)) (= 0 (:index %))) effs2))
+        (is (and (= 1 (get-in st2 [:diagnostics :causes :cache-evicted]))
+                 (not (contains? (:staged-chunks st2) 0))
+                 (some #(and (= :fetch-chunk (:type %)) (= 0 (:index %))) effs2)))
         (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "Stale-generation callback emits :ignored-stale-chunk with zero operational state mutation"
@@ -426,9 +426,9 @@
                                             :mirror "https://m1"
                                             :cid (get (nth chunks 0) "cid")
                                             :size 65536})]
-        (is (= (dissoc st1 :diagnostics) (dissoc st2 :diagnostics)))
-        (is (= 1 (get-in st2 [:diagnostics :causes :ignored-stale-chunk])))
-        (is (some #(= :ignored-stale-chunk (:kind %)) effs2))
+        (is (and (= (dissoc st1 :diagnostics) (dissoc st2 :diagnostics))
+                 (= 1 (get-in st2 [:diagnostics :causes :ignored-stale-chunk]))
+                 (some #(= :ignored-stale-chunk (:kind %)) effs2)))
         (is (= (get-in st2 [:diagnostics :dropped]) (causes-sum st2)))))
 
     (testing "Staged chunk corruption during hashing emits :staged-chunk-corrupt and re-queues; total SHA-256 mismatch emits :total-sha256-mismatch"
@@ -441,9 +441,9 @@
               [sb effs-b] (cf/transition sa {:type :digest-result :generation 1 :index 1 :ok? true})
               _ (is (some #(= :digest-final (:type %)) effs-b))
               [sc effs-c] (cf/transition sb {:type :digest-final :generation 1 :sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"})]
-          (is (= :failed (:phase sc)))
-          (is (= 1 (get-in sc [:diagnostics :causes :total-sha256-mismatch])))
-          (is (some #(= :total-sha256-mismatch (:kind %)) effs-c))
+          (is (and (= :failed (:phase sc))
+                   (= 1 (get-in sc [:diagnostics :causes :total-sha256-mismatch]))
+                   (some #(= :total-sha256-mismatch (:kind %)) effs-c)))
           (is (= (get-in sc [:diagnostics :dropped]) (causes-sum sc))))))))
 
 ;; =============================================================================

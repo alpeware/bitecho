@@ -141,15 +141,15 @@
           rendered (status-core/render-status
                     {:pubkey "pk-local" :subnet-id "devnet.bitecho.org"}
                     {:runtime :nodejs :conn c :mesh-summary summary})]
-      (is (= ["node1" "peer-a" "peer-b" "peer-c"] (:open-peers summary)))
-      (is (= 4 (get rendered "mesh_open_peers")))
-      (is (= 4 (get-in rendered ["peers" "open_count"])))
-      (is (= 4 (get-in rendered ["peers" "p2p_open_count"])))
-      (is (= ["node1" "peer-a" "peer-b" "peer-c"] (get-in rendered ["peers" "open"])))
-      (is (false? (get rendered "relay_fallback_active")))
-      (is (nil? (get rendered "connection_error")))
-      (is (= "prior-disconnect" (get-in rendered ["diagnostics" "last_error"])))
-      (is (true? (get rendered "connected")))
+      (is (and (= ["node1" "peer-a" "peer-b" "peer-c"] (:open-peers summary))
+               (= 4 (get rendered "mesh_open_peers"))
+               (= 4 (get-in rendered ["peers" "open_count"]))
+               (= 4 (get-in rendered ["peers" "p2p_open_count"]))
+               (= ["node1" "peer-a" "peer-b" "peer-c"] (get-in rendered ["peers" "open"]))
+               (false? (get rendered "relay_fallback_active"))
+               (nil? (get rendered "connection_error"))
+               (= "prior-disconnect" (get-in rendered ["diagnostics" "last_error"]))
+               (true? (get rendered "connected"))))
       (is (true? (get rendered "transport_healthy"))))))
 
 (deftest test-node-mesh-open-peers-http-relay-and-recovery
@@ -165,14 +165,14 @@
           rendered (status-core/render-status
                     {:pubkey "pk-local" :subnet-id "devnet.bitecho.org"}
                     {:runtime :nodejs :conn c :mesh-summary summary})]
-      (is (= ["http-relay"] (:open-peers summary)))
-      (is (= 1 (get rendered "mesh_open_peers")))
-      (is (= 1 (get-in rendered ["peers" "open_count"])))
-      (is (true? (get rendered "relay_fallback_active")))
-      (is (true? (get-in rendered ["peers" "relay_fallback_active"])))
-      (is (nil? (get rendered "connection_error")))
-      (is (= "listener-disabled" (get-in rendered ["diagnostics" "last_error"])))
-      (is (true? (get rendered "connected")))
+      (is (and (= ["http-relay"] (:open-peers summary))
+               (= 1 (get rendered "mesh_open_peers"))
+               (= 1 (get-in rendered ["peers" "open_count"]))
+               (true? (get rendered "relay_fallback_active"))
+               (true? (get-in rendered ["peers" "relay_fallback_active"]))
+               (nil? (get rendered "connection_error"))
+               (= "listener-disabled" (get-in rendered ["diagnostics" "last_error"]))
+               (true? (get rendered "connected"))))
       (is (true? (get rendered "transport_healthy"))))))
 
 (deftest test-render-status-auto-derives-node-mesh-summary-from-conn
@@ -186,11 +186,11 @@
           rendered (status-core/render-status
                     {:pubkey "pk-local" :subnet-id "devnet.bitecho.org"}
                     {:runtime :nodejs :conn c})]
-      (is (= 1 (get rendered "mesh_open_peers")))
-      (is (= ["ns1"] (get-in rendered ["peers" "open"])))
-      (is (nil? (get rendered "connection_error")))
-      (is (= "old-transient-error" (get-in rendered ["diagnostics" "last_error"])))
-      (is (true? (get rendered "connected")))
+      (is (and (= 1 (get rendered "mesh_open_peers"))
+               (= ["ns1"] (get-in rendered ["peers" "open"]))
+               (nil? (get rendered "connection_error"))
+               (= "old-transient-error" (get-in rendered ["diagnostics" "last_error"]))
+               (true? (get rendered "connected"))))
       (is (true? (get rendered "transport_healthy"))))))
 
 ;; Static source-slurp audit retired in Wave 9B.

@@ -12,6 +12,7 @@
      update retracts prior entity datoms before asserting the new state."
   (:require [bitecho.core.record :as core-record]
             [bitecho.core.storage :as storage]
+            [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]
             [datalog.btree :as btree]
@@ -50,20 +51,10 @@
                 :telemetry/bundle-sha256])
          :contact/allowed-action {:db/cardinality :db.cardinality/many}))
 
-(defn- norm-str
-  [x]
-  (when (some? x)
-    (cond
-      (string? x) x
-      (keyword? x) (if-let [ns-s (namespace x)]
-                     (str ns-s "/" (name x))
-                     (name x))
-      :else (str x))))
-
 (defn- norm-lower
   [x]
-  (when-let [s (norm-str x)]
-    (str/lower-case (str/trim s))))
+  (when-let [s (schema/norm-str x)]
+    (schema/lower-trim s)))
 
 (defn- norm-cap-type
   [raw-type]
@@ -78,15 +69,15 @@
 
 (defn- pointer-eid
   [subnet path]
-  [:pointer/key [(or (norm-str subnet) "") (or (norm-str path) "")]])
+  [:pointer/key [(or (schema/norm-str subnet) "") (or (schema/norm-str path) "")]])
 
 (defn- capability-eid
   [subnet path]
-  [:capability/key [(or (norm-str subnet) "") (or (norm-str path) "")]])
+  [:capability/key [(or (schema/norm-str subnet) "") (or (schema/norm-str path) "")]])
 
 (defn- subnet-eid
   [subnet]
-  [:subnet/id (or (norm-str subnet) "")])
+  [:subnet/id (or (schema/norm-str subnet) "")])
 
 (defn- contact-eid
   [petname]
@@ -94,11 +85,11 @@
 
 (defn- bounty-eid
   [subnet bounty-id]
-  [:bounty/key [(or (norm-str subnet) "") (or (norm-str bounty-id) "")]])
+  [:bounty/key [(or (schema/norm-str subnet) "") (or (schema/norm-str bounty-id) "")]])
 
 (defn- bip-eid
   [subnet bip-id]
-  [:bip/key [(or (norm-str subnet) "") (or (norm-str bip-id) "")]])
+  [:bip/key [(or (schema/norm-str subnet) "") (or (schema/norm-str bip-id) "")]])
 
 (defn- dir-eid
   [uri]
@@ -106,11 +97,11 @@
 
 (defn- session-eid
   [session-id]
-  [:session/id (or (norm-str session-id) "")])
+  [:session/id (or (schema/norm-str session-id) "")])
 
 (defn- next-tx
   [ri]
-  (let [n (inc (long (or (:tx-counter ri) 0)))]
+  (let [n (inc (schema/long0 (:tx-counter ri)))]
     [(assoc ri :tx-counter n) [:read-index n]]))
 
 (defn- retract-entity
@@ -172,14 +163,14 @@
 
 (defn- pointer-attrs
   [subnet path kind ptr tombstoned?]
-  (let [sub-s (or (norm-str subnet) "")
-        path-s (or (norm-str path) "")
+  (let [sub-s (or (schema/norm-str subnet) "")
+        path-s (or (schema/norm-str path) "")
         auth-s (norm-lower (:pointer/authority ptr))
         cid-s (when-not tombstoned?
-                (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr))))
-        seq-n (long (or (:pointer/seq ptr) 0))
+                (schema/norm-str (schema/kget ptr :pointer/target :pointer/target-cid)))
+        seq-n (schema/long0 (:pointer/seq ptr))
         mode (:pointer/mode ptr)
-        anchor-cid (norm-str (:pointer/anchor-cid ptr))
+        anchor-cid (schema/norm-str (:pointer/anchor-cid ptr))
         chain-depth (:pointer/chain-depth ptr)]
     (cond-> {:pointer/key [sub-s path-s]
              :pointer/subnet sub-s
@@ -203,8 +194,8 @@
   [ri subnet path kind ptr]
   (if (pointer-tombstone? ptr)
     (let [ri0 (or ri (init-read-index))
-          sub-s (or (norm-str subnet) "")
-          path-s (or (norm-str path) "")
+          sub-s (or (schema/norm-str subnet) "")
+          path-s (or (schema/norm-str path) "")
           p-eid (pointer-eid sub-s path-s)
           c-eid (capability-eid sub-s path-s)
           [ri1 tx] (next-tx ri0)
@@ -236,8 +227,8 @@
    Also revokes any capability record (legacy and cross-subnet) at `[subnet path]`."
   [ri subnet path kind ptr]
   (let [ri0 (or ri (init-read-index))
-        sub-s (or (norm-str subnet) "")
-        path-s (or (norm-str path) "")
+        sub-s (or (schema/norm-str subnet) "")
+        path-s (or (schema/norm-str path) "")
         p-eid (pointer-eid sub-s path-s)
         c-eid (capability-eid sub-s path-s)
         [ri1 tx] (next-tx ri0)
@@ -256,8 +247,8 @@
    `[subnet path]` and clears cached capability metadata."
   [ri subnet path]
   (let [ri0 (or ri (init-read-index))
-        sub-s (or (norm-str subnet) "")
-        path-s (or (norm-str path) "")
+        sub-s (or (schema/norm-str subnet) "")
+        path-s (or (schema/norm-str path) "")
         p-eid (pointer-eid sub-s path-s)
         c-eid (capability-eid sub-s path-s)
         db1 (-> (:db ri0)
@@ -282,11 +273,11 @@
    (upsert-capability ri subnet path ptr blob nil))
   ([ri subnet path ptr blob now-ms]
    (let [ri0 (or ri (init-read-index))
-         sub-s (or (norm-str subnet) "")
-         path-s (or (norm-str path) "")
+         sub-s (or (schema/norm-str subnet) "")
+         path-s (or (schema/norm-str path) "")
          p-eid (pointer-eid sub-s path-s)
          c-eid (capability-eid sub-s path-s)
-         blob-cid (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr)))
+         blob-cid (schema/norm-str (schema/kget ptr :pointer/target :pointer/target-cid))
          verified (if (and (map? ptr) (map? blob))
                     (storage/unpack-capability-descriptor (cond-> {:blob blob
                                                                    :pointer ptr
@@ -303,16 +294,16 @@
              (assoc :db db1)
              (update :capability-meta dissoc [sub-s path-s])))
        (let [desc (:capability verified)
-             cap-sub (or (norm-str (:capability/subnet desc)) sub-s)
-             cap-id (or (norm-str (:capability/id desc)) "")
+             cap-sub (or (schema/norm-str (:capability/subnet desc)) sub-s)
+             cap-id (or (schema/norm-str (:capability/id desc)) "")
              cap-type (or (norm-cap-type (:capability/type desc)) "")
              provider (or (norm-lower (:capability/provider desc))
                           (norm-lower (:pointer/authority ptr))
                           "")
-             price (long (or (:capability/price-echo desc) 0))
-             burn (long (or (:capability/burn-floor desc) 0))
+             price (schema/long0 (:capability/price-echo desc))
+             burn (schema/long0 (:capability/burn-floor desc))
              seq-n (long (or (:pointer/seq ptr) (:seq verified) 0))
-             target-cid (norm-str (:capability/target-cid desc))
+             target-cid (schema/norm-str (:capability/target-cid desc))
              [ri1 tx] (next-tx ri0)
              db1 (-> (:db ri1)
                      (retract-entity c-eid)
@@ -408,7 +399,7 @@
   "Monotonically synchronizes `:subnet/id` entities to match `subnets`."
   [ri subnets]
   (let [ri0 (or ri (init-read-index))
-        desired (into #{} (keep norm-str) (or subnets #{}))
+        desired (into #{} (keep schema/norm-str) (or subnets #{}))
         current (set (query-subscribed-subnets ri0))
         to-remove (set/difference current desired)
         to-add (set/difference desired current)]
@@ -426,7 +417,7 @@
 
 (defn- infer-pointer-kind
   [path]
-  (let [p (or (norm-str path) "")]
+  (let [p (or (schema/norm-str path) "")]
     (cond
       (str/starts-with? p "storage/") :storage
       (or (str/starts-with? p "capability/")
@@ -507,7 +498,7 @@
           ;; 5. Capabilities (verified-once on hydrate; always index pointer kind as :capability)
           ri5 (reduce (fn [ri [[sub path] ptr]]
                         (if (map? ptr)
-                          (let [cid (or (:pointer/target ptr) (:pointer/target-cid ptr))
+                          (let [cid (schema/kget ptr :pointer/target :pointer/target-cid)
                                 blob (when cid (get cap-blobs cid))
                                 ri' (upsert-pointer ri sub path :capability ptr)]
                             (if blob
@@ -624,7 +615,7 @@
    - `:tombstoned-only?` (boolean, default false)"
   [ri {:keys [kind subnet prefix authority include-tombstoned? tombstoned-only?]}]
   (let [db (:db (or ri (init-read-index)))
-        sub-filter (when (some? subnet) (norm-str subnet))
+        sub-filter (when (some? subnet) (schema/norm-str subnet))
         auth-filter (when (some? authority) (norm-lower authority))
         clean-prefix (when (and (some? prefix) (not (str/blank? (str prefix))))
                        (str/replace (str/trim (str prefix)) #"^/+" ""))
@@ -657,7 +648,7 @@
   [ri {:keys [subnet capability-type provider max-price-echo max-burn-floor]}]
   (let [db (:db (or ri (init-read-index)))
         meta-map (or (:capability-meta ri) {})
-        sub-filter (when (some? subnet) (norm-str subnet))
+        sub-filter (when (some? subnet) (schema/norm-str subnet))
         type-filter (when (some? capability-type) (norm-cap-type capability-type))
         prov-filter (when (some? provider) (norm-lower provider))
         eids (query-eids db [[:capability/type type-filter]
@@ -685,7 +676,7 @@
   [ri {:keys [subnet path capability-id provider]}]
   (let [db (:db (or ri (init-read-index)))
         meta-map (or (:capability-meta ri) {})
-        sub-s (or (norm-str subnet) "global")
+        sub-s (or (schema/norm-str subnet) "global")
         prov-s (when (some? provider) (norm-lower provider))
         direct (when (and (some? path) (not (str/blank? (str path))))
                  (let [eid (capability-eid sub-s path)]
@@ -694,7 +685,7 @@
                        row))))
         matched (or direct
                     (when (some? capability-id)
-                      (let [cap-id-s (norm-str capability-id)]
+                      (let [cap-id-s (schema/norm-str capability-id)]
                         (some (fn [[_ _ eid _]]
                                 (when-let [row (entity->map db eid)]
                                   (when (and (true? (:capability/verified? row))
@@ -751,10 +742,10 @@
       (let [entry (if (map? contact-or-pubkey)
                     contact-or-pubkey
                     {:pubkey contact-or-pubkey})
-            pub (norm-lower (or (:pubkey entry) (:contact/pubkey entry)))
-            twin? (boolean (or (:advisory-twin? entry) (:contact/advisory-twin? entry)))
-            tomb? (boolean (or (:tombstoned? entry) (:contact/tombstoned? entry)))
-            notes (norm-str (or (:notes entry) (:contact/notes entry)))
+            pub (norm-lower (schema/kget entry :pubkey :contact/pubkey))
+            twin? (boolean (schema/kget entry :advisory-twin? :contact/advisory-twin?))
+            tomb? (boolean (schema/kget entry :tombstoned? :contact/tombstoned?))
+            notes (schema/norm-str (schema/kget entry :notes :contact/notes))
             allowed (into #{} (keep #(when (some? %) (keyword %)))
                           (or (:allowed-actions entry) (:contact/allowed-actions entry) #{}))
             revoked (into #{} (keep #(when (some? %) (keyword %)))
@@ -860,7 +851,7 @@
   [scope]
   (let [kw (cond
              (keyword? scope) scope
-             (and (string? scope) (not (str/blank? scope)))
+             (schema/non-blank-str? scope)
              (keyword (str/lower-case (str/replace (str/trim scope) #"^:+" "")))
              :else nil)]
     (case kw
@@ -873,7 +864,7 @@
   [raw]
   (cond
     (keyword? raw) raw
-    (and (string? raw) (not (str/blank? raw)))
+    (schema/non-blank-str? raw)
     (let [clean (str/replace (str/trim raw) #"^:+" "")
           idx-slash (str/index-of clean "/")]
       (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
@@ -904,17 +895,17 @@
    and asserts normalized scalar bounty projection attributes including `:bounty/scope` (`:subnet-only`
    default vs `:global`), optional `:bounty/capability-type`, and optional `:bounty/capability-seq`."
   [ri subnet bounty-id entry]
-  (let [sub-s (or (norm-str subnet) "global")
-        bid-s (or (norm-str bounty-id) "")
+  (let [sub-s (or (schema/norm-str subnet) "global")
+        bid-s (or (schema/norm-str bounty-id) "")
         e (or entry {})
         s (or (:status e) (:bounty/status e) :open)
         status (if (keyword? s) s (keyword (str s)))
-        cap-type (normalize-bounty-cap-type (or (:capability-type e) (:bounty/capability-type e)))
+        cap-type (normalize-bounty-cap-type (schema/kget e :capability-type :bounty/capability-type))
         cap-seq (or (:capability-seq e) (:bounty/capability-seq e) (get-in e [:capability-pointer :pointer/seq]))
         attrs (cond-> (-> {:bounty/key [sub-s bid-s] :bounty/id bid-s :bounty/subnet sub-s
                            :bounty/status status :bounty/amount (long (or (:amount e) (:gross-amount e) (:bounty/amount e) 0))
-                           :bounty/escrowed? (boolean (or (:escrowed? e) (:bounty/escrowed? e)))
-                           :bounty/scope (or (normalize-bounty-scope (or (:scope e) (:bounty/scope e))) :subnet-only)}
+                           :bounty/escrowed? (boolean (schema/kget e :escrowed? :bounty/escrowed?))
+                           :bounty/scope (or (normalize-bounty-scope (schema/kget e :scope :bounty/scope)) :subnet-only)}
                           (assoc-non-blank :bounty/creator (norm-lower (or (:creator e) (:requester e) (:bounty/creator e)))))
                 (some? cap-type) (assoc :bounty/capability-type cap-type)
                 (integer? cap-seq) (assoc :bounty/capability-seq (long cap-seq)))]
@@ -925,14 +916,14 @@
    monotonically: ignores lagging `:pointer/seq` and NEVER downgrades a locally settled/locked
    bounty status (Nexus seq 2172 / Lumen seq 397 / Prism seq 129 guardrail)."
   [ri subnet desc meta-map provider price seq-n]
-  (let [bid (or (norm-str (:bounty-id meta-map))
-                (norm-str (get meta-map "bounty-id"))
-                (norm-str (:capability/id desc)))]
+  (let [bid (or (schema/norm-str (:bounty-id meta-map))
+                (schema/norm-str (get meta-map "bounty-id"))
+                (schema/norm-str (:capability/id desc)))]
     (if (or (nil? bid) (str/blank? bid))
       ri
-      (let [sub-s (or (norm-str subnet) "global")
+      (let [sub-s (or (schema/norm-str subnet) "global")
             existing (entity->map (:db ri) (bounty-eid sub-s bid))
-            existing-seq (long (or (:bounty/capability-seq existing) 0))
+            existing-seq (schema/long0 (:bounty/capability-seq existing))
             new-status (let [s (or (:status meta-map) (get meta-map "status") :locked)]
                          (if (keyword? s) s (keyword (str s))))
             existing-status (:bounty/status existing)
@@ -957,7 +948,7 @@
                            (cond-> {:bounty-id bid
                                     :subnet-id sub-s
                                     :status new-status
-                                    :amount (long (or price 0))
+                                    :amount (schema/long0 price)
                                     :creator provider
                                     :escrowed? esc?
                                     :scope eff-scope
@@ -971,15 +962,15 @@
    `:subnet-only` bounties NEVER leak to callers outside their home or subscribed subnets."
   [ri {:keys [subnet status creator escrowed? scope capability-type caller-subnet subscribed-subnets cross-subnet?]}]
   (let [db (:db (or ri (init-read-index)))
-        sub-f (when (some? subnet) (norm-str subnet))
+        sub-f (when (some? subnet) (schema/norm-str subnet))
         st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
         cr-f (when (some? creator) (norm-lower creator))
         scope-f (when (some? scope) (normalize-bounty-scope scope))
         invalid-scope? (and (some? scope) (nil? scope-f))
         ctype-f (when (some? capability-type) (normalize-bounty-cap-type capability-type))
-        caller-sub (some-> caller-subnet norm-str str/trim not-empty)
+        caller-sub (some-> caller-subnet schema/norm-str str/trim not-empty)
         sub-set (when (coll? subscribed-subnets)
-                  (into #{} (keep #(some-> % norm-str str/trim not-empty)) subscribed-subnets))
+                  (into #{} (keep #(some-> % schema/norm-str str/trim not-empty)) subscribed-subnets))
         enforce-privacy? (or (true? cross-subnet?) (some? caller-sub) (some? sub-set))]
     (if invalid-scope?
       []
@@ -1005,21 +996,21 @@
   "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bip-id]` and asserts
    normalized scalar governance BIP attributes."
   [ri subnet bip-id entry]
-  (let [sub-s (or (norm-str subnet) "global")
-        bid-s (or (norm-str bip-id) "")
+  (let [sub-s (or (schema/norm-str subnet) "global")
+        bid-s (or (schema/norm-str bip-id) "")
         e (or entry {})
         s (or (:status e) (:bip/status e) :draft)
         status (if (keyword? s) s (keyword (str s)))
         attrs (-> {:bip/key [sub-s bid-s] :bip/id bid-s :bip/subnet sub-s :bip/status status}
-                  (assoc-non-blank :bip/author (norm-lower (or (:author e) (:bip/author e))))
-                  (assoc-non-blank :bip/title (norm-str (or (:title e) (:bip/title e)))))]
+                  (assoc-non-blank :bip/author (norm-lower (schema/kget e :author :bip/author)))
+                  (assoc-non-blank :bip/title (schema/norm-str (schema/kget e :title :bip/title))))]
     (upsert-entity ri (bip-eid sub-s bid-s) attrs)))
 
 (defn query-bips
   "Indexed governance BIP query supporting optional `:subnet`, `:status`, `:author`."
   [ri {:keys [subnet status author]}]
   (let [db (:db (or ri (init-read-index)))
-        sub-f (when (some? subnet) (norm-str subnet))
+        sub-f (when (some? subnet) (schema/norm-str subnet))
         st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
         au-f (when (some? author) (norm-lower author))
         eids (query-eids db [[:bip/status st-f] [:bip/author au-f] [:bip/subnet sub-f]] :bip/key)]
@@ -1042,12 +1033,12 @@
     (if (or (nil? u) (str/blank? u))
       ri0
       (let [e (or entry {})
-            issued (or (:issued-epoch e) (:dir/issued-epoch e))
-            expires (or (:expires-epoch e) (:dir/expires-epoch e))
+            issued (schema/kget e :issued-epoch :dir/issued-epoch)
+            expires (schema/kget e :expires-epoch :dir/expires-epoch)
             attrs (cond-> (-> {:dir/uri u}
-                              (assoc-non-blank :dir/domain (norm-lower (or (:domain e) (:dir/domain e))))
-                              (assoc-non-blank :dir/nickname (norm-lower (or (:nickname e) (:dir/nickname e))))
-                              (assoc-non-blank :dir/pubkey (norm-lower (or (:pubkey e) (:dir/pubkey e)))))
+                              (assoc-non-blank :dir/domain (norm-lower (schema/kget e :domain :dir/domain)))
+                              (assoc-non-blank :dir/nickname (norm-lower (schema/kget e :nickname :dir/nickname)))
+                              (assoc-non-blank :dir/pubkey (norm-lower (schema/kget e :pubkey :dir/pubkey))))
                     (number? issued) (assoc :dir/issued-epoch (long issued))
                     (number? expires) (assoc :dir/expires-epoch (long expires)))]
         (upsert-entity ri0 (dir-eid u) attrs)))))
@@ -1081,15 +1072,15 @@
    PQ keys, tx/rx keys, nonces, or handshake secrets."
   [ri session-id entry]
   (let [ri0 (or ri (init-read-index))
-        sid (norm-str session-id)]
+        sid (schema/norm-str session-id)]
     (if (or (nil? sid) (str/blank? sid))
       ri0
       (let [e (or entry {})
-            st (when-let [raw-s (or (:state e) (:session/state e))]
+            st (when-let [raw-s (schema/kget e :state :session/state)]
                  (if (keyword? raw-s) raw-s (keyword (str raw-s))))
             attrs (cond-> (-> {:session/id sid}
-                              (assoc-non-blank :session/peer (norm-lower (or (:peer e) (:session/peer e))))
-                              (assoc-non-blank :session/subnet (norm-str (or (:subnet-id e) (:subnet e) (:session/subnet e)))))
+                              (assoc-non-blank :session/peer (norm-lower (schema/kget e :peer :session/peer)))
+                              (assoc-non-blank :session/subnet (schema/norm-str (or (:subnet-id e) (:subnet e) (:session/subnet e)))))
                     (some? st) (assoc :session/state st))]
         (upsert-entity ri0 (session-eid sid) attrs)))))
 
@@ -1099,7 +1090,7 @@
   (let [db (:db (or ri (init-read-index)))
         peer-f (when (some? peer) (norm-lower peer))
         st-f (when (some? state) (if (keyword? state) state (keyword (str state))))
-        sub-f (when (some? subnet) (norm-str subnet))
+        sub-f (when (some? subnet) (schema/norm-str subnet))
         eids (query-eids db [[:session/peer peer-f] [:session/state st-f] [:session/subnet sub-f]] :session/id)]
     (->> eids
          distinct
@@ -1128,7 +1119,7 @@
   [scope]
   (let [kw (cond
              (keyword? scope) scope
-             (and (string? scope) (not (str/blank? scope)))
+             (schema/non-blank-str? scope)
              (keyword (str/lower-case (str/replace (str/trim scope) #"^:+" "")))
              :else nil)]
     (case kw
@@ -1141,7 +1132,7 @@
   [kind]
   (cond
     (keyword? kind) kind
-    (and (string? kind) (not (str/blank? kind)))
+    (schema/non-blank-str? kind)
     (let [clean (str/replace (str/trim kind) #"^:+" "")
           idx-slash (str/index-of clean "/")]
       (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
@@ -1171,7 +1162,7 @@
 (defn- tally-diagnostics
   [diags]
   (reduce (fn [acc d]
-            (update acc (:code d) (fnil + 0) (long (or (:count d) 1))))
+            (update acc (:code d) (fnil + 0) (schema/long0 (:count d) 1)))
           {}
           diags))
 
@@ -1196,15 +1187,15 @@
            :diagnostics [{:fx/type :fx/diagnose :code :invalid-capability-record :count 1}]}
           (let [raw-scope (if (contains? cap :cap/scope) (:cap/scope cap) (:scope cap))
                 scope (normalize-capability-scope raw-scope)
-                sub-s (some-> (or (:cap/subnet-id cap) (:subnet-id cap) (:subnet cap)) norm-str str/trim)
+                sub-s (some-> (or (:cap/subnet-id cap) (:subnet-id cap) (:subnet cap)) schema/norm-str str/trim)
                 kind (normalize-cross-subnet-cap-kind (or (:cap/kind cap) (:kind cap) (:capability/type cap)))
                 pub-s (norm-lower (or (:agent/pubkey cap) (:pubkey cap) (:provider cap)))
-                agent-id (or (some-> (or (:agent/id cap) (:id cap)) norm-str str/trim not-empty)
+                agent-id (or (some-> (schema/kget cap :agent/id :id) schema/norm-str str/trim not-empty)
                              pub-s)
                 raw-price (if (contains? cap :cap/price-ech)
                             (:cap/price-ech cap)
                             (or (:price-ech cap) (:capability/price-echo cap) 0))
-                revoked? (boolean (or (:cap/revoked? cap) (:revoked? cap)))
+                revoked? (boolean (schema/kget cap :cap/revoked? :revoked?))
                 raw-seq (if (contains? cap :cap/seq) (:cap/seq cap) (:seq cap))
                 raw-exp-ep (if (contains? cap :cap/expires-epoch)
                              (:cap/expires-epoch cap)
@@ -1246,8 +1237,8 @@
               :else
               (let [eid (cross-subnet-cap-eid sub-s pub-s kind)
                     existing (entity->map db0 eid)
-                    old-seq (long (or (:cap/seq existing) 0))
-                    new-seq (long (or raw-seq 0))
+                    old-seq (schema/long0 (:cap/seq existing))
+                    new-seq (schema/long0 raw-seq)
                     stale-revocation-overwrite?
                     (and existing
                          (true? (:cap/revoked? existing))
@@ -1274,7 +1265,7 @@
                                            :existing-revoked? (boolean (:cap/revoked? existing))}}]}
                   (let [[ri1 tx] (next-tx ri0)
                         db1 (retract-entity db0 eid)
-                        blob-cid (some-> (or (:cap/blob-cid cap) (:blob-cid cap)) norm-str str/trim not-empty)
+                        blob-cid (some-> (schema/kget cap :cap/blob-cid :blob-cid) schema/norm-str str/trim not-empty)
                         attrs (cond-> {:cap/key [sub-s pub-s kind]
                                        :cap/subnet-id sub-s
                                        :cap/kind kind
@@ -1391,7 +1382,7 @@
   [db {:keys [subnets caller-subnet cap-kind require-trace-consent? trace-scope max-price-ech current-epoch now-ms] :as query}]
   (let [pair (extract-ri-and-db db)
         q (or query {})
-        caller-sub (some-> caller-subnet norm-str str/trim not-empty)
+        caller-sub (some-> caller-subnet schema/norm-str str/trim not-empty)
         require-consent? (if (contains? q :require-trace-consent?)
                            (boolean require-trace-consent?)
                            true)
@@ -1402,7 +1393,7 @@
         kind-filter (when (some? cap-kind)
                       (normalize-cross-subnet-cap-kind cap-kind))
         sub-set (when (seq subnets)
-                  (into #{} (keep #(some-> % norm-str str/trim not-empty)) subnets))]
+                  (into #{} (keep #(some-> % schema/norm-str str/trim not-empty)) subnets))]
     (cond
       (nil? pair)
       (let [diags [{:fx/type :fx/diagnose :code :invalid-db :count 1}]]
@@ -1682,8 +1673,8 @@
   "Monotonically retracts and asserts an allowlisted, IP-redacted `:digest` telemetry fact."
   [ri fact]
   (upsert-telemetry-fact* ri :digest fact max-telemetry-digests-per-node
-                          (fn [f] [(long (or (:telemetry/finalized-epoch f) 0))
-                                   (long (or (:telemetry/epoch f) 0))
+                          (fn [f] [(schema/long0 (:telemetry/finalized-epoch f))
+                                   (schema/long0 (:telemetry/epoch f))
                                    (str (:telemetry/key f))])))
 
 (defn upsert-telemetry-stall-event
@@ -1691,8 +1682,8 @@
    Evicts oldest stall events beyond `max-telemetry-stalls-per-node` (64) per node."
   [ri fact]
   (upsert-telemetry-fact* ri :stall fact max-telemetry-stalls-per-node
-                          (fn [f] [(long (or (:telemetry/started-ms f) 0))
-                                   (long (or (:telemetry/ended-ms f) 0))
+                          (fn [f] [(schema/long0 (:telemetry/started-ms f))
+                                   (schema/long0 (:telemetry/ended-ms f))
                                    (str (:telemetry/key f))])))
 
 (defn upsert-telemetry-daily-rollup
@@ -1701,7 +1692,7 @@
   [ri fact]
   (upsert-telemetry-fact* ri :daily-rollup fact max-telemetry-rollups-per-node
                           (fn [f] [(or (:telemetry/day-utc f) "")
-                                   (long (or (:telemetry/last-sample-ms f) 0))
+                                   (schema/long0 (:telemetry/last-sample-ms f))
                                    (str (:telemetry/key f))])))
 
 (defn hydrate-telemetry-digests
@@ -1768,8 +1759,7 @@
                              0
                              (concat all-rollups all-stalls))
         inferred-min (let [mins (keep (fn [r]
-                                        (let [v (or (:telemetry/first-sample-ms r)
-                                                    (:telemetry/started-ms r))]
+                                        (let [v (schema/kget r :telemetry/first-sample-ms :telemetry/started-ms)]
                                           (when (and (number? v) (pos? (long v))) (long v))))
                                       (concat all-rollups all-stalls))]
                        (when (seq mins) (apply min mins)))
@@ -1797,12 +1787,12 @@
         rollup-slices (keep (fn [r]
                               (let [r-start (long (or (:telemetry/first-sample-ms r) (:telemetry/started-ms r) 0))
                                     r-end (long (or (:telemetry/last-sample-ms r) (:telemetry/ended-ms r) r-start))
-                                    r-obs (long (or (:telemetry/observed-ms r) 0))
-                                    r-stall (long (or (:telemetry/stall-ms r) 0))
-                                    r-deploy (long (or (:telemetry/deploy-ms r) 0))
-                                    r-crash (long (or (:telemetry/crash-ms r) 0))
-                                    r-cnt (long (or (:telemetry/stall-count r) 0))
-                                    r-max (long (or (:telemetry/max-stall-ms r) 0))]
+                                    r-obs (schema/long0 (:telemetry/observed-ms r))
+                                    r-stall (schema/long0 (:telemetry/stall-ms r))
+                                    r-deploy (schema/long0 (:telemetry/deploy-ms r))
+                                    r-crash (schema/long0 (:telemetry/crash-ms r))
+                                    r-cnt (schema/long0 (:telemetry/stall-count r))
+                                    r-max (schema/long0 (:telemetry/max-stall-ms r))]
                                 (if (zero? eff-window-ms)
                                   {:node-id (:telemetry/node-id r)
                                    :observed-ms r-obs
@@ -1848,8 +1838,8 @@
                                       :else nil)))))
                             all-rollups)
         stall-slices (keep (fn [s]
-                             (let [s-start (long (or (:telemetry/started-ms s) 0))
-                                   s-end (long (or (:telemetry/ended-ms s) s-start))
+                             (let [s-start (schema/long0 (:telemetry/started-ms s))
+                                   s-end (schema/long0 (:telemetry/ended-ms s) s-start)
                                    s-dur (long (or (:telemetry/duration-ms s) (max 0 (- s-end s-start))))]
                                (if (zero? eff-window-ms)
                                  {:node-id (:telemetry/node-id s) :duration-ms s-dur :cause (:telemetry/cause s)}

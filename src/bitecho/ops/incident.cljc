@@ -130,9 +130,9 @@
   ([]
    (init-status-rate-limiter nil))
   ([opts]
-   {:limit (long (or (:limit opts) default-status-rate-limit))
-    :window-ms (long (or (:window-ms opts) default-status-window-ms))
-    :retry-after-sec (long (or (:retry-after-sec opts) default-status-retry-after-sec))
+   {:limit (schema/long0 (:limit opts) default-status-rate-limit)
+    :window-ms (schema/long0 (:window-ms opts) default-status-window-ms)
+    :retry-after-sec (schema/long0 (:retry-after-sec opts) default-status-retry-after-sec)
     :buckets {}
     :diagnostics {:rate-limited 0}}))
 
@@ -141,9 +141,9 @@
    Returns `{:allowed? bool :retry-after-sec int :remaining int :state new-state :diagnose diag-or-nil}`."
   [state ip now-ms]
   (let [st (or state (init-status-rate-limiter))
-        limit (long (or (:limit st) default-status-rate-limit))
-        window-ms (long (or (:window-ms st) default-status-window-ms))
-        retry-sec (long (or (:retry-after-sec st) default-status-retry-after-sec))
+        limit (schema/long0 (:limit st) default-status-rate-limit)
+        window-ms (schema/long0 (:window-ms st) default-status-window-ms)
+        retry-sec (schema/long0 (:retry-after-sec st) default-status-retry-after-sec)
         now (schema/long0 now-ms)
         norm-ip (if (schema/non-blank-str? ip) (str/trim ip) "unknown")
         cutoff (- now window-ms)

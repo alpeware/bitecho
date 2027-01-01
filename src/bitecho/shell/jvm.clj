@@ -200,7 +200,7 @@
   "BIP-061 Wave 4A/4B (Lumen 1029): Executes a single `:fx/cas` effect through `jvm-shell`
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [jvm-shell cas-fx]
-  (driver/exec-shell-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil) nil))
+  (driver/exec-shell-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (constantly nil) nil))
 
 (defn persist-jvm-barrier!
   "Synchronously executes an `SC-4` `:fx/persist` barrier through `jvm-shell`,

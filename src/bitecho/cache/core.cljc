@@ -106,7 +106,7 @@
    `S(b) = L + (f(b) * c(b)) / s_eff(b)`."
   [clock-l entry]
   (let [l-val (double (or clock-l 0.0))
-        freq (double (max 1 (long (or (:freq entry) 1))))
+        freq (double (max 1 (schema/long0 (:freq entry) 1)))
         cost (reacquisition-cost entry)
         s-eff (effective-size (:size-bytes entry))]
     (+ l-val (/ (* freq cost) s-eff))))
@@ -142,7 +142,7 @@
                    :size-bytes sz
                    :media-type mt
                    :tier (or tier (:tier existing) :historical-unreferenced)
-                   :freq (max 1 (long (or freq (if existing (inc (long (or (:freq existing) 1))) 1))))
+                   :freq (max 1 (long (or freq (if existing (inc (schema/long0 (:freq existing) 1)) 1))))
                    :chunk-count (max 1 (long (or chunk-count (:chunk-count existing) 1)))
                    :fetch-cost-factor (max 1.0 (double (or fetch-cost-factor (:fetch-cost-factor existing) 1.0)))
                    :last-access (long (or now-ms next-seq))
@@ -164,7 +164,7 @@
              (assoc :access-seq next-seq)
              (assoc-in [:entries norm]
                        (assoc entry
-                              :freq (inc (long (or (:freq entry) 1)))
+                              :freq (inc (schema/long0 (:freq entry) 1))
                               :last-access (long (or now-ms next-seq))))))
        idx))))
 
@@ -182,7 +182,7 @@
       index
       (-> index
           (update :entries dissoc norm-cid)
-          (update :total-bytes #(max 0 (- (long (or % 0)) (schema/long0 (:size-bytes existing)))))))))
+          (update :total-bytes #(max 0 (- (schema/long0 %) (schema/long0 (:size-bytes existing)))))))))
 
 (defn prune-inline-hot-blobs
   "BIP-025 F1: Purely bounds live in-memory `:blobs` in `state` to at most `max-hot-blobs`
@@ -208,10 +208,10 @@
    which are mutually exclusive for `artifact-get` / `artifact-get-chunked`."
   [cmd-map]
   (when (map? cmd-map)
-    (let [raw-path (or (get cmd-map "path") (:path cmd-map))
+    (let [raw-path (schema/kget cmd-map "path" :path)
           norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
                       (str/replace (str/trim (str raw-path)) #"^/+" ""))
-          raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+          raw-cid (schema/kget cmd-map "cid" :cid)
           has-cid? (boolean (and (some? raw-cid) (not (str/blank? (str raw-cid)))))]
       (boolean (and norm-path (not (str/blank? norm-path)) has-cid?)))))
 
@@ -244,7 +244,7 @@
         (when-not (conflicting-artifact-targets? cmd-map)
           (let [raw-path (str (or (get cmd-map "path") (:path cmd-map) ""))
                 path (str/replace (str/trim raw-path) #"^/+" "")
-                explicit-cid (schema/normalize-cid64 (or (get cmd-map "cid") (:cid cmd-map)))
+                explicit-cid (schema/normalize-cid64 (schema/kget cmd-map "cid" :cid))
                 ptr (when-not (str/blank? path)
                       (record/state-resolve-pointer state subnet path))
                 target-cid (or explicit-cid (schema/normalize-cid64 (:pointer/target ptr)))]
@@ -264,7 +264,7 @@
   (if-not (and (map? state) (map? cmd-map))
     []
     (let [v (str (or eff-verb (get cmd-map "cmd") (:cmd cmd-map) ""))
-          mode-raw (or (get cmd-map "mode") (:mode cmd-map))
+          mode-raw (schema/kget cmd-map "mode" :mode)
           put-delta? (and (= v "storage-put")
                           (contains? #{"swap" "delta" "auto"}
                                      (some-> mode-raw str str/lower-case str/trim)))

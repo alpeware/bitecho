@@ -267,7 +267,7 @@
            (wrap state (build-browser-help verb) {:ok? true :verb verb})
 
            (= verb "help")
-           (wrap state (build-browser-help (or (get cmd-map "verb") (get cmd-map "topic")))
+           (wrap state (build-browser-help (schema/kget cmd-map "verb" "topic"))
                  {:ok? true :verb "help"})
 
            :else
@@ -281,7 +281,7 @@
                  target-state (if (and has-light? status-cmd? (fn? proj-fn))
                                 (proj-fn base-target
                                          {:mesh-open-peers (long (or (count (:open-peers mesh-diag)) (:mesh-open-peers state) 0))
-                                          :relay-fallback-active? (boolean (or (:relay-fallback-healthy? state) (:relay-fallback-active? state)))
+                                          :relay-fallback-active? (boolean (schema/kget state :relay-fallback-healthy? :relay-fallback-active?))
                                           :connection-error (or (:last-error mesh-diag) (get-in state [:conn :last-error]) (:connection-error state))})
                                 base-target)
                  res (hub-dispatch/handle-command target-state cmd-map privkey-bytes (when (map? (:kernel state)) {:kernel (:kernel state)}))
@@ -316,9 +316,9 @@
                        norm-k (or (hub-common/normalize-pubkey-hex k-str) k-str)]
                    (if (and (string? norm-k) (map? v))
                      (assoc acc norm-k
-                            {:petname (or (:petname v) (get v "petname"))
+                            {:petname (schema/kget v :petname "petname")
                              :voice-id (or (:voice-id v) (:voiceId v) (get v "voice-id") (get v "voiceId"))
-                             :color (or (:color v) (get v "color"))})
+                             :color (schema/kget v :color "color")})
                      acc)))
                {}
                (merge base top))))
@@ -620,7 +620,7 @@
                                            max-browser-event-petname-len))
         voice-id (:voice-id rolodex)
         color (:color rolodex)
-        seq-num (parse-bounded-nonneg-int (or (:seq ev) (get ev "seq")))
+        seq-num (parse-bounded-nonneg-int (schema/kget ev :seq "seq"))
         raw-text (cond
                    (contains? ev :text) (:text ev)
                    (contains? ev "text") (get ev "text")
@@ -628,14 +628,14 @@
                    (contains? ev "message") (get ev "message")
                    :else nil)
         text-str (when (some? raw-text) (str raw-text))
-        ts-ms (or (parse-bounded-nonneg-int (or (:timestamp-ms ev) (:timestampMs ev) (get ev "timestampMs"))) 0)
+        ts-ms (or (parse-bounded-nonneg-int (schema/kget ev :timestamp-ms :timestampMs "timestampMs")) 0)
         event-id (or (cap-optional-str (or (:event-id ev) (:eventId ev) (get ev "eventId") (:msg-id ev))
                                        max-browser-event-id-len)
                      (str type-str ":" (or session-id subnet-id "node") ":" (or seq-num 0) ":" ts-ms))
-        kind-val (or (:kind ev) (get ev "kind"))
-        reason-val (cap-str (or (:reason ev) (get ev "reason")) max-browser-event-id-len)
-        phase-val (or (:phase ev) (get ev "phase"))
-        gen-val (parse-bounded-nonneg-int (or (:generation ev) (get ev "generation")))
+        kind-val (schema/kget ev :kind "kind")
+        reason-val (cap-str (schema/kget ev :reason "reason") max-browser-event-id-len)
+        phase-val (schema/kget ev :phase "phase")
+        gen-val (parse-bounded-nonneg-int (schema/kget ev :generation "generation"))
         has-enc? (or (contains? ev :encrypted)
                      (contains? ev :encrypted?)
                      (contains? ev "encrypted")
@@ -652,13 +652,13 @@
         kepoch-val (parse-bounded-nonneg-int (or (:key-epoch ev) (:key_epoch ev) (:keyEpoch ev)
                                                  (get ev "keyEpoch") (get ev "key_epoch")))
         suite-val (or (:suite-id ev) (:suite_id ev) (:suiteId ev) (get ev "suiteId") (get ev "suite_id"))
-        peer-val (cap-str (or (:peer ev) (get ev "peer")) max-browser-event-id-len)
+        peer-val (cap-str (schema/kget ev :peer "peer") max-browser-event-id-len)
         peer-pet-val (cap-optional-str (or (:peer-petname ev) (:peer_petname ev) (:peerPetname ev)
                                            (get ev "peerPetname") (get ev "peer_petname"))
                                        max-browser-event-petname-len)
-        transport-val (cap-optional-str (or (:transport ev) (get ev "transport"))
+        transport-val (cap-optional-str (schema/kget ev :transport "transport")
                                         max-browser-event-transport-len)
-        candidates-val (bound-browser-event-candidates (or (:candidates ev) (get ev "candidates")))
+        candidates-val (bound-browser-event-candidates (schema/kget ev :candidates "candidates"))
         has-zero-burn? (or (contains? ev :zero-burn) (contains? ev :zero_burn)
                            (contains? ev "zeroBurn") (contains? ev "zero_burn"))
         zero-burn-val (when has-zero-burn?
@@ -672,8 +672,8 @@
         offer-hash-val (cap-optional-str (or (:offer-hash ev) (:offer_hash ev) (:offerHash ev)
                                              (get ev "offerHash") (get ev "offer_hash"))
                                          max-browser-event-id-len)
-        burn-val (parse-bounded-nonneg-int (or (:burn ev) (get ev "burn")))
-        topic-val (cap-optional-str (or (:topic ev) (get ev "topic")) max-browser-event-id-len)]
+        burn-val (parse-bounded-nonneg-int (schema/kget ev :burn "burn"))
+        topic-val (cap-optional-str (schema/kget ev :topic "topic") max-browser-event-id-len)]
     (cond-> {:event-id event-id
              :type type-str
              :session-id session-id
@@ -806,12 +806,12 @@
         raw-base (or (:base-url m) (:baseUrl m) (get m "baseUrl") (get m "base_url"))
         norm-base (normalize-base-url raw-base)
         base-urls (if norm-base [norm-base] default-artifact-base-urls)
-        raw-cid (or (:cid m) (get m "cid"))
+        raw-cid (schema/kget m :cid "cid")
         raw-subnet (or (:subnet m) (:subnet-id m) (:subnetId m) (get m "subnet") (get m "subnetId"))
-        raw-path (or (:path m) (get m "path"))]
+        raw-path (schema/kget m :path "path")]
     (cond
       (some? raw-cid)
-      (let [cid-str (str/lower-case (str/trim (str raw-cid)))]
+      (let [cid-str (schema/lower-trim (str raw-cid))]
         (if (re-matches #"^[0-9a-f]{64}$" cid-str)
           {:ok? true
            :mode :cid
@@ -868,7 +868,7 @@
                 :reason "empty-artifact-bytes"}}
     (let [actual-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 data-bytes)))
           norm-expected (when (and (some? expected-cid) (not (str/blank? (str expected-cid))))
-                          (str/lower-case (str/trim (str expected-cid))))]
+                          (schema/lower-trim (str expected-cid)))]
       (if (and norm-expected (not= actual-cid norm-expected))
         {:ok? false
          :error "cid-mismatch"
@@ -894,8 +894,7 @@
                            (get m "content_type")
                            (:content_type m))
                        str str/trim not-empty)
-        art-name (some-> (or (get m "artifact_name")
-                             (:artifact_name m))
+        art-name (some-> (schema/kget m "artifact_name" :artifact_name)
                          str str/trim not-empty)
         inferred (when art-name
                    (hub-storage/infer-artifact-media-type art-name (or raw-mt fallback-ct)))]

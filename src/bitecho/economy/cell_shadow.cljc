@@ -83,7 +83,7 @@
 (defn- normalize-hex-64
   [s]
   (when (valid-hex-64? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn- safe-nonneg-int?
   [x]
@@ -135,7 +135,7 @@
     (let [{:keys [threshold pubkeys]} ms]
       (when (and (integer? threshold) (sequential? pubkeys))
         {:threshold (long threshold)
-         :pubkeys (mapv #(if (string? %) (str/lower-case (str/trim %)) %) pubkeys)}))))
+         :pubkeys (mapv #(if (string? %) (schema/lower-trim %) %) pubkeys)}))))
 
 (defn valid-owner-multisig?
   "Bounded validation for optional top-level `:vault` Cell `:owner-multisig`."
@@ -160,8 +160,8 @@
    `[\"bitecho-cell-id-v1\" network-uri network-genesis-cid origin-kind-name origin-id shadow-rev]`."
   [{:keys [network-uri network-genesis-cid origin-kind origin-id shadow-rev]}]
   ["bitecho-cell-id-v1"
-   (str (or network-uri ""))
-   (str/lower-case (str (or network-genesis-cid "")))
+   (str network-uri)
+   (str/lower-case (str network-genesis-cid))
    (name origin-kind)
    origin-id
    (schema/long0 shadow-rev)])
@@ -176,8 +176,8 @@
    `[\"bitecho-cell-nullifier-v1\" network-uri network-genesis-cid cell-id spend-kind-name spent-epoch]`."
   [{:keys [network-uri network-genesis-cid cell-id spend-kind spent-epoch]}]
   ["bitecho-cell-nullifier-v1"
-   (str (or network-uri ""))
-   (str/lower-case (str (or network-genesis-cid "")))
+   (str network-uri)
+   (str/lower-case (str network-genesis-cid))
    (str/lower-case (str cell-id))
    (name spend-kind)
    (schema/long0 spent-epoch)])
@@ -199,7 +199,7 @@
 
 (defn- sh-long
   [m k d]
-  (long (or (get m k) d)))
+  (schema/long0 (get m k) d))
 
 (defn- nil->0
   [x]
@@ -218,7 +218,7 @@
     {:schema-version 1
      :mode :active-cutover
      :network-uri (str (or (:network-uri opts) "devnet.bitecho.org"))
-     :network-genesis-cid (str/lower-case (str (or (:network-genesis-cid opts) "")))
+     :network-genesis-cid (str/lower-case (str (:network-genesis-cid opts)))
      :healthy? true :cells {} :by-origin {} :rev-by-origin {} :settled-cells {} :nullifiers {}
      :totals-by-origin {}
      :totals-by-custody {:bootstrap 0 :team 0 :partners 0 :ecosystem 0 :commercial 0}
@@ -520,7 +520,7 @@
    Fails closed if `sh` is unhealthy or has non-zero divergence/conservation errors."
   [sh {:keys [network-uri network-genesis-cid pre-reset-epoch]}]
   (let [n-uri (str (or network-uri (:network-uri sh)))
-        n-gen (str/lower-case (str (or network-genesis-cid "")))
+        n-gen (str/lower-case (str network-genesis-cid))
         rebase? (integer? pre-reset-epoch)
         pre-ep (when rebase? (long pre-reset-epoch))
         fail (fn [err detail] {:ok? false :error err :effects [(fx/diag-fx err detail)]})]
@@ -561,7 +561,7 @@
 
 (defn- normalize-cell-shadow-mode
   [raw]
-  (let [s (cond (keyword? raw) (name raw) (string? raw) (str/lower-case (str/trim raw)))]
+  (let [s (cond (keyword? raw) (name raw) (string? raw) (schema/lower-trim raw))]
     (when (and s (not (str/blank? s))) (keyword s))))
 
 (defn parse-cell-shadow-flags
@@ -675,7 +675,7 @@
 
                   :else
                   (let [c' (assoc c :amount (long amount) :asset-id asset)
-                        rev (max (long (get-in s [:rev-by-origin okey] 0)) (long (or (:shadow-rev c') 0)))]
+                        rev (max (long (get-in s [:rev-by-origin okey] 0)) (schema/long0 (:shadow-rev c')))]
                     [(-> s (assoc-in [:by-origin okey] cid)
                          (assoc-in [:rev-by-origin okey] rev) (add-cell-totals c' (long amount)))
                      fx]))))
@@ -694,7 +694,7 @@
    (let [eff (if (contains? valid-modes mode) mode :disabled)
          s (when (and (not= :disabled eff) (map? sh)) sh)
          live-cnt (if s (count (or (when (map? cells) cells) (:cells s) (:by-origin s))) 0)
-         l0 #(long (or % 0))
+         l0 #(schema/long0 %)
          tbo (:totals-by-origin s)
          km (fn [m ks] (into {} (map (fn [k] [(str/replace (name k) "-" "_") (l0 (get m k))])) ks))]
      (merge
@@ -762,7 +762,7 @@
                                          (and (some? payer) (not= owner payer))))
                       owner)]
       (assoc-some {:vault-id (:origin-id c) :balance (schema/long0 (:amount c))
-                   :vault-seq (long (or (:seq c) 1)) :puzzle-hash (:puzzle-cid c) :puzzle-cid (:puzzle-cid c)
+                   :vault-seq (schema/long0 (:seq c) 1) :puzzle-hash (:puzzle-cid c) :puzzle-cid (:puzzle-cid c)
                    :created-epoch (schema/long0 (:epoch c)) :status (if (= :live (:status c)) :active (:status c))}
                   :custody-bucket (or (:custody-bucket c) (:custody-bucket m))
                   :entity-uri (:entity-uri m) :threshold (:threshold m) :payer payer
@@ -775,8 +775,8 @@
   (when (and (map? c) (= :bounty-escrow (:origin-kind c)))
     (let [m (or (:meta c) {})
           gross (long (or (:gross-amount m) (:amount c) 0))
-          tbps (long (or (:take-bps m) 50))
-          bbps (long (or (:builder-bps m) 8450))
+          tbps (schema/long0 (:take-bps m) 50)
+          bbps (schema/long0 (:builder-bps m) 8450)
           pt (quot (* gross tbps) 10000)
           bn (quot (* gross bbps) 10000)]
       (assoc-some {:bounty-id (:origin-id c) :maintainer-pubkey (:owner c)
@@ -800,11 +800,11 @@
   "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
   [c]
   (when (and (map? c) (= :voucher-channel (:origin-kind c)))
-    (let [m (or (:meta c) {}) rem-a (schema/long0 (:amount c)) cap (long (or (:cap m) rem-a))
+    (let [m (or (:meta c) {}) rem-a (schema/long0 (:amount c)) cap (schema/long0 (:cap m) rem-a)
           base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
                 :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
                 :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
-                :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
+                :settlement-grace-epochs (schema/long0 (:settlement-grace-epochs m) 2)
                 :refunded? (not= :live (:status c))}]
       (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base))))
 

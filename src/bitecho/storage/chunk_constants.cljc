@@ -203,9 +203,9 @@
 (defn- map-chunk-entry
   [ch ki kc ks]
   (if (map? ch)
-    {ki (or (get ch "index") (:index ch))
-     kc (or (get ch "cid") (:cid ch))
-     ks (or (get ch "size") (:size ch))}
+    {ki (schema/kget ch "index" :index)
+     kc (schema/kget ch "cid" :cid)
+     ks (schema/kget ch "size" :size)}
     ch))
 
 (defn- normalize-manifest-keys
@@ -241,7 +241,7 @@
   ([raw-manifest] (validate-manifest raw-manifest {}))
   ([raw-manifest opts]
    (let [m (normalize-manifest-keys raw-manifest)
-         max-bytes (or (:max-bytes opts) (get opts "max_bytes"))]
+         max-bytes (schema/kget opts :max-bytes "max_bytes")]
      (cond
        (not (map? m))
        (fail-manifest :invalid-manifest "manifest-must-be-map")
@@ -332,7 +332,7 @@
   (when (map? env)
     {:manifest-cid (or (:manifest-cid env) (get env "manifest_cid") (get env "manifest-cid"))
      :owner-pubkey (or (:owner-pubkey env) (get env "owner_pubkey") (get env "owner-pubkey"))
-     :sig (or (:sig env) (get env "sig"))}))
+     :sig (schema/kget env :sig "sig")}))
 
 (defn verify-detached-owner-envelope
   "Verifies detached `{:manifest-cid :owner-pubkey :sig}` envelope(s) against `manifest`.
@@ -350,8 +350,7 @@
             envelopes (cond
                         (nil? envelope-or-envelopes) []
                         (map? envelope-or-envelopes)
-                        (if-let [sigs (or (:signatures envelope-or-envelopes)
-                                          (get envelope-or-envelopes "signatures"))]
+                        (if-let [sigs (schema/kget envelope-or-envelopes :signatures "signatures")]
                           (mapv normalize-envelope sigs)
                           [(normalize-envelope envelope-or-envelopes)])
                         (sequential? envelope-or-envelopes)
@@ -470,7 +469,7 @@
    `text/html` is permitted ONLY with `Content-Security-Policy: sandbox` (no allow-same-origin).
    Any non-allowlisted MIME type falls back to `application/octet-stream`."
   [raw-ct]
-  (let [norm (str/lower-case (str/trim (str (or raw-ct ""))))]
+  (let [norm (schema/lower-trim (str raw-ct))]
     (cond
       (contains? allowed-blob-content-types norm)
       {:content-type norm :sandbox-csp? false}
@@ -620,8 +619,8 @@
                       "content_type" (or content-type "application/octet-stream")
                       "chunk_size" (long (or chunk-size default-chunk-bytes))
                       "total_bytes" (schema/long0 total-bytes)
-                      "total_sha256" (when (string? total-sha256) (str/lower-case (str/trim total-sha256)))
-                      "state_owner" (when (string? state-owner) (str/lower-case (str/trim state-owner)))
+                      "total_sha256" (when (string? total-sha256) (schema/lower-trim total-sha256))
+                      "state_owner" (when (string? state-owner) (schema/lower-trim state-owner))
                       "retention_policy" {"grace_epochs" (long (or grace-epochs min-grace-epochs))}
                       "chunks" (vec (or chunks []))}
         val-res (validate-manifest raw-manifest (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
@@ -646,7 +645,7 @@
   ([state subnet path explicit-seq]
    (resolve-chunked-pointer-seq state subnet path explicit-seq 0))
   ([state subnet path explicit-seq remote-seq]
-   (let [clean-path (str/replace (str/trim (str (or path ""))) #"^/+" "")
+   (let [clean-path (str/replace (str/trim (str path)) #"^/+" "")
          local-seq (core-record/state-min-seq state subnet clean-path)
          rem-s (schema/long0 remote-seq)
          prev-seq (max local-seq rem-s)
@@ -693,7 +692,7 @@
 (defn- norm-non-blank-lower
   [s]
   (when (schema/non-blank-str? s)
-    (str/lower-case (str/trim s))))
+    (schema/lower-trim s)))
 
 (defn extract-manifest-cids
   "Extracts `{k normalized-val}` for present `manifest-cid-keys` in map `m`."

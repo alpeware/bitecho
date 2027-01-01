@@ -835,7 +835,7 @@
    (let [priv-bytes (if (string? my-priv) (basalt/hex->bytes my-priv) my-priv)
          peer-bytes (if (string? peer-pub) (basalt/hex->bytes peer-pub) peer-pub)
          shared-secret (x25519-shared-secret priv-bytes peer-bytes)
-         salt-str (str (or offer-hash ""))]
+         salt-str (str offer-hash)]
      (derive-channel-keys shared-secret salt-str role))))
 
 (defn derive-hybrid-session-keys
@@ -1027,8 +1027,8 @@
   ([rx-key seq-num ciphertext aad suite-or-opts]
    (if (map? suite-or-opts)
      (open-message rx-key seq-num ciphertext aad
-                   (or (:session-suite suite-or-opts) (:expected-suite suite-or-opts))
-                   (or (:frame-suite suite-or-opts) (:suite suite-or-opts))
+                   (schema/kget suite-or-opts :session-suite :expected-suite)
+                   (schema/kget suite-or-opts :frame-suite :suite)
                    (select-keys suite-or-opts [:require-pqc?]))
      (open-message rx-key seq-num ciphertext aad suite-or-opts suite-or-opts nil)))
   ([rx-key seq-num ciphertext aad]
@@ -1047,11 +1047,11 @@
         caller (str (or (:caller offer-map) (get offer-map "caller") ""))
         callee (str (or (:callee offer-map) (get offer-map "callee") ""))
         eph (str (or (:caller-ephemeral-pub offer-map) (get offer-map "caller_ephemeral_pub") (get offer-map "caller-ephemeral-pub") ""))
-        epoch (schema/parse-long-safe (or (:epoch offer-map) (get offer-map "epoch")) 0)
+        epoch (schema/parse-long-safe (schema/kget offer-map :epoch "epoch") 0)
         price (schema/parse-long-safe (or (:price offer-map) (get offer-map "price") (:burn offer-map) (get offer-map "burn")) 0)
         home-node (or (:home-node offer-map) (get offer-map "home_node") (get offer-map "home-node") "")
         hn-str (if (keyword? home-node) (name home-node) (str home-node))
-        dac (or (:dac offer-map) (get offer-map "dac"))
+        dac (schema/kget offer-map :dac "dac")
         dac-id (when dac (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id") (:dac_id dac)))
         suites (or (:crypto-suites offer-map) (get offer-map "crypto_suites") (get offer-map "crypto-suites"))
         suites-str (when (seq suites)

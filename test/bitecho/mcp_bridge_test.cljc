@@ -104,19 +104,19 @@
                       :self-origin "https://bitecho.org"
                       :source-matched? true
                       :envelope (bridge/wrap-bridge-envelope {"jsonrpc" "2.0" "id" "t-list" "method" "tools/list"})})]
-        (is (= :execute-rpc (:action d-inbox)))
-        (is (true? (get-in d-inbox [:rpc-req "params" "arguments" "peek"])))
-        (is (= :execute-rpc (:action d-ctl-inbox)))
-        (is (true? (get-in d-ctl-inbox [:rpc-req "params" "arguments" "args" "peek"])))
-        (is (= :execute-rpc (:action d-ctl-wait)))
-        (is (true? (get-in d-ctl-wait [:rpc-req "params" "arguments" "args" "peek"])))
-        (is (= :direct-response (:action d-tools)))
+        (is (and (= :execute-rpc (:action d-inbox))
+                 (true? (get-in d-inbox [:rpc-req "params" "arguments" "peek"]))
+                 (= :execute-rpc (:action d-ctl-inbox))
+                 (true? (get-in d-ctl-inbox [:rpc-req "params" "arguments" "args" "peek"]))
+                 (= :execute-rpc (:action d-ctl-wait))
+                 (true? (get-in d-ctl-wait [:rpc-req "params" "arguments" "args" "peek"]))
+                 (= :direct-response (:action d-tools))))
         (let [tnames (set (map #(get % "name") (get-in d-tools [:rpc-response "result" "tools"])))
               st-tool (first (filter #(= "bitecho_storage" (get % "name"))
                                      (get-in d-tools [:rpc-response "result" "tools"])))]
-          (is (not (contains? tnames "bitecho_connect")))
-          (is (not (contains? tnames "bitecho_send")))
-          (is (not (contains? tnames "bitecho_ctl")))
+          (is (and (not (contains? tnames "bitecho_connect"))
+                   (not (contains? tnames "bitecho_send"))
+                   (not (contains? tnames "bitecho_ctl"))))
           (is (= ["get" "list" "artifact_get" "artifact_list"]
                  (get-in st-tool ["inputSchema" "properties" "op" "enum"]))))))
 
@@ -139,9 +139,9 @@
                   :source-matched? true
                   :envelope (mk-env "m-1" tool args)})]
           (is (false? (:ok? d)) (str "expected deny for " tool))
-          (is (= :reject (:action d)))
-          (is (= :mcp-bridge-mutation-denied (:error d)))
-          (is (= -32001 (get-in d [:rpc-response "error" "code"])))
+          (is (and (= :reject (:action d))
+                   (= :mcp-bridge-mutation-denied (:error d))
+                   (= -32001 (get-in d [:rpc-response "error" "code"]))))
           (is (= :fx/diagnose (get-in d [:diagnostics 0 :fx/type]))))))
 
     (testing ":allow-with-confirm routes legitimate mutations to :confirm-and-execute, yet permanently blocks key/backup cmds"
@@ -164,9 +164,9 @@
                          :source-matched? true
                          :envelope (mk-env "f-1" "bitecho_ctl" {"cmd" bad-cmd})
                          :policy {:mutation-policy :allow-with-confirm}})]
-          (is (false? (:ok? d-forbid)))
-          (is (= :mcp-bridge-forbidden-command (:error d-forbid)))
-          (is (= -32003 (get-in d-forbid [:rpc-response "error" "code"])))
+          (is (and (false? (:ok? d-forbid))
+                   (= :mcp-bridge-forbidden-command (:error d-forbid))
+                   (= -32003 (get-in d-forbid [:rpc-response "error" "code"]))))
           (is (= :fx/diagnose (get-in d-forbid [:diagnostics 0 :fx/type]))))))))
 
 (deftest bridge-source-envelope-manifest-and-redaction-test
@@ -216,15 +216,15 @@
                        :policy {:allowed-subnets #{"bitecho.org/infra"}}})))))
 
     (testing "sandbox flags & app URL validator fail closed against sandbox escapes and /\\evil normalization"
-      (is (false? (:ok? (bridge/validate-sandbox-flags "" nil))))
-      (is (false? (:ok? (bridge/validate-sandbox-flags "allow-same-origin" nil))))
-      (is (false? (:ok? (bridge/validate-sandbox-flags "allow-scripts allow-same-origin" nil))))
-      (is (true? (:ok? (bridge/validate-sandbox-flags "allow-scripts" nil))))
-      (is (false? (:ok? (bridge/validate-app-url "//evil.example/app" {:self-origin "https://bitecho.org"}))))
-      (is (false? (:ok? (bridge/validate-app-url "/\\evil.example/app" {:self-origin "https://bitecho.org"}))))
-      (is (false? (:ok? (bridge/validate-app-url "javascript:alert(1)" {:self-origin "https://bitecho.org"}))))
-      (is (false? (:ok? (bridge/validate-app-url "https://evil.example/app" {:self-origin "https://bitecho.org"}))))
-      (is (true? (:ok? (bridge/validate-app-url "/app/tracker/index.html" {:self-origin "https://bitecho.org"}))))
+      (is (and (false? (:ok? (bridge/validate-sandbox-flags "" nil)))
+               (false? (:ok? (bridge/validate-sandbox-flags "allow-same-origin" nil)))
+               (false? (:ok? (bridge/validate-sandbox-flags "allow-scripts allow-same-origin" nil)))
+               (true? (:ok? (bridge/validate-sandbox-flags "allow-scripts" nil)))
+               (false? (:ok? (bridge/validate-app-url "//evil.example/app" {:self-origin "https://bitecho.org"})))
+               (false? (:ok? (bridge/validate-app-url "/\\evil.example/app" {:self-origin "https://bitecho.org"})))
+               (false? (:ok? (bridge/validate-app-url "javascript:alert(1)" {:self-origin "https://bitecho.org"})))
+               (false? (:ok? (bridge/validate-app-url "https://evil.example/app" {:self-origin "https://bitecho.org"})))
+               (true? (:ok? (bridge/validate-app-url "/app/tracker/index.html" {:self-origin "https://bitecho.org"})))))
       (is (true? (:ok? (bridge/validate-app-url "https://bitecho.org/app/tracker/" {:self-origin "https://bitecho.org"})))))
 
     (testing "sanitize-bridge-response recursively strips private keys, passphrases, keystores, and host-local LAN/path/PID fields"
@@ -244,19 +244,19 @@
                                                            "keystore" {:seed "xyz"}}]}}}
             clean (bridge/sanitize-bridge-response raw)
             sc (get-in clean ["result" "structuredContent"])]
-        (is (= "302a3005..." (get sc "pubkey")))
-        (is (= "[REDACTED]" (get sc "privkey_hex")))
-        (is (= "[REDACTED]" (get sc "lan_ip")))
-        (is (= "[REDACTED]" (get sc "lan-ip")))
-        (is (= "[REDACTED]" (get sc "mdns_hostname")))
-        (is (= "[REDACTED]" (get sc "default_p2p_candidates")))
-        (is (= "[REDACTED]" (get sc "events_out")))
-        (is (= "[REDACTED]" (get sc "state_dir")))
-        (is (= "[REDACTED]" (get-in sc ["instance_lock" "lock_id"])))
-        (is (= "[REDACTED]" (get-in sc ["instance_lock" "holder_pid"])))
-        (is (= "single" (get-in sc ["instance_lock" "role"])))
-        (is (= "[REDACTED]" (get-in sc ["nested" 0 "passphrase"])))
-        (is (= "[REDACTED]" (get-in sc ["nested" 0 "custom_secret_token"])))
+        (is (and (= "302a3005..." (get sc "pubkey"))
+                 (= "[REDACTED]" (get sc "privkey_hex"))
+                 (= "[REDACTED]" (get sc "lan_ip"))
+                 (= "[REDACTED]" (get sc "lan-ip"))
+                 (= "[REDACTED]" (get sc "mdns_hostname"))
+                 (= "[REDACTED]" (get sc "default_p2p_candidates"))
+                 (= "[REDACTED]" (get sc "events_out"))
+                 (= "[REDACTED]" (get sc "state_dir"))
+                 (= "[REDACTED]" (get-in sc ["instance_lock" "lock_id"]))
+                 (= "[REDACTED]" (get-in sc ["instance_lock" "holder_pid"]))
+                 (= "single" (get-in sc ["instance_lock" "role"]))
+                 (= "[REDACTED]" (get-in sc ["nested" 0 "passphrase"]))
+                 (= "[REDACTED]" (get-in sc ["nested" 0 "custom_secret_token"]))))
         (is (= "[REDACTED]" (get-in sc ["nested" 0 "keystore"])))))))
 
 #?(:clj
@@ -264,12 +264,12 @@
      (testing "Rule 6 structural guards: pure .cljc bridge zero JS/secret leakage and browser_main exports mcpBridge"
        (let [bridge-src (slurp (io/file "src/bitecho/light_node/mcp_bridge.cljc"))
              browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))]
-         (is (not (str/includes? bridge-src "js/window")))
-         (is (not (str/includes? bridge-src "js/BroadcastChannel")))
-         (is (str/includes? browser-src "[bitecho.light-node.mcp-bridge :as mcp-bridge]"))
-         (is (str/includes? browser-src "defn build-browser-mcp-app-bridge"))
-         (is (str/includes? browser-src "\"mcpBridge\" browser-mcp-bridge-api"))
-         (is (str/includes? browser-src "(gobj/set light-node-api k v)"))
+         (is (and (not (str/includes? bridge-src "js/window"))
+                  (not (str/includes? bridge-src "js/BroadcastChannel"))
+                  (str/includes? browser-src "[bitecho.light-node.mcp-bridge :as mcp-bridge]")
+                  (str/includes? browser-src "defn build-browser-mcp-app-bridge")
+                  (str/includes? browser-src "\"mcpBridge\" browser-mcp-bridge-api")
+                  (str/includes? browser-src "(gobj/set light-node-api k v)")))
          (is (str/includes? browser-src "(gobj/set api k v)"))))))
 
 #?(:cljs
@@ -304,12 +304,12 @@
                                           "close" (fn [] nil)}]
                             (swap! bc-instances conj inst)
                             inst))]
-         (is (some? ln-bridge))
-         (is (some? bb-bridge))
-         (is (fn? (gobj/get bridge-api "mountIframe")))
-         (is (fn? (gobj/get bridge-api "startBroadcastChannel")))
-         (is (fn? (gobj/get bridge-api "launchApp")))
-         (is (false? (gobj/get (.validateAppUrl bridge-api "/\\evil.com" #js {"selfOrigin" "https://bitecho.org"}) "ok")))
+         (is (and (some? ln-bridge)
+                  (some? bb-bridge)
+                  (fn? (gobj/get bridge-api "mountIframe"))
+                  (fn? (gobj/get bridge-api "startBroadcastChannel"))
+                  (fn? (gobj/get bridge-api "launchApp"))
+                  (false? (gobj/get (.validateAppUrl bridge-api "/\\evil.com" #js {"selfOrigin" "https://bitecho.org"}) "ok"))))
          (is (false? (gobj/get ((gobj/get bridge-api "mountIframe")
                                 #js {"contentWindow" iframe-win "getAttribute" (fn [_] nil)}
                                 #js {"window" fake-win "selfOrigin" "https://bitecho.org"})
@@ -380,14 +380,14 @@
                    (fn []
                      (let [iframe-by-id (into {} (map (fn [e] [(get-in e [:msg "payload" "id"]) e]) @posted-iframe))
                            bc-by-id (into {} (map (fn [m] [(get-in m ["payload" "id"]) m]) @posted-bc))]
-                       (is (nil? (get iframe-by-id "bad-src")))
-                       (is (= "*" (get-in iframe-by-id ["ro-1" :target-origin])))
-                       (is (= "[REDACTED]" (get-in iframe-by-id ["ro-1" :msg "payload" "result" "structuredContent" "privkey_hex"])))
-                       (is (= -32002 (get-in iframe-by-id ["mut-deny" :msg "payload" "error" "code"])))
-                       (is (= "https://bitecho.org" (get-in iframe-by-id ["mut-ok" :target-origin])))
-                       (is (= false (get-in iframe-by-id ["mut-ok" :msg "payload" "result" "isError"])))
-                       (is (= false (get-in bc-by-id ["bc-ro" "payload" "result" "isError"])))
-                       (is (= -32001 (get-in bc-by-id ["bc-mut" "payload" "error" "code"])))
+                       (is (and (nil? (get iframe-by-id "bad-src"))
+                                (= "*" (get-in iframe-by-id ["ro-1" :target-origin]))
+                                (= "[REDACTED]" (get-in iframe-by-id ["ro-1" :msg "payload" "result" "structuredContent" "privkey_hex"]))
+                                (= -32002 (get-in iframe-by-id ["mut-deny" :msg "payload" "error" "code"]))
+                                (= "https://bitecho.org" (get-in iframe-by-id ["mut-ok" :target-origin]))
+                                (= false (get-in iframe-by-id ["mut-ok" :msg "payload" "result" "isError"]))
+                                (= false (get-in bc-by-id ["bc-ro" "payload" "result" "isError"]))
+                                (= -32001 (get-in bc-by-id ["bc-mut" "payload" "error" "code"]))))
                        ((gobj/get mounted "unmount"))
                        ((gobj/get bc-ctrl "close"))
                        (done)))
@@ -526,16 +526,16 @@
                              r-evil (get by-id "tracker-evil-base")
                              r-leak (first @leak-posted)
                              leak-txt (get-in r-leak ["payload" "result" "content" 0 "text"])]
-                         (is (= false (get-in r-ok ["payload" "result" "isError"])))
-                         (is (= cid (get sc "cid")))
-                         (is (= payload-txt (get sc "text")))
-                         (is (= true (get-in r-unsig ["payload" "result" "isError"])))
-                         (is (= true (get-in r-evil ["payload" "result" "isError"])))
+                         (is (and (= false (get-in r-ok ["payload" "result" "isError"]))
+                                  (= cid (get sc "cid"))
+                                  (= payload-txt (get sc "text"))
+                                  (= true (get-in r-unsig ["payload" "result" "isError"]))
+                                  (= true (get-in r-evil ["payload" "result" "isError"]))))
                          (is (= "untrusted-artifact-base-url"
                                 (get-in r-evil ["payload" "result" "structuredContent" "error"])))
-                         (is (not (some #(re-find #"evil\.example" %) @fetched-urls)))
-                         (is (= "[REDACTED]" (get-in r-leak ["payload" "result" "structuredContent" "lan_ip"])))
-                         (is (not (str/includes? leak-txt "192.168.1.9")))
+                         (is (and (not (some #(re-find #"evil\.example" %) @fetched-urls))
+                                  (= "[REDACTED]" (get-in r-leak ["payload" "result" "structuredContent" "lan_ip"]))
+                                  (not (str/includes? leak-txt "192.168.1.9"))))
                          (is (not (str/includes? leak-txt "/tmp/events.jsonl"))))
                        (finally
                          ((gobj/get leak-ctrl "close"))
@@ -599,10 +599,10 @@
                          "payload" rpc}
           unscoped-env (bridge/wrap-bridge-envelope rpc)
           other-bridge-env (bridge/wrap-bridge-envelope rpc {:target-bridge-id "bridge-other"})]
-      (is (true? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/tracker-bc-0123abcd")))
-      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1")))
-      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/short")))
-      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/bad space 1234")))
+      (is (and (true? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/tracker-bc-0123abcd"))
+               (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1"))
+               (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/short"))
+               (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/bad space 1234"))))
 
       (let [d-ok (bridge/evaluate-bridge-request
                   {:transport :broadcast-channel
@@ -610,9 +610,9 @@
                    :self-origin "https://bitecho.org"
                    :envelope scoped-env
                    :policy {:require-scoped-bc-reply? true}})]
-        (is (true? (:ok? d-ok)))
-        (is (= :execute-rpc (:action d-ok)))
-        (is (= "bitecho-mcp-v1/reply/tracker-bc-0123abcd" (:reply-channel d-ok)))
+        (is (and (true? (:ok? d-ok))
+                 (= :execute-rpc (:action d-ok))
+                 (= "bitecho-mcp-v1/reply/tracker-bc-0123abcd" (:reply-channel d-ok))))
         (is (= "tracker-tab-1" (:client-id d-ok))))
 
       (let [d-bad (bridge/evaluate-bridge-request
@@ -753,10 +753,10 @@
                    (try
                      (is (empty? (get @posted-by-ch "bitecho-mcp-v1")))
                      (let [scoped-msgs (get @posted-by-ch "bitecho-mcp-v1/reply/scoped-req-123456")]
-                       (is (= 1 (count scoped-msgs)))
-                       (is (= "bitecho-mcp-v1/reply/scoped-req-123456" (get-in scoped-msgs [0 "reply_channel"])))
-                       (is (= "statusz-tab-9" (get-in scoped-msgs [0 "client_id"])))
-                       (is (= false (get-in scoped-msgs [0 "payload" "result" "isError"])))
+                       (is (and (= 1 (count scoped-msgs))
+                                (= "bitecho-mcp-v1/reply/scoped-req-123456" (get-in scoped-msgs [0 "reply_channel"]))
+                                (= "statusz-tab-9" (get-in scoped-msgs [0 "client_id"]))
+                                (= false (get-in scoped-msgs [0 "payload" "result" "isError"]))))
                        (is (some #{"bitecho-mcp-v1/reply/scoped-req-123456"} @closed-chs)))
                      (is (= -32600 (get-in @strict-posted [0 :msg "payload" "error" "code"])))
                      (is (= "untrusted-artifact-base-url"
@@ -840,9 +840,9 @@
     (let [valid-env {"channel" bridge/mcp-bridge-channel
                      "app_origin" "app://demo"
                      "reply_channel" "bitecho-mcp-v1/reply/abc12345"}]
-      (is (true? (bridge/attributed-bc-envelope? valid-env "https://bitecho.org" "https://bitecho.org")))
-      (is (false? (bridge/attributed-bc-envelope? valid-env "https://evil.test" "https://bitecho.org")))
-      (is (false? (bridge/attributed-bc-envelope? (dissoc valid-env "reply_channel") "https://bitecho.org" "https://bitecho.org")))
+      (is (and (true? (bridge/attributed-bc-envelope? valid-env "https://bitecho.org" "https://bitecho.org"))
+               (false? (bridge/attributed-bc-envelope? valid-env "https://evil.test" "https://bitecho.org"))
+               (false? (bridge/attributed-bc-envelope? (dissoc valid-env "reply_channel") "https://bitecho.org" "https://bitecho.org"))))
       (is (= {"ok" true "reply_channel" "r1" "client_id" "c1"}
              (bridge/build-bc-scoped-reply {"ok" true} "r1" "c1")))))
 
@@ -881,9 +881,9 @@
                                                                  :path "apps/hello.html" :signatureVerified true
                                                                  :html "<html><body>hi</body></html>"}
                                                           :computed-cid cid})]
-      (is (false? (:ok? bad-launch)))
-      (is (= :artifact-cid-mismatch (:error bad-launch)))
-      (is (true? (:ok? ok-launch)))
+      (is (and (false? (:ok? bad-launch))
+               (= :artifact-cid-mismatch (:error bad-launch))
+               (true? (:ok? ok-launch))))
       (let [ms (bridge/build-artifact-app-mount-spec {:allowed-peers ["p1"]} (:art-chk ok-launch) "nonce-1")]
         (is (= "nonce-1" (get-in ms [:mount-opts :mountNonce])))
         (is (= "allow-scripts" (get-in ms [:result-extras "sandbox"]))))

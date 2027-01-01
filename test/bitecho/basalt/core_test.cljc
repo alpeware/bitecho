@@ -25,9 +25,9 @@
 (deftest ^{:doc "Tests creation of peer records."} peer-creation-test
   (testing "creates a peer with proper hashed id"
     (let [peer (basalt/make-peer "127.0.0.1" 8080 (make-32-bytes))]
-      (is (= "127.0.0.1" (:ip peer)))
-      (is (= 8080 (:port peer)))
-      (is (some? (:pubkey peer)))
+      (is (and (= "127.0.0.1" (:ip peer))
+               (= 8080 (:port peer))
+               (some? (:pubkey peer))))
       (is (= 64 (count (:hash peer)))))))
 
 (deftest ^{:doc "Tests for sybil collision resistance."} peer-sybil-collision-test
@@ -89,9 +89,9 @@
           selected-1 (basalt/select-peers rng view 1)
           selected-2 (basalt/select-peers rng view 2)
           selected-4 (basalt/select-peers rng view 4)]
-      (is (= 1 (count selected-1)))
-      (is (= 2 (count selected-2)))
-      (is (= 3 (count selected-4)))
+      (is (and (= 1 (count selected-1))
+               (= 2 (count selected-2))
+               (= 3 (count selected-4))))
       (is (every? (set (map :peer view)) selected-2)))))
 
 (deftest ^{:doc "Tests resetting slots and dynamic sampling."} reset-slots-test
@@ -109,13 +109,13 @@
           updated-view (:view result)
           samples (:samples result)
           next-r (:next-r result)]
-      (is (= 1 next-r))
-      (is (= 2 (count samples)))
-      (is (some #(= p4 %) samples))
-      (is (some #(= p1 %) samples))
-      (is (= 4 (count updated-view)))
-      (is (not= "seed3" (:seed (nth updated-view 3))))
-      (is (not= "seed0" (:seed (nth updated-view 0))))
+      (is (and (= 1 next-r)
+               (= 2 (count samples))
+               (some #(= p4 %) samples)
+               (some #(= p1 %) samples)
+               (= 4 (count updated-view))
+               (not= "seed3" (:seed (nth updated-view 3)))
+               (not= "seed0" (:seed (nth updated-view 0)))))
       (is (= 4 (count (remove #(nil? (:peer %)) updated-view)))))))
 
 (deftest ^{:doc "Tests deterministic slot seed derivation."} derive-slot-seed-test
@@ -147,10 +147,10 @@
         pubkey "node-pubkey-abc"
         init-view (basalt/init-view [] 4 entropy pubkey)]
     (testing "init-view generates slots matching derive-slot-seed for each slot index"
-      (is (= 4 (count init-view)))
-      (is (= (:seed (nth init-view 0)) (basalt/derive-slot-seed entropy pubkey 0)))
-      (is (= (:seed (nth init-view 1)) (basalt/derive-slot-seed entropy pubkey 1)))
-      (is (= (:seed (nth init-view 2)) (basalt/derive-slot-seed entropy pubkey 2)))
+      (is (and (= 4 (count init-view))
+               (= (:seed (nth init-view 0)) (basalt/derive-slot-seed entropy pubkey 0))
+               (= (:seed (nth init-view 1)) (basalt/derive-slot-seed entropy pubkey 1))
+               (= (:seed (nth init-view 2)) (basalt/derive-slot-seed entropy pubkey 2))))
       (is (= (:seed (nth init-view 3)) (basalt/derive-slot-seed entropy pubkey 3))))
 
     (testing "reset-slots with deterministic entropy matches init-view seed for that index"
@@ -172,10 +172,10 @@
     (testing "reset-slots-deterministic yields identical seeds across repeated runs"
       (let [res1 (basalt/reset-slots-deterministic init-view entropy pubkey 0 2)
             res2 (basalt/reset-slots-deterministic init-view entropy pubkey 0 2)]
-        (is (= (:view res1) (:view res2)))
-        (is (= (:samples res1) (:samples res2)))
-        (is (= (:next-r res1) (:next-r res2)))
-        (is (= (:seed (nth (:view res1) 0)) (basalt/derive-slot-seed entropy pubkey 0)))
+        (is (and (= (:view res1) (:view res2))
+                 (= (:samples res1) (:samples res2))
+                 (= (:next-r res1) (:next-r res2))
+                 (= (:seed (nth (:view res1) 0)) (basalt/derive-slot-seed entropy pubkey 0))))
         (is (= (:seed (nth (:view res1) 1)) (basalt/derive-slot-seed entropy pubkey 1)))))
 
     (testing "reset-slots-rng yields deterministic results given seeded RNG"

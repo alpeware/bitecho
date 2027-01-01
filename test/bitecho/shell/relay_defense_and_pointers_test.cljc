@@ -194,9 +194,9 @@
                              :verify-sig-fn (fn [_] (swap! verify-calls inc) true)})]
       (is (= 0 @decode-calls) "F1: decode MUST NOT run for oversize or banned transport frames")
       (is (= 0 @verify-calls) "F1: Ed25519 verify MUST NOT run for oversize or banned transport frames")
-      (is (not= :allow (:action dec-over)))
-      (is (= :oversize-frame (:violation dec-over)))
-      (is (seq effs-over))
+      (is (and (not= :allow (:action dec-over))
+               (= :oversize-frame (:violation dec-over))
+               (seq effs-over)))
       (is (= :ban (:action dec-banned)))))
 
   (testing "Axiom N2: hard ceiling on :max-relay-hops cannot be widened by config, and self-target loops fail closed"
@@ -226,10 +226,10 @@
                            :now-ms 6100
                            :decode-fn (fn [] self-loop-msg)
                            :verify-sig-fn (fn [_] true)})]
-      (is (= defense/HARD-MAX-RELAY-HOPS (defense/effective-max-relay-hops (:policy st0))))
-      (is (not= :allow (:action dec-hop2)))
-      (is (= :relay-loop-or-ttl (:violation dec-hop2)))
-      (is (not= :allow (:action dec-loop)))
+      (is (and (= defense/HARD-MAX-RELAY-HOPS (defense/effective-max-relay-hops (:policy st0)))
+               (not= :allow (:action dec-hop2))
+               (= :relay-loop-or-ttl (:violation dec-hop2))
+               (not= :allow (:action dec-loop))))
       (is (= :relay-loop-or-ttl (:violation dec-loop))))))
 
 (deftest priority-shedding-and-unanchored-target-scope-test
@@ -260,9 +260,9 @@
                            :now-ms 7010
                            :decode-fn (fn [] msg)
                            :verify-sig-fn (fn [_] true)})]
-      (is (= :drop (:action dec-unauth)))
-      (is (= :relay-pressure-shed (:reason dec-unauth)))
-      (is (some #(= :relay-pressure-shed (:reason %)) effs-unauth))
+      (is (and (= :drop (:action dec-unauth))
+               (= :relay-pressure-shed (:reason dec-unauth))
+               (some #(= :relay-pressure-shed (:reason %)) effs-unauth)))
       (is (= :allow (:action dec-auth)))))
 
   (testing "INC-001 unanchored destination scope: restricts unanchored relay legs to allowed targets"
@@ -304,16 +304,16 @@
           [st2 effs2] (defense/transition-defense-policy st1 {:generation 1 :policy {:max-tracked-sources 16}})
           summary (defense/defense-status-summary st2 {:relay-legs-active 3})
           wire (status/normalize-defense-summary-wire summary)]
-      (is (= 2 (:policy-generation st1)))
-      (is (= 2048 (get-in st1 [:policy :max-tracked-sources])))
-      (is (empty? effs1))
+      (is (and (= 2 (:policy-generation st1))
+               (= 2048 (get-in st1 [:policy :max-tracked-sources]))
+               (empty? effs1)))
       (is (= 2 (:policy-generation st2)) "Stale generation MUST NOT overwrite policy")
-      (is (= 2048 (get-in st2 [:policy :max-tracked-sources])))
-      (is (some #(= :stale-defense-policy-ignored (:reason %)) effs2))
-      (is (= 1 (get-in st2 [:diagnostics :stale-defense-policy-ignored])))
-      (is (true? (get wire "enabled")))
-      (is (= 2048 (get wire "max_tracked_sources")))
-      (is (= 3 (get wire "relay_legs_active")))
+      (is (and (= 2048 (get-in st2 [:policy :max-tracked-sources]))
+               (some #(= :stale-defense-policy-ignored (:reason %)) effs2)
+               (= 1 (get-in st2 [:diagnostics :stale-defense-policy-ignored]))
+               (true? (get wire "enabled"))
+               (= 2048 (get wire "max_tracked_sources"))
+               (= 3 (get wire "relay_legs_active"))))
       (is (= "nominal" (get wire "pressure_state")))))
 
   (testing "Light-node handle-wire-p2p-hub-relay rejects hop-count > 1 and self-loop fail-closed"
@@ -472,9 +472,9 @@
   (testing "Axiom F6: :defense/sources is registered in bitecho.state.root passing BIP-028 3-question contract"
     (let [root (status/init-state-root)
           spec (get-in root [:shell/registries :defense/sources])]
-      (is (some? spec))
-      (is (true? (status/valid-registry-spec? spec)))
-      (is (= 4096 (get-in spec [:registry/bound :max-entries])))
+      (is (and (some? spec)
+               (true? (status/valid-registry-spec? spec))
+               (= 4096 (get-in spec [:registry/bound :max-entries]))))
       (is (every? status/valid-registry-spec? (vals (:shell/registries root))))))
 
   (testing "Regression (Full-Network Sim catch + Axiom N3): attacker oversize on IP A MUST NOT throttle legit peer on nil-opts dispatch, and hop-count=1 to self delivers locally"
@@ -702,12 +702,12 @@
           [st3 dec3 effs3] (defense/evaluate-dtls-ingress-connect
                             st2 {:transport-ip ip :now-ms 1200})
           summary (defense/defense-status-summary st3 {:now-ms 1200})]
-      (is (= :drop (:action dec1)))
-      (is (some fx/diagnose? effs1))
-      (is (= :ban (:action dec2)))
-      (is (some fx/diagnose? effs2))
-      (is (= :ban (:action dec3)))
-      (is (some fx/diagnose? effs3))
+      (is (and (= :drop (:action dec1))
+               (some fx/diagnose? effs1)
+               (= :ban (:action dec2))
+               (some fx/diagnose? effs2)
+               (= :ban (:action dec3))
+               (some fx/diagnose? effs3)))
       (is (pos? (:active-bans summary))))))
 
 ;; =============================================================================
@@ -762,10 +762,10 @@
                           (<= pct-lo pct-hi)
                           (= 0.0 pct-0)
                           (<= diff-hi 0.0051)))))
-    (is (nil? (status/compute-fd-utilization-pct nil 4096)))
-    (is (nil? (status/compute-fd-utilization-pct 24 nil)))
-    (is (nil? (status/compute-fd-utilization-pct 24 0)))
-    (is (nil? (status/compute-fd-utilization-pct 24 -10)))
+    (is (and (nil? (status/compute-fd-utilization-pct nil 4096))
+             (nil? (status/compute-fd-utilization-pct 24 nil))
+             (nil? (status/compute-fd-utilization-pct 24 0))
+             (nil? (status/compute-fd-utilization-pct 24 -10))))
     (is (= 75.0 (status/compute-fd-utilization-pct 3072 4096)))))
 
 (deftest prop-evaluate-os-thresholds-fd-pressure-invariant
@@ -819,16 +819,16 @@
             [t3 e3] (status/evaluate-os-thresholds t2 {:open_fds 600 :fd_limit_soft 1000})
             [t4 e4] (status/evaluate-os-thresholds t3 {:open_fds 599 :fd_limit_soft 1000})
             [t5 e5] (status/evaluate-os-thresholds t4 {:open_fds 750 :fd_limit_soft 1000})]
-        (is (some #(= :fd-pressure-high (:reason %)) e1))
-        (is (true? (get-in t1 [:active :fd_pressure_high])))
-        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e2)))
-        (is (true? (get-in t2 [:active :fd_pressure_high])))
-        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e3)))
-        (is (true? (get-in t3 [:active :fd_pressure_high])))
-        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e4)))
-        (is (false? (get-in t4 [:active :fd_pressure_high])))
-        (is (some #(= :fd-pressure-high (:reason %)) e5))
-        (is (true? (get-in t5 [:active :fd_pressure_high])))
+        (is (and (some #(= :fd-pressure-high (:reason %)) e1)
+                 (true? (get-in t1 [:active :fd_pressure_high]))
+                 (empty? (filter #(= :fd-pressure-high (:reason %)) e2))
+                 (true? (get-in t2 [:active :fd_pressure_high]))
+                 (empty? (filter #(= :fd-pressure-high (:reason %)) e3))
+                 (true? (get-in t3 [:active :fd_pressure_high]))
+                 (empty? (filter #(= :fd-pressure-high (:reason %)) e4))
+                 (false? (get-in t4 [:active :fd_pressure_high]))
+                 (some #(= :fd-pressure-high (:reason %)) e5)
+                 (true? (get-in t5 [:active :fd_pressure_high]))))
         (is (= 2 (get-in t5 [:counts :fd_pressure_high])))))
     (testing "missing fd_limit_soft does not spuriously fire :fd-pressure-high"
       (let [t0 (status/init-os-threshold-state)
@@ -857,17 +857,17 @@
           browser-st (status/render-status
                       {:pubkey "abc" :subnet-id "devnet.bitecho.org"}
                       {:runtime :browser})]
-      (is (= 3200 (get-in full-st [:os "open_fds"])))
-      (is (= 4096 (get-in full-st [:os "fd_limit_soft"])))
-      (is (= 78.13 (get-in full-st [:os "fd_utilization_pct"])))
-      (is (true? (get-in full-st [:os "fd_pressure"])))
-      (is (= 1 (get-in full-st [:diagnostics :fd_pressure_high])))
+      (is (and (= 3200 (get-in full-st [:os "open_fds"]))
+               (= 4096 (get-in full-st [:os "fd_limit_soft"]))
+               (= 78.13 (get-in full-st [:os "fd_utilization_pct"]))
+               (true? (get-in full-st [:os "fd_pressure"]))
+               (= 1 (get-in full-st [:diagnostics :fd_pressure_high]))))
 
-      (is (= 3200 (get-in light-st ["os" "open_fds"])))
-      (is (= 4096 (get-in light-st ["os" "fd_limit_soft"])))
-      (is (= 78.13 (get-in light-st ["os" "fd_utilization_pct"])))
-      (is (true? (get-in light-st ["os" "fd_pressure"])))
-      (is (= 2 (get-in light-st ["diagnostics" "fd_pressure_high"])))
+      (is (and (= 3200 (get-in light-st ["os" "open_fds"]))
+               (= 4096 (get-in light-st ["os" "fd_limit_soft"]))
+               (= 78.13 (get-in light-st ["os" "fd_utilization_pct"]))
+               (true? (get-in light-st ["os" "fd_pressure"]))
+               (= 2 (get-in light-st ["diagnostics" "fd_pressure_high"]))))
 
       (is (not (contains? browser-st "os")))))
 
@@ -875,12 +875,12 @@
     (let [ev-high (status/build-fd-pressure-event {:open_fds 3072 :fd_limit_soft 4096})
           ev-low (status/build-fd-pressure-event {:open_fds 24 :fd_limit_soft 4096})
           ev-nil (status/build-fd-pressure-event {:open_fds 24 :fd_limit_soft nil})]
-      (is (= "fd-pressure-high" (get ev-high "event")))
-      (is (= 3072 (get ev-high "open_fds")))
-      (is (= 4096 (get ev-high "fd_limit_soft")))
-      (is (= 75.0 (get ev-high "fd_utilization_pct")))
-      (is (= 75.0 (get ev-high "threshold_pct")))
-      (is (nil? ev-low))
+      (is (and (= "fd-pressure-high" (get ev-high "event"))
+               (= 3072 (get ev-high "open_fds"))
+               (= 4096 (get ev-high "fd_limit_soft"))
+               (= 75.0 (get ev-high "fd_utilization_pct"))
+               (= 75.0 (get ev-high "threshold_pct"))
+               (nil? ev-low)))
       (is (nil? ev-nil)))))
 
 ;; =============================================================================
@@ -1089,10 +1089,10 @@
                  (assoc :epoch 5 :vault-state (:state r-v)))
           res (hub-dispatch/handle-command st {"cmd" "vault-status"} (:private root-kp))
           resp (hub-common/fx-reply res)]
-      (is (true? (get resp "ok")))
-      (is (= 1 (get resp "vaults_count")))
-      (is (true? (get resp "conservation_ok")))
-      (is (= 37800000000 (get resp "root_unallocated")))
+      (is (and (true? (get resp "ok"))
+               (= 1 (get resp "vaults_count"))
+               (true? (get resp "conservation_ok"))
+               (= 37800000000 (get resp "root_unallocated"))))
       (is (= 4200000000 (get-in resp ["vaults" "vault:state-root/ecosystem" "balance"])))))
 
   (testing "spend-dac-issue defaults to Simon's decided 1,000,000 ECH cap and 720-epoch (30-day) expiry"
@@ -1343,18 +1343,18 @@
                 (str "Expected >= 70% size reduction: legacy=" legacy-size " new=" new-size))
           ;; 4. Local persistence decode succeeds even when uncompressed payload > 1 MiB
           roundtripped (hub-pers/decode-light-state encoded-new)]
-      (is (map? roundtripped))
-      (is (= 512 (count (:broadcast-inbox roundtripped))))
-      (is (= [dm-entry] (:inbox roundtripped)))
-      (is (= 256 (count (:event-queue roundtripped))))
-      (is (= (set seen-ids) (:broadcast-seen roundtripped)))
-      (is (= seen-ids (:broadcast-seen-order roundtripped)))
-      (is (= "1111111111111111111111111111111111111111111111111111111111111111" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1"))))
-      (is (= "2222222222222222222222222222222222222222222222222222222222222222" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2"))))
+      (is (and (map? roundtripped)
+               (= 512 (count (:broadcast-inbox roundtripped)))
+               (= [dm-entry] (:inbox roundtripped))
+               (= 256 (count (:event-queue roundtripped)))
+               (= (set seen-ids) (:broadcast-seen roundtripped))
+               (= seen-ids (:broadcast-seen-order roundtripped))
+               (= "1111111111111111111111111111111111111111111111111111111111111111" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1")))
+               (= "2222222222222222222222222222222222222222222222222222222222222222" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2")))))
       ;; BIP-064 Wave 2: legacy :artifact-pointers / :pointers stripped on disk and lifted into canonical :record-table
-      (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
-      (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :pointers)))
-      (is (not (contains? roundtripped :artifact-pointers)))
+      (is (and (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers))
+               (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :pointers))
+               (not (contains? roundtripped :artifact-pointers))))
       ;; 5. Untrusted network decode-wire-strict MUST STILL reject > 1 MiB BTEC frame!
       (let [thrown-reason (try
                             (fressian/decode-wire-strict encoded-new)
@@ -1374,15 +1374,15 @@
 
 (deftest item10-relay-only-sync-fallback-and-flag-inventory-test
   (testing "Relay-only / proxy-only (`--transport connect` / `http-relay`) skips in-band UDP/TCP fallback, retries backup relays, and registers `--relay-only`"
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only true})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "http-relay"})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :http-relay})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :connect})))
-    (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {})))
-    (is (true? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
-    (is (some #{"--relay-only"} cli/known-command-flags))
+    (is (and (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only true}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "http-relay"}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :http-relay}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :connect}))
+             (true? (hub-pers/should-attempt-inband-chain-state-fallback? {}))
+             (true? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"}))
+             (some #{"--relay-only"} cli/known-command-flags)))
     ;; Backup relay fallback chain: primary + backup ns1->ns2->ns3 deduplicated in order
     (let [devnet-boot {:nodes {:n1 {:ip "35.212.172.159"}}}
           urls (hub-pers/bootstrap-relay-urls devnet-boot {})]
@@ -1418,9 +1418,9 @@
      (testing "JVM shell records counted :ignored-stale diagnostic when rejecting stale agent RPCs (Gate 5b)"
        (let [agent-conns (atom {[:anon 42] (core-mesh/init-mesh-conn-state {:now-ms 1000})})
              updated (shell-mesh/record-ignored-stale-rpc! agent-conns [:anon 42] :query-chain-state 3)]
-         (is (= 1 (:ignored-stale updated)))
-         (is (= 1 (get-in @agent-conns [[:anon 42] :ignored-stale])))
-         (is (= :ignore-stale (get-in @agent-conns [[:anon 42] :last-diagnostic :code])))
+         (is (and (= 1 (:ignored-stale updated))
+                  (= 1 (get-in @agent-conns [[:anon 42] :ignored-stale]))
+                  (= :ignore-stale (get-in @agent-conns [[:anon 42] :last-diagnostic :code]))))
          (is (= :stale-agent-rpc (get-in @agent-conns [[:anon 42] :last-diagnostic :reason])))))))
 
 ;; =============================================================================
@@ -1518,10 +1518,10 @@
                                            :pointer/anchor-cid cid1
                                            :pointer/chain-depth 1
                                            :pointer/proof {:proof/type :self}})]
-      (is (= "bitecho-pointer-v1" (first (data/canonical-pointer-signing-payload p-full))))
-      (is (= "bitecho-pointer-v2" (first (data/canonical-pointer-signing-payload p-delta))))
-      (is (true? (:ok? (data/verify-pointer p-full))))
-      (is (true? (:ok? (data/verify-pointer p-delta))))
+      (is (and (= "bitecho-pointer-v1" (first (data/canonical-pointer-signing-payload p-full)))
+               (= "bitecho-pointer-v2" (first (data/canonical-pointer-signing-payload p-delta)))
+               (true? (:ok? (data/verify-pointer p-full)))
+               (true? (:ok? (data/verify-pointer p-delta)))))
       ;; Simulated legacy v1 verifier (stripping :delta fields and verifying with v1 tag) rejects v2 signature!
       (let [legacy-stripped (dissoc p-delta :pointer/mode :pointer/prev-cid :pointer/anchor-cid :pointer/chain-depth)
             legacy-res (data/verify-pointer legacy-stripped)]
@@ -1642,17 +1642,17 @@
                                             :chain-bytes (:chain-bytes r1)
                                             :base-bytes (:base-bytes r1)})
           blobs {(:cid r0) (:blob r0) (:cid r1) (:blob r1) (:cid r2) (:blob r2)}]
-      (is (= :full (:mode r0)))
-      (is (= :delta (:mode r1)))
-      (is (= :delta (:mode r2)))
+      (is (and (= :full (:mode r0))
+               (= :delta (:mode r1))
+               (= :delta (:mode r2))))
       ;; Delta blob is much smaller than full base blob!
       (is (< (fressian/count-bytes (:blob/bytes (:blob r1))) (/ (fressian/count-bytes (:blob/bytes (:blob r0))) 10)))
 
       ;; Cold walk-back B_0 -> D_1 -> D_2 reconstructs exact doc2
       (let [cold (storage/unpack-delta-chain {:privkey priv :pubkey pub :pointer (:pointer r2) :blobs-by-cid blobs})]
-        (is (true? (:ok? cold)))
-        (is (= doc2 (:data cold)))
-        (is (= 3 (:seq cold)))
+        (is (and (true? (:ok? cold))
+                 (= doc2 (:data cold))
+                 (= 3 (:seq cold))))
         (is (= 2 (:hops cold))))
 
       ;; Warm 1-RTT fast path reconstructs from cached doc1 + ONLY D_2 blob (without B_0/D_1!)
@@ -1770,12 +1770,12 @@
             com-rst (hub-dispatch/commit-storage-put-compat st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
             st3 (:state com-rst)
             idx-full (first (read-index/query-pointers (:read-index st3) {:kind :storage :subnet "devnet"}))]
-        (is (= :delta (:pointer/mode idx-delta)))
-        (is (= b0-cid (:pointer/anchor-cid idx-delta)))
-        (is (= 1 (:pointer/chain-depth idx-delta)))
-        (is (= b1-cid (:pointer/target-cid idx-delta)))
-        (is (nil? (:pointer/mode idx-full)))
-        (is (nil? (:pointer/anchor-cid idx-full)))
+        (is (and (= :delta (:pointer/mode idx-delta))
+                 (= b0-cid (:pointer/anchor-cid idx-delta))
+                 (= 1 (:pointer/chain-depth idx-delta))
+                 (= b1-cid (:pointer/target-cid idx-delta))
+                 (nil? (:pointer/mode idx-full))
+                 (nil? (:pointer/anchor-cid idx-full))))
         (is (nil? (:pointer/chain-depth idx-full)))))))
 
 (deftest round2-adversarial-fixes-regression-test
@@ -2108,18 +2108,18 @@
           edn-norm (relay/normalize-verified-chain-state-snapshot signed)
           json-norm (relay/normalize-verified-chain-state-snapshot (json-roundtrip signed))
           snake-norm (relay/normalize-verified-chain-state-snapshot (snapshot->snake-case-json-map signed))]
-      (is (some? signed))
-      (is (some? edn-norm))
-      (is (some? json-norm))
-      (is (some? snake-norm))
-      (is (= 0 (:balance json-norm)))
-      (is (= 0 (:spendable json-norm)))
-      (is (= [faucet-vdac] (:vault-spend-dacs edn-norm)))
-      (is (= [faucet-vdac] (:vault-spend-dacs json-norm)))
-      (is (= [faucet-vdac] (:vault-spend-dacs snake-norm)))
-      (is (nil? (relay/normalize-verified-chain-state-snapshot nil)))
-      (is (nil? (relay/normalize-verified-chain-state-snapshot "not-a-map")))
-      (is (nil? (relay/normalize-verified-chain-state-snapshot (dissoc signed :signature))))
+      (is (and (some? signed)
+               (some? edn-norm)
+               (some? json-norm)
+               (some? snake-norm)
+               (= 0 (:balance json-norm))
+               (= 0 (:spendable json-norm))
+               (= [faucet-vdac] (:vault-spend-dacs edn-norm))
+               (= [faucet-vdac] (:vault-spend-dacs json-norm))
+               (= [faucet-vdac] (:vault-spend-dacs snake-norm))
+               (nil? (relay/normalize-verified-chain-state-snapshot nil))
+               (nil? (relay/normalize-verified-chain-state-snapshot "not-a-map"))
+               (nil? (relay/normalize-verified-chain-state-snapshot (dissoc signed :signature)))))
       #?(:clj
          (testing "JVM shell infra/normalize-http-chain-state-snapshot delegates cleanly to relay"
            (let [infra-res (relay/normalize-verified-chain-state-snapshot (json-roundtrip signed))]

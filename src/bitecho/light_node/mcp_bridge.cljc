@@ -263,7 +263,7 @@
    - `:tool` curated tool name
    Forces `:peek true` on read-only `inbox`/`wait`/`wait-event` calls and rejects explicit non-true `peek`."
   [tool-name raw-args]
-  (let [tname (str/trim (str (or tool-name "")))
+  (let [tname (str/trim (str tool-name))
         args (stringify-keys-shallow raw-args)
         translated (mcp/tool-call->cmd-map tname args)]
     (if-not (:ok? translated)
@@ -272,7 +272,7 @@
        :tool tname
        :error (:error translated)}
       (let [cmd-map0 (:cmd-map translated)
-            cmd (str (or (get cmd-map0 "cmd") ""))
+            cmd (str (get cmd-map0 "cmd"))
             [safety cmd-map]
             (cond
               (contains? forbidden-bridge-cmds cmd)
@@ -292,7 +292,7 @@
 
               (= tname "bitecho_storage")
               (let [op (str/lower-case (str (or (get args "op")
-                                                (if (or (get args "path") (get args "cid"))
+                                                (if (schema/kget args "path" "cid")
                                                   "artifact_get"
                                                   "list"))))]
                 (if (contains? read-only-storage-ops op)
@@ -328,7 +328,7 @@
                                        [cmd-map0 args nested])
                         peer-ok? (or (nil? raw-peer)
                                      (contains? #{"ns1" "ns2" "ns3" "node1" "node2" "node3" "all" "fleet"}
-                                                (str/lower-case (str/trim (str raw-peer)))))]
+                                                (schema/lower-trim (str raw-peer))))]
                     (if (or has-url? (not peer-ok?))
                       [:forbidden cmd-map0]
                       [:read-only cmd-map0]))
@@ -413,7 +413,7 @@
   [{:keys [authority path cid media-type signature-verified? html]}]
   (let [auth (when (string? authority) (str/trim authority))
         p (when (string? path) (str/trim path))
-        c (when (string? cid) (str/lower-case (str/trim cid)))
+        c (when (string? cid) (schema/lower-trim cid))
         mt (when (string? media-type)
              (-> media-type str/trim str/lower-case (str/replace #"\s*;\s*" "; ")))]
     (cond
@@ -458,7 +458,7 @@
    - Injects `hosted-html-strict-csp` `<meta>` before any `<script>` or `<link>` tag
      (even on malformed HTML lacking `<head>`)."
   [html]
-  (let [raw (str (or html ""))
+  (let [raw (str html)
         stripped (-> raw
                      (str/replace #"(?is)<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>" "")
                      (str/replace #"(?is)<base\b[^>]*>" ""))
@@ -623,7 +623,7 @@
 
       (and (= t-mode :post-message)
            (some? (:mount-nonce pol))
-           (not= (str (:mount-nonce pol)) (str (or (:mount-nonce env-res) ""))))
+           (not= (str (:mount-nonce pol)) (str (:mount-nonce env-res))))
       (reject-decision req-id :mcp-bridge-nonce-mismatch -32001
                        "Hosted app mount_nonce mismatch" :mcp-bridge-nonce-mismatch)
 
@@ -654,7 +654,7 @@
                        :mcp-bridge-unscoped-reply-rejected)
 
       :else
-      (let [method (str (or (get raw-req "method") ""))]
+      (let [method (str (get raw-req "method"))]
         (attach-bc-scope
          (if-not (contains? bridge-allowed-rpc-methods method)
            (reject-decision req-id :mcp-bridge-method-not-allowed -32601
@@ -680,7 +680,7 @@
 
              :else
              (let [params (stringify-keys-shallow (get raw-req "params"))
-                   tool-name (str (or (get params "name") ""))
+                   tool-name (str (get params "name"))
                    raw-args (stringify-keys-shallow (get params "arguments"))
                    cls (classify-tool-call tool-name raw-args)
                    cmd-map (:cmd-map cls)
@@ -753,15 +753,15 @@
                  (and (= tool-name "bitecho_ctl")
                       (contains? #{"rpc" "repl"} (:cmd cls))
                       (or (some? (:allowed-peers pol)) (some? (:app-origin pol)))
-                      (let [eff-peers (set (map #(str/lower-case (str/trim (str %))) (or (:allowed-peers pol) #{})))
+                      (let [eff-peers (set (map #(schema/lower-trim (str %)) (or (:allowed-peers pol) #{})))
                             nested (stringify-keys-shallow (get raw-args "args"))
                             nested-peer (get nested "peer")
                             top-peer (get raw-args "peer")
                             peer-raw (or nested-peer top-peer)
-                            peer-norm (when (string? peer-raw) (str/lower-case (str/trim peer-raw)))
+                            peer-norm (when (string? peer-raw) (schema/lower-trim peer-raw))
                             conflict? (and (some? nested-peer) (some? top-peer)
-                                           (not= (str/lower-case (str/trim (str nested-peer)))
-                                                 (str/lower-case (str/trim (str top-peer)))))]
+                                           (not= (schema/lower-trim (str nested-peer))
+                                                 (schema/lower-trim (str top-peer))))]
                         (or conflict?
                             (nil? peer-norm)
                             (not (contains? eff-peers peer-norm)))))
@@ -805,7 +805,7 @@
                                                              "peer" "session_id" "session-id" "to")
                                            peer-val (or (get nested "peer") (get raw-args "peer"))
                                            stamped (cond-> nested
-                                                     (string? peer-val) (assoc "peer" (str/lower-case (str/trim peer-val)))
+                                                     (string? peer-val) (assoc "peer" (schema/lower-trim peer-val))
                                                      (:app-origin pol) (assoc "app_origin" (str (:app-origin pol)))
                                                      (:app-cid pol) (assoc "app_cid" (str (:app-cid pol)))
                                                      (:capability-scope pol) (assoc "capability_scope" (str (:capability-scope pol))))]
@@ -955,15 +955,15 @@
 
       :ok
       (let [req-id (schema/safe-map-get raw-req "id")
-            app-origin (str (or (schema/safe-map-get env-clj "app_origin") ""))
-            app-cid (str (or (schema/safe-map-get env-clj "app_cid") ""))
+            app-origin (str (schema/safe-map-get env-clj "app_origin"))
+            app-cid (str (schema/safe-map-get env-clj "app_cid"))
             id-chk (verify-app-fn app-origin app-cid)]
         (if-not (:ok? id-chk)
           {:plan :deny
            :req-id req-id
            :code -32003
            :message (str "App origin verification failed: " (name (:error id-chk)))}
-          (let [method (str (or (schema/safe-map-get raw-req "method") ""))
+          (let [method (str (schema/safe-map-get raw-req "method"))
                 raw-params (or (schema/safe-map-get raw-req "params") {})
                 stripped-res (artifact-browser/strip-caller-app-fields raw-params)]
             (if-not (:ok? stripped-res)
@@ -972,7 +972,7 @@
                :code -32003
                :message (name (:error stripped-res))}
               (let [params (:value stripped-res)
-                    tool-name (str (or (schema/safe-map-get params "name") ""))
+                    tool-name (str (schema/safe-map-get params "name"))
                     raw-args (or (schema/safe-map-get params "arguments") {})
                     scope (artifact-browser/classify-app-rpc-scope
                            method tool-name raw-args
@@ -980,7 +980,7 @@
                     safe-params (if (and (not= :paid-mutation scope) (map? (schema/safe-map-get params "arguments")))
                                   (assoc params "arguments" (artifact-browser/strip-payment-fields raw-args))
                                   params)
-                    cmd (str (or (schema/safe-map-get raw-args "cmd") ""))
+                    cmd (str (schema/safe-map-get raw-args "cmd"))
                     nested-args (or (schema/safe-map-get raw-args "args") {})
                     op (str (or (schema/safe-map-get raw-args "op") (schema/safe-map-get nested-args "op") ""))
                     peer (str (or (schema/safe-map-get nested-args "peer") (schema/safe-map-get raw-args "peer") ""))
@@ -1032,18 +1032,18 @@
   "Pure validation & mount-spec builder for `launchArtifactApp`."
   [{:keys [opts computed-cid]}]
   (let [m (if (map? opts) opts {})
-        html-str (str (or (:html m) ""))
-        claimed-cid (str/lower-case (str/trim (str (or (:cid m) ""))))
+        html-str (str (:html m))
+        claimed-cid (str/lower-case (str/trim (str (:cid m))))
         cid-match? (and (not (str/blank? claimed-cid))
                         (= claimed-cid computed-cid))
         art-chk (if-not cid-match?
                   {:ok? false :error :artifact-cid-mismatch}
                   (validate-hosted-html-artifact
-                   {:authority (or (:authority m) (:pubkey m))
+                   {:authority (schema/kget m :authority :pubkey)
                     :path (:path m)
                     :cid claimed-cid
                     :media-type (or (:mediaType m) (:media-type m) (:media_type m) "text/html")
-                    :signature-verified? (boolean (or (:signatureVerified m) (:signature-verified? m)))
+                    :signature-verified? (boolean (schema/kget m :signatureVerified :signature-verified?))
                     :html html-str}))]
     (if-not (:ok? art-chk)
       {:ok? false :error (:error art-chk)}
@@ -1093,7 +1093,7 @@
 (defn verify-attributed-app-pointer
   "Pure verifier for attributed artifact-app origin + CID against cached/light-state pointers."
   [app-origin app-cid cached light-state match-ptr-fn verify-ptr-fn]
-  (let [norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))
+  (let [norm-cid (when (string? app-cid) (schema/lower-trim app-cid))
         parsed (artifact-browser/parse-app-origin app-origin)
         all-ptrs (when light-state (vals (core-record/state-all-pointers light-state)))
         eff (match-ptr-fn parsed norm-cid all-ptrs cached verify-ptr-fn)]

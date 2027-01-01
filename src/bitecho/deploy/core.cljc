@@ -62,7 +62,7 @@
    (if (keyword? event-type) (name event-type) (str event-type))
    (str (or prev-hash genesis-prev-hash))
    (or payload {})
-   (str (or signer ""))])
+   (str signer)])
 
 (defn make-audit-record
   "Constructs a signed (when `privkey` is provided) hash-chained deployment audit record."
@@ -122,7 +122,7 @@
                   true
 
                   (and (string? signer)
-                       (str/starts-with? (str/lower-case (str/trim signer)) "echp1")
+                       (str/starts-with? (schema/lower-trim signer) "echp1")
                        (map? (:principal-proof record)))
                   (try
                     (true? (:ok? (principal/verify-principal-proof
@@ -1217,8 +1217,8 @@
              member-results (mapv (fn [m]
                                     (principal/prove
                                      {:signer-alg :mldsa65
-                                      :signer-pk (or (:signer-pk m) (:pk m))
-                                      :signer-sk (or (:signer-sk m) (:sk m))}
+                                      :signer-pk (schema/kget m :signer-pk :pk)
+                                      :signer-sk (schema/kget m :signer-sk :sk)}
                                      payload-vec
                                      {:context :pointer :dsa-provider dsa-provider}))
                                   member-signers)
@@ -1314,7 +1314,7 @@
                      :else nil)
         expected-cid (schema/normalize-hex (:preserved-accounts-cid reset-pointer))
         cid-ok? (and (some? expected-cid) (= expected-cid actual-cid))
-        cur-gen (long (or (:network-generation state) 1))
+        cur-gen (schema/long0 (:network-generation state) 1)
         to-gen (long (or (:to-generation reset-pointer) (inc cur-gen)))
         gen-ok? (> to-gen cur-gen)
         raw-ngc (:network-genesis-cid reset-pointer)
@@ -1351,7 +1351,7 @@
             new-cfg (cond-> (merge (:config state)
                                    theta
                                    {:policy-theta theta
-                                    :burn-floor (long (or (:min-signaling-burn theta) 100))})
+                                    :burn-floor (schema/long0 (:min-signaling-burn theta) 100)})
                       norm-ngc (assoc :network-genesis-cid norm-ngc))
             cfg-hash (sha256-hex {:network (:network reset-pointer "devnet")
                                   :generation to-gen
@@ -1375,7 +1375,7 @@
                                         :ledger restored-ledger
                                         :config new-cfg
                                         :active-config-hash cfg-hash
-                                        :burn-floor (long (or (:min-signaling-burn theta) 100)))
+                                        :burn-floor (schema/long0 (:min-signaling-burn theta) 100))
                                  (assoc-in [:durable :bridge/htlc] (bridge-htlc/init-htlc-ledger)))
                        (some? (:fee-scale-bps theta)) (assoc :fee-scale-bps (long (:fee-scale-bps theta)))
                        norm-ngc (assoc :network-genesis-cid norm-ngc))]
@@ -1471,7 +1471,7 @@
                     (seq (:validator-set-history snapshot))
                     (assoc :validator-set-history
                            (into (sorted-map)
-                                 (map (fn [[ep e]] [(long ep) {:committee (sorted-str-vec (:committee e)) :quorum-threshold (l0 (:quorum-threshold e)) :descriptor-cid (str (or (:descriptor-cid e) ""))}]))
+                                 (map (fn [[ep e]] [(long ep) {:committee (sorted-str-vec (:committee e)) :quorum-threshold (l0 (:quorum-threshold e)) :descriptor-cid (str (:descriptor-cid e))}]))
                                  (:validator-set-history snapshot))))
         htlc-dur (or (get-in snapshot [:durable :bridge/htlc]) {})
         shared-v23 {:vault-spend-dacs (canonicalize-sorted-map-values (:vault-spend-dacs snapshot))
@@ -1599,7 +1599,7 @@
                  (if-not (:ok? reset-res)
                    reset-res
                    (let [st-v2 (reserve-genesis-v2-cell-state (:state reset-res) {:network-genesis-cid gen2-cid})
-                         schema-ver (long (or (:snapshot-schema-version opts) 3))
+                         schema-ver (schema/long0 (:snapshot-schema-version opts) 3)
                          live-dacs (into {}
                                          (keep (fn [[k v]]
                                                  (when (and (map? v) (not (:revoked? v))
@@ -1658,7 +1658,7 @@
   "Rejects any stale pre-reset envelope carrying an explicit `:network-generation` strictly older
    than `(:network-generation state)` with a counted `:diagnose` (`:reason :stale-network-generation`, Rule 5)."
   [state envelope]
-  (let [st-gen (long (or (:network-generation state) 1))
+  (let [st-gen (schema/long0 (:network-generation state) 1)
         env-gen (:network-generation envelope)]
     (if (and (integer? env-gen) (< (long env-gen) st-gen))
       (let [diag {:fx/type :fx/diagnose

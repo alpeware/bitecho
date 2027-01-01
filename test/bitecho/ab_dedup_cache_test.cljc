@@ -16,9 +16,9 @@
                 :dc-total-ab-bytes 67890
                 :now-ms 100000})
           res-pre-boot (status-core/resolve-ab-dedup-cache st1 100500)]
-      (is (= false (:hit? res-pre-boot)))
-      (is (= :first-boot-baseline (:reason res-pre-boot)))
-      (is (= 1 (get-in st1 [:ab-dedup-cache :misses])))
+      (is (and (= false (:hit? res-pre-boot))
+               (= :first-boot-baseline (:reason res-pre-boot))
+               (= 1 (get-in st1 [:ab-dedup-cache :misses]))))
       (is (= 1 (get-in st1 [:diagnostics :ab-dedup-cache-misses])))))
 
   (testing "Once runtime-baseline-ab is initialized, fresh lookups hit and exact TTL boundary expires"
@@ -40,14 +40,14 @@
           res-backwards (status-core/resolve-ab-dedup-cache st1 99999)
           res-bypass (status-core/resolve-ab-dedup-cache st1 100500 {:bypass? true})
           st2 (status-core/transition-full-node-runtime-metrics st1 {:type :ab-dedup-cache-hit})]
-      (is (= {:hit? false :reason :empty} res-empty))
-      (is (= {:hit? true :st-ab-bytes 4096 :dc-total-ab-bytes 8192 :age-ms 9999} res-hit))
-      (is (= false (:hit? res-exact-exp)))
-      (is (= :expired (:reason res-exact-exp)))
-      (is (= false (:hit? res-backwards)))
-      (is (= :clock-backwards (:reason res-backwards)))
-      (is (= {:hit? false :reason :bypassed} res-bypass))
-      (is (= 1 (get-in st2 [:ab-dedup-cache :hits])))
+      (is (and (= {:hit? false :reason :empty} res-empty)
+               (= {:hit? true :st-ab-bytes 4096 :dc-total-ab-bytes 8192 :age-ms 9999} res-hit)
+               (= false (:hit? res-exact-exp))
+               (= :expired (:reason res-exact-exp))
+               (= false (:hit? res-backwards))
+               (= :clock-backwards (:reason res-backwards))
+               (= {:hit? false :reason :bypassed} res-bypass)
+               (= 1 (get-in st2 [:ab-dedup-cache :hits]))))
       (is (= 1 (get-in st2 [:diagnostics :ab-dedup-cache-hits])))))
 
   (testing "Negative byte measurements clamp safely to 0"

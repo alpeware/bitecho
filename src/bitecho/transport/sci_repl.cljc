@@ -71,14 +71,14 @@
                    {:ok? true :nodes c1})))]
     (walk form 0)))
 
-(defn- now-ms []
+(defn- sci-now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
 (defn- bound-host-string
   "Caps raw host-op output string to `max-bytes` BEFORE secret redaction (`Axiom L2`)."
   [s max-bytes]
-  (let [txt (str (or s ""))
+  (let [txt (str s)
         cap (long (max 256 (min peer-rpc/max-sci-output-bytes (long (or max-bytes peer-rpc/max-sci-output-bytes)))))]
     (if (> (count txt) cap)
       (subs txt 0 cap)
@@ -90,10 +90,10 @@
     (let [n (swap! steps-atom inc)]
       (when (> n max-steps)
         (throw (ex-info "SCI REPL step limit exceeded" {:error :sci-eval-step-limit :steps n})))
-      (when (> (now-ms) deadline-ms)
+      (when (> (sci-now-ms) deadline-ms)
         (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
       (let [res (apply f args)]
-        (when (> (now-ms) deadline-ms)
+        (when (> (sci-now-ms) deadline-ms)
           (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
         res))))
 
@@ -107,7 +107,7 @@
                 'peers #(get snap :peers {})
                 'diagnostics #(get snap :diagnostics {})
                 'epoch #(long (or (get snap :epoch) (get-in snap [:status :finalized-epoch]) 0))
-                'subnets #(vec (or (get snap :subnets) []))
+                'subnets #(vec (get snap :subnets []))
                 'version #(str (or (get snap :version) "unknown"))
                 'help #(do {:tier tier
                             :ops (cond-> [:status :peers :diagnostics :epoch :subnets :version :help]
@@ -150,7 +150,7 @@
    Returns `{:ok? true :result ... :truncated? bool :steps n :duration-ms ms}`
    or fail-closed `{:ok? false :error ... :detail ...}`."
   [{:keys [expr tier snapshot host-ops bounds]}]
-  (let [t0 (now-ms)
+  (let [t0 (sci-now-ms)
         {:keys [max-eval-ms max-steps max-output-bytes]} (peer-rpc/clamp-eval-bounds bounds)]
     (cond
       (not (contains? peer-rpc/valid-sci-tiers tier))
@@ -187,7 +187,7 @@
                                    :deny core-denied-symbols})]
                 (try
                   (let [raw-val (sci/eval-form ctx (:form parsed))
-                        _ (when (> (now-ms) deadline-ms)
+                        _ (when (> (sci-now-ms) deadline-ms)
                             (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
                         clean-val (peer-rpc/sanitize-repl-snapshot raw-val)
                         printed (peer-rpc/redact-string-secrets (pr-str clean-val))
@@ -201,7 +201,7 @@
                      :result-str final-str
                      :truncated? trunc?
                      :steps @steps-atom
-                     :duration-ms (max 0 (- (now-ms) t0))})
+                     :duration-ms (max 0 (- (sci-now-ms) t0))})
                   (catch #?(:clj Throwable :cljs :default) e
                     (let [ed (ex-data e)
                           err-k (or (:error ed) :sci-eval-runtime-error)]
@@ -211,7 +211,7 @@
                                 (peer-rpc/redact-string-secrets
                                  (or (#?(:clj .getMessage :cljs .-message) e) (str e))))
                        :steps @steps-atom
-                       :duration-ms (max 0 (- (now-ms) t0))})))))))))))
+                       :duration-ms (max 0 (- (sci-now-ms) t0))})))))))))))
 
 ;; Register into puzzle-ops/dispatch-sci-op multimethod (0 mutable cells!)
 (defmethod puzzle-ops/dispatch-sci-op :eval-repl

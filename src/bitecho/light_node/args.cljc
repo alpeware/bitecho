@@ -45,7 +45,7 @@
    Accepts ONLY case/whitespace-insensitive `true` or `false`; returns `:invalid` for any
    other value (including empty string, `0`, `1`, `no`, `off`, or typos)."
   [raw-val]
-  (let [s (str/lower-case (str/trim (str (or raw-val ""))))]
+  (let [s (schema/lower-trim (str raw-val))]
     (cond
       (= s "true") true
       (= s "false") false
@@ -57,7 +57,7 @@
    Returns `{:ok? true :verb norm-verb}` or fail-closed `{:ok? false :error :invalid-bool-flag-value ...}`."
   [verb tokens]
   (let [norm-verb (if (schema/non-blank-str? verb)
-                    (str/lower-case (str/trim verb))
+                    (schema/lower-trim verb)
                     "")
         toks (vec (map str (or tokens [])))
         n (count toks)
@@ -177,7 +177,7 @@
                                 clean-args))
         raw (extract-flag-value clean-args flag-name nil)
         val (when present?
-              (let [trimmed (str/trim (str (or raw "")))]
+              (let [trimmed (str/trim (str raw))]
                 (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
                   #{}
                   (set (keep #(let [s (str/trim (str %))]
@@ -254,14 +254,14 @@
                (nil? (get raw-map "state_hex"))
                (exists? (or (get raw-map "in") file-arg)))
           (into (let [in-path (or (get raw-map "in") file-arg)
-                      raw-content (str/trim (str (or (read-str in-path) "")))
+                      raw-content (str/trim (str (read-str in-path)))
                       parsed-in (when (and parse-json (str/starts-with? raw-content "{"))
                                   (parse-json raw-content))
                       extracted-hex (if (map? parsed-in)
-                                      (or (get parsed-in "state_hex") (get parsed-in :state_hex))
+                                      (schema/kget parsed-in "state_hex" :state_hex)
                                       (when-not (str/blank? raw-content) raw-content))
                       extracted-sha (when (and (map? parsed-in) (nil? (get raw-map "sha256")))
-                                      (or (get parsed-in "sha256") (get parsed-in :sha256)))]
+                                      (schema/kget parsed-in "sha256" :sha256))]
                   (cond-> {}
                     (string? extracted-hex) (assoc "state_hex" extracted-hex)
                     (string? extracted-sha) (assoc "sha256" extracted-sha)))))]
@@ -392,7 +392,7 @@
         enforce-deploy-quorum? (has-bool-flag? clean-args "--enforce-deploy-quorum")
         raw-deploy-channel (extract-flag-value clean-args "--deploy-channel" nil)
         deploy-channel (when (schema/non-blank-str? raw-deploy-channel)
-                         (let [k (keyword (str/lower-case (str/trim raw-deploy-channel)))]
+                         (let [k (keyword (schema/lower-trim raw-deploy-channel))]
                            (when (contains? #{:canary :active :root} k) k)))
         deploy-grace-until-epoch (extract-long-flag clean-args "--deploy-grace-until-epoch" nil)
         max-config-seq-floor-jump (extract-long-flag clean-args "--max-config-seq-floor-jump" nil)

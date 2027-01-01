@@ -209,9 +209,9 @@
 (deftest test-release-proof-e2e-suite
   (testing "A-CARB-D23-4: Full in-memory release proof across devnet, testnet, mainnet, replay rejection, and N/N+1 rolling upgrade"
     (let [proof (release-proof/run-release-proof {})]
-      (is (true? (:all-passed? proof)))
-      (is (true? (get-in proof [:networks "devnet.bitecho.org" :passed?])))
-      (is (true? (get-in proof [:networks "testnet.bitecho.org" :passed?])))
-      (is (true? (get-in proof [:networks "mainnet.bitecho.org" :passed?])))
-      (is (true? (get-in proof [:cross-network-replay :all-rejected?])))
+      (is (and (true? (:all-passed? proof))
+               (true? (get-in proof [:networks "devnet.bitecho.org" :passed?]))
+               (true? (get-in proof [:networks "testnet.bitecho.org" :passed?]))
+               (true? (get-in proof [:networks "mainnet.bitecho.org" :passed?]))
+               (true? (get-in proof [:cross-network-replay :all-rejected?]))))
       (is (true? (get-in proof [:rolling-upgrade :passed?]))))))

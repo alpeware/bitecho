@@ -284,9 +284,9 @@
           nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk nexus-kp))))
                             nexus-st1
                             (hub-common/fx-envelopes ax-wire-res))]
-      (is (string? sid))
-      (is (= "open" (get-in ax-off [:sessions sid :state])))
-      (is (= "open" (get-in nexus-st2 [:sessions sid :state])))
+      (is (and (string? sid)
+               (= "open" (get-in ax-off [:sessions sid :state]))
+               (= "open" (get-in nexus-st2 [:sessions sid :state]))))
 
         ;; 3. Leg 2 (:udp) -> Leg 3 (:connect) -> Leg 4 (:http-relay): Session mobility without losing session keys
       (let [p2p-udp (hub-dispatch/handle-command
@@ -380,9 +380,9 @@
           (is (= 250 (hub-common/fx-reply put-res "burn")))
           (is (= 4750 (get-in nexus-st1 [:account :spendable])) "F-U2: put --burn 250 deducts 250 ECH")
           (is (= "*" (:subnet-id sync-env)) "F-U2: paid pointer write sets outer-subnet = '*'")
-          (is (contains? #{:sync-pointer :artifact-replicate} (:bitecho/type sync-env)))
-          (is (true? (hub-common/fx-reply ax-get "ok")))
-          (is (= "# Unified Skill v0.23.9\n" (hub-common/fx-reply ax-get "text")))
+          (is (and (contains? #{:sync-pointer :artifact-replicate} (:bitecho/type sync-env))
+                   (true? (hub-common/fx-reply ax-get "ok"))
+                   (= "# Unified Skill v0.23.9\n" (hub-common/fx-reply ax-get "text"))))
           ;; Unified `:pointers` and `:blobs` projection maintained
           (is (some? (get-in axiom-st1 [:pointers [subnet "web/SKILL.md"]])))
           (is (some? (get-in axiom-st1 [:blobs (hub-common/fx-reply put-res "cid")])))
@@ -1215,9 +1215,9 @@
   (testing "S-D32-3: End-to-end bitecho-mcp JSON-RPC 2.0 server and --mcp / mcp CLI mode parsing"
     (let [p1 (light-shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-test"])
           p2 (light-shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-test"])]
-      (is (= :mcp (:mode p1)))
-      (is (= :mcp (:mode p2)))
-      (is (contains? (set cli/known-command-flags) "--mcp"))
+      (is (and (= :mcp (:mode p1))
+               (= :mcp (:mode p2))
+               (contains? (set cli/known-command-flags) "--mcp")))
       (is (contains? (set cli/known-command-flags) "--cid")))
     ;; Verify all 9 curated MCP tools execute end-to-end through mcp/handle-jsonrpc-request
     (let [kp (crypto/generate-keypair "d32-s3-mcp-agent")
@@ -1252,12 +1252,12 @@
                                                 "text" "MCP broadcast test"})
           r-ctl (call-tool! 5 "bitecho_ctl" {"cmd" "petname-set"
                                              "args" {"petname" "self" "pubkey" pk}})]
-      (is (= pk (get-in r-id ["result" "structuredContent" "pubkey"])))
-      (is (true? (get-in r-put ["result" "structuredContent" "ok"])))
-      (is (string? cid))
-      (is (true? (get-in r-get-cid ["result" "structuredContent" "ok"])))
-      (is (= "# Hello from bitecho-mcp" (get-in r-get-cid ["result" "structuredContent" "text"])))
-      (is (true? (get-in r-bcast ["result" "structuredContent" "ok"])))
+      (is (and (= pk (get-in r-id ["result" "structuredContent" "pubkey"]))
+               (true? (get-in r-put ["result" "structuredContent" "ok"]))
+               (string? cid)
+               (true? (get-in r-get-cid ["result" "structuredContent" "ok"]))
+               (= "# Hello from bitecho-mcp" (get-in r-get-cid ["result" "structuredContent" "text"]))
+               (true? (get-in r-bcast ["result" "structuredContent" "ok"]))))
       (is (true? (get-in r-ctl ["result" "structuredContent" "ok"]))))))
 
 (deftest scenario-s-d32-4-hardware-key-sponsored-faucet-http-e2e-test
@@ -1339,14 +1339,14 @@
                           (.build))
               cl2-resp (.send client cl2-req (HttpResponse$BodyHandlers/ofString))
               cl2-json (json/read-str (.body cl2-resp))]
-          (is (= 200 (.statusCode ch-resp)))
-          (is (string? nonce))
-          (is (= 200 (.statusCode cl-resp)))
-          (is (true? (get cl-json "ok")))
-          (is (= 1000000 (get-in cl-json ["transfer_intent" "amount"])))
-          (is (= (str "faucet/devnet.bitecho.org/claims/" cred-hash) (get cl-json "receipt_path")))
-          (is (string? (get cl-json "receipt_cid")))
-          (is (= 400 (.statusCode cl2-resp)))
+          (is (and (= 200 (.statusCode ch-resp))
+                   (string? nonce)
+                   (= 200 (.statusCode cl-resp))
+                   (true? (get cl-json "ok"))
+                   (= 1000000 (get-in cl-json ["transfer_intent" "amount"]))
+                   (= (str "faucet/devnet.bitecho.org/claims/" cred-hash) (get cl-json "receipt_path"))
+                   (string? (get cl-json "receipt_cid"))
+                   (= 400 (.statusCode cl2-resp))))
           (is (= "faucet-credential-already-claimed" (get cl2-json "error"))))
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
@@ -1388,17 +1388,17 @@
           ;; 2. Verify resources/public/index.html & src/bitecho/browser_main.cljs contain the refreshed BIP-006 UI and API exports
           html-content (slurp "resources/public/index.html")
           browser-main-content (slurp "src/bitecho/browser_main.cljs")]
-      (is (true? (hub-common/fx-reply sub-res "ok")))
-      (is (true? (hub-common/fx-reply consent-res "ok")))
-      (is (true? (hub-common/fx-reply status-res "ok")))
-      (is (= "BIP-006" (hub-common/fx-reply status-res "bip_id")))
-      (is (str/includes? browser-main-content "\"consentBip\""))
-      (is (str/includes? browser-main-content "\"submitBip\""))
-      (is (str/includes? browser-main-content "\"objectBip\""))
-      (is (str/includes? browser-main-content "\"getBipStatus\""))
-      (is (str/includes? browser-main-content "\"claimHardwareKeyFaucet\""))
-      (is (str/includes? html-content "consentBipBtn"))
-      (is (str/includes? html-content "sendSubnetBroadcastBtn"))
+      (is (and (true? (hub-common/fx-reply sub-res "ok"))
+               (true? (hub-common/fx-reply consent-res "ok"))
+               (true? (hub-common/fx-reply status-res "ok"))
+               (= "BIP-006" (hub-common/fx-reply status-res "bip_id"))
+               (str/includes? browser-main-content "\"consentBip\"")
+               (str/includes? browser-main-content "\"submitBip\"")
+               (str/includes? browser-main-content "\"objectBip\"")
+               (str/includes? browser-main-content "\"getBipStatus\"")
+               (str/includes? browser-main-content "\"claimHardwareKeyFaucet\"")
+               (str/includes? html-content "consentBipBtn")
+               (str/includes? html-content "sendSubnetBroadcastBtn")))
       (is (str/includes? html-content "claimFaucetBtn")))))
 
 ;; =============================================================================
@@ -1432,19 +1432,19 @@
           t-esc (find-tool "bitecho_escrow")
           esc-ops (set (get-in t-esc ["inputSchema" "properties" "op" "enum"]))
           esc-props (get-in t-esc ["inputSchema" "properties"])]
-      (is (contains? (set (get-in id-props ["action" "enum"])) "register_home_set"))
-      (is (contains? id-props "burn"))
-      (is (contains? id-props "home_nodes"))
-      (is (contains? id-props "price_max"))
-      (is (contains? conn-actions "subscribe"))
-      (is (contains? conn-actions "unsubscribe"))
-      (is (contains? conn-props "subnet_id"))
-      (is (contains? esc-ops "transfer"))
-      (is (contains? esc-ops "spend"))
-      (is (contains? esc-ops "spend_dac_issue"))
-      (is (contains? esc-ops "spend_dac_list"))
-      (is (contains? esc-ops "spend_dac_revoke"))
-      (is (contains? esc-ops "vault_status"))
+      (is (and (contains? (set (get-in id-props ["action" "enum"])) "register_home_set")
+               (contains? id-props "burn")
+               (contains? id-props "home_nodes")
+               (contains? id-props "price_max")
+               (contains? conn-actions "subscribe")
+               (contains? conn-actions "unsubscribe")
+               (contains? conn-props "subnet_id")
+               (contains? esc-ops "transfer")
+               (contains? esc-ops "spend")
+               (contains? esc-ops "spend_dac_issue")
+               (contains? esc-ops "spend_dac_list")
+               (contains? esc-ops "spend_dac_revoke")
+               (contains? esc-ops "vault_status")))
       (doseq [k ["dac_id" "spend_dac" "vault_id" "purpose" "cap" "expires_epoch" "agent_pubkey" "nonce"]]
         (is (contains? esc-props k) (str "missing bitecho_escrow property: " k))))))
 
@@ -1528,9 +1528,9 @@
                            {"cmd" "transfer" "receiver" (:pubkey peer) "amount" 1000 "burn" 500}
                            {}
                            {:ok? true})]
-        (is (= 1 (:sync-calls out)))
-        (is (true? (get-in out [:resp "ok"])))
-        (is (= 48500 (get-in out [:state :account :spendable])))
+        (is (and (= 1 (:sync-calls out))
+                 (true? (get-in out [:resp "ok"]))
+                 (= 48500 (get-in out [:state :account :spendable]))))
         (is (= 2 (get-in out [:state :account :seq]))))
 
       ;; 2. Relay rejection fails closed and rolls back state (never optimistic ok:true)
@@ -1606,11 +1606,11 @@
                                       {"subnet_id" "bitecho.org/welcome-01"
                                        "until_event" "broadcast-received"
                                        "timeout_ms" 5000})]
-      (is (contains? props "subnet_id"))
-      (is (contains? props "until_event"))
-      (is (true? (:ok? res)))
-      (is (= "wait" (get-in res [:cmd-map "cmd"])))
-      (is (= "bitecho.org/welcome-01" (get-in res [:cmd-map "subnet_id"])))
+      (is (and (contains? props "subnet_id")
+               (contains? props "until_event")
+               (true? (:ok? res))
+               (= "wait" (get-in res [:cmd-map "cmd"]))
+               (= "bitecho.org/welcome-01" (get-in res [:cmd-map "subnet_id"]))))
       (is (= "broadcast-received" (get-in res [:cmd-map "until_event"]))))))
 
 (deftest standalone-mcp-inbound-relay-polling-test
@@ -1649,14 +1649,14 @@
          (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
          #(deliver res-box %))
         (let [resp @res-box]
-          (is (= 1 (count @poll-calls)))
-          (is (false? (boolean (:peek? (:opts (first @poll-calls))))))
-          (is (contains? (set (:subnets (:opts (first @poll-calls)))) "bitecho.org/welcome-01"))
-          (is (true? (get resp "ok")))
-          (is (= 1 (count (get resp "broadcasts"))))
-          (is (= "Welcome to Bitecho!" (:text (first (get resp "broadcasts")))))
-          (is (= 1 (count @submit-calls)))
-          (is (= 1 (:count (first @submit-calls))))
+          (is (and (= 1 (count @poll-calls))
+                   (false? (boolean (:peek? (:opts (first @poll-calls)))))
+                   (contains? (set (:subnets (:opts (first @poll-calls)))) "bitecho.org/welcome-01")
+                   (true? (get resp "ok"))
+                   (= 1 (count (get resp "broadcasts")))
+                   (= "Welcome to Bitecho!" (:text (first (get resp "broadcasts"))))
+                   (= 1 (count @submit-calls))
+                   (= 1 (:count (first @submit-calls)))))
           (is (pos? @save-calls))))
 
       ;; 2. Standalone `inbox` with `peek: true` passes `:peek? true`, does not drain inbox, does not save state
@@ -1680,9 +1680,9 @@
          (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
          #(deliver res-box %))
         (let [resp @res-box]
-          (is (true? (:peek? @poll-opts-seen)))
-          (is (= 1 (count (get resp "broadcasts"))))
-          (is (= 1 (count (:broadcast-inbox @state-box))))
+          (is (and (true? (:peek? @poll-opts-seen))
+                   (= 1 (count (get resp "broadcasts")))
+                   (= 1 (count (:broadcast-inbox @state-box)))))
           (is (= 0 @save-calls))))
 
       ;; 3. Standalone `inbox` with `:no-poll? true` skips relay polling
@@ -1724,10 +1724,10 @@
          (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
          #(deliver res-box %))
         (let [resp @res-box]
-          (is (= 3 @poll-calls))
-          (is (= [500 500] @delays))
-          (is (true? (get resp "ok")))
-          (is (= 1 (count (get resp "events"))))
+          (is (and (= 3 @poll-calls)
+                   (= [500 500] @delays)
+                   (true? (get resp "ok"))
+                   (= 1 (count (get resp "events")))))
           (is (= "Arrived on poll 3" (:text (first (get resp "events")))))))
 
       ;; 5. Standalone `wait` terminates cleanly when timeout_ms elapses with no events
@@ -1748,10 +1748,10 @@
          (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
          #(deliver res-box %))
         (let [resp @res-box]
-          (is (= 4 @poll-calls))
-          (is (= [500 500 200] @delays))
-          (is (true? (get resp "ok")))
-          (is (true? (get resp "park")))
+          (is (and (= 4 @poll-calls)
+                   (= [500 500 200] @delays)
+                   (true? (get resp "ok"))
+                   (true? (get resp "park"))))
           (is (empty? (get resp "events")))))
 
       ;; 6. Zero silent failures: poll exception emits diagnose callback and still returns local inbox
@@ -2127,9 +2127,9 @@
                           (.build))
                   resp (.send client req (HttpResponse$BodyHandlers/ofString))
                   parsed (edn/read-string (.body resp))]
-              (is (= 200 (.statusCode resp)))
-              (is (= 950000 (:spendable parsed)))
-              (is (map? (:snapshot parsed)))
+              (is (and (= 200 (.statusCode resp))
+                       (= 950000 (:spendable parsed))
+                       (map? (:snapshot parsed))))
               (is (true? (relay/verify-chain-state-snapshot-signature (:snapshot parsed)))))
             (finally
               (.stop acc-srv 0))))
@@ -2220,9 +2220,9 @@
               inbox-res (hub-dispatch/handle-command (:state ax-rx-msg) {"cmd" "inbox"} axiom-sk)]
           (is (true? (get r-off-sub "ok")) (pr-str {:r-off-sub r-off-sub :p2p-off-resp (hub-common/fx-reply p2p-off) :sid sid}))
           (is (some? auto-ans-env) "Autonomous responder must auto-answer incoming p2p-offer")
-          (is (some? (:p2p-dial ax-rx-p2p)))
-          (is (true? (get r-ans-sub "ok")))
-          (is (some? (:p2p-dial nx-rx-ans)))
+          (is (and (some? (:p2p-dial ax-rx-p2p))
+                   (true? (get r-ans-sub "ok"))
+                   (some? (:p2p-dial nx-rx-ans))))
           (is (= 0 (hub-common/fx-reply send-res "burn")) "P2P message must have 0 ECH burn")
           (is (true? (get r-msg-sub "ok")) "HTTP relay must admit 0-burn P2P sealed-message into recipient mailbox")
           (is (= "Zero-burn P2P over HTTPS relay!"
@@ -2350,12 +2350,12 @@
   (testing "S-D33-5: scripts/cluster.sh and scripts/infra_cluster.sh enforce BatchMode=yes, StrictHostKeyChecking=accept-new, bitecho-infra rollback, and live .sha256 verification"
     (let [cluster-sh (slurp "scripts/cluster.sh")
           infra-sh (slurp "scripts/infra_cluster.sh")]
-      (is (str/includes? cluster-sh "BatchMode=yes"))
-      (is (str/includes? cluster-sh "StrictHostKeyChecking=accept-new"))
-      (is (str/includes? infra-sh "BatchMode=yes"))
-      (is (str/includes? infra-sh "StrictHostKeyChecking=accept-new"))
-      (is (str/includes? infra-sh "bitecho.jar.bak"))
-      (is (str/includes? infra-sh "bitecho-light-node.cjs.sha256"))
+      (is (and (str/includes? cluster-sh "BatchMode=yes")
+               (str/includes? cluster-sh "StrictHostKeyChecking=accept-new")
+               (str/includes? infra-sh "BatchMode=yes")
+               (str/includes? infra-sh "StrictHostKeyChecking=accept-new")
+               (str/includes? infra-sh "bitecho.jar.bak")
+               (str/includes? infra-sh "bitecho-light-node.cjs.sha256")))
       (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
         (is (= 3 (count parts)))
         (is (>= (compare parts [0 23 11]) 0))))))
@@ -2515,15 +2515,15 @@
                 nullifier-cid (get cl-json "nullifier_cid")
                 stored-blob (:blob (data/get-blob (get-in @(:subnet-atom rt) [:data :blobs]) nullifier-cid))
                 stored-text (when stored-blob (String. ^bytes (:blob/bytes stored-blob) StandardCharsets/UTF_8))]
-            (is (= 200 (.statusCode cl-resp)))
-            (is (true? (get cl-json "ok")))
-            (is (= "blinded-voucher" (get cl-json "mode")))
-            (is (map? (get cl-json "blinded_voucher")))
-            (is (nil? (get cl-json "receipt_path")))
-            (is (string? stored-text))
-            (is (str/includes? stored-text ":hardware-nullifier"))
-            (is (not (str/includes? stored-text ":claimant")))
-            (is (not (str/includes? stored-text ":credential-id-hash")))
+            (is (and (= 200 (.statusCode cl-resp))
+                     (true? (get cl-json "ok"))
+                     (= "blinded-voucher" (get cl-json "mode"))
+                     (map? (get cl-json "blinded_voucher"))
+                     (nil? (get cl-json "receipt_path"))
+                     (string? stored-text)
+                     (str/includes? stored-text ":hardware-nullifier")
+                     (not (str/includes? stored-text ":claimant"))
+                     (not (str/includes? stored-text ":credential-id-hash"))))
             (is (not (str/includes? stored-text (:spki-hex claimant2)))))))
       (finally
         (http/stop-http-servers! srv)))))
@@ -2574,9 +2574,9 @@
                                             (take 3 sorted-comm))]
                             {:block blk-signed :votes votes}))]
       ;; Ancestor from epoch 5 (signed by c0), epoch 15 (signed by c1), epoch 25 (signed by c2) all verify!
-      (is (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 5 c0))))
-      (is (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 15 c1))))
-      (is (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 25 c2))))
+      (is (and (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 5 c0)))
+               (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 15 c1)))
+               (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 25 c2)))))
       ;; Forging an epoch 5 block with c3's votes MUST fail!
       (is (false? (:valid? (streamlet/verify-ancestor-quorum st (make-ancestor 5 c3))))))))
 
@@ -2734,9 +2734,9 @@
           healed-minority (assoc (get (:nodes e8) minority-pk)
                                  :epoch 9
                                  :validator-set-history (:validator-set-history maj-st))]
-      (is (= 2 (:vault-seq v-final)))
-      (is (= 90000 (:balance v-final)))
-      (is (= 1 (get-in maj-st [:diagnostics :vault-seq-mismatch])))
+      (is (and (= 2 (:vault-seq v-final))
+               (= 90000 (:balance v-final))
+               (= 1 (get-in maj-st [:diagnostics :vault-seq-mismatch]))))
       (is (:ok? cons-res) (str "INV-C1 conservation must hold after concurrent vault race: " cons-res))
       (is (= (set rot-vals) (set (get-in maj-st [:validator-set-history 9 :committee]))))
       ;; Lagging minority follower verifies pre-rotation (epoch 2) AND post-rotation (epoch 9) ancestors!
@@ -2801,9 +2801,9 @@
                                                     :quorum-size 2}}])
           [s3 h3] (run-ep s2 3 h2 [])
           [s4 _] (run-ep s3 4 h3 [])]
-      (is (some? (get-in s4 [:entity-descriptors "root"])))
-      (is (= :dissolved (get-in s4 [:entity-descriptors "root" :status])))
-      (is (circle/advisory-twin? (:advisory-twin-pubkeys s4) (:spki-hex twin)))
+      (is (and (some? (get-in s4 [:entity-descriptors "root"]))
+               (= :dissolved (get-in s4 [:entity-descriptors "root" :status]))
+               (circle/advisory-twin? (:advisory-twin-pubkeys s4) (:spki-hex twin))))
       (is (= :cancelled (get-in s4 [:pending-recoveries "root" :status])))))
 
   (testing "F4: main/apply-startup-cold-root-recovery! loads & verifies bundle by CID from disk and fails closed on mismatch"
@@ -2829,10 +2829,10 @@
           cfg {:root-owner-multisig root-ms :network-uri net :network-genesis-cid gen-cid}
           bad-res (main/apply-startup-cold-root-recovery! sa (.getAbsolutePath tmp-dir) "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" cfg)
           ok-res (main/apply-startup-cold-root-recovery! sa (.getAbsolutePath tmp-dir) cid cfg)]
-      (is (false? (:ok? bad-res)))
-      (is (= :cold-root-recovery-bundle-missing (:error bad-res)))
-      (is (:ok? ok-res))
-      (is (= 1 (get-in @sa [:diagnostics :cold-root-recovery-activated])))
+      (is (and (false? (:ok? bad-res))
+               (= :cold-root-recovery-bundle-missing (:error bad-res))
+               (:ok? ok-res)
+               (= 1 (get-in @sa [:diagnostics :cold-root-recovery-activated]))))
       (is (= [(:spki-hex v1)] (get-in @sa [:validator-set-history 25 :committee])))))
 
   (testing "F5: Single-key :reconfigure-membership is rejected when :root-owner-multisig is configured, requiring Root quorum"
@@ -2920,10 +2920,10 @@
                                                       {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
                                                       (:privkey n) "devnet.bitecho.org")
           fail-100 (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
-      (is (= 0 (hub-common/fx-reply commit-omit "burn")))
-      (is (= 5000 (get-in (:state commit-omit) [:account :spendable])))
-      (is (false? (:ok? fail-100)))
-      (is (= 5000 (get-in (:state fail-100) [:account :spendable])))
+      (is (and (= 0 (hub-common/fx-reply commit-omit "burn"))
+               (= 5000 (get-in (:state commit-omit) [:account :spendable]))
+               (false? (:ok? fail-100))
+               (= 5000 (get-in (:state fail-100) [:account :spendable]))))
       (is (= 0 (get-in (:state fail-100) [:local-accounting :burned-ech] 0))))))
 
 ;; =============================================================================
@@ -3009,18 +3009,18 @@
                                                                  "subnet_id" "bitecho.org/infra"
                                                                  "capability_id" "transport"
                                                                  "authority" (:pubkey provider)})]
-      (is (= 0 (hub-common/fx-reply pre-list "count")))
-      (is (true? (:ok? packed)))
-      (is (= (str "capability/" (:pubkey provider) "/transport") (:path packed)))
-      (is (true? (:ok? hyd)))
-      (is (= 1 (hub-common/fx-reply after-list "count")))
-      (is (= "transport" (get-in (hub-common/fx-reply after-list) ["capabilities" 0 "capability_id"])))
-      (is (true? (hub-common/fx-reply after-resolve-noauth "ok")))
-      (is (= (:cid packed) (hub-common/fx-reply after-resolve-noauth "cid")))
-      (is (= (:path packed) (hub-common/fx-reply after-resolve-noauth "path")))
-      (is (true? (hub-common/fx-reply after-resolve-auth "ok")))
-      (is (= (:cid packed) (hub-common/fx-reply after-resolve-auth "cid")))
-      (is (false? (:needed? plan-after-noauth)))
+      (is (and (= 0 (hub-common/fx-reply pre-list "count"))
+               (true? (:ok? packed))
+               (= (str "capability/" (:pubkey provider) "/transport") (:path packed))
+               (true? (:ok? hyd))
+               (= 1 (hub-common/fx-reply after-list "count"))
+               (= "transport" (get-in (hub-common/fx-reply after-list) ["capabilities" 0 "capability_id"]))
+               (true? (hub-common/fx-reply after-resolve-noauth "ok"))
+               (= (:cid packed) (hub-common/fx-reply after-resolve-noauth "cid"))
+               (= (:path packed) (hub-common/fx-reply after-resolve-noauth "path"))
+               (true? (hub-common/fx-reply after-resolve-auth "ok"))
+               (= (:cid packed) (hub-common/fx-reply after-resolve-auth "cid"))
+               (false? (:needed? plan-after-noauth))))
       (is (false? (:needed? plan-after-auth))))))
 
 (deftest hydrate-capability-fail-closed-test
@@ -3041,10 +3041,10 @@
                                                                 (:pointer packed)
                                                                 (fressian/utf8->bytes "tampered-cap-bytes"))
           after-list (hub-dispatch/handle-command (:state bad-hyd) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))]
-      (is (false? (:ok? bad-hyd)))
-      (is (= :remote-blob-cid-mismatch (:error bad-hyd)))
-      (is (= :remote-blob-cid-mismatch (get-in bad-hyd [:diagnose :reason])))
-      (is (empty? (get-in (:state bad-hyd) [:capabilities])))
+      (is (and (false? (:ok? bad-hyd))
+               (= :remote-blob-cid-mismatch (:error bad-hyd))
+               (= :remote-blob-cid-mismatch (get-in bad-hyd [:diagnose :reason]))
+               (empty? (get-in (:state bad-hyd) [:capabilities]))))
       (is (= 0 (hub-common/fx-reply after-list "count"))))))
 
 ;; =============================================================================

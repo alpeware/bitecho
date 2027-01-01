@@ -25,7 +25,7 @@
   "Normalizes a public key party identifier (string hex or byte array) to lower-case hex string."
   [p]
   (cond
-    (string? p) (str/lower-case (str/trim p))
+    (string? p) (schema/lower-trim p)
     (fressian/bytes? p) (str/lower-case (basalt/bytes->hex p))
     :else nil))
 
@@ -48,9 +48,9 @@
 (defn compute-escrow-id
   "Computes deterministic 64-character SHA-256 hex escrow-id from escrow parameters."
   ([m]
-   (compute-escrow-id (or (:payer m) (get m "payer"))
+   (compute-escrow-id (schema/kget m :payer "payer")
                       (or (:receiver m) (get m "receiver") (:recipient m) (get m "recipient"))
-                      (or (:amount m) (get m "amount"))
+                      (schema/kget m :amount "amount")
                       (or (:deliverable-hash m) (:puzzle-hash m)
                           (get m "deliverable_hash") (get m "puzzle_hash")
                           (get m "deliverable-hash") (get m "puzzle-hash"))
@@ -110,7 +110,7 @@
 (defn- escrow-verdict-payload
   [escrow-id deliverable-hash verdict]
   {:escrow-id (str/trim (str escrow-id))
-   :deliverable-hash (if (nil? deliverable-hash) "" (str/lower-case (str/trim (str deliverable-hash))))
+   :deliverable-hash (if (nil? deliverable-hash) "" (schema/lower-trim (str deliverable-hash)))
    :verdict (str/upper-case (str/trim (str verdict)))})
 
 (defn sign-escrow-verdict
@@ -196,7 +196,7 @@
        (max 1 calc-take)
        0))))
 
-(defn- mul-div-quot-rem
+(defn mul-div-quot-rem
   "Exact overflow-safe `[quot-long rem-bigint]` for non-negative `a * b / d` across JVM and CLJS
    (BIP-059-CELL-SHADOW D2: prevents overflow at BIP-058 `4.2e15` sub-unit scale)."
   [a b d]
@@ -211,7 +211,8 @@
                  r (js* "~{} % ~{}" prod bd)]
              [(js/Number q) r])))
 
-(defn- compare-bigint-desc
+(defn compare-bigint-desc
+  "Descending comparator for bigint remainders."
   [r1 r2]
   #?(:clj (compare r2 r1)
      :cljs (cond
@@ -310,7 +311,7 @@
   (let [b (or bounty {})
         dpred (or (:bounty/deliverable-pred b) {})
         esc (or (:bounty/escrow b) {})]
-    {:bounty-id (or (:bounty/id b) (:bounty-id b))
+    {:bounty-id (schema/kget b :bounty/id :bounty-id)
      :claimant-pubkey (or (:claimant-pubkey esc) (:claimant esc) (:receiver esc) (:claimant-pubkey b))
      :required-keys (or (:required-keys dpred) (:required-keys b) [])
      :min-traces (if (contains? dpred :min-traces)
@@ -533,7 +534,7 @@
         (if (and (some? expected-sha) (not= actual-sha expected-sha))
           (settlement-failure :predicate-sha256-mismatch
                               {:expected expected-sha :actual actual-sha})
-          (let [eid (or (:escrow-id c) (:intent-id c))
+          (let [eid (schema/kget c :escrow-id :intent-id)
                 dhash (:deliverable-hash c)
                 env-ctx (cond-> {:amount (long amount-ech)
                                  :epoch (long current-epoch)
@@ -563,9 +564,9 @@
                                       (let [c0 (first conds)]
                                         (or (= c0 [:release gross norm-claimant])
                                             (and (map? c0)
-                                                 (= :release (or (:type c0) (:op c0)))
+                                                 (= :release (schema/kget c0 :type :op))
                                                  (= gross (long (or (:amount c0) -1)))
-                                                 (= norm-claimant (normalize-party (or (:receiver c0) (:target c0))))))))]
+                                                 (= norm-claimant (normalize-party (schema/kget c0 :receiver :target)))))))]
                 (if-not valid-conds?
                   (settlement-failure :invalid-settlement-conditions
                                       {:expected [[:release gross norm-claimant]]

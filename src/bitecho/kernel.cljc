@@ -23,6 +23,7 @@
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
+            [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -834,7 +835,7 @@
         crypto-op (:crypto-op event)
         scope (or (:scope event) :crypto)
         pending (get-in state [:ephemeral :crypto-pending])
-        cur-gen (long (or (get-in state [:ephemeral :kernel/generations [(:genesis-cid event) scope]]) 0))
+        cur-gen (schema/long0 (get-in state [:ephemeral :kernel/generations [(:genesis-cid event) scope]]))
         eff-gen (if (integer? (:generation event)) (long (:generation event)) (max 1 cur-gen))]
     (cond
       (contains? #{:wire :rpc :mcp} (:ingress event))
@@ -1156,7 +1157,7 @@
 (defmethod apply-verb :light/command
   [state event]
   (let [cmd-map (or (:cmd-map event) {})
-        cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))]
+        cmd-name (schema/kget cmd-map "cmd" :cmd)]
     (if (contains? #{:wire :rpc :mcp} (:ingress event))
       [state [{:fx/type :fx/diagnose
                :code :light-command-untrusted-ingress
@@ -1183,7 +1184,7 @@
             safe-resp (hub-common/fx-reply safe-hub-fx)
             safe-envs (hub-common/fx-envelopes safe-hub-fx)
             forwarded-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) safe-hub-fx)
-            eff-gen (long (or (:generation event) 1))
+            eff-gen (schema/long0 (:generation event) 1)
             [state-with-pending deferred-crypto-fx]
             (reduce-kv
              (fn [[st acc-fx] idx env]
@@ -1408,6 +1409,15 @@
          [(assoc-in st [:ephemeral :conns pid] next-entry) fx']))
      [state []]
      target-peers)))
+
+;; BIP-081 W6 (CC-3a): Kernel Relay Client & Quorum Chain-State Reducers
+(defmethod apply-verb :relay/tick [state ev] (sync-core/step-relay-client state ev))
+(defmethod apply-verb :relay/poll-ok [state ev] (sync-core/step-relay-client state ev))
+(defmethod apply-verb :relay/ack-ok [state ev] (sync-core/step-relay-client state ev))
+(defmethod apply-verb :relay/failed [state ev] (sync-core/step-relay-client state ev))
+(defmethod apply-verb :sync/tick [state ev] (sync-core/step-quorum-chain-state state ev))
+(defmethod apply-verb :sync/quorum-ok [state ev] (sync-core/step-quorum-chain-state state ev))
+(defmethod apply-verb :sync/failed [state ev] (sync-core/step-quorum-chain-state state ev))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.
@@ -1673,7 +1683,7 @@
     (let [v (get m k)]
       (cond
         (nil? v) {:state :absent :value nil}
-        (schema/non-blank-str? v) {:state :valid :value (str/lower-case (str/trim v))}
+        (schema/non-blank-str? v) {:state :valid :value (schema/lower-trim v)}
         :else {:state :malformed :value v}))))
 
 (defn validate-cold-start-keystore-state
@@ -1715,7 +1725,7 @@
   [role]
   (cond
     (keyword? role) (keyword (str/lower-case (name role)))
-    (schema/non-blank-str? role) (keyword (str/lower-case (str/trim role)))
+    (schema/non-blank-str? role) (keyword (schema/lower-trim role))
     :else nil))
 
 (defn- volatile-tmp-path?
@@ -1770,7 +1780,7 @@
    before network transmission."
   [cmd]
   (boolean (and (map? cmd)
-                (let [op (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))]
+                (let [op (if (= :fx/send (:fx/type cmd)) (schema/kget cmd :action :op) (:type cmd))]
                   (contains? #{:send-vote :send-propose} op)))))
 
 (defn vote-command-epoch
@@ -1778,7 +1788,7 @@
    (`:send-vote` or `:send-propose`), or returns `nil` for non-vote commands."
   [cmd]
   (when (map? cmd)
-    (let [op (if (= :fx/send (:fx/type cmd)) (or (:action cmd) (:op cmd)) (:type cmd))
+    (let [op (if (= :fx/send (:fx/type cmd)) (schema/kget cmd :action :op) (:type cmd))
           ep (case op
                :send-vote (get-in cmd [:vote :epoch])
                :send-propose (get-in cmd [:block :epoch])
@@ -1805,7 +1815,7 @@
   [root0 ev {:keys [from-network? persist?]}]
   (let [gcid (or (get-in root0 [:durable :chain :config :network-genesis-cid])
                  zero-genesis-cid)
-        cur-gen (long (or (get-in root0 [:ephemeral :generations [gcid :chain]]) 1))
+        cur-gen (schema/long0 (get-in root0 [:ephemeral :generations [gcid :chain]]) 1)
         res (try
               (step-chain-event
                root0 ev

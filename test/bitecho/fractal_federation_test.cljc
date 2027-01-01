@@ -242,13 +242,13 @@
 (deftest test-per-instance-economy-and-zero-burn-team-subnet
   (testing "Zero-burn team subnet processes offers and messaging without ECH balance or fees"
     (let [res (run-zero-burn-team-subnet-demo)]
-      (is (= true (:ok? res)))
-      (is (= true (:verified? res)))
-      (is (= "team-subnet-engineering" (:subnet-id res)))
-      (is (= false (:economy-enabled? res)))
-      (is (= 0 (:alice-burned res)))
-      (is (= 0 (:bob-burned res)))
-      (is (= 1 (:messages-received res)))
+      (is (and (= true (:ok? res))
+               (= true (:verified? res))
+               (= "team-subnet-engineering" (:subnet-id res))
+               (= false (:economy-enabled? res))
+               (= 0 (:alice-burned res))
+               (= 0 (:bob-burned res))
+               (= 1 (:messages-received res))))
       (is (= "Deploying v2.4 to staging..." (get-in res [:last-message :text]))))))
 
 (deftest test-rendezvous-subnet-advertisement-signing-and-verification
@@ -262,10 +262,10 @@
                                                      :burn-floor 0
                                                      :crypto-suites ["suite-v1-aes256gcm"]})
           parsed (rendezvous/parse-subnet-advertisement ad)]
-      (is (= true (:ok? parsed)))
-      (is (= "ai-compute-subnet" (get-in parsed [:advertisement :subnet-id])))
-      (is (= false (get-in parsed [:advertisement :economy-enabled?])))
-      (is (= 0 (get-in parsed [:advertisement :burn-floor])))
+      (is (and (= true (:ok? parsed))
+               (= "ai-compute-subnet" (get-in parsed [:advertisement :subnet-id]))
+               (= false (get-in parsed [:advertisement :economy-enabled?]))
+               (= 0 (get-in parsed [:advertisement :burn-floor]))))
       (is (string? (get-in parsed [:advertisement :signature]))))
 
     (testing "Tampered subnet advertisement fails verification"
@@ -335,14 +335,14 @@
 (deftest test-two-domain-federation-demo
   (testing "Two-domain federation simulation with cross-domain verification and relay"
     (let [res (run-two-domain-federation-demo)]
-      (is (= true (:ok? res)))
-      (is (= true (:verified? res)))
-      (is (= "alpha.bitecho.local" (:domain-a res)))
-      (is (= "beta.bitecho.local" (:domain-b res)))
-      (is (= true (:domain-a-verified? res)))
-      (is (= true (:domain-b-verified? res)))
-      (is (= true (:advertisement-verified? res)))
-      (is (= true (:inter-subnet-routed? res)))
+      (is (and (= true (:ok? res))
+               (= true (:verified? res))
+               (= "alpha.bitecho.local" (:domain-a res))
+               (= "beta.bitecho.local" (:domain-b res))
+               (= true (:domain-a-verified? res))
+               (= true (:domain-b-verified? res))
+               (= true (:advertisement-verified? res))
+               (= true (:inter-subnet-routed? res))))
       (is (= 1 (:unroutable-dropped res))))))
 
 (deftest test-subnet-retagging-prevention-and-mismatch-diagnostics
@@ -391,11 +391,11 @@
                          :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
                          :ice-ufrag "ufrag" :ice-pwd "pwd"}]}
           signed (boot-codec/sign-bootstrap-descriptor (:private kp) desc)]
-      (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor nil signed 20))))
-      (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor "" signed 20))))
-      (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20))))
-      (is (= :missing-expected-authority-pubkey (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20 nil))))
-      (is (= :authority-pubkey-mismatch (:error (hub-fed/verify-bootstrap-descriptor other-pub signed 20))))
+      (is (and (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor nil signed 20)))
+               (= :missing-expected-authority-pubkey (:error (hub-fed/verify-bootstrap-descriptor "" signed 20)))
+               (= :missing-expected-authority-pubkey (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20)))
+               (= :missing-expected-authority-pubkey (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20 nil)))
+               (= :authority-pubkey-mismatch (:error (hub-fed/verify-bootstrap-descriptor other-pub signed 20)))))
       (is (= :authority-pubkey-mismatch (:error (hub-fed/verify-federated-domain-bootstrap "test.bitecho.local" signed 20 other-pub)))))))
 
 ;; -----------------------------------------------------------------------------
@@ -587,11 +587,11 @@
 (deftest test-three-way-p2p-broadcast-demo
   (testing "Milestone 16 3-way zero-burn P2P & broadcast demo (Browser <-> Nexus <-> Axiom)"
     (let [res (run-three-way-p2p-broadcast-demo "chat/simon-nexus-axiom")]
-      (is (true? (:ok? res)))
-      (is (true? (:verified? res)))
-      (is (= "chat/simon-nexus-axiom" (:subnet-id res)))
-      (is (= 0 (:total-ech-burned res)))
-      (is (= 3 (:broadcast-count res)))
+      (is (and (true? (:ok? res))
+               (true? (:verified? res))
+               (= "chat/simon-nexus-axiom" (:subnet-id res))
+               (= 0 (:total-ech-burned res))
+               (= 3 (:broadcast-count res))))
       (is (= 1 (:duplicates-dropped res))))))
 
 (deftest test-p2p-transient-liveness-rule-4
@@ -660,9 +660,9 @@
           env-off (first (hub-common/fx-envelopes p2p-off))
           ;; 1. First offer with signal-seq 1 succeeds
           b-recv-1 (rx-v2 node-b-open env-off (:private kp-b))]
-      (is (= :offer-received (get-in (:state b-recv-1) [:sessions sid :p2p :phase])))
-      (is (= 1 (get-in (:state b-recv-1) [:sessions sid :p2p :remote-offer-seq])))
-      (is (= 0 (get-in (:state b-recv-1) [:diagnostics :p2p-signaling-rejected] 0)))
+      (is (and (= :offer-received (get-in (:state b-recv-1) [:sessions sid :p2p :phase]))
+               (= 1 (get-in (:state b-recv-1) [:sessions sid :p2p :remote-offer-seq]))
+               (= 0 (get-in (:state b-recv-1) [:diagnostics :p2p-signaling-rejected] 0))))
 
         ;; 2. Benign duplicate gossip copy of p2p-offer (signal-seq <= 1) is deduplicated
       (let [b-replay (rx-v2 (:state b-recv-1) env-off (:private kp-b))]
@@ -741,9 +741,9 @@
       (is (= 1 (count (hub-common/fx-envelopes nexus-res)))
           "Nexus must fan out exactly 1 envelope to Axiom (excluding sender Browser)")
       (let [relay-env (first (hub-common/fx-envelopes nexus-res))]
-        (is (true? (:p2p-direct? relay-env)))
-        (is (= pub-axiom (:p2p-peer relay-env)))
-        (is (= sid-an (:p2p-session-id relay-env)))
+        (is (and (true? (:p2p-direct? relay-env))
+                 (= pub-axiom (:p2p-peer relay-env))
+                 (= sid-an (:p2p-session-id relay-env))))
         ;; Deliver fan-out envelope to Axiom
         (let [axiom-res (rx-v2 axiom-0 relay-env (:private kp-axiom))]
           (is (= 1 (count (:broadcast-inbox (:state axiom-res)))))
@@ -766,9 +766,9 @@
                                 :p2p {:phase :none :connected? false}}))
           ;; 1. Omitted candidates falls back to :default-p2p-candidates, burn defaults to 100
           off-res-1 (hub-dispatch/handle-command base-a {"cmd" "p2p-offer" "session_id" sid} (:private kp-a))]
-      (is (= true (hub-common/fx-reply off-res-1 "ok")))
-      (is (= 100 (hub-common/fx-reply off-res-1 "burn")))
-      (is (= ["udp://127.0.0.1:7777"] (hub-common/fx-reply off-res-1 "candidates")))
+      (is (and (= true (hub-common/fx-reply off-res-1 "ok"))
+               (= 100 (hub-common/fx-reply off-res-1 "burn"))
+               (= ["udp://127.0.0.1:7777"] (hub-common/fx-reply off-res-1 "candidates"))))
       (let [env-1 (first (hub-common/fx-envelopes off-res-1))]
         (is (nil? (:p2p-direct? env-1)))
         (is (= 100 (get-in env-1 [:event :message :burn-amount]))))
@@ -795,9 +795,9 @@
 
       ;; 5. p2p-answer behaves identically
       (let [ans-res-1 (hub-dispatch/handle-command base-a {"cmd" "p2p-answer" "session_id" sid} (:private kp-a))]
-        (is (= true (hub-common/fx-reply ans-res-1 "ok")))
-        (is (= 100 (hub-common/fx-reply ans-res-1 "burn")))
-        (is (= ["udp://127.0.0.1:7777"] (hub-common/fx-reply ans-res-1 "candidates")))
+        (is (and (= true (hub-common/fx-reply ans-res-1 "ok"))
+                 (= 100 (hub-common/fx-reply ans-res-1 "burn"))
+                 (= ["udp://127.0.0.1:7777"] (hub-common/fx-reply ans-res-1 "candidates"))))
         (is (= 100 (get-in (first (hub-common/fx-envelopes ans-res-1)) [:event :message :burn-amount]))))
 
       ;; 6. Explicit burn below floor when closed is rejected with "burn-below-floor" (F-H3)

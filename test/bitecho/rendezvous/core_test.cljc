@@ -19,9 +19,9 @@
                       {:node-id "n3" :price 10}
                       {:node-id "n4" :price 20}]
           res (rdv/register-home-set candidates 10 25)]
-      (is (= :ok (:status res)))
-      (is (= 10 (:price res)))
-      (is (false? (:degraded? res)))
+      (is (and (= :ok (:status res))
+               (= 10 (:price res))
+               (false? (:degraded? res))))
       (is (= 3 (count (:home-nodes res))))))
 
   (testing "Steps p_B up to p_B_max when fewer than 3 nodes accept at initial price"
@@ -30,9 +30,9 @@
                       {:node-id "n3" :price 18}
                       {:node-id "n4" :price 30}]
           res (rdv/register-home-set candidates 10 20)]
-      (is (= :ok (:status res)))
-      (is (= 18 (:price res)))
-      (is (false? (:degraded? res)))
+      (is (and (= :ok (:status res))
+               (= 18 (:price res))
+               (false? (:degraded? res))))
       (is (= 3 (count (:home-nodes res))))))
 
   (testing "Flags :degraded when 1 <= m < 3 at p_B_max"
@@ -41,9 +41,9 @@
                       {:node-id "n3" :price 35}
                       {:node-id "n4" :price 40}]
           res (rdv/register-home-set candidates 10 20)]
-      (is (= :degraded (:status res)))
-      (is (= 20 (:price res)))
-      (is (true? (:degraded? res)))
+      (is (and (= :degraded (:status res))
+               (= 20 (:price res))
+               (true? (:degraded? res))))
       (is (= 2 (count (:home-nodes res))))))
 
   (testing "Rejects when m = 0 at p_B_max"
@@ -93,14 +93,14 @@
     (testing "Produces valid signed DeliveryAck bound to epoch when caller passes allowlist and min-burn (signed by callee)"
       (let [res (rdv/process-offer-header base-ctx)
             ack (:delivery-ack res)]
-        (is (= :ok (:status res)))
-        (is (some? ack))
-        (is (= callee-pub (:callee ack)))
-        (is (= home-node (:home-node ack)))
-        (is (= 5 (:epoch ack)))
-        (is (= offer-hash (:offer-hash ack)))
-        (is (= 1 (:seq ack)))
-        (is (= 100 (:cumulative-debit ack)))
+        (is (and (= :ok (:status res))
+                 (some? ack)
+                 (= callee-pub (:callee ack))
+                 (= home-node (:home-node ack))
+                 (= 5 (:epoch ack))
+                 (= offer-hash (:offer-hash ack))
+                 (= 1 (:seq ack))
+                 (= 100 (:cumulative-debit ack))))
         (is (true? (rdv/verify-delivery-ack ack)))))
 
     (testing "Falls back to :home-node-privkey if :callee-privkey is absent"

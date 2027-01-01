@@ -256,9 +256,9 @@
                                                 "preferStorageRpc" false
                                                 "nodeAtom" na})
                  (.then (fn [res-small]
-                          (is (true? (gobj/get res-small "ok")))
-                          (is (= small-cid (gobj/get res-small "cid")))
-                          (is (not (true? (gobj/get res-small "chunked"))))
+                          (is (and (true? (gobj/get res-small "ok"))
+                                   (= small-cid (gobj/get res-small "cid"))
+                                   (not (true? (gobj/get res-small "chunked")))))
                           (let [bs (gobj/get res-small "bytes")]
                             (is (= 4096 (.-length bs)))
                             (is (= small-cid (crypto/sha256-hex bs))))
@@ -270,13 +270,13 @@
                                                          "nodeAtom" na})))
                  (.then (fn [res-big]
                           (is (true? (gobj/get res-big "ok")) (js/JSON.stringify res-big))
-                          (is (true? (gobj/get res-big "chunked")))
-                          (is (= (:total-sha fixture) (gobj/get res-big "cid")))
-                          (is (= (:total-sha fixture) (gobj/get res-big "totalSha256")))
-                          (is (= big-size (gobj/get res-big "sizeBytes")))
-                          (is (= (:manifest-cid fixture) (gobj/get res-big "manifestCid")))
-                          (is (= "application/edn" (gobj/get res-big "contentType")))
-                          (is (= "application/edn" (gobj/get res-big "mediaType")))
+                          (is (and (true? (gobj/get res-big "chunked"))
+                                   (= (:total-sha fixture) (gobj/get res-big "cid"))
+                                   (= (:total-sha fixture) (gobj/get res-big "totalSha256"))
+                                   (= big-size (gobj/get res-big "sizeBytes"))
+                                   (= (:manifest-cid fixture) (gobj/get res-big "manifestCid"))
+                                   (= "application/edn" (gobj/get res-big "contentType"))
+                                   (= "application/edn" (gobj/get res-big "mediaType"))))
                           (let [bs (gobj/get res-big "bytes")]
                             (is (= big-size (.-length bs)))
                             (is (= (:total-sha fixture) (crypto/sha256-hex bs))))
@@ -288,9 +288,9 @@
                                                          "nodeAtom" na})))
                  (.then (fn [res-path]
                           (is (true? (gobj/get res-path "ok")) (js/JSON.stringify res-path))
-                          (is (true? (gobj/get res-path "chunked")))
-                          (is (= (:total-sha fixture) (gobj/get res-path "cid")))
-                          (is (= big-size (.-length (gobj/get res-path "bytes"))))
+                          (is (and (true? (gobj/get res-path "chunked"))
+                                   (= (:total-sha fixture) (gobj/get res-path "cid"))
+                                   (= big-size (.-length (gobj/get res-path "bytes")))))
                         ;; Step 4: ctl artifact-get (pointer -> manifest -> reassembled 220 KiB EDN text)
                           (browser-main/ctl (str "artifact-get --subnet-id " subnet
                                                  " --path " artifact-path
@@ -298,10 +298,10 @@
                                             {:node-atom na})))
                  (.then (fn [res-ctl]
                           (is (true? (gobj/get res-ctl "ok")) (js/JSON.stringify res-ctl))
-                          (is (true? (gobj/get res-ctl "chunked")))
-                          (is (= (:total-sha fixture) (gobj/get res-ctl "cid")))
-                          (is (= big-size (gobj/get res-ctl "bytes_length")))
-                          (is (str/starts-with? (str (gobj/get res-ctl "text")) "{:actor :axiom"))
+                          (is (and (true? (gobj/get res-ctl "chunked"))
+                                   (= (:total-sha fixture) (gobj/get res-ctl "cid"))
+                                   (= big-size (gobj/get res-ctl "bytes_length"))
+                                   (str/starts-with? (str (gobj/get res-ctl "text")) "{:actor :axiom")))
                         ;; Step 5: Missing chunk fails closed (NEVER returns raw manifest JSON)
                           (reset! chunk1-mode :missing)
                           (browser-main/get-artifact-v1 {"cid" manifest-blob-cid
@@ -310,11 +310,11 @@
                                                          "preferStorageRpc" false
                                                          "nodeAtom" na})))
                  (.then (fn [res-missing]
-                          (is (false? (gobj/get res-missing "ok")))
-                          (is (nil? (gobj/get res-missing "bytes")))
-                          (is (true? (gobj/get res-missing "chunked")))
-                          (is (some? (gobj/get res-missing "error")))
-                          (is (pos? (long (get-in @na [:conn :diagnostics :chunk-fetch-failed] 0))))
+                          (is (and (false? (gobj/get res-missing "ok"))
+                                   (nil? (gobj/get res-missing "bytes"))
+                                   (true? (gobj/get res-missing "chunked"))
+                                   (some? (gobj/get res-missing "error"))
+                                   (pos? (long (get-in @na [:conn :diagnostics :chunk-fetch-failed] 0)))))
                         ;; Step 6: Corrupt chunk fails closed (NEVER returns raw manifest JSON)
                           (reset! chunk1-mode :corrupt)
                           (browser-main/get-artifact-v1 {"cid" manifest-blob-cid
@@ -323,10 +323,10 @@
                                                          "preferStorageRpc" false
                                                          "nodeAtom" na})))
                  (.then (fn [res-corrupt]
-                          (is (false? (gobj/get res-corrupt "ok")))
-                          (is (nil? (gobj/get res-corrupt "bytes")))
-                          (is (true? (gobj/get res-corrupt "chunked")))
-                          (is (pos? (long (get-in @na [:conn :diagnostics :cid-mismatch] 0))))
+                          (is (and (false? (gobj/get res-corrupt "ok"))
+                                   (nil? (gobj/get res-corrupt "bytes"))
+                                   (true? (gobj/get res-corrupt "chunked"))
+                                   (pos? (long (get-in @na [:conn :diagnostics :cid-mismatch] 0)))))
                           (restore-fetch!)
                           (done)))
                  (.catch (fn [err]

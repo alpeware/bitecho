@@ -40,9 +40,9 @@
     (let [npy-bytes (byte-array [(byte 78) (byte 80) (byte 89) (byte 0) (byte 1) (byte 2)])
           tmp-file (File/createTempFile "bitecho-d15-npy-" ".fressian")]
       (.deleteOnExit tmp-file)
-      (is (true? (fressian/nippy-payload? npy-bytes)))
-      (is (nil? (fressian/decode-wire npy-bytes)))
-      (is (nil? (fressian/decode npy-bytes)))
+      (is (and (true? (fressian/nippy-payload? npy-bytes))
+               (nil? (fressian/decode-wire npy-bytes))
+               (nil? (fressian/decode npy-bytes))))
       (java.nio.file.Files/write (.toPath tmp-file) npy-bytes (make-array java.nio.file.OpenOption 0))
       (is (nil? (persistence/load-state-from-disk (.getAbsolutePath tmp-file))))
       (.delete tmp-file))))
@@ -246,10 +246,10 @@
 (deftest inv-d15-4-dynamic-membership-and-checkpoint-qc-test
   (testing "3 -> 6 -> 5 dynamic validator membership reconfiguration & QC checkpoint catch-up"
     (let [res (harness/run-dynamic-membership-e2e)]
-      (is (:reconfig-add-applied? res))
-      (is (:invalid-checkpoints-rejected? res))
-      (is (:checkpoint-synced? res))
-      (is (:converged-after-remove? res))
+      (is (and (:reconfig-add-applied? res)
+               (:invalid-checkpoints-rejected? res)
+               (:checkpoint-synced? res)
+               (:converged-after-remove? res)))
       (is (:all-passed? res))))
 
   (testing "late-joining validator recovering 16 ancestors at epoch 26 (oldest-epoch=10, newest-epoch=25 > 16) executes finalized blocks without stalling"
@@ -302,9 +302,9 @@
                           :bootstrap-file (.getAbsolutePath tmp-boot)
                           :keys-file (.getAbsolutePath tmp-keys)
                           :effective-epoch 6})]
-            (is (:ok? add-res))
-            (is (contains? (:mesh-nodes add-res) :ns1))
-            (is (seq (get-in add-res [:receipt :new-peers-map])))
+            (is (and (:ok? add-res)
+                     (contains? (:mesh-nodes add-res) :ns1)
+                     (seq (get-in add-res [:receipt :new-peers-map]))))
             (is (sm/verify-reconfigure-membership?
                  {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
                  (:receipt add-res)))
@@ -341,10 +341,10 @@
                           :treasury-key-file (.getAbsolutePath tmp-keys)
                           :effective-epoch 10})
                 saved-boot (edn/read-string (slurp tmp-boot))]
-            (is (:ok? add-bft))
-            (is (= :bft (:role add-bft)))
-            (is (some #{:ns1} (:validators saved-boot)))
-            (is (contains? (:mesh-nodes saved-boot) :ns1))
+            (is (and (:ok? add-bft)
+                     (= :bft (:role add-bft))
+                     (some #{:ns1} (:validators saved-boot))
+                     (contains? (:mesh-nodes saved-boot) :ns1)))
             (is (nil? (:cluster saved-boot)) "Top-level bootstrap.edn layout must be preserved")
             (is (sm/verify-reconfigure-membership?
                  {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
@@ -360,30 +360,30 @@
 (deftest inv-d15-5-three-way-golden-oracle-clean-and-chaos-byzantine-test
   (testing "Target 1: Clean 6-Node Queue Harness matches Golden Oracle 100% + Fressian round-trip"
     (let [clean-res (harness/run-clean-in-memory-e2e)]
-      (is (:parity? clean-res))
-      (is (:all-nodes-match? clean-res))
-      (is (:offchain-match? clean-res))
-      (is (:fressian-roundtrip-ok? clean-res))
+      (is (and (:parity? clean-res)
+               (:all-nodes-match? clean-res)
+               (:offchain-match? clean-res)
+               (:fressian-roundtrip-ok? clean-res)))
       (is (= 7 (:adversarial-rejections clean-res)))))
 
   (testing "Target 2: Chaos + Byzantine Shell (f=1 equivocator + forged gossip + packet drops) converges to Golden Oracle"
     (let [chaos-res (harness/run-chaos-byzantine-e2e 15001)]
-      (is (:parity? chaos-res))
-      (is (:equivocation-detected? chaos-res))
-      (is (:forged-gossip-rejected? chaos-res))
+      (is (and (:parity? chaos-res)
+               (:equivocation-detected? chaos-res)
+               (:forged-gossip-rejected? chaos-res)))
       (is (:chaos-healthy? chaos-res))))
 
   (testing "Target 3: Full Wire-Codec & Authenticated Agent-Ingress Boundary Runner + Live Testnet Verifier match Golden Oracle (B-OPUS-D15-2, B-OPUS-D15-3)"
     (let [wire-res (harness/run-wire-boundary-e2e)
           live-res (live-testnet/run-live-testnet-e2e!)]
-      (is (:wire-boundary? wire-res))
-      (is (:parity? wire-res))
-      (is (:all-nodes-match? wire-res))
-      (is (:fressian-roundtrip-ok? wire-res))
-      (is (:wire-boundary? live-res))
-      (is (:parity? live-res))
-      (is (:deltas-match? live-res))
-      (is (:escrows-match? live-res))
+      (is (and (:wire-boundary? wire-res)
+               (:parity? wire-res)
+               (:all-nodes-match? wire-res)
+               (:fressian-roundtrip-ok? wire-res)
+               (:wire-boundary? live-res)
+               (:parity? live-res)
+               (:deltas-match? live-res)
+               (:escrows-match? live-res)))
       (is (:fressian-roundtrip-ok? live-res)))))
 
 ;; =============================================================================
@@ -398,23 +398,23 @@
           high (:high sim)]
       (is (:all-compliant? sim))
       ;; Low volume: 3-year Bootstrap custody sunset at epoch 26,280 burns remaining custody balance to 0
-      (is (pos? (:sunset-custody-burned low)))
-      (is (zero? (:post-sunset-custody-balance low)))
-      (is (:post-sunset-drawdown-rejected? low))
-      (is (:partner-transfer-ok? low))
-      (is (:team-balance-intact? low))
-      (is (:ecosystem-balance-intact? low))
-      (is (:pruned-replay-rejected? low))
-      (is (:bounded-state-ok? low))
+      (is (and (pos? (:sunset-custody-burned low))
+               (zero? (:post-sunset-custody-balance low))
+               (:post-sunset-drawdown-rejected? low)
+               (:partner-transfer-ok? low)
+               (:team-balance-intact? low)
+               (:ecosystem-balance-intact? low)
+               (:pruned-replay-rejected? low)
+               (:bounded-state-ok? low)))
 
       ;; Medium volume: net deflationary equilibrium (total minted < cumulative burns)
-      (is (< (:total-minted medium) (:cumulative-burns medium)))
-      (is (:conservation-ok? medium))
-      (is (:bounded-state-ok? medium))
+      (is (and (< (:total-minted medium) (:cumulative-burns medium))
+               (:conservation-ok? medium)
+               (:bounded-state-ok? medium)))
 
       ;; High volume: hits exact 23,100,000,000 conditional mint cap before epoch 30,000 and clamps to 0 thereafter
-      (is (= treasury/max-conditional-mint-supply (+ (:total-minted high) (:mint-dust high))))
-      (is (< (:cap-reached-epoch high) 30000))
-      (is (:supply-cap-respected? high))
-      (is (:conservation-ok? high))
+      (is (and (= treasury/max-conditional-mint-supply (+ (:total-minted high) (:mint-dust high)))
+               (< (:cap-reached-epoch high) 30000)
+               (:supply-cap-respected? high)
+               (:conservation-ok? high)))
       (is (:bounded-state-ok? high)))))

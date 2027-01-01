@@ -135,7 +135,7 @@
                    [k-norm v])))
           m)))
 
-(defn- normalize-proof-map
+(defn- id-norm-proof-map
   "Recursively normalizes a JSON/wire `:principal-proof` map so string keys and
    string `:signer-alg`/`:context` values coerce to keywords for `principal/verify-principal-proof`."
   [p]
@@ -145,7 +145,7 @@
         (:signer-alg m) (update :signer-alg kw)
         (:context m) (update :context kw)
         (map? (:multisig-descriptor m)) (update :multisig-descriptor normalize-wire-map)
-        (sequential? (:member-proofs m)) (update :member-proofs #(mapv normalize-proof-map %))))))
+        (sequential? (:member-proofs m)) (update :member-proofs #(mapv id-norm-proof-map %))))))
 
 (defn verify-directory-pop
   "Verifies an agent Proof-of-Possession (PoP) map.
@@ -566,7 +566,7 @@
          :else
          (let [payload-bytes (directory-descriptor-signing-payload desc)
                dir-sig-ok? (if pqc-dir?
-                             (let [proof (normalize-proof-map (:principal-proof desc))
+                             (let [proof (id-norm-proof-map (:principal-proof desc))
                                    pqc-target (if (str/starts-with? desc-dir-pub "echp1")
                                                 desc-dir-pub
                                                 (or (:principal-id proof) desc-dir-pub))
@@ -1096,7 +1096,7 @@
                                      :state (str (or (:state s) "unknown"))
                                      :epoch (long (or (:epoch s) 0))}]))]
     {:schema "bitecho/rolodex-snapshot-v1"
-     :pubkey (str (or (:pubkey state) ""))
+     :pubkey (str (:pubkey state))
      :node-role (str (or node-role "light"))
      :seq next-seq
      :petnames petnames

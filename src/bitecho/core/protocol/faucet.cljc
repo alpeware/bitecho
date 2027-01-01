@@ -48,12 +48,12 @@
                       arr))]
     (str/lower-case (basalt/bytes->hex bs))))
 
-(defn- u16-be
+(defn- faucet-u16-be
   [bs idx]
   (bit-or (bit-shift-left (fressian/byte-at bs idx) 8)
           (fressian/byte-at bs (inc idx))))
 
-(defn- u32-be
+(defn- faucet-u32-be
   [bs idx]
   (+ (* (fressian/byte-at bs idx) 0x1000000)
      (* (fressian/byte-at bs (+ idx 1)) 0x10000)
@@ -97,7 +97,7 @@
     ["bitecho-webauthn-clientdata-v1"
      (str network-uri)
      (str nonce)
-     (str/lower-case (str/trim (str (or subject-commitment ""))))])))
+     (str/lower-case (str/trim (str subject-commitment)))])))
 
 (defn ed25519-spki->cose-bytes
   "Encodes a canonical 88-char Ed25519 SPKI hex public key into a CBOR COSE_Key map
@@ -254,12 +254,12 @@
       {:ok? false :error :faucet-authdata-truncated}
       (let [rp-id-hash (fressian/slice-bytes-len bs 0 32)
             flags (fressian/byte-at bs 32)
-            sign-count (u32-be bs 33)
+            sign-count (faucet-u32-be bs 33)
             at-flag? (pos? (bit-and flags 0x40))]
         (if (and at-flag? (>= n 55))
           (let [aaguid-bytes (fressian/slice-bytes-len bs 37 16)
                 aaguid (bytes->uuid-str aaguid-bytes)
-                cred-len (u16-be bs 53)
+                cred-len (faucet-u16-be bs 53)
                 cose-offset (+ 55 cred-len)]
             (if (< n cose-offset)
               {:ok? false :error :faucet-authdata-truncated}

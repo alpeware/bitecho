@@ -384,17 +384,17 @@
                (= :fx/diagnose (get-in r-unv-put [:diagnose :fx/type]) (get-in r-unv-ptr [:diagnose :fx/type]))))
       (is (and (true? (:ok? r-ok)) (= ["v-pk" "echp1v" :wire 1700000000000]
                                       (mapv #(get-in @captured [:auth %]) [:sender :principal-id :transport :now-ms]))))
-      (is (= 1 (get-in r-1arity [:data :epoch])))
-      (is (true? (rpc/pointer-sender-authorized? {:pointer/authority (str/upper-case auth-pk) :pointer/proof {:proof/type :self}} auth-pk {})))
-      (is (every? false? (map #(rpc/pointer-sender-authorized? {:pointer/authority auth-pk :pointer/proof {:proof/type :self}} % {}) [other-pk "aabbcc" nil "   "])))
-      (is (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}})))
-      (is (true? (rpc/pointer-sender-authorized? ms-ptr (str/upper-case vector-pk) {:quorum-signers #{nexus-pk vector-pk axiom-pk}})))
-      (is (false? (rpc/pointer-sender-authorized? ms-ptr attacker-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}})))
-      (is (false? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {})))
-      (is (= #{"pk-a" "pk-b" "pk-c"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "config/devnet/active.edn"} opts)))
-      (is (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} opts)))
-      (is (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} {:signers-by-path {"circles/inc/signers" #{"inc-1" "inc-2"}}})))
-      (is (= #{owner-pk} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path (str "head/" owner-pk "/latest")} opts)))
+      (is (and (= 1 (get-in r-1arity [:data :epoch]))
+               (true? (rpc/pointer-sender-authorized? {:pointer/authority (str/upper-case auth-pk) :pointer/proof {:proof/type :self}} auth-pk {}))
+               (every? false? (map #(rpc/pointer-sender-authorized? {:pointer/authority auth-pk :pointer/proof {:proof/type :self}} % {}) [other-pk "aabbcc" nil "   "]))
+               (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+               (true? (rpc/pointer-sender-authorized? ms-ptr (str/upper-case vector-pk) {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+               (false? (rpc/pointer-sender-authorized? ms-ptr attacker-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+               (false? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {}))
+               (= #{"pk-a" "pk-b" "pk-c"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "config/devnet/active.edn"} opts))
+               (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} opts))
+               (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} {:signers-by-path {"circles/inc/signers" #{"inc-1" "inc-2"}}}))
+               (= #{owner-pk} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path (str "head/" owner-pk "/latest")} opts))))
       (is (empty? (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "foobar"} opts)))))
 
   (testing "Shadow metering secret redaction, enforce check-vs-commit, remaining-voucher-balance, CLI flags & sorted-map safety"
@@ -428,9 +428,9 @@
       (is (and (true? (:ok? r-chk)) (empty? (:seen-keys st-chk)) (true? (:ok? r-com)) (= 10 (:charged-ech r-com))
                (true? (:idempotent-hit? r-ret)) (= 0 (:charged-ech r-ret))
                (false? (:ok? r-ins)) (= :storage-voucher-insufficient (:error r-ins))))
-      (is (and (= "shadow" (:mode s-sm) (get w-sm "mode")) (false? (:enforce_enabled s-sm)) (= 0 (:total_requests s-sm) (get w-sm "total_requests"))))
-      (is (= ["shadow" 7 42] [(get-in kw-stz [:storage_rpc_metering "mode"]) (get-in kw-stz [:storage_rpc_metering "would_charge_count"]) (get-in kw-stz [:storage_rpc_metering "total_ech_metered"])]))
-      (is (= ["shadow" 7 42] [(get-in str-stz ["storage_rpc_metering" "mode"]) (get-in str-stz ["storage_rpc_metering" "would_charge_count"]) (get-in str-stz ["storage_rpc_metering" "total_ech_metered"])]))
+      (is (and (and (= "shadow" (:mode s-sm) (get w-sm "mode")) (false? (:enforce_enabled s-sm)) (= 0 (:total_requests s-sm) (get w-sm "total_requests")))
+               (= ["shadow" 7 42] [(get-in kw-stz [:storage_rpc_metering "mode"]) (get-in kw-stz [:storage_rpc_metering "would_charge_count"]) (get-in kw-stz [:storage_rpc_metering "total_ech_metered"])])
+               (= ["shadow" 7 42] [(get-in str-stz ["storage_rpc_metering" "mode"]) (get-in str-stz ["storage_rpc_metering" "would_charge_count"]) (get-in str-stz ["storage_rpc_metering" "total_ech_metered"])])))
       ;; CLI flags + fail-closed invalid modes
       (is (= {} (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn"])))
       (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
@@ -579,13 +579,13 @@
                  "/skill" "/skill/SKILL.md" "/incidents/index.edn" "/docs/README.md" "/healthz" "/statusz" "/bootstrap.txt"
                  (str "/artifact/v1/blob/" pub-cid)]]
         (is (true? (:allowed? (infra/public-web-http-read-allowed? p opts)))))
-      (is (= :blob-not-in-public-allowlist (:reason (infra/public-web-http-read-allowed? (str "/artifact/v1/blob/" priv-cid) opts))))
-      (is (true? (:allowed? (infra/public-web-http-read-allowed? (str "/artifact/v1/blob/" priv-cid) (assoc opts :allow-unauthenticated-blob-get? true)))))
-      (is (= :not-in-public-web-allowlist (:reason (infra/public-web-http-read-allowed? "/internal/admin" opts))))
+      (is (and (= :blob-not-in-public-allowlist (:reason (infra/public-web-http-read-allowed? (str "/artifact/v1/blob/" priv-cid) opts)))
+               (true? (:allowed? (infra/public-web-http-read-allowed? (str "/artifact/v1/blob/" priv-cid) (assoc opts :allow-unauthenticated-blob-get? true))))
+               (= :not-in-public-web-allowlist (:reason (infra/public-web-http-read-allowed? "/internal/admin" opts)))))
       ;; Enforcement gate
-      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :shadow}))))
-      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :GET :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :shadow}))))
-      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? true}))))
+      (is (and (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :shadow})))
+               (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :GET :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :shadow})))
+               (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? true})))))
       (is (= [false 402 :storage-rpc-enforcement-required]
              (mapv #(% (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? false}))
                    [:admitted? :status :error])))

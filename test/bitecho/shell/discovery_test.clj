@@ -56,9 +56,9 @@
         (is (= p-edn p-txt))
         (doseq [[parsed node-k exp-ip exp-host] [[p-edn :node1 "35.212.129.138" "node1.ingress.bitecho.org"]
                                                  [p-txt :node2 "35.206.120.143" "node2.ingress.bitecho.org"]]]
-          (is (= :devnet (:network parsed)))
-          (is (every? string? [(:treasury-pubkey parsed) (:custody-pubkey parsed)]))
-          (is (= 6 (count (:nodes parsed))))
+          (is (and (= :devnet (:network parsed))
+                   (every? string? [(:treasury-pubkey parsed) (:custody-pubkey parsed)])
+                   (= 6 (count (:nodes parsed)))))
           (let [n (get-in parsed [:nodes node-k])]
             (is (= [node-k exp-ip 5000 5010 exp-host 443]
                    [(:node-id n) (:ip n) (:port n) (:agent-port n) (:ingress-host n) (:ingress-port n)]))

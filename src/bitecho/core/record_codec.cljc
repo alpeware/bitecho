@@ -27,7 +27,7 @@
   (if (nil? x)
     {:ok? true :value nil}
     (if (string? x)
-      (let [s (str/lower-case (str/trim x))]
+      (let [s (schema/lower-trim x)]
         (if (schema/valid-cid64? s)
           {:ok? true :value s}
           {:ok? false :value x}))

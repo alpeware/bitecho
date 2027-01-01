@@ -22,14 +22,7 @@
    [bitecho.schema :as schema]
    [clojure.string :as str]))
 
-(defn- resolve-now-ms
-  "Pure timestamp extraction helper (0 wall-clock calls; callers inject `:now-ms` / `now_ms`)."
-  [m]
-  (if (map? m)
-    (long (or (get m "now_ms") (:now-ms m) (get m "timestamp") (:timestamp m) 0))
-    0))
-
-(defn- math-ceil [n]
+(defn- sync-ceil [n]
   #?(:clj (long (Math/ceil (double n)))
      :cljs (long (js/Math.ceil (double n)))))
 
@@ -49,12 +42,12 @@
 ;; 1. Chain-State Snapshot Quorum & Auto-Sync Stall Detection
 ;; =============================================================================
 
-(defn- snap-get
+(defn- sync-snap-get
   ([m k]
    (let [n (name k) s (str/replace n "-" "_")]
      (or (get m k) (get m n) (get m s) (get m (keyword s)))))
-  ([m k _] (snap-get m k))
-  ([m k _ _] (snap-get m k)))
+  ([m k _] (sync-snap-get m k))
+  ([m k _ _] (sync-snap-get m k)))
 
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot.
@@ -108,19 +101,19 @@
   [snapshot opts]
   (if-not (map? snapshot)
     {:ok? false :error "malformed-snapshot"}
-    (let [sg #(snap-get snapshot %)
+    (let [sg #(sync-snap-get snapshot %)
           err (fn [e] {:ok? false :error e})
           val-pub (sg :validator-pubkey)
           sig (sg :signature)
           snap-gen (common/parse-long-safe (sg :network-generation) 1)
-          min-gen (long (or (:min-network-generation opts) 1))
+          min-gen (schema/long0 (:min-network-generation opts) 1)
           trusted (:trusted-validators opts)]
       (cond
         (and (:expected-pubkey opts) (not= (:expected-pubkey opts) (sg :pubkey))) (err "pubkey-mismatch")
         (or (empty? trusted) (not (contains? (set (map common/normalize-pubkey-hex trusted)) (common/normalize-pubkey-hex val-pub)))) (err "untrusted-validator")
         (and (:expected-nonce opts) (not= (str (:expected-nonce opts)) (str (sg :nonce)))) (err "nonce-mismatch")
         (< snap-gen min-gen) (err "stale-network-generation")
-        (< (long (or (sg :finalized-epoch) 0)) (if (> snap-gen min-gen) 0 (schema/long0 (:min-finalized-epoch opts)))) (err "stale-finalized-epoch")
+        (< (schema/long0 (sg :finalized-epoch)) (if (> snap-gen min-gen) 0 (schema/long0 (:min-finalized-epoch opts)))) (err "stale-finalized-epoch")
         (or (nil? sig) (str/blank? (str sig))) (err "missing-snapshot-signature")
         (or (nil? val-pub) (str/blank? (str val-pub))) (err "missing-validator-pubkey")
         :else
@@ -132,9 +125,9 @@
                                  val-pub nil "bitecho-chain-state-snapshot-v1"
                                  (dissoc snapshot :signature "signature") sig))))]
           (if valid?
-            (let [l0 #(long (or % 0)) s0 #(str (or % "")) as-vec #(if (map? %) (vals %) (vec (or % [])))
+            (let [l0 #(schema/long0 %) s0 #(str %) as-vec #(if (map? %) (vals %) (vec (or % [])))
                   normalized-escrows (mapv (fn [esc]
-                                             (let [g #(snap-get esc %) st (or (g :status) :locked)
+                                             (let [g #(sync-snap-get esc %) st (or (g :status) :locked)
                                                    se (some-> (g :settled-epoch) long) na (some-> (g :net-amount) long)]
                                                (reduce (fn [m k] (if-let [v (g k)] (assoc m k v) m))
                                                        (cond-> {:escrow-id (g :escrow-id) :payer (or (g :payer) "")
@@ -145,7 +138,7 @@
                                                        [:refund-reason :puzzle-hash :puzzle-source])))
                                            (as-vec (sg :escrows)))
                   normalized-vdacs (mapv (fn [d]
-                                           (let [g #(snap-get d %)]
+                                           (let [g #(sync-snap-get d %)]
                                              {:dac-id (s0 (g :dac-id)) :vault-id (s0 (g :vault-id))
                                               :holder-pubkey (s0 (or (g :holder-pubkey) (g :holder)))
                                               :max-per-epoch-bps (l0 (g :max-per-epoch-bps))
@@ -182,16 +175,16 @@
                     (map? snapshots) [snapshots]
                     (sequential? snapshots) (vec snapshots)
                     :else [])
-        unique-snaps (vals (into {} (keep #(when (map? %) [(snap-get % :validator-pubkey) %]) raw-snaps)))
+        unique-snaps (vals (into {} (keep #(when (map? %) [(sync-snap-get % :validator-pubkey) %]) raw-snaps)))
         resolved-trusted (or (seq (:trusted-validators opts))
-                             (when (or (:state opts) (:bootstrap opts))
+                             (when (schema/kget opts :state :bootstrap)
                                (trusted-validators-for-epoch
                                 (or (:state opts) {:bootstrap (:bootstrap opts)})
-                                (reduce max 0 (map #(long (or (snap-get % :finalized-epoch) 0)) unique-snaps)))))
+                                (reduce max 0 (map #(schema/long0 (sync-snap-get % :finalized-epoch)) unique-snaps)))))
         eff-opts (cond-> (or opts {}) (seq resolved-trusted) (assoc :trusted-validators resolved-trusted))
         trusted (when (seq resolved-trusted) (set resolved-trusted))
         total-n (if (seq trusted) (count trusted) (count unique-snaps))
-        quorum-size (long (or (:quorum-size opts) (if (pos? total-n) (math-ceil (/ (* 2.0 total-n) 3.0)) 1)))
+        quorum-size (long (or (:quorum-size opts) (if (pos? total-n) (sync-ceil (/ (* 2.0 total-n) 3.0)) 1)))
         qfail (fn [e & [r]] (cond-> {:ok? false :error e} r (assoc :reason r)))]
     (if (empty? unique-snaps)
       (qfail (or (:empty-error opts) "empty-snapshots"))
@@ -208,7 +201,7 @@
             (if-not (:ok? vt-res)
               (qfail "insufficient-snapshots-returned" "insufficient-validator-quorum")
               (let [fin-epochs (mapv :finalized-epoch valid-snaps)
-                    max-skew (max 1 (long (or (:max-epoch-skew opts) 15)))]
+                    max-skew (max 1 (schema/long0 (:max-epoch-skew opts) 15))]
                 (if (> (- (apply max fin-epochs) (apply min fin-epochs)) max-skew)
                   (qfail "validator-epoch-skew-exceeded")
                   (let [state-sig (fn [s]
@@ -247,7 +240,7 @@
   ([state finalized-epoch now-ms opts]
    (let [fin (schema/long0 finalized-epoch)
          now (max 0 (schema/long0 now-ms))
-         threshold-ms (max 1 (long (or (:stall-threshold-ms opts) default-finalized-epoch-stall-threshold-ms)))
+         threshold-ms (max 1 (schema/long0 (:stall-threshold-ms opts) default-finalized-epoch-stall-threshold-ms))
          head-ep (when (some? (:head-epoch opts)) (long (:head-epoch opts)))
          tracker (or (:auto-sync-stall-tracker state) {})
          prev-fin (:last-finalized-epoch tracker)
@@ -274,7 +267,7 @@
        (let [anchor-ms (long (or prev-adv-ms now))
              frozen-ms (max 0 (- now anchor-ms))]
          (if (and (pos? fin) (>= frozen-ms threshold-ms))
-           (let [stall-start (long (or (:stall-started-ms tracker) anchor-ms))
+           (let [stall-start (schema/long0 (:stall-started-ms tracker) anchor-ms)
                  diag {:fx/type :fx/diagnose
                        :reason :finalized-epoch-stalled
                        :finalized-epoch fin
@@ -320,15 +313,15 @@
    Prunes expired unconfirmed non-terminal escrows absent from snapshot, and clears stale
    status-dependent escrow fields on merge."
   [state snapshot]
-  (let [curr-gen (long (or (:network-generation state) 1))
-        snap-gen (common/parse-long-safe (snap-get snapshot :network-generation "network_generation") 1)
+  (let [curr-gen (schema/long0 (:network-generation state) 1)
+        snap-gen (common/parse-long-safe (sync-snap-get snapshot :network-generation "network_generation") 1)
         gen-incremented? (> snap-gen curr-gen)
         curr-fin-ep (schema/long0 (get-in state [:account :finalized-epoch]))
-        fin-epoch (common/parse-long-safe (snap-get snapshot :finalized-epoch "finalized_epoch") 0)]
+        fin-epoch (common/parse-long-safe (sync-snap-get snapshot :finalized-epoch "finalized_epoch") 0)]
     (if (or (< snap-gen curr-gen)
             (and (not gen-incremented?) (< fin-epoch curr-fin-ep)))
       state
-      (let [snap-seq (long (or (snap-get snapshot :seq) 0))
+      (let [snap-seq (schema/long0 (sync-snap-get snapshot :seq))
             local-pending-seq (if gen-incremented? 0 (schema/long0 (:pending-transfer-seq state)))
             pending-ep (schema/long0 (:pending-transfer-epoch state))
             pending-ttl-epochs 5
@@ -342,14 +335,14 @@
                                           (pos? local-pending-seq)
                                           (< snap-seq local-pending-seq))
             effective-seq (if pending-still-in-flight? local-pending-seq snap-seq)
-            new-account {:balance (long (or (snap-get snapshot :balance) 0))
-                         :spendable (long (or (snap-get snapshot :spendable) 0))
+            new-account {:balance (schema/long0 (sync-snap-get snapshot :balance))
+                         :spendable (schema/long0 (sync-snap-get snapshot :spendable))
                          :seq effective-seq
-                         :deps (vec (or (snap-get snapshot :deps) []))
+                         :deps (vec (or (sync-snap-get snapshot :deps) []))
                          :finalized-epoch fin-epoch}
             has-escrows? (or (contains? snapshot :escrows) (contains? snapshot "escrows"))
-            incoming-escrows (or (snap-get snapshot :escrows) [])
-            incoming-ids (set (map #(snap-get % :escrow-id "escrow_id") incoming-escrows))
+            incoming-escrows (or (sync-snap-get snapshot :escrows) [])
+            incoming-ids (set (map #(sync-snap-get % :escrow-id "escrow_id") incoming-escrows))
             existing-escrows (or (:escrows state) {})
             non-terminal-statuses #{:locked :release-submitted :refund-submitted
                                     "locked" "release-submitted" "refund-submitted"}
@@ -359,12 +352,12 @@
                            (into {} (remove (fn [[eid existing]]
                                               (and (not (contains? incoming-ids eid))
                                                    (contains? non-terminal-statuses (:status existing))
-                                                   (< (long (or (snap-get existing :created-epoch :created_epoch "created_epoch") 0))
+                                                   (< (schema/long0 (sync-snap-get existing :created-epoch :created_epoch "created_epoch"))
                                                       (- fin-epoch 5))))
                                             existing-escrows))
                            :else existing-escrows)
             merged-escrows (reduce (fn [acc esc]
-                                     (let [eid (snap-get esc :escrow-id "escrow_id")
+                                     (let [eid (sync-snap-get esc :escrow-id "escrow_id")
                                            existing (dissoc (get acc eid {})
                                                             :settled-epoch :net-amount :take-burned :refund-reason
                                                             "settled-epoch" "net-amount" "take-burned" "refund-reason"
@@ -372,11 +365,11 @@
                                        (assoc acc eid (merge existing esc))))
                                    base-escrows
                                    incoming-escrows)
-            snap-vsh (snap-get snapshot :validator-set-history "validator_set_history")
-            snap-vsm (snap-get snapshot :validator-set-mirror "validator_set_mirror")
-            snap-gcid (let [g (snap-get snapshot :network-genesis-cid "network_genesis_cid")]
+            snap-vsh (sync-snap-get snapshot :validator-set-history "validator_set_history")
+            snap-vsm (sync-snap-get snapshot :validator-set-mirror "validator_set_mirror")
+            snap-gcid (let [g (sync-snap-get snapshot :network-genesis-cid "network_genesis_cid")]
                         (when (and (string? g) (re-matches #"[0-9a-fA-F]{64}" (str/trim g)))
-                          (str/lower-case (str/trim g))))
+                          (schema/lower-trim g)))
             prev-gcid (:network-genesis-cid state)
             gcid-changed? (and snap-gcid (string? prev-gcid) (not= snap-gcid (str/lower-case prev-gcid)))]
         (cond-> (-> (if gen-incremented?
@@ -488,7 +481,7 @@
                                            (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))
                                            (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)
                                            :signature)]
-    (or (:signature res) (:crypto-effect res))))
+    (schema/kget res :signature :crypto-effect)))
 
 (defn build-spend-dac-claim-request
   "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5 / BIP-081 W3).
@@ -562,7 +555,7 @@
                   (if (or (nil? s) (str/blank? (str s)) (= "global" (str s)))
                     "devnet.bitecho.org"
                     (str/trim (str s))))
-        holder-pk (or (:pubkey-hex state) (:pubkey state))]
+        holder-pk (schema/kget state :pubkey-hex :pubkey)]
     (cond
       (nil? invite-code)
       (fail! "missing-invite-code" "missing-or-blank-invite-code")
@@ -705,7 +698,7 @@
 (defn exec-bip-submit
   "Submits a governance BIP proposal and builds its replication envelope."
   [state effective-map crypto-mode sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
@@ -807,13 +800,13 @@
 
 (defn- exec-bip-response
   [state effective-map crypto-mode sub-id objection?]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+  (let [burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-            bip-id (str (or (schema/kget effective-map "bip_id" "bip-id" :bip-id) ""))
+            bip-id (str (schema/kget effective-map "bip_id" "bip-id" :bip-id))
             circle-kw (normalize-circle-kw (schema/kget effective-map "circle" :circle))
             weight (common/parse-long-safe (schema/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
@@ -891,10 +884,10 @@
   ([state effective-map crypto-mode sub-id opts]
    (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
          subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-         bounty-id (str/trim (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) "")))
-         target-cid (str (or (schema/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id) ""))
-         gross (long (or (common/parse-long-safe (schema/kget effective-map "gross_amount" "gross-amount" :gross-amount "amount" :amount) 0) 0))
-         burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))]
+         bounty-id (str/trim (str (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id)))
+         target-cid (str (schema/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id))
+         gross (schema/long0 (common/parse-long-safe (schema/kget effective-map "gross_amount" "gross-amount" :gross-amount "amount" :amount) 0))
+         burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))]
      (cond
        (str/blank? bounty-id)
        (common/hub-ok state {"ok" false "error" "missing-bounty-id"})
@@ -1015,7 +1008,7 @@
   ([state effective-map crypto-mode sub-id opts]
    (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
          subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-         bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
+         bounty-id (str (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id))
          explicit-claim (parse-edn-safe (schema/kget effective-map "claim_edn" "claim-edn" :claim-edn))
          raw-patch-cid (or (schema/kget effective-map "patch_cid" "patch-cid" :patch-cid)
                            (when (map? explicit-claim) (:patch-bundle-cid explicit-claim)))]
@@ -1027,13 +1020,13 @@
        (missing-mldsa-res state :bounty-settle-missing-mldsa65-keypair)
 
        :else
-       (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+       (let [burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
              burn-chk (common/check-and-deduct-burn state burn-amt)]
          (if-not (:ok? burn-chk)
            (common/hub-ok state {"ok" false "error" (:error burn-chk)})
            (let [st-after-burn (:state burn-chk)
-                 raw-builder (or (get effective-map "builder") (:builder effective-map))
-                 raw-auditor (or (get effective-map "auditor") (:auditor effective-map))
+                 raw-builder (schema/kget effective-map "builder" :builder)
+                 raw-auditor (schema/kget effective-map "auditor" :auditor)
                  patch-cid (str raw-patch-cid)
                  sha256 (str (or (get effective-map "sha256") (:sha256 effective-map) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
                  canon-party (fn [raw]
@@ -1190,7 +1183,7 @@
                    :bitecho/type :capability-replicate
                    :subnet-id subnet :path cap-path :blob cap-blob :pointer cap-ptr
                    :sender (:pubkey state) :epoch curr-ep
-                   :timestamp (resolve-now-ms effective-map)}]
+                   :timestamp (hub-storage/resolve-now-ms effective-map)}]
       (merge payload
              (common/build-gossip-envelope
               (common/normalize-pubkey-hex (:pubkey state)) crypto-mode
@@ -1213,7 +1206,7 @@
     (common/keystore-locked-result state "bounty-create")
     (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
           subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-          bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
+          bounty-id (str (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id))
           payer-id (if rotated? principal-id (common/normalize-pubkey-hex (:pubkey state)))
           raw-claimant (schema/kget effective-map "claimant" "claimant_pubkey" :claimant :claimant-pubkey
                                     "receiver" :receiver "recipient" :recipient)
@@ -1237,7 +1230,7 @@
           bounty-scope (if has-scope? (common/normalize-bounty-scope raw-scope) :subnet-only)
           raw-bounty-cap-type (schema/kget effective-map "capability_type" "capability-type" :capability-type :bounty/capability-type)
           bounty-cap-type (when (some? raw-bounty-cap-type) (common/normalize-bounty-cap-type raw-bounty-cap-type))
-          burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+          burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
           fail-gen (fn [err-str & [extra-diag]]
                      (common/hub-ok (-> state
                                         (common/bump-diag :bounty-predicate-create-rejected)
@@ -1451,7 +1444,7 @@
     (common/keystore-locked-result state "bounty-settle")
     (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
           subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
-          bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
+          bounty-id (str (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id))
           stored (or (get-in state [:bounties [subnet bounty-id]])
                      (get-in state [:bounties bounty-id])
                      (get-in state [:governance :bounties [subnet bounty-id]])
@@ -1462,7 +1455,7 @@
           raw-deliv (schema/kget effective-map "deliverable" :deliverable)
           parsed-deliv (when (some? raw-deliv) (common/parse-structured-arg raw-deliv))
           deliv (if (map? parsed-deliv)
-                  (let [th (or (get parsed-deliv "trace_head_hash") (:trace_head_hash parsed-deliv))]
+                  (let [th (schema/kget parsed-deliv "trace_head_hash" :trace_head_hash)]
                     (cond-> (dissoc parsed-deliv "trace_head_hash" :trace_head_hash)
                       (string? th) (assoc :trace-head-hash th)))
                   parsed-deliv)
@@ -1483,7 +1476,7 @@
           raw-tb (or (:take-bps stored) (common/parse-long-safe (schema/kget effective-map "take_bps" :take-bps) nil))
           take-bps (if (some? raw-tb) raw-tb floor-bps)
           curr-ep (long (common/effective-chain-epoch state))
-          burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
+          burn-amt (max 0 (schema/long0 (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0)))
           replay-mismatch? (and (some? explicit-eid)
                                 (some? (:escrow-id stored))
                                 (not= (schema/normalize-hex (str explicit-eid))
@@ -1655,11 +1648,11 @@
   ([state]
    (exec-bounties state {}))
   ([state cmd-map]
-   (let [cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))
+   (let [cmd-name (schema/kget cmd-map "cmd" :cmd)
          sub-filter (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
-         raw-scope (or (get cmd-map "scope") (:scope cmd-map))
+         raw-scope (schema/kget cmd-map "scope" :scope)
          raw-ctype (or (get cmd-map "capability_type") (get cmd-map "capability-type") (:capability-type cmd-map))
-         raw-status (or (get cmd-map "status") (:status cmd-map))
+         raw-status (schema/kget cmd-map "status" :status)
          cross-subnet? (boolean (or (true? (get cmd-map "cross_subnet"))
                                     (true? (get cmd-map "cross-subnet"))
                                     (true? (:cross-subnet cmd-map))
@@ -1729,7 +1722,7 @@
   (let [g (fn [m & ks] (some #(get m %) ks))]
     (if-let [raw-snapshots (or (g cmd-map "snapshots" :snapshots)
                                (when-let [s (g cmd-map "snapshot" :snapshot)] [s]))]
-      (let [snap-ep (reduce max 0 (map #(long (or (g % :finalized-epoch "finalized-epoch" "finalized_epoch") 0))
+      (let [snap-ep (reduce max 0 (map #(schema/long0 (g % :finalized-epoch "finalized-epoch" "finalized_epoch"))
                                        (if (map? raw-snapshots) [raw-snapshots] raw-snapshots)))
             q-res (verify-chain-state-quorum
                    raw-snapshots
@@ -1767,7 +1760,7 @@
               bal (schema/long0 (:balance acct))]
           (common/hub-ok state
                          {"ok" true "pubkey" (:pubkey state) "balance" bal
-                          "spendable" (long (or (:spendable acct) bal))
+                          "spendable" (schema/long0 (:spendable acct) bal)
                           "seq" (long (or (:seq acct) (:transfer-seq state 0)))
                           "deps" (vec (or (:deps acct) (when-let [h (:last-transfer-hash state)] [h]) []))
                           "finalized_epoch" (long (or (:finalized-epoch acct) (:epoch state 0)))
@@ -1779,7 +1772,7 @@
    sync/faucet/governance/bounty hub functions."
   [slice event]
   (let [st0 (if (map? slice) slice {})
-        raw-op (or (:action event) (:op event))
+        raw-op (schema/kget event :action :op)
         op (if (and (keyword? raw-op) (nil? (namespace raw-op)))
              (keyword "hub.sync" (name raw-op))
              raw-op)
@@ -1799,7 +1792,7 @@
                               (get cmd-with-ts "finalized_epoch")
                               (:epoch st0)
                               0))
-                now (long (or (:now-ms event) (resolve-now-ms cmd-with-ts)))
+                now (long (or (:now-ms event) (hub-storage/resolve-now-ms cmd-with-ts)))
                 r (common/strip-secret-keys (evaluate-auto-sync-stall st0 fin now (or opts {})))
                 st1 (or (:state r) st0)
                 resp (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))]

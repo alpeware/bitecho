@@ -151,21 +151,21 @@
                      :inbox [{:from "peer-bob" :text "hello"}]}
           sanitized (browser/sanitize-state-for-persistence raw-state)]
 
-      (is (nil? (:ephemeral-priv sanitized)))
-      (is (nil? (:connected? sanitized)))
-      (is (nil? (:connection-error sanitized)))
-      (is (nil? (:channel sanitized)))
-      (is (nil? (:transport sanitized)))
-      (is (= "node-alice" (:peer-id sanitized)))
-      (is (= 100 (:burned-ech sanitized)))
-      (is (= 1 (count (:inbox sanitized))))
+      (is (and (nil? (:ephemeral-priv sanitized))
+               (nil? (:connected? sanitized))
+               (nil? (:connection-error sanitized))
+               (nil? (:channel sanitized))
+               (nil? (:transport sanitized))
+               (= "node-alice" (:peer-id sanitized))
+               (= 100 (:burned-ech sanitized))
+               (= 1 (count (:inbox sanitized)))))
 
       ;; Sessions inner map also sanitized
       (let [bob-sess (get-in sanitized [:sessions "peer-bob"])]
-        (is (some? bob-sess))
-        (is (nil? (:ephemeral-priv bob-sess)))
-        (is (nil? (:connected? bob-sess)))
-        (is (= "suite-v1-aes256gcm" (:suite bob-sess)))
+        (is (and (some? bob-sess)
+                 (nil? (:ephemeral-priv bob-sess))
+                 (nil? (:connected? bob-sess))
+                 (= "suite-v1-aes256gcm" (:suite bob-sess))))
         (is (= 5 (:seq bob-sess))))
 
       (testing "Storage persistence roundtrip preserves sanitized state"
@@ -176,9 +176,9 @@
           (is (true? (:ok? @p-result)))
 
           (browser/load-persisted-state (fn [err res] (reset! l-result (or err res))))
-          (is (some? @l-result))
-          (is (= (:peer-id sanitized) (:peer-id @l-result)))
-          (is (= (:burned-ech sanitized) (:burned-ech @l-result)))
+          (is (and (some? @l-result)
+                   (= (:peer-id sanitized) (:peer-id @l-result))
+                   (= (:burned-ech sanitized) (:burned-ech @l-result))))
           (is (= (get-in sanitized [:sessions "peer-bob" :suite])
                  (get-in @l-result [:sessions "peer-bob" :suite]))))))))
 
@@ -189,16 +189,16 @@
 (deftest test-run-browser-subnet-demo-invariants
   (testing "Executes deterministic 3-node browser subnet simulation"
     (let [res (browser/run-browser-subnet-demo)]
-      (is (true? (:ok? res)))
-      (is (= 3 (:nodes-count res)))
-      (is (= "browser-subnet-v1" (:demo res)))
-      (is (= "fressian-v1" (:wire-format res)))
-      (is (= "suite-v2-x25519-mlkem768-aes256gcm" (:crypto-suite res)))
-      (is (true? (:autonomous-off? res)))
-      (is (= 2 (:messages-exchanged res)))
-      (is (= 2000 (:total-burned-ech res)))
-      (is (= 2 (:background-throttled-events res)))
-      (is (= 1 (:stale-generation-ignored res)))
+      (is (and (true? (:ok? res))
+               (= 3 (:nodes-count res))
+               (= "browser-subnet-v1" (:demo res))
+               (= "fressian-v1" (:wire-format res))
+               (= "suite-v2-x25519-mlkem768-aes256gcm" (:crypto-suite res))
+               (true? (:autonomous-off? res))
+               (= 2 (:messages-exchanged res))
+               (= 2000 (:total-burned-ech res))
+               (= 2 (:background-throttled-events res))
+               (= 1 (:stale-generation-ignored res))))
       (is (= :open (get-in res [:diagnostics :phase]))))))
 
 ;; =============================================================================
@@ -232,10 +232,10 @@
       (is (= (str "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
                   "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
              (fressian/bytes->hex abc-sha512)))
-      (is (= expected-pub-der (fressian/bytes->hex (:public kp))))
-      (is (= expected-sig-hex (fressian/bytes->hex sig)))
-      (is (true? (crypto/pure-ed25519-verify (:public kp) empty-msg sig)))
-      (is (true? (crypto/verify (:public kp) empty-msg sig)))
+      (is (and (= expected-pub-der (fressian/bytes->hex (:public kp)))
+               (= expected-sig-hex (fressian/bytes->hex sig))
+               (true? (crypto/pure-ed25519-verify (:public kp) empty-msg sig))
+               (true? (crypto/verify (:public kp) empty-msg sig))))
       (is (false? (crypto/pure-ed25519-verify (:public kp) (fressian/utf8->bytes "tampered") sig)))))
 
   (testing "Pure X25519 Montgomery ladder fallback matches expected shared secret"
@@ -342,12 +342,12 @@
                                {:eval "SECRET-8" :id :b}}
                  :nested-list (list {:mnemonic "SECRET-9" :id :c})}
           sanitized (browser/sanitize-state-for-persistence input)]
-      (is (= "safe" (:safe-field sanitized)))
-      (is (nil? (:seedBytes sanitized)))
-      (is (nil? (get sanitized "private_key")))
-      (is (= {:keep-me 42} (:nested-map sanitized)))
-      (is (= [{:val 1} {:val 2}] (:nested-vec sanitized)))
-      (is (= #{{:id :a} {:id :b}} (:nested-set sanitized)))
+      (is (and (= "safe" (:safe-field sanitized))
+               (nil? (:seedBytes sanitized))
+               (nil? (get sanitized "private_key"))
+               (= {:keep-me 42} (:nested-map sanitized))
+               (= [{:val 1} {:val 2}] (:nested-vec sanitized))
+               (= #{{:id :a} {:id :b}} (:nested-set sanitized))))
       (is (= [{:id :c}] (vec (:nested-list sanitized))))))
 
   (testing "Allowlist-only persistence (allowed-persistence-key?) strips all known secret/ephemeral keys and unlisted keys while preserving the complete state schema (R9-M1, R9-L1, R9-L3)"
@@ -598,16 +598,16 @@
       (is (every? #(and (browser/allowed-persistence-key? %)
                         (not (browser/forbidden-persistence-key? %)))
                   browser/allowed-persistence-keys))
-      (is (every? #(false? (browser/allowed-persistence-key? %)) all-forbidden-keys))
-      (is (every? #(false? (browser/allowed-persistence-key? %)) unlisted-keys))
-      (is (empty? survivors))
-      (is (empty? false-positives))
+      (is (and (every? #(false? (browser/allowed-persistence-key? %)) all-forbidden-keys)
+               (every? #(false? (browser/allowed-persistence-key? %)) unlisted-keys)
+               (empty? survivors)
+               (empty? false-positives)))
       ;; R9-L1: 2-tuple [string int] branch requires first element to satisfy allowed-persistence-key?
-      (is (false? (browser/allowed-persistence-key? ["kennwort" 5])))
-      (is (false? (browser/allowed-persistence-key? ["passw0rd" 5])))
-      (is (false? (browser/allowed-persistence-key? ["mot-de-passe" 5])))
-      (is (false? (browser/allowed-persistence-key? ["private-key" 5])))
-      (is (true? (browser/allowed-persistence-key? ["node1" 42])))
+      (is (and (false? (browser/allowed-persistence-key? ["kennwort" 5]))
+               (false? (browser/allowed-persistence-key? ["passw0rd" 5]))
+               (false? (browser/allowed-persistence-key? ["mot-de-passe" 5]))
+               (false? (browser/allowed-persistence-key? ["private-key" 5]))
+               (true? (browser/allowed-persistence-key? ["node1" 42]))))
       (is (true? (browser/allowed-persistence-key? ["dac-001" 42]))))
 
     (testing "R8-M2, R9-M1, R9-L3: Real-state roundtrip preserves all 35 init-light-state keys, locked/released/refunded escrows from state-machine, sessions, replay-window, outbox, voucher-seqs, and init-anchor-state while stripping secrets"
@@ -766,16 +766,16 @@
         (is (not (contains? sanitized-light :read-index)))
         (is (not (contains? @loaded-light :read-index)))
         ;; BIP-047: PQC identity & policy keys survive persistence while secrets strip cleanly
-        (is (= pqc-pid (:principal-id pqc-sanitized)))
-        (is (= :mldsa65 (:sig-alg pqc-sanitized)))
-        (is (true? (:require-pqc? pqc-sanitized)))
-        (is (true? (:require-pqc-identity? pqc-sanitized)))
-        (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
-        (is (not (contains? pqc-sanitized :privkey-bytes)))
+        (is (and (= pqc-pid (:principal-id pqc-sanitized))
+                 (= :mldsa65 (:sig-alg pqc-sanitized))
+                 (true? (:require-pqc? pqc-sanitized))
+                 (true? (:require-pqc-identity? pqc-sanitized))
+                 (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected]))
+                 (not (contains? pqc-sanitized :privkey-bytes))))
         ;; All 60 top-level init-light-state keys (59 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (= 58 (count base-light)))
-        (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
-        (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
+        (is (and (= 58 (count base-light))
+                 (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light)))
+                 (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light)))))
         (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)
                (set (keys sanitized-anchor))))
         (is (= (disj (set (keys base-conn)) :channel :transport)
@@ -784,10 +784,10 @@
         (is (= {["dac-001" 42] 500
                 sid {:epoch 42 :spent 500}}
                (:dac-spend @loaded-light)))
-        (is (= {:nodes ["node1" "node2" "node3"] :price 10 :signature "sig-hex"} (:home-set @loaded-light)))
-        (is (= {"node1" {:ice-ufrag "1ec0ae74"}} (:ice-creds @loaded-light)))
-        (is (= 7 (:transfer-seq @loaded-light)))
-        (is (= 3 (:intent-seq @loaded-light)))
+        (is (and (= {:nodes ["node1" "node2" "node3"] :price 10 :signature "sig-hex"} (:home-set @loaded-light))
+                 (= {"node1" {:ice-ufrag "1ec0ae74"}} (:ice-creds @loaded-light))
+                 (= 7 (:transfer-seq @loaded-light))
+                 (= 3 (:intent-seq @loaded-light))))
         (is (= {["node1" 42] 2
                 [sid 42] 1}
                (:voucher-seqs @loaded-light)))
@@ -796,19 +796,19 @@
         (is (= {:peer pub2 :price 10 :burn 100 :epoch 42}
                (get-in @loaded-light [:outbound-rendezvous sid])))
         ;; R9-M1: Locked, settled (:released), and refunded (:refunded) escrows survive with all fields intact
-        (is (= :locked (:status locked-escrow)))
-        (is (= :released (:status released-escrow)))
-        (is (= 42 (:settled-epoch released-escrow)))
-        (is (pos? (:take-amount released-escrow)))
-        (is (pos? (:net-amount released-escrow)))
-        (is (= :payer-authorized (:settlement-mode released-escrow)))
-        (is (= :refunded (:status refunded-escrow)))
-        (is (= 46 (:settled-epoch refunded-escrow)))
-        (is (= 800 (:refund-amount refunded-escrow)))
-        (is (= :receiver-voluntary (:refund-reason refunded-escrow)))
-        (is (= locked-escrow (get-in @loaded-light [:escrows esc-id-locked])))
-        (is (= released-escrow (get-in @loaded-light [:escrows esc-id-released])))
-        (is (= refunded-escrow (get-in @loaded-light [:escrows esc-id-refunded])))
+        (is (and (= :locked (:status locked-escrow))
+                 (= :released (:status released-escrow))
+                 (= 42 (:settled-epoch released-escrow))
+                 (pos? (:take-amount released-escrow))
+                 (pos? (:net-amount released-escrow))
+                 (= :payer-authorized (:settlement-mode released-escrow))
+                 (= :refunded (:status refunded-escrow))
+                 (= 46 (:settled-epoch refunded-escrow))
+                 (= 800 (:refund-amount refunded-escrow))
+                 (= :receiver-voluntary (:refund-reason refunded-escrow))
+                 (= locked-escrow (get-in @loaded-light [:escrows esc-id-locked]))
+                 (= released-escrow (get-in @loaded-light [:escrows esc-id-released]))
+                 (= refunded-escrow (get-in @loaded-light [:escrows esc-id-refunded]))))
         ;; Session record preserves replay-window, contiguous-rx-seq, outbox-order, and outbox while stripping secrets
         (let [sess (get-in @loaded-light [:sessions sid])]
           (is (= {:peer pub2 :role :caller :status :open :tx-seq 12 :acked-seq 11 :rx-high-seq 9
@@ -929,15 +929,15 @@
                _ (swap! node-atom assoc-in [:active-channels "node1"] #js {:readyState "open" :send (fn [_] nil)})
                r-send-ok-1 (js->clj (browser-main/send-sealed-message nil caller-pub-hex "hello-r5") :keywordize-keys true)
                r-send-ok-2 (js->clj (browser-main/send-sealed-message caller-pub-hex "") :keywordize-keys true)]
-           (is (true? (:ok r-acc)))
-           (is (true? (:accepted r-acc)))
-           (is (false? (:ok r-send-dead)))
-           (is (false? (:sent r-send-dead)))
-           (is (true? (:ok r-send-ok-1)))
-           (is (true? (:sent r-send-ok-1)))
-           (is (= 2 (:seq r-send-ok-1)))
-           (is (true? (:ok r-send-ok-2)))
-           (is (true? (:sent r-send-ok-2)))
+           (is (and (true? (:ok r-acc))
+                    (true? (:accepted r-acc))
+                    (false? (:ok r-send-dead))
+                    (false? (:sent r-send-dead))
+                    (true? (:ok r-send-ok-1))
+                    (true? (:sent r-send-ok-1))
+                    (= 2 (:seq r-send-ok-1))
+                    (true? (:ok r-send-ok-2))
+                    (true? (:sent r-send-ok-2))))
            (is (= 3 (:seq r-send-ok-2))))))))
 
 #?(:cljs
@@ -953,11 +953,11 @@
              ;; Verify A-5: raw persisted state in IDB has zero private keys
              raw-stored-bytes (get @browser/*in-memory-idb-store* "light-node-state")
              decoded-stored (fressian/decode-wire raw-stored-bytes)]
-         (is (string? orig-pub))
-         (is (str/starts-with? (str orig-addr) "ech1"))
-         (is (nil? (:keypair decoded-stored)))
-         (is (nil? (:x25519 decoded-stored)))
-         (is (nil? (get-in decoded-stored [:light-state :private-key])))
+         (is (and (string? orig-pub)
+                  (str/starts-with? (str orig-addr) "ech1")
+                  (nil? (:keypair decoded-stored))
+                  (nil? (:x25519 decoded-stored))
+                  (nil? (get-in decoded-stored [:light-state :private-key]))))
          ;; Simulate browser refresh: a new page load calls init-node + init-anchor, then restores from IndexedDB
          (let [node2 (browser-main/init-node {:peer-id "refresh-node-2"})
                _dash2 (browser-main/init-anchor)
@@ -965,10 +965,10 @@
                status2 (js->clj (browser-main/get-status node2) :keywordize-keys true)
                dash2-after (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)]
            ;; Public identity (pubkey + ech1 address) must match original identity across refresh
-           (is (= orig-pub (:pubkey status2)))
-           (is (= orig-pub (get-in @node2 [:light-state :pubkey])))
-           (is (= orig-pub (get-in dash2-after [:identity :anchor-pubkey])))
-           (is (= orig-addr (get-in dash2-after [:identity :address])))
+           (is (and (= orig-pub (:pubkey status2))
+                    (= orig-pub (get-in @node2 [:light-state :pubkey]))
+                    (= orig-pub (get-in dash2-after [:identity :anchor-pubkey]))
+                    (= orig-addr (get-in dash2-after [:identity :address]))))
            ;; No Frankenstein state: private-key is nil until hardware recovery
            (is (nil? (get-in @node2 [:keypair :private-key])))
            (is (true? (:hardwareLocked status2)))
@@ -990,15 +990,15 @@
                  status3 (js->clj (browser-main/get-status node3) :keywordize-keys true)
                  dash3 (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)
                  stored-after-hw (fressian/decode-wire (get @browser/*in-memory-idb-store* "light-node-state"))]
-             (is (true? (:ok rec-res)))
-             (is (= hw-pub (:pubkey status3)))
-             (is (= hw-addr (get-in dash3 [:identity :address])))
-             (is (= hw-pub (:pubkey @restored-cb-val)))
-             (is (= hw-addr (:address @restored-cb-val)))
-             (is (true? (:hardwareLocked @restored-cb-val)))
-             (is (fn? (.-loadStateFromIndexedDB browser-main/api)))
-             (is (fn? (.-loadStateFromIndexedDb browser-main/api)))
-             (is (nil? (:keypair stored-after-hw)))
+             (is (and (true? (:ok rec-res))
+                      (= hw-pub (:pubkey status3))
+                      (= hw-addr (get-in dash3 [:identity :address]))
+                      (= hw-pub (:pubkey @restored-cb-val))
+                      (= hw-addr (:address @restored-cb-val))
+                      (true? (:hardwareLocked @restored-cb-val))
+                      (fn? (.-loadStateFromIndexedDB browser-main/api))
+                      (fn? (.-loadStateFromIndexedDb browser-main/api))
+                      (nil? (:keypair stored-after-hw))))
              (is (nil? (:x25519 stored-after-hw)))))))))
 
 #?(:cljs
@@ -1050,9 +1050,9 @@
                  _ (swap! node assoc-in [:active-channels "node1"] mock-dc)
                  acc-res (js->clj (browser-main/accept-channel-offer node sid-open) :keywordize-keys true)
                  accept-env (fressian/decode-wire (last @sent-wire-atom))]
-             (is (true? (:ok acc-res)))
-             (is (= "offered" (get-in @node [:light-state :sessions sid-offered :state])))
-             (is (= "open" (get-in @node [:light-state :sessions sid-open :state])))
+             (is (and (true? (:ok acc-res))
+                      (= "offered" (get-in @node [:light-state :sessions sid-offered :state]))
+                      (= "open" (get-in @node [:light-state :sessions sid-open :state]))))
              ;; 4. send-message by petname resolves the usable "open" session even when an "offered" or second session exists
              (let [send-res (js->clj (browser-main/send-message node "nexus" "hello over open session") :keywordize-keys true)]
                (is (true? (:ok send-res)))
@@ -1070,10 +1070,10 @@
                    msg-env (env2-h/upgrade-env (last (hub-common/fx-envelopes peer-msg-cmd)) peer-priv)]
                (browser-main/handle-inbound-wire-envelope! node msg-env)
                (let [last-chat (last (:chat-history @node))]
-                 (is (= :incoming (:direction last-chat)))
-                 (is (= "welcome from nexus" (:text last-chat)))
-                 (is (= "nexus" (:peer last-chat)))
-                 (is (= sid-open (:sessionId last-chat)))
+                 (is (and (= :incoming (:direction last-chat))
+                          (= "welcome from nexus" (:text last-chat))
+                          (= "nexus" (:peer last-chat))
+                          (= sid-open (:sessionId last-chat))))
                  (is (= 1 (:seq last-chat))))
                (let [peer-msg2-cmd (hub-dispatch/handle-command (:state peer-msg-cmd)
                                                                 {"cmd" "send" "session_id" sid-open "text" "deduped-msg"}
@@ -1104,9 +1104,9 @@
                     (assoc-in [:light-state :inbox] (list {:text "in-1"}))
                     (assoc-in [:light-state :pending-offers sid-open]
                               {:caller peer-pub :callee my-pub :price 10 :burn 500 :epoch 12})))
-               (is (vector? (:chat-history @node-reloaded)))
-               (is (vector? (get-in @node-reloaded [:light-state :inbox])))
-               (is (= ["first" "second"] (mapv :text (:chat-history @node-reloaded))))
+               (is (and (vector? (:chat-history @node-reloaded))
+                        (vector? (get-in @node-reloaded [:light-state :inbox]))
+                        (= ["first" "second"] (mapv :text (:chat-history @node-reloaded)))))
                ;; 8. get-anchor-dashboard syncs live :pending-offers from active-node-atom even if anchor-state-atom was re-initialized
                (browser-main/init-anchor {:pubkey my-pub})
                (let [dash-synced (js->clj (browser-main/get-anchor-dashboard) :keywordize-keys true)
@@ -1116,9 +1116,9 @@
              ;;    even if the caller passed a stale target peer handle ("axiom") from the input field
              (let [send-mismatch (js->clj (browser-main/send-message node "axiom" "sent on nexus session" sid-open) :keywordize-keys true)
                    last-chat (last (:chat-history @node))]
-               (is (true? (:ok send-mismatch)))
-               (is (= "nexus" (:peer send-mismatch)))
-               (is (= "nexus" (:peer last-chat)))
+               (is (and (true? (:ok send-mismatch))
+                        (= "nexus" (:peer send-mismatch))
+                        (= "nexus" (:peer last-chat))))
                (is (= sid-open (:sessionId last-chat))))))))))
 
 (deftest sanitize-state-sequential-to-vector-test
@@ -1138,10 +1138,10 @@
                     "s3" {:state "offered" :ephemeral-priv "priv" :p2p {:phase :offered}}
                     "s4" {:state "offered" :p2p {:phase :offered}}} ;; ghost: missing ephemeral-priv
           pruned (browser/prune-ghost-sessions sessions)]
-      (is (= #{"s1" "s3"} (set (keys pruned))))
-      (is (nil? (get-in pruned ["s1" :p2p])))
-      (is (nil? (get-in pruned ["s3" :p2p])))
-      (is (= "k1" (get-in pruned ["s1" :tx-key])))
+      (is (and (= #{"s1" "s3"} (set (keys pruned)))
+               (nil? (get-in pruned ["s1" :p2p]))
+               (nil? (get-in pruned ["s3" :p2p]))
+               (= "k1" (get-in pruned ["s1" :tx-key]))))
       (is (= "priv" (get-in pruned ["s3" :ephemeral-priv]))))))
 
 (deftest test-format-p2p-sdp-answer-multi-candidate-and-local-safe
@@ -1154,9 +1154,9 @@
                  {:host "192.168.86.36" :port 5011 :transport :udp}]
           sdp (browser/format-p2p-sdp-answer dial-info cands)]
       ;; Header lines must use non-.local IP
-      (is (str/includes? sdp "o=- 123456789 2 IN IP4 192.168.86.36"))
-      (is (str/includes? sdp "c=IN IP4 192.168.86.36"))
-      (is (not (str/includes? sdp "c=IN IP4 btec-123.local")))
+      (is (and (str/includes? sdp "o=- 123456789 2 IN IP4 192.168.86.36")
+               (str/includes? sdp "c=IN IP4 192.168.86.36")
+               (not (str/includes? sdp "c=IN IP4 btec-123.local"))))
       ;; Candidate lines must preserve both hostnames/IPs
       (is (str/includes? sdp "a=candidate:1 1 UDP 2130706431 btec-123.local 5011 typ host"))
       (is (str/includes? sdp "a=candidate:2 1 UDP 2130706430 192.168.86.36 5011 typ host")))))
@@ -1176,9 +1176,9 @@
 
       (testing "exec-browser-cli storage-put and storage-get"
         (let [put-res (browser/exec-browser-cli initial-st "storage-put --subnet nexus --slot note --data 'secret-data' --seq 1 --local-only" priv)]
-          (is (true? (:ok? put-res)))
-          (is (= "storage-put" (:verb put-res)))
-          (is (true? (hub-common/fx-reply put-res "ok")))
+          (is (and (true? (:ok? put-res))
+                   (= "storage-put" (:verb put-res))
+                   (true? (hub-common/fx-reply put-res "ok"))))
           (let [st1 (:state put-res)
                 get-res (browser/exec-browser-cli st1 "storage-get --subnet nexus --slot note --min-seq 1" priv)]
             (is (true? (:ok? get-res)))
@@ -1194,18 +1194,18 @@
    (deftest test-cluster-ops-subcommand-inventory
      (testing "scripts/cluster.sh declares audit and verify-e2e subcommands, E2E deploy gates, non-custody probe recipient, and lag checks"
        (let [script (slurp "scripts/cluster.sh")]
-         (is (re-find #"audit\s+Audit /statusz" script))
-         (is (re-find #"cmd_audit\(\)" script))
-         (is (re-find #"audit\)\s+cmd_audit" script))
-         (is (re-find #"verify-e2e" script))
-         (is (re-find #"run_pre_deploy_e2e_gate" script))
-         (is (re-find #"Max Finalization Lag:" script))
-         (is (re-find #"Max Execution Lag:" script))
-         (is (re-find #"PROBE_PUB=" script))
-         (is (re-find #"cmd_fund \"\$\{PROBE_PUB\}\" 1" script))
-         (is (re-find #"state-backup" script))
-         (is (re-find #"--streamlet-validators" script))
-         (is (re-find #"add-validator" script))
+         (is (and (re-find #"audit\s+Audit /statusz" script)
+                  (re-find #"cmd_audit\(\)" script)
+                  (re-find #"audit\)\s+cmd_audit" script)
+                  (re-find #"verify-e2e" script)
+                  (re-find #"run_pre_deploy_e2e_gate" script)
+                  (re-find #"Max Finalization Lag:" script)
+                  (re-find #"Max Execution Lag:" script)
+                  (re-find #"PROBE_PUB=" script)
+                  (re-find #"cmd_fund \"\$\{PROBE_PUB\}\" 1" script)
+                  (re-find #"state-backup" script)
+                  (re-find #"--streamlet-validators" script)
+                  (re-find #"add-validator" script)))
          (is (re-find #"remove-validator" script))))))
 
 #?(:clj
@@ -1218,10 +1218,10 @@
              sri-f (io/file "dist/bitecho-browser.js.sri")
              sri-lines (when (.exists sri-f) (str/split-lines (str/trim (slurp sri-f))))
              sri-384 (first sri-lines)]
-         (is (not (.exists (io/file "resources/public/legacy.html"))))
-         (is (not (.exists (io/file "resources/public/legacy.js"))))
-         (is (str/includes? index-html "src=\"./chat.js\""))
-         (is (not (str/includes? index-html "legacy.js")))
+         (is (and (not (.exists (io/file "resources/public/legacy.html")))
+                  (not (.exists (io/file "resources/public/legacy.js")))
+                  (str/includes? index-html "src=\"./chat.js\"")
+                  (not (str/includes? index-html "legacy.js"))))
          (when sri-384
            (is (str/includes? index-html sri-384)))
          (when (.exists (io/file "dist/bitecho-browser.js"))
@@ -1556,10 +1556,10 @@
              r2 (browser/send-webrtc-envelope! conn-atom env-v2)
              [b2] @sent
              d2 (env2/decode-envelope-v2-wire b2 {:net-uri env2/default-net-uri})]
-         (is (true? (:ok? r2)))
-         (is (= (vec canon-v2) (vec b2)))
-         (is (true? (:ok? d2)))
-         (is (= 2 (:wire-version d2)))
+         (is (and (true? (:ok? r2))
+                  (= (vec canon-v2) (vec b2))
+                  (true? (:ok? d2))
+                  (= 2 (:wire-version d2))))
          (is (= :rpc/call (:type d2)))))))
 
 (deftest post-dissoc-ignored-stale-counted-exactly-once-test
@@ -1658,10 +1658,10 @@
               n1 {:sender pinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})
           n3 (browser/record-browser-inbound-env2-event
               n2 {:sender unpinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})]
-      (is (false? (:last-env2-downgrade-rejected? n1)))
-      (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rx-count])))
-      (is (true? (:last-env2-downgrade-rejected? n2)))
-      (is (= :env2-v1-wire-retired (:last-env2-downgrade-reason n2)))
+      (is (and (false? (:last-env2-downgrade-rejected? n1))
+               (= 1 (get-in n1 [:light-state :diagnostics :env2-rx-count]))
+               (true? (:last-env2-downgrade-rejected? n2))
+               (= :env2-v1-wire-retired (:last-env2-downgrade-reason n2))))
       (is (= 2 (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired]))))
     (let [boot-on (browser/apply-browser-env2-opts
                    {:light-state {:pubkey "old"}}
@@ -1680,12 +1680,12 @@
               {:light-state {:env2-state {:tier-a-pins {"p1" {:first-v2-epoch 10}}}}}
               {:envelopeV2Emit true :envelopeV2PinPersist nil})
           out (browser/build-browser-env2-opts n0)]
-      (is (true? (:envelope-v2-emit? restored-on)))
-      (is (true? (:envelope-v2-pin-enforce? restored-on)))
-      (is (= "enforcing" (get (browser/build-browser-env2-counters restored-on) "env2_pin_status")))
-      (is (false? (:envelope-v2-emit? restored-off)))
-      (is (= "disabled" (get (browser/build-browser-env2-counters restored-off) "env2_pin_status")))
-      (is (= {:tier-a-pins {"p1" {:first-v2-epoch 10}}} (:env2-state out)))
+      (is (and (true? (:envelope-v2-emit? restored-on))
+               (true? (:envelope-v2-pin-enforce? restored-on))
+               (= "enforcing" (get (browser/build-browser-env2-counters restored-on) "env2_pin_status"))
+               (false? (:envelope-v2-emit? restored-off))
+               (= "disabled" (get (browser/build-browser-env2-counters restored-off) "env2_pin_status"))
+               (= {:tier-a-pins {"p1" {:first-v2-epoch 10}}} (:env2-state out))))
       (is (not (contains? (:explicit-env2-keys n0) :envelope-v2-pin-persist?))))))
 
 (def ^:private test-pk-hex
@@ -2086,22 +2086,22 @@
   (testing "Payload > 262,144 B fails closed as :payload-too-large / :unauthenticated-ingress"
     (let [oversized (make-incompressible-bytes 999 262145)
           auth (relay/extract-authenticated-relay-send-source oversized "198.51.100.88")]
-      (is (false? (:authenticated? auth)))
-      (is (= :unauthenticated-ingress (:traffic-class auth)))
-      (is (= "198.51.100.88" (:source-id auth)))
+      (is (and (false? (:authenticated? auth))
+               (= :unauthenticated-ingress (:traffic-class auth))
+               (= "198.51.100.88" (:source-id auth))))
       (is (= :payload-too-large (:reason auth))))))
 
 (deftest d1b-cas-chunk-wire-budget-envelope-and-v2-180k-rpc-parity-test
   (testing "cas-chunk-wire-budget-envelope? grants 256 KiB ONLY to :cas/chunk, :blob-put-chunk/:blob-put calls, and :blob-get-chunk/:blob-get replies"
-    (is (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :cas/chunk :body {:cid "a"}}))))
-    (is (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :blob-put-chunk}}))))
-    (is (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :blob-put}}))))
-    (is (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :blob-get-chunk}}))))
-    (is (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :blob-get}}))))
-    (is (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :directory-lookup}}))))
-    (is (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :pointer-put}}))))
-    (is (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :directory-lookup}}))))
-    (is (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :gossip/msg :body {:op :blob-put-chunk}}))))
+    (is (and (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :cas/chunk :body {:cid "a"}})))
+             (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :blob-put-chunk}})))
+             (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :blob-put}})))
+             (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :blob-get-chunk}})))
+             (true? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :blob-get}})))
+             (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :directory-lookup}})))
+             (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/call :body {:op :pointer-put}})))
+             (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :rpc/reply :body {:op :directory-lookup}})))
+             (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :gossip/msg :body {:op :blob-put-chunk}})))))
     (is (false? (boolean (env2/cas-chunk-wire-budget-envelope? {:v 2 :t :session/msg :body {:op :blob-put-chunk}})))))
 
   (testing "Live ~180 KiB signed Envelope v2 :rpc/call (:blob-put-chunk) and :rpc/reply (:blob-get-chunk) decode & authenticate end-to-end"
@@ -2146,9 +2146,9 @@
       (is (= 2 (:wire-version call-dec)))
       (is (true? (:ok? call-map-dec)) (str "v2 180K :blob-put-chunk map decode failed: " (pr-str call-map-dec)))
       (is (true? (:authenticated? relay-auth)) (str "v2 180K relay auth failed: " (pr-str relay-auth)))
-      (is (= 2 (:wire-version relay-auth)))
-      (is (= :zero-burn-relay-authenticated (:traffic-class relay-auth)))
-      (is (= (str "principal:" (:principal-id signer)) (:source-id relay-auth)))
+      (is (and (= 2 (:wire-version relay-auth))
+               (= :zero-burn-relay-authenticated (:traffic-class relay-auth))
+               (= (str "principal:" (:principal-id signer)) (:source-id relay-auth))))
 
       (is (:ok? reply-signed))
       (is (> (fressian/count-bytes reply-wire) 180000))
@@ -2224,16 +2224,16 @@
           ;; Rejected -> bumps :env2-rejected-count
           node4 (browser/record-browser-inbound-env2-event node3 {:error :env2-invalid-sig} :rejected)
           counters (browser/build-browser-env2-counters (:light-state node4))]
-      (is (= 2 (get counters "env2_v1_wire_retired_count")))
-      (is (= 1 (get counters "env2_rx_count")))
-      (is (= 3 (get counters "env2_rejected_count")))
+      (is (and (= 2 (get counters "env2_v1_wire_retired_count"))
+               (= 1 (get counters "env2_rx_count"))
+               (= 3 (get counters "env2_rejected_count"))))
       (is (= "enforcing" (get counters "env2_pin_status")))))
 
   (testing "Lumen 711 L3: format-backup-restore-payment-error surfaces 401 + storage-rpc-async-sign-failed cleanly"
     (let [pe (browser/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
-      (is (= 401 (:status pe)))
-      (is (= "storage-rpc-async-sign-failed" (:error-name pe)))
-      (is (= "storage-rpc-async-sign-failed" (get (:wire pe) "rpc_error")))
+      (is (and (= 401 (:status pe))
+               (= "storage-rpc-async-sign-failed" (:error-name pe))
+               (= "storage-rpc-async-sign-failed" (get (:wire pe) "rpc_error"))))
       (is (= 401 (get (:wire pe) "status"))))))
 
 (defspec ^{:doc "Generative invariant: authenticated Storage RPC :v 2 chunks up to 192 KiB never degrade to :unauthenticated-ingress."}
@@ -2327,9 +2327,9 @@
             n-explicit-false (browser/record-browser-inbound-env2-event
                               base-node {:from spki-hex :v 2} :v2 nil
                               {:authenticated? false})]
-        (is (zero? (long (get-in n-unauth [:light-state :diagnostics :env2-rx-count] 0))))
-        (is (= 1 (long (get-in n-unauth [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))
-        (is (= 1 (long (get-in n-spoofed-key [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))
+        (is (and (zero? (long (get-in n-unauth [:light-state :diagnostics :env2-rx-count] 0)))
+                 (= 1 (long (get-in n-unauth [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0)))
+                 (= 1 (long (get-in n-spoofed-key [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0)))))
         (is (= 1 (long (get-in n-explicit-false [:light-state :diagnostics :env2-unauthenticated-v2-ignored] 0))))))
 
     (testing "Gate G-A: authenticated :v2 counts :env2-rx-count; unauthenticated :v1 is ignored; authenticated :v1 unconditionally rejects with :env2-v1-wire-retired"
@@ -2341,12 +2341,12 @@
                 n2 {:sender raw-hex :type :sealed-message} nil nil {:authenticated? true})
             n4 (browser/record-browser-inbound-env2-event
                 n3 {:sender rotated-spki :type :sealed-message} nil nil {:authenticated? true})]
-        (is (= 1 (long (get-in n1 [:light-state :diagnostics :env2-rx-count] 0))))
-        (is (zero? (long (get-in n2 [:light-state :diagnostics :env2-v1-wire-retired] 0))))
-        (is (= 1 (long (get-in n2 [:light-state :diagnostics :env2-unauthenticated-v1-ignored] 0))))
-        (is (true? (:last-env2-downgrade-rejected? n3)))
-        (is (= :env2-v1-wire-retired (:last-env2-downgrade-reason n3)))
-        (is (= 1 (long (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired] 0))))
+        (is (and (= 1 (long (get-in n1 [:light-state :diagnostics :env2-rx-count] 0)))
+                 (zero? (long (get-in n2 [:light-state :diagnostics :env2-v1-wire-retired] 0)))
+                 (= 1 (long (get-in n2 [:light-state :diagnostics :env2-unauthenticated-v1-ignored] 0)))
+                 (true? (:last-env2-downgrade-rejected? n3))
+                 (= :env2-v1-wire-retired (:last-env2-downgrade-reason n3))
+                 (= 1 (long (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired] 0)))))
         (is (= 2 (long (get-in n4 [:light-state :diagnostics :env2-v1-wire-retired] 0))))))))
 
 (defspec ^{:doc "Generative invariant: unauthenticated :v2/:v1 frames never bump :env2-rx-count or :env2-v1-wire-retired."}
@@ -2621,11 +2621,11 @@
           [st1 _] (browser/transition-redial st0 {:type :dial-started :peer-id "ns3" :now-ms 1000})
           g1 (get-in st1 [:peers "ns3" :generation])
           [st2 effs2] (browser/transition-redial st1 {:type :tick :timer-gen (:timer-generation st1) :now-ms 17000})]
-      (is (not (contains? (:in-flight st2) "ns3")))
-      (is (> (get-in st2 [:peers "ns3" :generation]) g1))
-      (is (> (get-in st2 [:peers "ns3" :backoff-ms]) 2000))
-      (is (= 1 (get-in st2 [:diagnostics :dial-timeouts])))
-      (is (some #(= :close-peer-transport (:type %)) effs2))
+      (is (and (not (contains? (:in-flight st2) "ns3"))
+               (> (get-in st2 [:peers "ns3" :generation]) g1)
+               (> (get-in st2 [:peers "ns3" :backoff-ms]) 2000)
+               (= 1 (get-in st2 [:diagnostics :dial-timeouts]))
+               (some #(= :close-peer-transport (:type %)) effs2)))
       (is (some #(= :redial-dial-timeout (:kind %)) effs2)))))
 
 (deftest test-wave15a-visibility-focus-preserves-active-cooldown-and-staggers-probe
@@ -2726,19 +2726,19 @@
 
 (deftest test-redial-hostile-numeric-values-safe
   (testing "Hostile NaN, Inf, huge, and non-numeric values never throw and stay bounded"
-    (is (nil? (browser/extract-http-cooldown-event ##NaN "10" "p1" 1000)))
-    (is (nil? (browser/extract-http-cooldown-event "429" "10" "p1" 1000)))
-    (is (some? (browser/extract-http-cooldown-event 429 nil "p1" ##Inf)))
+    (is (and (nil? (browser/extract-http-cooldown-event ##NaN "10" "p1" 1000))
+             (nil? (browser/extract-http-cooldown-event "429" "10" "p1" 1000))
+             (some? (browser/extract-http-cooldown-event 429 nil "p1" ##Inf))))
     (let [st (browser/initial-redial-state {:peers ["p1"]
                                             :base-backoff-ms ##NaN
                                             :max-backoff-ms ##Inf
                                             :max-concurrent -5
                                             :max-attempts "many"
                                             :timer-generation ##-Inf})]
-      (is (= browser/default-redial-base-backoff-ms (:base-backoff-ms st)))
-      (is (= browser/default-redial-max-backoff-ms (:max-backoff-ms st)))
-      (is (= 1 (:max-concurrent st)))
-      (is (= browser/default-redial-max-attempts (:max-attempts st)))
+      (is (and (= browser/default-redial-base-backoff-ms (:base-backoff-ms st))
+               (= browser/default-redial-max-backoff-ms (:max-backoff-ms st))
+               (= 1 (:max-concurrent st))
+               (= browser/default-redial-max-attempts (:max-attempts st))))
       (is (= 1 (:timer-generation st))))))
 
 #?(:clj
@@ -2920,19 +2920,19 @@
                    "keyEpoch" -1
                    "burn" "100x"
                    "candidates" ["valid-1" "" nil 42 (apply str (repeat 600 "x"))]})]
-      (is (= 0 (:seq ok-ev)))
-      (is (= 1797967000000 (:timestamp-ms ok-ev)))
-      (is (= 0 (:generation ok-ev)))
-      (is (= max-safe-int (:broadcast-seq ok-ev)))
-      (is (= 2 (:key-epoch ok-ev)))
-      (is (= 0 (:burn ok-ev)))
-      (is (= "abc123" (:offer-hash ok-ev)))
-      (is (nil? (:seq bad-ev)))
-      (is (= 0 (:timestamp-ms bad-ev)))
-      (is (nil? (:generation bad-ev)))
-      (is (nil? (:broadcast-seq bad-ev)))
-      (is (nil? (:key-epoch bad-ev)))
-      (is (nil? (:burn bad-ev)))
+      (is (and (= 0 (:seq ok-ev))
+               (= 1797967000000 (:timestamp-ms ok-ev))
+               (= 0 (:generation ok-ev))
+               (= max-safe-int (:broadcast-seq ok-ev))
+               (= 2 (:key-epoch ok-ev))
+               (= 0 (:burn ok-ev))
+               (= "abc123" (:offer-hash ok-ev))
+               (nil? (:seq bad-ev))
+               (= 0 (:timestamp-ms bad-ev))
+               (nil? (:generation bad-ev))
+               (nil? (:broadcast-seq bad-ev))
+               (nil? (:key-epoch bad-ev))
+               (nil? (:burn bad-ev))))
       (is (= ["valid-1"] (:candidates bad-ev))))))
 
 (deftest test-known-external-wire-effects-documented
@@ -3031,12 +3031,12 @@
           [s3 effs3] (browser/transition-p2p-liveness s2 {:type :tick :now-ms 16000})
           ;; Past 15s stall threshold (16s elapsed): fails over to mesh!
           [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 27000})]
-      (is (= :open (get-in s3 [:peers "peer-vector" :phase])))
-      (is (empty? effs3))
-      (is (= :closed (get-in s4 [:peers "peer-vector" :phase])))
-      (is (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers])))
-      (is (some #(= :p2p-peer (:target %)) effs4))
-      (is (some #(and (= :downgrade-to-mesh (or (:mode %) (:target %))) (= "sess-1" (:session-id %))) effs4))
+      (is (and (= :open (get-in s3 [:peers "peer-vector" :phase]))
+               (empty? effs3)
+               (= :closed (get-in s4 [:peers "peer-vector" :phase]))
+               (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers]))
+               (some #(= :p2p-peer (:target %)) effs4)
+               (some #(and (= :downgrade-to-mesh (or (:mode %) (:target %))) (= "sess-1" (:session-id %))) effs4)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
 
   (testing "Inbound :p2p-rx clears unacked stall timer so healthy traffic never false-triggers failover"
@@ -3056,10 +3056,10 @@
           [s2 _] (browser/transition-p2p-liveness s1 {:type :p2p-ice-state :peer-pk "p1" :session-id "s1" :generation 1 :state "disconnected" :now-ms 2000})
           [s3 effs3] (browser/transition-p2p-liveness s2 {:type :tick :now-ms 4000})
           [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 8000})]
-      (is (= :open (get-in s3 [:peers "p1" :phase])))
-      (is (empty? effs3))
-      (is (= :closed (get-in s4 [:peers "p1" :phase])))
-      (is (= 1 (get-in s4 [:diagnostics :ice-failovers])))
+      (is (and (= :open (get-in s3 [:peers "p1" :phase]))
+               (empty? effs3)
+               (= :closed (get-in s4 [:peers "p1" :phase]))
+               (= 1 (get-in s4 [:diagnostics :ice-failovers]))))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-ice-failover (:reason %))) effs4)))))
 
 (deftest test-post-teardown-redial-preserves-monotonic-generation-and-failover
@@ -3082,12 +3082,12 @@
       (is (= 1 gen1))
       (is (some #(= :p2p-peer (:target %)) td-effs))
       (is (= 3 gen-redial) "Post-teardown re-dial must advance past bumped liveness generation (2 -> 3)")
-      (is (empty? open-effs))
-      (is (= :open (get-in s3 [:peers "peer-x" :phase])))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :ignored-stale (:reason %))) stale-effs))
-      (is (= 1 (get-in s4 [:diagnostics :ignored-stale])))
-      (is (= :closed (get-in s6 [:peers "peer-x" :phase])))
-      (is (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers])))
+      (is (and (empty? open-effs)
+               (= :open (get-in s3 [:peers "peer-x" :phase]))
+               (some #(and (= :fx/diagnose (:fx/type %)) (= :ignored-stale (:reason %))) stale-effs)
+               (= 1 (get-in s4 [:diagnostics :ignored-stale]))
+               (= :closed (get-in s6 [:peers "peer-x" :phase]))
+               (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers]))))
       (is (some #(and (= :downgrade-to-mesh (or (:mode %) (:target %))) (= "sess-2" (:session-id %))) stall-effs)))))
 
 ;; Graduated from bip055_pr2_artifact_browser_assets_test.cljc (Wave 9B)
@@ -3097,22 +3097,22 @@
   (testing "Lumen seq 279: /sandbox-frame HTTP headers enforce opaque sandbox + strict CSP + COEP"
     (let [hdrs ab/sandbox-frame-headers
           csp  (get hdrs "Content-Security-Policy")]
-      (is (= "text/html; charset=utf-8" (get hdrs "Content-Type")))
-      (is (= "no-store" (get hdrs "Cache-Control")))
-      (is (= "credentialless" (get hdrs "Cross-Origin-Embedder-Policy")))
-      (is (= "no-referrer" (get hdrs "Referrer-Policy")))
-      (is (= "nosniff" (get hdrs "X-Content-Type-Options")))
-      (is (str/includes? csp "sandbox allow-scripts"))
-      (is (str/includes? csp "connect-src 'none'"))
-      (is (str/includes? csp "frame-ancestors 'self'"))
+      (is (and (= "text/html; charset=utf-8" (get hdrs "Content-Type"))
+               (= "no-store" (get hdrs "Cache-Control"))
+               (= "credentialless" (get hdrs "Cross-Origin-Embedder-Policy"))
+               (= "no-referrer" (get hdrs "Referrer-Policy"))
+               (= "nosniff" (get hdrs "X-Content-Type-Options"))
+               (str/includes? csp "sandbox allow-scripts")
+               (str/includes? csp "connect-src 'none'")
+               (str/includes? csp "frame-ancestors 'self'")))
       (is (not (str/includes? csp "allow-same-origin")))))
 
   (testing "Lumen seq 279: /sandbox-frame HTML performs one-shot parent-verified mount"
     (let [html ab/sandbox-frame-html]
-      (is (str/includes? html "bitecho-sandbox-ready"))
-      (is (str/includes? html "bitecho-sandbox-mount"))
-      (is (str/includes? html "bitecho-sandbox-mounted"))
-      (is (str/includes? html "ev.source!==window.parent"))
+      (is (and (str/includes? html "bitecho-sandbox-ready")
+               (str/includes? html "bitecho-sandbox-mount")
+               (str/includes? html "bitecho-sandbox-mounted")
+               (str/includes? html "ev.source!==window.parent")))
       (is (str/includes? html "removeEventListener")))))
 
 (deftest test-axiom-prism-l1-size-bytes-and-l2-html-sandbox-scan
@@ -3143,9 +3143,9 @@
                 :signed-media-type nil
                 :display-media-type "text/html"
                 :size-bytes 512})]
-      (is (true? (:ok? pol)))
-      (is (= :markdown (:renderer pol)))
-      (is (= "" (:sandbox pol)))
+      (is (and (true? (:ok? pol))
+               (= :markdown (:renderer pol))
+               (= "" (:sandbox pol))))
       (is (false? (:rpc-grant-eligible? pol)))))
 
   (testing "Lumen L1: Markdown inline formatting runs before link substitution (* in URL stays intact)"

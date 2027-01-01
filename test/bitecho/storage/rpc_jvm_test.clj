@@ -34,9 +34,9 @@
   (testing "extract-quorum-signers-for-pointer, :blob-put-chunk 192 KiB shadow metering, :enforce HTTP 402 + paid dedupe, and :pointer-put multisig ACL"
     (let [pol {:subnet/path-acl [{:pattern "config/devnet/*" :principal {:type :quorum :threshold 2 :signers #{"nexus-pk" "vector-pk" "axiom-pk"}}}
                                  {:pattern "plans/*" :principal {:type :allowlist :signers #{"lumen-pk"}}}]}]
-      (is (= #{"nexus-pk" "vector-pk" "axiom-pk"} (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "config/devnet/active.edn"})))
-      (is (= #{"lumen-pk"} (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "plans/foo.md"})))
-      (is (empty? (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "other/bar.md"})))
+      (is (and (= #{"nexus-pk" "vector-pk" "axiom-pk"} (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "config/devnet/active.edn"}))
+               (= #{"lumen-pk"} (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "plans/foo.md"}))
+               (empty? (rpc/extract-quorum-signers-for-pointer pol {:pointer/path "other/bar.md"}))))
       (is (empty? (rpc/extract-quorum-signers-for-pointer nil {:pointer/path "config/devnet/active.edn"}))))
 
     ;; 192 KiB shadow metering + verified outer sender + /statusz telemetry
@@ -198,11 +198,11 @@
       (is (or (str/includes? node-src ":storage-rpc-metering")
               (and (str/includes? node-src "server-shared/build-full-node-statusz-payload")
                    (str/includes? shared-src ":storage-rpc-metering"))))
-      (is (str/includes? shared-src "evaluate-http-artifact-enforcement"))
-      (is (str/includes? shared-src ":public-web-pointer-target?"))
-      (is (str/includes? shared-src ":authenticated-keybox-target?"))
-      (is (str/includes? node-src ":peer-auth-verified?"))
-      (is (str/includes? jvm-main-src "parse-storage-rpc-cli-flags"))
-      (is (str/includes? jvm-main-src "--storage-rpc-enforce"))
-      (is (str/includes? bip-doc "--storage-rpc-enforce"))
+      (is (and (str/includes? shared-src "evaluate-http-artifact-enforcement")
+               (str/includes? shared-src ":public-web-pointer-target?")
+               (str/includes? shared-src ":authenticated-keybox-target?")
+               (str/includes? node-src ":peer-auth-verified?")
+               (str/includes? jvm-main-src "parse-storage-rpc-cli-flags")
+               (str/includes? jvm-main-src "--storage-rpc-enforce")
+               (str/includes? bip-doc "--storage-rpc-enforce")))
       (is (str/includes? bip-doc "storage_rpc_metering")))))

@@ -18,7 +18,7 @@
   ([] (init-session {}))
   ([opts]
    (let [domain (or (:domain opts) "localhost")
-         max-bytes (long (or (:max-message-bytes opts) 131072))
+         max-bytes (schema/long0 (:max-message-bytes opts) 131072)
          recipients (set (keep (fn [r]
                                  (when r
                                    (-> (if (keyword? r) (name r) (str r))

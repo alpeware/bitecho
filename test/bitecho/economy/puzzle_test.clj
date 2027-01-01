@@ -124,9 +124,9 @@
 (deftest test-eval-puzzle-sandbox-security
   (testing "Denied operations (host classes, loop, def) fail in sandbox"
     (let [env {:amount 100 :receiver "alice" :payer "bob"}]
-      (is (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(System/exit 0)" {} env))))
-      (is (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(loop [x 0] (recur (inc x)))" {} env))))
-      (is (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(def x 10)" {} env))))
+      (is (and (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(System/exit 0)" {} env)))
+               (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(loop [x 0] (recur (inc x)))" {} env)))
+               (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(def x 10)" {} env)))))
       (is (= :puzzle-eval-error (:error (puzzle/eval-puzzle "(slurp \"/etc/passwd\")" {} env)))))))
 
 (deftest test-eval-puzzle-uop-kernel-oracle-scenario

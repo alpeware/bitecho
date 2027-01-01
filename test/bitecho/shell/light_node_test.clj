@@ -72,11 +72,11 @@
         ;; 1. First creation (encrypted keystore.enc.edn; plaintext :legacy-file-0600 retired in G-B2b)
         (let [ks-opts {:passphrase "light-node-test-pass" :kdf-iterations 100}
               id1 (light-shell/load-or-create-light-identity! state-dir ks-opts)]
-          (is (= 88 (count (:pubkey-hex id1))))
-          (is (= 95 (count (:fingerprint id1))))
-          (is (some? (:privkey-bytes id1)))
-          (is (some? (:ice-creds id1)))
-          (is (some? (:cert-data id1)))
+          (is (and (= 88 (count (:pubkey-hex id1)))
+                   (= 95 (count (:fingerprint id1)))
+                   (some? (:privkey-bytes id1))
+                   (some? (:ice-creds id1))
+                   (some? (:cert-data id1))))
           ;; 2. Subsequent load returns identical keys
           (let [id2 (light-shell/load-or-create-light-identity! state-dir ks-opts)]
             (is (= (:pubkey-hex id1) (:pubkey-hex id2)))
@@ -125,10 +125,10 @@
         ;; 3. Load state back
         (let [loaded (light-shell/load-light-state! state-file)
               loaded-sess (get-in loaded [:sessions session-id])]
-          (is (= (:pubkey test-state) (:pubkey loaded)))
-          (is (= 5 (:epoch loaded)))
-          (is (= 1500 (get-in loaded [:local-accounting :burned-ech])))
-          (is (= "offered" (:state loaded-sess)))
+          (is (and (= (:pubkey test-state) (:pubkey loaded))
+                   (= 5 (:epoch loaded))
+                   (= 1500 (get-in loaded [:local-accounting :burned-ech]))
+                   (= "offered" (:state loaded-sess))))
           ;; CRITICAL: Ephemeral private keys MUST be stripped
           (is (nil? (:ephemeral-priv loaded-sess)))
           ;; Public metadata remains intact
@@ -276,9 +276,9 @@
     ;; One-shot canonical get (and deprecated top-level status fails closed)
     (let [p-get (light-shell/parse-light-node-args ["get"])
           p-status (light-shell/parse-light-node-args ["status"])]
-      (is (= :one-shot (:mode p-get)))
-      (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-get)))
-      (is (= :invalid-cli-flags (:mode p-status)))
+      (is (and (= :one-shot (:mode p-get))
+               (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-get))
+               (= :invalid-cli-flags (:mode p-status))))
       (is (= "deprecated-top-level-verb" (get-in p-status [:cli-flag-error "error"]))))
 
     ;; Transport flag
@@ -810,11 +810,11 @@
     (is (= false (ln-shared/connection-live? @conn-atom @state-atom)))
     ;; Command requiring network triggers lazy reconnect
     (light-shell/handle-serve-line! offer-json ctx)
-    (is (= 1 @reconnect-count))
-    (is (= true (:ok? @conn-atom)))
-    (is (= true (:connected? @state-atom)))
-    (is (nil? (:connection-error @state-atom)))
-    (is (pos? (count @sent-envelopes)))
+    (is (and (= 1 @reconnect-count)
+             (= true (:ok? @conn-atom))
+             (= true (:connected? @state-atom))
+             (nil? (:connection-error @state-atom))
+             (pos? (count @sent-envelopes))))
     (let [lines (str/split-lines (.toString sw))
           resp (json/read-str (last lines))]
       (is (= true (get resp "ok")))
@@ -853,10 +853,10 @@
         callee-pub (sample-pubkey-hex)
         offer-json (json/write-str {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500})]
     (light-shell/handle-serve-line! offer-json ctx)
-    (is (= true @reconnect-attempted))
-    (is (= false (:ok? @conn-atom)))
-    (is (= false (:connected? @state-atom)))
-    (is (= "listener-disabled" (:connection-error @state-atom)))
+    (is (and (= true @reconnect-attempted)
+             (= false (:ok? @conn-atom))
+             (= false (:connected? @state-atom))
+             (= "listener-disabled" (:connection-error @state-atom))))
     (let [lines (str/split-lines (.toString sw))
           resp (json/read-str (last lines))]
       (is (= false (get resp "ok")))
@@ -893,9 +893,9 @@
         callee-pub (sample-pubkey-hex)
         offer-json (json/write-str {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500})]
     (light-shell/handle-serve-line! offer-json ctx)
-    (is (pos? (count @reconn-sent)))
-    (is (= true (:ok? @conn-atom)))
-    (is (= true (:connected? @state-atom)))
+    (is (and (pos? (count @reconn-sent))
+             (= true (:ok? @conn-atom))
+             (= true (:connected? @state-atom))))
     (let [lines (str/split-lines (.toString sw))
           resp (json/read-str (last lines))]
       (is (= true (get resp "ok"))))))
@@ -912,10 +912,10 @@
                                                {:conn-atom conn-atom
                                                 :state-atom state-atom})]
     ((:on-close cbs) nil)
-    (is (nil? @cid))
-    (is (= false (:ok? @conn-atom)))
-    (is (= "connection-closed" (:error @conn-atom)))
-    (is (= false (:connected? @state-atom)))
+    (is (and (nil? @cid)
+             (= false (:ok? @conn-atom))
+             (= "connection-closed" (:error @conn-atom))
+             (= false (:connected? @state-atom))))
     (is (= "connection-closed" (:connection-error @state-atom)))))
 
 (deftest test-mid-session-disconnect-and-reconnect
@@ -1095,13 +1095,13 @@
           event {:type :persist-failed :error "disk-full"}
           [conn1 effects] (conn-core/transition-conn conn0 event)
           diag-summary (light-shell/conn-diagnostics-summary conn1)]
-      (is (= :open (:phase conn1)))
-      (is (= true (:ok? conn1)))
-      (is (= {:node-id :n1} (:node conn1)))
-      (is (= 4 (:dropped conn1)))
-      (is (= "disk-full" (:last-error conn1)))
-      (is (= 4 (:dropped diag-summary)))
-      (is (= "disk-full" (:last_error diag-summary)))
+      (is (and (= :open (:phase conn1))
+               (= true (:ok? conn1))
+               (= {:node-id :n1} (:node conn1))
+               (= 4 (:dropped conn1))
+               (= "disk-full" (:last-error conn1))
+               (= 4 (:dropped diag-summary))
+               (= "disk-full" (:last_error diag-summary))))
       (is (= [{:effect :diagnose :reason :persist-failed :error "disk-full"}] effects)))))
 
 ;; -----------------------------------------------------------------------------
@@ -1169,10 +1169,10 @@
           ;; Superseded node-gen1 must have been closed
           (is (= [node-gen1] @closed-nodes))
           ;; conn-atom must have transitioned to generation 2
-          (is (= 2 (:generation @conn-atom)))
-          (is (= :open (:phase @conn-atom)))
-          (is (= true (:ok? @conn-atom)))
-          (is (= node-gen2 (:node @conn-atom)))
+          (is (and (= 2 (:generation @conn-atom))
+                   (= :open (:phase @conn-atom))
+                   (= true (:ok? @conn-atom))
+                   (= node-gen2 (:node @conn-atom))))
 
           ;; 2. Simulate stale :on-close callback from generation 1
           (let [connected? (promise)
@@ -1185,12 +1185,12 @@
             ((:on-close cbs-gen1) nil)
 
             ;; Stale callback must be ignored!
-            (is (= 2 (:generation @conn-atom)))
-            (is (= :open (:phase @conn-atom)))
-            (is (= true (:ok? @conn-atom)))
-            (is (= true (:connected? @state-atom)))
-            (is (nil? (:connection-error @state-atom)))
-            (is (= 1 (:ignored-stale @conn-atom)))
+            (is (and (= 2 (:generation @conn-atom))
+                     (= :open (:phase @conn-atom))
+                     (= true (:ok? @conn-atom))
+                     (= true (:connected? @state-atom))
+                     (nil? (:connection-error @state-atom))
+                     (= 1 (:ignored-stale @conn-atom))))
             ;; node-gen2 must NOT be closed by stale callback
             (is (= [node-gen1] @closed-nodes))
             ;; Verify :ignore-stale effect was consumed into :last-diagnostic and summary
@@ -1230,9 +1230,9 @@
                  :conn-diagnostics {:phase "open" :generation 2 :last_error nil :dropped 0 :ignored_stale 1})
           (light-shell/save-light-state! state-file @state-atom)
           (let [loaded (light-shell/load-light-state! state-file)]
-            (is (nil? (:connected? loaded)))
-            (is (nil? (:connection-error loaded)))
-            (is (nil? (:conn-diagnostics loaded)))
+            (is (and (nil? (:connected? loaded))
+                     (nil? (:connection-error loaded))
+                     (nil? (:conn-diagnostics loaded))))
             (is (= (:pubkey @state-atom) (:pubkey loaded)))))
         (finally
           (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
@@ -1348,9 +1348,9 @@
                           ["p2p-channel-state" ["--session-id" "s1" "--connected"]]
                           ["broadcast" ["--text" "hi"]]]]
           (is (= v (get (cmd v args) "cmd"))))
-        (is (= "send" (get-in (parse ["send"]) [:cmd-map "cmd"])))
-        (is (= {"cmd" "inbox"} (:cmd-map (parse ["inbox"]))))
-        (is (= "transfer" (get-in (parse ["transfer"]) [:cmd-map "cmd"])))
+        (is (and (= "send" (get-in (parse ["send"]) [:cmd-map "cmd"]))
+                 (= {"cmd" "inbox"} (:cmd-map (parse ["inbox"])))
+                 (= "transfer" (get-in (parse ["transfer"]) [:cmd-map "cmd"]))))
         (doseq [[v args k exp]
                 [["p2p-channel-state" ["--session-id" "s1" "--connected"] "connected" true]
                  ["p2p-offer" ["--session-id" "s1" "--candidates" "c1,c2"] "candidates" ["c1" "c2"]]
@@ -1646,10 +1646,10 @@
       (is (some? orig-msg-id))
       ;; With home-set and outbox: returns 2 home-set envelopes + 1 replay envelope
       (let [envs (ln-shared/build-reconnect-recovery-envelopes st-base priv)]
-        (is (= 3 (count envs)))
-        (is (= :register-home-set (:type (:event (first envs)))))
-        (is (= :register-home-set (:type (:event (second envs)))))
-        (is (= orig-env (nth envs 2)))
+        (is (and (= 3 (count envs))
+                 (= :register-home-set (:type (:event (first envs))))
+                 (= :register-home-set (:type (:event (second envs))))
+                 (= orig-env (nth envs 2))))
         (is (= orig-msg-id (get-in (env-event (nth envs 2)) [:message :message-id]))))
 
       ;; Without home-set: returns only the replay envelope
@@ -1860,13 +1860,13 @@
 
       ;; 1. maybe-sync-account-state! with valid quorum updates account state and returns {:ok? true}
       (let [res (light-shell/maybe-sync-account-state! st-atom bootstrap user-pub user-priv conn-opts)]
-        (is (true? (:ok? res)))
-        (is (= 100 (:epoch @st-atom)))
-        (is (= 5000 (get-in @st-atom [:account :balance])))
-        (is (= 4500 (get-in @st-atom [:account :spendable])))
-        (is (= 3 (get-in @st-atom [:account :seq])))
-        (is (= ["dep-3"] (get-in @st-atom [:account :deps])))
-        (is (= 1 (count (:escrows @st-atom))))
+        (is (and (true? (:ok? res))
+                 (= 100 (:epoch @st-atom))
+                 (= 5000 (get-in @st-atom [:account :balance]))
+                 (= 4500 (get-in @st-atom [:account :spendable]))
+                 (= 3 (get-in @st-atom [:account :seq]))
+                 (= ["dep-3"] (get-in @st-atom [:account :deps]))
+                 (= 1 (count (:escrows @st-atom)))))
         (is (= 500 (get-in @st-atom [:escrows "e1" :amount]))))
 
       ;; 2. maybe-sync-account-state! fails closed on invalid snapshot signature or quorum disagreement
@@ -1905,9 +1905,9 @@
               parsed (json/read-str line)
               esc-list (get parsed "escrows")
               first-esc (first esc-list)]
-          (is (= true (get parsed "ok")))
-          (is (seq esc-list))
-          (is (= "e1" (get first-esc "escrow_id")))
+          (is (and (= true (get parsed "ok"))
+                   (seq esc-list)
+                   (= "e1" (get first-esc "escrow_id"))))
           (is (= 500 (get first-esc "amount"))))
 
         ;; (c) sync-account
@@ -1938,10 +1938,10 @@
                        user-pub user-priv
                        (assoc (env2-h/v2-cmd-opts user-priv) :nonce "nonce-abc"))
             unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed query-env))]
-        (is (some? unwrapped))
-        (is (= :query-chain-state (:type unwrapped)))
-        (is (= user-pub (:pubkey unwrapped)))
-        (is (= "nonce-abc" (:nonce unwrapped)))
+        (is (and (some? unwrapped)
+                 (= :query-chain-state (:type unwrapped))
+                 (= user-pub (:pubkey unwrapped))
+                 (= "nonce-abc" (:nonce unwrapped))))
 
         (let [val-kp (first val-kps)
               val-pub (first val-pubs)
@@ -1959,15 +1959,15 @@
                                                :expires-epoch 160
                                                :status :locked}}}
               val-snap (core-mesh/build-validator-chain-state-snapshot val-node-state val-identity user-pub "nonce-abc")]
-          (is (some? val-snap))
-          (is (= user-pub (:pubkey val-snap)))
-          (is (= val-pub (:validator-pubkey val-snap)))
-          (is (= 120 (:finalized-epoch val-snap)))
-          (is (= 7000 (:balance val-snap)))
-          (is (= 6800 (:spendable val-snap)))
-          (is (= 5 (:seq val-snap)))
-          (is (= "nonce-abc" (:nonce val-snap)))
-          (is (= 1 (count (:escrows val-snap))))
+          (is (and (some? val-snap)
+                   (= user-pub (:pubkey val-snap))
+                   (= val-pub (:validator-pubkey val-snap))
+                   (= 120 (:finalized-epoch val-snap))
+                   (= 7000 (:balance val-snap))
+                   (= 6800 (:spendable val-snap))
+                   (= 5 (:seq val-snap))
+                   (= "nonce-abc" (:nonce val-snap))
+                   (= 1 (count (:escrows val-snap)))))
           (let [v-res (hub-sync/verify-chain-state-snapshot val-snap {:expected-pubkey user-pub :trusted-validators trusted-set})]
             (is (true? (:ok? v-res)))))))))
 
@@ -2032,10 +2032,10 @@
                              (:opts (mesh/create-peer-datachannel-node 0 "active" nil {:ufrag "u" :pwd "p"} "AA:BB"
                                                                        (assoc tc :use-turn-relay? false)))
                              true)]
-      (is (some? tc))
-      (is (false? (:force-relay? tc)))
-      (is (not (contains? (:opts peer-node) :use-turn-relay?)))
-      (is (true? (:use-turn-relay? dc-conn)))
+      (is (and (some? tc)
+               (false? (:force-relay? tc))
+               (not (contains? (:opts peer-node) :use-turn-relay?))
+               (true? (:use-turn-relay? dc-conn))))
       (is (false? (:use-turn-relay? explicit-off-conn))))))
 
 (deftest test-light-node-send-rejects-empty-payload-and-accepts-message-alias
@@ -2063,14 +2063,14 @@
           res-empty (hub-dispatch/handle-command st-open {"cmd" "send" "session_id" sess-id "text" ""} (:private alice-kp))
           ;; 3. Valid "message" alias + "session-id" hyphen alias -> succeeds
           res-msg (hub-dispatch/handle-command st-open {"cmd" "send" "session-id" sess-id "message" "hello axiom"} (:private alice-kp))]
-      (is (false? (hub-common/fx-reply res-missing "ok")))
-      (is (= "empty-payload" (hub-common/fx-reply res-missing "error")))
-      (is (empty? (hub-common/fx-envelopes res-missing)))
-      (is (false? (hub-common/fx-reply res-empty "ok")))
-      (is (= "empty-payload" (hub-common/fx-reply res-empty "error")))
-      (is (empty? (hub-common/fx-envelopes res-empty)))
-      (is (true? (hub-common/fx-reply res-msg "ok")))
-      (is (= 11 (hub-common/fx-reply res-msg "bytes_sent")))
+      (is (and (false? (hub-common/fx-reply res-missing "ok"))
+               (= "empty-payload" (hub-common/fx-reply res-missing "error"))
+               (empty? (hub-common/fx-envelopes res-missing))
+               (false? (hub-common/fx-reply res-empty "ok"))
+               (= "empty-payload" (hub-common/fx-reply res-empty "error"))
+               (empty? (hub-common/fx-envelopes res-empty))
+               (true? (hub-common/fx-reply res-msg "ok"))
+               (= 11 (hub-common/fx-reply res-msg "bytes_sent"))))
       (is (= 1 (count (hub-common/fx-envelopes res-msg)))))))
 
 (deftest test-light-node-encode-or-send-failure-emits-counted-diagnose
@@ -2087,14 +2087,14 @@
           ;; 2. Send failure increments :dropped and :consecutive-send-failures and transitions to :failed
           after-send-fail (light-shell/apply-conn-event! conn-atom {:type :send-failed :error "send-failed: closed"} opts)
           summary-2 (light-shell/conn-diagnostics-summary after-send-fail)]
-      (is (= 1 (:dropped after-enc-fail)))
-      (is (= 1 (:consecutive_send_failures summary-1)))
-      (is (= "encode-failed: tag null" (:last_error summary-1)))
-      (is (= :encode-failed (:reason (first @diag-atom))))
-      (is (= 2 (:dropped after-send-fail)))
-      (is (= 2 (:consecutive_send_failures summary-2)))
-      (is (= "failed" (:phase summary-2)))
-      (is (= "send-failed: closed" (:last_error summary-2)))
+      (is (and (= 1 (:dropped after-enc-fail))
+               (= 1 (:consecutive_send_failures summary-1))
+               (= "encode-failed: tag null" (:last_error summary-1))
+               (= :encode-failed (:reason (first @diag-atom)))
+               (= 2 (:dropped after-send-fail))
+               (= 2 (:consecutive_send_failures summary-2))
+               (= "failed" (:phase summary-2))
+               (= "send-failed: closed" (:last_error summary-2))))
       (is (= :send-failed (:reason (last @diag-atom)))))))
 
 ;; -----------------------------------------------------------------------------
@@ -2181,28 +2181,28 @@
           res-ok (light-shell/run-auto-sync-tick! state-atom bootstrap id state-file conn-opts-ok)
           ev-ok (first @emitted-events)]
       (try
-        (is (:ok? res-ok))
-        (is (= "auto-sync" (get ev-ok "event")))
-        (is (true? (get ev-ok "ok")))
-        (is (= 420 (get ev-ok "finalized_epoch")))
-        (is (= 85000 (get ev-ok "balance")))
-        (is (= 84500 (get ev-ok "spendable")))
-        (is (true? (get ev-ok "synced")))
+        (is (and (:ok? res-ok)
+                 (= "auto-sync" (get ev-ok "event"))
+                 (true? (get ev-ok "ok"))
+                 (= 420 (get ev-ok "finalized_epoch"))
+                 (= 85000 (get ev-ok "balance"))
+                 (= 84500 (get ev-ok "spendable"))
+                 (true? (get ev-ok "synced"))))
         ;; Verify auto-register-home-set dispatched over open validator channel
-        (is (pos? (count @sent-envs)))
-        (is (= :register-home-set (:type (env-event (last @sent-envs)))))
-        (is (= ["node1" "node2" "node3"] (sort (map :node-id (:home-set @state-atom)))))
+        (is (and (pos? (count @sent-envs))
+                 (= :register-home-set (:type (env-event (last @sent-envs))))
+                 (= ["node1" "node2" "node3"] (sort (map :node-id (:home-set @state-atom))))))
         ;; 2. Failure tick emits structured {"event":"auto-sync","ok":false,...} and records counted :diagnose (Rule 5)
         (reset! emitted-events [])
         (let [conn-opts-fail (assoc conn-opts-ok
                                     :inband-snapshot-fetcher (fn [_] [(make-snap val-kp1 v1-pub)]))
               res-fail (light-shell/run-auto-sync-tick! state-atom bootstrap id state-file conn-opts-fail)
               ev-fail (first @emitted-events)]
-          (is (false? (:ok? res-fail)))
-          (is (= "auto-sync" (get ev-fail "event")))
-          (is (false? (get ev-fail "ok")))
-          (is (false? (get ev-fail "synced")))
-          (is (contains? #{"insufficient-snapshots-returned" "insufficient-validator-quorum"} (get ev-fail "error")))
+          (is (and (false? (:ok? res-fail))
+                   (= "auto-sync" (get ev-fail "event"))
+                   (false? (get ev-fail "ok"))
+                   (false? (get ev-fail "synced"))
+                   (contains? #{"insufficient-snapshots-returned" "insufficient-validator-quorum"} (get ev-fail "error"))))
           (is (some #(= :auto-sync-failed (:reason %)) @diag-atom)))
         (finally
           (doseq [f (reverse (file-seq (.toFile temp-dir)))]
@@ -2296,19 +2296,19 @@
               loaded (light-shell/load-light-state! fressian-file {:diagnostics-atom diag-atom
                                                                    :state-atom st-atom
                                                                    :conn-atom conn-atom})]
-          (is (nil? loaded))
-          (is (= :legacy-nippy-snapshot-rejected (:reason (first @diag-atom))))
-          (is (= 1 (get-in @st-atom [:diagnostics :legacy-nippy-snapshot-rejected])))
+          (is (and (nil? loaded)
+                   (= :legacy-nippy-snapshot-rejected (:reason (first @diag-atom)))
+                   (= 1 (get-in @st-atom [:diagnostics :legacy-nippy-snapshot-rejected]))))
           (is (pos? (get (light-shell/get-light-state-load-diagnostics) :legacy-nippy-snapshot-rejected 0))))
         ;; 3. Saving to state.fressian writes canonical Fressian bytes (non-NPY header) and reloads cleanly
         (light-shell/save-light-state! fressian-file (assoc st0 :epoch 88))
         (is (.exists (io/file fressian-file)))
         (let [raw-bytes (Files/readAllBytes (.toPath (io/file fressian-file)))
               reloaded (light-shell/load-light-state! fressian-file)]
-          (is (not (fressian/nippy-payload? raw-bytes)))
-          (is (= 88 (:epoch reloaded)))
-          (is (= 1500 (get-in reloaded [:local-accounting :burned-ech])))
-          (is (not (contains? reloaded :connected?)))
+          (is (and (not (fressian/nippy-payload? raw-bytes))
+                   (= 88 (:epoch reloaded))
+                   (= 1500 (get-in reloaded [:local-accounting :burned-ech]))
+                   (not (contains? reloaded :connected?))))
           (is (= 88 (:epoch (hub-pers/decode-light-state raw-bytes)))))
         (finally
           (doseq [f (reverse (file-seq (.toFile temp-dir)))]
@@ -2403,9 +2403,9 @@
                   id-json (json/read-str id-out)
                   jvm-id (light-shell/load-or-create-light-identity! state-dir {:ephemeral-keystore? true})
                   jvm-st (light-shell/load-light-state! (str (io/file state-dir "state.fressian")))]
-              (is (= true (get id-json "ok")))
-              (is (= (get id-json "pubkey") (:pubkey-hex jvm-id)))
-              (is (= (get id-json "fingerprint") (:fingerprint jvm-id)))
+              (is (and (= true (get id-json "ok"))
+                       (= (get id-json "pubkey") (:pubkey-hex jvm-id))
+                       (= (get id-json "fingerprint") (:fingerprint jvm-id))))
               (is (= (:pubkey-hex jvm-id) (:pubkey jvm-st))))
 
             ;; 2. Live E2E over UDP (Node.js DTLS 1.2 + DataChannel -> JVM SSLEngine listener)
@@ -2417,9 +2417,9 @@
                                         "--bootstrap" udp-bootstrap-file)
                   udp-json (json/read-str udp-out)
                   rx-udp (deref udp-msg-p 5000 :timeout)]
-              (is (= true (get udp-json "ok")))
-              (is (map? rx-udp))
-              (is (= :register-home-set (:type (env-event rx-udp))))
+              (is (and (= true (get udp-json "ok"))
+                       (map? rx-udp)
+                       (= :register-home-set (:type (env-event rx-udp)))))
               (is (= 15 (:price (env-event rx-udp)))))
 
             ;; 3. Live E2E over RFC 4571 TCP (Node.js DTLS 1.2 + DataChannel -> JVM SSLEngine TCP listener)
@@ -2432,10 +2432,10 @@
                   tcp-json (json/read-str tcp-out)
                   rx-tcp (deref tcp-msg-p 5000 :timeout)
                   reloaded-st (light-shell/load-light-state! (str (io/file state-dir "state.fressian")))]
-              (is (= true (get tcp-json "ok")))
-              (is (map? rx-tcp))
-              (is (= :register-home-set (:type (env-event rx-tcp))))
-              (is (= 20 (:price (env-event rx-tcp))))
+              (is (and (= true (get tcp-json "ok"))
+                       (map? rx-tcp)
+                       (= :register-home-set (:type (env-event rx-tcp)))
+                       (= 20 (:price (env-event rx-tcp)))))
               (is (= [{:latency-ms 10 :node-id "node1" :price 20 :responsive? true}] (:home-set reloaded-st))))
 
             ;; 4. Step 15C: start-ingress-tcp-listener! (--ingress-tcp-port) answers :query-chain-state and handles direct peer session envelopes
@@ -2482,9 +2482,9 @@
                                               "--state-dir" state-dir
                                               "--bootstrap" hub-bootstrap-file)
                       offer-json (json/read-str offer-out)]
-                  (is (= true (get sync-json "ok")))
-                  (is (= 4200 (get sync-json "balance")))
-                  (is (= true (get offer-json "ok")))
+                  (is (and (= true (get sync-json "ok"))
+                           (= 4200 (get sync-json "balance"))
+                           (= true (get offer-json "ok"))))
                   (is (some #(= "channel-opened" (get % "event")) @hub-events)
                       "Hub passive ingress TCP listener auto-accepted incoming offer over RFC 4571 DTLS-over-TCP"))
                 (finally
@@ -2802,7 +2802,7 @@
       (try
         (Files/write (.toPath payload-file) raw-bytes (make-array java.nio.file.OpenOption 0))
         (spit dac-file "{\"dac_id\":\"d1\"}")
-        (let [enriched (@#'light-shell/enrich-artifact-cmd-map
+        (let [enriched (@#'light-shell/jvm-enrich-artifact-cmd-map
                         "put"
                         {"cmd" "put" "path" "docs/w8.bin"
                          "file" (.getAbsolutePath payload-file)
@@ -2810,14 +2810,14 @@
                         nil)]
           (is (= hex (get enriched "hex")))
           (is (= "{\"dac_id\":\"d1\"}" (get enriched "dac"))))
-        (let [res (@#'light-shell/maybe-write-artifact-out-file!
+        (let [res (@#'light-shell/jvm-maybe-write-artifact-out-file!
                    "get"
                    {"cmd" "get" "path" "docs/w8.bin" "out_file" (.getAbsolutePath out-file)}
                    {"ok" true "cid" cid "hex" hex "path" "docs/w8.bin"}
                    sa)]
-          (is (true? (:applied? res)))
-          (is (true? (:ok? res)))
-          (is (= "wave8-jvm-artifact-io" (slurp out-file)))
+          (is (and (true? (:applied? res))
+                   (true? (:ok? res))
+                   (= "wave8-jvm-artifact-io" (slurp out-file))))
           (is (= "rw-------"
                  (PosixFilePermissions/toString
                   (Files/getPosixFilePermissions (.toPath out-file)
@@ -2845,14 +2845,14 @@
                 sa (atom (hub-pers/init-light-state id1 {:subnet-id "devnet.bitecho.org"}))
                 rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass}
                                   sa id1 nil {:state-dir (.getAbsolutePath tmp-dir)})]
-            (is (true? (:ok? id1)))
-            (is (= :encrypted-keystore-0600 (:keystore-security-tier id1)))
-            (is (str/starts-with? (str (:principal-id id1)) "echp1"))
-            (is (= "mldsa65" (:sig-alg id1)))
-            (is (= (:principal-id id1) (:principal-id id2)))
-            (is (true? (hub-common/fx-reply rot-res "ok")))
-            (is (true? (hub-common/fx-reply rot-res "already_rotated")))
-            (is (false? (hub-common/fx-reply rot-res "resubmitted")))
+            (is (and (true? (:ok? id1))
+                     (= :encrypted-keystore-0600 (:keystore-security-tier id1))
+                     (str/starts-with? (str (:principal-id id1)) "echp1")
+                     (= "mldsa65" (:sig-alg id1))
+                     (= (:principal-id id1) (:principal-id id2))
+                     (true? (hub-common/fx-reply rot-res "ok"))
+                     (true? (hub-common/fx-reply rot-res "already_rotated"))
+                     (false? (hub-common/fx-reply rot-res "resubmitted"))))
             (is (= (:principal-id id1) (hub-common/fx-reply rot-res "principal_id"))))
           (finally
             (delete-tree! tmp-dir)))))
@@ -2880,13 +2880,13 @@
                 rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
                 reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
                 live-pqc (conn-core/identity->pqc-cmd-opts loaded)]
-            (is (nil? (:principal-id loaded)))
-            (is (false? (hub-common/fx-reply missing-pw "ok")))
-            (is (false? (hub-common/fx-reply wrong-pw "ok")))
-            (is (true? (hub-common/fx-reply rot-res "ok")))
-            (is (false? (boolean (hub-common/fx-reply rot-res "already_rotated"))))
-            (is (= (hub-common/fx-reply rot-res "principal_id") (:principal-id reloaded)))
-            (is (= (:principal-id reloaded) (:principal-id live-pqc)))
+            (is (and (nil? (:principal-id loaded))
+                     (false? (hub-common/fx-reply missing-pw "ok"))
+                     (false? (hub-common/fx-reply wrong-pw "ok"))
+                     (true? (hub-common/fx-reply rot-res "ok"))
+                     (false? (boolean (hub-common/fx-reply rot-res "already_rotated")))
+                     (= (hub-common/fx-reply rot-res "principal_id") (:principal-id reloaded))
+                     (= (:principal-id reloaded) (:principal-id live-pqc))))
             (is (some? (:mldsa65-privkey-bytes live-pqc))))
           (finally
             (delete-tree! tmp-dir)))))))

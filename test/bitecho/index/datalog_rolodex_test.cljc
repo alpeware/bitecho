@@ -150,7 +150,7 @@
                                    :ratchet "secret"
                                    :allowed-actions #{:send}})
           got (didx/query-contact-by-petname ri "secret-peer")]
-      (is (= (first sample-pubkeys) (:contact/pubkey got)))
-      (is (not (contains? got :privkey)))
-      (is (not (contains? got :ephemeral-priv)))
+      (is (and (= (first sample-pubkeys) (:contact/pubkey got))
+               (not (contains? got :privkey))
+               (not (contains? got :ephemeral-priv))))
       (is (not (contains? got :ratchet))))))

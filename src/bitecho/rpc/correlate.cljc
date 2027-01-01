@@ -48,7 +48,7 @@
 (defn peer-generation
   "Returns the active dual generation tuple `[global-gen peer-gen]` for `peer-key`."
   [state peer-key]
-  [(long (or (:generation state) 1))
+  [(schema/long0 (:generation state) 1)
    (long (get-in state [:peer-generations peer-key] 1))])
 
 (defn bump-generation
@@ -59,7 +59,7 @@
      Idle peer generation entries are FIFO-evicted down to `:max-peer-generations` while active peers
      with live pending calls are retained (bounded by `:max-pending`)."
   ([state]
-   (let [next-gen (inc (long (or (:generation state) 1)))
+   (let [next-gen (inc (schema/long0 (:generation state) 1))
          dropped (vals (:pending state))
          fx (into [(fx/diag-fx :rpc-global-generation-bumped :info {:generation next-gen :aborted-count (count dropped)})]
                   (mapcat (fn [entry]
@@ -106,7 +106,7 @@
              pg0 (assoc (:peer-generations state) pk next-pgen)
              ord0 (let [o (vec (or (:peer-gen-order state) []))]
                     (if (contains? (:peer-generations state) pk) o (conj o pk)))
-             max-pg (long (or (:max-peer-generations state) default-max-peer-generations))
+             max-pg (schema/long0 (:max-peer-generations state) default-max-peer-generations)
              active-peers (into #{} (map first) (keys to-keep))
              [pg1 ord1]
              (if (<= (count ord0) max-pg)

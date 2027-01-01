@@ -266,9 +266,9 @@
             st-closed (assoc-in (:state res1) [:sessions closed-sid]
                                 {:session-id closed-sid :peer (:pubkey-hex alice) :role :responder :state "closed" :epoch 100})
             res-closed (rx-v2 st-closed (assoc (make-sealed-msg 100 1) :session-id closed-sid) (:privkey-bytes bob))]
-        (is (= :offer-received (get-in (:state res-p2p) [:sessions session-id :p2p :phase])))
-        (is (pos? (get-in (:state res-stale) [:diagnostics :p2p-signal-deduped] 0)))
-        (is (empty? (hub-common/fx-stdout-events res-stale)))
+        (is (and (= :offer-received (get-in (:state res-p2p) [:sessions session-id :p2p :phase]))
+                 (pos? (get-in (:state res-stale) [:diagnostics :p2p-signal-deduped] 0))
+                 (empty? (hub-common/fx-stdout-events res-stale))))
         (is (pos? (get-in (:state res-closed) [:diagnostics :epoch-skew-dropped] 0)))))))
 
 (deftest test-p2p-connection-failure-auto-relay-fallback
@@ -439,11 +439,11 @@
       (let [send-res (hub-dispatch/handle-command st-b0 {"cmd" "send" "session_id" session-id "text" "bob-msg1"} (:privkey-bytes bob))
             st-b-open (:state send-res)
             b-sess-before (get-in st-b-open [:sessions session-id])]
-        (is (= 1 (:tx-seq b-sess-before)))
-        (is (= 1 (count (:outbox b-sess-before))))
-        (is (some? (:tx-key b-sess-before)))
-        (is (some? (:rx-key b-sess-before)))
-        (is (= 0 (:replays-deduped b-sess-before)))
+        (is (and (= 1 (:tx-seq b-sess-before))
+                 (= 1 (count (:outbox b-sess-before)))
+                 (some? (:tx-key b-sess-before))
+                 (some? (:rx-key b-sess-before))
+                 (= 0 (:replays-deduped b-sess-before))))
 
         ;; Now deliver the SAME offer-env again to Bob (simulating gossip replay / duplicate offer)
         (let [dup-res (rx-v2 st-b-open offer-env (:privkey-bytes bob))
@@ -457,10 +457,10 @@
           ;; 3. Session state is still "open"
           (is (= "open" (:state b-sess-after)))
           ;; 4. Keys and seqs NOT reset: tx-seq is still 1, outbox is still intact
-          (is (= 1 (:tx-seq b-sess-after)))
-          (is (= (:tx-key b-sess-before) (:tx-key b-sess-after)))
-          (is (= (:rx-key b-sess-before) (:rx-key b-sess-after)))
-          (is (= (:outbox b-sess-before) (:outbox b-sess-after)))
+          (is (and (= 1 (:tx-seq b-sess-after))
+                   (= (:tx-key b-sess-before) (:tx-key b-sess-after))
+                   (= (:rx-key b-sess-before) (:rx-key b-sess-after))
+                   (= (:outbox b-sess-before) (:outbox b-sess-after))))
           ;; 5. replays-deduped incremented to 1
           (is (= 1 (:replays-deduped b-sess-after)))
 
@@ -595,26 +595,26 @@
         pub-bob (:pubkey-hex bob-id)
         st0 (hub-pers/init-light-state (:identity alice-id) {})]
     (testing "valid-pubkey-hex? and normalize-pubkey-hex"
-      (is (true? (hub-common/valid-pubkey-hex? pub-alice)))
-      (is (true? (hub-common/valid-pubkey-hex? (str/upper-case pub-alice))))
-      (is (true? (hub-common/valid-pubkey-hex? (str "  " pub-alice "  "))))
+      (is (and (true? (hub-common/valid-pubkey-hex? pub-alice))
+               (true? (hub-common/valid-pubkey-hex? (str/upper-case pub-alice)))
+               (true? (hub-common/valid-pubkey-hex? (str "  " pub-alice "  ")))))
       (is (false? (hub-common/valid-pubkey-hex? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) "88-char hex without Ed25519 SPKI prefix must be rejected")
-      (is (false? (hub-common/valid-pubkey-hex? "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
-      (is (false? (hub-common/valid-pubkey-hex? "")))
-      (is (false? (hub-common/valid-pubkey-hex? nil)))
-      (is (false? (hub-common/valid-pubkey-hex? "not-a-hex")))
-      (is (false? (hub-common/valid-pubkey-hex? (subs pub-alice 0 87))))
-      (is (= (str/lower-case pub-alice) (hub-common/normalize-pubkey-hex pub-alice)))
+      (is (and (false? (hub-common/valid-pubkey-hex? "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+               (false? (hub-common/valid-pubkey-hex? ""))
+               (false? (hub-common/valid-pubkey-hex? nil))
+               (false? (hub-common/valid-pubkey-hex? "not-a-hex"))
+               (false? (hub-common/valid-pubkey-hex? (subs pub-alice 0 87)))
+               (= (str/lower-case pub-alice) (hub-common/normalize-pubkey-hex pub-alice))))
       (is (= (str/lower-case pub-alice) (hub-common/normalize-pubkey-hex (str "  " (str/upper-case pub-alice) "  ")))))
 
     (testing "valid-petname? and normalize-petname"
-      (is (true? (hub-common/valid-petname? "alice")))
-      (is (true? (hub-common/valid-petname? "@alice")))
-      (is (true? (hub-common/valid-petname? "bob-node.1_2")))
-      (is (false? (hub-common/valid-petname? "")))
-      (is (false? (hub-common/valid-petname? "@")))
-      (is (false? (hub-common/valid-petname? nil)))
-      (is (false? (hub-common/valid-petname? "has spaces")))
+      (is (and (true? (hub-common/valid-petname? "alice"))
+               (true? (hub-common/valid-petname? "@alice"))
+               (true? (hub-common/valid-petname? "bob-node.1_2"))
+               (false? (hub-common/valid-petname? ""))
+               (false? (hub-common/valid-petname? "@"))
+               (false? (hub-common/valid-petname? nil))
+               (false? (hub-common/valid-petname? "has spaces"))))
       (is (false? (hub-common/valid-petname? pub-alice)) "Raw pubkey hex must NOT be a valid petname")
       (is (= "alice" (hub-common/normalize-petname "alice")))
       (is (= "alice" (hub-common/normalize-petname "@Alice")))
@@ -622,21 +622,21 @@
 
     (testing "pubkey->petname and petname->pubkey lookups"
       (let [st (assoc st0 :petnames {"bob" pub-bob})]
-        (is (= pub-bob (hub-common/petname->pubkey st "bob")))
-        (is (= pub-bob (hub-common/petname->pubkey st "@Bob")))
-        (is (nil? (hub-common/petname->pubkey st "charlie")))
-        (is (= "bob" (hub-common/pubkey->petname st pub-bob)))
-        (is (= "bob" (hub-common/pubkey->petname st (str/upper-case pub-bob))))
+        (is (and (= pub-bob (hub-common/petname->pubkey st "bob"))
+                 (= pub-bob (hub-common/petname->pubkey st "@Bob"))
+                 (nil? (hub-common/petname->pubkey st "charlie"))
+                 (= "bob" (hub-common/pubkey->petname st pub-bob))
+                 (= "bob" (hub-common/pubkey->petname st (str/upper-case pub-bob)))))
         (is (nil? (hub-common/pubkey->petname st pub-alice)))))
 
     (testing "resolve-counterparty"
       (let [st (assoc st0 :petnames {"bob" pub-bob})]
-        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st "")))
-        (is (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil)))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "bob")))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "@BOB")))
-        (is (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st pub-bob)))
-        (is (= {:ok? true :pubkey pub-alice :petname nil} (hub-common/resolve-counterparty st pub-alice)))
+        (is (and (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st ""))
+                 (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil))
+                 (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "bob"))
+                 (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st "@BOB"))
+                 (= {:ok? true :pubkey pub-bob :petname "bob"} (hub-common/resolve-counterparty st pub-bob))
+                 (= {:ok? true :pubkey pub-alice :petname nil} (hub-common/resolve-counterparty st pub-alice))))
         (is (= {:ok? false :error "unknown-petname"} (hub-common/resolve-counterparty st "unknown-agent")))))))
 
 (deftest test-petname-commands-and-bijection
@@ -725,12 +725,12 @@
         (is (= ["offer-received" "alice" {"alice" pub-alice} nil nil]
                [(get ev "event") (get ev "caller_petname") (:petnames st-b1)
                 (get-in st-b1 [:pending-offers sid :petname]) (get-in st-b1 [:pending-offers sid :nickname])]))
-        (is (= 1 (count anon-offers)))
-        (is (every? nil? (map #(get (first anon-offers) %) [:petname :nickname "petname" "nickname" :caller_petname "caller_petname"])))
-        (is (= [true "alice" "alice"] [(hub-common/fx-reply res-accept "ok") (hub-common/fx-reply res-accept "peer_petname") (get accept-ev "peer_petname")]))
-        (is (= ["channel-opened" "bob" {"bob" pub-bob}] [(get a-ev "event") (get a-ev "peer_petname") (:petnames st-a2)]))
-        (is (= [true sid "bob"] (mapv #(hub-common/fx-reply res-send %) ["ok" "session_id" "peer_petname"])))
-        (is (= ["message-received" "alice" nil] [(get b-msg-ev "event") (get b-msg-ev "from_petname") (:from_petname (first (:inbox st-b3)))]))
+        (is (and (= 1 (count anon-offers))
+                 (every? nil? (map #(get (first anon-offers) %) [:petname :nickname "petname" "nickname" :caller_petname "caller_petname"]))
+                 (= [true "alice" "alice"] [(hub-common/fx-reply res-accept "ok") (hub-common/fx-reply res-accept "peer_petname") (get accept-ev "peer_petname")])
+                 (= ["channel-opened" "bob" {"bob" pub-bob}] [(get a-ev "event") (get a-ev "peer_petname") (:petnames st-a2)])
+                 (= [true sid "bob"] (mapv #(hub-common/fx-reply res-send %) ["ok" "session_id" "peer_petname"]))
+                 (= ["message-received" "alice" nil] [(get b-msg-ev "event") (get b-msg-ev "from_petname") (:from_petname (first (:inbox st-b3)))])))
         (is (= [1 nil nil 1 "alice"] [(count msgs-unnamed) (:from_petname (first msgs-unnamed)) (get (first msgs-unnamed) "from_petname")
                                       (count inbox-msgs) (:from_petname (first inbox-msgs))]))
         (is (= [true "alice" "channel-closed" "bob"]
@@ -852,12 +852,12 @@
                       :home-set ["node1" "node2"]
                       :epoch 5}
             pop (hub-identity/create-directory-pop agent-priv pop-data)]
-        (is (= true (hub-identity/verify-directory-pop pop)))
-        (is (= "agent-smith" (:nickname pop)))
-        (is (= agent-pub (:pubkey pop)))
-        (is (= ["node1" "node2"] (:home-set pop)))
-        (is (= 5 (:epoch pop)))
-        (is (string? (:pop-signature pop)))
+        (is (and (= true (hub-identity/verify-directory-pop pop))
+                 (= "agent-smith" (:nickname pop))
+                 (= agent-pub (:pubkey pop))
+                 (= ["node1" "node2"] (:home-set pop))
+                 (= 5 (:epoch pop))
+                 (string? (:pop-signature pop))))
 
         ;; Tampered signature fails
         (let [tampered (assoc pop :pop-signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]
@@ -880,9 +880,9 @@
                           :prev-pubkey prev-pub
                           :prev-privkey-bytes prev-priv}
             pop-rot (hub-identity/create-directory-pop agent-priv pop-rot-data)]
-        (is (= true (hub-identity/verify-directory-pop pop-rot)))
-        (is (= prev-pub (:prev-pubkey pop-rot)))
-        (is (string? (:rotation-signature pop-rot)))
+        (is (and (= true (hub-identity/verify-directory-pop pop-rot))
+                 (= prev-pub (:prev-pubkey pop-rot))
+                 (string? (:rotation-signature pop-rot))))
 
         ;; Corrupted rotation signature fails
         (let [tampered (assoc pop-rot :rotation-signature "11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111")]
@@ -904,10 +904,10 @@
             desc (hub-identity/sign-directory-descriptor dir-priv dir-pub pop {:mailbox "agent-smith@bitecho.org"
                                                                                :issued-epoch 5
                                                                                :expires-epoch 15})]
-        (is (some? desc))
-        (is (= :directory-descriptor (:bitecho/type desc)))
-        (is (= "bitecho.org/agent-smith" (:uri desc)))
-        (is (= dir-pub (:directory-pubkey desc)))
+        (is (and (some? desc)
+                 (= :directory-descriptor (:bitecho/type desc))
+                 (= "bitecho.org/agent-smith" (:uri desc))
+                 (= dir-pub (:directory-pubkey desc))))
 
         ;; Successful verification
         (let [res (hub-identity/verify-directory-descriptor desc dir-pub 10)]
@@ -1015,10 +1015,10 @@
                                                           "directory_pubkey" dir-pub}
                                                  agent-priv)
             st-dir (:state ver-res)]
-        (is (= true (hub-common/fx-reply ver-res "ok")))
-        (is (= "smith" (hub-common/fx-reply ver-res "nickname")))
-        (is (= agent-pub (hub-common/fx-reply ver-res "pubkey")))
-        (is (= 1 (count (:directory-cache st-dir))))
+        (is (and (= true (hub-common/fx-reply ver-res "ok"))
+                 (= "smith" (hub-common/fx-reply ver-res "nickname"))
+                 (= agent-pub (hub-common/fx-reply ver-res "pubkey"))
+                 (= 1 (count (:directory-cache st-dir)))))
         (is (empty? (:petnames st-dir)) "directory-verify must NEVER mutate :petnames")
 
         ;; Key rotation continuity:
@@ -1079,9 +1079,9 @@
         (let [callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
               recv-res (rx-v2 callee-st wire-payload callee-priv)
               ev (first (hub-common/fx-stdout-events recv-res))]
-          (is (= "offer-received" (get ev "event")))
-          (is (= anchor-pub (get ev "anchor_pubkey")))
-          (is (= (:dac-id dac) (get ev "dac_id")))
+          (is (and (= "offer-received" (get ev "event"))
+                   (= anchor-pub (get ev "anchor_pubkey"))
+                   (= (:dac-id dac) (get ev "dac_id"))))
           (is (some? (:dac (get-in recv-res [:state :pending-offers (:session-id wire-payload)])))))
 
         ;; Callee drops wire offer if DAC is forged or revoked
@@ -1369,10 +1369,10 @@
 
       ;; 6. LOW Flag (seq 61/62): sealed/offer-hash and handle-wire-payload on mistyped epoch/price
       ;; 6a. sealed/offer-hash with string and boolean epoch/price never throws ClassCastException
-      (is (string? (sealed/offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub})))
-      (is (string? (sealed/offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub})))
-      (is (string? (hub-session/compute-offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub})))
-      (is (string? (hub-session/compute-offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub})))
+      (is (and (string? (sealed/offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub}))
+               (string? (sealed/offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub}))
+               (string? (hub-session/compute-offer-hash {:epoch "1" :price "10" :caller agent-pub :callee anchor-pub}))
+               (string? (hub-session/compute-offer-hash {:epoch true :burn false :caller agent-pub :callee anchor-pub}))))
 
       ;; 6b. create-directory-pop with mistyped epoch returns nil cleanly without throwing
       (is (nil? (hub-identity/create-directory-pop agent-priv {:domain "bitecho.org" :nickname "tester" :pubkey agent-pub :epoch "10"})))
@@ -1438,9 +1438,9 @@
                                                    "recipient" recipient-pub
                                                    "amount" "25000"}
                                               agent-priv)]
-        (is (= false (hub-common/fx-reply res2 "ok")))
-        (is (= "dac-max-spend-exceeded" (hub-common/fx-reply res2 "error")))
-        (is (= {:epoch 10 :spent 30000} (get-in (:state res2) [:dac-spend (:dac-id dac)])))
+        (is (and (= false (hub-common/fx-reply res2 "ok"))
+                 (= "dac-max-spend-exceeded" (hub-common/fx-reply res2 "error"))
+                 (= {:epoch 10 :spent 30000} (get-in (:state res2) [:dac-spend (:dac-id dac)]))))
 
           ;; 3. Transfer remaining 20,000 in same epoch (30,000 + 20,000 = 50,000 <= 50,000) -> succeeds
         (let [res3 (hub-dispatch/handle-command st1 {"cmd" "transfer"
@@ -1512,9 +1512,9 @@
                                                                "receiver" recipient-pub
                                                                "amount" "1000"}
                                                     agent-priv)]
-        (is (= false (hub-common/fx-reply res-tx "ok")))
-        (is (= "dac-scope-denied" (hub-common/fx-reply res-tx "error")))
-        (is (= false (hub-common/fx-reply res-settle "ok")))
+        (is (and (= false (hub-common/fx-reply res-tx "ok"))
+                 (= "dac-scope-denied" (hub-common/fx-reply res-tx "error"))
+                 (= false (hub-common/fx-reply res-settle "ok"))))
         (is (= "dac-scope-denied" (hub-common/fx-reply res-settle "error")))))))
 
 (deftest test-note-3-offer-hash-dac-binding
@@ -1665,12 +1665,12 @@
           pol-st (:state pol-res)
           st-resp (hub-dispatch/handle-command pol-st {"cmd" "status"} callee-priv)]
 
-      (is (= true (hub-common/fx-reply pol-res "ok")))
-      (is (= 250 (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "min_burn"])))
-      (is (= 15 (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "price"])))
-      (is (= [caller-allowed-pub] (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "allowlist"])))
-      (is (= "node1" (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "home_node"])))
-      (is (= false (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "auto_accept"])))
+      (is (and (= true (hub-common/fx-reply pol-res "ok"))
+               (= 250 (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "min_burn"]))
+               (= 15 (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "price"]))
+               (= [caller-allowed-pub] (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "allowlist"]))
+               (= "node1" (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "home_node"]))
+               (= false (get-in (hub-common/fx-reply pol-res) ["rendezvous_policy" "auto_accept"]))))
       ;; status reflects rendezvous_policy
       (is (= 250 (:min-burn (hub-common/fx-reply st-resp "rendezvous_policy"))))
 
@@ -1765,11 +1765,11 @@
           hdr-gossip-env (first (hub-common/fx-envelopes offer-res))
           hdr-payload (hub-pers/thaw-payload (get-in hdr-gossip-env [:event :message :payload]))]
 
-      (is (= true (hub-common/fx-reply offer-res "ok")))
-      (is (string? offer-hash))
-      (is (string? sid))
-      (is (= 1 (count (:outbound-rendezvous st-caller-1))))
-      (is (= :rendezvous-offer-header (:bitecho/type hdr-payload)))
+      (is (and (= true (hub-common/fx-reply offer-res "ok"))
+               (string? offer-hash)
+               (string? sid)
+               (= 1 (count (:outbound-rendezvous st-caller-1)))
+               (= :rendezvous-offer-header (:bitecho/type hdr-payload))))
       ;; Ephemeral key withheld in Phase 1!
       (is (nil? (:caller-x25519 hdr-payload)))
       (is (nil? (:caller-ephemeral-pub hdr-payload)))
@@ -1789,12 +1789,12 @@
               st-callee-2 (:state accept-res)
               ack-gossip-env (first (hub-common/fx-envelopes accept-res))
               ack-payload (hub-pers/thaw-payload (get-in ack-gossip-env [:event :message :payload]))]
-          (is (= true (hub-common/fx-reply accept-res "ok")))
-          (is (= 1 (count (:pending-rendezvous-accepts st-callee-2))))
-          (is (= 0 (count (:pending-rendezvous st-callee-2))))
-          (is (= :rendezvous-ack-voucher (:bitecho/type ack-payload)))
-          (is (some? (:delivery-ack ack-payload)))
-          (is (string? (:callee-x25519 ack-payload)))
+          (is (and (= true (hub-common/fx-reply accept-res "ok"))
+                   (= 1 (count (:pending-rendezvous-accepts st-callee-2)))
+                   (= 0 (count (:pending-rendezvous st-callee-2)))
+                   (= :rendezvous-ack-voucher (:bitecho/type ack-payload))
+                   (some? (:delivery-ack ack-payload))
+                   (string? (:callee-x25519 ack-payload))))
 
           ;; 4. Caller receives Phase 1b :rendezvous-ack-voucher
           (let [caller-recv-ack (rx-v2 st-caller-1 ack-payload caller-priv)
@@ -1803,12 +1803,12 @@
                 msg-env (second (hub-common/fx-envelopes caller-recv-ack))
                 reveal-payload (hub-pers/thaw-payload (get-in reveal-env [:event :message :payload]))
                 sealed-payload (hub-pers/thaw-payload (get-in msg-env [:event :message :payload]))]
-            (is (= 0 (count (:outbound-rendezvous st-caller-2))))
-            (is (= 1 (count (:vouchers st-caller-2))))
-            (is (= "open" (get-in st-caller-2 [:sessions sid :state])))
-            (is (= :rendezvous-reveal (:bitecho/type reveal-payload)))
-            (is (string? (:caller-x25519 reveal-payload)))
-            (is (= :sealed-message (:bitecho/type sealed-payload)))
+            (is (and (= 0 (count (:outbound-rendezvous st-caller-2)))
+                     (= 1 (count (:vouchers st-caller-2)))
+                     (= "open" (get-in st-caller-2 [:sessions sid :state]))
+                     (= :rendezvous-reveal (:bitecho/type reveal-payload))
+                     (string? (:caller-x25519 reveal-payload))
+                     (= :sealed-message (:bitecho/type sealed-payload))))
 
             ;; 5. Callee receives Phase 2 :rendezvous-reveal
             (let [callee-recv-reveal (rx-v2 st-callee-2 reveal-payload callee-priv)
@@ -2004,11 +2004,11 @@
       (let [res-bad-burn (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "min_burn" "not-a-number"} agent-priv)
             res-bad-price (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "price" "invalid"} agent-priv)
             res-neg-burn (hub-dispatch/handle-command st {"cmd" "rendezvous-policy" "min_burn" -5} agent-priv)]
-        (is (= false (hub-common/fx-reply res-bad-burn "ok")))
-        (is (= "invalid-policy-numeric" (hub-common/fx-reply res-bad-burn "error")))
-        (is (= false (hub-common/fx-reply res-bad-price "ok")))
-        (is (= "invalid-policy-numeric" (hub-common/fx-reply res-bad-price "error")))
-        (is (= false (hub-common/fx-reply res-neg-burn "ok")))
+        (is (and (= false (hub-common/fx-reply res-bad-burn "ok"))
+                 (= "invalid-policy-numeric" (hub-common/fx-reply res-bad-burn "error"))
+                 (= false (hub-common/fx-reply res-bad-price "ok"))
+                 (= "invalid-policy-numeric" (hub-common/fx-reply res-bad-price "error"))
+                 (= false (hub-common/fx-reply res-neg-burn "ok"))))
         (is (= "invalid-policy-numeric" (hub-common/fx-reply res-neg-burn "error"))))
 
       ;; 3. rendezvous-offer with string burn succeeds
@@ -2028,9 +2028,9 @@
                                                      "callee" peer-pub
                                                      "burn" -10}
                                                  agent-priv)]
-        (is (= false (hub-common/fx-reply res-bad "ok")))
-        (is (= "invalid-burn" (hub-common/fx-reply res-bad "error")))
-        (is (= false (hub-common/fx-reply res-neg "ok")))
+        (is (and (= false (hub-common/fx-reply res-bad "ok"))
+                 (= "invalid-burn" (hub-common/fx-reply res-bad "error"))
+                 (= false (hub-common/fx-reply res-neg "ok"))))
         (is (= "invalid-burn" (hub-common/fx-reply res-neg "error"))))
 
       ;; 5. offer with string price and burn succeeds
@@ -2052,9 +2052,9 @@
                                                            "callee" peer-pub
                                                            "price" -50}
                                                        agent-priv)]
-        (is (= false (hub-common/fx-reply res-offer-bad "ok")))
-        (is (= "invalid-numeric-parameter" (hub-common/fx-reply res-offer-bad "error")))
-        (is (= false (hub-common/fx-reply res-offer-neg "ok")))
+        (is (and (= false (hub-common/fx-reply res-offer-bad "ok"))
+                 (= "invalid-numeric-parameter" (hub-common/fx-reply res-offer-bad "error"))
+                 (= false (hub-common/fx-reply res-offer-neg "ok"))))
         (is (= "invalid-numeric-parameter" (hub-common/fx-reply res-offer-neg "error")))))))
 
 (deftest test-light-node-escrow-commands-and-dac-enforcement
@@ -2111,9 +2111,9 @@
             res-neg-amt (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" -10 "deliverable_hash" d-hash "expires_epoch" 20} agent-priv)
             res-bad-ep (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" d-hash "expires_epoch" 5} agent-priv)
             res-bad-dh (hub-dispatch/handle-command s0 {"cmd" "lock-intent" "receiver" peer-pub "amount" 100 "deliverable_hash" "bad-hash" "expires_epoch" 20} agent-priv)]
-        (is (= "invalid-amount" (hub-common/fx-reply res-bad-amt "error")))
-        (is (= "invalid-amount" (hub-common/fx-reply res-neg-amt "error")))
-        (is (= "invalid-expires-epoch" (hub-common/fx-reply res-bad-ep "error")))
+        (is (and (= "invalid-amount" (hub-common/fx-reply res-bad-amt "error"))
+                 (= "invalid-amount" (hub-common/fx-reply res-neg-amt "error"))
+                 (= "invalid-expires-epoch" (hub-common/fx-reply res-bad-ep "error"))))
         (is (= "invalid-deliverable-hash" (hub-common/fx-reply res-bad-dh "error")))))))
 
 (defspec ^{:doc "Property: sync-account updates on-chain finalized_epoch for economic/escrow commands without breaking peer-to-peer wire epoch skew tolerance"}
@@ -2210,11 +2210,11 @@
           replayed-envs (hub-session/build-unacked-replay-envelopes st-a-advanced priv-a)
           replayed-env (first replayed-envs)]
       ;; (a) Exact message-id and payload bytes preserved (no epoch bump, no new message-id)
-      (is (some? orig-msg-id))
-      (is (= 1 (count replayed-envs)))
-      (is (= orig-msg-id (get-in replayed-env [:event :message :message-id])))
-      (is (= (seq orig-payload) (seq (get-in replayed-env [:event :message :payload]))))
-      (is (= orig-env replayed-env))
+      (is (and (some? orig-msg-id)
+               (= 1 (count replayed-envs))
+               (= orig-msg-id (get-in replayed-env [:event :message :message-id]))
+               (= (seq orig-payload) (seq (get-in replayed-env [:event :message :payload])))
+               (= orig-env replayed-env)))
 
       ;; (b) Bob is at local epoch 0 with session opened at epoch 0.
       ;; When Alice replays the unacked message from epoch 971 state, Bob must accept it!
@@ -2481,9 +2481,9 @@
                     (:private (nth val-kps 0)))
             res-1 (rx-v2 fresh-st snap-0 user-priv)
             st-1 (:state res-1)]
-        (is (= 0 (:epoch st-1)))
-        (is (false? (:epoch-initialized? st-1)))
-        (is (= 1 (count (:chain-state-snapshots st-1))))
+        (is (and (= 0 (:epoch st-1))
+                 (false? (:epoch-initialized? st-1))
+                 (= 1 (count (:chain-state-snapshots st-1)))))
 
         ;; 3. Second matching snapshot reaches 2/3 BFT quorum -> now epoch advances
         (let [snap-1 (hub-sync/sign-chain-state-snapshot
@@ -2573,9 +2573,9 @@
                                             "finalized_epoch" 1850}
                                            (:privkey-bytes node))
           st1 (:state res)]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (= 1850 (get-in st1 [:account :finalized-epoch])))
-      (is (= 1850 (:epoch st1)))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (= 1850 (get-in st1 [:account :finalized-epoch]))
+               (= 1850 (:epoch st1))))
       (is (true? (:epoch-initialized? st1))))))
 
 (deftest test-epoch-skew-diagnostic-event-f-bb-8
@@ -2599,10 +2599,10 @@
       (is (zero? (get-in (:state ok-recv) [:diagnostics :epoch-skew-dropped] 0)))
       (is (= 1 (get-in (:state bob-recv) [:diagnostics :epoch-skew-dropped])))
       (let [diag (first (filter #(= "diagnostic" (get % "event")) (hub-common/fx-stdout-events bob-recv)))]
-        (is (some? diag))
-        (is (= "epoch-skew-dropped" (get diag "reason")))
-        (is (= 50 (get diag "offer_epoch")))
-        (is (= 200 (get diag "local_epoch")))
+        (is (and (some? diag)
+                 (= "epoch-skew-dropped" (get diag "reason"))
+                 (= 50 (get diag "offer_epoch"))
+                 (= 200 (get diag "local_epoch"))))
         (is (= (:pubkey-hex alice) (get diag "from")))))))
 
 (deftest test-multi-session-resolution-and-export-send
@@ -2636,9 +2636,9 @@
                       (assoc-in [:sessions sid-2 :created-epoch] 20)
                       (assoc-in [:sessions sid-2 :last-active-epoch] 20))]
 
-      (is (not= sid-1 sid-2))
-      (is (= "open" (get-in st-both [:sessions sid-1 :state])))
-      (is (= "open" (get-in st-both [:sessions sid-2 :state])))
+      (is (and (not= sid-1 sid-2)
+               (= "open" (get-in st-both [:sessions sid-1 :state]))
+               (= "open" (get-in st-both [:sessions sid-2 :state]))))
 
       ;; Send targeting bob's pubkey without session-id picks sid-2 (more recent epoch)
       (let [send-res (hub-dispatch/handle-command st-both
@@ -2676,9 +2676,9 @@
 
       ;; cmd: wait pops all queued events
       (let [wait-res (hub-dispatch/handle-command st1 {"cmd" "wait"} (:privkey-bytes bob))]
-        (is (true? (hub-common/fx-reply wait-res "ok")))
-        (is (= 1 (count (hub-common/fx-reply wait-res "events"))))
-        (is (empty? (:event-queue (:state wait-res))))
+        (is (and (true? (hub-common/fx-reply wait-res "ok"))
+                 (= 1 (count (hub-common/fx-reply wait-res "events")))
+                 (empty? (:event-queue (:state wait-res)))))
         ;; Second wait on empty queue returns park: true
         (let [wait-empty (hub-dispatch/handle-command (:state wait-res) {"cmd" "wait"} (:privkey-bytes bob))]
           (is (true? (hub-common/fx-reply wait-empty "ok")))
@@ -2808,9 +2808,9 @@
                      :signature sig}
           [st1 fx1] (hub-msg/handle-wire-p2p-offer st-alice offer-msg (:privkey-bytes alice))]
       ;; Connected state preserved
-      (is (= :open (get-in st1 [:sessions sid :p2p :phase])))
-      (is (true? (get-in st1 [:sessions sid :p2p :connected?])))
-      (is (= 9 (get-in st1 [:sessions sid :p2p :remote-offer-seq])))
+      (is (and (= :open (get-in st1 [:sessions sid :p2p :phase]))
+               (true? (get-in st1 [:sessions sid :p2p :connected?]))
+               (= 9 (get-in st1 [:sessions sid :p2p :remote-offer-seq]))))
       ;; Answer envelope emitted with :p2p-broadcast? true
       (is (= 1 (count (hub-common/fx-envelopes fx1))))
       (let [ans-env (first (hub-common/fx-envelopes fx1))]
@@ -2839,9 +2839,9 @@
     (let [payload "0123456789abcdef"
           corrupted-line (str "L01 [16c sha=deadbeef]: " payload)
           res (hub-airgap/verify-and-strip-chunk-prefixes corrupted-line)]
-      (is (false? (:ok? res)))
-      (is (= "chunk-checksum-mismatch" (:error res)))
-      (is (= "deadbeef" (:expected res)))
+      (is (and (false? (:ok? res))
+               (= "chunk-checksum-mismatch" (:error res))
+               (= "deadbeef" (:expected res))))
       (is (thrown? Exception (hub-airgap/strip-chunk-prefixes corrupted-line)))))
 
   (testing "F-4: Corrupted chunk in import fails closed with diagnostic"
@@ -2872,14 +2872,14 @@
           ;; Retransmit with 30s RTO at t0 (msg1 and msg2 are >= 30s old, msg-fresh is 10s old)
           rx-res (hub-dispatch/retransmit-unacked-outbox st sid t0 30000)]
       ;; Envelopes retransmitted oldest-first by seq: msg1 (seq 1), then msg2 (seq 2)
-      (is (= 2 (count (hub-common/fx-envelopes rx-res))))
-      (is (= "env1" (:body (first (hub-common/fx-envelopes rx-res)))))
-      (is (= "env2" (:body (second (hub-common/fx-envelopes rx-res)))))
+      (is (and (= 2 (count (hub-common/fx-envelopes rx-res)))
+               (= "env1" (:body (first (hub-common/fx-envelopes rx-res))))
+               (= "env2" (:body (second (hub-common/fx-envelopes rx-res))))))
       ;; Retries incremented
       (let [outbox (get-in (:state rx-res) [:sessions sid :outbox])]
-        (is (= 3 (count outbox)))
-        (is (= 1 (:retries (get outbox 1))))
-        (is (= 2 (:retries (get outbox 2))))
+        (is (and (= 3 (count outbox))
+                 (= 1 (:retries (get outbox 1)))
+                 (= 2 (:retries (get outbox 2)))))
         (is (= 0 (:retries (get outbox 3)))))
 
       ;; Now test eviction after 5 retries:
@@ -2950,10 +2950,10 @@
           st0 (hub-pers/init-light-state (:identity id) {})
           events (mapv (fn [i] {"event" "message-received" "session_id" "s1" "text" (str "msg-" i)}) (range 300))
           st-bounded (hub-common/enqueue-actionable-events st0 events)]
-      (is (= 256 (count (:event-queue st-bounded))))
-      (is (= 44 (get-in st-bounded [:diagnostics :event-queue-overflow])))
-      (is (= 44 (get-in st-bounded [:diagnostics :dropped])))
-      (is (= 45 (get (first (:event-queue st-bounded)) "event_id")))
+      (is (and (= 256 (count (:event-queue st-bounded)))
+               (= 44 (get-in st-bounded [:diagnostics :event-queue-overflow]))
+               (= 44 (get-in st-bounded [:diagnostics :dropped]))
+               (= 45 (get (first (:event-queue st-bounded)) "event_id"))))
       (is (= 300 (get (last (:event-queue st-bounded)) "event_id"))))))
 
 (deftest test-exec-wait-min-seq
@@ -3055,10 +3055,10 @@
           put-res (hub-dispatch/handle-command st0 {"cmd" "storage-put" "slot" "prefs" "data" data "local_only" true} priv)
           st1 (:state put-res)
           resp-put (hub-common/fx-reply put-res)]
-      (is (true? (get resp-put "ok")))
-      (is (= 1 (get resp-put "seq")))
-      (is (string? (get resp-put "cid")))
-      (is (string? (get resp-put "path")))
+      (is (and (true? (get resp-put "ok"))
+               (= 1 (get resp-put "seq"))
+               (string? (get resp-put "cid"))
+               (string? (get resp-put "path"))))
 
       ;; 2. storage-get
       (let [get-res (hub-dispatch/handle-command st1 {"cmd" "storage-get" "slot" "prefs"} priv)
@@ -3085,15 +3085,15 @@
             st-cap (:state pub-res)
             path (hub-common/fx-reply pub-res "path")
             cid (hub-common/fx-reply pub-res "cid")]
-        (is (true? (hub-common/fx-reply pub-res "ok")))
-        (is (string? cid))
-        (is (string? path))
+        (is (and (true? (hub-common/fx-reply pub-res "ok"))
+                 (string? cid)
+                 (string? path)))
 
         ;; 5. capability-resolve
         (let [res-cap (hub-dispatch/handle-command st-cap {"cmd" "capability-resolve" "path" path} priv)]
-          (is (true? (hub-common/fx-reply res-cap "ok")))
-          (is (= :compute/uop-kernel (get-in (hub-common/fx-reply res-cap) ["capability" :capability/type])))
-          (is (= 250 (get-in (hub-common/fx-reply res-cap) ["capability" :capability/price-echo])))
+          (is (and (true? (hub-common/fx-reply res-cap "ok"))
+                   (= :compute/uop-kernel (get-in (hub-common/fx-reply res-cap) ["capability" :capability/type]))
+                   (= 250 (get-in (hub-common/fx-reply res-cap) ["capability" :capability/price-echo]))))
           (is (= 5 (get-in (hub-common/fx-reply res-cap) ["capability" :capability/burn-floor]))))))))
 
 (deftest test-light-node-sci-smart-contracts-and-escrows
@@ -3116,12 +3116,12 @@
                                                 "amount" 1000}
                                            (:privkey-bytes alice))
           resp (hub-common/fx-reply res)]
-      (is (true? (get resp "ok")))
-      (is (true? (get resp "valid")))
-      (is (= 2 (count (get resp "conditions"))))
-      (is (= "release" (get-in resp ["conditions" 0 "type"])))
-      (is (= 600 (get-in resp ["conditions" 0 "amount"])))
-      (is (= "refund-remainder" (get-in resp ["conditions" 1 "type"])))
+      (is (and (true? (get resp "ok"))
+               (true? (get resp "valid"))
+               (= 2 (count (get resp "conditions")))
+               (= "release" (get-in resp ["conditions" 0 "type"]))
+               (= 600 (get-in resp ["conditions" 0 "amount"]))
+               (= "refund-remainder" (get-in resp ["conditions" 1 "type"]))))
       (is (= 400 (get-in resp ["conditions" 1 "amount"])))))
 
   (testing "lock-intent with puzzle-source auto-computes puzzle-hash and deliverable-hash"
@@ -3138,10 +3138,10 @@
                                                 (:privkey-bytes alice))
           resp (hub-common/fx-reply lock-res)
           eid (get resp "escrow_id")]
-      (is (true? (get resp "ok")))
-      (is (= phash (get resp "puzzle_hash")))
-      (is (= phash (get resp "deliverable_hash")))
-      (is (string? eid))
+      (is (and (true? (get resp "ok"))
+               (= phash (get resp "puzzle_hash"))
+               (= phash (get resp "deliverable_hash"))
+               (string? eid)))
 
       ;; Release intent with puzzle-source and solution
       (let [rel-res (hub-dispatch/handle-command (:state lock-res)
@@ -3152,10 +3152,10 @@
                                                  (:privkey-bytes alice))
             rel-resp (hub-common/fx-reply rel-res)
             env (first (hub-common/fx-envelopes rel-res))]
-        (is (true? (get rel-resp "ok")))
-        (is (= "release-submitted" (get rel-resp "status")))
-        (is (= src (get-in env [:event :puzzle-source])))
-        (is (= {} (get-in env [:event :solution])))
+        (is (and (true? (get rel-resp "ok"))
+                 (= "release-submitted" (get rel-resp "status"))
+                 (= src (get-in env [:event :puzzle-source]))
+                 (= {} (get-in env [:event :solution]))))
         ;; payer-signature must NOT be auto-generated on puzzle release
         (is (nil? (get-in env [:event :payer-signature]))))))
 
@@ -3184,20 +3184,20 @@
         put-res (hub-dispatch/handle-command st0 {"cmd" "storage-put" "slot" "cfg" "data" "val1" "local_only" true} priv-a)
         rep-env (first (hub-common/fx-envelopes put-res))
         st1 (:state put-res)]
-    (is (true? (hub-common/fx-reply put-res "ok")))
-    (is (= "cfg" (hub-common/fx-reply put-res "slot_id")))
-    (is (= "devnet.bitecho.org" (hub-common/fx-reply put-res "subnet_id")))
-    (is (pos? (hub-common/fx-reply put-res "size_bytes")))
-    (is (some? rep-env))
-    (is (= :storage-replicate (:bitecho/type rep-env)))
+    (is (and (true? (hub-common/fx-reply put-res "ok"))
+             (= "cfg" (hub-common/fx-reply put-res "slot_id"))
+             (= "devnet.bitecho.org" (hub-common/fx-reply put-res "subnet_id"))
+             (pos? (hub-common/fx-reply put-res "size_bytes"))
+             (some? rep-env)
+             (= :storage-replicate (:bitecho/type rep-env))))
 
     ;; storage-list
     (let [list-res (hub-dispatch/handle-command st1 {"cmd" "storage-list" "subnet_id" "devnet.bitecho.org"} priv-a)
           slots (hub-common/fx-reply list-res "slots")]
-      (is (true? (hub-common/fx-reply list-res "ok")))
-      (is (= 1 (hub-common/fx-reply list-res "count")))
-      (is (= "cfg" (get (first slots) "slot_id")))
-      (is (= "devnet.bitecho.org" (get (first slots) "subnet_id")))
+      (is (and (true? (hub-common/fx-reply list-res "ok"))
+               (= 1 (hub-common/fx-reply list-res "count"))
+               (= "cfg" (get (first slots) "slot_id"))
+               (= "devnet.bitecho.org" (get (first slots) "subnet_id"))))
       (is (= (:pubkey-hex alice) (get (first slots) "authority"))))
 
     ;; Wire replication on Bob
@@ -3205,10 +3205,10 @@
           wire-res (rx-v2 st-bob rep-env priv-b)
           st-bob' (:state wire-res)
           events (hub-common/fx-stdout-events wire-res)]
-      (is (= 1 (count events)))
-      (is (= "storage-replicated" (get (first events) "event")))
-      (is (= "devnet.bitecho.org" (get (first events) "subnet_id")))
-      (is (some? (get-in st-bob' [:storage-blobs (hub-common/fx-reply put-res "cid")])))
+      (is (and (= 1 (count events))
+               (= "storage-replicated" (get (first events) "event"))
+               (= "devnet.bitecho.org" (get (first events) "subnet_id"))
+               (some? (get-in st-bob' [:storage-blobs (hub-common/fx-reply put-res "cid")]))))
 
       ;; Exact replay is idempotent no-op under R4 record/compare-record-order parity
       (let [dup-res (rx-v2 st-bob' rep-env priv-b)]
@@ -3237,20 +3237,20 @@
                                              priv-a)
         rep-env (first (hub-common/fx-envelopes pub-res))
         st1 (:state pub-res)]
-    (is (true? (hub-common/fx-reply pub-res "ok")))
-    (is (= "compute/gpu-access" (hub-common/fx-reply pub-res "capability_type")))
-    (is (some? rep-env))
-    (is (= :capability-replicate (:bitecho/type rep-env)))
+    (is (and (true? (hub-common/fx-reply pub-res "ok"))
+             (= "compute/gpu-access" (hub-common/fx-reply pub-res "capability_type"))
+             (some? rep-env)
+             (= :capability-replicate (:bitecho/type rep-env))))
 
     ;; capability-resolve by ID and authority
     (let [res-cap (hub-dispatch/handle-command st1 {"cmd" "capability-resolve"
                                                     "capability_id" "cap-gpu"
                                                     "authority" (:pubkey-hex alice)}
                                                priv-a)]
-      (is (true? (hub-common/fx-reply res-cap "ok")))
-      (is (= "cap-gpu" (get-in (hub-common/fx-reply res-cap) ["descriptor" "capability_id"])))
-      (is (= "compute/gpu-access" (get-in (hub-common/fx-reply res-cap) ["descriptor" "capability_type"])))
-      (is (= 100 (get-in (hub-common/fx-reply res-cap) ["descriptor" "price_echo"])))
+      (is (and (true? (hub-common/fx-reply res-cap "ok"))
+               (= "cap-gpu" (get-in (hub-common/fx-reply res-cap) ["descriptor" "capability_id"]))
+               (= "compute/gpu-access" (get-in (hub-common/fx-reply res-cap) ["descriptor" "capability_type"]))
+               (= 100 (get-in (hub-common/fx-reply res-cap) ["descriptor" "price_echo"]))))
       (is (= {:gpu "A100"} (get-in (hub-common/fx-reply res-cap) ["descriptor" "metadata"]))))
 
     ;; capability-list
@@ -3288,11 +3288,11 @@
                                                       "metadata" {:custom-meta "arbitrary-val"}}
                                                  priv))
         sanitized (browser/sanitize-state-for-persistence st2)]
-    (is (some? sanitized))
-    (is (seq (core-record/state-all-pointers sanitized)))
-    (is (seq (:storage-blobs sanitized)))
-    (is (pos? (core-record/state-min-seq sanitized (:subnet-id st2) (str "storage/" (:pubkey-hex alice) "/s1"))))
-    (is (seq (core-record/state-all-capabilities sanitized)))
+    (is (and (some? sanitized)
+             (seq (core-record/state-all-pointers sanitized))
+             (seq (:storage-blobs sanitized))
+             (pos? (core-record/state-min-seq sanitized (:subnet-id st2) (str "storage/" (:pubkey-hex alice) "/s1")))
+             (seq (core-record/state-all-capabilities sanitized))))
     (is (seq (:capability-blobs sanitized)))))
 
 (deftest test-b-gap-aliases-and-sandbox-bindings
@@ -3317,10 +3317,10 @@
                                                        "payer" (:pubkey-hex alice)}
                                                   priv-a)
             resp (hub-common/fx-reply eval-res)]
-        (is (true? (get resp "ok")))
-        (is (true? (get resp "valid")))
-        (is (= 1 (count (get resp "conditions"))))
-        (is (= "release" (get-in resp ["conditions" 0 "type"])))
+        (is (and (true? (get resp "ok"))
+                 (true? (get resp "valid"))
+                 (= 1 (count (get resp "conditions")))
+                 (= "release" (get-in resp ["conditions" 0 "type"]))))
         (is (= 500 (get-in resp ["conditions" 0 "amount"])))))
 
     (testing ":assert-epoch-lte fails with :epoch-after-max when current epoch exceeds max"
@@ -3361,18 +3361,18 @@
                                                  priv-a)
             put-resp (hub-common/fx-reply put-res)
             st1 (:state put-res)]
-        (is (true? (get put-resp "ok")))
-        (is (= "config" (get put-resp "slot")))
-        (is (= "config" (get put-resp "slot_id")))
+        (is (and (true? (get put-resp "ok"))
+                 (= "config" (get put-resp "slot"))
+                 (= "config" (get put-resp "slot_id"))))
 
         ;; storage-get with slot-id
         (let [get-res (hub-dispatch/handle-command st1 {"cmd" "storage-get"
                                                         "slot_id" "config"}
                                                    priv-a)
               get-resp (hub-common/fx-reply get-res)]
-          (is (true? (get get-resp "ok")))
-          (is (= "config" (get get-resp "slot")))
-          (is (= "config" (get get-resp "slot_id")))
+          (is (and (true? (get get-resp "ok"))
+                   (= "config" (get get-resp "slot"))
+                   (= "config" (get get-resp "slot_id"))))
           (is (= {:v 42} (get get-resp "data"))))
 
         ;; lock-intent with --timeout-epoch and --intent-id
@@ -3385,11 +3385,11 @@
                                                          "puzzle_source" src}
                                                     priv-a)
               lock-resp (hub-common/fx-reply lock-res)]
-          (is (true? (get lock-resp "ok")))
-          (is (= "intent-test-1" (get lock-resp "escrow_id")))
-          (is (= "intent-test-1" (get lock-resp "intent_id")))
-          (is (= 25 (get lock-resp "expires_epoch")))
-          (is (= 25 (get lock-resp "timeout_epoch")))
+          (is (and (true? (get lock-resp "ok"))
+                   (= "intent-test-1" (get lock-resp "escrow_id"))
+                   (= "intent-test-1" (get lock-resp "intent_id"))
+                   (= 25 (get lock-resp "expires_epoch"))
+                   (= 25 (get lock-resp "timeout_epoch"))))
 
           ;; release-intent with intent_id
           (let [rel-res (hub-dispatch/handle-command (:state lock-res)
@@ -3511,9 +3511,9 @@
                      priv-e)
             st-e1 (:state sub-res)
             sub-env (first (hub-common/fx-envelopes sub-res))]
-        (is (= {"ok" true "bip_id" "BIP-001" "subnet_id" "bitecho-dev"} (select-keys (hub-common/fx-reply sub-res) ["ok" "bip_id" "subnet_id"])))
-        (is (= 19900 (get-in st-e1 [:account :spendable])))
-        (is (some? sub-env))
+        (is (and (= {"ok" true "bip_id" "BIP-001" "subnet_id" "bitecho-dev"} (select-keys (hub-common/fx-reply sub-res) ["ok" "bip_id" "subnet_id"]))
+                 (= 19900 (get-in st-e1 [:account :spendable]))
+                 (some? sub-env)))
         ;; Replicate BIP-001 to Gauss and Noether
         (let [st-g1 (:state (rx-v2 st-g0 sub-env priv-g))
               st-n1 (:state (rx-v2 st-n0 sub-env priv-n))
@@ -3550,9 +3550,9 @@
                              {"cmd" "bip-object" "bip_id" "NAF-BIP-99" "subnet_id" "new-alexandria"
                               "circle" "mesh-validators" "counterexample_edn" "{:type :vopr-seed :seed 999 :failing-invariant :INV-NAF-1}" "burn" 50})
               naf-status (e-cmd (:state obj-res) {"cmd" "bip-status" "bip_id" "NAF-BIP-99" "subnet_id" "new-alexandria"})]
-          (is (true? (hub-common/fx-reply obj-res "ok")))
-          (is (= "paramount-objection" (hub-common/fx-reply obj-res "recorded_stance")))
-          (is (= "blocked-by-paramount-objection" (hub-common/fx-reply naf-status "status")))
+          (is (and (true? (hub-common/fx-reply obj-res "ok"))
+                   (= "paramount-objection" (hub-common/fx-reply obj-res "recorded_stance"))
+                   (= "blocked-by-paramount-objection" (hub-common/fx-reply naf-status "status"))))
           (is (= 1 (count (hub-common/fx-reply naf-status "regression_vectors")))))))
 
     (testing "2. bounty-create publishes marketplace capability bounty/<id> and bounty-settle enforces 3-party split & wire replication"
@@ -3566,9 +3566,9 @@
         (is (= 9900 (get-in st-e1 [:account :spendable])))
         (let [clist (e-cmd st-e1 {"cmd" "capability-list" "subnet_id" "bitecho-dev"})
               cres (e-cmd st-e1 {"cmd" "capability-resolve" "subnet_id" "bitecho-dev" "path" "bounty/bounty-bip001"})]
-          (is (= 1 (hub-common/fx-reply clist "count")))
-          (is (= "governance/bounty" (get-in (hub-common/fx-reply clist) ["capabilities" 0 "capability_type"])))
-          (is (true? (hub-common/fx-reply cres "ok")))
+          (is (and (= 1 (hub-common/fx-reply clist "count"))
+                   (= "governance/bounty" (get-in (hub-common/fx-reply clist) ["capabilities" 0 "capability_type"]))
+                   (true? (hub-common/fx-reply cres "ok"))))
           (is (= 10000 (get-in (hub-common/fx-reply cres) ["descriptor" "price_echo"]))))
 
         ;; Replicate bounty-create envelopes to Gauss (builder) and Noether (auditor)

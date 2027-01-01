@@ -70,7 +70,7 @@
 
       :else
       (let [ev (if (map? (:event decoded)) (:event decoded) decoded)]
-        (when (and (map? ev) (= :p2p-link-bind (or (:type ev) (:bitecho/type ev))))
+        (when (and (map? ev) (= :p2p-link-bind (schema/kget ev :type :bitecho/type)))
           {:v2? false :valid-v2? false :error :env2-v1-wire-retired :event ev})))))
 
 (defn maybe-upgrade-command-envelopes
@@ -94,7 +94,7 @@
         (proj
          (reduce (fn [[st net-envs] env]
                    (let [raw-bind? (and (map? env)
-                                        (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
+                                        (= :p2p-link-bind (schema/kget env :type :bitecho/type))
                                         (string? (:sender env)))]
                      (cond
                        (and (map? env) (= 2 (:v env)) (map? (:proof env)))
@@ -268,8 +268,6 @@
 ;; Discover, Reoffer Backoff & Silence Alerts
 ;; -----------------------------------------------------------------------------
 
-(defn- cmd-get [m & ks] (some #(get m %) ks))
-
 (defn- plain-res
   ([st resp] (hub-common/fx-res st {:reply resp}))
   ([st resp fx] (hub-common/fx-res st {:reply resp :extra fx})))
@@ -299,15 +297,15 @@
     (when-let [sess (if (map? sess-or-sid) sess-or-sid (get-in state [:sessions sess-or-sid]))]
       (let [{:keys [p2p p2p-meta]} sess
             role (or (:role p2p-meta) (:role p2p) (:role sess))
-            my-pk (str/lower-case (str (or (:pubkey state) "")))
-            peer-pk (str/lower-case (str (or (:peer sess) "")))
+            my-pk (str/lower-case (str (:pubkey state)))
+            peer-pk (str/lower-case (str (:peer sess)))
             single-owner? (case role :initiator true :responder false (and (seq my-pk) (seq peer-pk) (neg? (compare my-pk peer-pk))))
             attempts (long (or (:reoffer-attempts sess) (:reconnect-attempts p2p-meta) 0))]
         (when (and single-owner? (not (or (:p2p-reoffer-exhausted sess) (:p2p-reoffer-exhausted p2p-meta))) (< attempts 3))
           (if-not (or (contains? sess :p2p) (contains? sess :p2p-meta))
             true
             (let [mode (or (:mode p2p-meta) (:mode p2p))]
-              (and (contains? #{"open" :open} (or (:state sess) (:phase sess)))
+              (and (contains? #{"open" :open} (schema/kget sess :state :phase))
                    (true? (:reconnect-needed? p2p-meta))
                    (not (contains? #{:shuttle "shuttle"} mode))
                    (or (contains? #{:autonomous "autonomous"} mode) (true? daemon-autonomous?) (true? (:autonomous? state)))
@@ -321,7 +319,7 @@
    with exponential backoff, and latching :p2p-reoffer-exhausted after 3 attempts."
   ([state sess-or-sid] (record-reoffer-attempt state sess-or-sid (:epoch state 0)))
   ([state sess-or-sid now-ms]
-   (let [sid (if (map? sess-or-sid) (or (:session-id sess-or-sid) (:session_id sess-or-sid)) sess-or-sid)
+   (let [sid (if (map? sess-or-sid) (schema/kget sess-or-sid :session-id :session_id) sess-or-sid)
          sess (if (map? sess-or-sid) (merge (get-in state [:sessions sid]) sess-or-sid) (get-in state [:sessions sid]))
          attempts (long (or (:reoffer-attempts sess) (get-in sess [:p2p-meta :reconnect-attempts]) 0))
          new-attempts (inc attempts)
@@ -350,8 +348,8 @@
    (let [now (schema/long0 now-ms)]
      (reduce-kv
       (fn [st sid sess]
-        (if (and (contains? #{"open" :open} (or (:state sess) (:phase sess)))
-                 (> (- now (long (or (:last-peer-activity-ms sess) now))) 3600000)
+        (if (and (contains? #{"open" :open} (schema/kget sess :state :phase))
+                 (> (- now (schema/long0 (:last-peer-activity-ms sess) now)) 3600000)
                  (not (true? (:peer-silence-alerted? sess))))
           (-> st
               (assoc-in [:sessions sid :peer-silence-alerted?] true)
@@ -507,9 +505,9 @@
                       (if root-in?
                         (assoc r :state (kernel/with-light-state orig-root clean-st))
                         (assoc r :state clean-st))))
-         nested-args (cmd-get cmd-map "args" :args)
+         nested-args (schema/kget cmd-map "args" :args)
          raw-effective (if (map? nested-args) (merge nested-args (dissoc cmd-map "args" :args)) cmd-map)
-         raw-cmd (cmd-get raw-effective "cmd" :cmd)]
+         raw-cmd (schema/kget raw-effective "cmd" :cmd)]
      (wrap-out
       (if (or (cli/help-requested? cmd-map) (cli/help-requested? raw-effective))
         (plain-res state (assoc (cli/public-help-payload (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd))
@@ -529,27 +527,27 @@
                              :canonical-verb (or (get effective-map "canonical_cmd")
                                                  (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
               state (if legacy-verb (hub-common/bump-diag state :legacy-verb-used) state)
-              cmd-name (cmd-get effective-map "cmd" :cmd)
-              raw-min-balance (cmd-get effective-map "min_balance" "min-balance" :min-balance :min_balance)
+              cmd-name (schema/kget effective-map "cmd" :cmd)
+              raw-min-balance (schema/kget effective-map "min_balance" "min-balance" :min-balance :min_balance)
               min-balance (when (some? raw-min-balance) (hub-common/parse-long-safe raw-min-balance nil))
               offer-action (when (= cmd-name "offer")
-                             (when-let [raw-act (cmd-get effective-map "action" :action)]
-                               (str/lower-case (str/trim (str raw-act)))))
+                             (when-let [raw-act (schema/kget effective-map "action" :action)]
+                               (schema/lower-trim (str raw-act))))
               burn-bearing? (and (contains? #{"send" "broadcast" "offer" "rendezvous-offer" "transfer"} cmd-name)
                                  (not (and (= cmd-name "offer")
                                            (some? offer-action)
                                            (not (contains? #{"" "offer" "create"} offer-action)))))
-              sub-id-raw (or (cmd-get effective-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state))
+              sub-id-raw (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state))
               sub-id-str (when sub-id-raw (str sub-id-raw))
               spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
-              burn-arg (cmd-get effective-map "burn" :burn)
+              burn-arg (schema/kget effective-map "burn" :burn)
               required-burn (long (cond
                                     (= cmd-name "transfer") (or (hub-common/parse-long-safe burn-arg nil) 500)
                                     (= cmd-name "broadcast") (or (hub-common/parse-long-safe burn-arg nil)
                                                                  (hub-msg/effective-broadcast-burn-floor state (or sub-id-str "global") false))
-                                    :else (or (hub-common/parse-long-safe (or burn-arg (cmd-get effective-map "price" :price)) nil)
+                                    :else (or (hub-common/parse-long-safe (or burn-arg (schema/kget effective-map "price" :price)) nil)
                                               (hub-common/effective-signaling-burn-floor state))))
-              eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
+              eff-now (long (or (hub-common/parse-long-safe (schema/kget effective-map "now_ms" :now-ms) nil)
                                 (:now-ms opts)
                                 (:now-ms state)
                                 (hub-common/state-default-now-ms state)))]
@@ -563,7 +561,7 @@
             (let [locked? (and (or (nil? crypto-mode) (true? (:keystore-locked? opts)))
                                (not (true? (:defer-crypto? opts))))
                   res (if (and locked? (contains? signing-command-verbs cmd-name))
-                        (hub-common/fx-res (hub-econ/keystore-locked-result state cmd-name))
+                        (hub-common/fx-res (hub-common/keystore-locked-result state cmd-name))
                         (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
                                                            (or orig-root (:kernel opts))
                                                            (:genesis-anchor-cid state)

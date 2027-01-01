@@ -256,7 +256,7 @@
   "BIP-061 Wave 4C: Executes a single `:fx/cas` effect through `browser-shell`
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [browser-shell cas-fx]
-  (execute-browser-effect! (:state-atom browser-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
+  (execute-browser-effect! (:state-atom browser-shell) (assoc cas-fx :fx/type :fx/cas) (constantly nil)))
 
 (defn sent-stream-frames
   "Returns the bounded vector of outbound `:fx/stream` effects emitted through `BrowserShell`."

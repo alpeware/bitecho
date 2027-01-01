@@ -11,11 +11,11 @@
 
 (deftest test-valid-deliverable-hash
   (testing "valid-deliverable-hash? validates 64-char hex strings"
-    (is (escrow/valid-deliverable-hash? (basalt/bytes->hex (crypto/sha256 (.getBytes "deliverable-1" StandardCharsets/UTF_8)))))
-    (is (escrow/valid-deliverable-hash? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
-    (is (not (escrow/valid-deliverable-hash? "too-short")))
-    (is (not (escrow/valid-deliverable-hash? nil)))
-    (is (not (escrow/valid-deliverable-hash? 12345)))
+    (is (and (escrow/valid-deliverable-hash? (basalt/bytes->hex (crypto/sha256 (.getBytes "deliverable-1" StandardCharsets/UTF_8))))
+             (escrow/valid-deliverable-hash? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+             (not (escrow/valid-deliverable-hash? "too-short"))
+             (not (escrow/valid-deliverable-hash? nil))
+             (not (escrow/valid-deliverable-hash? 12345))))
     (is (not (escrow/valid-deliverable-hash? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefxx")))))
 
 (deftest test-compute-escrow-id-deterministic
@@ -46,9 +46,9 @@
   (testing "verify-deliverable-preimage validates correct preimages and rejects corrupted ones"
     (let [secret "verified-secret-output-preimage"
           d-hash (basalt/bytes->hex (crypto/sha256 (.getBytes secret StandardCharsets/UTF_8)))]
-      (is (escrow/verify-deliverable-preimage secret d-hash))
-      (is (not (escrow/verify-deliverable-preimage "wrong-secret" d-hash)))
-      (is (not (escrow/verify-deliverable-preimage "" d-hash)))
+      (is (and (escrow/verify-deliverable-preimage secret d-hash)
+               (not (escrow/verify-deliverable-preimage "wrong-secret" d-hash))
+               (not (escrow/verify-deliverable-preimage "" d-hash))))
       (is (not (escrow/verify-deliverable-preimage nil d-hash))))))
 
 (deftest test-escrow-release-signature

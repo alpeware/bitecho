@@ -178,10 +178,10 @@
           good-msg (assoc bad-msg :signature sig-hex)
           rh-good (strip-volatile-event-ts (hub-wire/handle-wire-payload st0 good-msg nil))
           rc-good (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st0 good-msg nil))]
-      (is (= rh-bad rc-bad))
-      (is (= 1 (get-in rh-bad [:state :diagnostics :governance-replication-rejected])))
-      (is (= rh-good rc-good))
-      (is (= "governance-replicated" (get (first (hub-common/fx-stdout-events rh-good)) "event")))
+      (is (and (= rh-bad rc-bad)
+               (= 1 (get-in rh-bad [:state :diagnostics :governance-replication-rejected]))
+               (= rh-good rc-good)
+               (= "governance-replicated" (get (first (hub-common/fx-stdout-events rh-good)) "event"))))
       (is (= "BIP-999" (get-in rh-good [:state :governance :bips "BIP-999" :bip-id])))))
 
   (testing "chain-state snapshot buffers 1 validator and applies on BFT quorum identically"

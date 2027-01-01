@@ -23,27 +23,27 @@
 
 (deftest storage-rpc-payment-or-enforce-error-classification-test
   (testing "classifies HTTP 400/402/403/409/413/422 and enforcement/semantic errors as fail-closed"
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 400 :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 402 :error :http-rpc-non-2xx})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 403 :error :http-rpc-non-2xx :rpc-error :forbidden})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 409 :error :http-rpc-non-2xx :rpc-error :pointer-seq-stale})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 413 :error :http-rpc-non-2xx :rpc-error :payload-too-large})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 422 :error :http-rpc-non-2xx :rpc-res {:ok? false :error :bad-request}})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :payment-required})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :storage-rpc-enforcement-required})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :spend-dac-denied})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :voucher-required})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :insufficient-burn})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :unauthorized-pointer-path})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :pointer-seq-stale})))
+    (is (and (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 400 :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 402 :error :http-rpc-non-2xx}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 403 :error :http-rpc-non-2xx :rpc-error :forbidden}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 409 :error :http-rpc-non-2xx :rpc-error :pointer-seq-stale}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 413 :error :http-rpc-non-2xx :rpc-error :payload-too-large}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 422 :error :http-rpc-non-2xx :rpc-res {:ok? false :error :bad-request}}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :payment-required}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :storage-rpc-enforcement-required}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :spend-dac-denied}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :voucher-required}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :insufficient-burn}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :unauthorized-pointer-path}))
+             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :pointer-seq-stale}))))
     (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))))
   (testing "does not misclassify transport, 404/405, or 5xx errors as semantic/payment refusals"
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 404 :error :http-rpc-non-2xx})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 405 :error :http-rpc-non-2xx})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 500 :error :http-rpc-non-2xx})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 503 :error :http-rpc-non-2xx})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-transport-error})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :chunk-length-exceeds-mtu})))
+    (is (and (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 404 :error :http-rpc-non-2xx}))
+             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 405 :error :http-rpc-non-2xx}))
+             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 500 :error :http-rpc-non-2xx}))
+             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 503 :error :http-rpc-non-2xx}))
+             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-transport-error}))
+             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :chunk-length-exceeds-mtu}))))
     (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? true})))))
 
 (defspec ^{:doc "BUG-STORAGE-RPC-400-MASKED-AS-402: non-2xx HTTP responses preserve structured rpc-error (JSON + Fressian)"}
@@ -90,9 +90,9 @@
               {:status 400 :body-map {"error" "unauthorized-pointer-path" "detail" long-detail}})
           d2 (ln-shared/decode-http-rpc-response
               {:status 400 :body-map {"error" 12345 "detail" {:nested "map"}}})]
-      (is (string? (:detail d1)))
-      (is (<= (count (:detail d1)) 256))
-      (is (nil? (:rpc-error d2)))
+      (is (and (string? (:detail d1))
+               (<= (count (:detail d1)) 256)
+               (nil? (:rpc-error d2))))
       (is (nil? (:detail d2))))
     (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
                   :cljs (js/Uint8Array. (clj->js (vec (range 32)))))
@@ -140,9 +140,9 @@
        {:send-http-rpc! (fn [_url _wire _req on-done]
                           (on-done (ln-shared/decode-http-rpc-response {:status 402 :body-map {"error" "payment-required"}})))}
        #(reset! captured %))
-      (is (false? (:ok? @captured)))
-      (is (= 402 (:status @captured)))
-      (is (= :http-rpc-non-2xx (:error @captured)))
+      (is (and (false? (:ok? @captured))
+               (= 402 (:status @captured))
+               (= :http-rpc-non-2xx (:error @captured))))
       (is (= :payment-required (:rpc-error @captured)))))
   (testing "HTTP 400 unauthorized-pointer-path survives unwrap-res and classifies as fail-closed (no legacy 402 fallback)"
     (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
@@ -168,10 +168,10 @@
                                     {:status 400
                                      :body-map {"ok" false "error" "unauthorized-pointer-path"}})))}
        #(reset! captured %))
-      (is (false? (:ok? @captured)))
-      (is (= 400 (:status @captured)))
-      (is (= :http-rpc-non-2xx (:error @captured)))
-      (is (= :unauthorized-pointer-path (:rpc-error @captured)))
+      (is (and (false? (:ok? @captured))
+               (= 400 (:status @captured))
+               (= :http-rpc-non-2xx (:error @captured))
+               (= :unauthorized-pointer-path (:rpc-error @captured))))
       (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? @captured))))))
 
 #?(:clj
@@ -198,12 +198,12 @@
                                            {:ok? true :transport :http})
                      :http-post-blob-fn (fn [_] (swap! legacy-blob inc) {:ok? true :status 200})
                      :http-post-pointer-fn (fn [_] (swap! legacy-ptr inc) {:ok? true :status 200})})]
-           (is (true? (:ok? res)))
-           (is (= 1 (count @rpc-calls)))
-           (is (= :http (:transport res)))
-           (is (= 0 @legacy-blob))
-           (is (= 0 @legacy-ptr))
-           (is (= 8 (:seq res)))
+           (is (and (true? (:ok? res))
+                    (= 1 (count @rpc-calls))
+                    (= :http (:transport res))
+                    (= 0 @legacy-blob)
+                    (= 0 @legacy-ptr)
+                    (= 8 (:seq res))))
            (is (= 8 (get-in res [:state :backup-seq])))))
 
        (testing "fails closed on Storage-RPC 402 with exact status parity and zero legacy fallback"
@@ -223,14 +223,14 @@
                                             :error :storage-rpc-enforcement-required})
                      :http-post-blob-fn (fn [_] (swap! legacy-blob inc) {:ok? true :status 200})
                      :http-post-pointer-fn (fn [_] (swap! legacy-ptr inc) {:ok? true :status 200})})]
-           (is (false? (:ok? res)))
-           (is (= :storage-publish-failed (:error res)))
-           (is (= 402 (:status res)))
-           (is (= :storage-rpc-enforcement-required (:rpc-error res)))
-           (is (= :blob-put-chunk (:stage res)))
-           (is (= 0 @legacy-blob))
-           (is (= 0 @legacy-ptr))
-           (is (= 7 (get-in res [:state :backup-seq])))
+           (is (and (false? (:ok? res))
+                    (= :storage-publish-failed (:error res))
+                    (= 402 (:status res))
+                    (= :storage-rpc-enforcement-required (:rpc-error res))
+                    (= :blob-put-chunk (:stage res))
+                    (= 0 @legacy-blob)
+                    (= 0 @legacy-ptr)
+                    (= 7 (get-in res [:state :backup-seq]))))
            (is (= 1 (get-in res [:state :diagnostics :backup-publish-failed])))))
 
        (testing "fails closed on Storage-RPC 400 unauthorized-pointer-path with zero legacy fallback"
@@ -251,13 +251,13 @@
                                             :rpc-error :unauthorized-pointer-path})
                      :http-post-blob-fn (fn [_] (swap! legacy-blob inc) {:ok? true :status 200})
                      :http-post-pointer-fn (fn [_] (swap! legacy-ptr inc) {:ok? true :status 200})})]
-           (is (false? (:ok? res)))
-           (is (= :storage-publish-failed (:error res)))
-           (is (= 400 (:status res)))
-           (is (= :unauthorized-pointer-path (:rpc-error res)))
-           (is (= :pointer-put (:stage res)))
-           (is (= 0 @legacy-blob))
-           (is (= 0 @legacy-ptr))
+           (is (and (false? (:ok? res))
+                    (= :storage-publish-failed (:error res))
+                    (= 400 (:status res))
+                    (= :unauthorized-pointer-path (:rpc-error res))
+                    (= :pointer-put (:stage res))
+                    (= 0 @legacy-blob)
+                    (= 0 @legacy-ptr)))
            (is (= 7 (get-in res [:state :backup-seq])))))
 
        (testing "falls back to legacy HTTP blob+pointer when Storage-RPC fails with transport error"
@@ -276,9 +276,9 @@
                                             :error :http-rpc-transport-error})
                      :http-post-blob-fn (fn [_] (swap! legacy-blob inc) {:ok? true :status 200})
                      :http-post-pointer-fn (fn [_] (swap! legacy-ptr inc) {:ok? true :status 200})})]
-           (is (true? (:ok? res)))
-           (is (= 1 @legacy-blob))
-           (is (= 1 @legacy-ptr))
+           (is (and (true? (:ok? res))
+                    (= 1 @legacy-blob)
+                    (= 1 @legacy-ptr)))
            (is (= 8 (get-in res [:state :backup-seq]))))))))
 
 #?(:clj
@@ -319,11 +319,11 @@
                      (shell-light/replicate-published-pointer!
                       st-atom "capability-publish" pub-res "https://ns1.bitecho.org"))]
            (is (= 1 (count @rpc-calls)) "must invoke storage-rpc-put-artifact! once")
-           (is (true? (:ok? res)))
-           (is (true? (:storage-rpc? res)))
-           (is (= :http (:transport res)))
-           (is (= 200 (:status res)))
-           (is (= :publish-pointer (:stage res)))
+           (is (and (true? (:ok? res))
+                    (true? (:storage-rpc? res))
+                    (= :http (:transport res))
+                    (= 200 (:status res))
+                    (= :publish-pointer (:stage res))))
            (is (nil? (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback])))))
 
        (testing "FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC: HTTP 402 enforcement error fails closed loudly without legacy HTTP fallback"
@@ -333,10 +333,10 @@
                                    (on-done {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))]
                      (shell-light/replicate-published-pointer!
                       st-atom "capability-publish" pub-res "https://ns1.bitecho.org"))]
-           (is (false? (:ok? res)))
-           (is (= 402 (:status res)))
-           (is (= "payment-required" (:error res)))
-           (is (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed])))
+           (is (and (false? (:ok? res))
+                    (= 402 (:status res))
+                    (= "payment-required" (:error res))
+                    (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed]))))
            (is (nil? (get-in @st-atom [:diagnostics :capability-publish-legacy-http-fallback]))))))))
 
 #?(:cljs
@@ -453,9 +453,9 @@
                    :timeout-ms 50
                    :send-http-rpc! (fn [& _] nil)
                    :state-atom st-nocreds}))]
-         (is (= 1 @rpc-calls))
-         (is (java.util.Arrays/equals payload ^bytes res-ok))
-         (is (nil? (get-in @st-ok [:diagnostics :repo-fetch-legacy-http-blob-fallback])))
+         (is (and (= 1 @rpc-calls)
+                  (java.util.Arrays/equals payload ^bytes res-ok)
+                  (nil? (get-in @st-ok [:diagnostics :repo-fetch-legacy-http-blob-fallback]))))
          (is (nil? res-402) "HTTP 402 must fail closed without raw HTTP fallback")
          (is (= 1 @rpc-402-calls) "Multi-relay loop must halt immediately on first HTTP 402")
          (is (= 1 (get-in @st-402 [:diagnostics :repo-fetch-storage-rpc-payment-required])))
@@ -493,16 +493,16 @@
                                       "--privkey-hex" "0000000000000000000000000000000000000000000000000000000000000000"
                                       "--voucher" "vdac-cli-1"
                                       "--spend-dac-id" "dac-cli-1"]))]
-         (is (false? (:ok? fetch-res)))
-         (is (= tip-cid (:cid @captured-req)))
-         (is (= "bitecho.org/dev" (:subnet @captured-req)))
-         (is (= "vdac-v1" (:voucher @captured-req)))
-         (is (= "dac-fetch-1" (:spend-dac-id @captured-req)))
-         (is (= pk (:pubkey-hex @captured-opts)))
-         (is (= 1 (get-in @st-atom [:diagnostics :repo-fetch-storage-rpc-payment-required])))
-         (is (= pk (:pubkey-hex @cli-captured)))
-         (is (= 32 (alength ^bytes (:privkey-bytes @cli-captured))))
-         (is (= "vdac-cli-1" (:voucher @cli-captured)))
+         (is (and (false? (:ok? fetch-res))
+                  (= tip-cid (:cid @captured-req))
+                  (= "bitecho.org/dev" (:subnet @captured-req))
+                  (= "vdac-v1" (:voucher @captured-req))
+                  (= "dac-fetch-1" (:spend-dac-id @captured-req))
+                  (= pk (:pubkey-hex @captured-opts))
+                  (= 1 (get-in @st-atom [:diagnostics :repo-fetch-storage-rpc-payment-required]))
+                  (= pk (:pubkey-hex @cli-captured))
+                  (= 32 (alength ^bytes (:privkey-bytes @cli-captured)))
+                  (= "vdac-cli-1" (:voucher @cli-captured))))
          (is (= "dac-cli-1" (:spend-dac-id @cli-captured)))))))
 
 #?(:cljs
@@ -566,10 +566,10 @@
                                     #js {:subnetId "bitecho.org/infra" :relayUrl "https://ns1.bitecho.org/relay/v1"})
                     (.then (fn [res-js]
                              (let [res (js->clj res-js)]
-                               (is (false? (get res "ok")))
-                               (is (= "backup-blob-fetch-failed" (get res "error")))
-                               (is (= 402 (get res "status")))
-                               (is (= "payment-required" (get res "rpc_error")))
+                               (is (and (false? (get res "ok"))
+                                        (= "backup-blob-fetch-failed" (get res "error"))
+                                        (= 402 (get res "status"))
+                                        (= "payment-required" (get res "rpc_error"))))
                                (is (= 1 @rpc-calls) "must invoke storage-rpc-get-blob! once")
                                (is (= 0 @raw-blob-calls) "must NOT fall back to raw HTTP /artifact/v1/blob on HTTP 402")
                                (is (= 1 (get-in @na [:light-state :diagnostics :backup-restore-failed]))))))

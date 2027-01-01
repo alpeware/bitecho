@@ -39,7 +39,7 @@
   "Default maximum concurrent in-flight swaps in bridge coordination state (`Axiom L2`, `Lumen L3`)."
   64)
 
-(defn- safe-add-ok?
+(defn- htlc-add-ok?
   [cur delta]
   (and (integer? cur) (integer? delta)
        (>= cur 0) (>= delta 0)
@@ -76,7 +76,7 @@
         :else
         {:ok? true :delta (- timelock-in timelock-out)}))))
 
-(defn- normalize-balance-map
+(defn- htlc-norm-balances
   "Normalizes `[principal asset]` keys to lowercase hex and merge-sums colliding case-variant
    entries (`Axiom seq 2661 L1`) so funds are never silently dropped by last-wins `into {}`."
   [m]
@@ -85,7 +85,7 @@
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (schema/long0 v)]
-       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
+       (assoc acc k (if (htlc-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
    {}
    (or m {})))
 
@@ -94,7 +94,7 @@
    with lowercase hex-normalized principal keys and merge-summed case collisions (`Axiom L1/L3`)."
   ([] (init-htlc-ledger {}))
   ([initial-balances]
-   {:balances (normalize-balance-map initial-balances)
+   {:balances (htlc-norm-balances initial-balances)
     :contracts {}
     :used-hashlocks #{}
     :used-hashlock-expiries {}}))
@@ -198,7 +198,7 @@
           (let [k [(schema/normalize-hex (get entry acct-k)) (schema/normalize-asset-id (:asset-id entry))]
                 cur-bal (long (get-in ledger [:balances k] 0))
                 amt (:amount entry)]
-            (if-not (safe-add-ok? cur-bal amt)
+            (if-not (htlc-add-ok? cur-bal amt)
               {:ok? false :error :htlc-balance-overflow :balance cur-bal :amount amt}
               {:ok? true :htlc-id htlc-id :amount amt
                :ledger (-> ledger
@@ -285,7 +285,7 @@
   [conn {:keys [type swap-id generation authorized?]}]
   (let [cur-gen (long (:generation conn))
         in-flight (get-in conn [:bridge :in-flight] {})
-        max-cap (long (or (:max-in-flight conn) default-max-in-flight-swaps))
+        max-cap (schema/long0 (:max-in-flight conn) default-max-in-flight-swaps)
         stale? (or (not (integer? generation)) (not= (long generation) cur-gen))
         diag #(bridge-diag conn %1 (or %2 {:swap-id swap-id}))]
     (case type
@@ -320,7 +320,7 @@
   (cond
     (schema/byte-buffer-like? pre) pre
     (and (string? pre) (re-matches #"[0-9a-fA-F]{64}" (str/trim pre)))
-    (fressian/hex->bytes (str/lower-case (str/trim pre)))
+    (fressian/hex->bytes (schema/lower-trim pre))
     :else nil))
 
 (defn- run-consensus-htlc

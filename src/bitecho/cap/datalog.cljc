@@ -210,7 +210,7 @@
                  prev-eff (schema/long0 (:last-effective acc))]
              (cond
                (not (:ok? res))
-               {:ok? false :error :chain-state-quorum-epoch-missing :detail (or (:error res) (:code res))}
+               {:ok? false :error :chain-state-quorum-epoch-missing :detail (schema/kget res :error :code)}
 
                (or (> ep-eff ep-qc) (< ep-eff prev-eff))
                {:ok? false
@@ -291,8 +291,8 @@
   (if-not (map? anchors)
     {:ok? false :error :trusted-root-manifest-unavailable}
     (let [sunset (or (:witness-sunset anchors) {:max-days 90 :max-epochs 100000})
-          max-days (long (or (:max-days sunset) 90))
-          max-epochs (long (or (:max-epochs sunset) 100000))]
+          max-days (schema/long0 (:max-days sunset) 90)
+          max-epochs (schema/long0 (:max-epochs sunset) 100000)]
       (cond
         (and (not (true? wave1b-descriptor-active?))
              (or (and (integer? elapsed-days-since-pin) (>= (long elapsed-days-since-pin) max-days))
@@ -327,7 +327,7 @@
             {:ok? true
              :pinned-witnesses (mapv :pubkey wc)
              :network-uri (or (:network-uri anchors) "devnet.bitecho.org")
-             :release-generation (long (or (:release-generation anchors) 1))}))))))
+             :release-generation (schema/long0 (:release-generation anchors) 1)}))))))
 
 (defn- tuple-matches-decoded-blob?
   [t decoded-blobs]
@@ -448,9 +448,8 @@
                                (chain-state-qc-signing-tuple net-uri subnet-id qc-epoch)
                                (chain-state-qc-signing-tuple net-uri qc-epoch))
                     req-qc (max 1 (long (Math/ceil (* (/ 2.0 3.0) (count val-comm)))))
-                    valid-qc (long (or (:verified-count (principal/verify-threshold val-comm qc-tuple (:signatures chain-state-qc) req-qc
-                                                                                    {:rotation-registry (:rotation-registry root-ctx)}))
-                                       0))]
+                    valid-qc (schema/long0 (:verified-count (principal/verify-threshold val-comm qc-tuple (:signatures chain-state-qc) req-qc
+                                                                                        {:rotation-registry (:rotation-registry root-ctx)})))]
                 (if (< valid-qc req-qc)
                   (mode-b-fail :chain-state-quorum-epoch-missing :mode-b-verify generation
                                {:valid-qc valid-qc :required-qc req-qc :network-uri net-uri})
@@ -472,7 +471,7 @@
                       ;; Verify every proof entry in :proofs
                       (let [pinned-witnesses (:pinned-witnesses anchors-res)
                             verified-wchain (when has-w1b-chain? (:chain wchain-res))
-                            interval-epochs (long (or (:witness-anchor-interval-epochs eff-limits) 64))
+                            interval-epochs (schema/long0 (:witness-anchor-interval-epochs eff-limits) 64)
                             max-stale (long (:max-checkpoint-staleness-epochs eff-limits))
                             max-future (long (:max-future-drift-epochs eff-limits))
                             floor-ep (schema/long0 (:pointer-floor floors))
@@ -509,13 +508,12 @@
                                                              (if (:ok? vres)
                                                                (assoc vres :buckets (:buckets cad))
                                                                vres))))
-                                                       (let [cnt (long (or (:verified-count (principal/verify-threshold
-                                                                                             pinned-witnesses
-                                                                                             (witness-signing-tuple subnet-id w-ep w-root)
-                                                                                             w-sigs
-                                                                                             2
-                                                                                             {:rotation-registry (:rotation-registry root-ctx)}))
-                                                                           0))]
+                                                       (let [cnt (schema/long0 (:verified-count (principal/verify-threshold
+                                                                                                 pinned-witnesses
+                                                                                                 (witness-signing-tuple subnet-id w-ep w-root)
+                                                                                                 w-sigs
+                                                                                                 2
+                                                                                                 {:rotation-registry (:rotation-registry root-ctx)})))]
                                                          (if (>= cnt 2)
                                                            {:ok? true :buckets (:buckets acc)}
                                                            {:ok? false :error :untrusted-witness-committee :valid-witness-sigs cnt}))))
@@ -543,7 +541,7 @@
                                                              (data/canonical-pointer-map (:pointer mp))))
                                        ptr-proof (:pointer/proof ptr)
                                        ptr-proof-ok? (and (map? ptr-proof)
-                                                          (some? (or (:proof/type ptr-proof) (:type ptr-proof))))
+                                                          (some? (schema/kget ptr-proof :proof/type :type)))
                                        skew-ms (when (and (integer? local-clock-ms) (integer? (:pointer/timestamp ptr)))
                                                  (abs (- (long local-clock-ms) (long (:pointer/timestamp ptr)))))]
                                    (cond
@@ -830,7 +828,7 @@
                     (update-in [:datalog :used-proof-bytes] #(max 0 (- (long %) (long (:proof-bytes s 0)))))
                     (update-in [:datalog :used-unsealed-bytes] #(max 0 (- (long %) (long (:unsealed-bytes s 0)))))
                     (cond-> (= :anon pkind)
-                      (update-in [:datalog :anon-active-slots] #(max 0 (dec (long (or % 0)))))))]
+                      (update-in [:datalog :anon-active-slots] #(max 0 (dec (schema/long0 %))))))]
       (if pkey
         (if (<= (long prev-cnt) 1)
           (update-in conn1 [:datalog :principal-counts] dissoc pkey)
@@ -877,12 +875,12 @@
             cd-until (when pkey (get pruned-cds pkey))
             cooldown-active? (and (some? cd-until) (< eff-now (long cd-until)))
             max-conc (long (:max-concurrent-sessions limits))
-            reserved-auth (long (min max-conc (long (or (:reserved-authenticated-sessions limits) 12))))
+            reserved-auth (long (min max-conc (schema/long0 (:reserved-authenticated-sessions limits) 12)))
             anon-budget (max 0 (- max-conc reserved-auth))
             p-cnt (if pkey (long (get-in conn [:datalog :principal-counts pkey] 0)) 0)
             p-limit (if (= :anon pkind)
-                      (long (or (:max-sessions-per-anon limits) 1))
-                      (long (or (:max-sessions-per-principal limits) 2)))]
+                      (schema/long0 (:max-sessions-per-anon limits) 1)
+                      (schema/long0 (:max-sessions-per-principal limits) 2))]
         (cond
           (or (not (schema/non-blank-string? session-id))
               (contains? (get-in conn [:datalog :in-flight]) session-id))
@@ -962,8 +960,8 @@
               wedged (keep (fn [[sid s]]
                              (when (and (= :reaping (:status s))
                                         (not (:wedged-reported? s))
-                                        (>= (- eff-now (long (or (:reap-started-ms s) eff-now))) max-reap))
-                               {:sid sid :elapsed-ms (- eff-now (long (or (:reap-started-ms s) eff-now)))}))
+                                        (>= (- eff-now (schema/long0 (:reap-started-ms s) eff-now)) max-reap))
+                               {:sid sid :elapsed-ms (- eff-now (schema/long0 (:reap-started-ms s) eff-now))}))
                            (get-in conn1 [:datalog :in-flight]))]
           (reduce
            (fn [[c fx] {:keys [sid elapsed-ms]}]
@@ -1149,7 +1147,7 @@
                      :defense-state def1
                      :effects (into def-effs fx-set)
                      :charged-ech 0})
-                  (let [max-eval-ms (long (or (get-in c-start [:limits :max-eval-ms]) 5000))
+                  (let [max-eval-ms (schema/long0 (get-in c-start [:limits :max-eval-ms]) 5000)
                         t0-ms (when (fn? now-ms-fn) (long (now-ms-fn)))
                         scan-out (loop [c cur0]
                                    (if (and t0-ms
@@ -1162,7 +1160,7 @@
                                        (and t0-ms
                                             (> (- (long (now-ms-fn)) t0-ms) max-eval-ms)))
                         fuel-used (schema/long0 (:fuel-used scan-out))
-                        scanned (long (or (:scanned scan-out) fuel-used))
+                        scanned (schema/long0 (:scanned scan-out) fuel-used)
                         cost (if (true? paid?)
                                (datalog-scan-ech-cost fuel-used ech-cost-opts)
                                0)]

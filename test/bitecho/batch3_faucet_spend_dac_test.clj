@@ -367,9 +367,9 @@
                                     "holder_pubkey" holder-pk
                                     "holder_pop_sig" pop-sig
                                     "invite_code" "test-invite"})]
-          (is (= 200 (:status ch-resp)))
-          (is (= 403 (:status resp)))
-          (is (false? (get-in resp [:body "ok"])))
+          (is (and (= 200 (:status ch-resp))
+                   (= 403 (:status resp))
+                   (false? (get-in resp [:body "ok"]))))
           (is (= "faucet-spend-dac-disabled" (get-in resp [:body "error"]))))
         (finally
           ((:stop! srv-disabled))))
@@ -398,13 +398,13 @@
                                       "cap" 25000
                                       "max_per_epoch_bps" 400
                                       "ttl_epochs" 50})]
-            (is (= 200 (:status resp)))
-            (is (true? (get-in resp [:body "ok"])))
-            (is (= holder-pk (get-in resp [:body "holder"])))
-            (is (= "v-http-faucet" (get-in resp [:body "vault_id"])))
-            (is (= 25000 (get-in resp [:body "cap"])))
-            (is (string? (get-in resp [:body "dac_id"])))
-            (is (map? (get-in resp [:body "vault_spend_dac_issue_payload"])))
+            (is (and (= 200 (:status resp))
+                     (true? (get-in resp [:body "ok"]))
+                     (= holder-pk (get-in resp [:body "holder"]))
+                     (= "v-http-faucet" (get-in resp [:body "vault_id"]))
+                     (= 25000 (get-in resp [:body "cap"]))
+                     (string? (get-in resp [:body "dac_id"]))
+                     (map? (get-in resp [:body "vault_spend_dac_issue_payload"]))))
             (is (nil? (get-in resp [:body "treasury_privkey"]))))
           (finally
             ((:stop! srv-enabled))))))))

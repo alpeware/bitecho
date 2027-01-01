@@ -57,8 +57,6 @@
   ([f] (ss-try f nil))
   ([f d] (try (f) (catch #?(:clj Exception :cljs :default) _ d))))
 
-(def ^:private inc0 (fnil inc 0))
-
 ;; =============================================================================
 ;; 2. Pure HTTP Header Scanner & Relay Replication Auth
 ;; =============================================================================
@@ -87,10 +85,10 @@
      `{:ok? false :error :unauthorized-replication}` — claimed but missing/invalid"
   [{:keys [replicated-header auth-header secret-bytes endpoint body-bytes
            compute-hmac-fn timing-safe-eq-fn fallback-verify-fn]}]
-  (let [rep-val (str/lower-case (str (or replicated-header "")))]
+  (let [rep-val (str/lower-case (str replicated-header))]
     (if (not= rep-val "true")
       {:ok? true :replicated? false}
-      (let [auth-str (str (or auth-header ""))
+      (let [auth-str (str auth-header)
             expected (when compute-hmac-fn
                        (compute-hmac-fn secret-bytes endpoint body-bytes))]
         (cond
@@ -142,7 +140,7 @@
                         (when (fressian/bytes? env-val) (:value (fressian/decode-wire-bounded env-val :large)))
                         (when (map? env-val) env-val))]
       (when (map? unwrapped)
-        (let [raw-type (or (:bitecho/type unwrapped) (:type unwrapped) (get unwrapped "type"))
+        (let [raw-type (schema/kget unwrapped :bitecho/type :type "type")
               mtype (when (some? raw-type) (keyword raw-type))]
           (when (contains? #{:sync-pointer :artifact-replicate :replicate-pointer} mtype)
             (let [ptr (core-infra/normalize-artifact-pointer (or (:pointer unwrapped) (get unwrapped "pointer") unwrapped))
@@ -439,7 +437,7 @@
     (reduce (fn [acc cid]
               (let [res (resolve-cid-fn rt cid now-ms)]
                 (if-let [bs (and (:ok? res) (get-in res [:blob :blob/bytes]))]
-                  (assoc acc (str/lower-case (str/trim (str cid))) bs)
+                  (assoc acc (schema/lower-trim (str cid)) bs)
                   acc)))
             {}
             all-cids)))
@@ -644,7 +642,7 @@
   "Builds the URL path for `/relay/v1/chain-state?pubkey=...&nonce=...&local_only=true`."
   [target-pubkey nonce encode-uri-fn]
   (str "/relay/v1/chain-state?pubkey=" (encode-uri-fn (str target-pubkey))
-       "&nonce=" (encode-uri-fn (str (or nonce ""))) "&local_only=true"))
+       "&nonce=" (encode-uri-fn (str nonce)) "&local_only=true"))
 
 (defn extract-first-verified-snapshot
   "Returns the first normalized verified chain-state snapshot from `raw-snaps`."
@@ -696,9 +694,9 @@
 (defn encode-peer-chain-state-query
   "Encodes a `:peer-chain-state-query` canonical Envelope v2 DTLS peer-mesh wire payload."
   ([target-pubkey nonce]
-   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
+   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str nonce)}))
   ([target-pubkey nonce net-uri]
-   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))} {:net-uri net-uri})))
+   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str nonce)} {:net-uri net-uri})))
 
 (defn send-peer-chain-state-queries!
   "Broadcasts encoded `:peer-chain-state-query` `payload` across `open-conns`, isolating per-peer send errors."
@@ -1185,7 +1183,7 @@
         [raw-net dir-path] (if (>= (count segs) 2)
                              [(first segs) (str/join "/" (rest segs))]
                              [(or default-net-uri "bitecho.org") (first segs)])]
-    {:net-uri (str/lower-case (str/trim (str raw-net)))
+    {:net-uri (schema/lower-trim (str raw-net))
      :dir-path dir-path}))
 
 (defn build-directory-signed-blob-and-pointer
@@ -1363,7 +1361,7 @@
       (and sha-req? (:ok? base-res))
       (let [cid (get-in base-res [:blob :blob/cid])
             ptr (:pointer base-res)
-            ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))
+            ptr-pk (schema/kget ptr :pointer/authority :pointer/authority-pubkey)
             body (str cid "  " base-file-name "\n")]
         {:action :serve-sha256 :cid cid :body body
          :headers (cond-> {"Content-Type" "text/plain; charset=utf-8"
@@ -1398,7 +1396,7 @@
 (defn rpc-pointer-get
   "Pure RPC `pointer/get` lookup against subnet instance `inst`."
   [req inst sid-default]
-  (let [subnet-id (or (:subnet-id req) (:subnet_id req))
+  (let [subnet-id (schema/kget req :subnet-id :subnet_id)
         path (:path req)
         sid (or subnet-id sid-default)]
     (if-let [ptr (core-infra/lookup-hosted-pointer inst sid path)]
@@ -1421,7 +1419,7 @@
 (defn rpc-capability-invoke
   "Pure RPC `capability/invoke` pointer lookup against subnet instance `inst`."
   [req inst sid-default]
-  (let [cap-id (or (:capability-id req) (:capability_id req))
+  (let [cap-id (schema/kget req :capability-id :capability_id)
         sid (or (:subnet-id req) (:subnet_id req) sid-default)]
     (if (or (nil? cap-id) (str/blank? (str cap-id)))
       {:ok? false :error :missing-capability-id}
@@ -1439,9 +1437,9 @@
                                       (integer? current-epoch) (assoc :current-epoch current-epoch))})
     :relay-poll {:ok? true :event (assoc p :type :relay-poll
                                          :subnet-id (schema/kget p :subnet-id :subnet_id)
-                                         :since-seq (long (or (schema/kget p :since-seq :since_seq) 0))
+                                         :since-seq (schema/long0 (schema/kget p :since-seq :since_seq))
                                          :now-ms now-ms)}
-    :relay-ack (let [up (long (or (schema/kget p :up-to-seq :up_to_seq :ack-seq :ack_seq) 0))
+    :relay-ack (let [up (schema/long0 (schema/kget p :up-to-seq :up_to_seq :ack-seq :ack_seq))
                      raw-ep (schema/kget-some p :poll-epoch :poll_epoch)]
                  {:ok? true :ack-seq up
                   :event (cond-> (assoc p :type :relay-ack :ack-seq up :up-to-seq up :now-ms now-ms)
@@ -1577,7 +1575,7 @@
 (defn parse-artifact-blob-payload
   "Parses `/artifact/v1/blob` POST body (JSON wrapper or raw bytes) via `core-infra/normalize-artifact-blob`."
   [{:keys [body-bytes content-type header-cid parse-json-fn empty-bytes]}]
-  (let [ct (str (or content-type ""))
+  (let [ct (str content-type)
         has-bytes? (and body-bytes (pos? (fressian/count-bytes body-bytes)))
         looks-json? (and has-bytes? (or (str/includes? (str/lower-case ct) "application/json")
                                         (= 0x7B (bit-and 0xff (aget #?(:clj ^bytes body-bytes :cljs body-bytes) 0)))))
@@ -1685,7 +1683,7 @@
         raw-ct (:blob/media-type blob)
         ptr (:pointer resolved)
         ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr) (:authority-pubkey ptr) (:authority ptr))
-        ptr-seq (or (:pointer/seq ptr) (:seq ptr))
+        ptr-seq (schema/kget ptr :pointer/seq :seq)
         ptr-sig (or (:pointer/sig ptr) (:pointer/signature ptr) (:signature ptr) (:sig ptr))
         path-ct (core-infra/content-type-for-file fallback-name)
         ct (cond (and (string? raw-ct) (not (str/blank? raw-ct)) (not (contains? core-infra/default-extension-media-types raw-ct))) raw-ct
@@ -1755,7 +1753,7 @@
 (defn parse-directory-post-payload
   "Parses `POST /directory/v1/*` Fressian or JSON body into `{:fressian? :pop-map :rotation-record}`."
   [{:keys [content-type body-bytes parse-json-fn]}]
-  (let [fressian? (str/includes? (str/lower-case (str (or content-type ""))) "fressian")
+  (let [fressian? (str/includes? (str/lower-case (str content-type)) "fressian")
         parsed (try (if fressian?
                       (:value (fressian/decode-wire-bounded body-bytes))
                       (parse-json-fn body-bytes))
@@ -1823,12 +1821,12 @@
        (pass base)
        (case (:type evt)
          :tx-v2
-         (pass (update base :env2-tx-count inc0))
+         (pass (update base :env2-tx-count schema/inc0))
 
          :rx-v2
          (let [pid (:peer-id evt)
                root (when (schema/non-blank-str? pid)
-                      (str/lower-case (str/trim pid)))
+                      (schema/lower-trim pid))
                caps (or (:env2-peer-caps base) {})
                caps' (cond
                        (nil? root) caps
@@ -1837,26 +1835,26 @@
                        (assoc (dissoc caps (first (keys caps))) root {:min-v 1 :max-v 2})
                        :else (assoc caps root {:min-v 1 :max-v 2}))]
            (pass (-> base
-                     (update :env2-rx-count inc0)
+                     (update :env2-rx-count schema/inc0)
                      (assoc :env2-peer-caps caps'))))
 
          :rx-v1
          (let [pid (:peer-id evt)
                ph (when (schema/non-blank-str? pid)
-                    (subs (crypto/sha256-hex (fressian/utf8->bytes (str/lower-case (str/trim pid)))) 0 16))
+                    (subs (crypto/sha256-hex (fressian/utf8->bytes (schema/lower-trim pid))) 0 16))
                diag (cond-> {:fx/type :fx/diagnose
                              :reason :env2-v1-wire-retired}
                       ph (assoc :peer-hash ph)
                       (keyword? (:event-type evt)) (assoc :event-type (:event-type evt)))
                next-m (-> base
-                          (update :env2-rejected-count inc0)
-                          (update :env2-v1-wire-retired-count inc0))]
+                          (update :env2-rejected-count schema/inc0)
+                          (update :env2-v1-wire-retired-count schema/inc0))]
            {:metrics next-m :downgrade-rejected? true :downgrade-diag diag})
 
          :rejected-v2
          (let [spec (classify-env2-wire-error (:error evt))]
-           (pass (cond-> (update base :env2-rejected-count inc0)
-                   spec (update spec inc0))))
+           (pass (cond-> (update base :env2-rejected-count schema/inc0)
+                   spec (update spec schema/inc0))))
 
          (pass base))))))
 
@@ -2001,7 +1999,7 @@
 (defn- normalize-peer-host
   [raw]
   (when (schema/non-blank-str? raw)
-    (-> (str/lower-case (str/trim raw))
+    (-> (schema/lower-trim raw)
         (str/replace #"^https?://" "")
         (str/split #"/" 2)
         first
@@ -2011,7 +2009,7 @@
 (defn- strip-ed25519-spki-prefix
   [pk]
   (when (schema/non-blank-str? pk)
-    (let [s (str/lower-case (str/trim pk))]
+    (let [s (schema/lower-trim pk)]
       (if (and (= 88 (count s)) (str/starts-with? s principal/ed25519-spki-prefix-hex))
         (subs s 24)
         s))))
@@ -2025,12 +2023,12 @@
     (if (schema/non-blank-str? direct)
       (str/trim direct)
       (when (map? entry)
-        (when-let [pk (or (:pubkey entry) (:pubkey-hex entry) (get entry "pubkey"))]
-          (let [pk-lc (str/lower-case (str/trim (str pk)))
+        (when-let [pk (schema/kget entry :pubkey :pubkey-hex "pubkey")]
+          (let [pk-lc (schema/lower-trim (str pk))
                 raw64 (strip-ed25519-spki-prefix pk-lc)]
             (some (fn [vm]
                     (when (map? vm)
-                      (when-let [ve (or (get vm pk-lc) (get vm raw64))]
+                      (when-let [ve (schema/kget vm pk-lc raw64)]
                         (let [pid (if (string? ve) ve (map-get ve "principal_id" :principal-id))]
                           (when (schema/non-blank-str? pid)
                             (str/trim pid))))))
@@ -2044,7 +2042,7 @@
    `select-outbound-wire-version` matches `:env2-peer-caps` learned via authenticated `:rx-v2`."
   [raw-peer-id cfg live-state env2-metrics]
   (when (schema/non-blank-str? raw-peer-id)
-    (let [raw-norm (str/lower-case (str/trim raw-peer-id))
+    (let [raw-norm (schema/lower-trim raw-peer-id)
           caps (or (:env2-peer-caps env2-metrics) {})]
       (if (contains? caps raw-norm)
         raw-norm
@@ -2061,7 +2059,7 @@
                              (some (fn [[k v]]
                                      (let [kn (cond
                                                 (keyword? k) (str/lower-case (name k))
-                                                (string? k) (str/lower-case (str/trim k))
+                                                (string? k) (schema/lower-trim k)
                                                 :else nil)
                                            vh (when (map? v)
                                                 (keep normalize-peer-host
@@ -2267,7 +2265,7 @@
   "Parses `/config/v1/stage` EDN or JSON request body into a pointer map, or `nil`."
   [raw-str parse-json-fn]
   (try
-    (let [trimmed (str/trim (str (or raw-str "")))]
+    (let [trimmed (str/trim (str raw-str))]
       (when-not (str/blank? trimmed)
         (if (str/starts-with? trimmed "{:")
           (fressian/read-edn-bounded trimmed)
@@ -2458,7 +2456,7 @@
 (defn extract-relay-send-envelope
   "Extracts `{:parsed-json :envelope :async-rpc?}` from a `/relay/v1/send` body."
   [{:keys [content-type body-bytes first-byte parse-json-fn]}]
-  (let [ct (str (or content-type ""))
+  (let [ct (str content-type)
         json-hint? (or (str/includes? (str/lower-case ct) "application/json")
                        (= 0x7B first-byte))
         parsed-json (when (and json-hint? parse-json-fn)
@@ -2856,7 +2854,7 @@
     (cond
       gossip-msg
       (let [sender-pk (or default-sender
-                          (when (map? env) (or (:from env) (:agent-pubkey env)))
+                          (when (map? env) (schema/kget env :from :agent-pubkey))
                           fallback-pk)]
         (dispatch-ev! {:type :receive-gossip :subnet-id sub-id :message gossip-msg
                        :sender sender-pk :rng (rng-fn)})
@@ -2916,7 +2914,7 @@
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
    (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (wall-ms)))
-         max-tomb (long (or (:max-tombstones opts) 64))
+         max-tomb (schema/long0 (:max-tombstones opts) 64)
          effects (kernel-exec/swap-transition!
                   conns-atom
                   (fn [conns]
@@ -2933,7 +2931,7 @@
   ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
-   (let [max-tomb (long (or (:max-tombstones opts) 64))
+   (let [max-tomb (schema/long0 (:max-tombstones opts) 64)
          effects (kernel-exec/swap-transition!
                   agent-conns
                   (fn [conns]
@@ -3287,7 +3285,7 @@
                                      (let [snap (:snapshot ev)]
                                        (when-let [waiter (and (map? snap) (get @w-atom [(:target-pubkey ev) (or (:nonce ev) "")]))]
                                          (let [snaps (if-let [add-fn (:add-snap! waiter)] (add-fn snap) (swap! (:snapshots-atom waiter) conj snap))]
-                                           (when (>= (count snaps) (long (or (:target-count waiter) 5)))
+                                           (when (>= (count snaps) (schema/long0 (:target-count waiter) 5))
                                              (when-let [done-fn (:done-fn waiter)] (done-fn))
                                              #?(:clj (when-let [p (:done-promise waiter)] (deliver p true)))))))))
 

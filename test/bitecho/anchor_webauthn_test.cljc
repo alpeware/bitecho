@@ -106,9 +106,9 @@
           addr-raw (bech32m/pubkey->bech32m raw-pub "ech")
           addr-spki-bytes (bech32m/pubkey->bech32m spki-pub "ech")
           addr-spki-hex (bech32m/pubkey->bech32m spki-hex "ech")]
-      (is (str/starts-with? addr-raw "ech1"))
-      (is (= addr-raw addr-spki-bytes))
-      (is (= addr-raw addr-spki-hex))
+      (is (and (str/starts-with? addr-raw "ech1")
+               (= addr-raw addr-spki-bytes)
+               (= addr-raw addr-spki-hex)))
       (let [dec (bech32m/bech32m->pubkey addr-raw)]
         (is (= "ech" (:hrp dec)))
         (is (= spki-hex (:spki-hex dec)))
@@ -147,13 +147,13 @@
 
   (testing "YubiKey 1049-byte packed attestationObject decodes and verifies all fields"
     (let [parsed (webauthn/parse-attestation-object yubikey-packed-attestation-fixture)]
-      (is (= "packed" (:fmt parsed)))
-      (is (= "2fc0579f-8113-47ea-b116-bb5a8db9202a" (:aaguid parsed)))
-      (is (= 48 (count (seq (:credential-id parsed)))))
+      (is (and (= "packed" (:fmt parsed))
+               (= "2fc0579f-8113-47ea-b116-bb5a8db9202a" (:aaguid parsed))
+               (= 48 (count (seq (:credential-id parsed))))))
       (let [flags (get-in parsed [:auth-data :flags])]
-        (is (true? (:up? flags)))
-        (is (true? (:uv? flags)))
-        (is (true? (:at? flags)))
+        (is (and (true? (:up? flags))
+                 (true? (:uv? flags))
+                 (true? (:at? flags))))
         (is (true? (:ed? flags))))
       (is (= 1 (get-in parsed [:auth-data :sign-count]))))))
 
@@ -171,10 +171,10 @@
     (let [eval-result (fido/evaluate-authenticator-strength {:aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
                                                              :up? true :uv? true})]
       ;; Standing Constraint 6 assertions:
-      (is (= "UNVERIFIED" (:verification-status eval-result)))
-      (is (= "UNVERIFIED" (:label eval-result)))
-      (is (str/includes? (:warning eval-result) "UNVERIFIED"))
-      (is (= :hardware-secure-element (:strength eval-result)))
+      (is (and (= "UNVERIFIED" (:verification-status eval-result))
+               (= "UNVERIFIED" (:label eval-result))
+               (str/includes? (:warning eval-result) "UNVERIFIED")
+               (= :hardware-secure-element (:strength eval-result))))
       (is (= :parked (:yubico-enrollment eval-result)))))
 
   (testing "Unverified MDS JWT parsing extracts payload and attaches UNVERIFIED label"
@@ -198,19 +198,19 @@
           assert-opts (webauthn/build-assertion-options {:seed-bytes seed})
           recovered (webauthn/recover-seed-from-assertion {:user-handle seed})
           recovered-prf (webauthn/recover-seed-from-assertion {:extensions {:prf {:results {:first seed}}}})]
-      (is (= "required" (get-in reg-opts [:authenticatorSelection :residentKey])))
-      (is (= #{-7 -8 -257} (set (map :alg (:pubKeyCredParams reg-opts)))))
-      (is (empty? (:allowCredentials assert-opts)))
-      (is (= "required" (:userVerification assert-opts)))
-      (is (some? recovered))
-      (is (= :user-handle (:recovery-source recovered)))
-      (is (= :prf (:recovery-source recovered-prf)))
-      (is (= (:public-hex recovered) (:public-hex recovered-prf)))
-      (is (= (:address recovered) (:address recovered-prf)))
-      (is (some? (:public-key recovered)))
-      (is (some? (:address recovered)))
-      (is (str/starts-with? (:address recovered) "ech1"))
-      (is (str/includes? (:trust-boundary recovered) "Trust boundary"))
+      (is (and (= "required" (get-in reg-opts [:authenticatorSelection :residentKey]))
+               (= #{-7 -8 -257} (set (map :alg (:pubKeyCredParams reg-opts))))
+               (empty? (:allowCredentials assert-opts))
+               (= "required" (:userVerification assert-opts))
+               (some? recovered)
+               (= :user-handle (:recovery-source recovered))
+               (= :prf (:recovery-source recovered-prf))
+               (= (:public-hex recovered) (:public-hex recovered-prf))
+               (= (:address recovered) (:address recovered-prf))
+               (some? (:public-key recovered))
+               (some? (:address recovered))
+               (str/starts-with? (:address recovered) "ech1")
+               (str/includes? (:trust-boundary recovered) "Trust boundary")))
       (is (str/includes? (:origin-scoping recovered) "scoped per WebAuthn RP ID")))))
 
 (deftest test-cold-certifies-hot-dac-and-backup-key
@@ -235,9 +235,9 @@
 
   (testing "Non-extractable WebCrypto key specification and warning"
     (let [spec (webauthn/generate-non-extractable-keypair-spec)]
-      (is (= :webcrypto-non-extractable (:key-mode spec)))
-      (is (false? (:extractable? spec)))
-      (is (false? (:backup-available? spec)))
+      (is (and (= :webcrypto-non-extractable (:key-mode spec))
+               (false? (:extractable? spec))
+               (false? (:backup-available? spec))))
       (is (str/includes? (:warning spec) "Non-extractable WebCrypto key"))))
 
   (testing "ArrayBuffer / ByteBuffer seed recovery succeeds identically to Uint8Array / byte[]"
@@ -263,14 +263,14 @@
       (is (= 2 (count (:pending-offers st3))))
       ;; Approve off-1
       (let [[st4 app-effects] (hub-fed/approve-offer st3 "off-1")]
-        (is (= 1 (count (:pending-offers st4))))
-        (is (= 1 (:offers-approved st4)))
-        (is (= :accept-offer (:kind (first app-effects))))
+        (is (and (= 1 (count (:pending-offers st4)))
+                 (= 1 (:offers-approved st4))
+                 (= :accept-offer (:kind (first app-effects)))))
         ;; Deny off-2
         (let [[st5 deny-effects] (hub-fed/deny-offer st4 "off-2" "price-too-low")]
-          (is (= 0 (count (:pending-offers st5))))
-          (is (= 1 (:offers-denied st5)))
-          (is (= "price-too-low" (:last-denied-reason st5)))
+          (is (and (= 0 (count (:pending-offers st5)))
+                   (= 1 (:offers-denied st5))
+                   (= "price-too-low" (:last-denied-reason st5))))
           (is (= :offer-denied-by-anchor (:reason (first deny-effects))))))))
 
   (testing "Supervised agent registration, activity tracking, and emergency DAC revocation"
@@ -287,23 +287,23 @@
                                                       :dac dac})
           st2 (hub-fed/log-agent-activity st1 "agent-worker-1" {:type :offer-accepted :offer-id "off-abc"})
           dashboard (hub-fed/anchor-dashboard-view st2)]
-      (is (= :active (get-in st2 [:supervised-agents "agent-worker-1" :status])))
-      (is (= 1 (count (get-in st2 [:supervised-agents "agent-worker-1" :activity-log]))))
-      (is (some? (get-in dashboard [:supervised-agents "agent-worker-1" :dac-id])))
+      (is (and (= :active (get-in st2 [:supervised-agents "agent-worker-1" :status]))
+               (= 1 (count (get-in st2 [:supervised-agents "agent-worker-1" :activity-log])))
+               (some? (get-in dashboard [:supervised-agents "agent-worker-1" :dac-id]))))
 
       ;; Emergency DAC revocation
       (let [[st3 rev-effects] (hub-econ/revoke-agent-dac st2 "agent-worker-1" "compromised-key")]
-        (is (= :revoked (get-in st3 [:supervised-agents "agent-worker-1" :status])))
-        (is (some? (get-in st3 [:supervised-agents "agent-worker-1" :revocation])))
-        (is (= 2 (count rev-effects)))
-        (is (= :supervised-agent-dac-revoked (:reason (first rev-effects))))
+        (is (and (= :revoked (get-in st3 [:supervised-agents "agent-worker-1" :status]))
+                 (some? (get-in st3 [:supervised-agents "agent-worker-1" :revocation]))
+                 (= 2 (count rev-effects))
+                 (= :supervised-agent-dac-revoked (:reason (first rev-effects)))))
         (is (= :broadcast-dac-revocation (:action (second rev-effects)))))))
 
   (testing "Team-call subnet creation and presentation dashboard"
     (let [st0 (hub-dispatch/init-anchor-state {:pubkey "302a300506032b65700321003333333333333333333333333333333333333333333333333333333333333333"})
           st1 (hub-fed/create-team-call-subnet st0 {:topic-name "standup-alpha" :peers ["alice" "bob"]})
           dashboard (hub-fed/anchor-dashboard-view st1)]
-      (is (some? (:team-call-subnet dashboard)))
-      (is (= "team-call/standup-alpha" (get-in dashboard [:team-call-subnet :subnet-id])))
-      (is (= "UNVERIFIED" (get-in dashboard [:fido-authenticator :label])))
+      (is (and (some? (:team-call-subnet dashboard))
+               (= "team-call/standup-alpha" (get-in dashboard [:team-call-subnet :subnet-id]))
+               (= "UNVERIFIED" (get-in dashboard [:fido-authenticator :label]))))
       (is (str/starts-with? (get-in dashboard [:identity :address]) "ech1")))))
