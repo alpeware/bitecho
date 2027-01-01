@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W3"
+{:wave "BIP-081-W3.1"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -26,5 +26,5 @@
                  "step-atom-pair!"
                  "legacy-sync-privkey-ops"
                  "reject-secret-keys-for-event?"]
- :min-delta-total-sexprs -50
- :note "W3 (CC-7) drives :hub-privkey-refs to 0 (AT TARGET), deletes legacy-sync-privkey-ops and in-hub synchronous signing, enforces unconditional :secret-event-rejected in kernel/step-one, removes :kernel embedding from light state, and routes all deferred :fx/crypto through IShell IKeyProvider across SimShell/JvmShell/NodeShell/BrowserShell."}
+ :min-delta-total-sexprs 0
+ :note "W3.1 hotfix: preserve structural sharing (identical?) and skip :read-index/:read-index-ops in env2/fulfill-deferred-value + O(1) identical? guard in hub/dispatch/handle-command (BIP-034 Lock 2 / Vector 2517 5x CPU regression fix)."}

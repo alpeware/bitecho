@@ -631,7 +631,7 @@
                                          (not= (:effects res') (:effects r0)))
                                   (hub-econ/patch-signed-transfer-hash r0)
                                   r0)]
-                          (if (and (not= (:state res') (:state r))
+                          (if (and (not (identical? (:state res') (:state r)))
                                    (some? (hub-common/resolve-read-index-ops (:state r))))
                             (update r :state hub-common/hydrate-read-index-into-state)
                             r))

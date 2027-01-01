@@ -126,9 +126,7 @@
            (set (keys schema/effect-registry))))
     (is (= schema/effect-families fx/effect-families))
     (doseq [[k spec] schema/effect-registry]
-      (is (string? (:doc spec)) (str "Missing :doc for " k))
-      (is (map? (:req spec)) (str "Missing :req for " k))
-      (is (map? (:opt spec)) (str "Missing :opt for " k)))
+      (is (and (string? (:doc spec)) (map? (:req spec)) (map? (:opt spec))) k))
     (is (not-any? schema/valid-effect? [{:fx/type :fx/unknown} :not-a-map]))
     (is (not-any? fx/diagnose? [nil {:fx/type :fx/emit}])))
   (testing "BIP-060 W2-B / BIP-065 W1: IShell lives in bitecho.fx and normalize-effect is strictly closed over schema/effect-families"
@@ -152,11 +150,9 @@
                               raw-ret (gen/elements [nil :bad {:state {:n 1} :effects []} [1 2 3]])]
                              (let [root0 {:durable {:other counter :bad-slice {:n counter}}}
                                    [root' out-fx] (bad-mounted root0 {:raw-return raw-ret})]
-                               (and (= root0 root')
-                                    (= 1 (count out-fx))
-                                    (= :fx/diagnose (:fx/type (first out-fx)))
-                                    (= :invalid-reducer-result (:code (first out-fx)))
-                                    (= [:durable :bad-slice] (:scope (first out-fx)))
+                               (and (= root0 root') (= 1 (count out-fx))
+                                    (= [:fx/diagnose :invalid-reducer-result [:durable :bad-slice]]
+                                       ((juxt :fx/type :code :scope) (first out-fx)))
                                     (every? schema/valid-effect? out-fx))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res))))
@@ -225,19 +221,14 @@
       (is (:pass? res) (pr-str res))))
 
   (testing "S1: Window out-of-order mode accepts unseen seqs within gap window once and rejects duplicates and below-floor seqs"
-    (let [w0 (window/init-window {:gap-window 4 :accept-out-of-order? true})
-          r1 (window/check-and-record-seq w0 :peer-a 4)
-          r2 (window/check-and-record-seq (:window r1) :peer-a 2)
-          r3 (window/check-and-record-seq (:window r2) :peer-a 2)
-          r4 (window/check-and-record-seq (:window r3) :peer-a 8)
-          r5 (window/check-and-record-seq (:window r4) :peer-a 1)]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (false? (:ok? r3)))
-      (is (= :window-seq-replay (:error r3)))
-      (is (true? (:ok? r4)))
-      (is (false? (:ok? r5)))
-      (is (= :window-seq-too-old (:error r5)))))
+    (let [step #(window/check-and-record-seq %1 :peer-a %2)
+          r1 (step (window/init-window {:gap-window 4 :accept-out-of-order? true}) 4)
+          r2 (step (:window r1) 2)
+          r3 (step (:window r2) 2)
+          r4 (step (:window r3) 8)
+          r5 (step (:window r4) 1)]
+      (is (= [true true false :window-seq-replay true false :window-seq-too-old]
+             [(:ok? r1) (:ok? r2) (:ok? r3) (:error r3) (:ok? r4) (:ok? r5) (:error r5)]))))
 
   (testing "S1: Window bounded FIFO/TTL seen-set never exceeds max-seen and expires entries deterministically"
     (let [res (tc/quick-check
@@ -297,24 +288,16 @@
       (is (:pass? res) (pr-str res))))
 
   (testing "S1: Bucket concurrency leases enforce <= max-concurrency, reject duplicates, and count unknown releases"
-    (let [b0 (bucket/init-buckets {:max-concurrency 2})
-          r1 (bucket/acquire-lease b0 [:alice :plugin] "l1")
-          r2 (bucket/acquire-lease (:buckets r1) [:alice :plugin] "l2")
-          r-dup (bucket/acquire-lease (:buckets r2) [:alice :plugin] "l2")
-          r-cap (bucket/acquire-lease (:buckets r2) [:alice :plugin] "l3")
-          r-rel (bucket/release-lease (:buckets r2) [:alice :plugin] "l1")
-          r-unk (bucket/release-lease (:buckets r-rel) [:alice :plugin] "missing")
-          r3 (bucket/acquire-lease (:buckets r-rel) [:alice :plugin] "l3")]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (false? (:ok? r-dup)))
-      (is (= :bucket-duplicate-lease (:error r-dup)))
-      (is (false? (:ok? r-cap)))
-      (is (= :bucket-concurrency-exceeded (:error r-cap)))
-      (is (true? (:ok? r-rel)))
-      (is (false? (:ok? r-unk)))
-      (is (= :bucket-unknown-lease (:error r-unk)))
-      (is (true? (:ok? r3)))))
+    (let [k [:alice :plugin]
+          r1 (bucket/acquire-lease (bucket/init-buckets {:max-concurrency 2}) k "l1")
+          r2 (bucket/acquire-lease (:buckets r1) k "l2")
+          r-dup (bucket/acquire-lease (:buckets r2) k "l2")
+          r-cap (bucket/acquire-lease (:buckets r2) k "l3")
+          r-rel (bucket/release-lease (:buckets r2) k "l1")
+          r-unk (bucket/release-lease (:buckets r-rel) k "missing")
+          r3 (bucket/acquire-lease (:buckets r-rel) k "l3")]
+      (is (= [true true false :bucket-duplicate-lease false :bucket-concurrency-exceeded true false :bucket-unknown-lease true]
+             [(:ok? r1) (:ok? r2) (:ok? r-dup) (:error r-dup) (:ok? r-cap) (:error r-cap) (:ok? r-rel) (:ok? r-unk) (:error r-unk) (:ok? r3)]))))
 
   (testing "S1 r2 (Nexus M1): acquire-lease enforces <= max-keys ceiling fail-closed with :bucket-max-keys-exceeded"
     (let [res (tc/quick-check
@@ -349,20 +332,14 @@
           r-max (bucket/acquire-lease (:buckets r-same) :k3 "l1")]
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
-      (is (true? (:ok? r-same)))
-      (is (false? (:ok? r-max)))
-      (is (= :bucket-max-keys-exceeded (:error r-max)))
-      (is (some #(= :bucket-max-keys-exceeded (:code %)) (:effects r-max)))
-      (is (= 2 (ureg/entry-count (get-in r-max [:buckets :leases]))))))
+      (is (= [true false :bucket-max-keys-exceeded 2]
+             [(:ok? r-same) (:ok? r-max) (:error r-max) (ureg/entry-count (get-in r-max [:buckets :leases]))]))
+      (is (some #(= :bucket-max-keys-exceeded (:code %)) (:effects r-max)))))
 
   (testing "S1 r2 (Nexus L1): consume-token clamps huge elapsed-ms without overflow on JVM/CLJS"
-    (let [b0 (bucket/init-buckets {:capacity 10 :refill-per-sec 100000})
-          r1 (bucket/consume-token b0 :k1 1000 10)
+    (let [r1 (bucket/consume-token (bucket/init-buckets {:capacity 10 :refill-per-sec 100000}) :k1 1000 10)
           r2 (bucket/consume-token (:buckets r1) :k1 1000000000000000 5)]
-      (is (true? (:ok? r1)))
-      (is (= 0 (:remaining-tokens r1)))
-      (is (true? (:ok? r2)))
-      (is (= 5 (:remaining-tokens r2))))))
+      (is (= [true 0 true 5] [(:ok? r1) (:remaining-tokens r1) (:ok? r2) (:remaining-tokens r2)])))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W1 CC-4.1: util/registry enforces :max-entries under :fifo and :lru, maintains order/entries bijection, emits counted :fx/diagnose on every eviction, and is deterministic."}
@@ -370,12 +347,13 @@
   (prop/for-all [max-e (gen/choose 1 6)
                  policy (gen/elements [:fifo :lru])
                  ops (gen/vector
-                      (gen/one-of
-                       [(gen/tuple (gen/return :put) (gen/elements [:a :b :c :d :e :f :g :h]) gen/small-integer)
-                        (gen/tuple (gen/return :touch) (gen/elements [:a :b :c :d :e :f :g :h]))
-                        (gen/tuple (gen/return :remove) (gen/elements [:a :b :c :d :e :f :g :h]))])
+                      (gen/tuple (gen/elements [:put :touch :remove])
+                                 (gen/elements [:a :b :c :d :e :f :g :h])
+                                 gen/small-integer)
                       1 30)]
-                (let [run (fn []
+                (let [bij? (fn [r] (and (= (ureg/entry-count r) (count (:order r)))
+                                        (= (set (:order r)) (set (keys (:entries r))))))
+                      run (fn []
                             (reduce
                              (fn [{:keys [reg ok?]} [op k v]]
                                (if-not ok?
@@ -383,27 +361,17 @@
                                  (case op
                                    :put (let [had? (ureg/contains-key? reg k)
                                               n0 (ureg/entry-count reg)
-                                              [r' fx] (ureg/put reg k v 1000)
-                                              n1 (ureg/entry-count r')
-                                              ev-diags (filterv #(= :registry-evicted (:code %)) fx)]
+                                              [r' fx] (ureg/put reg k v 1000)]
                                           {:reg r'
-                                           :ok? (and (<= n1 max-e)
-                                                     (= n1 (count (:order r')))
-                                                     (= (set (:order r')) (set (keys (:entries r'))))
-                                                     (or had? (< n0 max-e) (pos? (count ev-diags))))})
-                                   :touch (let [[r' _ _] (ureg/touch reg k 1000)]
-                                            {:reg r'
-                                             :ok? (and (= (ureg/entry-count r') (count (:order r')))
-                                                       (= (set (:order r')) (set (keys (:entries r')))))})
-                                   :remove (let [[r' _] (ureg/remove-entry reg k)]
-                                             {:reg r'
-                                              :ok? (and (= (ureg/entry-count r') (count (:order r')))
-                                                        (= (set (:order r')) (set (keys (:entries r')))))}))))
+                                           :ok? (and (<= (ureg/entry-count r') max-e)
+                                                     (bij? r')
+                                                     (or had? (< n0 max-e) (some #(= :registry-evicted (:code %)) fx)))})
+                                   :touch (let [[r'] (ureg/touch reg k 1000)] {:reg r' :ok? (bij? r')})
+                                   :remove (let [[r'] (ureg/remove-entry reg k)] {:reg r' :ok? (bij? r')}))))
                              {:reg (ureg/create-registry {:max-entries max-e :policy policy :name :test/reg}) :ok? true}
                              ops))
-                      r1 (run)
-                      r2 (run)]
-                  (and (:ok? r1) (= (:reg r1) (:reg r2))))))
+                      r1 (run)]
+                  (and (:ok? r1) (= (:reg r1) (:reg (run)))))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W1 CC-4.1: util/registry enforces :max-bytes and :ttl-ms with exact total-bytes accounting, fail-closed oversized rejection, and counted :fx/diagnose on every eviction."}
@@ -2359,24 +2327,14 @@
 
 (deftest gate-gb3b-zero-legacy-authority-config-lock-test
   (testing "Gate G-B3b-2: default-trusted-directory-pubkeys and default-circle-member-pubkeys are 100% echp1 with zero legacy 302a30 literals in src/bitecho/config.cljc"
-    (is (= 3 (count config/default-trusted-directory-pubkeys)))
     (is (= #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
              "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
              "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"}
            config/default-trusted-directory-pubkeys))
-    (doseq [pk config/default-trusted-directory-pubkeys]
-      (is (str/starts-with? pk "echp1"))
-      (is (= pk (principal/canonical-principal-id pk {:allow-v0? false}))))
-    (is (= #{:simon :axiom :nexus :vector :lumen :prism}
-           (set (keys config/default-circle-member-pubkeys))))
-    (doseq [[seat pk] config/default-circle-member-pubkeys]
-      (is (str/starts-with? pk "echp1") (str "Expected echp1 for seat " seat))
-      (is (= pk (principal/canonical-principal-id pk {:allow-v0? false})) (str "Invalid principal-id for seat " seat)))
-    #?(:clj
-       (let [cfg-src (slurp "src/bitecho/config.cljc")
-             legacy-matches (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" cfg-src)]
-         (is (= 0 (count legacy-matches))
-             (str "src/bitecho/config.cljc must contain 0 legacy 302a30 literals, found: " (count legacy-matches)))))))
+    (is (= #{:simon :axiom :nexus :vector :lumen :prism} (set (keys config/default-circle-member-pubkeys))))
+    (doseq [pk (concat config/default-trusted-directory-pubkeys (vals config/default-circle-member-pubkeys))]
+      (is (and (str/starts-with? pk "echp1") (= pk (principal/canonical-principal-id pk {:allow-v0? false}))) pk))
+    #?(:clj (is (empty? (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" (slurp "src/bitecho/config.cljc")))))))
 
 (defspec ^{:doc "G-B3b-3: JSON string-keyed principal_proof verifies cleanly (Vector 2104) & persisted legacy 3-key trusted-directory-pubkeys upgrades with echp1 defaults (Lumen 875)"}
   prop-json-directory-descriptor-principal-proof-roundtrip-and-persisted-trust-upgrade 8
@@ -2491,3 +2449,24 @@
                        (diag? (ad (:ingress-state r-tx1) (tx (str "t0-" n) 5) base) :env2-window-replay)
                        (diag? (ad {} (assoc-in (tx (str "tb-" n) 5) [:body :nonce] "bad") (assoc base :verify? false)) :env2-invalid-body)
                        (diag? (ad r-lim over-e base) :env2-rate-limited)))))
+
+(defspec ^{:doc "BIP-081 W3.1: fulfill-deferred-value preserves structural sharing (identical?) and skips :read-index/:read-index-ops."}
+  prop-bip081-w3-1-fulfill-deferred-value-preserves-identity-and-skips-read-index 40
+  (prop/for-all [n (gen/choose 1 10000) tag (gen/elements [:a :b :c]) s gen/string-alphanumeric]
+                (let [kp (kp/make-memory-key-provider (:private (env2-h/kp-from-seed n)) :ephemeral-memory)
+                      ri {:db true :rev n :trap {:crypto-effect {:fx/type :fx/crypto :op :sign :signing-payload (fressian/utf8->bytes "x")}}}
+                      ops {:hydrate identity :rev n}
+                      res {:state {:epoch n :petnames (sorted-map "a" s) :read-index ri :read-index-ops ops}
+                           :effects [{:fx/type :fx/emit :payload {:n n}}] :tags #{tag :x} :items (list 1 n s) :sorted (sorted-map "k" n)}
+                      r0 (env2/fulfill-deferred-value kp res)
+                      r1-in (assoc res :envelope {:n n :crypto-effect {:fx/type :fx/crypto :op :sign :signing-payload (fressian/utf8->bytes (str "m-" n))}})
+                      r1 (env2/fulfill-deferred-value kp r1-in)]
+                  (and (identical? r0 res)
+                       (not (identical? r1 r1-in))
+                       (string? (get-in r1 [:envelope :signature]))
+                       (nil? (get-in r1 [:envelope :crypto-effect]))
+                       (every? #(and (identical? (% r0) (% res)) (identical? (% r1) (% res)))
+                               [:state :effects :tags :items :sorted])
+                       (identical? (get-in r0 [:state :read-index]) ri)
+                       (identical? (get-in r1 [:state :read-index]) ri)
+                       (identical? (get-in r1 [:state :read-index-ops]) ops)))))

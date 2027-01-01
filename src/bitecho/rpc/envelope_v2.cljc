@@ -2096,7 +2096,16 @@
          kp-eff (or (coerce-key-provider key-provider) (coerce-key-provider pqc-kp))]
      (if-not kp-eff
        x
-       (letfn [(sign-gossip-msg [ev]
+       (letfn [(mk-pqc-proof [k spec sig]
+                 (let [pk (or (:signer-pk k) (:mldsa65-pk-hex spec))
+                       as-b? (true? (:principal-proof-bytes? spec))
+                       pk-bs (when pk (if (string? pk) (fressian/hex->bytes pk) pk))
+                       pid (or (:principal-id spec) (:principal-id k) (when pk-bs (:principal-id (principal/derive-principal-id :mldsa65 pk-bs))))]
+                   (cond-> {:principal-id pid :signer-alg :mldsa65
+                            :signer-pk (if as-b? pk-bs (when pk-bs (bytes->lc-hex pk-bs)))
+                            :sig (if as-b? sig (bytes->lc-hex sig))}
+                     (:context spec) (assoc :context (:context spec)))))
+               (sign-gossip-msg [ev]
                  (if (and (= :receive-gossip (:type ev)) (map? (:message ev))
                           (nil? (get-in ev [:message :signature])) (fressian/bytes? (get-in ev [:message :payload])))
                    (let [p-bs (get-in ev [:message :payload])
@@ -2138,92 +2147,86 @@
                                                                      (:payload es) (assoc :payload (:payload es))
                                                                      (:context es) (assoc :context (:context es))) opts)]
                                  (if (and (= :crypto/done (:op d)) (:signature d))
-                                   (if (= :principal-proof sf)
-                                     (let [pk (or (:signer-pk kp-e) (:mldsa65-pk-hex es))
-                                           pk-bs (when pk (if (string? pk) (fressian/hex->bytes pk) pk))
-                                           pid (or (:principal-id es) (:principal-id kp-e) (when pk-bs (:principal-id (principal/derive-principal-id :mldsa65 pk-bs))))]
-                                       (assoc m sf (cond-> {:principal-id pid :signer-alg :mldsa65 :signer-pk (when pk-bs (bytes->lc-hex pk-bs)) :sig (bytes->lc-hex (:signature d))}
-                                                     (:context es) (assoc :context (:context es)))))
-                                     (assoc m sf (bytes->lc-hex (:signature d))))
+                                   (assoc m sf (if (= :principal-proof sf)
+                                                 (mk-pqc-proof kp-e es (:signature d))
+                                                 (bytes->lc-hex (:signature d))))
                                    m)))))
                          env (:extra-signs cfx)))
                (walk [cache v]
                  (cond
                    (map? v)
-                   (if (and (not (sorted? v)) (= :fx/crypto (get-in v [:crypto-effect :fx/type])) (contains? cache v))
-                     [cache (get cache v)]
-                     (let [init-acc (cond (record? v) (dissoc v :crypto-effect) (sorted? v) (empty v) :else {})
-                           [c1 m0] (reduce-kv (fn [[c acc] k val]
-                                                (if (= k :crypto-effect)
-                                                  [c acc]
-                                                  (let [[c' val'] (walk c val)] [c' (assoc acc k val')])))
-                                              [cache init-acc] v)
-                           m-inner (cond-> m0 (some? (meta v)) (with-meta (meta v)))
-                           cfx (when-not (sorted? v) (:crypto-effect v))]
-                       (if-not (and (map? cfx) (= :fx/crypto (:fx/type cfx)))
-                         [c1 m-inner]
-                         (let [[c2 inner-patch] (if-let [dip (:deferred-inner-payload cfx)]
-                                                  (let [[c' si] (walk c1 dip)
-                                                        bs (if (and (map? si) (map? (:transfer si)) (= 1 (count si)))
-                                                             (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer si))})
-                                                             (fressian/encode si))]
-                                                    [c' {:inner-bs bs :msg-id (bytes->lc-hex (crypto/sha256 bs))}])
-                                                  [c1 nil])
-                               [c3 dot-pay] (if-let [dot (:deferred-on-deliver-transfer cfx)]
-                                              (let [[c' stx] (walk c2 dot)]
-                                                [c' (fressian/encode-canonical {:transfer (reduce-kv assoc {} stx)})])
-                                              [c2 nil])
-                               m1 (cond-> m-inner
-                                    inner-patch (-> (assoc-in [:event :message :payload] (:inner-bs inner-patch))
-                                                    (assoc-in [:event :message :message-id] (:msg-id inner-patch)))
-                                    dot-pay (assoc-in [:event :payload] dot-pay)
-                                    (= :receive-gossip (get-in m-inner [:event :type])) (update :event sign-gossip-msg))
-                               [c4 walked-ev] (if (and (= :sign-envelope-v2 (:op cfx)) (map? (:event cfx)))
-                                                (let [[c' ev0] (walk c3 (:event cfx))]
-                                                  [c' (sign-gossip-msg
-                                                       (cond-> ev0
-                                                         inner-patch (-> (assoc-in [:message :payload] (:inner-bs inner-patch))
-                                                                         (assoc-in [:message :message-id] (:msg-id inner-patch)))
-                                                         dot-pay (assoc :payload dot-pay)))])
-                                                [c3 nil])
-                               cfx-p (cond
-                                       (and (= :rendezvous-ack-voucher (:bitecho/type m1)) (= "" (get-in cfx [:signing-payload :ack-sig]))
-                                            (get-in m1 [:delivery-ack :signature]))
-                                       (assoc-in cfx [:signing-payload :ack-sig] (get-in m1 [:delivery-ack :signature]))
-                                       (and (= :governance-replicate (:bitecho/type m1)) (vector? (:signing-payload cfx))
-                                            (= 6 (count (:signing-payload cfx))) (:body m1))
-                                       (assoc-in cfx [:signing-payload 5] (:body m1))
-                                       :else cfx)
-                               fx' (cond-> (dissoc cfx-p :deferred-inner-payload :deferred-on-deliver-transfer :extra-signs)
-                                     walked-ev (assoc :event walked-ev :envelope nil)
-                                     (nil? walked-ev) (assoc :envelope m1)
-                                     (and (= :sign-mldsa65 (:op cfx)) (= :bounty-settle (:type m1)))
-                                     (assoc :payload (fressian/encode-canonical
-                                                      (reduce-kv assoc (sorted-map)
-                                                                 (fressian/strip-untrusted-crypto-tags
-                                                                  (dissoc m1 :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof" :protocol-version :dac :envelope-version "envelope-version" "envelope_version")))))
-                                     (and (= :sign-and-emit (:op cfx)) (map? (:event m1)) (nil? (:domain cfx)))
-                                     (assoc :signing-payload [(or (:agent-pubkey m1) "") (crypto/canonicalize-agent-event (:event m1))]))
-                               eff-kp (if (and pqc-kp (contains? #{:sign-envelope-v2 :sign-mldsa65} (:op fx'))) pqc-kp kp-eff)
-                               done (execute-crypto-effect eff-kp fx' opts)
-                               out (cond
-                                     (and (= :crypto/done (:op done)) (map? (:signed-envelope done)))
-                                     (with-meta (apply-extra (:signed-envelope done) cfx) (meta v))
-                                     (and (= :crypto/done (:op done)) (:signature done))
-                                     (let [sig (:signature done) sf (or (:signature-field cfx) :signature)
-                                           bm (if (and (= :sign-mldsa65 (:op cfx)) (or (= :principal-proof sf) (:principal-id cfx)))
-                                                (let [pk (or (:signer-pk eff-kp) (:mldsa65-pk-hex cfx))
-                                                      as-b? (true? (:principal-proof-bytes? cfx))
-                                                      pk-bs (when pk (if (string? pk) (fressian/hex->bytes pk) pk))
-                                                      pid (or (:principal-id cfx) (:principal-id eff-kp) (when pk-bs (:principal-id (principal/derive-principal-id :mldsa65 pk-bs))))]
-                                                  (assoc m1 :principal-proof (cond-> {:principal-id pid :signer-alg :mldsa65 :signer-pk (if as-b? pk-bs (when pk-bs (bytes->lc-hex pk-bs))) :sig (if as-b? sig (bytes->lc-hex sig))}
-                                                                               (:context cfx) (assoc :context (:context cfx)))))
-                                                (assoc m1 sf (case (:signature-format cfx) :bytes-vec (vec sig) :bytes sig (bytes->lc-hex sig))))]
-                                       (with-meta (apply-extra bm cfx) (meta v)))
-                                     :else (assoc m1 :crypto-effect cfx))]
-                           [(assoc c4 v out) out]))))
-                   (vector? v) (reduce (fn [[c acc] el] (let [[c' el'] (walk c el)] [c' (conj acc el')])) [cache []] v)
-                   (set? v) (reduce (fn [[c acc] el] (let [[c' el'] (walk c el)] [c' (conj acc el')])) [cache (empty v)] v)
+                   (let [cfx (when-not (sorted? v) (:crypto-effect v))
+                         has-cfx? (and (map? cfx) (= :fx/crypto (:fx/type cfx)))]
+                     (if (and has-cfx? (contains? cache v))
+                       [cache (get cache v)]
+                       (let [[c1 m-inner] (reduce-kv (fn [[c acc] k val]
+                                                       (cond
+                                                         (and has-cfx? (= k :crypto-effect)) [c (dissoc acc :crypto-effect)]
+                                                         (#{:read-index :read-index-ops} k) [c acc]
+                                                         :else (let [[c' val'] (walk c val)]
+                                                                 [c' (if (identical? val' val) acc (assoc acc k val'))])))
+                                                     [cache v] v)]
+                         (if-not has-cfx?
+                           [c1 m-inner]
+                           (let [[c2 inner-patch] (if-let [dip (:deferred-inner-payload cfx)]
+                                                    (let [[c' si] (walk c1 dip)
+                                                          bs (if (and (map? si) (map? (:transfer si)) (= 1 (count si)))
+                                                               (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer si))})
+                                                               (fressian/encode si))]
+                                                      [c' {:inner-bs bs :msg-id (bytes->lc-hex (crypto/sha256 bs))}])
+                                                    [c1 nil])
+                                 [c3 dot-pay] (if-let [dot (:deferred-on-deliver-transfer cfx)]
+                                                (let [[c' stx] (walk c2 dot)]
+                                                  [c' (fressian/encode-canonical {:transfer (reduce-kv assoc {} stx)})])
+                                                [c2 nil])
+                                 m1 (cond-> m-inner
+                                      inner-patch (-> (assoc-in [:event :message :payload] (:inner-bs inner-patch))
+                                                      (assoc-in [:event :message :message-id] (:msg-id inner-patch)))
+                                      dot-pay (assoc-in [:event :payload] dot-pay)
+                                      (= :receive-gossip (get-in m-inner [:event :type])) (update :event sign-gossip-msg))
+                                 [c4 walked-ev] (if (and (= :sign-envelope-v2 (:op cfx)) (map? (:event cfx)))
+                                                  (let [[c' ev0] (walk c3 (:event cfx))]
+                                                    [c' (sign-gossip-msg
+                                                         (cond-> ev0
+                                                           inner-patch (-> (assoc-in [:message :payload] (:inner-bs inner-patch))
+                                                                           (assoc-in [:message :message-id] (:msg-id inner-patch)))
+                                                           dot-pay (assoc :payload dot-pay)))])
+                                                  [c3 nil])
+                                 cfx-p (cond
+                                         (and (= :rendezvous-ack-voucher (:bitecho/type m1)) (= "" (get-in cfx [:signing-payload :ack-sig]))
+                                              (get-in m1 [:delivery-ack :signature]))
+                                         (assoc-in cfx [:signing-payload :ack-sig] (get-in m1 [:delivery-ack :signature]))
+                                         (and (= :governance-replicate (:bitecho/type m1)) (vector? (:signing-payload cfx))
+                                              (= 6 (count (:signing-payload cfx))) (:body m1))
+                                         (assoc-in cfx [:signing-payload 5] (:body m1))
+                                         :else cfx)
+                                 fx' (cond-> (dissoc cfx-p :deferred-inner-payload :deferred-on-deliver-transfer :extra-signs)
+                                       walked-ev (assoc :event walked-ev :envelope nil)
+                                       (nil? walked-ev) (assoc :envelope m1)
+                                       (and (= :sign-mldsa65 (:op cfx)) (= :bounty-settle (:type m1)))
+                                       (assoc :payload (fressian/encode-canonical
+                                                        (reduce-kv assoc (sorted-map)
+                                                                   (fressian/strip-untrusted-crypto-tags
+                                                                    (dissoc m1 :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof" :protocol-version :dac :envelope-version "envelope-version" "envelope_version")))))
+                                       (and (= :sign-and-emit (:op cfx)) (map? (:event m1)) (nil? (:domain cfx)))
+                                       (assoc :signing-payload [(or (:agent-pubkey m1) "") (crypto/canonicalize-agent-event (:event m1))]))
+                                 eff-kp (if (and pqc-kp (contains? #{:sign-envelope-v2 :sign-mldsa65} (:op fx'))) pqc-kp kp-eff)
+                                 done (execute-crypto-effect eff-kp fx' opts)
+                                 out (cond
+                                       (and (= :crypto/done (:op done)) (map? (:signed-envelope done)))
+                                       (with-meta (apply-extra (:signed-envelope done) cfx) (meta v))
+                                       (and (= :crypto/done (:op done)) (:signature done))
+                                       (let [sig (:signature done) sf (or (:signature-field cfx) :signature)
+                                             bm (if (and (= :sign-mldsa65 (:op cfx)) (or (= :principal-proof sf) (:principal-id cfx)))
+                                                  (assoc m1 :principal-proof (mk-pqc-proof eff-kp cfx sig))
+                                                  (assoc m1 sf (case (:signature-format cfx) :bytes-vec (vec sig) :bytes sig (bytes->lc-hex sig))))]
+                                         (with-meta (apply-extra bm cfx) (meta v)))
+                                       :else (assoc m1 :crypto-effect cfx))]
+                             [(assoc c4 v out) out])))))
+                   (vector? v) (reduce-kv (fn [[c acc] i el] (let [[c' el'] (walk c el)] [c' (if (identical? el' el) acc (assoc acc i el'))])) [cache v] v)
+                   (set? v) (reduce (fn [[c acc] el] (let [[c' el'] (walk c el)] [c' (if (identical? el' el) acc (conj (disj acc el) el'))])) [cache v] v)
+                   (seq? v) (let [[c1 rev ch?] (reduce (fn [[c acc ch?] el] (let [[c' el'] (walk c el)] [c' (conj acc el') (or ch? (not (identical? el' el)))])) [cache () false] v)]
+                              [c1 (if ch? (reverse rev) v)])
                    :else [cache v]))]
          (second (walk {} x)))))))
 
