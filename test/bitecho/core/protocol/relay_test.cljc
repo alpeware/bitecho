@@ -5,6 +5,7 @@
             #?(:clj [bitecho.core.data :as core-data])
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             #?(:clj [bitecho.economy.spend-dac :as spend-dac])
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -423,9 +424,9 @@
                      :deps []
                      :escrows []
                      :nonce "qcs-42-nonce"}
-          canonical-str (relay/canonical-chain-state-snapshot-str base-snap)
-          sig (crypto/sign (:private kp-val) (fressian/utf8->bytes canonical-str))
-          signed-snap (assoc base-snap :signature (basalt/bytes->hex sig))]
+          sig (:sig (principal/prove-wire (:private kp-val) "bitecho-chain-state-snapshot-v1"
+                                          (relay/canonical-chain-state-snapshot-payload base-snap)))
+          signed-snap (assoc base-snap :signature sig)]
 
       ;; 1. Signature verification
       (is (true? (relay/verify-chain-state-snapshot-signature signed-snap)))
@@ -932,8 +933,8 @@
                                             "/directory/v1/bitecho.org/nexus"])]
                 (let [opts {:legacy-http-sunset-enforced? true :legacy-http-sunset-epoch sunset-ep
                             :current-epoch (+ sunset-ep extra-ep) :paid-reads-enabled? true}
-                      r-tunnel (rpc/legacy-http-route-allowed? tunnel-path opts)
-                      r-legacy (rpc/legacy-http-route-allowed? legacy-path opts)]
+                      r-tunnel (rpc/http-protocol-route-allowed? tunnel-path opts)
+                      r-legacy (rpc/http-protocol-route-allowed? legacy-path opts)]
                   (= [true true false 410 :legacy-http-sunset :fx/diagnose]
                      [(:allowed? r-tunnel) (:exempt? r-tunnel) (:allowed? r-legacy)
                       (:status r-legacy) (:error r-legacy) (get-in r-legacy [:diagnose :fx/type])]))))]

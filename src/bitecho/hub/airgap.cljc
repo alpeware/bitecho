@@ -108,11 +108,6 @@
 
     :else []))
 
-(defn canonical-relay-poll-string
-  "Single-source canonical signing string for `bitecho-relay-poll-v1` PoP poll & ack requests."
-  [pk seq-num ts nonce]
-  (str "bitecho-relay-poll-v1|" pk "|" (long (or seq-num 0)) "|" (long (or ts 0)) "|" nonce))
-
 (defn build-ack-request-map
   "Builds an authenticated Proof-of-Possession ack request map signed by crypto-mode
    (or attaches deferred `:fx/crypto` when `crypto-mode` is `nil` / `:defer-crypto`)."
@@ -123,7 +118,9 @@
         nonce (str "ack-" seq-num "-" (subs pk 0 (min 8 (count pk))) "-" ts)
         base (cond-> {"pubkey" pk "ack_seq" seq-num "timestamp_ms" ts "nonce" nonce}
                (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))]
-    (common/sign-or-defer-envelope base crypto-mode pk (canonical-relay-poll-string pk seq-num ts nonce) "signature")))
+    (common/sign-or-defer-envelope base crypto-mode pk
+                                   {:pubkey pk :since-seq seq-num :timestamp-ms ts :nonce nonce}
+                                   "signature" "bitecho-relay-poll-v2")))
 
 (defn- chunk-mismatch-res
   [state r]
@@ -244,7 +241,6 @@
          since-bseq (long (or (some #(get cmd-map %) ["since_broadcast_seq" "since-broadcast-seq" :since_broadcast_seq :since-broadcast-seq]) (:last-broadcast-seq state) 0))
          ts (long (or (some #(get cmd-map %) ["now_ms" :now-ms "timestamp_ms" "timestamp-ms"]) (:epoch state 0)))
          nonce (str "poll-" since-seq "-" (subs pk 0 (min 8 (count pk))) "-" ts)
-         signing-str (canonical-relay-poll-string pk since-seq ts nonce)
          eff-subnets (vec (sort (if (fn? subs-fn) (subs-fn state) (or (:subscribed-subnets state) #{}))))
          base-req {"pubkey" pk
                    "since_seq" since-seq
@@ -253,7 +249,9 @@
                    "subnet_ids" eff-subnets
                    "timestamp_ms" ts
                    "nonce" nonce}
-         req (common/sign-or-defer-envelope base-req :defer-crypto pk signing-str "signature")]
+         req (common/sign-or-defer-envelope base-req :defer-crypto pk
+                                            {:pubkey pk :since-seq since-seq :timestamp-ms ts :nonce nonce}
+                                            "signature" "bitecho-relay-poll-v2")]
      (common/hub-ok state {"ok" true "poll_request" req}
                     (when-let [cfx (:crypto-effect req)] [cfx])))))
 

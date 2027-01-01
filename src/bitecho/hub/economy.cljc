@@ -149,11 +149,6 @@
   ([issuer-signer spec dsa-provider]
    (grant/issue-grant issuer-signer spec dsa-provider)))
 
-(defn canonical-dac-revoke-string
-  "Single-source canonical signing string for `bitecho-dac-revoke-v1` DAC revocations."
-  [norm-anchor norm-agent dac-id rev-ep]
-  (str "bitecho-dac-revoke-v1|" norm-anchor "|" norm-agent "|" dac-id "|" (schema/long0 rev-ep)))
-
 (defn- valid-dac-rev-inputs?
   [{:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch]}]
   (and (string? anchor-pubkey) (common/valid-pubkey-hex? anchor-pubkey)
@@ -192,8 +187,8 @@
                                  norm-agent (common/normalize-pubkey-hex (:agent-pubkey rev))
                                  dac-id (:dac-id rev)
                                  rev-ep (schema/long0 (:revoked-epoch rev))]
-                             (:ok? (principal/verify-dual-wire
-                                    norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
+                             (:ok? (principal/verify-wire
+                                    norm-anchor
                                     "bitecho-dac-revoke-v1" (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
                                     (:signature rev))))))) false))
 

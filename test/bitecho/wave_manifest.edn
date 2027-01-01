@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W5.1"
+{:wave "BIP-081-W8"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -39,6 +39,38 @@
                  "prepare-broadcast-compat"
                  "commit-storage-put-compat"
                  "commit-artifact-put-compat"
-                 "commit-pointer-replication-compat"]
- :min-delta-total-sexprs 0
- :note "BIP-081 §6 Gate #1 (W5.1): Activate destructive durable record normalizer (:prune-legacy? true) in hub/persistence and route record/datalog/hub readers through unified-record-table ([:durable :records]), preserving :chains/:archives & rollback roundtrip."}
+                 "commit-pointer-replication-compat"
+                 ;; BIP-081-W8: All 18 shim_sunset_registry.edn shims + legacy pipe-signing builders
+                 "rolling-upgrade-compatible?"
+                 "legacy-unbound-offer-hash-sunset"
+                 "legacy-grant"
+                 "legacy-relaxation-key?"
+                 "check-dual-identity-write"
+                 "verify-dual-wire"
+                 "legacy-default-puzzle-cids"
+                 "legacy-deprecated-channel"
+                 "check-directory-suite-compatibility"
+                 "check-wire-format-compatibility"
+                 "check-wire-version-compatibility"
+                 "legacy-verb-desugar-table"
+                 "legacy-verb-diagnostics"
+                 "legacy-cli-aliases"
+                 "dist-dual-response"
+                 "legacy-http-sunset-releases"
+                 "legacy-http-protocol-prefixes"
+                 "legacy-http-route-allowed?"
+                 "canonical-p2p-link-bind-string"
+                 "poll-signing-str-v2"
+                 "canonical-chain-state-snapshot-str"
+                 "canonical-directory-pop-string"
+                 "canonical-escrow-verdict-str"
+                 "canonical-escrow-release-str"
+                 "canonical-relay-poll-string"
+                 "canonical-dac-revoke-string"
+                 "canonical-broadcast-str"
+                 "canonical-p2p-hub-relay-string"
+                 "canonical-rendezvous-header-str"
+                 "canonical-rendezvous-ack-str"
+                 "canonical-rendezvous-reveal-str"]
+ :min-delta-total-sexprs -500
+ :note "BIP-081-W8 (CC-6b): Wire / Pipe-Sig Sunset — burn all 18 shim_sunset_registry.edn shims to 0, retire verify-dual-wire & all legacy pipe-signing builders, zero-backref local persistence, remove last v2-projection & unverified-order call, and tighten v2/v3.2 ratchets with zero ceiling bumps."}

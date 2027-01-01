@@ -331,13 +331,8 @@
   "Set of reserved wire encoding formats for future milestones (fail-closed if encountered)."
   #{"transit-json" "transit-msgpack" :transit-json :transit-msgpack})
 
-(defn check-wire-format-compatibility
-  "Pure function inspecting a wire payload or message map for wire format compatibility.
-   Supports :wire-format, \"wire_format\", and \"wire-format\" keys.
-   Returns {:ok? true :wire-format \"fressian-v1\" :legacy-unversioned? true} when wire-format is absent.
-   Returns {:ok? true :wire-format fmt-str :legacy-unversioned? false} when format is supported.
-   Returns {:ok? false :error \"unsupported-wire-format\" :wire-format fmt :supported-formats [\"fressian-v1\" \"legacy-nippy\"]}
-   for reserved or unknown wire formats."
+(defn validate-wire-format
+  "Pure function validating a wire payload or message map's wire format (`fressian-v1`)."
   [msg]
   (if-not (map? msg)
     {:ok? false :error "unsupported-wire-format" :wire-format nil :supported-formats ["fressian-v1"]}
@@ -363,12 +358,8 @@
          :wire-format raw-fmt
          :supported-formats ["fressian-v1"]}))))
 
-(defn check-wire-version-compatibility
-  "Pure function inspecting a wire payload or message map for protocol version compatibility.
-   Supports :protocol-version, \"protocol_version\", and :wire-version keys.
-   Returns {:ok? true :version 1 :legacy-unversioned? true} for unversioned (N-1) messages.
-   Returns {:ok? true :version v :legacy-unversioned? false} for supported version integers in [1, 2].
-   Returns {:ok? false :error \"unsupported-wire-version\" :version v :min-supported 1 :max-supported 2} otherwise."
+(defn validate-wire-version
+  "Pure function validating a wire payload or message map's protocol version in `[min, max]`."
   [msg]
   (if-not (map? msg)
     {:ok? false :error "unsupported-wire-version" :version nil :min-supported min-supported-wire-version :max-supported max-supported-wire-version}
@@ -385,8 +376,7 @@
         {:ok? true :version current-wire-version :legacy-unversioned? true}
 
         (and (integer? raw-v)
-             (<= min-supported-wire-version (long raw-v) max-supported-wire-version)
-             (config/rolling-upgrade-compatible? current-wire-version (long raw-v)))
+             (<= min-supported-wire-version (long raw-v) max-supported-wire-version))
         {:ok? true :version (long raw-v) :legacy-unversioned? false}
 
         :else

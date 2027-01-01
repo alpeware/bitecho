@@ -538,7 +538,7 @@
           (if (or (some :connz snaps) (true? (:require-wire-version? opts)))
             (if (< (count wire-versions) n-snaps)
               [:unknown false]
-              (if (every? (fn [v1] (every? #(config/rolling-upgrade-compatible? v1 %) wire-versions)) wire-versions)
+              (if (every? (fn [v] (and (integer? v) (<= 1 (long v) 2))) wire-versions)
                 [:converged true]
                 [:diverged false]))
             [:unknown true])

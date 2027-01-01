@@ -160,7 +160,7 @@
       :else
       (let [norm-params (normalize-params-map params)
             base-cmd (assoc norm-params "cmd" norm-verb)
-            legacy? (and (contains? cli/legacy-verb-desugar-table norm-verb)
+            legacy? (and (contains? cli/verb-alias-desugar-table norm-verb)
                          (not (contains? cli/canonical-cli-verbs-set norm-verb)))
             desugared (cond-> (cli/desugar-cli-cmd-map base-cmd)
                         legacy? (assoc "legacy_verb" norm-verb))]

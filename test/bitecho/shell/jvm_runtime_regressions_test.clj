@@ -351,17 +351,9 @@
                 :trust-anchors [relay-pk]
                 :cold-pubkey deploy-pk})
           inst0 (:instance (subnet/init-subnet-instance pol {:node-id relay-pk :all-nodes #{relay-pk}}))
-          canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
-          dac-id (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          sig-hex (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str)))
-          dac {:dac-id dac-id
-               :anchor-pubkey deploy-pk
-               :agent-pubkey holder-pk
-               :issued-epoch 5
-               :expires-epoch 100
-               :max-spend-per-epoch 0
-               :scopes ["anchor"]
-               :signature sig-hex}
+          dac (hub-econ/create-dac (:private deploy-kp)
+                                   {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
+                                    :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
           {:keys [blob pointer]} (make-anchor-pointer-and-blob holder-kp "bitecho.org/infra" "bitecho.org/lab-01" dac)
           r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender holder-pk :dac dac :epoch 10 :now-ms 1000})
           inst1 (:state r-blob)
@@ -380,9 +372,10 @@
           holder (make-node "n1-put-holder" {:epoch 10})
           holder-st (assoc-in (:state holder) [:account :trusted-dac-anchors] #{deploy-pk})
           holder-pk (:pubkey holder)
-          canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
-          dac-id (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          sig-hex (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str)))
+          dac (hub-econ/create-dac (:private deploy-kp)
+                                   {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
+                                    :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
+          dac-id (:dac-id dac)
           dac-map {"dac_id" dac-id
                    "anchor_pubkey" deploy-pk
                    "agent_pubkey" holder-pk
@@ -390,7 +383,7 @@
                    "expires_epoch" 100
                    "max_spend_per_epoch" 0
                    "scopes" ["anchor"]
-                   "signature" sig-hex}
+                   "signature" (:signature dac)}
           att-res (hub-dispatch/handle-command holder-st {"cmd" "dac-attach" "dac" dac-map} (:privkey holder))
           put-anchor (hub-dispatch/handle-command (:state att-res)
                                                   {"cmd" "artifact-put"

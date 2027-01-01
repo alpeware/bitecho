@@ -103,7 +103,7 @@
                              sender (:sender transfer)
                              rot-reg (:rotation-registry opts)
                              not-retired? (if rot-reg
-                                            (true? (:ok? (principal/check-dual-identity-write rot-reg sender)))
+                                            (true? (:ok? (principal/check-authoritative-write rot-reg sender)))
                                             true)
                              valid-seq? (= (:seq transfer) (inc (:seq current-state)))
                              valid-deps? (= (:deps transfer) (:deps current-state))

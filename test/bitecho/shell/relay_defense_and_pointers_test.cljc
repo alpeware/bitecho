@@ -11,6 +11,7 @@
             [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
@@ -48,9 +49,12 @@
                                  hop-count 0
                                  payload-bytes 128}}]
   (let [sender-hex (basalt/bytes->hex (:public sender-kp))
-        canonical (str "bitecho-p2p-hub-relay-v1|" subnet-id "|" sender-hex "|" target-pk-hex "|" session-id)
-        sig (crypto/sign (:private sender-kp) (fressian/utf8->bytes canonical))
-        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+        sig-hex (:sig (principal/prove (:private sender-kp)
+                                       (:bytes (principal/signing-bytes "bitecho-p2p-hub-relay-v1"
+                                                                        {:subnet-id subnet-id
+                                                                         :sender sender-hex
+                                                                         :target-pubkey target-pk-hex
+                                                                         :session-id session-id}))))]
     {:bitecho/type :p2p-hub-relay
      :type :p2p-hub-relay
      :subnet-id subnet-id
@@ -1112,7 +1116,7 @@
   (testing "Rule 6: All 5 D4 verbs are registered in supported-cli-verbs, desugar cleanly, and parse via parse-cli-command"
     (doseq [v ["spend-dac-issue" "spend-dac-list" "spend-dac-revoke" "spend-dac-spend" "vault-status"]]
       (is (contains? cli/supported-cli-verbs-set v) (str "Missing verb in supported-cli-verbs: " v))
-      (is (contains? cli/legacy-verb-desugar-table v) (str "Missing verb in legacy-verb-desugar-table: " v))
+      (is (contains? cli/verb-alias-desugar-table v) (str "Missing verb in legacy-verb-desugar-table: " v))
       (let [parsed (cli/parse-cli-command [v])]
         (is (true? (:ok? parsed)) (pr-str parsed))
         (is (= v (:verb parsed)))))))
@@ -2029,10 +2033,10 @@
                          (some? edn-norm)
                          (some? json-norm)
                          (some? snake-norm)
-                         (= (relay/canonical-chain-state-snapshot-str signed)
-                            (relay/canonical-chain-state-snapshot-str edn-norm)
-                            (relay/canonical-chain-state-snapshot-str json-norm)
-                            (relay/canonical-chain-state-snapshot-str snake-norm))
+                         (= (relay/canonical-chain-state-snapshot-payload signed)
+                            (relay/canonical-chain-state-snapshot-payload edn-norm)
+                            (relay/canonical-chain-state-snapshot-payload json-norm)
+                            (relay/canonical-chain-state-snapshot-payload snake-norm))
                          (= expected-vdacs
                             (when (seq (:vault-spend-dacs edn-norm))
                               (vec (sort-by :dac-id (:vault-spend-dacs edn-norm)))))

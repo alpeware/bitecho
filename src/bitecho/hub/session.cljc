@@ -154,42 +154,6 @@
                    candidate-offers))
            candidate-subnets))))
 
-(defn canonical-rendezvous-header-str
-  "Computes canonical string for Phase 1 :rendezvous-offer-header caller signature,
-   optionally binding :crypto-suites."
-  ([caller callee offer-hash epoch burn topic home-node dac-id]
-   (canonical-rendezvous-header-str caller callee offer-hash epoch burn topic home-node dac-id nil))
-  ([caller callee offer-hash epoch burn topic home-node dac-id suites]
-   (let [base (str "bitecho-rendezvous-header-v1|"
-                   caller "|" callee "|" offer-hash "|"
-                   (long epoch) "|" (long burn) "|"
-                   (or topic "") "|" (or home-node "") "|" (or dac-id ""))
-         suites-str (when (seq suites)
-                      (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))]
-     (if (seq suites-str)
-       (str base "|" suites-str)
-       base))))
-
-(defn canonical-rendezvous-ack-str
-  "Computes canonical string for Phase 1b :rendezvous-ack-voucher callee signature,
-   optionally binding :selected-suite."
-  ([caller callee offer-hash callee-x25519 epoch ack-sig]
-   (canonical-rendezvous-ack-str caller callee offer-hash callee-x25519 epoch ack-sig nil))
-  ([caller callee offer-hash callee-x25519 epoch ack-sig selected-suite]
-   (let [base (str "bitecho-rendezvous-ack-v1|"
-                   caller "|" callee "|" offer-hash "|"
-                   callee-x25519 "|" (long epoch) "|" ack-sig)]
-     (if (and (string? selected-suite) (not (str/blank? selected-suite)))
-       (str base "|" selected-suite)
-       base))))
-
-(defn canonical-rendezvous-reveal-str
-  "Computes canonical string for Phase 2 :rendezvous-reveal caller signature."
-  [session-id caller callee offer-hash caller-x25519 epoch]
-  (str "bitecho-rendezvous-reveal-v1|"
-       session-id "|" caller "|" callee "|" offer-hash "|"
-       caller-x25519 "|" (long epoch)))
-
 (defn- rdv-header-payload [caller callee offer-hash ep burn topic hn dac-id suites]
   (cond-> {:caller caller :callee callee :offer-hash offer-hash :epoch (long ep)
            :burn (long burn) :topic (str topic) :home-node hn :dac-id (or dac-id "")}
@@ -2115,12 +2079,11 @@
             (let [dac-id (when (and wire-dac (:ok? dac-check))
                            (or (:dac-id (:dac dac-check)) (get (:dac dac-check) "dac_id")))
                   suites (or (:crypto-suites msg) (get msg "crypto_suites") (get msg "crypto-suites"))
-                  header-str (canonical-rendezvous-header-str caller callee offer-hash epoch burn topic home-node dac-id suites)
                   suite-neg (sealed/negotiate-crypto-suite (or suites [sealed/suite-v1-chacha20poly1305])
                                                            (rendezvous-classical-suites (:crypto-suites state)))
                   valid-sig? (and (:ok? suite-neg)
-                                  (boolean (:ok? (principal/verify-dual-wire
-                                                  caller header-str "bitecho-rendezvous-header-v1"
+                                  (boolean (:ok? (principal/verify-wire
+                                                  caller "bitecho-rendezvous-header-v1"
                                                   (rdv-header-payload caller callee offer-hash epoch burn topic home-node dac-id suites) (:signature msg)))))]
               (if-not valid-sig?
                 [state []]
@@ -2182,10 +2145,9 @@
                                       (contains? sealed/supported-crypto-suites sel-str))
                                  (contains? offered-suites sealed/suite-v1-chacha20poly1305))
                   effective-suite (or sel-str sealed/suite-v1-chacha20poly1305)
-                  ack-str (canonical-rendezvous-ack-str (:caller msg) (:callee msg) offer-hash callee-x25519 epoch ack-sig sel-str)
                   sig-valid? (and suite-valid?
-                                  (boolean (:ok? (principal/verify-dual-wire
-                                                  (:callee msg) ack-str "bitecho-rendezvous-ack-v1"
+                                  (boolean (:ok? (principal/verify-wire
+                                                  (:callee msg) "bitecho-rendezvous-ack-v1"
                                                   (rdv-ack-payload (:caller msg) (:callee msg) offer-hash callee-x25519 epoch ack-sig sel-str) (:signature msg)))))]
               (if-not (and ack-valid? sig-valid?)
                 [state []]
@@ -2292,8 +2254,8 @@
                  (if-not commitment-valid?
                    [state []]
                    (let [ep (long (:epoch msg))
-                         sig-ver (principal/verify-dual-wire
-                                  caller (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 ep)
+                         sig-ver (principal/verify-wire
+                                  caller
                                   "bitecho-rendezvous-reveal-v1"
                                   (rdv-reveal-payload sid caller callee offer-hash caller-x25519 ep) (:signature msg))]
                      (if-not (true? (:ok? sig-ver))

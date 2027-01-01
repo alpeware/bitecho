@@ -4,8 +4,7 @@
    with `bitecho.light-node.core`, legacy-state migration monotonicity, wire
    compatibility bounds, and `Axiom 2912 L2` secret stripping preserving
    intentional `:backup-key`/`:public-key` fields."
-  (:require [bitecho.config :as config]
-            [bitecho.hub.persistence :as hub-pers]
+  (:require [bitecho.hub.persistence :as hub-pers]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -73,17 +72,14 @@
                        (= (:storage-pointers m1) (:storage-pointers m2))
                        (= (:artifact-pointers m1) (:artifact-pointers m2))))))
 
-(defspec ^{:doc "Wire version and format compatibility enforce rolling-upgrade <=1 step window and reject reserved formats."}
+(defspec ^{:doc "Wire version and format validation enforce supported version range and reject reserved formats."}
   prop-wire-version-and-format-compat 40
-  (prop/for-all [v1 (gen/choose 1 4)
-                 v2 (gen/choose 1 4)
+  (prop/for-all [v (gen/choose 1 4)
                  fmt (gen/elements ["fressian-v1" :fressian-v1 "transit-json" "transit-msgpack" "unknown-v9"])]
-                (let [ver-ok? (config/rolling-upgrade-compatible? v1 v2)
-                      expected-ver-ok? (and (<= hub-pers/min-supported-wire-version v1 hub-pers/max-supported-wire-version)
-                                            (<= hub-pers/min-supported-wire-version v2 hub-pers/max-supported-wire-version)
-                                            (<= (if (< v1 v2) (- v2 v1) (- v1 v2)) 1))
-                      fmt-res (hub-pers/check-wire-format-compatibility {:wire-format fmt})]
-                  (and (= expected-ver-ok? ver-ok?)
+                (let [ver-res (hub-pers/validate-wire-version {:protocol-version v})
+                      expected-ver-ok? (<= hub-pers/min-supported-wire-version v hub-pers/max-supported-wire-version)
+                      fmt-res (hub-pers/validate-wire-format {:wire-format fmt})]
+                  (and (= expected-ver-ok? (true? (:ok? ver-res)))
                        (if (contains? #{"fressian-v1" :fressian-v1} fmt)
                          (true? (:ok? fmt-res))
                          (false? (:ok? fmt-res)))))))
@@ -95,6 +91,6 @@
                           hub-pers/extract-legacy-inline-blobs hub-pers/dedup-light-state-for-persistence
                           hub-pers/hydrate-light-state-after-decode hub-pers/encode-light-state
                           hub-pers/decode-light-state hub-pers/migrate-light-state
-                          hub-pers/init-light-state config/rolling-upgrade-compatible?])
+                          hub-pers/init-light-state hub-pers/validate-wire-version hub-pers/validate-wire-format])
              (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true}))
              (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"}))))))

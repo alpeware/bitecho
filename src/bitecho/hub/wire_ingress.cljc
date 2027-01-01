@@ -590,8 +590,8 @@
   ([state raw-payload-or-event crypto-mode transport-opts]
    (handle-wire-payload state raw-payload-or-event crypto-mode transport-opts nil))
   ([state raw-payload-or-event crypto-mode transport-opts opts]
-   (let [check-ver-fn (or (:check-wire-version-fn opts) hub-pers/check-wire-version-compatibility)
-         check-fmt-fn (or (:check-wire-format-fn opts) hub-pers/check-wire-format-compatibility)
+   (let [check-ver-fn (or (:check-wire-version-fn opts) hub-pers/validate-wire-version)
+         check-fmt-fn (or (:check-wire-format-fn opts) hub-pers/validate-wire-format)
          eff-subs-fn (or (:effective-subscribed-subnets-fn opts) hub-common/effective-subscribed-subnets)
          eff-skew-fn (or (:effective-skew-limit-fn opts) hub-pers/effective-wire-epoch-skew-limit)
          enq-fn (or (:enqueue-events-fn opts)

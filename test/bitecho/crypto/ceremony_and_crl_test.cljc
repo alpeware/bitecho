@@ -24,7 +24,6 @@
                [bitecho.hub.common :as hub-common]
                [bitecho.hub.dispatch :as hub-dispatch]
                [bitecho.hub.federation :as hub-fed]
-               [bitecho.hub.identity :as hub-identity]
                [bitecho.hub.persistence :as hub-pers]
                [bitecho.hub.session :as hub-session]
                [bitecho.light-node.args :as light-args]
@@ -180,13 +179,10 @@
         (is (= kdesc (get-in st-init [:validator-keys pid])))))))
 
 (deftest test-light-node-directory-and-dm-require-pqc
-  (testing "check-directory-suite-compatibility rejects classical-only descriptor when :require-pqc? true"
-    (let [desc {:nickname "alice"
-                :crypto-suites [sealed/suite-v1-chacha20poly1305]}
-          res (hub-identity/check-directory-suite-compatibility
-               desc sealed/default-crypto-suites {:require-pqc? true})]
+  (testing "sealed/negotiate-crypto-suite rejects classical-only descriptor when :require-pqc? true"
+    (let [res (sealed/negotiate-crypto-suite
+               [sealed/suite-v1-chacha20poly1305] sealed/default-crypto-suites {:require-pqc? true})]
       (is (and (false? (:ok? res))
-               (false? (:compatible? res))
                (= "pqc-suite-required" (:error res))))))
 
   (testing "hub-dispatch/handle-command :send rejects classical session when :require-pqc? true"
@@ -3288,8 +3284,11 @@
                       :home-set ["node1.bitecho.org"]
                       :epoch 100
                       :expires-epoch 200}
-            canon-str (str "bitecho-directory-pop-v1|bitecho.org|vector-pqc|" (:principal-id s2) "|node1.bitecho.org|100|")
-            desc (assoc pop-base :principal-proof (sign-mldsa65 s2 :pointer (fressian/utf8->bytes canon-str)))
+            canon-bytes (:bytes (principal/signing-bytes "bitecho-directory-pop-v1"
+                                                         {:domain "bitecho.org" :nickname "vector-pqc"
+                                                          :pubkey (:principal-id s2) :home-set ["node1.bitecho.org"]
+                                                          :epoch 100 :prev-pubkey ""}))
+            desc (assoc pop-base :principal-proof (sign-mldsa65 s2 :pointer canon-bytes))
             blob (data/make-blob (fressian/encode-wire desc) "application/fressian")
             dir-tuple ["bitecho-pointer-directory-entity-v2" "bitecho.org/dir" "dir/vector-pqc" 1 (:blob/cid blob)]
             base-ptr {:pointer/subnet "bitecho.org/dir"
@@ -3417,16 +3416,18 @@
                       :home-set ["node1.bitecho.org"]
                       :epoch 200
                       :expires-epoch 300}
-            canon-bytes (fressian/utf8->bytes
-                         (str "bitecho-directory-pop-v1|bitecho.org|rot-pqc|"
-                              (:principal-id s2) "|node1.bitecho.org|200|" (:principal-id s1)))
+            canon-bytes (:bytes (principal/signing-bytes "bitecho-directory-pop-v1"
+                                                         {:domain "bitecho.org" :nickname "rot-pqc"
+                                                          :pubkey (:principal-id s2) :home-set ["node1.bitecho.org"]
+                                                          :epoch 200 :prev-pubkey (:principal-id s1)}))
             pop-pqc (assoc pop-base
                            :principal-proof (sign-mldsa65 s2 :pointer canon-bytes)
                            :rotation-principal-proof (sign-mldsa65 s1 :pointer canon-bytes))
             pop-missing-rot (dissoc pop-pqc :rotation-principal-proof)
-            ed-canon (fressian/utf8->bytes
-                      (str "bitecho-directory-pop-v1|bitecho.org|rot-ed|"
-                           (:pub-hex ed2) "|node1.bitecho.org|200|" (:pub-hex ed1)))
+            ed-canon (:bytes (principal/signing-bytes "bitecho-directory-pop-v1"
+                                                      {:domain "bitecho.org" :nickname "rot-ed"
+                                                       :pubkey (:pub-hex ed2) :home-set ["node1.bitecho.org"]
+                                                       :epoch 200 :prev-pubkey (:pub-hex ed1)}))
             pop-ed {:domain "bitecho.org"
                     :nickname "rot-ed"
                     :pubkey (:pub-hex ed2)

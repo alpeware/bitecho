@@ -1565,10 +1565,10 @@
           {:ok? false :status 404 :body "Not Found"})))))
 
 (defn check-legacy-http-sunset
-  "Evaluates `transport-rpc/legacy-http-route-allowed?` from unified runtime/config/env inputs."
+  "Evaluates `transport-rpc/http-protocol-route-allowed?` from unified runtime/config/env inputs."
   [clean-path {:keys [rt env-enforced? env-epoch current-epoch]}]
   (let [opt #(or (get rt %) (get-in rt [:config %]))]
-    (transport-rpc/legacy-http-route-allowed?
+    (transport-rpc/http-protocol-route-allowed?
      clean-path
      {:paid-reads-enabled? (boolean (opt :paid-reads-enabled?))
       :legacy-http-sunset-enforced? (boolean (or (opt :legacy-http-sunset-enforced?) env-enforced?))

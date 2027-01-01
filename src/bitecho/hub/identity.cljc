@@ -10,12 +10,10 @@
             [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.record :as record]
-            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -191,11 +189,10 @@
                                        kem-ok? (or (nil? raw-kem) (:ok? kem-res))
                                        kem-str (when (and kem-ok? (some? raw-kem))
                                                  (sb/canonical-kem-keys-str (:kem-keys kem-res)))
-                                       canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
                                        canon-payload (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
                                        pop-valid? (boolean (and kem-ok?
-                                                                (:ok? (principal/verify-dual-wire
-                                                                       norm-pub canonical-str "bitecho-directory-pop-v1"
+                                                                (:ok? (principal/verify-wire
+                                                                       norm-pub "bitecho-directory-pop-v1"
                                                                        canon-payload (:pop-signature pop-m)))))]
                                    (if-not pop-valid?
                                      false
@@ -207,8 +204,8 @@
                                                                   norm-prev
                                                                   (not= norm-prev norm-pub))]
                                          (boolean (and rot-keys-valid?
-                                                       (:ok? (principal/verify-dual-wire
-                                                              norm-prev canonical-str "bitecho-directory-pop-v1"
+                                                       (:ok? (principal/verify-wire
+                                                              norm-prev "bitecho-directory-pop-v1"
                                                               canon-payload rot-sig)))))
                                        true))))))) false))
 
@@ -384,20 +381,12 @@
       (seq rot-sig) (assoc :rotation-signature rot-sig))))
 
 (defn directory-descriptor-signing-payload
-  "Returns canonical UTF-8 signing bytes for a directory attestation descriptor map."
+  "Returns canonical Fressian signing bytes for a directory attestation descriptor map."
   [desc]
   (let [d (normalize-wire-map desc)
         kem-res (when-let [rk (:kem-keys d)] (sb/normalize-kem-keys-input rk))
-        c (canonical-directory-descriptor d (when (:ok? kem-res) (:kem-keys kem-res)))
-        suites-str (when (seq (:crypto-suites c)) (str/join "," (:crypto-suites c)))
-        kem-str (when-let [nk (:kem-keys c)] (sb/canonical-kem-keys-str nk))
-        base (str "bitecho-directory-attestation-v1|" (:domain c) "|" (:nickname c) "|" (:pubkey c) "|"
-                  (str/join "," (:home-set c)) "|" (or (:mailbox c) "") "|" (:issued-epoch c) "|"
-                  (:expires-epoch c) "|" (or (:prev-pubkey c) "") "|" (:pop-signature c) "|"
-                  (or (:rotation-signature c) ""))]
-    (fressian/utf8->bytes (cond-> base
-                            (seq suites-str) (str "|" suites-str)
-                            kem-str (str "|kem=" kem-str)))))
+        c (canonical-directory-descriptor d (when (:ok? kem-res) (:kem-keys kem-res)))]
+    (:bytes (principal/signing-bytes "bitecho-directory-v1" c))))
 
 (defn- build-directory-descriptor-base
   [pop-map {:keys [mailbox issued-epoch expires-epoch]}]
@@ -577,8 +566,8 @@
                                              (or (not require-pqc-identity?)
                                                  (principal/pqc-signer-alg? (:signer-alg vr)))
                                              (principal/principal-equal? desc-dir-pub (:principal-id vr) rotation-registry))))
-                             (let [ver (principal/verify-dual-wire
-                                        desc-dir-pub payload-bytes "bitecho-directory-v1"
+                             (let [ver (principal/verify-wire
+                                        desc-dir-pub "bitecho-directory-v1"
                                         (canonical-directory-descriptor desc (:kem-keys kem-res))
                                         (:directory-signature desc)
                                         {:allow-v0? true :rotation-registry rotation-registry})]
@@ -593,40 +582,6 @@
                                     (:principal-proof desc) (assoc :principal-proof (:principal-proof desc)))}
                (and (sequential? dir-sig-ok?) (seq dir-sig-ok?)) (assoc :effects (vec dir-sig-ok?)))))))
      (catch #?(:clj Exception :cljs :default) _ {:ok? false :valid? false :error "malformed-descriptor"}))))
-
-(defn check-directory-suite-compatibility
-  "Inspects a directory descriptor and validates compatibility with local crypto-suites.
-   When `{:require-pqc? true}` is supplied, classical-only or legacy descriptors fail closed
-   with `:error \"pqc-suite-required\"`.
-   Returns {:ok? true :compatible? true :selected-suite suite ...} on match,
-   or {:ok? false :compatible? false :error reason} on incompatibility."
-  ([descriptor]
-   (check-directory-suite-compatibility descriptor sealed/default-crypto-suites nil))
-  ([descriptor local-suites]
-   (check-directory-suite-compatibility descriptor local-suites nil))
-  ([descriptor local-suites opts]
-   (let [desc (normalize-wire-map descriptor)
-         desc-suites (:crypto-suites desc)
-         require-pqc? (boolean (:require-pqc? opts))]
-     (if (seq desc-suites)
-       (let [neg (sealed/negotiate-crypto-suite desc-suites local-suites {:require-pqc? require-pqc?})]
-         (if (:ok? neg)
-           {:ok? true :compatible? true :selected-suite (:selected-suite neg) :descriptor-suites desc-suites}
-           {:ok? false
-            :compatible? false
-            :error (if (= "pqc-suite-required" (:error neg))
-                     "pqc-suite-required"
-                     "incompatible-directory-crypto-suites")
-            :descriptor-suites desc-suites
-            :local-suites (vec local-suites)}))
-       (if require-pqc?
-         {:ok? false :compatible? false :error "pqc-suite-required"}
-         ;; Legacy descriptor without suite advertisement defaults to chacha20-poly1305
-         (let [legacy-supported? (contains? (set (map #(if (keyword? %) (name %) (str %)) local-suites))
-                                            sealed/suite-v1-chacha20poly1305)]
-           (if legacy-supported?
-             {:ok? true :compatible? true :selected-suite sealed/suite-v1-chacha20poly1305 :legacy? true}
-             {:ok? false :compatible? false :error "legacy-descriptor-incompatible"})))))))
 
 (defn parse-directory-descriptor-text
   "Extracts and parses a directory descriptor map from raw JSON, raw EDN,

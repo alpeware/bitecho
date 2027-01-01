@@ -21,16 +21,6 @@
   "Current protocol and release milestone version."
   "0.23.28")
 
-(defn rolling-upgrade-compatible?
-  "Pure predicate checking whether two wire protocol versions are within the
-   rolling-upgrade compatibility window (`<= 1` step difference) and in `[1, 2]`."
-  [v1 v2]
-  (and (integer? v1)
-       (integer? v2)
-       (<= 1 (long v1) 2)
-       (<= 1 (long v2) 2)
-       (<= (let [d (- (long v1) (long v2))] (if (neg? d) (- d) d)) 1)))
-
 (def ratified-theta-star
   "Selected Monte Carlo Tokenomics v2.1 Pareto-optimal parameter vector (`BIP-009` / `P-DEPLOY-9`)."
   {:k-bps 5000
@@ -74,10 +64,6 @@
   #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
     "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
     "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"})
-
-(def legacy-unbound-offer-hash-sunset
-  "Sunset ISO timestamp after which unbound offer hashes (|net:<uri> missing) are strictly rejected."
-  "2026-12-31")
 
 ;; ---------------------------------------------------------------------------
 ;; Network URI Registry & Root Subnet Equivalence (Milestone D23)

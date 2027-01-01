@@ -974,7 +974,7 @@
          target (schema/normalize-cid64 (:pointer/target pointer))
          actual-auth (norm-pk (:pointer/authority pointer))
          rot-chk (when (and (map? rot-reg) actual-auth)
-                   (principal/check-dual-identity-write rot-reg actual-auth))
+                   (principal/check-authoritative-write rot-reg actual-auth))
          ptr-sub (some-> (:pointer/subnet pointer) str str/trim not-empty)
          ptr-path (some-> (:pointer/path pointer) str str/trim not-empty)
          exp-sub (some-> expected-subnet str str/trim not-empty)

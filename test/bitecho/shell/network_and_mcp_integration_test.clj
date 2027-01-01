@@ -144,9 +144,9 @@
          bip-cid "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
          patch-cid "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
          claim-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk a-pk)
-         m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
-         b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
-         a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
+         m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/encode-canonical claim-msg)))
+         b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/encode-canonical claim-msg)))
+         a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/encode-canonical claim-msg)))
          env {:amount gross
               :payer m-pk
               :maintainer m-pk
@@ -457,9 +457,9 @@
           take-bps 50
           builder-bps 8500
           claim-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk a-pk)
-          m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
-          b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
-          a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
+          m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/encode-canonical claim-msg)))
+          b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/encode-canonical claim-msg)))
+          a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/encode-canonical claim-msg)))
           env {:amount gross
                :payer m-pk
                :maintainer m-pk
@@ -487,8 +487,8 @@
 
       ;; 2. Sybil collusion (builder == auditor) is rejected by the puzzle
       (let [sybil-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk b-pk)
-            sybil-m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes sybil-msg)))
-            sybil-b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes sybil-msg)))
+            sybil-m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/encode-canonical sybil-msg)))
+            sybil-b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/encode-canonical sybil-msg)))
             sybil-sol {:mode :settle
                        :builder b-pk
                        :auditor b-pk
@@ -636,8 +636,8 @@
                 cli/canonical-cli-verbs)
              (= 74 (count cli/supported-cli-verbs))))
     (doseq [v cli/supported-cli-verbs]
-      (is (contains? cli/legacy-verb-desugar-table v) (str "Missing legacy verb in desugar table: " v))
-      (let [entry (get cli/legacy-verb-desugar-table v)]
+      (is (contains? cli/verb-alias-desugar-table v) (str "Missing legacy verb in desugar table: " v))
+      (let [entry (get cli/verb-alias-desugar-table v)]
         (is (contains? cli/canonical-cli-verbs-set (:canonical entry))
             (str "Legacy verb " v " must map to one of the 12 canonical verbs"))))
     (doseq [alias-v ["serve" "ctl" "wait-event" "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]]

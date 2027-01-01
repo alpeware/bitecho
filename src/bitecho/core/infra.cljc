@@ -904,6 +904,51 @@
             ingress-target
             {:host h :port p})))))
 
+(defn- normalize-node-entries
+  [m]
+  (cond
+    (map? m) (for [[k v] m :when (map? v)]
+               (assoc v :node-id (or (:node-id v) (:id v) (:node/id v) k)))
+    (sequential? m) m
+    :else nil))
+
+(defn build-ingress-routes
+  "Purely builds `:ufrag-routes` and `:sni-routes` from cluster config and bootstrap nodes."
+  [config val-bootstrap]
+  (let [node-entries (concat (normalize-node-entries (get-in config [:validator :cluster :nodes]))
+                             (when (map? val-bootstrap)
+                               (normalize-node-entries (:nodes val-bootstrap)))
+                             (normalize-node-entries (get-in config [:cluster :nodes])))
+        raw-my-id (or (:node/id config)
+                      (:node-id config)
+                      (get-in config [:validator :node/id])
+                      (get-in config [:validator :node-id])
+                      (get-in config [:node :node-id]))
+        my-node-id (when raw-my-id (keyword (name raw-my-id)))
+        local-ingress (get-in config [:http :ingress-target] {:host "127.0.0.1" :port 5010})
+        connect-routes (get-in config [:http :connect-routes] {})]
+    (reduce
+     (fn [acc node]
+       (let [raw-nid (schema/kget node :node-id :id :node/id)
+             node-id (when raw-nid (keyword (name raw-nid)))
+             self? (and (some? my-node-id) (= node-id my-node-id))
+             ip (schema/kget node :ip :ip4)
+             port (int (or (:agent-tcp-port node) (:agent-port node) (:port node) 5010))
+             ice-ufrag (when-let [u (or (:ice-ufrag node) (get-in node [:ice-creds :ufrag]))]
+                         (str/lower-case (str u)))
+             ingress-host (when-let [h (:ingress-host node)]
+                            (str/lower-case (str h)))]
+         (if (and (not self?) (nil? ip))
+           acc
+           (let [target (if self? local-ingress {:host ip :port port})]
+             (cond-> acc
+               ice-ufrag (assoc-in [:ufrag-routes ice-ufrag] target)
+               ingress-host (-> (assoc-in [:sni-routes ingress-host] target)
+                                (assoc-in [:sni-routes (str ingress-host ":443")] target)))))))
+     {:ufrag-routes {}
+      :sni-routes (into {} (for [[k v] connect-routes] [(str/lower-case (str k)) v]))}
+     node-entries)))
+
 ;; =============================================================================
 ;; 5. Artifact Pointer & Blob Normalization
 ;; =============================================================================

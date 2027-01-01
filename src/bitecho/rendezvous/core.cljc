@@ -155,8 +155,8 @@
                                    verify-data (fn [data]
                                                  (platform/safe-try #(boolean
                                                                       (or (:ok? (principal/verify pub-bytes data sig-bytes))
-                                                                          (:ok? (principal/verify-dual-wire
-                                                                                 pub-bytes nil "bitecho-rendezvous-ack-v1"
+                                                                          (:ok? (principal/verify-wire
+                                                                                 pub-bytes "bitecho-rendezvous-ack-v1"
                                                                                  {:callee (:callee ack)
                                                                                   :home-node (normalize-home-node (:home-node ack))
                                                                                   :epoch (:epoch ack)
@@ -282,7 +282,7 @@
                        :coordinator-pubkey (str coord-pub)}
               payload (subnet-advertisement-payload base-ad)
               valid? (boolean (or (:ok? (principal/verify (str coord-pub) payload sig))
-                                  (:ok? (principal/verify-dual-wire (str coord-pub) nil "bitecho-subnet-ad-v1" base-ad sig))))]
+                                  (:ok? (principal/verify-wire (str coord-pub) "bitecho-subnet-ad-v1" base-ad sig))))]
           (if valid?
             {:ok? true :advertisement (assoc base-ad :signature sig)}
             {:ok? false :error "invalid-signature"}))))))

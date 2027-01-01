@@ -50,7 +50,7 @@
                      [v (select-keys e [:canonical :domain-cmd])]))
                  schema/cli-verb-catalog)))
 
-(def legacy-verb-desugar-table "Projected from `schema/cli-verb-catalog` (`:legacy`)." (desugar-group :legacy))
+(def verb-alias-desugar-table "Projected from `schema/cli-verb-catalog` (`:legacy`)." (desugar-group :legacy))
 (def runner-alias-desugar-table "Projected from `schema/cli-verb-catalog` (`:runner`)." (desugar-group :runner))
 (def memento-verb-desugar-table "Projected from `schema/cli-verb-catalog` (`:memento`)." (desugar-group :memento))
 (def chunked-artifact-verb-desugar-table "Projected from `schema/cli-verb-catalog` (`:chunked`)." (desugar-group :chunked))
@@ -1018,11 +1018,11 @@
   (let [res (build-cmd-map-inner verb tokens)]
     (if (and (map? res)
              (nil? (get res "canonical_cmd"))
-             (contains? legacy-verb-desugar-table verb)
+             (contains? verb-alias-desugar-table verb)
              (not (contains? canonical-cli-verbs-set verb)))
       (assoc res
              "legacy_verb" verb
-             "canonical_cmd" (get-in legacy-verb-desugar-table [verb :canonical]))
+             "canonical_cmd" (get-in verb-alias-desugar-table [verb :canonical]))
       res)))
 
 (defn desugar-cli-cmd-map
@@ -1275,8 +1275,8 @@
                      "verb" v
                      "canonical_verb" canon}
                     canon-help))
-           (if-let [legacy-entry (get legacy-verb-desugar-table v)]
-             (let [canon (:canonical legacy-entry)
+           (if-let [alias-entry (get verb-alias-desugar-table v)]
+             (let [canon (:canonical alias-entry)
                    canon-help (get verb-help-catalog canon)
                    non-deprecated-domain? (= "storage-put" v)]
                (cond-> (merge {"ok" true
@@ -1292,11 +1292,11 @@
               "verbs" canonical-cli-verbs
               "onboarding_verbs" ["faucet-claim"]})))))))
 
-(defn legacy-verb-diagnostics
-  "BIP-039 Wave B (Rule 5): Returns `{:deprecated? bool :diagnostics [...]}` when `verb`
-   is a Phase-1 deprecated legacy verb that desugars to a 1-of-13 canonical verb."
+(defn verb-alias-diagnostics
+  "Returns `{:deprecated? bool :diagnostics [...]}` when `verb` is a deprecated alias
+   that desugars to a 1-of-13 canonical verb."
   [verb]
-  (let [entry (get legacy-verb-desugar-table verb)]
+  (let [entry (get verb-alias-desugar-table verb)]
     (if (and entry (not (contains? canonical-cli-verbs-set verb)))
       {:deprecated? true
        :diagnostics [{:fx/type :fx/diagnose
@@ -1342,7 +1342,7 @@
               norm-map (cond-> (assoc str-map "cmd" verb)
                          help? (assoc "help" true))
               cmd-map (desugar-cli-cmd-map norm-map)
-              {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
+              {:keys [deprecated? diagnostics]} (verb-alias-diagnostics verb)]
           {:ok? true
            :verb verb
            :cmd verb
@@ -1384,7 +1384,7 @@
                   raw-cmd-map (cond-> (build-cmd-map verb tokens)
                                 help? (assoc "help" true))
                   cmd-map (desugar-cli-cmd-map raw-cmd-map)
-                  {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
+                  {:keys [deprecated? diagnostics]} (verb-alias-diagnostics verb)]
               {:ok? true
                :verb verb
                :cmd verb

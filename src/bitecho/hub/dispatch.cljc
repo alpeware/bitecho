@@ -479,14 +479,14 @@
               legacy-verb (or (get effective-map "legacy_verb")
                               (when (and (nil? (get raw-effective "canonical_cmd"))
                                          (string? raw-cmd)
-                                         (contains? cli/legacy-verb-desugar-table raw-cmd)
+                                         (contains? cli/verb-alias-desugar-table raw-cmd)
                                          (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
                                 raw-cmd))
               legacy-diag (when legacy-verb
                             {:fx/type :fx/diagnose :reason :legacy-verb-used
                              :legacy-verb legacy-verb
                              :canonical-verb (or (get effective-map "canonical_cmd")
-                                                 (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
+                                                 (get-in cli/verb-alias-desugar-table [legacy-verb :canonical]))})
               state (if legacy-verb (hub-common/bump-diag state :legacy-verb-used) state)
               cmd-name (schema/kget effective-map "cmd" :cmd)
               raw-min-balance (schema/kget effective-map "min_balance" "min-balance" :min-balance :min_balance)

@@ -101,7 +101,7 @@
 (defn- receipt-sig-valid-or-exempt?
   "Returns true if the receipt signature (or ML-DSA-65 `:principal-proof`) is valid for
    `expected-pubkey`, or if unsigned receipts are permitted by state config / gossip-burn exemption.
-   Enforces `principal/check-dual-identity-write` for value-moving receipts so retired Ed25519 keys
+   Enforces `principal/check-authoritative-write` for value-moving receipts so retired Ed25519 keys
    cannot drain migrated `echp1...` balances via `:settle-intent`, `:lock-intent`, `:bounty-create`,
    `:bounty-settle`, or non-gossip `:burn`.
    For rotated `echp1...` principals, unsigned non-`gossip-burn` receipts are NEVER exempt.
@@ -126,7 +126,7 @@
                                (not non-debiting-rendezvous?)
                                rot-reg
                                (string? canon-pk)
-                               (not (:ok? (principal/check-dual-identity-write rot-reg canon-pk)))))
+                               (not (:ok? (principal/check-authoritative-write rot-reg canon-pk)))))
         exempt? (or (true? (:allow-unsigned-legacy-receipts? state))
                     gossip-burn?
                     (and (not v1-principal?)
@@ -2686,7 +2686,7 @@
   (let [rot-reg (:rotation-registry state)]
     (if (or (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))
             (boolean (and rot-reg (string? payer-hex)
-                          (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex))))))
+                          (not (:ok? (principal/check-authoritative-write rot-reg payer-hex))))))
       (diag-reject state :retired-principal-write-rejected {:verb verb :payer payer-hex})
       {:state state :commands []})))
 
@@ -3844,7 +3844,7 @@
   (let [rot-reg (:rotation-registry state)
         retired? (boolean (and rot-reg
                                (string? payer-hex)
-                               (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex)))))
+                               (not (:ok? (principal/check-authoritative-write rot-reg payer-hex)))))
         v1-payer? (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))]
     (cond
       retired? false
@@ -5291,7 +5291,7 @@
   [state event actor-id sender-hex]
   (let [rot-reg (:rotation-registry state)]
     (cond
-      (and rot-reg (string? actor-id) (not (:ok? (principal/check-dual-identity-write rot-reg actor-id)))) false
+      (and rot-reg (string? actor-id) (not (:ok? (principal/check-authoritative-write rot-reg actor-id)))) false
       (and (string? actor-id) (string/starts-with? (string/lower-case actor-id) "echp1"))
       (payer-write-authorized? state event actor-id sender-hex)
       :else (or (nil? sender-hex) (= actor-id sender-hex) (verify-receipt-sig? event actor-id)))))

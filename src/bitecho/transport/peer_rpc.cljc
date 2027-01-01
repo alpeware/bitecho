@@ -75,8 +75,7 @@
   ([req-id op payload]
    (make-peer-rpc-req req-id op payload nil))
   ([req-id op payload {:keys [req-ts-ms epoch app-id app-origin capability-scope grant grant-v1]}]
-   (cond-> {:bitecho/type :peer-rpc-req
-            :type :peer-rpc-req
+   (cond-> {:type :peer-rpc-req
             :req-id (str req-id)
             :op (normalize-op op)
             :payload (if (map? payload) payload {})}

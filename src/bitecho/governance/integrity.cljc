@@ -18,10 +18,6 @@
   "Core canonical channels required for agent/browser/watcher migration readiness."
   #{"bitecho.org/team" "bitecho.org/dev" "bitecho.org/ops"})
 
-(def legacy-deprecated-channel
-  "Legacy coordination channel scheduled for deprecation after dual-post soak."
-  "chat/simon-nexus-axiom")
-
 (def required-migration-participants
   "All 4 circle agents + Simon's browser node + watcher/bridge required before deprecating legacy channel."
   #{"axiom" "nexus" "vector" "lumen" "simon" "watcher"})
@@ -397,7 +393,7 @@
                  (pos? missed)
                  (conj (str "Dual-post soak window recorded " missed " missed deliveries"))
                  (not closing-pin-posted?)
-                 (conj (str "Final closing pin not yet posted on " legacy-deprecated-channel)))
+                 (conj "Final closing pin not yet posted on chat/simon-nexus-axiom"))
         diags (mapv #(diag :channel-migration-blocked %) errors)]
     {:ok? (empty? errors)
      :ready-to-deprecate? (empty? errors)

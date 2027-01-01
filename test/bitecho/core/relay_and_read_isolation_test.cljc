@@ -1131,8 +1131,9 @@
         epoch 10
         msg-id (hub-msg/compute-broadcast-msg-id subnet-id pid seq-n text)
         dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
-        sig-str (hub-msg/canonical-broadcast-str subnet-id pid seq-n msg-id text epoch dac-id)
-        sig-hex (basalt/bytes->hex (crypto/sign priv (fressian/utf8->bytes sig-str)))
+        sig-hex (:sig (principal/prove-wire priv "bitecho-broadcast-v1"
+                                            {:subnet-id subnet-id :sender pid :seq seq-n :msg-id msg-id
+                                             :text text :epoch epoch :dac-id (or dac-id "")}))
         inner (cond-> {:bitecho/type :p2p-broadcast
                        :type :p2p-broadcast
                        :sender pid

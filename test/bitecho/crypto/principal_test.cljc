@@ -440,7 +440,7 @@
                                      (true? (:ok? r)))))
 
                           :write-v0
-                          (let [chk (principal/check-dual-identity-write reg v0-id)]
+                          (let [chk (principal/check-authoritative-write reg v0-id)]
                             (if rotated?
                               (recur (rest rem-cmds) reg acct-writes rotated?
                                      (and (false? (:ok? chk))
@@ -449,7 +449,7 @@
                               (recur (rest rem-cmds) reg (update acct-writes v0-id inc) rotated? (true? (:ok? chk)))))
 
                           :write-v1
-                          (let [chk (principal/check-dual-identity-write reg v1-id)]
+                          (let [chk (principal/check-authoritative-write reg v1-id)]
                             (recur (rest rem-cmds) reg (update acct-writes v1-id inc) rotated? (true? (:ok? chk))))
 
                           :read-v0
@@ -743,10 +743,9 @@
               :issued-epoch issued-epoch
               :expires-epoch expires-epoch
               :max-spend-per-epoch max-spend-per-epoch
-              :scopes scopes}
-        canon-str (data/canonical-dac-string base)
+              :scopes (vec (sort scopes))}
         dac-id (data/canonical-dac-id base)
-        sig (basalt/bytes->hex (crypto/sign (:private anchor-kp) (fressian/utf8->bytes canon-str)))]
+        sig (:sig (principal/prove (:private anchor-kp) (:bytes (principal/signing-bytes "bitecho-dac-v1" base))))]
     (assoc base :dac-id dac-id :signature sig)))
 
 (deftest dac-v1-cutover-differential-parity-test

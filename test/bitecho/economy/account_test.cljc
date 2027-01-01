@@ -419,41 +419,22 @@
         sig-a-fail (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "FAIL")
         bare-pass-sig (let [sig (crypto/sign (:privkey-bytes verifier) (fressian/utf8->bytes "PASS"))]
                         (if (string? sig) (str/lower-case sig) (basalt/bytes->hex sig)))]
-    (testing "Canonical verdict string embeds version domain, normalized escrow-id, deliverable-hash, and verdict"
-      (is (= (str "bitecho-escrow-verdict-v1|" eid-a "|" dhash-1 "|PASS")
-             (escrow/canonical-escrow-verdict-str (str "  " (str/upper-case eid-a) " ")
-                                                  (str/upper-case dhash-1)
-                                                  :pass)))
-      (is (= (str "bitecho-escrow-verdict-v1|" eid-a "||PASS")
-             (escrow/canonical-escrow-verdict-str eid-a "PASS"))))
-
     (testing "Valid escrow-bound PASS verdict verifies cleanly ONLY for exact escrow, deliverable, verdict, and signer"
       (is (and (string? sig-a)
                (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a))
                (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" sig-a-no-dhash))))
-      ;; Cross-escrow PASS replay MUST fail closed
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-b dhash-1 "PASS" sig-a)))
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-b "PASS" sig-a-no-dhash)))
-      ;; Bare "PASS" signature (without escrow-id binding) MUST fail closed
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" bare-pass-sig)))
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" bare-pass-sig)))
-      ;; Deliverable mismatch MUST fail closed
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-2 "PASS" sig-a)))
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "" "PASS" sig-a)))
-      ;; FAIL verdict cannot settle PASS check; wrong signer rejected
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a-fail)))
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex other-verifier) eid-a dhash-1 "PASS" sig-a))))
+      (is (every? (fn [[v eid dh sig]] (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex v) eid dh "PASS" sig)))
+                  [[verifier eid-b dhash-1 sig-a] [verifier eid-b "" sig-a-no-dhash]
+                   [verifier eid-a dhash-1 bare-pass-sig] [verifier eid-a "" bare-pass-sig]
+                   [verifier eid-a dhash-2 sig-a] [verifier eid-a "" sig-a]
+                   [verifier eid-a dhash-1 sig-a-fail] [other-verifier eid-a dhash-1 sig-a]])))
 
     (testing "Fail-closed rejection on blank escrow-id, blank verdict, or delimiter smuggling"
-      (is (and (nil? (escrow/canonical-escrow-verdict-str "" dhash-1 "PASS"))
-               (nil? (escrow/canonical-escrow-verdict-str "   " dhash-1 "PASS"))
-               (nil? (escrow/canonical-escrow-verdict-str nil dhash-1 "PASS"))
-               (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 ""))
-               (nil? (escrow/canonical-escrow-verdict-str (str eid-a "|extra") dhash-1 "PASS"))
-               (nil? (escrow/canonical-escrow-verdict-str eid-a (str dhash-1 "|extra") "PASS"))
-               (nil? (escrow/canonical-escrow-verdict-str eid-a dhash-1 "PASS|extra"))
-               (nil? (escrow/canonical-escrow-verdict-str (str eid-a "\nfoo") dhash-1 "PASS"))
-               (nil? (escrow/sign-escrow-verdict (:privkey-bytes verifier) "" dhash-1 "PASS"))))
+      (is (every? nil? (for [[eid dh v] [["" dhash-1 "PASS"] ["   " dhash-1 "PASS"] [nil dhash-1 "PASS"]
+                                         [eid-a dhash-1 ""] [(str eid-a "|extra") dhash-1 "PASS"]
+                                         [eid-a (str dhash-1 "|extra") "PASS"] [eid-a dhash-1 "PASS|extra"]
+                                         [(str eid-a "\nfoo") dhash-1 "PASS"]]]
+                         (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid dh v))))
       (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) "" dhash-1 "PASS" bare-pass-sig))))))
 
 (deftest sci-puzzle-verdict-sandbox-and-assert-verdict-replay-protection-test
@@ -1178,7 +1159,7 @@
                   :vault-spend-dacs {"vdac-sync-1" vdac}}
           ;; 0-DAC snapshot stays backwards-compatible (no |vdacs: suffix)
           snap-empty (core-mesh/build-validator-chain-state-snapshot (assoc val-st :vault-spend-dacs {}) val-id-1 (:pubkey-hex holder) "n0")
-          _ (is (not (str/includes? (hub-sync/canonical-chain-state-snapshot-str snap-empty) "|vdacs:")))
+          _ (is (str/blank? (:vdacs (relay/canonical-chain-state-snapshot-payload snap-empty))))
           ;; Signed snapshots from 2 validators carrying :vault-spend-dacs
           snap1 (core-mesh/build-validator-chain-state-snapshot val-st val-id-1 (:pubkey-hex holder) "n1")
           snap2 (core-mesh/build-validator-chain-state-snapshot (assoc val-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n1")
@@ -2002,17 +1983,13 @@
          base-snap {:validator-pubkey (:pubkey-hex val-id) :pubkey (:pubkey-hex payer-id)
                     :finalized-epoch settled-ep :balance 10000 :spendable 10000 :seq 1 :deps []
                     :escrows [kw-escrow] :nonce "n-1"}
-         relay-kw-str (relay/canonical-chain-state-snapshot-str base-snap)
-         relay-json-str (relay/canonical-chain-state-snapshot-str (assoc base-snap :escrows [str-escrow]))
-         light-kw-str (hub-sync/canonical-chain-state-snapshot-str base-snap)
-         light-json-str (hub-sync/canonical-chain-state-snapshot-str (assoc base-snap :escrows [str-escrow]))
-         sig (basalt/bytes->hex (crypto/sign (:privkey-bytes val-id) (fressian/utf8->bytes relay-kw-str)))
+         relay-kw-p (relay/canonical-chain-state-snapshot-payload base-snap)
+         relay-json-p (relay/canonical-chain-state-snapshot-payload (assoc base-snap :escrows [str-escrow]))
+         sig (:sig (principal/prove-wire (:privkey-bytes val-id) "bitecho-chain-state-snapshot-v1" relay-kw-p))
          signed-json-snap (assoc base-snap :escrows [str-escrow] :signature sig)]
-     (and (= relay-kw-str relay-json-str)
-          (= relay-kw-str light-kw-str)
-          (= relay-kw-str light-json-str)
+     (and (= relay-kw-p relay-json-p)
           (= (name reason-kw) (last (str/split (relay/canonical-escrow-entry-str kw-escrow) #":" -1)))
-          (not (str/includes? relay-kw-str (str ":::" (name reason-kw))))
+          (not (str/includes? (:escrows relay-kw-p) (str ":::" (name reason-kw))))
           (true? (:ok? (hub-sync/verify-chain-state-snapshot signed-json-snap {:trusted-validators [(:pubkey-hex val-id)]})))))))
 
 (defspec ^{:doc "payer refund-intent fails closed before expires-epoch, succeeds after; receiver voluntary refund always succeeds."}

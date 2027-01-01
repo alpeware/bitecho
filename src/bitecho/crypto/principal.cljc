@@ -867,7 +867,7 @@
           rev-chain
           rev-chain))))))
 
-(defn check-dual-identity-write
+(defn check-authoritative-write
   "Enforces the single-authoritative-account write invariant: rejects any malformed ID OR write
    targeting a retired/rotated ID (including bare `64-hex` Ed25519, `88-hex`, `ech1`, or derived `echp1`)
    with counted `:diagnose` `{:reason :dual-identity-conflict}`."
@@ -1093,34 +1093,22 @@
        :else
        (fx/fail-diag :invalid-principal-proof {:principal-id expected-id})))))
 
-(defn verify-dual-wire
-  "BIP-070 Wave 1/2 N-1 Dual-Verify receiver helper:
-   Verifies `proof` against `expected-id` checking canonical Fressian `signing-bytes`
-   (`[domain-tag payload-map]`) first, then falling back to legacy wire bytes
-   (`legacy-bytes`, e.g., pipe-delimited UTF-8 string or byte array) during the N-1 window.
-   Returns `{:ok? true :wire-format :canonical|:legacy :legacy-fallback? bool ...}`
-   (emitting a counted `:legacy-wire-sig-accepted` `:fx/diagnose` on legacy fallback)
-   or fail-closed `:fx/diagnose`."
-  ([expected-id legacy-bytes domain-tag payload-map proof]
-   (verify-dual-wire expected-id legacy-bytes domain-tag payload-map proof {}))
-  ([expected-id legacy-bytes domain-tag payload-map proof opts]
+(defn verify-wire
+  "BIP-081 W8: Canonical Fressian `signing-bytes` (`[domain-tag payload-map]`) wire verifier.
+   Verifies `proof` against `expected-id` using strictly canonical `signing-bytes` (no legacy
+   pipe-delimited fallback), returning `{:ok? true :wire-format :canonical ...}` or fail-closed
+   `:fx/diagnose`."
+  ([expected-id domain-tag payload-map proof]
+   (verify-wire expected-id domain-tag payload-map proof {}))
+  ([expected-id domain-tag payload-map proof opts]
    (let [sb (when (and (string? domain-tag) (not (str/blank? domain-tag)) (some? payload-map))
-              (signing-bytes domain-tag payload-map))
-         v-canon (when (:ok? sb) (verify expected-id (:bytes sb) proof opts))]
-     (if (:ok? v-canon)
-       (assoc v-canon :wire-format :canonical :legacy-fallback? false)
-       (let [leg-bytes (when (or (fressian/bytes? legacy-bytes) (string? legacy-bytes))
-                         (encode-signing-payload legacy-bytes))
-             v-leg (when leg-bytes (verify expected-id leg-bytes proof opts))]
-         (if (:ok? v-leg)
-           (assoc v-leg
-                  :wire-format :legacy
-                  :legacy-fallback? true
-                  :effects (conj (vec (:effects v-leg))
-                                 (fx/diag-fx :legacy-wire-sig-accepted :info
-                                             {:domain domain-tag
-                                              :principal-id (:principal-id v-leg)})))
-           (or v-canon v-leg (fx/fail-diag :signature-invalid {:principal-id expected-id}))))))))
+              (signing-bytes domain-tag payload-map))]
+     (if-not (:ok? sb)
+       (or sb (fx/fail-diag :signature-invalid {:principal-id expected-id}))
+       (let [v-canon (verify expected-id (:bytes sb) proof opts)]
+         (if (:ok? v-canon)
+           (assoc v-canon :wire-format :canonical)
+           v-canon))))))
 
 (defn verify-equivocation
   "Canonical P2 equivocation proof verifier (`Slice P2-B`):

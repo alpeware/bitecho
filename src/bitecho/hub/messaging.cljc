@@ -312,23 +312,6 @@
           (long sender-seq) "|"
           text)))))
 
-(defn canonical-broadcast-str
-  "Canonical signing string format for broadcast messages."
-  [subnet-id sender-pubkey sender-seq msg-id text epoch dac-id]
-  (str "bitecho-broadcast-v1|"
-       (or subnet-id "global") "|"
-       (common/normalize-pubkey-hex sender-pubkey) "|"
-       (long sender-seq) "|"
-       msg-id "|"
-       text "|"
-       (schema/long0 epoch) "|"
-       (or dac-id "")))
-
-(defn canonical-p2p-hub-relay-string
-  "Single-source canonical signing string for `:p2p-hub-relay` wire envelopes."
-  [sub-id norm-sender norm-target sid]
-  (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid))
-
 (defn- hub-relay-payload [sub sender target sid]
   {:subnet-id sub :sender sender :target-pubkey target :session-id sid})
 
@@ -1426,8 +1409,8 @@
                                  norm-target (common/normalize-pubkey-hex (:target-pubkey m))
                                  sub-id (str (or (:subnet-id m) (:subnet-id state) "global"))
                                  sid (str (:session-id m))]
-                             (true? (:ok? (principal/verify-dual-wire
-                                           norm-sender (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
+                             (true? (:ok? (principal/verify-wire
+                                           norm-sender
                                            "bitecho-p2p-hub-relay-v1"
                                            (hub-relay-payload sub-id norm-sender norm-target sid) (:signature m))))))
            [st-def decision effs]
@@ -1526,8 +1509,7 @@
      :signature "bitecho-p2p-link-bind-v1")))
 
 (defn verify-p2p-link-bind
-  "Canonical `:p2p-link-bind` wire message signature verifier (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
-   Wave 20B Northstar S2 single-source trust consolidation)."
+  "Canonical `:p2p-link-bind` wire message signature verifier (canonical Fressian `bitecho-p2p-link-bind-v1`)."
   [msg]
   (when (and (map? msg)
              (= :p2p-link-bind (schema/kget msg :type :bitecho/type))
@@ -1539,10 +1521,9 @@
              (not (str/blank? (:signature msg))))
     (platform/safe-try #(let [norm-sender (common/normalize-pubkey-hex (:sender msg))
                               sid (:session-id msg)
-                              sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
                               canon-payload {:sender norm-sender :session-id sid}]
-                          (boolean (:ok? (principal/verify-dual-wire
-                                          norm-sender sig-str "bitecho-p2p-link-bind-v1"
+                          (boolean (:ok? (principal/verify-wire
+                                          norm-sender "bitecho-p2p-link-bind-v1"
                                           canon-payload (:signature msg))))) false)))
 
 (defn handle-wire-p2p-link-bind
@@ -1623,10 +1604,9 @@
                wire-dac (schema/kget msg :dac "dac")
                dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
                expected-msg-id (compute-broadcast-msg-id sub-id norm-sender seq-num text)
-               sig-str (canonical-broadcast-str sub-id norm-sender seq-num msg-id text epoch dac-id)
                sig-valid? (and (= msg-id expected-msg-id)
-                               (boolean (:ok? (principal/verify-dual-wire
-                                               norm-sender sig-str "bitecho-broadcast-v1"
+                               (boolean (:ok? (principal/verify-wire
+                                               norm-sender "bitecho-broadcast-v1"
                                                (broadcast-payload sub-id norm-sender seq-num msg-id text epoch dac-id) raw-sig))))
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))

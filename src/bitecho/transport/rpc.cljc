@@ -60,11 +60,6 @@
   "BIP-022 / BIP-UNIFIED-STORAGE-RPC-PHASE2 WebRTC/UDP DataChannel MTU-safe chunk bound (192 KiB)."
   chunk-const/max-rpc-storage-chunk-bytes)
 
-(def ^:const legacy-http-sunset-releases
-  "Hard 1-release sunset for transitional legacy HTTP compatibility routes
-   (`/relay/v1/*`, `/artifact/v1/*`, `/directory/v1/*`)."
-  1)
-
 (def paid-read-rpc-ops
   "RPC ops subject to Tier 2 `:voucher` / Spend-DAC verification once paid reads engage."
   #{:blob-get-chunk
@@ -651,26 +646,15 @@
     "/relay/v1/poll"
     "/relay/v1/ack"})
 
-(def legacy-http-protocol-prefixes
-  "Transitional legacy HTTP protocol prefixes subject to the BIP-039 1-release sunset.
-   Note: `/relay/v1/{send,poll,ack}` are permanently exempt via `permanent-relay-tunnel-paths`."
-  ["/relay/v1/"
-   "/artifact/v1/"
-   "/directory/v1/"])
-
-(defn legacy-http-route-allowed?
-  "BIP-039 Wave D (L4) + Wave E (Gate 2): Enforces legacy HTTP sunset for
-   `/artifact/v1/*`, `/directory/v1/*`, and `/relay/v1/chain-state` once
-   `:legacy-http-sunset-enforced?` is true or `current-epoch >= legacy-http-sunset-epoch`,
-   returning HTTP `410 Gone` + counted `:diagnose`.
-   Permanently exempts HTTP relay wire-tunnel paths (`/relay/v1/send`, `/relay/v1/poll`,
-   `/relay/v1/ack`) as well as Tier 1 core-asset routes (`/`, `/docs/*`, `/plans/*`,
-   `/git/*`, `/dist/*`, `/config/*`, `/healthz`, `/statusz`, `/status`, `/.well-known/*`)."
+(defn http-protocol-route-allowed?
+  "Enforces HTTP protocol route sunset/402/410 policy for `/artifact/v1/*`, `/directory/v1/*`,
+   and `/relay/v1/chain-state`, permanently exempting HTTP relay wire-tunnel paths
+   (`/relay/v1/{send,poll,ack}`) and Tier 1 core-asset routes."
   [path {:keys [legacy-http-sunset-enforced? legacy-http-sunset-epoch current-epoch] :as opts}]
   (let [p (str path)
         is-relay-tunnel? (contains? permanent-relay-tunnel-paths p)
-        is-legacy-proto? (and (not is-relay-tunnel?)
-                              (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes)))
+        is-proto-route? (and (not is-relay-tunnel?)
+                             (boolean (some #(str/starts-with? p %) ["/relay/v1/" "/artifact/v1/" "/directory/v1/"])))
         sunset-active? (or (true? legacy-http-sunset-enforced?)
                            (and (integer? legacy-http-sunset-epoch) (integer? current-epoch)
                                 (>= (long current-epoch) (long legacy-http-sunset-epoch))))
@@ -678,7 +662,7 @@
                {:allowed? false :status st :error err :hint hint
                 :diagnose {:fx/type :fx/diagnose :reason err :path p}})]
     (cond
-      (not is-legacy-proto?) {:allowed? true :exempt? true}
+      (not is-proto-route?) {:allowed? true :exempt? true}
       sunset-active? (deny 410 :legacy-http-sunset "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC.")
       (not (tier-1-legacy-http-allowed? p opts)) (deny 402 :voucher-required "Use POST /relay/v1/send (:rpc-req) or UDP wire RPC with a signed Spend-DAC :voucher.")
       :else {:allowed? true :exempt? false})))
@@ -700,7 +684,7 @@
     {:route :wire :http-sockets-opened 0}
     (schema/non-blank-str? http-url)
     {:route :http :endpoint (str (str/replace http-url #"/+$" "") "/relay/v1/send")
-     :http-sockets-opened 1 :legacy-sunset-releases legacy-http-sunset-releases}
+     :http-sockets-opened 1 :legacy-sunset-releases 1}
     :else
     {:route :none :http-sockets-opened 0 :error :no-transport-available
      :diagnose {:fx/type :fx/diagnose :reason :no-transport-available}}))

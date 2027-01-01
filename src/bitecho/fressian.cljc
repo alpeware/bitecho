@@ -625,16 +625,13 @@
                      fcore/tag-structtype}})
 
 (def local-persistence-bounded-decode-opts
-  "Bounded decode-time limits for local persistence files up to 32 MiB.
-   Allows priority-cache backrefs ONLY on trusted local-disk reads for seamless restart
-   upgrades of pre-BIP-077A `:reusable-writer` files while keeping all untrusted wire
-   profiles `:allow-backrefs? false` and all new local writes zero-backref."
+  "Bounded decode-time limits for local persistence files up to 32 MiB (zero-backref)."
   (assoc large-wire-bounded-decode-opts
          :max-raw-bytes max-local-persistence-decompressed-bytes
          :max-decompressed-bytes max-local-persistence-decompressed-bytes
          :max-nodes 1048576
          :max-collection-len 262144
-         :allow-backrefs? true))
+         :allow-backrefs? false))
 
 (defn- bounded-diag-fail
   [code detail]

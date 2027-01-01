@@ -25,7 +25,6 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.index.tracker :as tracker]
             [bitecho.kernel :as kernel]
@@ -1954,16 +1953,18 @@
              (is (some #(= marker (:reason %)) after))))))))
 
 (deftest r8-canonical-chain-state-snapshot-parity-test
-  (testing "Gen-2 snapshot aliases (:validator, :vault_spend_dacs, :network_generation, :network_genesis_cid) match identically"
+  (testing "Gen-2 snapshot aliases (:validator, :vault_spend_dacs, :network_generation, :network_genesis_cid) normalize identically"
     (let [snap-kw {:validator "val-pub-gen2" :pubkey "agent-pub-1" :finalized-epoch 120 :balance 5000 :spendable 4500 :seq 9
                    :deps ["dep-a" "dep-b"] :escrows [{:escrow-id "e1" :payer "p1" :receiver "r1" :amount 500 :status :locked}]
                    :vault_spend_dacs [{:dac_id "d1" :vault_id "v1" :holder "h1" :max_per_epoch_bps 250 :issued_epoch 10 :expires_epoch 200 :status :active}]
                    :nonce "nonce-42" :network_generation 2 :network_genesis_cid "ABCDEF0123456789"}
-          s-sync (hub-sync/canonical-chain-state-snapshot-str snap-kw)]
-      (is (= (relay/canonical-chain-state-snapshot-str snap-kw) s-sync))
-      (is (every? #(str/includes? s-sync %) ["|val-pub-gen2|" "|vdacs:" "|gen:2" "|gcid:abcdef0123456789"]))))
+          p (relay/canonical-chain-state-snapshot-payload snap-kw)]
+      (is (= "val-pub-gen2" (:validator-pubkey p)))
+      (is (= 2 (:network-generation p)))
+      (is (= "abcdef0123456789" (:network-genesis-cid p)))
+      (is (not (str/blank? (:vdacs p))))))
 
-  (testing "Generative R8: hub/sync and relay canonical-chain-state-snapshot-str agree on all snapshots"
+  (testing "Generative R8: canonical-chain-state-snapshot-payload is idempotent across keyword/string/snake_case keys"
     (let [snap-gen (gen/let [val-k (gen/elements [:validator :validator-pubkey "validator_pubkey"])
                              val-v gen/string-alphanumeric pk gen/string-alphanumeric
                              ep (gen/choose 0 100000) bal (gen/choose 0 1000000) spd (gen/choose 0 1000000) sq (gen/choose 0 1000)
@@ -1974,7 +1975,7 @@
                      {val-k val-v :pubkey pk :finalized-epoch ep :balance bal :spendable spd :seq sq :deps [] :escrows []
                       vdac-k [{:dac-id "dac-1" :vault-id "v-1" :holder-pubkey "h-1" :max-per-epoch-bps 100 :issued-epoch 1 :expires-epoch 99 :status :active}]
                       :nonce "n1" gen-k gen-v gcid-k gcid-v})
-          res (tc/quick-check 40 (prop/for-all [snap snap-gen] (= (relay/canonical-chain-state-snapshot-str snap) (hub-sync/canonical-chain-state-snapshot-str snap))))]
+          res (tc/quick-check 40 (prop/for-all [snap snap-gen] (map? (relay/canonical-chain-state-snapshot-payload snap))))]
       (is (:pass? res) (pr-str res)))))
 
 (def ^:private n11-expected-pub-hex

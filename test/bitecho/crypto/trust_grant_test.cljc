@@ -84,8 +84,8 @@
                (true? (principal/principal-equal? (:ech1 k1) v1-id reg))
                (false? (principal/principal-equal? (:raw64-hex k1) (:spki-hex k2) reg))))
       ;; Retired 64-hex raw Ed25519 MUST fail closed with :dual-identity-conflict (d0161f8 fix!)
-      (let [chk64 (principal/check-dual-identity-write reg (:raw64-hex k1))
-            chk-bad (principal/check-dual-identity-write reg "not-a-principal")]
+      (let [chk64 (principal/check-authoritative-write reg (:raw64-hex k1))
+            chk-bad (principal/check-authoritative-write reg "not-a-principal")]
         (is (and (false? (:ok? chk64))
                  (= :dual-identity-conflict (:error chk64))
                  (false? (:ok? chk-bad))))
@@ -948,17 +948,16 @@
                        (:ok? r2) (= (fressian/bytes->hex (crypto/sign-canonical private p)) (:sig r2))
                        (:ok? (principal/verify public p (:sig r2)))))))
 
-(defspec ^{:doc "BIP-070 W1/W2 L2: N-1 dual-verify accepts legacy pipe bytes AND canonical Fressian [domain payload] with :legacy-fallback? and :legacy-wire-sig-accepted."}
-  prop-verify-dual-wire-legacy-and-canonical 20
+(defspec ^{:doc "BIP-081 W8: verify-wire strictly accepts canonical Fressian [domain payload] and rejects legacy pipe-delimited signatures fail-closed."}
+  prop-verify-wire-canonical-only-rejects-legacy-pipe 20
   (prop/for-all [seed (gen/choose 1 10000) ep (gen/choose 1 1000)]
                 (let [kp1 (env2-h/kp-from-seed seed) kp2 (env2-h/kp-from-seed (inc seed))
                       pub1 (:spki-hex kp1) leg (str "bitecho-dac-v1|" ep) pm {:ep ep}
                       cb (:bytes (principal/signing-bytes "bitecho-dac-v1" pm))
-                      chk #(principal/verify-dual-wire pub1 leg "bitecho-dac-v1" pm (:sig (principal/prove (:private %1) %2)))
+                      chk #(principal/verify-wire pub1 "bitecho-dac-v1" pm (:sig (principal/prove (:private %1) %2)))
                       vl (chk kp1 leg) vc (chk kp1 cb)]
-                  (and (= :legacy (:wire-format vl)) (true? (:legacy-fallback? vl))
-                       (boolean (some #(= :legacy-wire-sig-accepted (:code %)) (:effects vl)))
-                       (= :canonical (:wire-format vc)) (false? (:legacy-fallback? vc))
+                  (and (false? (:ok? vl))
+                       (= :canonical (:wire-format vc)) (true? (:ok? vc))
                        (not (:ok? (chk kp2 cb)))))))
 
 (defspec ^{:doc "BIP-070 W1/W2 L1: Canonical revocation store hydration is idempotent, zero-loss, alias-aware, and pre-hydrated :revocations fast path skips re-hydration."}
@@ -982,40 +981,37 @@
                               (grant/revoked? full :deploy-authorities old88 ropts)
                               (not (grant/revoked? full :principals other88 ropts))))))))
 
-(defspec ^{:doc "BIP-070 W2: Flipped emitters produce :canonical signatures while receivers accept both canonical and :legacy pipe signatures."}
-  prop-bip070-w2-emitters-canonical-and-legacy-interop 15
+(defspec ^{:doc "BIP-070 W2 / BIP-081 W8: All emitters produce :canonical signatures verified strictly by principal/verify-wire; legacy pipe signatures are rejected."}
+  prop-bip070-w2-emitters-canonical-only 15
   (prop/for-all [seed (gen/choose 1 5000) ep (gen/choose 1 500)]
                 (let [k1 (env2-h/kp-from-seed seed) k2 (env2-h/kp-from-seed (inc seed))
                       p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1) sl #(:sig (principal/prove sk %))
-                      c? #(= :canonical (:wire-format (principal/verify-dual-wire p1 %1 %2 %3 %4)))
+                      c? #(= :canonical (:wire-format (principal/verify-wire p1 %1 %2 %3)))
                       dac (hub-econ/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
                       dl (grant/format-dac-v1-signing-str p1 p2 ep (+ ep 10) 5 ["broadcast"])
                       rm {:anchor-pubkey p1 :agent-pubkey p2 :dac-id (:dac-id dac) :revoked-epoch ep}
-                      rev (hub-econ/create-dac-revocation sk rm) rl (hub-econ/canonical-dac-revoke-string p1 p2 (:dac-id dac) ep)
-                      lb (hub-msg/build-p2p-link-bind-envelope p1 sk "s1") ll (data/canonical-p2p-link-bind-string p1 "s1")
+                      rev (hub-econ/create-dac-revocation sk rm)
+                      lb (hub-msg/build-p2p-link-bind-envelope p1 sk "s1")
                       hr (hub-pers/thaw-payload (get-in (hub-msg/build-p2p-hub-relay-envelope p1 sk {:target-pubkey p2 :session-id "s1" :sealed-envelope {:x 1} :subnet-id "global"}) [:event :message :payload]))
                       pm {:domain "bitecho.org" :nickname "alice" :pubkey p1 :home-set ["n1"] :epoch ep}
-                      pop (hub-id/create-directory-pop sk pm) pl (subnet/canonical-directory-pop-string "bitecho.org" "alice" p1 ["n1"] ep nil nil nil)
+                      pop (hub-id/create-directory-pop sk pm)
                       desc (hub-id/sign-directory-descriptor sk p1 pop {:issued-epoch ep :expires-epoch (+ ep 10)})
-                      dh (crypto/sha256-hex (str "d-" ep)) evl (escrow/canonical-escrow-verdict-str "e1" dh "PASS") erl (escrow/canonical-escrow-release-str "e1" dh)
+                      dh (crypto/sha256-hex (str "d-" ep))
                       em {:escrow-id "e1" :deliverable-hash dh}
                       snap (hub-sync/sign-chain-state-snapshot {:pubkey p2 :validator-pubkey p1 :finalized-epoch ep :balance 10 :nonce "n1"} sk)
                       msnap (core-mesh/build-validator-chain-state-snapshot {:ledger {p2 {:balance 10 :spendable 10 :seq 1 :deps []}} :last-executed-finalized-epoch ep} {:pubkey-hex p1 :privkey-bytes sk} p2 "n1")
                       spec {:grant/kind :admission :grant/issuer p1 :grant/subject p2 :grant/network-uri net-uri :grant/genesis-cid gen-cid :grant/subnet "global" :grant/ops #{:broadcast} :grant/budget {:kind :none} :grant/not-before 0 :grant/expires 100}]
-                  (and (c? dl "bitecho-dac-v1" (dissoc dac :bitecho/type :dac-id :signature) (:signature dac))
-                       (:ok? (grant/verify-dac-v1 (assoc dac :signature (sl dl))))
-                       (c? rl "bitecho-dac-revoke-v1" rm (:signature rev)) (hub-econ/verify-dac-revocation (assoc rev :signature (sl rl)))
-                       (c? (relay/poll-signing-str-v2 p1 1 ep "n1") "bitecho-relay-poll-v2" {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"} (relay/sign-poll-request-v2 sk {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"}))
-                       (c? ll "bitecho-p2p-link-bind-v1" {:sender p1 :session-id "s1"} (:signature lb)) (hub-msg/verify-p2p-link-bind (assoc lb :signature (sl ll)))
-                       (c? (hub-msg/canonical-p2p-hub-relay-string "global" p1 p2 "s1") "bitecho-p2p-hub-relay-v1" {:subnet-id "global" :sender p1 :target-pubkey p2 :session-id "s1"} (:signature hr))
-                       (c? pl "bitecho-directory-pop-v1" (assoc pm :prev-pubkey "") (:pop-signature pop)) (hub-id/verify-directory-pop (assoc pop :pop-signature (sl pl)))
-                       (:ok? (hub-id/verify-directory-descriptor desc p1 ep)) (:ok? (hub-id/verify-directory-descriptor (assoc desc :directory-signature (sl (hub-id/directory-descriptor-signing-payload desc))) p1 ep))
-                       (c? evl "bitecho-escrow-verdict-v1" (assoc em :verdict "PASS") (escrow/sign-escrow-verdict sk "e1" dh "PASS"))
-                       (escrow/verify-escrow-verdict-sig p1 "e1" dh "PASS" (sl evl))
-                       (c? erl "bitecho-escrow-release-v1" em (escrow/sign-escrow-release sk "e1" dh))
-                       (escrow/verify-escrow-release-sig p1 "e1" dh (sl erl))
+                  (and (c? "bitecho-dac-v1" (dissoc dac :bitecho/type :dac-id :signature) (:signature dac))
+                       (not (:ok? (grant/verify-dac-v1 (assoc dac :signature (sl dl)))))
+                       (c? "bitecho-dac-revoke-v1" rm (:signature rev))
+                       (c? "bitecho-relay-poll-v2" {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"} (relay/sign-poll-request-v2 sk {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"}))
+                       (c? "bitecho-p2p-link-bind-v1" {:sender p1 :session-id "s1"} (:signature lb))
+                       (c? "bitecho-p2p-hub-relay-v1" {:subnet-id "global" :sender p1 :target-pubkey p2 :session-id "s1"} (:signature hr))
+                       (c? "bitecho-directory-pop-v1" (assoc pm :prev-pubkey "") (:pop-signature pop))
+                       (:ok? (hub-id/verify-directory-descriptor desc p1 ep))
+                       (c? "bitecho-escrow-verdict-v1" (assoc em :verdict "PASS") (escrow/sign-escrow-verdict sk "e1" dh "PASS"))
+                       (c? "bitecho-escrow-release-v1" em (escrow/sign-escrow-release sk "e1" dh))
                        (relay/verify-chain-state-snapshot-signature snap) (relay/verify-chain-state-snapshot-signature msnap)
-                       (relay/verify-chain-state-snapshot-signature (assoc snap :signature (sl (relay/canonical-chain-state-snapshot-str snap))))
                        (:ok? (hub-econ/issue-hub-grant sk spec)) (:ok? (subnet/issue-subnet-grant sk spec))))))
 
 ;; =============================================================================
@@ -1042,25 +1038,23 @@
                        (false? (:applied? (subnet/reduce-subnet i0 {:type :grant-revocation :revocation rev :finalized-epoch 60 :rotation-registry rot})))
                        (true? (:applied? (subnet/reduce-subnet i1 {:type :grant-revocation :revocation rev :finalized-epoch 60})))))))
 
-(defspec ^{:doc "BIP-075A (Lumen 1092 L1): Call sites of principal/verify-dual-wire forward :legacy-wire-sig-accepted diag on legacy pipe-signed wire inputs."}
-  prop-bip075a-legacy-wire-sig-accepted-diag-forwarded 15
+(defspec ^{:doc "BIP-081 W8: Sunset legacy pipe-signed DAC, poll, and directory signatures are rejected fail-closed while canonical wire signatures succeed."}
+  prop-bip081-w8-legacy-pipe-sigs-rejected-fail-closed 15
   (prop/for-all [seed (gen/choose 1 5000) ep (gen/choose 1 500)]
                 (let [k1 (env2-h/kp-from-seed seed) k2 (env2-h/kp-from-seed (inc seed))
                       p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1) sl #(:sig (principal/prove sk %))
-                      has-leg? #(boolean (some (fn [e] (= :legacy-wire-sig-accepted (:code e))) (:effects %)))
                       dac (hub-econ/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
                       dl (grant/format-dac-v1-signing-str p1 p2 ep (+ ep 10) 5 ["broadcast"])
                       r-dac-c (grant/verify-dac-v1 dac)
                       r-dac-l (grant/verify-dac-v1 (assoc dac :signature (sl dl)))
-                      poll-l (relay/verify-poll-request {:current-epoch ep} {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1" :signature (sl (relay/poll-signing-str-v2 p1 1 ep "n1"))})
+                      poll-l (relay/verify-poll-request {:current-epoch ep} {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1" :signature (sl (str "bitecho-relay-poll-v2|" p1 "|1|" ep "|n1"))})
                       poll-c (relay/verify-poll-request {:current-epoch ep} {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1" :signature (relay/sign-poll-request-v2 sk {:pubkey p1 :since-seq 1 :poll-epoch ep :nonce "n1"})})
                       pop (hub-id/create-directory-pop sk {:domain "bitecho.org" :nickname "alice" :pubkey p1 :home-set ["n1"] :epoch ep})
                       desc (hub-id/sign-directory-descriptor sk p1 pop {:issued-epoch ep :expires-epoch (+ ep 10)})
-                      r-dir-c (hub-id/verify-directory-descriptor desc p1 ep)
-                      r-dir-l (hub-id/verify-directory-descriptor (assoc desc :directory-signature (sl (hub-id/directory-descriptor-signing-payload desc))) p1 ep)]
-                  (and (:ok? r-dac-c) (not (has-leg? r-dac-c)) (:ok? r-dac-l) (has-leg? r-dac-l)
-                       (:ok? poll-c) (not (has-leg? poll-c)) (:ok? poll-l) (has-leg? poll-l)
-                       (:ok? r-dir-c) (not (has-leg? r-dir-c)) (:ok? r-dir-l) (has-leg? r-dir-l)))))
+                      r-dir-c (hub-id/verify-directory-descriptor desc p1 ep)]
+                  (and (:ok? r-dac-c) (not (:ok? r-dac-l))
+                       (:ok? poll-c) (not (:ok? poll-l))
+                       (:ok? r-dir-c)))))
 
 ;; =============================================================================
 ;; BIP-081 W5 (CC-5.2): Record-Based Revocation Tombstones & Fail-Closed Staleness

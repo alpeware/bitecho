@@ -491,7 +491,7 @@
 (def ^:private mirrored-origin-kinds
   [:escrow :bounty-escrow :vault :htlc :voucher-channel])
 
-(def ^:private legacy-default-puzzle-cids
+(def ^:private default-origin-puzzle-cids
   (into {} (map (fn [ok] [ok (sha256-canonical-hex ["bitecho-legacy-lock-puzzle-v1" (name ok)])])) valid-origin-kinds))
 
 (defn- sanitize-meta-map
@@ -736,7 +736,7 @@
     (let [m (or (:meta c) {}) p (:puzzle-cid c)]
       (assoc-some {:escrow-id (:origin-id c) :payer (:owner c) :receiver (:receiver m)
                    :amount (schema/long0 (:amount c)) :deliverable-hash (:deliverable-hash m)
-                   :puzzle-hash (when (and (string? p) (not= p (legacy-default-puzzle-cids :escrow))) p)
+                   :puzzle-hash (when (and (string? p) (not= p (default-origin-puzzle-cids :escrow))) p)
                    :created-epoch (schema/long0 (:epoch c)) :expires-epoch (:expires-epoch c)
                    :status (if (= :live (:status c)) :locked (:status c))}
                   :bounty-id (:bounty-id m) :take-bps (:take-bps m)))))
@@ -858,7 +858,7 @@
   (let [sh0 (st->sh st)
         oid (str origin-id)
         eff-p (or (normalize-hex-64 puzzle-cid)
-                  (if (= :htlc origin-kind) puzzle-ops/standard-htlc-cid-hex (legacy-default-puzzle-cids origin-kind)))
+                  (if (= :htlc origin-kind) puzzle-ops/standard-htlc-cid-hex (default-origin-puzzle-cids origin-kind)))
         [sh' fx] (apply-lock-op sh0 (assoc op :origin-id oid :puzzle-cid eff-p
                                            :meta (sanitize-meta-map (or meta {}))
                                            :owner-multisig (when (map? owner-multisig) (normalize-owner-multisig owner-multisig))))]

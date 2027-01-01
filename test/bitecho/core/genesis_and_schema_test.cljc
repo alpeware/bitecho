@@ -1271,12 +1271,8 @@
                                  (assoc base-g1 :finalized-epoch 1 :network-generation gen-n :network-genesis-cid gcid1)
                                  (:private-key v-kp))
                       v-opts {:expected-pubkey u-pk :trusted-validators #{v-pk} :min-finalized-epoch 0}
-                      ;; 1. Gen-1 without gcid MUST NOT carry |gen: or |gcid: (N/N-1 byte-identical)
-                      g1-str (hub-sync/canonical-chain-state-snapshot-str signed-g1)
-                      g1-relay-str (relay/canonical-chain-state-snapshot-str signed-g1)
-                      ;; 2. Gen-2 + gcid MUST match identically between hub/sync and relay
-                      g2-str (hub-sync/canonical-chain-state-snapshot-str signed-g2)
-                      g2-relay-str (relay/canonical-chain-state-snapshot-str signed-g2)
+                      g1-p (relay/canonical-chain-state-snapshot-payload signed-g1)
+                      g2-p (relay/canonical-chain-state-snapshot-payload signed-g2)
                       ;; 3. MITM attacks on signed snapshots MUST ALL fail signature verification
                       mitm-inject-gen (hub-sync/verify-chain-state-snapshot (assoc signed-g1 :network-generation 99) v-opts)
                       mitm-inject-gcid (hub-sync/verify-chain-state-snapshot (assoc signed-g1 :network-genesis-cid gcid1) v-opts)
@@ -1284,12 +1280,10 @@
                       mitm-strip-gen (hub-sync/verify-chain-state-snapshot (dissoc signed-g2 :network-generation) v-opts)
                       mitm-alter-gcid (hub-sync/verify-chain-state-snapshot (assoc signed-g2 :network-genesis-cid gcid2) v-opts)
                       mitm-strip-gcid (hub-sync/verify-chain-state-snapshot (dissoc signed-g2 :network-genesis-cid) v-opts)]
-                  (and (= g1-str g1-relay-str)
-                       (not (str/includes? g1-str "|gen:"))
-                       (not (str/includes? g1-str "|gcid:"))
-                       (= g2-str g2-relay-str)
-                       (str/includes? g2-str (str "|gen:" gen-n))
-                       (str/includes? g2-str (str "|gcid:" gcid1))
+                  (and (nil? (:network-generation g1-p))
+                       (nil? (:network-genesis-cid g1-p))
+                       (= gen-n (:network-generation g2-p))
+                       (= gcid1 (:network-genesis-cid g2-p))
                        (true? (:ok? (hub-sync/verify-chain-state-snapshot signed-g1 v-opts)))
                        (true? (:ok? (hub-sync/verify-chain-state-snapshot signed-g2 v-opts)))
                        (false? (:ok? mitm-inject-gen))
@@ -2696,13 +2690,9 @@
                              (not (contains? inner :p2p-direct))
                              (not (contains? inner :peers-targeted))
                              (not (contains? inner :fanout)))
-         ;; N-1 dual-verify: canonical emission + legacy pipe reception
-         sig-str (hub-msg/canonical-broadcast-str
-                  (:subnet-id inner) (:sender inner) (:seq inner)
-                  (:msg-id inner) (:text inner) (:epoch inner) nil)
          canon-pm {:subnet-id (:subnet-id inner) :sender (:sender inner) :seq (:seq inner)
                    :msg-id (:msg-id inner) :text (:text inner) :epoch (:epoch inner) :dac-id ""}
-         sig-ok? (= :canonical (:wire-format (principal/verify-dual-wire (:sender inner) sig-str "bitecho-broadcast-v1" canon-pm (:signature inner))))
+         sig-ok? (= :canonical (:wire-format (principal/verify-wire (:sender inner) "bitecho-broadcast-v1" canon-pm (:signature inner))))
          ;; Relay dedup across P2P + mesh legs with identical wire bytes
          r0 (relay/init-relay-state {:relay-id "ns1"
                                      :rotation-registry (env2-h/rot-reg-for alice-id bob-id)

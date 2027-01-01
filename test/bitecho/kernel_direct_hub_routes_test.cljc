@@ -1587,15 +1587,9 @@
                              :burn burn
                              :network-uri "devnet.bitecho.org"}
                       h-hub (hub-sess/compute-offer-hash offer)
-                      st-sub {:subnet-id "devnet.bitecho.org"}
-                      sid (str "sid-" slug)
-                      xpub "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                      ack-sig "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+                      st-sub {:subnet-id "devnet.bitecho.org"}]
                   (and (string? h-hub)
-                       (true? (hub-sess/matching-offer-hash? offer st-sub h-hub))
-                       (string? (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1"))
-                       (string? (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig))
-                       (string? (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch))))))
+                       (true? (hub-sess/matching-offer-hash? offer st-sub h-hub))))))
 
 (defn- extract-gossip-msg
   [envelopes]
@@ -7699,8 +7693,8 @@
                              (let [req (peer-rpc/make-peer-rpc-req req-id :status-summary {:n val-n})
                                    dec-req (peer-rpc/decode-peer-rpc-v2-bytes (peer-rpc/encode-peer-rpc-v2-bytes req))
                                    dec-res (peer-rpc/decode-peer-rpc-v2-bytes (peer-rpc/encode-peer-rpc-v2-bytes (peer-rpc/make-peer-rpc-res req-id true {:ok-n val-n})))]
-                               (and (= [:peer-rpc-req :peer-rpc-req :peer-rpc-req 2 :peer-rpc-res]
-                                       [(:bitecho/type req) (:type req) (:bitecho/type dec-req) (:v dec-req) (:bitecho/type dec-res)])
+                               (and (= [:peer-rpc-req :peer-rpc-req 2 :peer-rpc-res]
+                                       [(:type req) (:bitecho/type dec-req) (:v dec-req) (:bitecho/type dec-res)])
                                     (true? (:ok? (peer-rpc/validate-peer-rpc-req dec-req)))
                                     (nil? (peer-rpc/decode-peer-rpc-v2-bytes
                                            (str "BPR1:" (pr-str {:type :peer-rpc-req :req-id req-id :op :status-summary :payload {}})))))))
@@ -8017,15 +8011,35 @@
 
 (deftest s5-twelve-golden-vectors-test
   (testing "All 12 S5 Golden Vectors (GV-ENV2-01..12) pass deterministically on JVM & CLJS"
-    (let [vecs env2/s5-golden-vectors]
-      (is (= 12 (count vecs)))
-      (is (= ["GV-ENV2-01" "GV-ENV2-02" "GV-ENV2-03" "GV-ENV2-04"
-              "GV-ENV2-05" "GV-ENV2-06" "GV-ENV2-07" "GV-ENV2-08"
-              "GV-ENV2-09" "GV-ENV2-10" "GV-ENV2-11" "GV-ENV2-12"]
-             (mapv :id vecs)))
-      (doseq [gv vecs]
-        (let [res (env2/verify-s5-golden-vector gv)]
-          (is (:ok? res) (str "S5 golden vector failed: " (:id gv) " -> " (pr-str res))))))))
+    (let [s #(env2/sample-envelope-v2 % {:epoch 331000})
+          a64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          wire-vecs [["GV-ENV2-01" (assoc-in (s :rpc/call) [:body :voucher] {:dac-id "dac-01" :seq 1 :nonce "n-01"}) "5ee6a13cb4ff256e621fcf8c0a0dc92d8c45774e3a57ce1f6bf1e74283d3f2b2"]
+                     ["GV-ENV2-02" (s :record/put) "317e79173a882399ed399bf6614c52cd278089b1b11bfeea62e58f59eef81663"]
+                     ["GV-ENV2-03" (update (s :record/put) :body merge {:mode :delta :prev-cid a64 :anchor-cid a64 :chain-depth 1 :target-cid nil}) "a28fbbaf80bfaaecb6209542be4cd5f008e266ccfa012be7c3a30656e4a6da34"]
+                     ["GV-ENV2-05" (s :cas/chunk) "3fe255719d79abdbad0bcfe9f1333a8d2bbc124a1aa2336b5a932d1a489daa85"]
+                     ["GV-ENV2-06" (s :rpc/reply) "007edb8c1ccd59ccefc627e3cc380820770610c65d27f0764aa239882f10263f"]
+                     ["GV-ENV2-07" (s :tx/intent) "a4bae675c3e9964faccc489b4328e39e507c559cdf2d73e6a91b32b1a64fd6dd"]
+                     ["GV-ENV2-08" (s :gossip/msg) "08cce135c14966cc20cc7eaf3428fe9a1bed66d8fbb73f4f6cf2c603efb84e69"]
+                     ["GV-ENV2-09" (s :session/msg) "b74993a8c7b0eff4445203a6b244bc1e47c485bf6e431039fa3414c5cfa3b5ae"]]
+          att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :dtls-group "X25519MLKEM768" :generation 1 :term 1})
+          c4 (s :chain/consensus) c4a (env2/attach-dtls-attestation c4 att)
+          kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes "gv-env2-10-seed")))
+          pid (:principal-id (principal/derive-principal-id :ed25519 (:public kp)))
+          s10 (env2/sign-envelope-v2 (assoc (s :rpc/call) :from pid :cap {:min-v 1 :max-v 2} :ext {:x-trace "gv10"})
+                                     {:signer-alg :ed25519 :signer-pk (:public kp) :signer-sk (:private kp)})
+          r11 (env2/decode-envelope-v2-wire (fressian/encode-canonical {:type :keepalive :nonce "v1"}) {})
+          rp (s :record/put)]
+      (doseq [[id env sha] wire-vecs]
+        (is (and (:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes env) {:class :standard :verify? false}))
+                 (= sha (env2/canonical-envelope-v2-sha256 env))) id))
+      (is (and (:ok? (env2/validate-envelope-v2 c4a {:from-wire? false :require-dtls-attestation? true}))
+               (= :env2-wire-dtls-attestation-forbidden (:error (env2/validate-envelope-v2 c4a {:from-wire? true})))
+               (= "02d727fcd96004922e67cea4d95fa2aaec371d58cffe6035dfb91c1f186535fe" (env2/canonical-envelope-v2-sha256 c4) (env2/canonical-envelope-v2-sha256 c4a))))
+      (is (and (:ok? s10) (:ok? (env2/verify-envelope-v2 (:envelope s10) {:expected-net "devnet.bitecho.org"}))
+               (= "e71d6b2a037d3b73c86f46d01152b7745105c4674c39f44dadb9f73904708867" (env2/canonical-envelope-v2-sha256 (:envelope s10)))))
+      (is (and (= :env2-v1-wire-retired (:error r11))
+               (every? #(not (:ok? (env2/validate-envelope-v2 % {:from-wire? true})))
+                       [(assoc rp :v 3) (assoc-in rp [:body :mode] :put) (assoc-in rp [:body :path] "../escape") (assoc rp :rogue 1)]))))))
 
 (defspec ^{:doc "BIP-060 W3-B: Per-plane admission modes enforce zero-extra-PQC-CPU admission for :chain/consensus (:dtls-attested), :cas/chunk (:content-addressed), and :session/msg (:session-or-offer)."}
   prop-env2-per-plane-admission-modes 30
@@ -9201,8 +9215,8 @@
                        (true? (:ok? r-snap-lp))
                        (= snap (:value r-snap-lp))
                        (= 33554432 (:max-decompressed-bytes fressian/local-persistence-bounded-decode-opts))
-                       (true? (:ok? r-pre077a-lp))
-                       (= {:a :same-kw :b :same-kw} (:value r-pre077a-lp))
+                       (false? (:ok? r-pre077a-lp))
+                       (= :env2-forbidden-wire-backref (:error r-pre077a-lp))
                        (false? (:ok? r-pre077a-wire))
                        (= :env2-forbidden-wire-backref (:error r-pre077a-wire))))))
 

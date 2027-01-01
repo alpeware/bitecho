@@ -10,6 +10,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
@@ -918,28 +919,15 @@
           id (light-shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           sender-id (light-shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           sender-pub (or (:pubkey-hex sender-id) (:pubkey sender-id))
-          sub-id "chat/simon-nexus-axiom"
-          seq-num 1
-          text "wire-string-key-test"
+          sub-id "chat/simon-nexus-axiom" seq-num 1 text "wire-string-key-test"
           msg-id (hub-msg/compute-broadcast-msg-id sub-id sender-pub seq-num text)
-          sig-str (hub-msg/canonical-broadcast-str sub-id sender-pub seq-num msg-id text 0 nil)
-          sig (basalt/bytes->hex (crypto/sign (:privkey-bytes sender-id) (fressian/utf8->bytes sig-str)))
-          wire-map {"sender" sender-pub
-                    "seq" seq-num
-                    "text" text
-                    "msg_id" msg-id
-                    "subnet_id" sub-id
-                    "signature" sig}
-          st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"chat/simon-nexus-axiom"}})
-          res (hub-msg/handle-wire-broadcast st wire-map)
+          sig (:sig (principal/prove-wire (:privkey-bytes sender-id) "bitecho-broadcast-v1"
+                                          {:subnet-id sub-id :sender sender-pub :seq seq-num :msg-id msg-id :text text :epoch 0 :dac-id ""}))
+          res (hub-msg/handle-wire-broadcast (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{sub-id}})
+                                             {"sender" sender-pub "seq" seq-num "text" text "msg_id" msg-id "subnet_id" sub-id "signature" sig})
           bcast (first (get-in res [:state :broadcast-inbox]))]
-      (is (and (some? bcast)
-               (= msg-id (:msg-id bcast))
-               (= msg-id (:msg_id bcast))
-               (= msg-id (get bcast "msg_id"))
-               (= sub-id (:subnet-id bcast))
-               (= sub-id (:subnet_id bcast))))
-      (is (= sub-id (get bcast "subnet_id"))))))
+      (is (= [msg-id msg-id msg-id sub-id sub-id]
+             [(:msg-id bcast) (:msg_id bcast) (get bcast "msg_id") (:subnet-id bcast) (get bcast "subnet_id")])))))
 
 ;; =============================================================================
 ;; Scenario S13: Subnet Subscription Filtering on Relay Poll & Wire Payload
@@ -1289,9 +1277,8 @@
 ;; =============================================================================
 
 (deftest test-scenario-s20-release-proof-generator-and-deploy-gate
-  (testing "config/version is valid semver and config/legacy-unbound-offer-hash-sunset is defined (BIP-046 W1c 5.3)"
-    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version)))
-    (is (= "2026-12-31" config/legacy-unbound-offer-hash-sunset)))
+  (testing "config/version is valid semver"
+    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version))))
 
   (testing "scripts/cluster.sh and scripts/infra_cluster.sh contain verify_release_proof_gate"
     (doseq [p ["scripts/cluster.sh" "scripts/infra_cluster.sh"]

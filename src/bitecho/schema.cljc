@@ -1071,12 +1071,8 @@
                op (assoc :schema-op op)
                (contains? cli-verb-legacy-alias-set v) (assoc :legacy-alias? true))])))
 
-(def legacy-cli-aliases
-  "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops (derived from `cli-verb-catalog`)."
-  (into {} (keep (fn [[v e]] (when (:legacy-alias? e) [v (:schema-op e)])) cli-verb-catalog)))
-
 (defn resolve-cli-verb
-  "Resolves a CLI verb string via `verb-registry` or `legacy-cli-aliases`.
+  "Resolves a CLI verb string via `verb-registry` or `cli-verb-catalog` aliases.
    Returns `{:op <kw> :legacy-alias? <bool>}` or `nil` if unknown."
   [verb-str]
   (when (non-blank-string? verb-str)
@@ -1088,8 +1084,9 @@
                                        verb-registry))]
       (if-let [op (get canonical-by-cli norm)]
         {:op op :legacy-alias? false}
-        (when-let [op (get legacy-cli-aliases norm)]
-          {:op op :legacy-alias? true})))))
+        (when-let [e (get cli-verb-catalog norm)]
+          (when (and (:legacy-alias? e) (:schema-op e))
+            {:op (:schema-op e) :legacy-alias? true}))))))
 
 (defn derive-cli-flag-inventory
   "Derives `{cli-verb-str -> #{flag-str ...}}` mechanically from `verb-registry`."

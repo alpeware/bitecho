@@ -625,14 +625,8 @@
   [pattern path]
   (grant/match-path-pattern pattern path))
 
-(defn canonical-p2p-link-bind-string
-  "Single-source canonical signing string for `:p2p-link-bind` wire envelopes."
-  [norm-sender sid]
-  (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid))
-
 (defn canonical-dac-string
-  "Canonical signing string for a `bitecho-dac-v1` delegation/anchor DAC:
-   `bitecho-dac-v1|<anchor-pk>|<agent-pk>|<issued-epoch>|<expires-epoch>|<max-spend>|<sorted-scopes-csv>`."
+  "Canonical ID preimage string for a `bitecho-dac-v1` delegation/anchor DAC."
   [dac]
   (when (map? dac)
     (let [anchor-pk (schema/normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
@@ -1454,7 +1448,7 @@
                      (principal/canonical-raw32-hex auth))
             p2n (:prev->new rot-reg)
             rotated? (and (map? p2n) (seq p2n)
-                          (or (not (:ok? (principal/check-dual-identity-write rot-reg auth)))
+                          (or (not (:ok? (principal/check-authoritative-write rot-reg auth)))
                               (contains? p2n auth) (contains? p2n norm64)
                               (some #(let [k (schema/normalize-hex (key %))]
                                        (or (= k auth) (= k norm64) (= (kp/normalize-pubkey-hex k) norm64)))

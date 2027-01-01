@@ -622,16 +622,6 @@
 
     :else nil))
 
-(defn poll-signing-str-v2
-  "Canonical domain-separated signing string for epoch-native HTTP relay poll PoP (v2, Wave 10A).
-   Zero wall-clock dependency; binds `poll-epoch` directly."
-  [pubkey since-seq poll-epoch nonce]
-  (let [pk (schema/lower-trim (str pubkey))
-        seq-num (schema/long0 since-seq)
-        ep (schema/long0 poll-epoch)
-        n (str nonce)]
-    (str "bitecho-relay-poll-v2|" pk "|" seq-num "|" ep "|" n)))
-
 (defn sign-poll-request-v2
   "Signs an epoch-native v2 poll request using caller's Ed25519 private key.
    Returns 128-hex lowercase signature."
@@ -872,10 +862,9 @@
                {:ok? false :error :poll-rate-limited :auth-version :v2 :pubkey norm-pk}
 
                :else
-               (let [signing-str (poll-signing-str-v2 norm-pk (or since-seq 0) poll-ep nonce-str)
-                     canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}
-                     ver (principal/verify-dual-wire
-                          norm-pk signing-str "bitecho-relay-poll-v2"
+               (let [canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}
+                     ver (principal/verify-wire
+                          norm-pk "bitecho-relay-poll-v2"
                           canon-payload signature)]
                  (if (:ok? ver)
                    (cond-> {:ok? true
@@ -1096,23 +1085,8 @@
       (> snap-gen 1) (assoc :network-generation snap-gen)
       (seq snap-gcid) (assoc :network-genesis-cid snap-gcid))))
 
-(defn canonical-chain-state-snapshot-str
-  "Computes deterministic canonical representation of a chain state snapshot:
-   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>[|vdacs:<canonical-vdacs-str>][|gen:<gen>][|gcid:<gcid>]"
-  [snapshot]
-  (let [{:keys [validator-pubkey pubkey finalized-epoch balance spendable deps escrows nonce
-                vdacs network-generation network-genesis-cid]
-         seq-num :seq}
-        (canonical-chain-state-snapshot-payload snapshot)]
-    (str "bitecho-chain-state-snapshot-v1|"
-         (str/join "|" [validator-pubkey pubkey finalized-epoch balance spendable seq-num
-                        (str/join "," deps) escrows nonce])
-         (when (seq vdacs) (str "|vdacs:" vdacs))
-         (when (and network-generation (> network-generation 1)) (str "|gen:" network-generation))
-         (when (seq network-genesis-cid) (str "|gcid:" network-genesis-cid)))))
-
 (defn verify-chain-state-snapshot-signature
-  "Verifies that a chain state snapshot map has a valid Ed25519 signature from its validator-pubkey."
+  "Verifies that a chain state snapshot map has a valid signature from its validator-pubkey."
   [snapshot]
   (when (map? snapshot)
     (let [val-pub (or (snap-get snapshot :validator-pubkey "validator_pubkey") (snap-get snapshot :validator))
@@ -1120,11 +1094,11 @@
       (when (and (string? val-pub) (not (str/blank? val-pub))
                  (string? sig) (not (str/blank? sig)))
         (boolean
-         (or (:ok? (principal/verify-dual-wire
-                    val-pub (canonical-chain-state-snapshot-str snapshot)
+         (or (:ok? (principal/verify-wire
+                    val-pub
                     "bitecho-chain-state-snapshot-v1" (canonical-chain-state-snapshot-payload snapshot) sig))
-             (:ok? (principal/verify-dual-wire
-                    val-pub nil
+             (:ok? (principal/verify-wire
+                    val-pub
                     "bitecho-chain-state-snapshot-v1" (dissoc snapshot :signature "signature") sig))))))))
 
 (defn- normalize-vault-spend-dac-entry
@@ -1209,8 +1183,8 @@
                 sig (schema/kget env :signature "signature")]
             (boolean
              (and sender sid sig
-                  (:ok? (principal/verify-dual-wire
-                         sender (data/canonical-p2p-link-bind-string sender sid)
+                  (:ok? (principal/verify-wire
+                         sender
                          "bitecho-p2p-link-bind-v1" {:sender sender :session-id sid} sig)))))
 
           (map? (:message env))
@@ -2227,10 +2201,9 @@
       (when (and norm-pk poll-ep ts-ok? skew-ok?
                  (not (str/blank? nonce-str)) (not (str/blank? (str sig)))
                  (not (contains? used-v2 pair-v2)))
-        (let [signing-str (poll-signing-str-v2 norm-pk since-seq poll-ep nonce-str)
-              canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}]
-          (when (:ok? (principal/verify-dual-wire
-                       norm-pk signing-str "bitecho-relay-poll-v2"
+        (let [canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}]
+          (when (:ok? (principal/verify-wire
+                       norm-pk "bitecho-relay-poll-v2"
                        canon-payload sig))
             norm-pk))))))
 

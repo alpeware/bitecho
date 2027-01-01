@@ -528,7 +528,7 @@
 (def ^:private ledger-committed-legacy-kinds
   #{:dac-v1 :spend-dac :faucet-spend-dac :vault-dac :caretaker :reader-entitlement :peer-rpc :app-grant})
 
-(defn- legacy-grant
+(defn- adapted-grant
   [fields]
   {:ok? true
    :grant (merge {:bitecho/type :grant-v1 :grant/depth 0} fields)})
@@ -551,7 +551,7 @@
          (fail-grant :malformed-dac "malformed-dac")
 
          :else
-         (legacy-grant
+         (adapted-grant
           {:grant/id (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id"))
            :grant/kind :admission
            :grant/issuer (canon-id-or (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
@@ -586,7 +586,7 @@
          (fail-grant :malformed-spend-dac)
          (or (nil? ops) (empty? ops)) (fail-grant :grant-empty-ops-forbidden)
          :else
-         (legacy-grant
+         (adapted-grant
           (cond-> {:grant/id (:dac-id sdac) :grant/kind :spend
                    :grant/issuer (canon-id-or (:issuer sdac)) :grant/subject (canon-id-or (:holder sdac))
                    :grant/network-uri network-uri :grant/genesis-cid genesis-cid :grant/subnet subnet :grant/path-glob "*"
@@ -616,7 +616,7 @@
          (fail-grant :vault-dac-malformed)
          (let [issuer (or (:owner-principal-id vault) (:payer vault) (:root-principal-id state)
                           (get-in state [:config :root-principal-id]) (first (get-in vault [:owner-multisig :pubkeys])))]
-           (legacy-grant
+           (adapted-grant
             {:grant/id (:dac-id dac) :grant/kind :vault-spend
              :grant/issuer (canon-id-or issuer) :grant/subject (canon-id-or (:holder-pubkey dac))
              :grant/network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "devnet.bitecho.org")
@@ -641,7 +641,7 @@
                     (or (nil? b-left) (nonneg-int? b-left))
                     (some? ops) (seq ops))
          (fail-grant :caretaker-malformed)
-         (legacy-grant
+         (adapted-grant
           {:grant/id (:caretaker/id ct) :grant/kind :caretaker
            :grant/issuer (canon-id-or issuer) :grant/subject (canon-id-or subject)
            :grant/network-uri network-uri :grant/genesis-cid genesis-cid
@@ -669,7 +669,7 @@
        (if-not (and (nonneg-int? nb) (exact-pos-int? exp))
          (fail-grant :reader-entitlement-malformed)
          (let [reader (principal/canonical-principal-id (:reader-pubkey ent) {:allow-v0? true})]
-           (legacy-grant
+           (adapted-grant
             {:grant/id (str "reader-ent:" (:subnet-id ent) ":" (:nonce ent)) :grant/kind :read
              :grant/issuer (or (principal/canonical-principal-id issuer {:allow-v0? true}) reader) :grant/subject reader
              :grant/network-uri network-uri :grant/genesis-cid genesis-cid
@@ -689,7 +689,7 @@
            sub-c (principal/canonical-principal-id subject {:allow-v0? true})]
        (if-not (and (exact-pos-int? exp) (some? ops) (seq ops))
          (fail-grant :peer-rpc-grant-malformed)
-         (legacy-grant
+         (adapted-grant
           {:grant/id (str "peer-rpc:" sub-c ":" subnet) :grant/kind :peer-rpc
            :grant/issuer (or (principal/canonical-principal-id issuer {:allow-v0? true}) sub-c) :grant/subject sub-c
            :grant/network-uri network-uri :grant/genesis-cid genesis-cid :grant/subnet subnet :grant/path-glob nil
@@ -710,7 +710,7 @@
        (if-not (and (exact-pos-int? exp)
                     (or (keyword? scope) (and (or (string? scope) (symbol? scope)) (not (str/blank? (name scope))))))
          (fail-grant :app-grant-malformed)
-         (legacy-grant
+         (adapted-grant
           {:grant/id (str "app:" (:app-origin app-entry) ":" cid ":" (name scope)) :grant/kind :app-grant
            :grant/issuer (canon-id-or issuer) :grant/subject (canon-id-or subject)
            :grant/network-uri network-uri :grant/genesis-cid genesis-cid
@@ -857,9 +857,9 @@
     (boolean (and (re-matches #"[0-9a-f]+" h) (or (= 64 (count h)) (= 88 (count h)))))))
 
 (defn verify-dac-v1
-  "Canonical `bitecho-dac-v1` verifier (`Slice P2-B`): combines canonical
-   `\"bitecho-dac-v1|...\"` SHA-256 `dac_id` + Ed25519 signature verification with
-   `dac-v1->grant` + `authorized?`, preserving exact legacy error strings & return map shape."
+  "Canonical `bitecho-dac-v1` verifier (`Slice P2-B` / BIP-081 W8): combines canonical
+   `dac_id` + `principal/verify-wire` signature verification with `dac-v1->grant` +
+   `authorized?`, preserving exact legacy error strings & return map shape."
   ([dac] (verify-dac-v1 dac {}))
   ([dac {:keys [expected-agent-pubkey trust-anchors current-epoch revocation-ids revocations records record-table
                 required-scope disallow-never-expires? rotation-registry]}]
@@ -947,9 +947,8 @@
                                       :scopes sorted-scopes}
                        sig-norm (schema/normalize-hex raw-sig)
                        ver-res (when (and (string? sig-norm) (seq sig-norm))
-                                 (principal/verify-dual-wire
+                                 (principal/verify-wire
                                   norm-anchor
-                                  canonical-str
                                   "bitecho-dac-v1"
                                   canon-payload
                                   sig-norm
@@ -1270,12 +1269,6 @@
 (defn- ->wire-kw [x]
   (if (string? x) (some-> x str/trim (str/replace #"^:" "") not-empty keyword) x))
 
-(defn- legacy-relaxation-key?
-  [k]
-  (and (keyword? k)
-       (nil? (namespace k))
-       (str/starts-with? (name k) "legacy-")))
-
 (defn normalize-wire-grant-v1
   "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1`
    and `:grant-revocation-v1` maps. Strips untrusted `:legacy-*` relaxation flags
@@ -1287,7 +1280,7 @@
     (reduce-kv
      (fn [acc k v]
        (let [k' (if (string? k) (->wire-kw (str/replace k "_" "-")) k)]
-         (if (legacy-relaxation-key? k')
+         (if (and (keyword? k') (nil? (namespace k')) (str/starts-with? (name k') "legacy-"))
            acc
            (assoc acc k' (cond (= :grant/ops k') (if (coll? v) (into #{} (map ->wire-kw) v) v)
                                (wire-grant-kw-keys k') (->wire-kw v)

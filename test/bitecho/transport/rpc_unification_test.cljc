@@ -83,10 +83,10 @@
 
 (defspec ^{:doc "Legacy verb desugaring emits diagnose."}
   prop-legacy-verb-desugaring-emits-diagnose 50
-  (let [legacy-verbs (vec (remove cli/canonical-cli-verbs-set (keys cli/legacy-verb-desugar-table)))]
+  (let [legacy-verbs (vec (remove cli/canonical-cli-verbs-set (keys cli/verb-alias-desugar-table)))]
     (prop/for-all [lv (gen/elements legacy-verbs)]
                   (let [parsed (cli/parse-cli-command [lv])
-                        entry (get cli/legacy-verb-desugar-table lv)]
+                        entry (get cli/verb-alias-desugar-table lv)]
                     (and (:ok? parsed) (true? (:deprecated? parsed))
                          (contains? cli/canonical-cli-verbs-set (:canonical entry))
                          (= (:canonical entry) (get-in parsed [:cmd-map "canonical_cmd"]))
@@ -180,7 +180,7 @@
                       "/artifact/v1/blob/deadbeef" "/directory/v1/bitecho.org/nexus"]]
     (prop/for-all [p (gen/elements legacy-paths)
                    ep (gen/choose 200 500)]
-                  (let [r (rpc/legacy-http-route-allowed? p {:legacy-http-sunset-epoch 200 :current-epoch ep})]
+                  (let [r (rpc/http-protocol-route-allowed? p {:legacy-http-sunset-epoch 200 :current-epoch ep})]
                     (and (false? (:allowed? r)) (= 410 (:status r)) (= :legacy-http-sunset (:error r))
                          (= :fx/diagnose (get-in r [:diagnose :fx/type])))))))
 
@@ -192,7 +192,7 @@
                       "/relay/v1/send" "/relay/v1/poll" "/relay/v1/ack"
                       "/.well-known/acme-challenge/tok"]]
     (prop/for-all [p (gen/elements tier1-exempt)]
-                  (true? (:allowed? (rpc/legacy-http-route-allowed? p {:legacy-http-sunset-enforced? true}))))))
+                  (true? (:allowed? (rpc/http-protocol-route-allowed? p {:legacy-http-sunset-enforced? true}))))))
 
 ;; =============================================================================
 ;; Single-Root Runtime, 13 Canonical Verbs & DX Contracts
@@ -391,7 +391,7 @@
                            (reify HttpHandler
                              (handle [_ ex]
                                (let [^HttpExchange ex ex
-                                     chk (rpc/legacy-http-route-allowed? "/relay/v1/chain-state" {:legacy-http-sunset-enforced? true})
+                                     chk (rpc/http-protocol-route-allowed? "/relay/v1/chain-state" {:legacy-http-sunset-enforced? true})
                                      out (.getBytes (json/write-str {"ok" false "error" (name (:error chk))}) StandardCharsets/UTF_8)]
                                  (.sendResponseHeaders ex (:status chk) (alength out))
                                  (with-open [os (.getResponseBody ex)] (.write os out))))))

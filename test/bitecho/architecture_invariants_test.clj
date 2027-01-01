@@ -65,18 +65,18 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 147
+   :max-dup-names-ge2 146
    :max-re-export-aliases 20
-   :max-diag-writes 480
+   :max-diag-writes 453
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
    :max-cell-legacy-branches 0
-   :max-v2-projection-sites 1
-   :max-v1-fallback-decodes 1
+   :max-v2-projection-sites 0
+   :max-v1-fallback-decodes 0
    :max-unbounded-wire-decodes 0
    :max-raw-signing-calls 0
-   :max-pipe-signing-strings 45
+   :max-pipe-signing-strings 0
    :max-legacy-adapter-bypass 0
    :max-revocation-stores 1
    :max-domain-fns-in-config 0
@@ -98,16 +98,16 @@
    :max-admission-stacks 0
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
-   :max-unverified-order-calls 1
+   :max-unverified-order-calls 0
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 201494
+   ;; BIP-081 W1/W5/W6/W7/W8 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 201100
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
    :max-host-control-non-host-ops 0
-   :max-shim-registry-count 18
+   :max-shim-registry-count 0
    :max-unregistered-shims 0
    :max-overdue-shims 0
    :max-bespoke-admission-impls 0
@@ -593,6 +593,23 @@
                (or (and (= 'object-array hd) (= 1 (second x))) (and (= 'make-array hd) (= 1 (last x)))) (bump! :array-box)))))))
     (let [m @counts]
       (assoc m :total (reduce + 0 (vals m))))))
+
+(def ^:private frozen-non-signing-pipe-prefixes
+  "BIP-081 W8 (CC-6b): Closed, per-file audited set of frozen live non-signing wire
+   primitives (Principal ID / rotation / context separation, Envelope-v2 domain tag,
+   HKDF KDF info / KEM combiner contexts, and deterministic SHA-256 content-ID hashes)
+   that MUST remain byte-identical for live devnet rolling-upgrade compatibility.
+   Every legacy pipe-delimited signature builder has been deleted; any other
+   `bitecho-*-vN|` string anywhere in `src/bitecho/` fails CI immediately."
+  {"src/bitecho/core/grant.cljc" #{"bitecho-dac-v1|"}
+   "src/bitecho/crypto/pqc.cljc" #{"bitecho-mldsa65-pk-bind-v2|" "bitecho-pid-v1|"}
+   "src/bitecho/crypto/principal.cljc" #{"bitecho-pid-v1|" "bitecho-pid-rotate-v1|" "bitecho-ctx-v1|"}
+   "src/bitecho/crypto/sealed.cljc" #{"bitecho-offer-x25519-v1|" "bitecho-offer-mlkem768-v2|" "bitecho-sealed-offer-v1|"}
+   "src/bitecho/crypto/subnet_broadcast.cljc" #{"bitecho-bcast-sender-v1|" "bitecho-bcast-msg-v1|" "bitecho-bcast-inner-id-v1|" "bitecho-keybox-v1|"}
+   "src/bitecho/economy/escrow.cljc" #{"bitecho-escrow-v1|"}
+   "src/bitecho/hub/messaging.cljc" #{"bitecho-broadcast-id-v1|"}
+   "src/bitecho/observability/telemetry_archive.cljc" #{"bitecho-snap-dek-wrap-v1|"}
+   "src/bitecho/rpc/envelope_v2.cljc" #{"bitecho-env-v2|"}})
 
 (def ^:private non-store-revocation-keywords
   "BIP-081 W5 (CC-5.2): Closed, audited set of non-store keywords whose name matches
@@ -1162,7 +1179,9 @@
                (vswap! rev-stores conj x))
              (when (and cons-file? (contains? legacy-ledger-keys x)) (vswap! cell-branches inc)))
            (when (string? x)
-             (when (re-find #"bitecho-[a-zA-Z0-9_-]+-v\d+\|" x) (vswap! pipe-strs inc))
+             (when-let [m-pipe (re-find #"bitecho-[a-zA-Z0-9_-]+-v\d+\|" x)]
+               (when-not (contains? (get frozen-non-signing-pipe-prefixes path) m-pipe)
+                 (vswap! pipe-strs inc)))
              (when (re-matches #"bitecho-[a-z0-9._:/-]{2,64}" x) (vswap! domain-tags conj x)))
            (when (symbol? x)
              (let [xn (name x) xns (namespace x)]
@@ -2412,6 +2431,17 @@
                        (zero? (count (scan-core-mutation "src/bitecho/core/demo.cljc" js-fs)))
                        (= 1 (count (scan-core-mutation "src/bitecho/core/demo.cljc" mut-fs)))
                        (zero? (count (scan-core-mutation "src/bitecho/crypto.cljc" proto-fs)))))))
+
+(defspec ^{:fast true :doc "BIP-081 W8 (CC-6b): Pipe-signing-string scanner catches any retired or new pipe-delimited signing prefix while allowing only the closed per-file frozen KDF/ID/env2 set."}
+  prop-w8-pipe-signing-string-scanner-catches-legacy-pipe-sigs 40
+  (prop/for-all [legacy-tag (gen/elements ["bitecho-broadcast-v1|" "bitecho-relay-poll-v2|" "bitecho-directory-pop-v1|"
+                                           "bitecho-escrow-verdict-v1|" "bitecho-escrow-release-v1|" "bitecho-p2p-link-bind-v1|"
+                                           "bitecho-chain-state-snapshot-v1|" "bitecho-rendezvous-header-v1|" "bitecho-bounty-claim-v1|"])]
+                (let [a #(-> (analyze-v3-file %1 (parse-src %2)) :pipe-signing-strings)]
+                  (and (= 1 (a "src/bitecho/hub/demo.cljc" (str "(defn f [x] (str \"" legacy-tag "\" x))")))
+                       (= 1 (a "src/bitecho/hub/demo.cljc" "(defn f [x] (str \"bitecho-pid-v1|\" x))"))
+                       (= 0 (a "src/bitecho/crypto/principal.cljc" "(def p \"bitecho-pid-v1|\")"))
+                       (= 0 (a "src/bitecho/rpc/envelope_v2.cljc" "(defn d [t] (str \"bitecho-env-v2|\" t))"))))))
 
 (deftest ^:fast w6-1-node-main-sync-io-map-key-regression-test
   (testing "W6.1/W7.1/W7.2 hotfix guards: node_main sync IO key, TLSSocket listener cleanup & full_node_main :event pointer-save gate"

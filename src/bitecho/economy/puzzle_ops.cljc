@@ -47,14 +47,14 @@
   standard-htlc-cid-hex)
 
 (defn bounty-claim-message
-  "Constructs the canonical signing payload string for a 3-of-3 bounty settlement claim (`BIP-005` / `D31.5`)."
+  "Constructs the canonical signing payload vector for a 3-of-3 bounty settlement claim (`BIP-005` / `D31.5`)."
   [bounty-id bip-cid patch-cid builder-pubkey auditor-pubkey]
-  (str "bitecho-bounty-claim-v1|"
-       bounty-id "|"
-       bip-cid "|"
-       patch-cid "|"
-       builder-pubkey "|"
-       auditor-pubkey))
+  ["bitecho-bounty-claim-v1"
+   bounty-id
+   bip-cid
+   patch-cid
+   builder-pubkey
+   auditor-pubkey])
 
 (def ^{:doc "Canonical ChiaLisp-style SCI puzzle source for 3-of-3 heterogeneous bounty settlement
              (maintainer + builder + auditor distinct signers, 85/15 net-pool split + protocol take,
@@ -69,12 +69,12 @@
          (let [b-pk (:builder solution)
                a-pk (:auditor solution)
                patch-cid (:patch-cid solution)
-               claim-msg (str \"bitecho-bounty-claim-v1|\"
-                              (:bounty-id env) \"|\"
-                              (:bip-cid env) \"|\"
-                              patch-cid \"|\"
-                              b-pk \"|\"
-                              a-pk)
+               claim-msg [\"bitecho-bounty-claim-v1\"
+                          (:bounty-id env)
+                          (:bip-cid env)
+                          patch-cid
+                          b-pk
+                          a-pk]
                distinct-3? (and (string? m-pk) (string? b-pk) (string? a-pk)
                                 (not= m-pk b-pk)
                                 (not= m-pk a-pk)
@@ -104,7 +104,7 @@
 
 (def ^{:doc "Precomputed canonical AST CID of `canonical-bounty-puzzle-source`."}
   canonical-bounty-cid-hex
-  "f577a80e3ba5c790abe6e8e9c921b34d97edaf5eb0ebb916a9acd38d2a3cba20")
+  "92c028100c56b572b4409ec6174d76c4199c7a3469a83f9eb204da6a4ddda653")
 
 (defn canonical-bounty-cid
   "Returns the canonical 64-char SHA-256 hex CID of `canonical-bounty-puzzle-source`."

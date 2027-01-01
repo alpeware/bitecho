@@ -531,7 +531,7 @@
                                 (when (= grp (:group e))
                                   [v (select-keys e [:canonical :domain-cmd])]))
                               cat)))
-        group-tables [[:legacy cli/legacy-verb-desugar-table]
+        group-tables [[:legacy cli/verb-alias-desugar-table]
                       [:runner cli/runner-alias-desugar-table]
                       [:memento cli/memento-verb-desugar-table]
                       [:chunked cli/chunked-artifact-verb-desugar-table]

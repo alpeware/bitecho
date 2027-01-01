@@ -2398,7 +2398,7 @@
                        (= sid (:session-id env))
                        (= canon-sig (:signature env))
                        (true? (hub-msg/verify-p2p-link-bind env))
-                       (true? (hub-msg/verify-p2p-link-bind (assoc env :signature legacy-sig)))
+                       (not (hub-msg/verify-p2p-link-bind (assoc env :signature legacy-sig)))
                        (not (hub-msg/verify-p2p-link-bind tampered-sid))
                        (not (hub-msg/verify-p2p-link-bind tampered-type))
                        (not (hub-msg/verify-p2p-link-bind tampered-sig))

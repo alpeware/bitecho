@@ -48,12 +48,6 @@
   ([m k _] (sync-snap-get m k))
   ([m k _ _] (sync-snap-get m k)))
 
-(defn canonical-chain-state-snapshot-str
-  "Computes deterministic canonical representation of a chain state snapshot.
-   Delegates to `relay/canonical-chain-state-snapshot-str` (single source of truth)."
-  [snapshot]
-  (relay/canonical-chain-state-snapshot-str snapshot))
-
 (defn sign-chain-state-snapshot
   "BIP-081 W3 (CC-7.1): Attaches deferred `:fx/crypto` signing intent to a chain state snapshot map."
   [snapshot crypto-mode]
@@ -117,11 +111,11 @@
         (or (nil? val-pub) (str/blank? (str val-pub))) (err "missing-validator-pubkey")
         :else
         (let [valid? (boolean
-                      (or (:ok? (principal/verify-dual-wire
-                                 val-pub (canonical-chain-state-snapshot-str snapshot) "bitecho-chain-state-snapshot-v1"
+                      (or (:ok? (principal/verify-wire
+                                 val-pub "bitecho-chain-state-snapshot-v1"
                                  (relay/canonical-chain-state-snapshot-payload snapshot) sig))
-                          (:ok? (principal/verify-dual-wire
-                                 val-pub nil "bitecho-chain-state-snapshot-v1"
+                          (:ok? (principal/verify-wire
+                                 val-pub "bitecho-chain-state-snapshot-v1"
                                  (dissoc snapshot :signature "signature") sig))))]
           (if valid?
             (let [l0 #(schema/long0 %) s0 #(str %) as-vec #(if (map? %) (vals %) (vec (or % [])))

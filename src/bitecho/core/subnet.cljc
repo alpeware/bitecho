@@ -1206,20 +1206,6 @@
 ;; 4. Thin Pointer Adapters (Directory, Bootstrap, DAC, Home-Set — UNIFICATION.md §4)
 ;; =============================================================================
 
-(defn canonical-directory-pop-string
-  "Single-source canonical signing string for `bitecho-directory-pop-v1` Proof-of-Possession."
-  ([domain nick agent-pub sorted-hs ep prev-pub]
-   (canonical-directory-pop-string domain nick agent-pub sorted-hs ep prev-pub nil nil))
-  ([domain nick agent-pub sorted-hs ep prev-pub suites-str]
-   (canonical-directory-pop-string domain nick agent-pub sorted-hs ep prev-pub suites-str nil))
-  ([domain nick agent-pub sorted-hs ep prev-pub suites-str kem-str]
-   (let [base (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
-                   (str/join "," sorted-hs) "|" (schema/long0 ep) "|" (or prev-pub ""))
-         with-suites (if (seq suites-str) (str base "|" suites-str) base)]
-     (if (seq kem-str)
-       (str with-suites "|kem=" kem-str)
-       with-suites))))
-
 (defn- verify-directory-pop-payload
   "Cryptographically verifies the agent Proof-of-Possession signature (or ML-DSA-65 `:principal-proof`
    under `:context :pointer`) and optional rotation signature (classical `:rotation-signature` or
@@ -1245,7 +1231,6 @@
                                    rot-pproof (schema/kget pop-m :rotation-principal-proof "rotation_principal_proof")
                                    suites-str (when-let [s (seq (:crypto-suites pop-m))]
                                                 (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
-                                   canon-str (canonical-directory-pop-string domain nick agent-pub hs ep prev-pub suites-str)
                                    canon-payload (cond-> {:domain domain :nickname nick :pubkey agent-pub :home-set hs :epoch ep :prev-pubkey (or prev-pub "")}
                                                    (seq suites-str) (assoc :crypto-suites suites-str))
                                    verify-sig (fn [pub v1? pproof sig-hex]
@@ -1253,8 +1238,8 @@
                                                  (let [use-pproof? (and (string? pub) (map? pproof))
                                                        proof (if use-pproof? pproof (when (and allow-v0? (not v1?) pub (string? sig-hex)) sig-hex))]
                                                    (when proof
-                                                     (let [ver (principal/verify-dual-wire
-                                                                pub canon-str "bitecho-directory-pop-v1" canon-payload proof
+                                                     (let [ver (principal/verify-wire
+                                                                pub "bitecho-directory-pop-v1" canon-payload proof
                                                                 (if use-pproof? {:context :pointer :allow-v0? allow-v0?} {}))]
                                                        (and (true? (:ok? ver))
                                                             (or (not use-pproof?) allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))))))
