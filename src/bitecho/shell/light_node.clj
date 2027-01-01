@@ -2731,15 +2731,14 @@
     :on-telemetry #(when-let [c (or (get-in % [:diagnostic :code]) (:code %) (:op %))] (rec-diag! c))}))
 
 (defn- hydrate-serve-keybox-boot!
-  [jsh state-atom event-out effective-relay-url]
+  [jsh state-atom event-out relay-url extra-subnets]
   (future
     (try
-      (let [plan (driver/swap-transition!
-                  state-atom
-                  #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (jvm-now-ms)})] [(:state p) p]))]
-        (run! #(when (= :fetch-keybox-bundle (:action %))
-                 (driver/dispatch-canonical-op! jsh (assoc % :event-out event-out :relay-url effective-relay-url) (constantly nil)))
-              (:effects plan)))
+      (doseq [e (:effects (driver/swap-transition!
+                           state-atom
+                           #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (jvm-now-ms) :extra-subnets extra-subnets})] [(:state p) p])))
+              :when (= :fetch-keybox-bundle (:action e))]
+        (driver/dispatch-canonical-op! jsh (assoc e :event-out event-out :relay-url relay-url) (constantly nil)))
       (catch Exception _ nil))))
 
 (defn- start-serve-cmd-file-watcher!
@@ -2997,7 +2996,7 @@
                                 nil))
                 _ (when ctrl-svc (swap! started-res assoc :ctrl-svc ctrl-svc))
                 _ (when (and effective-relay-url (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys) (:kem-member-keys identity)))
-                    (hydrate-serve-keybox-boot! jsh state-atom event-out effective-relay-url))
+                    (hydrate-serve-keybox-boot! jsh state-atom event-out effective-relay-url (:subnets opts)))
                 cleanup! (fn []
                            (try (step-runtime! (kernel/conn-close-event @jvm-light-runtime-atom (:genesis-cid @state-atom) "serve")) (catch Exception _))
                            (ln-shared/cleanup-partial-serve-startup!

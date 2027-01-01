@@ -878,83 +878,49 @@
                  empty-kem-map? gen/boolean]
                 (let [sub "chat/simon-nexus-axiom"
                       pub-sub "bitecho.org/welcome-01"
-                      key32 (mk-bytes 32 42)
-                      key16 (mk-bytes 16 7)
-                      kr (case entry-shape
-                           :none (sb/init-keybox-keyring-state)
-                           :map-int {:subnets {sub {:current-key-epoch key-ep
-                                                    :keys {key-ep {:key-epoch key-ep
-                                                                   :epoch-master-key key32}}}}}
-                           :raw-int {:subnets {sub {:current-key-epoch key-ep
-                                                    :keys {key-ep key32}}}}
-                           :raw-str {:subnets {sub {:current-key-epoch key-ep
-                                                    :keys {(str key-ep) key32}}}}
-                           :short-bytes {:subnets {sub {:current-key-epoch key-ep
-                                                        :keys {key-ep key16}}}})
-                      valid-key? (contains? #{:map-int :raw-int :raw-str} entry-shape)
-                      st (-> (hub-pers/init-light-state {:pubkey-hex self-pk} {})
-                             (assoc :subscribed-subnets #{sub pub-sub}
-                                    :keybox-keyring kr
-                                    :kem-member-keys (if empty-kem-map? {} nil)
-                                    :keybox-known-epochs {sub {:key-epoch (max key-ep min-ep)
-                                                               :min-key-epoch min-ep}}
-                                    :subnet-policies {sub {:confidentiality/mode :encrypted-members
-                                                           :confidentiality/min-key-epoch min-ep}}))
-                      rctx {:kem-keys-present? kem-present?}
-                      kb-status (p2p-ring/project-subnet-keybox-status st rctx)
-                      outbound-res (hub-msg/resolve-outbound-broadcast-epoch-key st sub)
+                      k32 (mk-bytes 32 42)
+                      ks (case entry-shape
+                           :none nil
+                           :map-int {key-ep {:key-epoch key-ep :epoch-master-key k32}}
+                           :raw-int {key-ep k32}
+                           :raw-str {(str key-ep) k32}
+                           :short-bytes {key-ep (mk-bytes 16 7)})
+                      kr (if ks {:subnets {sub {:current-key-epoch key-ep :keys ks}}} (sb/init-keybox-keyring-state))
+                      st (assoc (hub-pers/init-light-state {:pubkey-hex self-pk} {})
+                                :subscribed-subnets #{sub pub-sub}
+                                :keybox-keyring kr
+                                :kem-member-keys (when empty-kem-map? {})
+                                :keybox-known-epochs {sub {:key-epoch (max key-ep min-ep) :min-key-epoch min-ep}}
+                                :subnet-policies {sub {:confidentiality/mode :encrypted-members :confidentiality/min-key-epoch min-ep}})
+                      kb-status (p2p-ring/project-subnet-keybox-status st {:kem-keys-present? kem-present?})
                       kb-str (pr-str kb-status)
-                      enc-entry (get kb-status sub)
-                      pub-entry (get kb-status pub-sub)
-                      expected-ready? (and valid-key? (>= key-ep min-ep))]
-                  (and (not (str/includes? kb-str "epoch-master-key"))
-                       (not (str/includes? kb-str "Uint8Array"))
-                       (true? (get enc-entry "encrypted"))
-                       (= expected-ready? (get enc-entry "has_key"))
-                       (= (if expected-ready? "ready" "missing-key") (get enc-entry "status"))
-                       ;; Direct lockstep with hub-msg/resolve-outbound-broadcast-epoch-key when active epoch >= min-ep
-                       (or (< key-ep min-ep)
-                           (= (= :ready (:status outbound-res)) (get enc-entry "has_key")))
-                       ;; Empty {} :kem-member-keys MUST NOT falsely report kem_keys_present=true (Lumen 511 L1)
-                       (= kem-present? (get enc-entry "kem_keys_present"))
-                       (false? (get pub-entry "encrypted"))
-                       (= "cleartext" (get pub-entry "status"))))))
+                      [enc pub] (map kb-status [sub pub-sub])
+                      ready? (and (boolean (#{:map-int :raw-int :raw-str} entry-shape)) (>= key-ep min-ep))]
+                  (and (= [false false true ready? (if ready? "ready" "missing-key") kem-present? false "cleartext"]
+                          [(str/includes? kb-str "epoch-master-key") (str/includes? kb-str "Uint8Array")
+                           (get enc "encrypted") (get enc "has_key") (get enc "status") (get enc "kem_keys_present")
+                           (get pub "encrypted") (get pub "status")])
+                       (or (< key-ep min-ep) (= (= :ready (:status (hub-msg/resolve-outbound-broadcast-epoch-key st sub))) (get enc "has_key")))))))
 
 (deftest exec-status-and-subscribe-keybox-rehydration-test
   (testing "exec-status surfaces p2p_legs and subnet_keybox_status; exec-subscribe-subnets emits rate-limited :http/fetch-keybox-bundle and respects cooldown on rapid re-subscribe"
     (let [sub "chat/simon-nexus-axiom"
-          st0 (-> (hub-pers/init-light-state {:pubkey-hex self-pk} {})
-                  (assoc :petnames (into (sorted-map) [["axiom" peer-a-pk]])
-                         :keybox-known-epochs {sub {:key-epoch 2 :min-key-epoch 2}}
-                         :subnet-policies {sub {:confidentiality/mode :encrypted-members
-                                                :confidentiality/min-key-epoch 2}}))
-          ;; 1. First subscribe to encrypted subnet with missing key -> emits :http/fetch-keybox-bundle
+          st0 (assoc (hub-pers/init-light-state {:pubkey-hex self-pk} {})
+                     :petnames (into (sorted-map) [["axiom" peer-a-pk]])
+                     :keybox-known-epochs {sub {:key-epoch 2 :min-key-epoch 2}}
+                     :subnet-policies {sub {:confidentiality/mode :encrypted-members :confidentiality/min-key-epoch 2}})
           [st1 f1] (hub-identity/exec-subscribe-subnets st0 {"subnets" [sub] "now_ms" 1000000})
           fx1 (filter #(= :fetch-keybox-bundle (:action %)) f1)
-          ;; 2. Rapid re-subscribes exhausting 3-per-60s burst cap -> 4th MUST be rate-limited!
-          [st2 _] (hub-identity/exec-subscribe-subnets st1 {"subnets" [sub] "now_ms" 1001000})
-          [st3 _] (hub-identity/exec-subscribe-subnets st2 {"subnets" [sub] "now_ms" 1002000})
-          [st4 f4] (hub-identity/exec-subscribe-subnets st3 {"subnets" [sub] "now_ms" 1003000})
-          fx4 (filter #(= :fetch-keybox-bundle (:action %)) f4)
-          ;; 3. exec-status surfaces BOTH subnet_keybox_status and p2p_legs cleanly
-          st-resp (:payload (first (second (hub-ops/exec-status st4 1004000 {:p2p-ring-peers ["axiom"]
-                                                                             :kem-keys-present? true}))))]
-      (is (and (true? (get (:payload (first f1)) "ok"))
-               (= 1 (count fx1))
-               (= sub (:subnet-id (first fx1)))
-               (= 2 (:key-epoch (first fx1)))
-               (= 1 (get (:payload (first f1)) "keybox_hydration_queued"))))
-      ;; Burst cap / cooldown enforced on rapid re-subscribes (Lumen 507 check #1)
-      (is (and (empty? fx4)
-               (= 0 (get (:payload (first f4)) "keybox_hydration_queued"))
-               (= 1 (get-in st4 [:diagnostics :keybox-fetch-rate-limited]))))
-      ;; Status surfacing
-      (is (and (= "missing-key" (get-in st-resp ["subnet_keybox_status" sub "status"]))
-               (false? (get-in st-resp ["subnet_keybox_status" sub "has_key"]))
-               (true? (get-in st-resp ["subnet_keybox_status" sub "kem_keys_present"]))
-               (= 1 (count (get st-resp "p2p_legs")))
-               (= "axiom" (get-in st-resp ["p2p_legs" 0 "peer_petname"]))))
-      (is (true? (get-in st-resp ["p2p_legs" 0 "in_ring"])))))
+          [st4 f4] (reduce (fn [[s _] t] (hub-identity/exec-subscribe-subnets s {"subnets" [sub] "now_ms" t}))
+                           [st1 nil] [1001000 1002000 1003000])
+          st-resp (:payload (first (second (hub-ops/exec-status st4 1004000 {:p2p-ring-peers ["axiom"] :kem-keys-present? true}))))
+          p1 (:payload (first f1))
+          p4 (:payload (first f4))
+          kb (get-in st-resp ["subnet_keybox_status" sub])
+          leg (first (get st-resp "p2p_legs"))]
+      (is (= [true 1 sub 2 1] [(get p1 "ok") (count fx1) (:subnet-id (first fx1)) (:key-epoch (first fx1)) (get p1 "keybox_hydration_queued")]))
+      (is (= [true 0 1] [(empty? (filter #(= :fetch-keybox-bundle (:action %)) f4)) (get p4 "keybox_hydration_queued") (get-in st4 [:diagnostics :keybox-fetch-rate-limited])]))
+      (is (= ["missing-key" false true 1 "axiom" true] [(get kb "status") (get kb "has_key") (get kb "kem_keys_present") (count (get st-resp "p2p_legs")) (get leg "peer_petname") (get leg "in_ring")]))))
 
   (testing "Rule 6 CLI flag inventory includes --p2p-ring-peers"
     (is (some #{"--p2p-ring-peers"} cli/known-command-flags))
@@ -967,30 +933,17 @@
                :key-epoch 2
                :path "keys/test/2/bundle.edn"}
           seen (atom [])
-          st-atom (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))]
-      ;; 1. Present handler is invoked cleanly
-      (kernel-exec/step-and-exec!
-       st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers
-        {:fetch-keybox-bundle! (fn [e _id _sa _sf _eo rurl]
-                                 (swap! seen conj [(:subnet-id e) (:key-epoch e) rurl]))}
-        {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+          st-atom (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))
+          run! #(kernel-exec/step-and-exec!
+                 st-atom (fn [s _] [s [eff]]) :wire/effects
+                 (ln-shared/wire-effect-handlers % {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
+                 (ln-shared/wire-effect-exec-opts st-atom))]
+      (run! {:fetch-keybox-bundle! (fn [e _ _ _ _ r] (swap! seen conj [(:subnet-id e) (:key-epoch e) r]))})
       (is (= [["chat/simon-nexus-axiom" 2 "https://bitecho.org/relay/v1"]] @seen))
       (is (nil? (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
-      ;; 2. Missing handler bumps counted Rule 5 diagnostic (never silent no-op)
-      (kernel-exec/step-and-exec!
-       st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers {} {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+      (run! {})
       (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-handler-missing])))
-      ;; 3. Throwing handler bumps counted Rule 5 diagnostic (never silent catch)
-      (kernel-exec/step-and-exec!
-       st-atom (fn [s _] [s [eff]]) :wire/effects
-       (ln-shared/wire-effect-handlers
-        {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] (throw (ex-info "boom" {})))}
-        {:pubkey-hex self-pk} st-atom nil nil "https://bitecho.org/relay/v1")
-       (ln-shared/wire-effect-exec-opts st-atom))
+      (run! {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] (throw (ex-info "boom" {})))})
       (is (= 1 (get-in @st-atom [:diagnostics :keybox-fetch-dispatch-failed]))))))
 
 ;; =============================================================================

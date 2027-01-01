@@ -803,27 +803,34 @@
               {:status :missing-key
                :key-epoch (when (pos? eff-ep) eff-ep)})))))))
 
+(defn- subnet-boot-hydration-candidate?
+  [state sub-id]
+  (or (subnet-encrypted-members? state sub-id)
+      (let [pol (resolve-subnet-policy-map state sub-id)]
+        (and (nil? (when (map? pol) (schema/kget pol :confidentiality/mode :confidentiality-mode)))
+             (config/private-by-default-subnet? sub-id)))))
+
 (defn plan-keybox-boot-hydration
   "Pure boot/unlock planner for eager `:http/fetch-keybox-bundle` hydration across subscribed
-   encrypted subnets (`:keybox-known-epochs` or `:subnet-policies` with `:confidentiality/mode :encrypted-members`).
+   encrypted and private-by-default subnets (`:keybox-known-epochs`, `:subnet-policies`, or
+   `config/private-by-default-subnet?` via `:subscribed-subnets`/`:extra-subnets`).
    Skips public-cleartext subnets and subnets whose active epoch key is already `:ready` in `:keybox-keyring`,
    and enforces `sb/admit-keybox-fetch` rate limits.
    Returns `{:state next-state :effects [...]}`."
   ([state]
    (plan-keybox-boot-hydration state nil))
-  ([state {:keys [now-ms bypass-rate-limit?]}]
+  ([state {:keys [now-ms bypass-rate-limit? extra-subnets]}]
    (let [eff-now (long (or now-ms (:now-ms state) 0))
-         known-map (if (map? (:keybox-known-epochs state)) (:keybox-known-epochs state) {})
-         pending-map (if (map? (:pending-encrypted-broadcasts state)) (:pending-encrypted-broadcasts state) {})
-         pol-map (merge (when (map? (get-in state [:governance :subnet-policies]))
-                          (get-in state [:governance :subnet-policies]))
-                        (when (map? (:subnet-policies state))
-                          (:subnet-policies state)))
+         as-map #(if (map? %) % {})
+         known-map (as-map (:keybox-known-epochs state))
+         pending-map (as-map (:pending-encrypted-broadcasts state))
+         pol-map (merge (as-map (get-in state [:governance :subnet-policies])) (as-map (:subnet-policies state)))
          candidates (->> (concat (keys known-map)
                                  (keys pending-map)
                                  (keep (fn [[k _]] (when (subnet-encrypted-members? state k) k)) pol-map)
-                                 (keep (fn [s] (when (and (string? s) (subnet-encrypted-members? state s)) s))
-                                       (conj (set (or (:subscribed-subnets state) #{})) (:subnet-id state))))
+                                 (keep (fn [s] (when (and (string? s) (subnet-boot-hydration-candidate? state s)) s))
+                                       (concat (conj (set (or (:subscribed-subnets state) #{})) (:subnet-id state))
+                                               (when (coll? extra-subnets) extra-subnets))))
                          (filter #(and (string? %) (not (str/blank? %))))
                          (map #(schema/lower-trim %))
                          distinct
@@ -836,17 +843,11 @@
               known-ep (long (or (common/parse-long-safe (:key-epoch known) 0) 0))
               known-min (long (or (common/parse-long-safe (:min-key-epoch known) 1) 1))
               pol-min (long (or (common/parse-long-safe (schema/kget pol :confidentiality/min-key-epoch :min-key-epoch) 1) 1))
-              pending-eps (keep (fn [m]
-                                  (when (map? m)
-                                    (common/parse-long-safe (or (:key-epoch m)
-                                                                (:key_epoch m)
-                                                                (get m "key-epoch")
-                                                                (get m "key_epoch")
-                                                                (get-in m [:payload :key-epoch])
-                                                                (get-in m [:payload :key_epoch])
-                                                                (get-in m [:payload "key-epoch"])
-                                                                (get-in m [:payload "key_epoch"]))
-                                                            0)))
+              pending-eps (keep #(when (map? %)
+                                   (common/parse-long-safe
+                                    (or (schema/kget % :key-epoch :key_epoch)
+                                        (when (map? (:payload %)) (schema/kget (:payload %) :key-epoch :key_epoch)))
+                                    0))
                                 (get pending-map sub-key))
               pending-max-ep (long (if (seq pending-eps) (apply max pending-eps) 0))
               target-ep (max 1 known-ep pol-min pending-max-ep)

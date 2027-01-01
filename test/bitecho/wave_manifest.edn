@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W7.1"
+{:wave "BIP-081-W7.2"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -41,4 +41,4 @@
                  "commit-artifact-put-compat"
                  "commit-pointer-replication-compat"]
  :min-delta-total-sexprs 0
- :note "Step 1 P0 Idle-CPU Hotfix (BIP-081-W7.1): Gate full_node_main.cljs :event pointer-snapshot save to :policy-updated only (fixes :leader-elected 3.5MB Fressian death spiral) and memoize check-subnet-read-admission per distinct subnet in relay/filter-admitted-poll-broadcasts (+ generative & structural regression tests)."}
+ :note "Step 2 P1 Hygiene (BIP-081-W7.2): Proactive keybox boot/subscribe hydration for private-by-default & CLI --subnets (hub/messaging, node_main, shell/light_node) + TLSSocket MaxListeners cleanup in node-http-exec! (+ generative & structural regression tests)."}

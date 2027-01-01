@@ -168,11 +168,10 @@
                (not= 200 (.-statusCode res)) (do (kernel-exec/destroy-quiet! sock) (done! nil (str "proxy-connect-status-" (.-statusCode res))))
                :else (try
                        (let [ts (.connect nm-tls #js {:socket sock :servername target-host})
-                             fail! (fn [m] (kernel-exec/destroy-quiet! ts) (kernel-exec/destroy-quiet! sock) (done! nil m))]
+                             fail! #(do (run! kernel-exec/destroy-quiet! [ts sock]) (done! nil %))]
                          (.setTimeout ts to #(fail! "proxy-tls-timeout"))
                          (.once ts "error" #(fail! (str %)))
-                         (.once ts "secureConnect" #(do (ln-shared/try-nil (fn [] (.setTimeout ts 0)))
-                                                        (ln-shared/try-nil (fn [] (.setTimeout sock 0)))
+                         (.once ts "secureConnect" #(do (run! (fn [x] (ln-shared/try-nil (fn [] (.setTimeout x 0)))) [ts sock])
                                                         (done! ts nil))))
                        (catch :default e (kernel-exec/destroy-quiet! sock) (done! nil (str e)))))))
       (.on creq "timeout" #(do (kernel-exec/destroy-quiet! creq) (done! nil "proxy-connect-timeout")))
@@ -195,20 +194,22 @@
   "Unified Node.js HTTP/HTTPS request engine with partitioned `:control` / `:bulk-replication`
    pools, optional HTTPS CONNECT proxy tunnel, and once-only settlement."
   [{:keys [url method headers body timeout-ms total-timeout-ms proxy-url use-proxy? pool agent-false? on-res! on-err!]}]
-  (let [c-path (alloc-rt-slot! :http {:settled? false :tls nil :timer nil :req nil})
+  (let [c-path (alloc-rt-slot! :http {:settled? false})
         get-cell #(or (get-in @process-runtime-atom c-path) {:settled? true})
         done! (fn [res]
                 (when-let [prev (claim-rt-slot! c-path :settled?)]
                   (some-> (:timer prev) js/clearTimeout)
+                  (when-let [[s f] (:sock-err prev)] (ln-shared/try-nil #(.removeListener s "error" f)))
                   (some-> (:tls prev) kernel-exec/destroy-quiet!)
                   (on-err! :settled res)))
-        fail! (fn [kind status err] (done! (on-err! kind {:status status :error err})))]
+        fail! (fn [kind status err] (done! (on-err! kind {:status status :error err})))
+        err! #(fail! :error 500 %)]
     (try
-      (let [https? (str/starts-with? (str/lower-case (str url)) "https://")
-            ^js u (js/URL. (str url))
+      (let [^js u (js/URL. (str url))
+            https? (= "https:" (.-protocol u))
             host (.-hostname u)
-            port (int (or (not-empty (str (.-port u))) (if https? 443 80)))
-            p-str (when (and use-proxy? https? (not= host "127.0.0.1") (not= host "localhost"))
+            port (int (or (not-empty (.-port u)) (if https? 443 80)))
+            p-str (when (and use-proxy? https? (not (#{"127.0.0.1" "localhost"} host)))
                     (or proxy-url (light-args/resolve-proxy-url nil)))
             to (long (or timeout-ms 10000))
             run! (fn [ts]
@@ -225,22 +226,20 @@
                            ^js req (.request cli opts #(on-res! % get-cell done! fail!))]
                        (when (get-in @process-runtime-atom c-path) (set-rt-slot! c-path :req req))
                        (.on req "timeout" #(do (fail! :timeout 408 "timeout") (kernel-exec/destroy-quiet! req)))
-                       (.on req "error" #(fail! :error 500 %))
-                       (.once req "socket" #(when % (.once % "error" (fn [e] (fail! :error 500 e)))))
+                       (.on req "error" err!)
+                       (.once req "socket" #(when (and % (not (:settled? (get-cell))))
+                                              (set-rt-slot! c-path :sock-err [% err!])
+                                              (.once % "error" err!)))
                        (when body (.write req body))
                        (.end req))
                      (catch :default e (fail! :error 500 e))))]
         (when total-timeout-ms
-          (set-rt-slot! c-path :timer
-                        (js/setTimeout #(do (fail! :total-timeout 408 "total-transfer-timeout") (kernel-exec/destroy-quiet! (:req (get-cell))))
-                                       (long total-timeout-ms))))
+          (set-rt-slot! c-path :timer (js/setTimeout #(do (fail! :total-timeout 408 "total-transfer-timeout") (kernel-exec/destroy-quiet! (:req (get-cell)))) (long total-timeout-ms))))
         (if p-str
-          (open-https-proxy-tls-socket!
-           p-str host port to
-           (fn [ts err]
-             (if ts
-               (if (:settled? (get-cell)) (kernel-exec/destroy-quiet! ts) (do (set-rt-slot! c-path :tls ts) (run! ts)))
-               (fail! :proxy 502 (or err "proxy-connect-failed")))))
+          (open-https-proxy-tls-socket! p-str host port to
+                                        #(cond (not %1) (fail! :proxy 502 (or %2 "proxy-connect-failed"))
+                                               (:settled? (get-cell)) (kernel-exec/destroy-quiet! %1)
+                                               :else (do (set-rt-slot! c-path :tls %1) (run! %1))))
           (run! nil)))
       (catch :default e (fail! :error 500 e)))))
 
@@ -4056,7 +4055,7 @@
                       (emit-json-line! (light-rt/build-serve-ready-event conn-res opts) events-out)
                       (when-let [rurl (when-not (:no-poll? opts) (light-rt/resolve-effective-relay-url opts bootstrap nil))]
                         (when (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys) (:kem-member-keys identity))
-                          (let [effs (kernel-exec/swap-transition! state-atom #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (.now js/Date)})] [(:state p) (:effects p)]))]
+                          (let [effs (kernel-exec/swap-transition! state-atom #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (.now js/Date) :extra-subnets (:subnets opts)})] [(:state p) (:effects p)]))]
                             (kernel-exec/exec-effects! (filterv #(= :fetch-keybox-bundle (:action %)) effs)
                                                        {:request #(ln-shared/try-nil (fn [] (fetch-keybox-bundle-node! % identity state-atom state-file event-out rurl)))})))
                         (let [sm (cursor runtime-atom [:control :since-mseq]) sb (cursor runtime-atom [:control :since-bseq])
@@ -4115,48 +4114,37 @@
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on Node.js when unlocked `:kem-member-keys` exist."
   [eff identity state-atom state-file event-out relay-url]
   (let [mkeys (ln-shared/extract-unlocked-kem-member-keys identity)
-        base (when (and (map? mkeys) relay-url (not (str/blank? (str relay-url))))
-               (relay/normalize-relay-base-url relay-url))
-        sub (:subnet-id eff)
-        path (:path eff)
-        id-pk (schema/kget identity :pubkey-hex :pubkey)
-        id-sk (schema/kget identity :privkey-bytes :key-provider)]
-    (when (and base (string? sub) (string? path))
-      (let [commit! #(ln-shared/commit-keybox-bundle-outcome!
-                      state-atom eff % event-out state-file save-light-state-async!)]
+        base (when (and (map? mkeys) (schema/non-blank-str? relay-url)) (relay/normalize-relay-base-url relay-url))
+        {:keys [subnet-id path]} eff
+        sign {:pk (schema/kget identity :pubkey-hex :pubkey)
+              :sk (schema/kget identity :privkey-bytes :key-provider)
+              :method "GET" :subnet subnet-id}]
+    (when (and base (string? subnet-id) (string? path))
+      (let [commit! #(ln-shared/commit-keybox-bundle-outcome! state-atom eff % event-out state-file save-light-state-async!)
+            q-sub (str "?subnet=" (js/encodeURIComponent subnet-id))]
         (node-http-get-string-signed!
          state-atom
-         (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
-              "&path=" (js/encodeURIComponent (str path)))
-         10000
-         {:pk id-pk :sk id-sk :method "GET" :path "/artifact/v1/pointer" :subnet sub}
+         (str base "/artifact/v1/pointer" q-sub "&path=" (js/encodeURIComponent path))
+         10000 (assoc sign :path "/artifact/v1/pointer")
          (fn [body]
-           (let [parsed (when (schema/non-blank-str? body)
-                          (or (ln-shared/try-nil fressian/read-edn-bounded body) (parse-json-safe body)))
-                 raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                 v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
+           (let [p (when (schema/non-blank-str? body) (or (ln-shared/try-nil fressian/read-edn-bounded body) (parse-json-safe body)))
+                 v (when (map? p) (core-infra/verify-fetched-artifact-pointer (or (:pointer p) (get p "pointer") p) subnet-id path))]
              (if-not (:ok? v)
                (commit! {:ok? false :error :keybox-bundle-pointer-failed})
                (let [cid (:pointer/target (:pointer v))
                      blob-path (str "/artifact/v1/blob/" cid)]
                  (node-http-get-bytes-signed!
-                  state-atom
-                  (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
-                  nil 15000 nil
-                  {:pk id-pk :sk id-sk :method "GET" :path blob-path :subnet sub}
+                  state-atom (str base blob-path q-sub) nil 15000 nil
+                  (assoc sign :path blob-path)
                   (fn [res]
                     (if-not (:ok? res)
                       (commit! {:ok? false :error :keybox-bundle-fetch-failed})
                       (let [u8 (crypto/compact-u8 (:bytes res))
-                            actual-cid (ln-shared/try-nil data/compute-cid u8)]
-                        (if (not= actual-cid cid)
+                            stewards (get-in @state-atom [:bootstrap :stewards])]
+                        (if (not= (ln-shared/try-nil data/compute-cid u8) cid)
                           (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
-                          (commit! {:ok? true
-                                    :body-bytes u8
-                                    :member-keys mkeys
-                                    :verify-opts (cond-> {:subnet-id sub}
-                                                   (seq (get-in @state-atom [:bootstrap :stewards]))
-                                                   (assoc :trusted-stewards (get-in @state-atom [:bootstrap :stewards])))})))))))))))))))
+                          (commit! {:ok? true :body-bytes u8 :member-keys mkeys
+                                    :verify-opts (cond-> {:subnet-id subnet-id} (seq stewards) (assoc :trusted-stewards stewards))})))))))))))))))
 
 (def poll-and-ingest-relay-once!
   "Polls the relay once on Node.js via `ln-shared/poll-and-ingest-relay-once!`."
