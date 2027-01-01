@@ -589,6 +589,13 @@
     (some? (:policy-seq-floor subnet-state)) (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
     (map? (:operational-params subnet-state)) (assoc :operational-params (:operational-params subnet-state))))
 
+(defn pointer-snapshot-save-effect?
+  "Returns true iff an `:fx/emit :op :event` effect mutates persisted pointer/policy state
+   (specifically `:policy-updated`). Ephemeral consensus events like `:leader-elected` do NOT
+   mutate `subnet-pointers.fressian` and must never trigger synchronous Fressian re-encoding."
+  [eff]
+  (= :policy-updated (:kind eff)))
+
 (defn encode-pointers-snapshot
   "Canonically Fressian-encodes `subnet-state` pointer snapshot payload."
   [subnet-state]
@@ -1142,8 +1149,7 @@
                   [])
         bcast-sel (relay/select-poll-broadcasts relay-st since-bseq now-ms sub-filter-set)
         ep (or current-epoch (:current-epoch relay-st))
-        bcasts (filterv #(:admitted? (relay/check-subnet-read-admission st-rot (str (or (:subnet-id %) (:subnet_id %) (get % "subnet_id") "global")) norm-pk dac ep))
-                        (:filtered-bcasts bcast-sel))]
+        bcasts (:admitted-bcasts (relay/filter-admitted-poll-broadcasts st-rot (:filtered-bcasts bcast-sel) norm-pk dac ep))]
     {"ok" true
      "pubkey" norm-pk
      "relay_id" (str (or (:relay-id relay-st) "relay-default"))

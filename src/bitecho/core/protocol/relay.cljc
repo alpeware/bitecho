@@ -815,7 +815,7 @@
      (verify-poll-request state-or-req req-or-now nil)))
   ([state req now-override]
    (let [pubkey (schema/kget req :pubkey "pubkey")
-         since-seq (or (:since-seq req) (:since_seq req) (get req "since-seq") (get req "since_seq"))
+         since-seq (schema/kget req :since-seq :since_seq "since-seq" "since_seq")
          nonce (schema/kget req :nonce "nonce")
          signature (schema/kget req :signature "signature")
          now-ms (or now-override (:now-ms req) (:now_ms req) (get req "now-ms") (get req "now_ms"))
@@ -834,8 +834,7 @@
        ;; Wave 10A: Explicit v2 path — NEVER falls back to v1 on any failure or cold boot
        (some? raw-poll-ep)
        (let [poll-ep (parse-safe-poll-epoch raw-poll-ep)
-             raw-srv-ep (or (:current-epoch req) (:current_epoch req)
-                            (:finalized-epoch req) (get req "current-epoch")
+             raw-srv-ep (or (schema/kget req :current-epoch :current_epoch :finalized-epoch "current-epoch")
                             (:current-epoch state))
              srv-ep (parse-safe-poll-epoch raw-srv-ep)
              max-skew-ep (max 0 (let [s (:max-skew-epochs state)]
@@ -1259,6 +1258,19 @@
                   (not (:duplicate? submit-res))
                   (not replicated?)
                   (or (some? recip) broadcast?)))))
+
+(defn filter-admitted-poll-broadcasts
+  "Pure Sans-IO broadcast read-admission filter with per-subnet memoization."
+  [st bcasts pk dac ep]
+  (reduce (fn [{:keys [read-adm-cache] :as acc} e]
+            (let [sub (str (or (schema/kget e :subnet-id :subnet_id "subnet_id") "global"))
+                  adm (or (get read-adm-cache sub) (check-subnet-read-admission st sub pk dac ep))
+                  acc' (assoc acc :read-adm-cache (assoc read-adm-cache sub adm))]
+              (if (:admitted? adm)
+                (update acc' :admitted-bcasts conj e)
+                (-> acc' (update :denied-bcast-count inc) (update :denied-subnets conj sub)))))
+          {:admitted-bcasts [] :denied-bcast-count 0 :denied-subnets #{} :read-adm-cache {}}
+          bcasts))
 
 (defn reduce-relay
   "Pure Sans-IO HTTP Gateway Relay Reducer (`state + event -> {:state :ok? :response :effects}`)."
@@ -1855,8 +1867,7 @@
 
           (let [norm-pk (:pubkey v)
                 srv-ep (or (parse-safe-poll-epoch
-                            (or (:current-epoch event) (:current_epoch event)
-                                (:finalized-epoch event) (get event "current-epoch")
+                            (or (schema/kget event :current-epoch :current_epoch :finalized-epoch "current-epoch")
                                 (:current-epoch state)))
                            (:nonce-epoch v))
                 state-with-nonce (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
@@ -1889,23 +1900,16 @@
                 filtered-bcasts (:filtered-bcasts bcast-sel)
                 poll-dac (schema/kget event :dac "dac")
                 poll-epoch (:current-epoch event)
-                {:keys [admitted-bcasts denied-bcast-count denied-subnets]}
-                (reduce (fn [acc e]
-                          (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))
-                                adm (check-subnet-read-admission state-with-rot esub norm-pk poll-dac poll-epoch)]
-                            (if (:admitted? adm)
-                              (update acc :admitted-bcasts conj e)
-                              (-> acc
-                                  (update :denied-bcast-count inc)
-                                  (update :denied-subnets conj esub)))))
-                        {:admitted-bcasts [] :denied-bcast-count 0 :denied-subnets #{}}
-                        filtered-bcasts)
+                {:keys [admitted-bcasts denied-bcast-count denied-subnets read-adm-cache]}
+                (filter-admitted-poll-broadcasts state-with-rot filtered-bcasts norm-pk poll-dac poll-epoch)
                 explicit-denied-subs
                 (if sub-filter-set
                   (into #{}
                         (filter (fn [s]
                                   (and (not= s "*")
-                                       (not (:admitted? (check-subnet-read-admission state-with-rot s norm-pk poll-dac poll-epoch))))))
+                                       (not (:admitted?
+                                             (or (get read-adm-cache s)
+                                                 (check-subnet-read-admission state-with-rot s norm-pk poll-dac poll-epoch)))))))
                         sub-filter-set)
                   #{})
                 all-denied-subs (into denied-subnets explicit-denied-subs)
@@ -1972,8 +1976,7 @@
 
           (let [norm-pk (:pubkey v)
                 srv-ep (or (parse-safe-poll-epoch
-                            (or (:current-epoch event) (:current_epoch event)
-                                (:finalized-epoch event) (get event "current-epoch")
+                            (or (schema/kget event :current-epoch :current_epoch :finalized-epoch "current-epoch")
                                 (:current-epoch state)))
                            (:nonce-epoch v))
                 state-with-nonce (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))

@@ -2414,10 +2414,14 @@
                        (zero? (count (scan-core-mutation "src/bitecho/crypto.cljc" proto-fs)))))))
 
 (deftest ^:fast w6-1-node-main-sync-io-map-key-regression-test
-  (testing "W6.1 hotfix guard: node_main.cljs maybe-sync-account-state! passes :fetch-relay-chain-state! (never :node-fetch-chain-state!)"
+  (testing "W6.1/W7.1 hotfix guards: node_main sync IO key & full_node_main :event pointer-save gate"
     (let [forms (ratchet/read-parsed-forms "src/bitecho/node_main.cljs")
           sync-def (some #(when (and (seq? %) (= 'def (first %)) (= 'maybe-sync-account-state! (second %))) %) forms)
-          kws (set (ratchet/collect-keywords sync-def))]
+          kws (set (ratchet/collect-keywords sync-def))
+          fn-forms (ratchet/read-parsed-forms "src/bitecho/full_node_main.cljs")
+          sub-def (some #(when (and (seq? %) (= 'defn- (first %)) (= 'submit-subnet-event! (second %))) %) fn-forms)]
       (is (and (some? sync-def)
                (contains? kws :fetch-relay-chain-state!)
-               (not (contains? kws :node-fetch-chain-state!)))))))
+               (not (contains? kws :node-fetch-chain-state!))))
+      (is (and (some? sub-def)
+               (some #(= 'server-shared/pointer-snapshot-save-effect? %) (tree-seq coll? seq sub-def)))))))

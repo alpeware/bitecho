@@ -1252,7 +1252,7 @@
               (when-not (:from-peer? event)
                 (replicate-artifact-to-peers! rt :pointer (.from js/Buffer (pr-str pointer) "utf8") {"Content-Type" "application/edn"})))
             nil))
-        :event (fn [_] (save-ptrs! {:force? true}))}))
+        :event (fn [eff] (when (server-shared/pointer-snapshot-save-effect? eff) (save-ptrs! {:force? true})))}))
     res))
 
 ;; =============================================================================

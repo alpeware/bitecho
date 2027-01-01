@@ -900,25 +900,17 @@
 ;; =============================================================================
 
 (deftest wave-e-gate1-relay-payload-cap-test
-  (testing "init-relay-state defaults :max-payload-bytes >= 262144 (above 192 KiB chunk MTU)"
-    (let [st (relay/init-relay-state)
-          cap (:max-payload-bytes st)]
-      (is (>= cap 262144))
-      (is (> cap rpc/max-blob-chunk-bytes))))
-
-  (testing "signed Fressian :rpc-req envelopes up to 192 KiB payload fit within default relay cap"
-    (let [agent (env2-h/gen-kp-hex)
-          cap (:max-payload-bytes (relay/init-relay-state))
+  (testing "init-relay-state defaults :max-payload-bytes >= 262144 and fits signed 192 KiB :rpc-req envelopes"
+    (let [cap (:max-payload-bytes (relay/init-relay-state))
+          agent (env2-h/gen-kp-hex)
           res (tc/quick-check
                15
-               (prop/for-all
-                [sz (gen/elements [0 1024 65536 131072 rpc/max-blob-chunk-bytes])]
-                (let [blob-bytes #?(:clj (byte-array sz)
-                                    :cljs (js/Uint8Array. sz))
-                      req (rpc/make-rpc-req (str "put-" sz) :blob-put {:bytes blob-bytes})
-                      env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
-                      wire-bytes (fressian/encode-wire env)]
-                  (<= (alength ^bytes wire-bytes) cap))))]
+               (for-all [sz (gen/elements [0 1024 65536 131072 rpc/max-blob-chunk-bytes])]
+                        (let [wire-bytes (fressian/encode-wire
+                                          (env2-h/wrap-v2 (rpc/make-rpc-req (str "put-" sz) :blob-put {:bytes #?(:clj (byte-array sz) :cljs (js/Uint8Array. sz))})
+                                                          (:pubkey-hex agent) (:privkey-bytes agent)))]
+                          (<= (alength ^bytes wire-bytes) cap))))]
+      (is (and (>= cap 262144) (> cap rpc/max-blob-chunk-bytes)))
       (is (:pass? res) (pr-str res)))))
 
 ;; =============================================================================
@@ -938,28 +930,20 @@
                                             "/artifact/v1/pointer/x"
                                             "/artifact/v1/list"
                                             "/directory/v1/bitecho.org/nexus"])]
-                (let [cur-ep (+ sunset-ep extra-ep)
-                      opts {:legacy-http-sunset-enforced? true
-                            :legacy-http-sunset-epoch sunset-ep
-                            :current-epoch cur-ep
-                            :paid-reads-enabled? true}
+                (let [opts {:legacy-http-sunset-enforced? true :legacy-http-sunset-epoch sunset-ep
+                            :current-epoch (+ sunset-ep extra-ep) :paid-reads-enabled? true}
                       r-tunnel (rpc/legacy-http-route-allowed? tunnel-path opts)
                       r-legacy (rpc/legacy-http-route-allowed? legacy-path opts)]
-                  (and (true? (:allowed? r-tunnel))
-                       (true? (:exempt? r-tunnel))
-                       (false? (:allowed? r-legacy))
-                       (= 410 (:status r-legacy))
-                       (= :legacy-http-sunset (:error r-legacy))
-                       (= :fx/diagnose (get-in r-legacy [:diagnose :fx/type]))))))]
+                  (= [true true false 410 :legacy-http-sunset :fx/diagnose]
+                     [(:allowed? r-tunnel) (:exempt? r-tunnel) (:allowed? r-legacy)
+                      (:status r-legacy) (:error r-legacy) (get-in r-legacy [:diagnose :fx/type])]))))]
       (is (:pass? res) (pr-str res))))
 
   (testing "select-transport-route targets /relay/v1/send (not /rpc/v1) for HTTP fallback"
     (let [r-http (rpc/select-transport-route {:wire-open? false :http-url "https://ns1.bitecho.org/"})
           r-relay-only (rpc/select-transport-route {:wire-open? true :relay-only? true :http-url "https://ns1.bitecho.org"})]
-      (is (and (= :http (:route r-http))
-               (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http))
-               (= :http (:route r-relay-only))))
-      (is (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-relay-only))))))
+      (is (= [:http "https://ns1.bitecho.org/relay/v1/send" :http "https://ns1.bitecho.org/relay/v1/send"]
+             [(:route r-http) (:endpoint r-http) (:route r-relay-only) (:endpoint r-relay-only)])))))
 
 ;; =============================================================================
 ;; Gate 3: Strict Inline XOR Async /poll Dispatch + No Peer Replication + Loopback
@@ -980,22 +964,13 @@
                       env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
                       wire-bytes (fressian/encode-wire env)
                       out (rpc/try-dispatch-relay-rpc-envelope wire-bytes ctx {:async? async?})]
-                  (and (true? (:handled? out))
-                       (false? (:replicate? out))
-                       (= (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) (:sender out))
-                       (= 200 (:status out))
-                       (true? (get-in out [:rpc-res :ok?]))
-                       (= (str "r-" req-n) (get-in out [:rpc-res :req-id]))
+                  (and (= [true false (:principal-id (env2-h/signer-for-key (:privkey-bytes agent))) 200 true (str "r-" req-n)]
+                          [(:handled? out) (:replicate? out) (:sender out) (:status out) (get-in out [:rpc-res :ok?]) (get-in out [:rpc-res :req-id])])
                        ;; Strict inline XOR async /poll
                        (if async?
-                         (and (false? (:inline? out))
-                              (true? (:enqueue-poll? out))
-                              (nil? (:rpc-res-hex out)))
-                         (and (true? (:inline? out))
-                              (false? (:enqueue-poll? out))
-                              (string? (:rpc-res-hex out))
-                              (let [decoded (rpc/decode-rpc-res-wire (basalt/hex->bytes (:rpc-res-hex out)))]
-                                (= (:rpc-res out) decoded))))))))]
+                         (= [false true nil] [(:inline? out) (:enqueue-poll? out) (:rpc-res-hex out)])
+                         (and (= [true false true] [(:inline? out) (:enqueue-poll? out) (string? (:rpc-res-hex out))])
+                              (= (:rpc-res out) (rpc/decode-rpc-res-wire (basalt/hex->bytes (:rpc-res-hex out))))))))))]
       (is (:pass? res) (pr-str res))))
 
   (testing "non-:rpc-req signed envelopes return {:handled? false} so normal relay traffic is untouched"
@@ -1030,22 +1005,12 @@
              server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
              port (.getPort (.getAddress server))
              http-client (HttpClient/newHttpClient)
-             post-json! (fn [path body-map]
-                          (let [req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port path)))
-                                        (.header "Content-Type" "application/json")
-                                        (.POST (HttpRequest$BodyPublishers/ofString (json/write-str body-map) StandardCharsets/UTF_8))
-                                        (.build))
-                                resp (.send http-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
-                            {:status (.statusCode resp)
-                             :body (try (json/read-str (.body resp)) (catch Exception _ (.body resp)))}))
-             post-binary! (fn [path ^bytes body-bytes]
-                            (let [req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port path)))
-                                          (.header "Content-Type" "application/octet-stream")
-                                          (.POST (HttpRequest$BodyPublishers/ofByteArray body-bytes))
-                                          (.build))
-                                  resp (.send http-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
-                              {:status (.statusCode resp)
-                               :body (try (json/read-str (.body resp)) (catch Exception _ (.body resp)))}))]
+             post! (fn [path ct pub]
+                     (let [req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port path))) (.header "Content-Type" ct) (.POST pub) (.build))
+                           resp (.send http-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                       {:status (.statusCode resp) :body (try (json/read-str (.body resp)) (catch Exception _ (.body resp)))}))
+             post-json! #(post! %1 "application/json" (HttpRequest$BodyPublishers/ofString (json/write-str %2) StandardCharsets/UTF_8))
+             post-binary! #(post! %1 "application/octet-stream" (HttpRequest$BodyPublishers/ofByteArray %2))]
          (try
            (.createContext server "/relay/v1/send"
                            (reify HttpHandler
@@ -1085,61 +1050,40 @@
                                (.close ex))))
            (.start server)
 
-           ;; 1. One-shot :directory-lookup settles in 1 RTT via inline rpc_res_hex, 0 poll enqueue, 0 replication
-           (let [req (rpc/make-rpc-req "dir-1" :directory-lookup {:name "bitecho.org/nexus"})
-                 wire-bytes (fressian/encode-wire (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent)))
+           (let [wrap-wire #(fressian/encode-wire (env2-h/wrap-v2 % (:pubkey-hex agent) (:privkey-bytes agent)))
+                 dec-res #(rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in % [:body "rpc_res_hex"])))
+                 ;; 1. One-shot :directory-lookup settles in 1 RTT via inline rpc_res_hex, 0 poll enqueue, 0 replication
                  [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)
                                                 {:type :send-req :req-id "dir-1" :op :directory-lookup :route :http :now-ms 1000 :timeout-ms 5000})
-                 resp (post-binary! "/relay/v1/send" wire-bytes)
-                 decoded (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp [:body "rpc_res_hex"])))
-                 [st2 _] (rpc/reduce-rpc-client st1 {:type :recv-res :gen (:generation st1) :res decoded})]
+                 resp (post-binary! "/relay/v1/send" (wrap-wire (rpc/make-rpc-req "dir-1" :directory-lookup {:name "bitecho.org/nexus"})))
+                 decoded (dec-res resp)
+                 [st2 _] (rpc/reduce-rpc-client st1 {:type :recv-res :gen (:generation st1) :res decoded})
+                 ;; 2. M1: 192 KiB :blob-put fits <= 262144 (200); > 262144 fails closed (413)
+                 resp-put (post-binary! "/relay/v1/send" (wrap-wire (rpc/make-rpc-req "put-192k" :blob-put {:bytes chunk-192k})))
+                 dec-put (dec-res resp-put)
+                 resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))
+                 ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
+                 cid64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                 resp-402 (post-binary! "/relay/v1/send" (wrap-wire (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid cid64 :offset 0 :length rpc/max-blob-chunk-bytes})))
+                 resp-200 (post-binary! "/relay/v1/send" (wrap-wire (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid cid64 :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)))
+                 dec-200 (dec-res resp-200)]
              (is (= [200 true "bitecho.org/nexus" true 0 0]
                     [(:status resp) (:ok? decoded) (get-in decoded [:data :descriptor :uri])
-                     (empty? (:pending st2)) @replicated-count @poll-enqueued-count])))
-
-           ;; 2. M1: 192 KiB :blob-put via raw binary application/octet-stream fits <= 262144 (200); > 262144 fails closed (413)
-           (let [put-req (rpc/make-rpc-req "put-192k" :blob-put {:bytes chunk-192k})
-                 put-wire (fressian/encode-wire (env2-h/wrap-v2 put-req (:pubkey-hex agent) (:privkey-bytes agent)))
-                 resp-put (post-binary! "/relay/v1/send" put-wire)
-                 dec-put (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-put [:body "rpc_res_hex"])))
-                 resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))]
-             (is (and (= 200 (:status resp-put))
-                      (true? (:ok? dec-put))
-                      (= rpc/max-blob-chunk-bytes (get-in dec-put [:data :size_bytes]))))
-             (is (= 413 (:status resp-413))))
-
-           ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
-           (let [sample-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                 req-no-v (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes})
-                 wire-no-v (fressian/encode-wire (env2-h/wrap-v2 req-no-v (:pubkey-hex agent) (:privkey-bytes agent)))
-                 resp-402 (post-binary! "/relay/v1/send" wire-no-v)
-                 req-v (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)
-                 wire-v (fressian/encode-wire (env2-h/wrap-v2 req-v (:pubkey-hex agent) (:privkey-bytes agent)))
-                 resp-200 (post-binary! "/relay/v1/send" wire-v)
-                 dec-200 (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
-             (is (and (= 402 (:status resp-402))
-                      (= 200 (:status resp-200))
-                      (true? (:ok? dec-200))))
-             (is (= rpc/max-blob-chunk-bytes (alength ^bytes (get-in dec-200 [:data :bytes])))))
+                     (empty? (:pending st2)) @replicated-count @poll-enqueued-count]))
+             (is (= [200 true rpc/max-blob-chunk-bytes 413]
+                    [(:status resp-put) (:ok? dec-put) (get-in dec-put [:data :size_bytes]) (:status resp-413)]))
+             (is (= [402 200 true rpc/max-blob-chunk-bytes]
+                    [(:status resp-402) (:status resp-200) (:ok? dec-200) (alength ^bytes (get-in dec-200 [:data :bytes]))])))
 
            ;; 4. M2: async? true enqueues canonical relay inbox item readable via relay/reduce-relay :relay-poll
            (let [req-async (rpc/make-rpc-req "cs-async-1" :chain-state {})
                  hex-async (basalt/bytes->hex (fressian/encode-wire (env2-h/wrap-v2 req-async (:pubkey-hex agent) (:privkey-bytes agent))))
                  resp-async (post-json! "/relay/v1/send" {"envelope_hex" hex-async "async" true})
-                 poll-sig (relay/sign-poll-request (:privkey-bytes agent)
-                                                   {:pubkey (:pubkey-hex agent)
-                                                    :since-seq 0
-                                                    :poll-epoch 50
-                                                    :nonce "n-async-1"})
+                 pk (:pubkey-hex agent)
+                 poll-req {:pubkey pk :since-seq 0 :poll-epoch 50 :nonce "n-async-1"}
+                 poll-sig (relay/sign-poll-request (:privkey-bytes agent) poll-req)
                  poll-res (relay/reduce-relay (assoc @relay-atom :finalized-epoch 50)
-                                              {:type :relay-poll
-                                               :pubkey (:pubkey-hex agent)
-                                               :since-seq 0
-                                               :nonce "n-async-1"
-                                               :poll-epoch 50
-                                               :current-epoch 50
-                                               :signature poll-sig
-                                               :now-ms 10050})
+                                              (assoc poll-req :type :relay-poll :current-epoch 50 :signature poll-sig :now-ms 10050))
                  polled-items (get-in poll-res [:response "messages"])
                  polled-res (when-let [item (first polled-items)]
                               (rpc/decode-rpc-res-wire (basalt/hex->bytes (or (:envelope item) (get item "envelope")))))]
@@ -1148,8 +1092,7 @@
                      (:ok? poll-res) (count polled-items) (:req-id polled-res) (get-in polled-res [:data :epoch])])))
 
            ;; 5. POST /rpc/v1 is retired (404)
-           (let [resp-404 (post-json! "/rpc/v1" {"op" "chain-state"})]
-             (is (= 404 (:status resp-404))))
+           (is (= 404 (:status (post-json! "/rpc/v1" {"op" "chain-state"}))))
            (finally
              (.stop server 0)))))))
 
@@ -1158,49 +1101,35 @@
      (testing "Axiom H1 + L4 + Lumen M1: production bitecho.shell.http/handle-relay-send auto-builds JVM rpc-ctx against a real subnet-runtime"
        (let [agent (env2-h/gen-kp-hex)
              sid "bitecho.org/infra"
-             sample-bytes (.getBytes "hello-wave-e-jvm-blob" StandardCharsets/UTF_8)
-             sample-cid (basalt/bytes->hex (crypto/sha256 sample-bytes))
-             dir-desc-json (json/write-str {"uri" "bitecho.org/nexus"
-                                            "pubkey" (:pubkey-hex agent)
-                                            "nickname" "nexus"})
-             dir-bytes (.getBytes dir-desc-json StandardCharsets/UTF_8)
-             dir-cid (basalt/bytes->hex (crypto/sha256 dir-bytes))
-             store0 (core-data/init-blob-store {:max-bytes 1048576})
-             store1 (:store (core-data/put-blob store0
-                                                {:blob/cid sample-cid :blob/bytes sample-bytes :blob/media-type "text/plain"}
-                                                {:subnet sid :now-ms 1000}))
-             store2 (:store (core-data/put-blob store1
-                                                {:blob/cid dir-cid :blob/bytes dir-bytes :blob/media-type "application/json"}
-                                                {:subnet sid :now-ms 1000}))
+             u8 #(.getBytes ^String % StandardCharsets/UTF_8)
+             cid-of #(basalt/bytes->hex (crypto/sha256 %))
+             sample-bytes (u8 "hello-wave-e-jvm-blob")
+             sample-cid (cid-of sample-bytes)
+             dir-bytes (u8 (json/write-str {"uri" "bitecho.org/nexus" "pubkey" (:pubkey-hex agent) "nickname" "nexus"}))
+             dir-cid (cid-of dir-bytes)
+             put-b (fn [st c b mt] (:store (core-data/put-blob st {:blob/cid c :blob/bytes b :blob/media-type mt} {:subnet sid :now-ms 1000})))
+             store2 (-> (core-data/init-blob-store {:max-bytes 1048576}) (put-b sample-cid sample-bytes "text/plain") (put-b dir-cid dir-bytes "application/json"))
+             mk-ptr (fn [p c] {:pointer/subnet sid :pointer/path p :pointer/target c :pointer/seq 1})
              subnet-rt {:subnet-id sid
-                        :subnet-atom (atom {:subnet-id sid
-                                            :epoch 777
+                        :subnet-atom (atom {:subnet-id sid :epoch 777
                                             :data {:blobs store2
-                                                   :pointers {[sid "web/hello.txt"] {:pointer/subnet sid
-                                                                                     :pointer/path "web/hello.txt"
-                                                                                     :pointer/target sample-cid
-                                                                                     :pointer/seq 1}
-                                                              [sid "dir/bitecho.org/nexus"] {:pointer/subnet sid
-                                                                                             :pointer/path "dir/bitecho.org/nexus"
-                                                                                             :pointer/target dir-cid
-                                                                                             :pointer/seq 1}}}})}
+                                                   :pointers {[sid "web/hello.txt"] (mk-ptr "web/hello.txt" sample-cid)
+                                                              [sid "dir/bitecho.org/nexus"] (mk-ptr "dir/bitecho.org/nexus" dir-cid)}}})}
              relay-atom (atom (relay/init-relay-state {:rotation-registry (env2-h/rot-reg-for agent)}))
              waiters-atom (atom {})
              server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
              port (.getPort (.getAddress server))
              http-client (HttpClient/newHttpClient)
-             call-rpc! (fn [rpc-req]
-                         (let [wire-bytes (fressian/encode-wire (env2-h/wrap-v2 rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
+             call-rpc! (fn [id op params]
+                         (let [wire-bytes (fressian/encode-wire (env2-h/wrap-v2 (rpc/make-rpc-req id op params) (:pubkey-hex agent) (:privkey-bytes agent)))
                                http-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
                                             (.header "Content-Type" "application/octet-stream")
                                             (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))
                                             (.build))
                                resp (.send http-client http-req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
                                body (json/read-str (.body resp))]
-                           {:status (.statusCode resp)
-                            :body body
-                            :res (when-let [hx (get body "rpc_res_hex")]
-                                   (rpc/decode-rpc-res-wire (basalt/hex->bytes hx)))}))]
+                           {:status (.statusCode resp) :body body
+                            :res (when-let [hx (get body "rpc_res_hex")] (rpc/decode-rpc-res-wire (basalt/hex->bytes hx)))}))]
          (try
            (.createContext server "/relay/v1/send"
                            (reify HttpHandler
@@ -1213,33 +1142,37 @@
                                  (#'jvm-http/handle-relay-send ex req relay-atom waiters-atom {:current-epoch 777} subnet-rt)))))
            (.start server)
 
-           ;; 1. :chain-state
-           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-1" :chain-state {}))]
-             (is (and (= 200 status)
-                      (true? (:ok? res))
-                      (= 777 (get-in res [:data :epoch]))))
-             (is (= "jvm" (get-in res [:data :runtime]))))
-
-           ;; 2. :blob-get-chunk via infra/resolve-cid-blob!
-           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}))]
-             (is (and (= 200 status)
-                      (true? (:ok? res))
-                      (= "hello-wave-e-jvm-blob" (String. ^bytes (get-in res [:data :bytes]) StandardCharsets/UTF_8)))))
-
-           ;; 3. :pointer-get & :pointer-list via [:data :pointers [sid path]]
-           (let [{s-get :status r-get :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"}))
-                 {s-list :status r-list :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-4" :pointer-list {:subnet-id sid :prefix "web/"}))]
-             (is (and (= 200 s-get)
-                      (= sample-cid (get-in r-get [:data :pointer :pointer/target]))
-                      (= 200 s-list)))
-             (is (= 1 (get-in r-list [:data :count]))))
-
-           ;; 4. :directory-lookup via dir/<domain>/<nick> + infra/resolve-path-blob!
-           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-5" :directory-lookup {:name "bitecho.org/nexus"}))]
-             (is (and (= 200 status)
-                      (true? (:ok? res))
-                      (= (:pubkey-hex agent) (or (get-in res [:data :descriptor :pubkey])
-                                                 (get-in res [:data :descriptor "pubkey"]))))))
+           (let [r1 (call-rpc! "jvm-prod-1" :chain-state {})
+                 r2 (call-rpc! "jvm-prod-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024})
+                 r3 (call-rpc! "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"})
+                 r4 (call-rpc! "jvm-prod-4" :pointer-list {:subnet-id sid :prefix "web/"})
+                 r5 (call-rpc! "jvm-prod-5" :directory-lookup {:name "bitecho.org/nexus"})]
+             (is (= [200 true 777 "jvm"] [(:status r1) (get-in r1 [:res :ok?]) (get-in r1 [:res :data :epoch]) (get-in r1 [:res :data :runtime])]))
+             (is (= [200 true "hello-wave-e-jvm-blob"] [(:status r2) (get-in r2 [:res :ok?]) (String. ^bytes (get-in r2 [:res :data :bytes]) StandardCharsets/UTF_8)]))
+             (is (= [200 sample-cid 200 1] [(:status r3) (get-in r3 [:res :data :pointer :pointer/target]) (:status r4) (get-in r4 [:res :data :count])]))
+             (is (= [200 true (:pubkey-hex agent)]
+                    [(:status r5) (get-in r5 [:res :ok?]) (or (get-in r5 [:res :data :descriptor :pubkey]) (get-in r5 [:res :data :descriptor "pubkey"]))])))
            (finally
              (.stop server 0)))))))
 
+(defspec ^{:doc "W7.1: pointer-snapshot-save-effect? gates :policy-updated only & filter-admitted-poll-broadcasts memoizes per subnet."}
+  prop-w7-1-infra-cpu-hotfix-invariants 50
+  (let [pk-ok (apply str (repeat 64 "a"))
+        pk-no (apply str (repeat 64 "b"))
+        st (relay/init-relay-state {:current-epoch 100
+                                    :subnet-policies {"sub/pub" {:read-policy :public}
+                                                      "sub/priv" {:read-policy :allowlist :allowlist [pk-ok]}
+                                                      "sub/deny" {:read-policy :allowlist :allowlist []}}})]
+    (for-all [kind (gen/elements [:leader-elected :policy-updated :heartbeat nil])
+              subs (gen/vector (gen/elements ["sub/pub" "sub/priv" "sub/deny"]) 1 40)
+              reader (gen/elements [pk-ok pk-no])]
+             (let [bcasts (mapv #(hash-map :broadcast-seq (inc %1) :subnet-id %2) (range) subs)
+                   calls (atom 0)
+                   orig relay/check-subnet-read-admission
+                   res (with-redefs [relay/check-subnet-read-admission (fn [a b c d e] (swap! calls inc) (orig a b c d e))]
+                         (relay/filter-admitted-poll-broadcasts st bcasts reader nil 100))
+                   exp (filterv #(:admitted? (orig st (:subnet-id %) reader nil 100)) bcasts)]
+               (and (= (= :policy-updated kind) (server-shared/pointer-snapshot-save-effect? {:fx/type :fx/emit :op :event :kind kind}))
+                    (= exp (:admitted-bcasts res))
+                    (= (- (count bcasts) (count exp)) (:denied-bcast-count res))
+                    (<= @calls (count (set subs))))))))
